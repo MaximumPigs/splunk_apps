@@ -135,7 +135,20 @@ def test_build_grid_returns_empty_for_no_times():
 def test_build_grid_enforces_max_buckets():
     with pytest.raises(FillContinuousError) as excinfo:
         build_grid([0, 10000], 1, max_buckets=100)
-    assert "maxbuckets" in str(excinfo.value)
+    # Below the default, raising maxbuckets works, so the advice names the
+    # ceiling that stops it being over-followed.
+    assert "raise maxbuckets (up to %d)" % DEFAULT_MAX_BUCKETS in str(excinfo.value)
+
+
+def test_build_grid_at_the_default_limit_does_not_suggest_raising_maxbuckets():
+    # maxbuckets cannot exceed the default, so at the default the only fixes are
+    # a wider span or a narrower range.
+    with pytest.raises(FillContinuousError) as excinfo:
+        build_grid([0], 60, range_end=float("inf"))
+    message = str(excinfo.value)
+    assert "maxbuckets" not in message
+    assert "%d time buckets" % DEFAULT_MAX_BUCKETS in message
+    assert "Widen the span" in message
 
 
 def test_build_grid_tolerates_float_spans():
@@ -339,6 +352,15 @@ def test_fill_respects_the_bucket_ceiling():
     records = [_record(0, "A", "x", 1), _record(1000000, "A", "x", 1)]
     with pytest.raises(FillContinuousError):
         fill(records, ["host"], span=1, max_buckets=1000)
+
+
+def test_fill_at_the_default_limit_does_not_suggest_raising_maxbuckets():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([_record(0, "a", "x", 1)], ["host"], span=60, range_end=60 * 200000)
+    message = str(excinfo.value)
+    assert "maxbuckets" not in message
+    assert "%d time buckets" % DEFAULT_MAX_BUCKETS in message
+    assert "Widen the span" in message
 
 
 def test_fill_default_bucket_ceiling_is_exposed():

@@ -9,6 +9,8 @@ import urllib.parse
 
 import pytest
 
+from splk.rest import SplunkError
+
 APP = "fillcontinuous"
 
 # 2026-01-01T00:00:00Z. Fixed so expected rows are exact.
@@ -158,3 +160,46 @@ def test_power_user_cannot_write_the_commands(splunk, sandbox):
     # The README's example shape: three sparse rows fill to a 2 x 3 grid.
     rows = as_power.oneshot(SPARSE + " | fillcontinuous span=1h by host")
     assert len(rows) == 6
+
+
+# ---------------------------------------------------------------------------
+# The bucket-limit error
+# ---------------------------------------------------------------------------
+
+def _error_text(splunk, spl):
+    """The error text a user sees when a search fails, however splunkd reports it.
+
+    A runtime error from a search command arrives either as an HTTP error
+    (the text is in the exception) or as a normal response whose ``messages``
+    carry it; both are folded into one string so the test asserts on what the
+    user reads, not on the transport.
+    """
+    try:
+        body = splunk.request(
+            "POST", "/services/search/jobs",
+            {"search": spl, "exec_mode": "oneshot", "count": 0,
+             "earliest_time": "-24h", "latest_time": "now"},
+        )
+    except SplunkError as exc:
+        return "%s %s" % (exc, exc.body or "")
+    return " ".join(m.get("text", "") for m in body.get("messages", []))
+
+
+def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
+    # Two rows 2,000 hours apart at span=1s: 7.2 million buckets, far over 100,000.
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + n*7200000, host=\"a\" | table _time host "
+        "| fillcontinuous span=1s by host" % T0
+    )
+    text = _error_text(splunk, spl)
+    assert "time buckets" in text, text
+    assert "maxbuckets" not in text, text
+
+
+def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk):
+    # SPARSE at span=1m needs 121 buckets, over the lowered limit of 10.
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1m maxbuckets=10 by host")
+    assert "time buckets" in text, text
+    assert "raise maxbuckets" in text, text
+    assert "100000" in text, text

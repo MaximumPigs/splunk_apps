@@ -203,12 +203,22 @@ def build_grid(times, span, range_start=None, range_end=None,
     tolerance = span * 1e-6
     grid = []
 
+    # The command's validator caps maxbuckets at its default, so at the default
+    # the only fixes are a wider span or a narrower range; advising a raise
+    # there would send the user into a second error.
+    if max_buckets < DEFAULT_MAX_BUCKETS:
+        advice = (
+            "Widen the span, narrow the time range, or raise maxbuckets "
+            "(up to %d)." % DEFAULT_MAX_BUCKETS
+        )
+    else:
+        advice = "Widen the span or narrow the time range."
+
     def guard():
         if len(grid) > max_buckets:
             raise FillContinuousError(
                 "Filling this range at span=%s would need more than %d time "
-                "buckets. Widen the span, narrow the time range, or raise "
-                "maxbuckets." % (_format_number(span), max_buckets)
+                "buckets. %s" % (_format_number(span), max_buckets, advice)
             )
 
     first, last = ordered[0], ordered[-1]
