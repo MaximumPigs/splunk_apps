@@ -150,6 +150,7 @@ Open **Easy Admin > Role management**.
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Discard changes** | Drops all pending changes. |
+| **x** beside a changed settings field | Discards that one change and keeps the others. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account

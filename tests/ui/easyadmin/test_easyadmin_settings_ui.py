@@ -255,6 +255,14 @@ def test_there_is_no_way_to_delete_a_setting_and_the_page_says_why(open_view, ma
     assert "cannot be removed here" in note and "no delete" in note
 
 
+def _set_search(client, params, value, previous):
+    """Write the ``search`` setting through the page's endpoint and fail, with the reply, if it is refused."""
+    result = client.request("POST", ENDPOINT, json_body={"changes": [dict(
+        params, settings=[{"name": "search", "value": value, "previous": previous}])]})
+    status = result["results"][0]
+    assert result["failed"] == 0 and status["status"] == "applied", status.get("message", result)
+
+
 def test_show_default_value_lists_the_value_a_local_setting_hides(open_view, sandbox_client, shot):
     """A shipped report with a local ``search``: the toggle shows the value in default, once."""
     obj = None
@@ -267,11 +275,20 @@ def test_show_default_value_lists_the_value_a_local_setting_hides(open_view, san
     params = {k: obj[k] for k in ("type", "ns", "app", "name")}
     details = sandbox_client.request("GET", ENDPOINT, params)
     search = next(s for s in details["explicit"] if s["name"] == "search")
-    default_text = search["overrides"][0]["value"] if search["overrides"] else search["value"]
-    if search["layer"] == "default":
-        # Make it local with the same text: harmless, and idempotent (no REST call removes it again).
-        sandbox_client.request("POST", ENDPOINT, json_body={"changes": [dict(
-            params, settings=[{"name": "search", "value": search["value"], "previous": search["value"]}])]})
+    if search.get("truncated"):
+        pytest.skip("the report's search is too long to post back unchanged")
+    current = search["value"]
+    # splunkd ignores a value equal to the default when local has no such key, so posting the default
+    # text back does nothing. A change followed by the original text pins the key in local instead.
+    # The report is disabled, so the brief "| noop" never runs. No REST call removes the key again,
+    # which is why this setup is harmless and repeatable; it runs every time, whatever an earlier run left.
+    _set_search(sandbox_client, params, current + " | noop", current)
+    _set_search(sandbox_client, params, current, current + " | noop")
+    details = sandbox_client.request("GET", ENDPOINT, params)
+    search = next(s for s in details["explicit"] if s["name"] == "search")
+    default_overrides = [o for o in search["overrides"] if o["layer"] == "default"]
+    assert search["layer"] == "local" and search["value"] == current and default_overrides, search
+    default_text = default_overrides[0]["value"]
 
     page = _open(open_view)
     panel = _open_panel(page, obj["name"], app="splunk_instrumentation")

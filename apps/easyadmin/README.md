@@ -59,7 +59,8 @@ Open **Easy Admin > Role management**.
 | **Filter** | Narrows the columns (checkbox tabs) or the roles (settings tabs) to names containing the text. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
-| **Discard changes** | Drops all pending changes. |
+| **Discard changes** | Drops all pending changes, on every tab. |
+| **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account
@@ -106,6 +107,14 @@ numbers, since Splunk uses `-1` for "unset" (a stock `user` role has
 `srchTimeWin = -1`). The editor shows the time window and earliest event
 time as drop-down lists; here they are typed as a number of seconds. As the
 editor says, a search job limit of `0` means no limit.
+
+A field you have changed is outlined and shows a small **x** beside it (the
+page's legend says so). Pressing the **x** puts that field back to the value the
+page loaded and leaves every other change, on this tab and the others, as it
+was; the **Save** count and the tab counts drop by one. Tick boxes on the
+checkbox tabs have no **x**: untick the box to undo it. The change is
+registered when you leave the field (Tab or a click elsewhere), so the **x**
+appears then, not on each keystroke.
 
 ## How a save is applied
 
