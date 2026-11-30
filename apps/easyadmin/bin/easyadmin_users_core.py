@@ -1,0 +1,422 @@
+# coding=utf-8
+#
+# Copyright 2026 MaximumPigs - https://github.com/maximumpigs
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
+"""Pure logic for Easy Admin user management.
+
+Nothing here imports from Splunk, so all of it is unit tested without a Splunk
+install. Everything that talks to splunkd goes through a *gateway* object the
+caller supplies (see easyadmin_users_rest.UsersGateway); tests pass a fake one.
+
+A gateway provides:
+
+    list_users()         -> [{"name": str, "content": dict}, ...]
+    list_roles()         -> [{"name": str, "content": dict}, ...]
+    list_apps()          -> [{"name": str, "content": dict}, ...]
+    current_context()    -> {"username": str, "capabilities": [...], "roles": [...], "theme": ...}
+    get_user(name)       -> content dict of one user
+    update_user(name, {field: [value, ...] or "value"})
+
+and raises GatewayError when splunkd refuses a call.
+
+What splunkd does with each field was observed on 10.6.1 (see the README):
+
+* ``roles`` is replaced as a whole list, and a role name splunkd does not know
+  is dropped silently with a 200. So grants are checked against the role list
+  here, and the roles are read back after the write.
+* ``locked-out=0`` unlocks; ``locked-out=1`` does nothing. Only unlocking is
+  offered.
+* ``force-change-pass=1`` is accepted but cannot be read back, so the page can
+  offer it as an action and cannot show whether one is pending.
+* ``tz``, ``email`` and ``realname`` are not validated by splunkd, so the first
+  two are checked here.
+
+Must remain valid on Python 3.9 as well as 3.13: no match statements, no
+"X | Y" annotations.
+"""
+
+import json
+import logging
+import re
+from collections import OrderedDict
+
+import easyadmin_core as core
+from easyadmin_core import (  # noqa: F401  (re-exported: the REST script and tests use them)
+    EasyAdminError, GatewayError, MAX_VALUE_LENGTH, as_list, as_text, error_payload,
+    extract_changes, theme_preference)
+
+logger = logging.getLogger("easyadmin")
+
+# Holding this lets a user edit users; splunkd also limits which roles and
+# users each editor may touch, and the page shows what it returns.
+EDIT_CAPABILITY = "edit_user"
+
+# The settings table's columns: (name, label, kind). Only what Splunk Web's
+# own user editor and the probe showed as safe to write. Passwords are never
+# a field here: no secret is typed into the page.
+SETTINGS_FIELDS = (
+    ("realname", "Full name", "text"),
+    ("email", "Email", "text"),
+    ("tz", "Time zone", "text"),
+    ("defaultApp", "Default app", "app"),
+)
+SETTING_KINDS = OrderedDict((name, kind) for name, _label, kind in SETTINGS_FIELDS)
+SETTING_LABELS = dict((name, label.lower() if name != "defaultApp" else "default app")
+                      for name, label, _kind in SETTINGS_FIELDS)
+
+ROLE_FIELD = "roles"
+ACTIONS = ("unlock", "force_password_change")
+
+# One submit carries the whole page's pending edits; see easyadmin_core.
+MAX_CHANGES = core.MAX_CHANGES
+
+# \Z, not $: "$" also matches before a trailing newline, which would let a
+# value with a newline through (knowledge/lessons/security-secret-name-match-anchored.md).
+TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+)*\Z")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\Z")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+_TIME_ZONES = []  # one cached set per process; available_timezones() scans the disk
+
+
+def _known_time_zones():
+    """Names the host knows, or an empty set when it cannot say.
+
+    Splunk's bundled Python may lack tzdata; the shape check still applies then.
+    Cached: the scan took 0.1 s here and a bulk edit checks one name per change.
+    """
+    if not _TIME_ZONES:
+        try:
+            import zoneinfo  # noqa: WPS433  (3.9+; absent or empty on some installs)
+            _TIME_ZONES.append(frozenset(zoneinfo.available_timezones()))
+        except Exception:  # pylint: disable=broad-except
+            _TIME_ZONES.append(frozenset())
+    return _TIME_ZONES[0]
+
+
+def read_only_reason(user_type):
+    """Why a user cannot be edited here, or None when it can.
+
+    Fails closed: only a native Splunk user is editable. LDAP and SAML users
+    get their roles from group mappings, and the exact ``type`` values they
+    report were not observable on the dev target (no LDAP or SAML there), so
+    anything that is not "Splunk" is read-only.
+    """
+    text = as_text(user_type).strip()
+    if not text or text.lower() == "splunk":
+        return None
+    return ("Signed in through %s: roles come from its group mappings, so change them there."
+            % text)
+
+
+# ------------------------------------------------------------------ reading
+
+def _user_row(entry, imports):
+    content = entry.get("content") or {}
+    roles = as_list(content.get("roles"))
+    reason = read_only_reason(content.get("type"))
+    # The roles reached through the user's own roles' imports. The "" key is a
+    # stand-in for the user: no role has an empty name.
+    with_user = dict(imports)
+    with_user[""] = roles
+    reached = core._inherited_roles("", with_user)
+    own_value = (as_text(content.get("defaultApp"))
+                 if core._is_true(content.get("defaultAppIsUserOverride")) else "")
+    return {
+        "name": entry["name"],
+        "type": as_text(content.get("type")) or "Splunk",
+        "editable": reason is None,
+        "reason": reason,
+        "roles": roles,
+        "inherited": OrderedDict((role, why) for role, why in sorted(reached.items())
+                                 if role not in roles),
+        "realname": as_text(content.get("realname")),
+        "email": as_text(content.get("email")),
+        "tz": as_text(content.get("tz")),
+        "defaultApp": own_value,
+        "defaultAppEffective": as_text(content.get("defaultApp")),
+        "defaultAppSource": as_text(content.get("defaultAppSourceRole")),
+        "locked_out": core._is_true(content.get("locked-out")),
+    }
+
+
+def build_model(user_entries, role_entries, app_names, context):
+    """Shape users, roles and apps into the payload the page renders."""
+    roles = sorted((e for e in role_entries if e.get("name")), key=lambda e: e["name"].lower())
+    imports = dict((e["name"], as_list((e.get("content") or {}).get("imported_roles")))
+                   for e in roles)
+    users = sorted((e for e in user_entries if e.get("name")), key=lambda e: e["name"].lower())
+    context = context or {}
+    return {
+        "can_edit": EDIT_CAPABILITY in as_list(context.get("capabilities")),
+        "user_name": as_text(context.get("username")),
+        "user_roles": as_list(context.get("roles")),
+        "theme": theme_preference(context.get("theme")),
+        "roles": [{"name": e["name"], "imported_roles": imports[e["name"]]} for e in roles],
+        "apps": sorted(set(n for n in app_names if n), key=lambda n: n.lower()),
+        "users": [_user_row(e, imports) for e in users],
+        "fields": [{"name": n, "label": label, "kind": kind} for n, label, kind in SETTINGS_FIELDS],
+    }
+
+
+def read_model(gateway):
+    return build_model(gateway.list_users(), gateway.list_roles(),
+                       [e["name"] for e in gateway.list_apps()], gateway.current_context())
+
+
+# ------------------------------------------------------------------ changes
+
+def _clean_value(field, value, position, user):
+    """Validate one setting's new value; returns the text to write.
+
+    Messages name the user and the field: the person reads them without the
+    change list, and one bad value refuses the whole request.
+    """
+    label = "%s for user %s" % (SETTING_LABELS[field], user)
+    text = core._clean_string(value, label, position, allow_empty=True)
+    if CONTROL_RE.search(text):
+        raise EasyAdminError("Change %d: %s contains a control character." % (position, label))
+    if field == "tz" and text:
+        known = _known_time_zones()
+        if not TZ_RE.match(text) or (known and text not in known):
+            raise EasyAdminError("Change %d: time zone %r for user %s is not a time zone name "
+                                 "(such as Europe/London)." % (position, text, user))
+    elif field == "email" and text and not EMAIL_RE.match(text):
+        raise EasyAdminError("Change %d: email %r for user %s is not an email address."
+                             % (position, text, user))
+    return text
+
+
+def parse_changes(raw, known_roles):
+    """Validate a submitted change list and group it by user.
+
+    Three shapes:
+
+    * role cell: ``{"user", "field": "roles", "item": role, "grant": bool}``
+    * setting:   ``{"user", "field", "value", "previous"}``, where ``previous``
+      is the value the page showed when it loaded
+    * action:    ``{"user", "action": "unlock" | "force_password_change"}``
+
+    Returns ``OrderedDict(user -> {"roles": {"grant": [...], "revoke": [...]},
+    "settings": {field -> (value, previous)}, "actions": [...]})`` in
+    first-seen order. Raises EasyAdminError on anything malformed, so a bad
+    payload changes nothing at all.
+    """
+    if not isinstance(raw, list):
+        raise EasyAdminError("'changes' must be a list.")
+    if not raw:
+        raise EasyAdminError("No changes were submitted.")
+    if len(raw) > MAX_CHANGES:
+        raise EasyAdminError("Too many changes in one submit (%d, limit %d)."
+                             % (len(raw), MAX_CHANGES))
+
+    known = set(known_roles)
+    seen = {}
+    plan = OrderedDict()
+    for position, change in enumerate(raw, 1):
+        if not isinstance(change, dict):
+            raise EasyAdminError("Change %d is not an object." % position)
+        user = core._clean_string(change.get("user"), "user", position)
+        # Never a path segment that climbs, and never a line break in the audit log.
+        if user in (".", "..") or CONTROL_RE.search(user):
+            raise EasyAdminError("Change %d: %r is not a user name." % (position, user))
+        field = change.get("field")
+        if field is not None and not isinstance(field, str):
+            raise EasyAdminError("Change %d: the field must be a name." % position)
+        name = change.get("action")
+        if (field is None) == (name is None):
+            raise EasyAdminError("Change %d must name either a field or an action." % position)
+        per_user = plan.setdefault(
+            user, {"roles": {"grant": [], "revoke": []}, "settings": OrderedDict(), "actions": []})
+
+        if name is not None:
+            if name not in ACTIONS:
+                raise EasyAdminError("Change %d: %r is not an action this app performs."
+                                     % (position, name))
+            if name not in per_user["actions"]:
+                per_user["actions"].append(name)
+        elif field == ROLE_FIELD:
+            item = core._clean_string(change.get("item"), "item", position)
+            grant = change.get("grant")
+            if not isinstance(grant, bool):
+                raise EasyAdminError("Change %d: grant must be true or false." % position)
+            # splunkd drops an unknown role from the list and still answers
+            # 200, so a typo would look like success. Only grants are checked:
+            # revoking a name that no longer exists changes nothing.
+            if grant and item not in known:
+                raise EasyAdminError("Change %d: role %s does not exist." % (position, item))
+            key = (user, item)
+            if key in seen:
+                if seen[key] != grant:
+                    raise EasyAdminError("Change %d both grants and revokes %s for user %s."
+                                         % (position, item, user))
+                continue  # An exact repeat is harmless; apply it once.
+            seen[key] = grant
+            per_user["roles"]["grant" if grant else "revoke"].append(item)
+        elif field in SETTING_KINDS:
+            value = _clean_value(field, change.get("value"), position, user)
+            previous = change.get("previous")
+            if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
+                raise EasyAdminError("Change %d: previous must be the value the page loaded."
+                                     % position)
+            if field in per_user["settings"]:
+                raise EasyAdminError("Change %d sets %s on user %s twice." % (position, field, user))
+            per_user["settings"][field] = (value, previous)
+        else:
+            raise EasyAdminError("Change %d: %r is not a user attribute this app edits."
+                                 % (position, field))
+
+    return OrderedDict(
+        (user, entry) for user, entry in plan.items()
+        if entry["roles"]["grant"] or entry["roles"]["revoke"] or entry["settings"]
+        or entry["actions"])
+
+
+def _current_setting(content, field):
+    if field == "defaultApp":
+        # Only the user's own value; otherwise the page showed "" (inherited).
+        if core._is_true(content.get("defaultAppIsUserOverride")):
+            return as_text(content.get("defaultApp"))
+        return ""
+    return as_text(content.get(field))
+
+
+def _plan_user_update(content, entry):
+    """Work out what to write for one user.
+
+    Returns ``(postargs, conflicts, roles_wanted)``: ``postargs`` maps each
+    field to its new value (only those that change), ``conflicts`` lists
+    settings changed by someone else since the page loaded, and
+    ``roles_wanted`` is the role list being written, or None.
+    """
+    postargs = OrderedDict()
+    roles_wanted = None
+    delta = entry["roles"]
+    if delta["grant"] or delta["revoke"]:
+        current = as_list(content.get("roles"))
+        wanted = core.apply_delta(current, delta["grant"], delta["revoke"])
+        if set(wanted) != set(current):
+            postargs["roles"] = wanted
+            roles_wanted = wanted
+
+    conflicts = []
+    for field, (value, previous) in entry["settings"].items():
+        current = _current_setting(content, field)
+        if current != previous:
+            conflicts.append(field)
+        elif value != current:
+            postargs[field] = value
+
+    for name in entry["actions"]:
+        if name == "unlock" and core._is_true(content.get("locked-out")):
+            postargs["locked-out"] = "0"
+        elif name == "force_password_change":
+            postargs["force-change-pass"] = "1"
+    return postargs, conflicts, roles_wanted
+
+
+def _audit_summary(postargs):
+    # Field names and role lists only: an email or a name is personal data,
+    # and the password fields are never written at all.
+    summary = OrderedDict()
+    for field, value in postargs.items():
+        summary[field] = value if field == "roles" else True
+    return json.dumps(summary, sort_keys=True)
+
+
+def _submit_one(gateway, user, entry, caller):
+    """Apply one user's changes; returns the result dict."""
+    try:
+        content = gateway.get_user(user)
+        # The type is read again here: a page that says "editable" is not trusted.
+        reason = read_only_reason(content.get("type"))
+        if reason:
+            logger.warning("user=%s target=%s refused: %s", caller, user, reason)
+            return {"user": user, "status": "error", "message": reason}
+        postargs, conflicts, roles_wanted = _plan_user_update(content, entry)
+        if conflicts:
+            return {"user": user, "status": "error", "message":
+                    "Changed elsewhere since the page loaded: %s. Reload and try again."
+                    % ", ".join(conflicts)}
+        if roles_wanted is not None and not roles_wanted:
+            return {"user": user, "status": "error", "message":
+                    "A user must keep at least one role."}
+        if not postargs:
+            return {"user": user, "status": "unchanged",
+                    "message": "User already matched the requested state."}
+        try:
+            gateway.update_user(user, postargs)
+        except GatewayError as error:
+            logger.warning("user=%s target=%s update refused: status=%s %s",
+                           caller, user, error.status, error)
+            return {"user": user, "status": "error", "message": str(error)}
+        # An audit trail of who changed which user, in the app's own log. It is
+        # written as soon as the write has gone through, before anything is
+        # checked, so a failed read-back cannot leave a change unrecorded.
+        logger.info("user=%s target=%s updated %s", caller, user, _audit_summary(postargs))
+        if roles_wanted is not None:
+            actual = as_list(gateway.get_user(user).get("roles"))
+            missing = [r for r in roles_wanted if r not in actual]
+            unexpected = [r for r in actual if r not in roles_wanted]
+            if missing or unexpected:
+                logger.warning("user=%s target=%s roles not as written: missing=%s unexpected=%s",
+                               caller, user, ", ".join(missing), ", ".join(unexpected))
+                detail = []
+                if missing:
+                    detail.append("not applied: %s" % ", ".join(missing))
+                if unexpected:
+                    detail.append("not expected: %s" % ", ".join(unexpected))
+                return {"user": user, "status": "error", "message":
+                        "Splunk did not apply the roles as written (%s)." % "; ".join(detail)}
+    except GatewayError as error:
+        logger.warning("user=%s target=%s failed: status=%s %s", caller, user, error.status, error)
+        return {"user": user, "status": "error", "message": str(error)}
+    return {"user": user, "status": "updated", "message": ""}
+
+
+def submit_changes(gateway, raw_changes, user="unknown"):
+    """Apply a validated change list, one write per user.
+
+    Role changes are deltas: each user is re-read just before the write, so a
+    role granted elsewhere since the page loaded is kept. A setting carries the
+    value the page loaded and is refused for that user if it has changed since.
+    splunkd has no transaction across users, so every user is attempted and
+    reported on its own; one refusal does not stop the rest.
+    """
+    known_roles = [e["name"] for e in gateway.list_roles()]
+    plan = parse_changes(raw_changes, known_roles)
+    results = [_submit_one(gateway, target, entry, user) for target, entry in plan.items()]
+    return {
+        "results": results,
+        "updated": sum(1 for r in results if r["status"] == "updated"),
+        "unchanged": sum(1 for r in results if r["status"] == "unchanged"),
+        "failed": sum(1 for r in results if r["status"] == "error"),
+    }
+
+
+def handle_request(method, body, gateway, user="unknown"):
+    """Route one REST call. Returns ``(http_status, json_serialisable_payload)``."""
+    method = (method or "").upper()
+    try:
+        if method == "GET":
+            return 200, read_model(gateway)
+        if method == "POST":
+            return 200, submit_changes(gateway, extract_changes(body), user=user)
+        return 405, error_payload("Method %s is not supported." % method)
+    except EasyAdminError as error:
+        return error.status, error_payload(str(error))
+    except GatewayError as error:
+        return error.status, error_payload(str(error))

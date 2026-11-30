@@ -15,7 +15,7 @@
             }
         ],
         "releaseDate": null,
-        "description": "Admin pages for managing every role and every app's knowledge objects in one place, edited in bulk and applied at once.",
+        "description": "Admin pages for managing every role, every user and every app's knowledge objects in one place, edited in bulk and applied at once.",
         "classification": {
             "intendedAudience": "IT Professionals",
             "categories": [

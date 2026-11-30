@@ -12,6 +12,12 @@ ready = "#easyadmin-roles table.ea-table"
 scope = "#easyadmin-roles"
 settle_ms = 1500
 
+[views.user_management]
+# The grid exists only once the user model has loaded and rendered.
+ready = "#easyadmin-users table.ea-table"
+scope = "#easyadmin-users"
+settle_ms = 1500
+
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
 ready = "#easyadmin-apps .ea-grid"
