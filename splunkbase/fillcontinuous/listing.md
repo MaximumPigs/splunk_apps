@@ -181,7 +181,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `span` | inferred | Bucket width. Fixed-width units only: ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. |
-| `start`, `end` | none | Epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. |
+| `start`, `end` | none | Finite epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. Infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. Can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. Can be lowered, not raised. |
 
