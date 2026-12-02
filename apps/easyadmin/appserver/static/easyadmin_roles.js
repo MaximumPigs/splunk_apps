@@ -98,7 +98,9 @@ require([
         data: null,          // last model from the server
         tabId: null,         // the tab on show
         fieldByTab: {},      // matrix tab id -> the attribute it is showing
-        filterByTab: {},     // tab id -> filter text
+        filterByTab: {},     // matrix tab id -> column filter text
+        roleFilter: '',      // role filter text the grid shows (every tab)
+        roleFilterDraft: '', // what the Filter roles field holds
         extraColumns: {},    // matrix tab id -> names typed in by the user
         matrixPending: newMap(),   // role+field+item -> true (grant) / false (revoke)
         settingsPending: newMap(), // role+field -> {value, previous}
@@ -397,15 +399,25 @@ require([
             }
         }
 
-        var $filter = el('input', 'ea-filter')
-            .attr({ type: 'text', placeholder: tab.type === 'matrix' ? 'Filter columns' : 'Filter roles',
-                'aria-label': 'Filter' })
-            .val(state.filterByTab[tab.id] || '')
+        var $roleFilter = el('input', 'ea-role-filter')
+            .attr({ type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles' })
+            .val(state.roleFilterDraft)
             .on('input', function () {
-                state.filterByTab[tab.id] = $(this).val();
-                renderBody(tab);
+                state.roleFilterDraft = $(this).val();
+                filterSoon();
             });
-        $bar.append($filter);
+        $bar.append($roleFilter);
+
+        if (tab.type === 'matrix') {
+            var $filter = el('input', 'ea-filter ea-column-filter')
+                .attr({ type: 'text', placeholder: 'Filter columns', 'aria-label': 'Filter columns' })
+                .val(state.filterByTab[tab.id] || '')
+                .on('input', function () {
+                    state.filterByTab[tab.id] = $(this).val();
+                    renderBody(tab);
+                });
+            $bar.append($filter);
+        }
 
         if (canEdit && tab.type === 'matrix') {
             var $add = el('input', 'ea-add')
@@ -484,14 +496,24 @@ require([
         });
     }
 
+    // The roles the grid shows: every role whose name contains the role filter.
+    function visibleRoles() {
+        var needle = state.roleFilter.toLowerCase();
+        return $.grep(state.data.roles, function (role) {
+            return !needle || role.name.toLowerCase().indexOf(needle) !== -1;
+        });
+    }
+
     function renderMatrix(tab, $wrap) {
         var columns = visibleColumns(tab);
-        var roles = state.data.roles;
+        var roles = visibleRoles();
         var field = state.fieldByTab[tab.id];
         var canEdit = state.data.can_edit;
 
-        if (!columns.length) {
-            $wrap.append(el('p', 'ea-empty', 'No columns match the filter.'));
+        if (!roles.length || !columns.length) {
+            $wrap.append(el('p', 'ea-empty',
+                !roles.length && !columns.length ? 'No roles or columns match the filters.'
+                    : !roles.length ? 'No roles match the filter.' : 'No columns match the filter.'));
             return;
         }
 
@@ -562,10 +584,7 @@ require([
 
     function renderSettings(tab, $wrap) {
         var canEdit = state.data.can_edit;
-        var needle = (state.filterByTab[tab.id] || '').toLowerCase();
-        var roles = $.grep(state.data.roles, function (role) {
-            return !needle || role.name.toLowerCase().indexOf(needle) !== -1;
-        });
+        var roles = visibleRoles();
         if (!roles.length) {
             $wrap.append(el('p', 'ea-empty', 'No roles match the filter.'));
             return;
@@ -622,7 +641,9 @@ require([
     }
 
     function renderBody(tab) {
-        var $wrap = $root.find('.ea-table-wrap').empty();
+        // The stamp lets a UI test wait for the redraw: the role filter applies
+        // after a pause, so the grid is not observable right after typing.
+        var $wrap = $root.find('.ea-table-wrap').empty().attr('data-role-filter', state.roleFilter);
         if (!state.data.roles.length) {
             $wrap.append(el('p', 'ea-empty', 'No roles are visible to your account.'));
             return;
@@ -647,7 +668,35 @@ require([
             'The \u00d7 beside it discards that change.';
     }
 
+    // The role filter waits for a pause in typing, as the filters on the apps
+    // page do. One filter serves every tab, so the field holds the draft and
+    // state.roleFilter is what the grid shows: a click during the pause acts on
+    // the rows the person can see.
+    var FILTER_DELAY_MS = 250;
+    var filterTimer = null;
+
+    // Let a full render show the field's text, and leave no timer to redraw
+    // the grid a second time.
+    function flushFilters() {
+        if (filterTimer !== null) {
+            clearTimeout(filterTimer);
+            filterTimer = null;
+        }
+        state.roleFilter = state.roleFilterDraft;
+    }
+
+    function filterSoon() {
+        if (filterTimer !== null) { clearTimeout(filterTimer); }
+        filterTimer = setTimeout(function () {
+            filterTimer = null;
+            if (!state.data || state.roleFilter === state.roleFilterDraft) { return; }
+            state.roleFilter = state.roleFilterDraft;
+            renderBody(currentTab());
+        }, FILTER_DELAY_MS);
+    }
+
     function render() {
+        flushFilters();
         applyTheme();
         $root.empty();
         if (!state.data) {
