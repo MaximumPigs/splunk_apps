@@ -548,6 +548,18 @@ require([
         return field.kind === 'list' ? value.join(', ') : value;
     }
 
+    // The x beside a staged free-text change: discards that one change. Names go
+    // in with attr() only. Rendered disabled while a save runs.
+    function discardButton(role, field) {
+        return el('button', 'ea-discard-one', '\u00d7').prop('disabled', state.busy).attr({
+            type: 'button',
+            'data-role': role,
+            'data-field': field.name,
+            'aria-label': 'Discard the unsaved change to ' + field.label + ' for ' + role,
+            title: 'Discard this change'
+        });
+    }
+
     function renderSettings(tab, $wrap) {
         var canEdit = state.data.can_edit;
         var needle = (state.filterByTab[tab.id] || '').toLowerCase();
@@ -588,8 +600,12 @@ require([
                     'data-role': role.name,
                     'data-field': field.name,
                     'data-kind': field.kind,
+                    'data-label': field.label,
                     'aria-label': role.name + ' / ' + field.label
                 }).addClass('ea-setting-input').prop('disabled', !canEdit);
+                var $row = el('div', 'ea-setting-row').append($input);
+                if (pending) { $row.append(discardButton(role.name, field)); }
+                $td.append($row);
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
                 if (loaded.imported !== null && loaded.imported !== undefined &&
@@ -598,7 +614,7 @@ require([
                     $td.append(el('div', 'ea-imported', 'imported: ' + displayValue(field, loaded.imported)));
                 }
                 if (pending) { $td.addClass('ea-changed'); }
-                $tr.append($td.prepend($input));
+                $tr.append($td);
             });
             $body.append($tr);
         });
@@ -627,7 +643,8 @@ require([
         var hasList = $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. ' + (hasList ? 'Lists are comma-separated. ' : '') +
-            (tab.note ? tab.note + ' ' : '') + 'An outlined cell is an unsaved change.';
+            (tab.note ? tab.note + ' ' : '') + 'An outlined cell is an unsaved change. ' +
+            'The \u00d7 beside it discards that change.';
     }
 
     function render() {
@@ -691,8 +708,35 @@ require([
         } else {
             state.settingsPending[cellKey] = { value: value, previous: loaded };
         }
-        $(this).closest('td').toggleClass('ea-changed', !same);
+        var $cell = $(this).closest('td');
+        $cell.toggleClass('ea-changed', !same);
+        // Add the x only if there is none: a recreated button would swallow the
+        // click that caused this blur (change fires on mousedown, click on mouseup).
+        var $row = $cell.find('.ea-setting-row');
+        var $button = $row.find('.ea-discard-one');
+        if (same) {
+            $button.remove();
+        } else if (!$button.length) {
+            $row.append(discardButton(role, { name: fieldName, label: this.getAttribute('data-label') }));
+        }
         refreshTabCounts();
+    });
+
+    // The x beside a staged setting. Updated in place, not with render(), so the
+    // grid keeps its scroll position; focus goes back to the input.
+    $root.on('click', '.ea-setting-cell .ea-discard-one', function () {
+        if (state.busy) { return; }
+        var role = this.getAttribute('data-role');
+        var fieldName = this.getAttribute('data-field');
+        var $cell = $(this).closest('td');
+        var $input = $cell.find('.ea-setting-input');
+        var loaded = settingValue(role, fieldName);
+        delete state.settingsPending[key(role, fieldName)];
+        $input.val($input.attr('data-kind') === 'list' ? loaded.join(', ') : loaded);
+        $cell.removeClass('ea-changed');
+        $(this).remove();
+        refreshTabCounts();
+        $input.trigger('focus');
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

@@ -68,6 +68,7 @@ APPS_CONTRAST_PAIRS = [
 SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
+    ("easyadmin_users.css", "#easyadmin-users", CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 

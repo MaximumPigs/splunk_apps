@@ -1,0 +1,745 @@
+/*
+ * Easy Admin - user management page.
+ *
+ * Renders the user model returned by the app's REST endpoint as two tabs:
+ *
+ *   Roles     a grid of checkboxes, users down the side and roles across
+ *   Settings  one row per user: full name, email, time zone, default app, and
+ *             two actions (unlock a locked-out account, require a new password
+ *             at the next sign-in)
+ *
+ * It tracks every cell the user has changed, on both tabs, and submits all of
+ * them in one request.
+ *
+ * Rendering only: what a change means, validation and the writes themselves
+ * live server-side in bin/easyadmin_users_core.py, where they are unit tested.
+ * The page never handles a password: nothing here can set one.
+ *
+ * Every name and value shown here comes from the server and is inserted with
+ * text(), val() or attr(), never as HTML, so a user name or real name with
+ * markup in it cannot inject script into an administrator's session.
+ *
+ * Plain ES5 on purpose: no build step, and it runs as shipped.
+ */
+require([
+    'jquery',
+    'splunk.util',
+    'splunkjs/mvc/simplexml/ready!'
+], function ($, splunkUtil) {
+    'use strict';
+
+    // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
+    var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/users');
+    // Joins user, field and item into one key. NUL cannot occur in any of them.
+    var SEP = '\u0000';
+    var FILTER_DELAY_MS = 250;
+    var TABS = [{ id: 'roles', label: 'Roles' }, { id: 'settings', label: 'Settings' }];
+
+    var $root = $('#easyadmin-users');
+
+    // ---------------------------------------------------------------- theme
+    //
+    // The page follows the user's theme preference. Classic dashboards do
+    // not pick it up on their own, so the page reloads with ?theme= when
+    // Splunk drew the other theme (matchSplunkTheme). The panel's palette
+    // then matches whatever Splunk drew, by measuring the background behind
+    // it rather than depending on how a given Splunk version marks its dark
+    // theme in the DOM.
+
+    // Relative luminance of an "rgb(...)"/"rgba(...)" colour, or null when it
+    // is transparent or unreadable.
+    function luminance(css) {
+        var parts = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/.exec(css || '');
+        if (!parts) { return null; }
+        if (parts[4] !== undefined && parseFloat(parts[4]) === 0) { return null; }
+        var channel = function (value) {
+            var c = parseFloat(value) / 255;
+            return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * channel(parts[1]) + 0.7152 * channel(parts[2]) + 0.0722 * channel(parts[3]);
+    }
+
+    // True when the first opaque background behind the panel is dark.
+    function splunkIsDark() {
+        var node = $root[0] && $root[0].parentNode;
+        while (node && node.nodeType === 1) {
+            var lum = luminance(window.getComputedStyle(node).backgroundColor);
+            if (lum !== null) { return lum < 0.2; }
+            node = node.parentNode;
+        }
+        return false;
+    }
+
+    // Value of a query-string parameter in the page URL, or null.
+    function urlParam(name) {
+        var match = new RegExp('[?&]' + name + '=([^&#]*)').exec(window.location.search);
+        return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : null;
+    }
+
+    // Classic dashboards take their theme from the dashboard itself or the
+    // ?theme= URL parameter, not from the user's theme preference. When the
+    // preference (from the app's endpoint) is light or dark and Splunk drew
+    // the other one, reload once with ?theme=<preference>. Returns true when
+    // a reload is under way.
+    //
+    // Loop guard: if the URL already asks for the preferred theme, never
+    // reload again, even if the page still looks wrong.
+    function matchSplunkTheme(preference) {
+        if (preference !== 'light' && preference !== 'dark') { return false; }
+        if (urlParam('theme') === preference) { return false; }
+        if (splunkIsDark() === (preference === 'dark')) { return false; }
+        var search = window.location.search.replace(/([?&])theme=[^&#]*&?/, '$1').replace(/[?&]$/, '');
+        search += (search ? '&' : '?') + 'theme=' + encodeURIComponent(preference);
+        window.location.replace(window.location.pathname + search + window.location.hash);
+        return true;
+    }
+
+    function applyTheme() {
+        $root.toggleClass('ea-dark', splunkIsDark());
+    }
+
+    var state = {
+        data: null,            // last model from the server
+        byName: newMap(),      // user name -> its row in data.users
+        tabId: 'roles',
+        filter: '',            // applied filter text
+        rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
+        settingPending: newMap(), // user+field -> {value, previous}
+        actionPending: newMap(),  // user+action -> true
+        explicit: newMap(),    // user+roles+role -> true for roles the user holds
+        busy: false,
+        message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
+    };
+    var filterTimer = null;
+
+    // A prototype-less object, so a user called "constructor" is just a key.
+    function newMap() {
+        return Object.create(null);
+    }
+
+    function key() {
+        return Array.prototype.join.call(arguments, SEP);
+    }
+
+    function size(map) {
+        var count = 0;
+        var name;
+        for (name in map) { count += 1; }
+        return count;
+    }
+
+    function pendingCount() {
+        return size(state.rolePending) + size(state.settingPending) + size(state.actionPending);
+    }
+
+    function el(tag, className, text) {
+        var $node = $(document.createElement(tag));
+        if (className) { $node.addClass(className); }
+        if (text !== undefined && text !== null) { $node.text(text); }
+        return $node;
+    }
+
+    function errorText(xhr) {
+        var body = xhr && xhr.responseJSON;
+        if (body && body.messages && body.messages.length && body.messages[0].text) {
+            return body.messages[0].text;
+        }
+        if (xhr && xhr.status === 404) {
+            return 'The Easy Admin endpoint was not found. Splunk must be restarted once after ' +
+                'the app is installed or upgraded before the endpoint is registered.';
+        }
+        if (xhr && xhr.status) {
+            return 'Request failed with HTTP ' + xhr.status + '.';
+        }
+        return 'Could not reach Splunk.';
+    }
+
+    // ---------------------------------------------------------------- data
+
+    function indexUsers(data) {
+        state.byName = newMap();
+        state.explicit = newMap();
+        $.each(data.users, function (i, user) {
+            state.byName[user.name] = user;
+            $.each(user.roles, function (j, role) {
+                state.explicit[key(user.name, 'roles', role)] = true;
+            });
+        });
+    }
+
+    function loadedSetting(user, field) {
+        var row = state.byName[user];
+        return row ? row[field] : null;
+    }
+
+    // Drops staged changes the reloaded state already satisfies (someone else
+    // made them, or the save applied them), and those for users who are gone.
+    function pruneSatisfied() {
+        var dropped = [];
+        var name;
+        var parts;
+        var row;
+        for (name in state.rolePending) {
+            parts = name.split(SEP);
+            if (!state.byName[parts[0]] ||
+                    state.rolePending[name] === (state.explicit[name] === true)) {
+                delete state.rolePending[name];
+            }
+        }
+        for (name in state.settingPending) {
+            parts = name.split(SEP);
+            row = state.byName[parts[0]];
+            if (!row || row[parts[1]] === state.settingPending[name].value) {
+                delete state.settingPending[name];
+            } else if (row[parts[1]] !== state.settingPending[name].previous) {
+                // Changed elsewhere since it was staged: a save would be refused
+                // again, so drop it and say so instead of leaving it stuck.
+                dropped.push(parts[0] + ' / ' + parts[1]);
+                delete state.settingPending[name];
+            }
+        }
+        for (name in state.actionPending) {
+            parts = name.split(SEP);
+            row = state.byName[parts[0]];
+            if (!row || (parts[1] === 'unlock' && !row.locked_out)) {
+                delete state.actionPending[name];
+            }
+        }
+        if (dropped.length) {
+            var line = 'These settings changed in Splunk since you staged them, so your edit was ' +
+                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.';
+            if (state.message) {
+                state.message.lines.push(line);
+            } else {
+                state.message = { kind: 'info', lines: [line] };
+            }
+        }
+    }
+
+    function load() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false
+        }).done(function (data) {
+            if (matchSplunkTheme(data.theme)) {
+                return;  // reloading in the right theme; nothing to render
+            }
+            state.data = data;
+            indexUsers(data);
+            pruneSatisfied();
+        }).fail(function (xhr) {
+            state.message = { kind: 'error', lines: [errorText(xhr)] };
+        }).always(function () {
+            state.busy = false;
+            render();
+        });
+    }
+
+    function collectChanges() {
+        var changes = [];
+        var name;
+        var parts;
+        for (name in state.rolePending) {
+            parts = name.split(SEP);
+            changes.push({ user: parts[0], field: 'roles', item: parts[2],
+                grant: state.rolePending[name] });
+        }
+        for (name in state.settingPending) {
+            parts = name.split(SEP);
+            changes.push({ user: parts[0], field: parts[1],
+                value: state.settingPending[name].value,
+                previous: state.settingPending[name].previous });
+        }
+        for (name in state.actionPending) {
+            parts = name.split(SEP);
+            changes.push({ user: parts[0], action: parts[1] });
+        }
+        return changes;
+    }
+
+    // True when a staged change alters the roles of the signed-in user's own row.
+    function changesOwnRoles(changes) {
+        var own = state.data.user_name;
+        var found = false;
+        $.each(changes, function (i, change) {
+            if (own && change.user === own && change.field === 'roles') { found = true; }
+        });
+        return found;
+    }
+
+    function snapshotPending() {
+        var list = [];
+        $.each([state.rolePending, state.settingPending, state.actionPending], function (i, map) {
+            var name;
+            for (name in map) {
+                list.push({ map: map, name: name, value: JSON.stringify(map[name]) });
+            }
+        });
+        return list;
+    }
+
+    function save() {
+        var changes = collectChanges();
+        if (!changes.length) { return; }
+
+        var users = newMap();
+        $.each(changes, function (i, change) { users[change.user] = true; });
+
+        // Role edits take effect at once, so make the size of the submit
+        // explicit first. Changing your own roles can remove your own access
+        // to this page and to Splunk administration, so say so; it is allowed.
+        var prompt = 'Apply ' + changes.length + ' change(s) to ' + size(users) + ' user(s)?';
+        if (changesOwnRoles(changes)) {
+            prompt += '\n\nThis changes the roles of your own account (' + state.data.user_name +
+                '). Removing roles can lock you out of this page and of Splunk administration.';
+        }
+        if (!window.confirm(prompt)) {
+            return;
+        }
+
+        // What this request carries. Edits made while it is in flight are not
+        // in it, so only these are cleared when it succeeds.
+        var submitted = snapshotPending();
+        state.busy = true;
+        state.message = null;
+        render();
+        $.ajax({
+            url: ENDPOINT + '?output_mode=json',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify({ changes: changes }),
+            dataType: 'json',
+            // Splunk Web rejects a state-changing request without its CSRF token.
+            headers: {
+                'X-Splunk-Form-Key': splunkUtil.getFormKey(),
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        }).done(function (body) {
+            var failed = newMap();
+            var lines = [];
+            $.each(body.results || [], function (i, result) {
+                if (result.status === 'error') {
+                    failed[result.user] = true;
+                    lines.push(result.user + ': ' + result.message);
+                }
+            });
+            // Keep the edits of users that failed, so they can be retried or
+            // corrected; everything else has been applied.
+            $.each(submitted, function (i, entry) {
+                if (!failed[entry.name.split(SEP)[0]] && JSON.stringify(entry.map[entry.name]) === entry.value) {
+                    delete entry.map[entry.name];
+                }
+            });
+            if (body.failed) {
+                lines.unshift('Updated ' + body.updated + ' user(s); ' + body.failed +
+                    ' could not be updated and still show as unsaved:');
+                state.message = { kind: 'error', lines: lines };
+            } else {
+                var done = 'Updated ' + body.updated + ' user(s).';
+                if (body.unchanged) {
+                    done += ' ' + body.unchanged + ' already matched what you asked for.';
+                }
+                state.message = { kind: 'success', lines: [done] };
+            }
+            load();
+        }).fail(function (xhr) {
+            state.busy = false;
+            state.message = { kind: 'error', lines: ['Nothing was saved. ' + errorText(xhr)] };
+            render();
+        });
+    }
+
+    // -------------------------------------------------------------- render
+
+    function updateSaveButtons() {
+        var count = pendingCount();
+        $root.find('.ea-save').prop('disabled', state.busy || !count)
+            .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
+        $root.find('.ea-discard').prop('disabled', state.busy || !count);
+    }
+
+    function tabCount(tabId) {
+        if (tabId === 'roles') { return size(state.rolePending); }
+        return size(state.settingPending) + size(state.actionPending);
+    }
+
+    function renderTabs() {
+        var $tabs = el('div', 'ea-tabs').attr('role', 'tablist');
+        $.each(TABS, function (i, tab) {
+            var count = tabCount(tab.id);
+            var $tab = el('button', 'ea-tab', tab.label).attr({
+                type: 'button', role: 'tab', 'aria-selected': tab.id === state.tabId ? 'true' : 'false'
+            }).toggleClass('ea-tab-active', tab.id === state.tabId).on('click', function () {
+                state.tabId = tab.id;
+                render();
+            });
+            if (count) { $tab.append(el('span', 'ea-tab-count', String(count))); }
+            $tabs.append($tab);
+        });
+        return $tabs;
+    }
+
+    function renderToolbar() {
+        var $bar = el('div', 'ea-toolbar');
+        var canEdit = state.data.can_edit;
+
+        var $filter = el('input', 'ea-filter')
+            .attr({ type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users' })
+            .val(state.filter);
+        // A site can have hundreds of users: wait for a pause in typing, and
+        // redraw only the grid, not the toolbar the person is typing in.
+        $filter.on('input', function () {
+            var text = $(this).val();
+            if (filterTimer) { window.clearTimeout(filterTimer); }
+            filterTimer = window.setTimeout(function () {
+                filterTimer = null;
+                state.filter = text;
+                renderBody();
+            }, FILTER_DELAY_MS);
+        });
+        $bar.append($filter);
+
+        var $actions = el('span', 'ea-actions');
+        $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
+            state.message = null;
+            load();
+        }));
+        if (canEdit) {
+            $actions.append(el('button', 'btn ea-discard', 'Discard changes').on('click', function () {
+                state.rolePending = newMap();
+                state.settingPending = newMap();
+                state.actionPending = newMap();
+                state.message = null;
+                render();
+            }));
+            $actions.append(el('button', 'btn btn-primary ea-save', 'Save changes').on('click', save));
+        }
+        $bar.append($actions);
+        return $bar;
+    }
+
+    function renderMessage() {
+        // role=status and role=alert make a screen reader announce the outcome of
+        // a save, an error, and the read-only notice.
+        var $box = el('div', 'ea-messages').attr({ role: 'status', 'aria-live': 'polite' });
+        if (state.busy) {
+            $box.append(el('div', 'ea-message ea-info', 'Working...'));
+        }
+        if (state.message) {
+            var $message = el('div', 'ea-message ea-' + state.message.kind);
+            if (state.message.kind === 'error') { $message.attr('role', 'alert'); }
+            $.each(state.message.lines, function (i, line) {
+                $message.append(el('div', null, line));
+            });
+            $box.append($message);
+        }
+        if (state.data && !state.data.can_edit) {
+            $box.append(el('div', 'ea-message ea-info',
+                'Read-only: your account does not hold the edit_user capability.'));
+        }
+        return $box;
+    }
+
+    function visibleUsers() {
+        var needle = state.filter.toLowerCase();
+        if (!needle) { return state.data.users; }
+        return $.grep(state.data.users, function (user) {
+            return user.name.toLowerCase().indexOf(needle) !== -1 ||
+                user.realname.toLowerCase().indexOf(needle) !== -1;
+        });
+    }
+
+    // The first column: the user's name, a "you" mark on the signed-in
+    // account, and for an account that cannot be edited here, why.
+    function userHeader(user) {
+        var $name = el('th', 'ea-role ea-user').attr('scope', 'row');
+        $name.append(el('span', 'ea-user-name', user.name));
+        if (user.name === state.data.user_name) {
+            $name.append(el('span', 'ea-badge ea-you', 'you'));
+        }
+        if (!user.editable) {
+            $name.append(el('span', 'ea-badge ea-readonly', 'read-only'));
+            $name.append(el('div', 'ea-reason', user.reason));
+        }
+        if (user.realname) {
+            $name.attr('title', user.name + ' (' + user.realname + ')');
+        }
+        return $name;
+    }
+
+    function roleChecked(userName, role) {
+        var cellKey = key(userName, 'roles', role);
+        return cellKey in state.rolePending ? state.rolePending[cellKey] : state.explicit[cellKey] === true;
+    }
+
+    // A user must keep one role (splunkd refuses none), so the last ticked
+    // box is disabled. Recomputed for one row whenever one of its boxes moves.
+    function guardRow($tr, user) {
+        var canEdit = state.data.can_edit && user.editable;
+        var ticked = $tr.find('input[type="checkbox"]:checked').length;
+        $tr.find('input[type="checkbox"]').each(function () {
+            var last = this.checked && ticked === 1;
+            $(this).prop('disabled', !canEdit || last);
+            if (canEdit && last) {
+                $(this).attr('title', 'A user must keep at least one role.');
+            } else {
+                $(this).removeAttr('title');
+            }
+        });
+    }
+
+    function renderRoles($wrap, users) {
+        var roles = state.data.roles;
+        var $table = el('table', 'ea-table');
+        var $head = el('tr');
+        $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
+        $.each(roles, function (i, role) {
+            var $th = el('th', 'ea-column').attr('scope', 'col');
+            $th.append(el('span', 'ea-column-label').append(el('span', 'ea-column-name', role.name)));
+            var title = role.name;
+            if (role.imported_roles.length) { title += ' inherits from: ' + role.imported_roles.join(', '); }
+            $head.append($th.attr('title', title));
+        });
+        $table.append(el('thead').append($head));
+
+        // Built detached and attached once: a large grid is tens of thousands
+        // of cells, and appending them live reflows on every row.
+        var $body = el('tbody');
+        $.each(users, function (j, user) {
+            var $tr = el('tr').append(userHeader(user));
+            $.each(roles, function (i, role) {
+                var cellKey = key(user.name, 'roles', role.name);
+                var reason = user.inherited[role.name];
+                var $td = el('td', 'ea-cell');
+                var $box = el('input').attr({
+                    type: 'checkbox',
+                    'data-user': user.name,
+                    'data-item': role.name,
+                    'aria-label': user.name + ' / ' + role.name
+                }).prop('checked', roleChecked(user.name, role.name));
+                if (reason) { $td.addClass('ea-effective').attr('title', reason); }
+                if (cellKey in state.rolePending) { $td.addClass('ea-changed'); }
+                $tr.append($td.append($box));
+            });
+            guardRow($tr, user);
+            $body.append($tr);
+        });
+        $wrap.append($table.append($body));
+    }
+
+    function settingValue(user, field) {
+        var cellKey = key(user.name, field);
+        return cellKey in state.settingPending ? state.settingPending[cellKey].value : user[field];
+    }
+
+    function appSelect(user, canEdit) {
+        var current = settingValue(user, 'defaultApp');
+        var inherited = '(role default: ' + (user.defaultAppEffective || 'none') + ')';
+        var $select = el('select', 'ea-setting-input').attr({
+            'data-user': user.name, 'data-field': 'defaultApp',
+            'aria-label': user.name + ' / Default app'
+        });
+        $select.append(el('option', null, inherited).attr('value', ''));
+        var seen = newMap();
+        var names = state.data.apps.slice();
+        // An app the list does not hold (hidden from this account) still has to show.
+        if (current && $.inArray(current, names) === -1) { names.push(current); }
+        $.each(names, function (i, name) {
+            if (seen[name]) { return; }
+            seen[name] = true;
+            $select.append(el('option', null, name).attr('value', name));
+        });
+        return $select.val(current).prop('disabled', !canEdit);
+    }
+
+    function textInput(user, field, label, canEdit, placeholder) {
+        var $input = el('input', 'ea-setting-input').attr({
+            type: 'text', spellcheck: 'false',
+            'data-user': user.name, 'data-field': field,
+            'aria-label': user.name + ' / ' + label
+        }).val(settingValue(user, field)).prop('disabled', !canEdit);
+        if (placeholder) { $input.attr('placeholder', placeholder); }
+        return $input;
+    }
+
+    function actionBox(user, action, label, canEdit) {
+        var $label = el('label', 'ea-action-label');
+        $label.append(el('input', 'ea-action').attr({
+            type: 'checkbox', 'data-user': user.name, 'data-action': action
+        }).prop('checked', key(user.name, action) in state.actionPending).prop('disabled', !canEdit));
+        return $label.append(el('span', null, label));
+    }
+
+    function renderSettings($wrap, users) {
+        var $table = el('table', 'ea-table ea-settings');
+        var $head = el('tr');
+        $head.append(el('th', 'ea-corner', 'User'));
+        $.each(state.data.fields, function (i, field) {
+            var $th = el('th', 'ea-setting');
+            $th.append(el('div', null, field.label));
+            $th.append(el('div', 'ea-attr', field.name));
+            $head.append($th);
+        });
+        $head.append(el('th', 'ea-setting', 'Locked out'));
+        $head.append(el('th', 'ea-setting', 'Next sign-in'));
+        $table.append(el('thead').append($head));
+
+        var $body = el('tbody');
+        $.each(users, function (j, user) {
+            var canEdit = state.data.can_edit && user.editable;
+            var $tr = el('tr').append(userHeader(user));
+            $.each(state.data.fields, function (i, field) {
+                var $td = el('td', 'ea-cell ea-setting-cell');
+                if (field.name === 'defaultApp') {
+                    $td.append(appSelect(user, canEdit));
+                } else {
+                    $td.append(textInput(user, field.name, field.label, canEdit,
+                        field.name === 'tz' ? 'e.g. Europe/London' : null));
+                }
+                if (key(user.name, field.name) in state.settingPending) { $td.addClass('ea-changed'); }
+                $tr.append($td);
+            });
+            var $locked = el('td', 'ea-cell ea-setting-cell');
+            // Splunk can only be told to unlock: locking an account does nothing.
+            if (user.locked_out) {
+                $locked.append(el('div', 'ea-locked', 'Locked out'));
+                $locked.append(actionBox(user, 'unlock', 'Unlock', canEdit));
+                if (key(user.name, 'unlock') in state.actionPending) { $locked.addClass('ea-changed'); }
+            } else {
+                $locked.append(el('span', 'ea-none', 'No'));
+            }
+            $tr.append($locked);
+            var $force = el('td', 'ea-cell ea-setting-cell');
+            $force.append(actionBox(user, 'force_password_change', 'Require a new password', canEdit));
+            if (key(user.name, 'force_password_change') in state.actionPending) {
+                $force.addClass('ea-changed');
+            }
+            $tr.append($force);
+            $body.append($tr);
+        });
+        $wrap.append($table.append($body));
+    }
+
+    // Redraws the grid only. Stamps the filter it was drawn with so a test
+    // (or anything watching) can tell the debounced redraw has happened.
+    function renderBody() {
+        var $wrap = $root.find('.ea-table-wrap').empty();
+        $wrap.attr('data-filter', state.filter);
+        if (!state.data.users.length) {
+            $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
+            return;
+        }
+        var users = visibleUsers();
+        if (!users.length) {
+            $wrap.append(el('p', 'ea-empty', 'No users match "' + state.filter + '".'));
+            return;
+        }
+        if (state.tabId === 'roles') {
+            renderRoles($wrap, users);
+        } else {
+            renderSettings($wrap, users);
+        }
+    }
+
+    function legend() {
+        if (state.tabId === 'roles') {
+            return 'A tick means the user holds the role directly. A shaded cell is already ' +
+                'effective through another of the user\'s roles (hover for the reason). ' +
+                'An outlined cell is an unsaved change. A user Splunk does not report as a ' +
+                'native Splunk user is read-only, with the reason shown.';
+        }
+        return 'Each field is the value set on the user itself. An empty default app means the ' +
+            'user takes the default of their roles. An outlined cell is an unsaved change. ' +
+            'Splunk does not report whether a new password has been required, so that box ' +
+            'stays empty after a save.';
+    }
+
+    function render() {
+        applyTheme();
+        $root.empty();
+        if (!state.data) {
+            $root.append(renderMessage());
+            if (!state.busy && !state.message) {
+                $root.append(el('p', null, 'Loading users...'));
+            }
+            if (!state.busy && state.message) {
+                // The first load failed: there is no toolbar yet, so offer a retry here.
+                $root.append(el('button', 'btn ea-retry', 'Try again').attr('type', 'button').on('click', function () {
+                    state.message = null;
+                    load();
+                }));
+            }
+            return;
+        }
+        $root.append(renderTabs());
+        $root.append(renderToolbar());
+        $root.append(renderMessage());
+        $root.append(el('p', 'ea-legend', legend()));
+        $root.append(el('div', 'ea-table-wrap'));
+        renderBody();
+        updateSaveButtons();
+    }
+
+    function refreshTabCounts() {
+        $root.find('.ea-tabs').replaceWith(renderTabs());
+        updateSaveButtons();
+    }
+
+    // One delegated handler for every checkbox in the grid, rather than one per cell.
+    $root.on('change', '.ea-cell input[data-item]', function () {
+        var userName = this.getAttribute('data-user');
+        var cellKey = key(userName, 'roles', this.getAttribute('data-item'));
+        var explicit = state.explicit[cellKey] === true;
+        if (this.checked === explicit) {
+            delete state.rolePending[cellKey];   // flipped back: no longer a change
+        } else {
+            state.rolePending[cellKey] = this.checked;
+        }
+        $(this).closest('td').toggleClass('ea-changed', cellKey in state.rolePending);
+        guardRow($(this).closest('tr'), state.byName[userName]);
+        refreshTabCounts();
+    });
+
+    // And one for every settings field. "change" fires once editing is done,
+    // not on each keystroke.
+    $root.on('change', '.ea-setting-input', function () {
+        var userName = this.getAttribute('data-user');
+        var field = this.getAttribute('data-field');
+        var cellKey = key(userName, field);
+        var loaded = loadedSetting(userName, field);
+        var value = $.trim($(this).val());
+        if (value === loaded) {
+            delete state.settingPending[cellKey];
+        } else {
+            state.settingPending[cellKey] = { value: value, previous: loaded };
+        }
+        $(this).closest('td').toggleClass('ea-changed', cellKey in state.settingPending);
+        refreshTabCounts();
+    });
+
+    $root.on('change', 'input.ea-action', function () {
+        var cellKey = key(this.getAttribute('data-user'), this.getAttribute('data-action'));
+        if (this.checked) {
+            state.actionPending[cellKey] = true;
+        } else {
+            delete state.actionPending[cellKey];
+        }
+        $(this).closest('td').toggleClass('ea-changed', this.checked);
+        refreshTabCounts();
+    });
+
+    // Leaving with unsaved changes silently discards them; let the browser ask.
+    $(window).on('beforeunload', function () {
+        if (pendingCount()) {
+            return 'There are unsaved user changes.';
+        }
+        return undefined;
+    });
+
+    load();
+});

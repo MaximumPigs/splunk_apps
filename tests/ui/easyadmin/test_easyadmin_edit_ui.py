@@ -220,6 +220,88 @@ def test_text_and_list_settings_save(roles_page, role, sandbox_client):
     assert _as_set(content["srchFederatedProvidersAllowed"]) == {"splktest_a", "splktest_b"}
 
 
+def _discard(page, role, field):
+    """The per-field discard button inside a settings cell (never found by its text)."""
+    return _cell(_setting(page, role, field)).locator(".ea-discard-one")
+
+
+def _is_focused(locator):
+    return locator.evaluate("n => n === document.activeElement")
+
+
+def test_each_staged_setting_has_its_own_discard_button(roles_page, role, sandbox_client, shot):
+    """A staged free-text change has an x that drops that change alone."""
+    page = roles_page
+    _box(page, role, "_internal").check()
+    _open_tab(page, "Resources")
+    assert page.locator(ROOT + " .ea-discard-one").count() == 0
+
+    quota = _setting(page, role, "srchJobsQuota")
+    window = _setting(page, role, "srchTimeWin")
+    quota_before = quota.input_value()
+    window_before = window.input_value()
+    quota.fill("7")
+    quota.press("Tab")
+    window.fill("1234")
+    window.press("Tab")
+    assert _discard(page, role, "srchJobsQuota").count() == 1
+    assert _discard(page, role, "srchTimeWin").count() == 1
+    assert _discard(page, role, "srchJobsQuota").get_attribute("aria-label") == (
+        "Discard the unsaved change to Standard user search limit for " + role)
+    # A cell nobody changed has no button.
+    assert _discard(page, role, "srchDiskQuota").count() == 0
+    shot(page, "edit-setting-discard")
+
+    _discard(page, role, "srchJobsQuota").click()
+    assert quota.input_value() == quota_before
+    assert "ea-changed" not in _classes(_cell(quota))
+    assert _discard(page, role, "srchJobsQuota").count() == 0
+    assert _is_focused(quota)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    assert page.locator(ROOT + " .ea-tab-active .ea-tab-count").inner_text() == "1"
+    assert "ea-changed" in _classes(_cell(window))
+    assert _discard(page, role, "srchTimeWin").count() == 1
+
+    assert _save(page) == "Apply 2 change(s) to 1 role(s)?"
+    content = _role(sandbox_client, role)
+    assert str(content["srchTimeWin"]) == "1234"
+    assert str(content["srchJobsQuota"]) == quota_before
+    assert "_internal" in _as_set(content["srchIndexesAllowed"])
+
+
+def test_typing_more_then_discarding_drops_the_staged_change(roles_page, role):
+    """Clicking the x while still typing blurs the input first; the click must still land."""
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    search_filter = _setting(page, role, "srchFilter")
+    before = search_filter.input_value()
+    search_filter.fill("sourcetype=splktest_one")
+    search_filter.press("Tab")
+    assert _discard(page, role, "srchFilter").count() == 1
+
+    search_filter.fill("sourcetype=splktest_two")   # no Tab: still editing
+    _discard(page, role, "srchFilter").click()
+    assert search_filter.input_value() == before
+    assert "ea-changed" not in _classes(_cell(search_filter))
+    assert _discard(page, role, "srchFilter").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+
+
+def test_discarding_a_list_setting_puts_back_the_list(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Providers")
+    providers = _setting(page, role, "srchFederatedProvidersAllowed")
+    before = providers.input_value()
+    providers.fill("splktest_a, splktest_b")
+    providers.press("Tab")
+    assert _discard(page, role, "srchFederatedProvidersAllowed").count() == 1
+
+    _discard(page, role, "srchFederatedProvidersAllowed").click()
+    assert providers.input_value() == before
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
 def test_add_a_column_by_name(roles_page, role, sandbox_client):
     """A typed name becomes an 'added here' column that can be ticked and saved."""
     page = roles_page

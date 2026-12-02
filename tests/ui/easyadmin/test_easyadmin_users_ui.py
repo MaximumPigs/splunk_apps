@@ -1,0 +1,445 @@
+"""UI tests for easyadmin's user management page, in a real browser.
+
+The live tests prove the endpoint and the handler's writes; these prove what
+only a browser shows: the grid and table render, staged changes are outlined
+and counted, the save confirmation says what it will do (and warns about the
+signed-in user's own roles), and a save lands in splunkd.
+
+Every change lands on users and roles created through ``sandbox`` (named
+``splktest_*``), which are deleted after each test; never on the owner's
+account. The own-account test signs in as a throwaway user that holds the
+``admin`` role, so the page's own-roles warning is seen without any risk to
+the owner. Rows are found by their name cell with ``:text-is()`` or by the
+app's own data attributes, never by a substring of the row's text (sandbox
+names share prefixes).
+"""
+
+import json
+
+import pytest
+
+from splk import ui as splk_ui
+from splk.rest import SplunkError
+
+APP = "easyadmin"
+VIEW = "user_management"
+ROOT = "#easyadmin-users"
+# The grid exists only once the model has loaded and rendered.
+READY = ROOT + " table.ea-table"
+ENDPOINT = "/splunkd/__raw/services/easyadmin/users?output_mode=json"
+
+
+# ------------------------------------------------------------------ helpers
+
+def _box(page, user, role):
+    """The role checkbox for one user (the app's own data attributes)."""
+    return page.locator('%s input[data-user="%s"][data-item="%s"]' % (ROOT, user, role))
+
+
+def _input(page, user, field):
+    return page.locator('%s .ea-setting-input[data-user="%s"][data-field="%s"]' % (ROOT, user, field))
+
+
+def _action(page, user, action):
+    return page.locator('%s input.ea-action[data-user="%s"][data-action="%s"]' % (ROOT, user, action))
+
+
+def _name_cell(page, user):
+    return page.locator('%s th.ea-user .ea-user-name:text-is("%s")' % (ROOT, user))
+
+
+def _cell(locator):
+    """The table cell around an input, which carries ea-changed / ea-effective."""
+    return locator.locator("xpath=ancestor::td[1]")
+
+
+def _classes(locator):
+    return (locator.get_attribute("class") or "").split()
+
+
+def _open_tab(page, label):
+    page.locator(ROOT + " .ea-tab:text-is('%s')" % label).click()
+    page.wait_for_selector(READY)
+
+
+def _save(page, accept=True):
+    """Click Save; answer the confirmation. Returns the confirmation's text."""
+    seen = {}
+
+    def answer(dialog):
+        seen["message"] = dialog.message
+        if accept:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+    page.once("dialog", answer)
+    page.locator(ROOT + " .ea-save").click()
+    if accept:
+        page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+        # The message shows while the old model is still drawn; wait for the
+        # reload ("Working...") to finish so the new model is what is on show.
+        page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+        page.wait_for_selector(READY)
+    return seen.get("message")
+
+
+def _content(splunk, user):
+    return splunk.request("GET", "/services/authentication/users/%s" % user)["entry"][0]["content"]
+
+
+def _roles(splunk, user):
+    value = _content(splunk, user).get("roles")
+    return set(value) if isinstance(value, list) else {value} if value else set()
+
+
+@pytest.fixture
+def splunk(sandbox):
+    """The admin REST client the sandbox uses: what was really written, read from splunkd."""
+    return sandbox.client
+
+
+@pytest.fixture
+def role(sandbox):
+    return sandbox.create_role(label="easyadmin_uui", imported_roles="user")
+
+
+@pytest.fixture
+def user(sandbox):
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uui")
+    return name
+
+
+@pytest.fixture
+def users_page(open_view, user, role):
+    # Both exist before the page loads, or the grid would not have the role's column.
+    return open_view(APP, VIEW, ready=READY)
+
+
+def _theme_preference(web, page):
+    return page.evaluate(
+        """async (url) => {
+            const response = await fetch(url, {credentials: "same-origin",
+                                               headers: {"X-Requested-With": "XMLHttpRequest"}});
+            if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
+            return (await response.json()).theme;
+        }""",
+        web.url(ENDPOINT),
+    )
+
+
+# ---------------------------------------------------------------- rendering
+
+def test_user_grid_renders(open_view, shot, page_log, user, role):
+    """The page loads the user model and draws one row per user and one column per role."""
+    page = open_view(APP, VIEW, ready=READY)
+    shot(page, "user_management")
+    assert _name_cell(page, user).count() == 1
+    assert _box(page, user, "user").is_checked()
+    assert not _box(page, user, role).is_checked()
+    labels = [t.strip() for t in page.locator(ROOT + " .ea-tab").all_inner_texts()]
+    assert labels == ["Roles", "Settings"]
+    assert page_log(page).page_errors == []
+
+
+def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_page, user, shot):
+    page = users_page
+    _open_tab(page, "Settings")
+    shot(page, "user_management-settings")
+    heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
+    assert heads == ["User", "Full name", "Email", "Time zone", "Default app", "Locked out",
+                     "Next sign-in"]
+    assert _input(page, user, "realname").count() == 1
+    assert _input(page, user, "defaultApp").evaluate("e => e.tagName") == "SELECT"
+    # Nobody is locked out, so there is no Unlock box on this row.
+    assert _action(page, user, "unlock").count() == 0
+
+
+def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, open_view):
+    outer = sandbox.create_role(label="easyadmin_uui", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[outer], label="easyadmin_uui")
+    page = open_view(APP, VIEW, ready=READY)
+    cell = _cell(_box(page, name, "user"))
+    assert "ea-effective" in _classes(cell)
+    assert cell.get_attribute("title") == "Inherited through %s" % outer
+    assert not _box(page, name, "user").is_checked()
+
+
+# ----------------------------------------------------------------- staging
+
+def test_ticking_marks_the_cell_counts_it_and_saves(splunk, users_page, user, role, shot):
+    page = users_page
+    box = _box(page, user, role)
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    box.check()
+    shot(page, "user_management-pending")
+    assert "ea-changed" in _classes(_cell(box))
+    assert page.locator(ROOT + " .ea-tab-active .ea-tab-count").inner_text() == "1"
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+    prompt = _save(page)
+    assert prompt == "Apply 1 change(s) to 1 user(s)?"  # and no own-account warning
+    assert page.locator(ROOT + " .ea-message.ea-success").inner_text().strip() == "Updated 1 user(s)."
+    assert _roles(splunk, user) == {"user", role}
+    assert _box(page, user, role).is_checked()
+    assert page.locator(ROOT + " .ea-save").is_disabled()  # nothing left staged
+
+
+def test_flipping_a_cell_back_leaves_nothing_to_save(users_page, user, role):
+    page = users_page
+    box = _box(page, user, role)
+    box.check()
+    box.uncheck()
+    assert "ea-changed" not in _classes(_cell(box))
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_discard_drops_every_staged_change(splunk, users_page, user, role):
+    page = users_page
+    _box(page, user, role).check()
+    _open_tab(page, "Settings")
+    _input(page, user, "realname").fill("Someone")
+    _input(page, user, "realname").blur()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    page.locator(ROOT + " .ea-discard").click()
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert _input(page, user, "realname").input_value() == ""
+    assert _roles(splunk, user) == {"user"}
+
+
+def test_the_last_role_cannot_be_unticked(users_page, user, role):
+    page = users_page
+    only = _box(page, user, "user")
+    assert only.is_checked() and only.is_disabled()
+    assert "at least one role" in (only.get_attribute("title") or "")
+    # With a second role ticked, either can be unticked again.
+    _box(page, user, role).check()
+    assert not only.is_disabled()
+    _box(page, user, role).uncheck()
+    assert only.is_disabled()
+
+
+# -------------------------------------------------------- own account
+
+def test_changing_your_own_roles_warns_and_is_still_allowed(splunk, sandbox, web, role, shot):
+    """Owner's decision on #68: allowed, with a warning naming the signed-in account.
+
+    The signed-in user here is a throwaway holding admin, never the owner's account.
+    """
+    name, password = sandbox.create_user(roles=["admin", role], label="easyadmin_uui_self")
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+
+    assert page.locator(ROOT + " .ea-you").count() == 1
+    assert "ea-changed" not in _classes(_cell(_box(page, name, role)))
+    _box(page, name, role).uncheck()
+    shot(page, "user_management-own-account")
+
+    # Dismissed: the warning is shown and nothing is written.
+    prompt = _save(page, accept=False)
+    assert prompt.startswith("Apply 1 change(s) to 1 user(s)?")
+    assert "your own account" in prompt and name in prompt
+    assert _roles(splunk, name) == {"admin", role}
+
+    # Accepted: the change goes through.
+    _save(page)
+    assert _roles(splunk, name) == {"admin"}
+
+
+# ----------------------------------------------------------- settings
+
+def test_settings_are_edited_in_the_table_and_saved_together(splunk, users_page, user, shot):
+    page = users_page
+    _open_tab(page, "Settings")
+    _input(page, user, "realname").fill("Test Person")
+    _input(page, user, "realname").blur()
+    _input(page, user, "tz").fill("Australia/Sydney")
+    _input(page, user, "tz").blur()
+    _input(page, user, "defaultApp").select_option("search")
+    shot(page, "user_management-settings-pending")
+    assert "ea-changed" in _classes(_cell(_input(page, user, "tz")))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 3 change(s)"
+
+    assert _save(page) == "Apply 3 change(s) to 1 user(s)?"
+    content = _content(splunk, user)
+    assert (content["realname"], content["tz"], content["defaultApp"]) == (
+        "Test Person", "Australia/Sydney", "search")
+    assert _input(page, user, "realname").input_value() == "Test Person"
+
+
+def test_a_refused_setting_stays_staged_with_its_error(splunk, users_page, user):
+    """A time zone splunkd would store but the app refuses comes back as a per-request error."""
+    page = users_page
+    _open_tab(page, "Settings")
+    _input(page, user, "tz").fill("Not/AZone")
+    _input(page, user, "tz").blur()
+    _save(page)
+    error = page.locator(ROOT + " .ea-message.ea-error").inner_text()
+    assert "time zone" in error and user in error  # names the user, not "Change 1"
+    assert page.locator(ROOT + " .ea-message.ea-error").get_attribute("role") == "alert"
+    assert _content(splunk, user).get("tz") in (None, "")
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
+def test_unlock_is_offered_only_on_a_locked_out_row(splunk, sandbox, open_view, shot):
+    locked, password = sandbox.create_user(roles=["user"], label="easyadmin_uui_lk")
+    fine, _fine_password = sandbox.create_user(roles=["user"], label="easyadmin_uui_ok")
+    for _attempt in range(10):
+        try:
+            splunk.as_user(locked, "definitely-wrong-password")
+        except SplunkError:
+            pass
+        if _content(splunk, locked).get("locked-out") is True:
+            break
+    else:
+        pytest.fail("could not lock %s out" % locked)
+
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    shot(page, "user_management-locked")
+    assert _action(page, locked, "unlock").count() == 1
+    assert _action(page, fine, "unlock").count() == 0
+
+    _action(page, locked, "unlock").check()
+    assert "ea-changed" in _classes(_cell(_action(page, locked, "unlock")))
+    _save(page)
+    assert _content(splunk, locked).get("locked-out") is False
+    assert _action(page, locked, "unlock").count() == 0
+    splunk.as_user(locked, password)  # signs in again
+
+
+def test_requiring_a_new_password_is_staged_and_saved(splunk, sandbox, open_view):
+    name, password = sandbox.create_user(roles=["user"], label="easyadmin_uui_pw")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _action(page, name, "force_password_change").check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _save(page)
+    # Splunk does not report it, so the box is clear again, but the sign-in asks.
+    assert not _action(page, name, "force_password_change").is_checked()
+    with pytest.raises(SplunkError) as error:
+        splunk.as_user(name, password)
+    assert "change your password" in str(error.value)
+
+
+def test_reload_keeps_what_is_staged(users_page, user, role):
+    page = users_page
+    _box(page, user, role).check()
+    page.locator(ROOT + " .ea-toolbar button:text-is('Reload')").click()
+    page.wait_for_selector(READY)
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    assert _box(page, user, role).is_checked()
+    assert "ea-changed" in _classes(_cell(_box(page, user, role)))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
+def test_a_setting_changed_elsewhere_after_staging_is_dropped_with_a_message(splunk, users_page, user):
+    page = users_page
+    _open_tab(page, "Settings")
+    _input(page, user, "realname").fill("Mine")
+    _input(page, user, "realname").blur()
+    splunk.request("POST", "/services/authentication/users/%s" % user, {"realname": "Theirs"})
+    _save(page)  # refused: Changed elsewhere; the reload then drops the stuck edit
+    message = page.locator(ROOT + " .ea-messages").inner_text()
+    assert "Changed elsewhere" in message and "dropped" in message
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert _input(page, user, "realname").input_value() == "Theirs"
+
+
+def test_a_failed_first_load_offers_a_retry(web, page):
+    page.route("**/services/easyadmin/users?**", lambda route: route.fulfill(
+        status=500, body=json.dumps({"messages": [{"type": "ERROR", "text": "boom"}]}),
+        headers={"content-type": "application/json"}))
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=ROOT + " .ea-retry")
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    assert "boom" in page.locator(ROOT + " .ea-message.ea-error").inner_text()
+    page.unroute("**/services/easyadmin/users?**")
+    page.locator(ROOT + " .ea-retry").click()
+    page.wait_for_selector(READY)
+
+
+# ---------------------------------------------------------- read-only
+
+def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page, web, user, shot):
+    """No LDAP or SAML on the dev target, so the model is stubbed to report one as such.
+
+    This proves the page's handling of the model's ``editable`` and ``reason``; what the
+    real ``type`` values are is not observed (see the README).
+    """
+    reason = "Signed in through LDAP: roles come from its group mappings, so change them there."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["users"]:
+            if row["name"] == user:
+                row.update({"type": "LDAP", "editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    shot(page, "user_management-read-only-user")
+    assert _box(page, user, "user").is_disabled()
+    assert _box(page, user, "user").is_checked()
+    header = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % user)
+    assert header.locator(".ea-reason").inner_text() == reason
+    assert header.locator(".ea-readonly").inner_text() == "read-only"
+    _open_tab(page, "Settings")
+    for field in ("realname", "email", "tz", "defaultApp"):
+        assert _input(page, user, field).is_disabled()
+    assert _action(page, user, "force_password_change").is_disabled()
+
+
+def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
+    viewer_role = sandbox.create_role(label="easyadmin_uui_ro", imported_roles="user")
+    name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_uui_ro")
+    # The app is visible to admin and sc_admin only; open it to this role.
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [viewer_role])
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Read-only session failed: %s" % exc)
+    shot(page, "user_management-read-only")
+    info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
+    assert "Read-only: your account does not hold the edit_user capability" in info
+    assert page.locator(ROOT + " .ea-save").count() == 0
+    assert _box(page, name, viewer_role).is_disabled()
+
+
+# ------------------------------------------------------------- filter
+
+def test_the_filter_narrows_the_rows_after_a_pause(sandbox, open_view):
+    first, _p1 = sandbox.create_user(roles=["user"], label="easyadmin_uui_fa")
+    second, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_uui_fb")
+    page = open_view(APP, VIEW, ready=READY)
+    assert _name_cell(page, first).count() == 1 and _name_cell(page, second).count() == 1
+    page.locator(ROOT + " .ea-filter").fill(first)
+    # The grid is redrawn after a pause in typing and names the filter it was drawn with.
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, first))
+    assert _name_cell(page, first).count() == 1
+    assert _name_cell(page, second).count() == 0
+    page.locator(ROOT + " .ea-filter").fill("no-such-user-anywhere")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-filter="no-such-user-anywhere"]')
+    assert page.locator(ROOT + " .ea-empty").inner_text() == 'No users match "no-such-user-anywhere".'
+
+
+# -------------------------------------------------------------- theme
+
+def test_page_follows_the_users_theme(web, open_view, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    preference = _theme_preference(web, page)
+    if preference not in ("light", "dark"):
+        pytest.skip("signed-in user has no light/dark theme preference (got %r)" % preference)
+    shot(page, "user_management-preference-%s" % preference)
+    dark = "ea-dark" in (page.get_attribute(ROOT, "class") or "")
+    assert dark == (preference == "dark")

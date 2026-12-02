@@ -95,6 +95,12 @@ does in Settings, and a user who cannot edit roles sees the page read-only.
 Each change is written to a log on the search head, with the user, the role and
 the settings written.
 
+User management does the same for users. It has one grid of users against
+roles, and a table of each user's full name, email, time zone and default app,
+with an action to unlock a locked-out account and one to require a new password
+at the next sign-in. Everything staged is saved at once. Users whose roles come
+from LDAP or SAML are listed read-only. Passwords are never typed into the page.
+
 It runs on the search head only, collects no data, and needs no configuration.
 
 
@@ -150,12 +156,22 @@ Open **Easy Admin > Role management**.
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Discard changes** | Drops all pending changes. |
+| **x** beside a changed settings field | Discards that one change and keeps the others. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account
 preferences.
 
 The confirmation warns you when a save changes a role you hold yourself.
+
+### User management
+
+Open **Easy Admin > User management**. The **Roles** tab has a checkbox for
+every user and role. The **Settings** tab has each user's full name, email,
+time zone and default app, an **Unlock** box on locked-out users and a
+**Require a new password** box. It needs the `edit_user` capability to save,
+cannot create or delete users or set passwords, and lists any user that is not a
+native Splunk user read-only.
 
 ### Reading a checkbox
 

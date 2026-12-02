@@ -1,0 +1,19 @@
+<!--
+  Simple XML rather than Dashboard Studio on purpose: the page is an editable
+  form (checkbox grids and setting fields with one bulk submit), which Studio
+  cannot express. The dashboard is only a host for the script in
+  appserver/static; it runs no searches. version="1.1" selects the current
+  jQuery, which AppInspect requires of any dashboard that loads custom
+  JavaScript.
+-->
+<dashboard version="1.1" script="easyadmin_users.js" stylesheet="easyadmin_users.css" hideEdit="true">
+  <label>User management</label>
+  <description>Every user's roles and settings. Change any number of cells, then save them all at once.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="easyadmin-users">Loading users...</div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

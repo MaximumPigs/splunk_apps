@@ -3,11 +3,16 @@
 App ID `easyadmin`. An administration page for Splunk Enterprise and Splunk
 Cloud Platform that makes bulk changes to settings quick and visible.
 
-It has two pages:
+It has three pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
   you like, on as many tabs as you like, then save them all at once.
+- **User management** shows every user against every role as checkboxes, and a
+  table of their other settings (full name, email, time zone, default app),
+  with an unlock and a require-a-new-password action for each user. Change
+  any number of cells, then save them all at once. See
+  [User management](#user-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy,
   re-permission or delete them, then apply all the changes at once. Create a
@@ -59,7 +64,8 @@ Open **Easy Admin > Role management**.
 | **Filter** | Narrows the columns (checkbox tabs) or the roles (settings tabs) to names containing the text. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
-| **Discard changes** | Drops all pending changes. |
+| **Discard changes** | Drops all pending changes, on every tab. |
+| **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account
@@ -107,6 +113,14 @@ numbers, since Splunk uses `-1` for "unset" (a stock `user` role has
 time as drop-down lists; here they are typed as a number of seconds. As the
 editor says, a search job limit of `0` means no limit.
 
+A field you have changed is outlined and shows a small **x** beside it (the
+page's legend says so). Pressing the **x** puts that field back to the value the
+page loaded and leaves every other change, on this tab and the others, as it
+was; the **Save** count and the tab counts drop by one. Tick boxes on the
+checkbox tabs have no **x**: untick the box to undo it. The change is
+registered when you leave the field (Tab or a click elsewhere), so the **x**
+appears then, not on each keystroke.
+
 ## How a save is applied
 
 - **Checkbox changes are deltas.** Each role is re-read immediately before it
@@ -124,6 +138,61 @@ editor says, a search job limit of `0` means no limit.
   role.
 - A malformed request, or one naming an attribute the app does not edit, is
   rejected whole and changes nothing.
+
+## User management
+
+Open **Easy Admin > User management**. It has two tabs, and changes on both are
+saved together with one **Save** (the same controls as Role management: a
+filter, **Reload**, **Discard changes**, the Save count, and the page follows
+your Splunk theme).
+
+- **Roles** has the users down the side and every role across the top, one
+  checkbox per cell. A tick means the user holds the role directly. A shaded
+  cell means the user already has the role through another of their roles
+  (hover for the reason). A user's last ticked role cannot be unticked, because
+  Splunk refuses a user with no role.
+- **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
+  **Default app** (a list of the installed apps; the first choice, "role
+  default", leaves the choice to the user's roles), **Locked out** and **Next
+  sign-in**.
+
+What the page can change, and what it deliberately cannot:
+
+| Control | What it writes | Notes |
+| --- | --- | --- |
+| Role checkboxes | `roles` | The whole list is written, built from the user's roles read again just before the write, so a role granted elsewhere in the meantime is kept. |
+| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London` (Splunk accepts anything in both, so the app checks them). |
+| **Unlock** (shown only on a locked-out user) | `locked-out=0` | Splunk cannot be told to lock an account, so only unlocking is offered. |
+| **Require a new password** | `force-change-pass=1` | A REST sign-in as the user is then refused with Splunk's message that a password change has been requested (Splunk Web's own change-password screen was not looked at). Splunk does not report that this is pending, so the box is clear again after a save. |
+
+Creating and deleting users, and setting passwords, are not on the page: no
+password is ever typed into it. Use **Settings > Users** for those.
+
+**Your own account.** You may change your own roles. The confirmation before
+a save then says "This changes the roles of your own account (name). Removing
+roles can lock you out of this page and of Splunk administration." It is a
+warning, not a block, as on Role management.
+
+**Users that sign in elsewhere.** Only users Splunk reports with the type
+`Splunk` can be edited. Any other user is listed read-only, with a "read-only"
+mark and the reason, and the app refuses a write to them even if asked
+directly. This is meant for users whose roles come from group mappings (LDAP or
+SAML), which must be changed there. The `type` values Splunk reports for such
+users have not been observed (there is no LDAP or SAML on the instance this
+app was tested on), so the app treats every type other than `Splunk` as
+read-only rather than recognising them by name.
+
+### How a user save is applied
+
+- **One write per user**, however many cells and actions were staged for them.
+- **Roles are checked twice.** A role name Splunk does not know is silently
+  dropped by Splunk, which answers success. The app therefore refuses a role
+  that is not in the role list, and reads the user's roles back after the
+  write and reports any role Splunk did not apply.
+- **Not atomic across users.** Every user is attempted; any that Splunk refuses
+  are listed with Splunk's reason and stay marked as unsaved.
+- A request that is malformed, or names something the app does not edit (a
+  password, a theme, any other field), is rejected whole and changes nothing.
 
 ## App management
 
@@ -478,6 +547,11 @@ capabilities:
   Splunk Cloud). Without either, the page is read-only.
 - With `edit_roles_grantable`, Splunk limits which roles and values the user
   may grant, exactly as it does in Settings. Refusals are reported per role.
+- Saving on User management needs `edit_user`. Without it the page is
+  read-only. Splunk also limits what an editor may see and grant: a user with
+  `edit_user` and no more sees only the roles and users it may grant, and
+  asking to grant a role it may not is refused. A user without `edit_user` sees
+  only their own row. (Both observed on Splunk Enterprise 10.6.1.)
 - The app is visible to `admin` and `sc_admin` by default. To open it to
   another role, change the app's read permission in **Apps > Manage Apps**.
 
@@ -490,6 +564,10 @@ page sends only the app's ID, label, visibility, description, author and
 version, with the `barebones` template. It never sends the settings with which
 Splunk installs an app from a file or a URL, and the endpoint refuses a request
 that carries them.
+
+User edits are logged with the user who made them, the user changed, the
+roles written and the names (never the values) of the other fields. No password
+is handled.
 
 Role edits, object moves, copies, permission changes, settings edits (the
 names of the settings, never their values) and deletions, and app creations
@@ -531,6 +609,38 @@ settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `previous` is the value the change was based on. The response has one result
 per role with `status` of `updated`, `unchanged` or `error`, plus `updated`,
 `unchanged` and `failed` counts. At most 5000 changes per request.
+
+### User management
+
+```
+GET  /services/easyadmin/users
+POST /services/easyadmin/users
+```
+
+`GET` returns `can_edit` (the caller holds `edit_user`), `user_name` (the
+caller), `roles` (every role the caller may see, with its `imported_roles`),
+`apps`, `fields` (the settings table's columns) and `users`. Each user has
+`name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
+(other roles reached through them, with the reason), `realname`, `email`, `tz`,
+`defaultApp` (the user's own choice, empty when inherited),
+`defaultAppEffective`, `defaultAppSource` and `locked_out`.
+
+`POST` takes a JSON body (or a form field `changes` holding the same list):
+
+```json
+{"changes": [
+  {"user": "alice", "field": "roles", "item": "power", "grant": true},
+  {"user": "alice", "field": "email", "value": "alice@example.com", "previous": ""},
+  {"user": "bob", "action": "unlock"},
+  {"user": "bob", "action": "force_password_change"}
+]}
+```
+
+`field` is `roles` (with `item` and `grant`) or one of `realname`, `email`,
+`tz` and `defaultApp` (with `value` and the `previous` value the change was
+based on); an `action` is `unlock` or `force_password_change`. The response has
+one result per user with `status` of `updated`, `unchanged` or `error`, plus
+`updated`, `unchanged` and `failed` counts. At most 5000 changes per request.
 
 ### Configuration precedence
 
@@ -633,6 +743,18 @@ was not created is not attempted and is reported as an error.
 - The index list is what the search head knows. In a distributed deployment
   whose indexes are defined only on indexers, add columns by name.
 - Roles cannot be created or deleted here; use **Settings > Roles**.
+- Users cannot be created or deleted on User management, and passwords cannot
+  be set; use **Settings > Users**. Locking an account is not offered (Splunk
+  ignores it), and whether a new password has been required cannot be shown
+  (Splunk does not report it).
+- Users whose type is not `Splunk` are read-only. The `type` values Splunk
+  reports for LDAP and SAML users were not observed, so that is a guess made
+  safe by refusing everything else.
+- User management has been tried on Splunk Enterprise 10.6.1 only: not on
+  Splunk Cloud Platform (including the system users it holds, and what
+  `sc_admin` may edit), nor on 9.3. Time zone names are checked by the app
+  against the names the search head's Python knows, not by Splunk. Where that
+  Python has no time zone data, only the shape of the name is checked.
 - App management lists the knowledge object types above. Inputs, indexes and
   search commands are not listed.
 - Objects in an app's `default/` folder cannot be moved or deleted (see
@@ -683,7 +805,7 @@ was not created is not attempted and is reported as an error.
 Install the `.spl` through **Apps > Manage Apps > Install app from file** on
 the search head. On a search head cluster, deploy it with the deployer. If a
 page reports that its endpoint was not found, restart Splunk once. Upgrading
-to 1.2.0 or 1.3.0 adds an endpoint, which also needs one restart.
+to 1.2.0, 1.3.0 or 1.9.0 adds an endpoint, which also needs one restart.
 
 ## Author
 
