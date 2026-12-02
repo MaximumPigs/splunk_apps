@@ -412,3 +412,62 @@ def test_role_edits_are_written_to_the_audit_log(splunk, search, role):
     assert "role=%s updated" % role in line
     assert "srchIndexesAllowed" in line and "_internal" in line
     assert "user=" in line
+
+
+# ------------------------------------------------- request size and list caps
+#
+# The role endpoint caps one request at 16 MB of body (Splunk Web passed 64 MB
+# bodies through and splunkd allows 2 GB; same probe as the app management
+# tests) and one list setting at 1000 values. A signed-in user without
+# edit_roles reaches the handler (observed on 10.6.1), so the refusal must
+# not depend on the caller being an administrator.
+
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+MAX_LIST_VALUES = 1000
+
+
+def test_non_admin_request_over_16_mb_is_refused_with_413(read_only_user, sandbox):
+    _name, _role, client = read_only_user
+    victim = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main")
+    body = {"changes": [ea.grant(victim, "_internal")], "pad": "x" * (MAX_REQUEST_BYTES + 1024)}
+    with pytest.raises(SplunkError) as caught:
+        ea.submit_json(client, body)
+    assert caught.value.status == 413
+    assert "one save can send at most 16 MB" in str(caught.value)
+    assert "smaller batches" in str(caught.value)
+
+
+def test_admin_request_over_16_mb_applies_nothing(splunk, sandbox):
+    victim = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main")
+    body = {"changes": [ea.grant(victim, "_internal")], "pad": "x" * (MAX_REQUEST_BYTES + 1024)}
+    with pytest.raises(SplunkError) as caught:
+        ea.submit_json(splunk, body)
+    assert caught.value.status == 413
+    assert ea.as_set(ea.role_content(splunk, victim)["srchIndexesAllowed"]) == {"main"}
+
+
+def test_list_setting_over_1000_values_is_refused_whole(splunk, sandbox):
+    victim = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main")
+    before = ea.role_content(splunk, victim)
+    changes = [
+        ea.setting(victim, "srchJobsQuota", "7", ea.text(before.get("srchJobsQuota"))),
+        ea.setting(victim, "srchFederatedProvidersAllowed",
+                   ["splktest_p%d" % n for n in range(MAX_LIST_VALUES + 1)], []),
+    ]
+    with pytest.raises(SplunkError) as caught:
+        ea.submit(splunk, changes)
+    assert caught.value.status == 400
+    assert "at most %d are accepted" % MAX_LIST_VALUES in str(caught.value)
+    after = ea.role_content(splunk, victim)
+    assert ea.text(after.get("srchJobsQuota")) == ea.text(before.get("srchJobsQuota"))
+    # A new role starts with "*" here, so compare with what it held before.
+    assert (ea.as_set(after.get("srchFederatedProvidersAllowed"))
+            == ea.as_set(before.get("srchFederatedProvidersAllowed")))
+
+
+def test_non_admin_list_at_the_cap_gets_splunkds_refusal(read_only_user, sandbox):
+    _name, _role, client = read_only_user
+    victim = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main")
+    values = ["splktest_p%d" % n for n in range(MAX_LIST_VALUES)]
+    summary = ea.submit(client, [ea.setting(victim, "srchFederatedProvidersAllowed", values, [])])
+    assert summary["failed"] == 1 and summary["updated"] == 0

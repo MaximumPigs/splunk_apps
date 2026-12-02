@@ -131,6 +131,9 @@ appears then, not on each keystroke.
   meantime, nothing on that role is written and the page says which setting
   changed; reload and decide again.
 - **One write per role**, however many tabs the changes were on.
+- **Size limits.** One save can send at most 16 MB, and one list setting (the
+  Providers tab) takes at most 1000 values. A larger request is refused whole
+  and nothing is written; the page keeps your edits as unsaved.
 - **Not atomic across roles.** Splunk has no transaction spanning roles. Every
   role is attempted; any that Splunk refuses are listed with Splunk's reason
   and stay marked as unsaved, while the others are applied.
@@ -608,7 +611,10 @@ settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 
 `previous` is the value the change was based on. The response has one result
 per role with `status` of `updated`, `unchanged` or `error`, plus `updated`,
-`unchanged` and `failed` counts. At most 5000 changes per request.
+`unchanged` and `failed` counts. At most 5000 changes per request, at most
+1000 values in one list setting (HTTP 400 otherwise) and at most 16 MB of
+request body; a larger body is refused with HTTP 413 before it is read, and
+nothing is written.
 
 ### User management
 
