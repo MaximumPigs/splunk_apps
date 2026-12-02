@@ -203,3 +203,25 @@ def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk
     assert "time buckets" in text, text
     assert "raise maxbuckets" in text, text
     assert "100000" in text, text
+
+
+# ---------------------------------------------------------------------------
+# Non-finite start and end
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("option", ["start=-inf", "start=nan", "end=1e400"])
+def test_non_finite_start_or_end_is_a_readable_error(splunk, option):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h %s by host" % option)
+    assert "finite" in text, text
+    assert option.split("=")[0] + "=" in text, text
+    assert "OverflowError" not in text, text
+
+
+def test_an_unreachable_finite_start_is_the_bucket_limit_error(splunk):
+    # Finite, but (first - start) / span overflows, which used to escape as a
+    # Python traceback.
+    text = _error_text(
+        splunk, SPARSE + " | fillcontinuous span=1ms start=-1.7e308 by host"
+    )
+    assert "time buckets" in text, text
+    assert "OverflowError" not in text, text

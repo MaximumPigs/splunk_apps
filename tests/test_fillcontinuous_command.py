@@ -127,6 +127,33 @@ def test_prepare_accepts_a_fixed_width_span(command):
     assert command._span_seconds == 3600.0
 
 
+@pytest.mark.parametrize("option", ["start", "end"])
+@pytest.mark.parametrize("text", ["inf", "-inf", "nan", "1e400"])
+def test_prepare_rejects_a_non_finite_start_or_end(command, option, text):
+    # validators.Float is plain float(), which accepts inf and nan and turns
+    # "1e400" into inf without complaint, so prepare has to refuse them.
+    command.fieldnames = ["host"]
+    setattr(command, option, text)
+
+    with pytest.raises(SystemExit):
+        command.prepare()
+
+    errors = [message for level, message in command.messages if level == "ERROR"]
+    assert len(errors) == 1
+    assert option + "=" in errors[0]
+    assert "finite" in errors[0]
+
+
+def test_prepare_accepts_a_finite_start_and_end(command):
+    command.fieldnames = ["host"]
+    command.start = "1767225600"
+    command.end = "1767312000"
+
+    command.prepare()
+
+    assert not [m for level, m in command.messages if level == "ERROR"]
+
+
 def test_transform_buffers_until_the_final_chunk(command):
     command.fieldnames = ["by", "host", "sourcetype"]
     command.span = "1h"

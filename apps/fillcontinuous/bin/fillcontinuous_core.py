@@ -43,6 +43,7 @@ __all__ = [
     "FillContinuousError",
     "FillResult",
     "build_grid",
+    "check_range_bound",
     "field_names",
     "fill",
     "infer_span",
@@ -122,6 +123,24 @@ class FillContinuousError(ValueError):
     """A user-facing configuration or input error, safe to show in SPL."""
 
 
+def check_range_bound(name, value):
+    """Return ``value`` if it is None or finite, else raise FillContinuousError.
+
+    ``start`` and ``end`` arrive from splunklib's Float validator, which is a
+    plain ``float()``: it accepts ``inf`` and ``nan`` and turns ``1e400`` into
+    ``inf`` without complaint. Infinity overflows ``int()`` in the grid builder
+    and nan fails every comparison, so the bound would be silently ignored.
+    The parsed value is not echoed: the user typed ``1e400``, the float is inf.
+    """
+    if value is None or math.isfinite(value):
+        return value
+    raise FillContinuousError(
+        "fillcontinuous %s= must be a finite number of epoch seconds, for "
+        "example %s=1767225600. Infinity, nan and values too large to "
+        "represent, such as 1e400, are not accepted." % (name, name)
+    )
+
+
 def parse_span(text):
     """Return ``text`` as a span in seconds.
 
@@ -191,6 +210,11 @@ def build_grid(times, span, range_start=None, range_end=None,
     into interior gaps, and beyond the observed range only as far as
     ``range_start`` and ``range_end`` ask for.
     """
+    # Before the empty-times return, so the core is safe on its own and the
+    # answer does not depend on the data.
+    check_range_bound("start", range_start)
+    check_range_bound("end", range_end)
+
     ordered = sorted(set(times))
     if not ordered:
         return []
@@ -214,12 +238,15 @@ def build_grid(times, span, range_start=None, range_end=None,
     else:
         advice = "Widen the span or narrow the time range."
 
+    def too_many():
+        return FillContinuousError(
+            "Filling this range at span=%s would need more than %d time "
+            "buckets. %s" % (_format_number(span), max_buckets, advice)
+        )
+
     def guard():
         if len(grid) > max_buckets:
-            raise FillContinuousError(
-                "Filling this range at span=%s would need more than %d time "
-                "buckets. %s" % (_format_number(span), max_buckets, advice)
-            )
+            raise too_many()
 
     first, last = ordered[0], ordered[-1]
 
@@ -227,7 +254,13 @@ def build_grid(times, span, range_start=None, range_end=None,
         # How many whole spans fit between range_start and the first real
         # bucket. range() stays lazy, so a wildly distant range_start trips the
         # bucket guard rather than allocating.
-        steps = int((first - range_start) / span + _QUOTIENT_EPSILON)
+        quotient = (first - range_start) / span
+        # A finite start can still be unreachable: with a tiny span the
+        # quotient itself overflows to inf, and int() would raise. Anything
+        # past max_buckets would trip the guard on the way anyway, so say so now.
+        if not math.isfinite(quotient) or quotient > max_buckets:
+            raise too_many()
+        steps = int(quotient + _QUOTIENT_EPSILON)
         for step in range(steps, 0, -1):
             grid.append(first - step * span)
             guard()
@@ -266,6 +299,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     """
     if span is not None and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
+    check_range_bound("start", range_start)
+    check_range_bound("end", range_end)
 
     # Callers may hand through unset command options rather than omitting the
     # argument, so None means "use the default" rather than being an error.

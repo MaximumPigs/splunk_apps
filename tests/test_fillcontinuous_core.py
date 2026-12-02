@@ -9,6 +9,7 @@ from fillcontinuous_core import (
     DEFAULT_MAX_BUCKETS,
     FillContinuousError,
     build_grid,
+    check_range_bound,
     field_names,
     fill,
     infer_span,
@@ -142,9 +143,10 @@ def test_build_grid_enforces_max_buckets():
 
 def test_build_grid_at_the_default_limit_does_not_suggest_raising_maxbuckets():
     # maxbuckets cannot exceed the default, so at the default the only fixes are
-    # a wider span or a narrower range.
+    # a wider span or a narrower range. A finite range is used here: an infinite
+    # one is rejected earlier, for a different reason (see the non-finite tests).
     with pytest.raises(FillContinuousError) as excinfo:
-        build_grid([0], 60, range_end=float("inf"))
+        build_grid([0], 60, range_end=60 * 200000)
     message = str(excinfo.value)
     assert "maxbuckets" not in message
     assert "%d time buckets" % DEFAULT_MAX_BUCKETS in message
@@ -469,3 +471,57 @@ def test_field_names_includes_a_field_only_a_passthrough_row_carries():
     result = fill(records, ["host"], span=HOUR)
     assert result.skipped_count == 1
     assert "only_here" in field_names(result.records)
+
+
+# ---------------------------------------------------------------------------
+# non-finite start and end
+# ---------------------------------------------------------------------------
+
+_NON_FINITE = [float("inf"), float("-inf"), float("nan")]
+
+
+@pytest.mark.parametrize("option", ["range_start", "range_end"])
+@pytest.mark.parametrize("value", _NON_FINITE)
+def test_build_grid_rejects_a_non_finite_range_bound(option, value):
+    # -inf used to escape as an OverflowError from int(); nan and +inf start
+    # were silently ignored because every comparison with them is false.
+    with pytest.raises(FillContinuousError) as excinfo:
+        build_grid([0, 100], 100, **{option: value})
+    name = option.replace("range_", "")
+    assert "%s=" % name in str(excinfo.value)
+    assert "finite" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("option", ["range_start", "range_end"])
+@pytest.mark.parametrize("value", _NON_FINITE)
+def test_fill_rejects_a_non_finite_range_bound(option, value):
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([_record(0, "A", "x", 1)], ["host"], span=100, **{option: value})
+    name = option.replace("range_", "")
+    assert "%s=" % name in str(excinfo.value)
+    assert "finite" in str(excinfo.value)
+
+
+def test_fill_rejects_a_non_finite_range_bound_when_no_row_has_a_time():
+    # The answer must not depend on whether any row had a usable _time.
+    with pytest.raises(FillContinuousError):
+        fill([{"host": "a"}], ["host"], range_start=float("nan"))
+
+
+def test_build_grid_reports_an_unreachable_range_start_as_the_bucket_limit():
+    # A finite start so far back that (first - start) / span overflows to inf
+    # before int() sees it.
+    with pytest.raises(FillContinuousError) as excinfo:
+        build_grid([0], 0.001, range_start=-1.7e308)
+    assert "time buckets" in str(excinfo.value)
+
+
+def test_fill_reports_an_unreachable_range_start_as_the_bucket_limit():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([_record(0, "A", "x", 1)], ["host"], span=0.001, range_start=-1.7e308)
+    assert "time buckets" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1767225600.5, -1.7e308])
+def test_check_range_bound_accepts_none_and_finite_values(value):
+    assert check_range_bound("start", value) == value

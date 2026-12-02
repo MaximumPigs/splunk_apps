@@ -45,6 +45,7 @@ from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     FillContinuousError,
+    check_range_bound,
     field_names,
     fill,
     parse_span,
@@ -103,15 +104,15 @@ class FillContinuousCommand(EventingCommand):
 
     start = Option(
         doc="""**Syntax:** **start=***<epoch>*
-        **Description:** Epoch seconds. Extends the grid backwards, for leading
-        buckets that contain no events at all.""",
+        **Description:** Finite epoch seconds. Extends the grid backwards, for
+        leading buckets that contain no events at all.""",
         require=False,
         validate=validators.Float(),
     )
 
     end = Option(
         doc="""**Syntax:** **end=***<epoch>*
-        **Description:** Epoch seconds. Extends the grid forwards.""",
+        **Description:** Finite epoch seconds. Extends the grid forwards.""",
         require=False,
         validate=validators.Float(),
     )
@@ -183,6 +184,14 @@ class FillContinuousCommand(EventingCommand):
         if self.span is not None:
             try:
                 self._span_seconds = parse_span(self.span)
+            except FillContinuousError as error:
+                self._fail(str(error))
+
+        # validators.Float is plain float(): it lets inf and nan through and
+        # turns 1e400 into inf, so refuse them here with a readable message.
+        for name in ("start", "end"):
+            try:
+                check_range_bound(name, getattr(self, name))
             except FillContinuousError as error:
                 self._fail(str(error))
 
