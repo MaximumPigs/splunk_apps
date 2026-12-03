@@ -738,9 +738,9 @@ require([
             var row = [role.name];
             $.each(columns, function (j, column) {
                 if ($.inArray(column.name, cell.explicit) !== -1) {
-                    row.push('listed');
+                    row.push('X');
                 } else if (state.exportInheritance && cell.effective[column.name]) {
-                    row.push('inherited');
+                    row.push('I');
                 } else {
                     row.push('');
                 }

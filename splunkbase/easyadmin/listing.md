@@ -185,8 +185,9 @@ the name also holds the attribute chosen in **Show**, and only that attribute
 is exported.
 
 - **Checkbox tabs** (Indexes, Capabilities, Inheritance): one column per item.
-  A cell says `listed` where the box is ticked. With **Show inheritance in
-  CSV** on, a shaded cell says `inherited`. Anything else is blank.
+  A cell says `X` where the box is ticked (the item is listed on the role).
+  With **Show inheritance in CSV** on, a shaded cell says `I` (inherited).
+  Anything else is blank.
 - **Settings tabs** (Providers, Restrictions, Resources): one column per
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an

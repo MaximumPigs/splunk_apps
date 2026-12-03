@@ -57,16 +57,16 @@ def pair(sandbox):
 
 
 def test_indexes_csv_marks_listed_and_inherited(open_view, pair, shot):
-    """Listed cells say listed, shaded ones inherited, the rest are blank."""
+    """Listed cells say X, inherited (shaded) ones I, the rest are blank."""
     parent, child = pair
     page = open_view(APP, VIEW, ready=READY)
     shot(page, "export-toolbar-matrix")
     name, rows = _export(page)
     assert re.match(r"^easyadmin-roles-indexes-srchIndexesAllowed-\d{4}-\d{2}-\d{2}\.csv$", name)
     assert rows[0][0] == "role"
-    assert _cell_of(rows, child, "main") == "listed"
-    assert _cell_of(rows, child, "_internal") == "inherited"
-    assert _cell_of(rows, parent, "_internal") == "listed"
+    assert _cell_of(rows, child, "main") == "X"
+    assert _cell_of(rows, child, "_internal") == "I"
+    assert _cell_of(rows, parent, "_internal") == "X"
     assert _cell_of(rows, parent, "main") == ""
     assert "Exported " + name in _message(page)
 
@@ -78,7 +78,7 @@ def test_without_inheritance_only_listed_cells_are_marked(open_view, pair):
     page.locator(INHERIT).uncheck()
     _, rows = _export(page)
     assert _cell_of(rows, child, "_internal") == ""
-    assert _cell_of(rows, child, "main") == "listed"
+    assert _cell_of(rows, child, "main") == "X"
     _open_tab(page, "Capabilities")
     _open_tab(page, "Indexes")
     assert not page.locator(INHERIT).is_checked()
@@ -93,8 +93,8 @@ def test_show_selector_picks_the_exported_attribute(open_view, sandbox):
     page.wait_for_selector(READY)
     name, rows = _export(page)
     assert "srchIndexesDefault" in name
-    assert _cell_of(rows, role, "main") == "listed"
-    assert _cell_of(rows, role, "_internal") != "listed"
+    assert _cell_of(rows, role, "main") == "X"
+    assert _cell_of(rows, role, "_internal") != "X"
 
 
 def test_export_follows_the_filter_and_says_so(open_view, sandbox):
@@ -138,7 +138,7 @@ def test_unsaved_changes_are_left_out_and_counted(open_view, pair):
     page = open_view(APP, VIEW, ready=READY)
     _box(page, child, "_internal").check()
     _, rows = _export(page)
-    assert _cell_of(rows, child, "_internal") != "listed"
+    assert _cell_of(rows, child, "_internal") != "X"
     assert "1 unsaved change(s) were left out" in _message(page)
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
