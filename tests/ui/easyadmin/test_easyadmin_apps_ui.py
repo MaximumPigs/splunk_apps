@@ -1775,3 +1775,27 @@ def test_discard_changes_with_an_untouched_panel_asks_once(open_view, macro):
     assert dialogs.seen == ['Discard the staged changes to 1 object? Nothing has been applied yet.']
     assert page.locator(PANEL).count() == 0
     assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_an_untouched_permissions_panel_closes_without_asking(open_view, macro):
+    """Edit permissions opened and left alone (or a choice made and undone) is not typing."""
+    name = macro()
+    page = _open(open_view)
+    dialogs = _Dialogs(page)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    # 1. Opened, nothing touched: New app closes it and opens its own form, no question.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
+    assert dialogs.seen == []
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "New app"
+    page.keyboard.press("Escape")
+    # 2. A sharing choice made and put back to "Leave unchanged" is not typing either.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    page.locator(PANEL + " #ea-sharing").select_option("global")
+    page.locator(PANEL + " #ea-sharing").select_option("")
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == [] and page.locator(PANEL).count() == 0
+    _idle(page)
