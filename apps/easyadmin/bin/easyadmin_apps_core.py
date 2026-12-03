@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
     from urlparse import parse_qs
 
 import easyadmin_conf_core as conf_core
+import easyadmin_export_core as export_core
 from easyadmin_core import (MAX_REQUEST_BYTES, EasyAdminError, GatewayError, as_list, as_text,
                             error_payload, megabytes, request_size)
 
@@ -290,6 +291,9 @@ def build_model(app_entries, objects_by_type, failures, roles, users, context):
         "user": context.get("username") or "",
         "theme": context.get("theme"),
         "can_create_apps": can_create_apps(context),
+        # The export reads the app's files, which bypasses splunkd's per-object
+        # permissions: the same gate as the endpoint applies (export_core).
+        "can_export": "admin_all_objects" in (context.get("capabilities") or []),
     }
 
 
@@ -1247,6 +1251,8 @@ def handle_request(method, body, query, gateway, user="unknown"):
     query = query or {}
     try:
         if method == "GET":
+            if query.get("export") is not None:
+                return 200, export_core.export_app(gateway, query, user)
             if query.get("type") is not None:
                 type_id, ns, app, name = parse_object_ref(query, "Object")
                 found = get_in_app(gateway, type_id, ns, app, name, full=True)

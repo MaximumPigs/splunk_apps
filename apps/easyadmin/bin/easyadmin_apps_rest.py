@@ -30,6 +30,7 @@ shared gateway is therefore imported as a module, never by class name.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
+import io
 import json
 import logging
 import os
@@ -50,9 +51,63 @@ import easyadmin_apps_core as apps_core  # noqa: E402
 import easyadmin_conf_core as conf_core  # noqa: E402
 import easyadmin_conf_rest as conf_rest  # noqa: E402  (a module: its handler class stays out of this one)
 import easyadmin_core as core  # noqa: E402
+import easyadmin_export_core as export_core  # noqa: E402
 import easyadmin_rest as roles_rest  # noqa: E402  (a module, so its handler class stays out of this one)
 
 logger = logging.getLogger("easyadmin")
+
+
+class AppFolderReader(object):
+    """Reads the files of one app's folder, read-only, for the export.
+
+    ``app`` comes from the request, so it is only compared with the listing of
+    etc/apps and never joined into a path as given. Symbolic links are not
+    followed or packed (a link could point at any file the Splunk user can
+    read), and the read stops at the caps in easyadmin_export_core.
+    """
+
+    def __init__(self, splunk_home):
+        self._apps_dir = os.path.join(splunk_home, "etc", "apps")
+
+    def read(self, app):
+        """[(path relative to the app, bytes, mode)] for every regular file."""
+        try:
+            listed = os.listdir(self._apps_dir)
+        except OSError:
+            listed = []
+        if app not in listed:
+            raise core.GatewayError("No app named %s." % app[:100], status=404)
+        root = os.path.join(self._apps_dir, app)
+        root_real = os.path.realpath(root)
+        entries = []
+        total = 0
+        for folder, dirs, names in os.walk(root, followlinks=False):
+            # os.walk lists a link to a folder among dirs without following it.
+            dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+            for name in sorted(names):
+                path = os.path.join(folder, name)
+                real = os.path.realpath(path)
+                if os.path.islink(path) or not real.startswith(root_real + os.sep):
+                    logger.warning("Export skipped %s: a link", path)
+                    continue
+                try:
+                    info = os.stat(path)
+                    if not os.path.isfile(path):
+                        continue
+                    # One byte past what is left, rather than trusting the
+                    # size read earlier: the file may have grown.
+                    left = export_core.MAX_EXPORT_BYTES - total
+                    with io.open(path, "rb") as handle:
+                        data = handle.read(max(left, 0) + 1)
+                except (IOError, OSError) as error:
+                    logger.info("Export could not read %s: %s", path, error)
+                    continue
+                total += len(data)
+                entries.append((os.path.relpath(path, root).replace(os.sep, "/"), data, info.st_mode & 0o777))
+                if total > export_core.MAX_EXPORT_BYTES or len(entries) > export_core.MAX_EXPORT_FILES:
+                    # Same refusal build_package makes; stopping here keeps the read bounded.
+                    export_core.check_caps(entries)
+        return entries
 
 
 class AppsGateway(roles_rest.SplunkdGateway):
@@ -105,6 +160,10 @@ class AppsGateway(roles_rest.SplunkdGateway):
     def read_own_conf(self, conf, app, user):
         """The object's own layers of <conf>.conf: app default and local, owner's folder."""
         return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
+
+    def read_app_files(self, app):
+        """The files of one app's folder (see AppFolderReader)."""
+        return AppFolderReader(os.environ["SPLUNK_HOME"]).read(app)
 
     def get_object(self, path, full=False):
         # The path is built by easyadmin_apps_core.object_path from a known

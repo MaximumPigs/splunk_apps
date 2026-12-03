@@ -241,6 +241,7 @@ added from the **Types** menu.
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
 | **Delete** | Stages the ticked objects for deletion. |
+| **Export...** in an app's title | Opens a panel to download the app as `<app>-<version>.spl`: see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
 | Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
@@ -319,6 +320,45 @@ staged with its copies, the changes aimed at it are reported as not
 attempted, and everything else is applied. An app that was created is never
 removed again by the page, even if copying into it partly failed: the failed
 copies stay staged and can be applied again.
+
+### Exporting an app
+
+**Export...** in an app's title opens a panel with one choice and a
+**Download** button. It saves the app's files as one package named
+`<app>-<version>.spl` (for example `easyadmin-1.9.2.spl`), a gzipped tar with
+the app's folder at its top. The version is the one in the app's `app.conf` (`[launcher] version`, else
+`[id] version`), local settings included; an app that sets neither, such as
+`launcher` on Splunk 10.6.1, is saved as `<app>.spl`. There is no `.tgz`
+choice: the two are the same format.
+
+This is separate from moving knowledge objects: the package holds the app's
+files, to install it as an app somewhere else. To move objects into an
+existing app, stage a copy.
+
+**Local settings** decides what happens to the app's `local` folder:
+
+| Choice | What the package holds |
+| --- | --- |
+| **Merge into default (how Splunk packages an app)**, the first choice | Each `local/<name>.conf` is merged into `default/<name>.conf`, key by key with the local value winning and stanzas only `local` has added at the end, and `metadata/local.meta` is merged into `metadata/default.meta`. A file that exists only under `local` is moved to `default`, and a local view replaces the default one. Files with no local counterpart are copied byte for byte, comments included. The package has no `local` folder. A merged `.conf` is rewritten from its settings, so its comments are not kept. |
+| **Keep local as its own folder (the app folder as it is on disk)** | Every file in the app's folder as it is, `local` and `local.meta` included. |
+
+Both choices leave out:
+
+- `passwords.conf` in any folder. Stored credentials are encrypted with the
+  `splunk.secret` of the instance they were made on, so they cannot be used
+  anywhere else, and a download would only leak them. The panel's message
+  after the download names what was left out (compiled Python files are
+  counted, not listed).
+- Compiled Python (`__pycache__` folders and `.pyc` files), and symbolic
+  links.
+
+Objects private to a user live under `etc/users`, not in the app, so they are
+never in a package. Lookup files in the app's `lookups` folder are included.
+
+Exporting needs `admin_all_objects`, because the files are read from disk
+without Splunk's per-object permissions; an account without it gets HTTP 403
+and no button. A package is limited to 64 MB of files and 20,000 files; over
+that, the endpoint answers 413 and the panel says so.
 
 ### Settings in the panel
 
@@ -573,8 +613,12 @@ User edits are logged with the user who made them, the user changed, the
 roles written and the names (never the values) of the other fields. No password
 is handled.
 
+Exporting an app needs `admin_all_objects` as well, because the files are
+read from disk; a package never holds `passwords.conf`.
+
 Role edits, object moves, copies, permission changes, settings edits (the
-names of the settings, never their values) and deletions, and app creations
+names of the settings, never their values) and deletions, app creations and
+app exports (user, app, merged or not, file count and size, never content)
 are logged to
 `$SPLUNK_HOME/var/log/splunk/easyadmin.log`, with the user, the role or
 object, and what was written:
@@ -671,8 +715,17 @@ are returned unless `all=1`.
 ```
 GET  /services/easyadmin/apps
 GET  /services/easyadmin/apps?type=macro&ns=nobody&app=search&name=my_macro
+GET  /services/easyadmin/apps?export=my_app&merge=1
 POST /services/easyadmin/apps
 ```
+
+`GET` with `export` returns one app's package instead of the model (see
+[Exporting an app](#exporting-an-app)): `filename`, `bytes`, `files`, `merged`,
+`excluded` (the paths left out) and `data`, the `.spl` as base64. `merge` is
+`1` (the default) or `0`. It needs `admin_all_objects` (403 otherwise); a name
+that is not an installed app is 404, a malformed name or `merge` value is 400,
+and an app over the size limits is 413. The model has `can_export`, true for
+callers who may export.
 
 `GET` returns `types`, `apps` (with `label`, `builtin` and `target`, whether
 objects can be moved into it), `objects`, `roles`, `users` and `warnings`
@@ -793,6 +846,15 @@ was not created is not attempted and is reported as an error.
   Config Service, so expect Splunk to refuse there (the page reports its
   reason for each app). This has not been tried on Cloud, nor on Splunk 9.3;
   it was observed on Splunk Enterprise 10.6.1 only.
+- Exporting an app packs the folder itself. Splunk's own `package` endpoint
+  was probed on Splunk Enterprise 10.6.1 and not used: it is deprecated, writes
+  the file under `share/splunk/app_packages` rather than anywhere a page can
+  download from, and Splunk Web does not serve it. Export has been tried on
+  10.6.1 only, not on 9.3 or Splunk Cloud Platform. On 10.6.1 the `search` app
+  (1273 files) exports as a 4.0 MB package in under a second; the 64 MB and
+  20,000-file limits are covered by unit tests, and no real app was large
+  enough to reach them. Whether Splunk's AppInspect API accepts an app that
+  reads other apps' files has not been confirmed.
 - JSON export and import are not in this version yet.
 
 ## Compatibility

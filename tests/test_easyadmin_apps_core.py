@@ -822,6 +822,30 @@ def test_model_says_whether_the_caller_can_create_apps():
         assert apps.read_model(FakeGateway(capabilities=caps))["can_create_apps"] is expected
 
 
+def test_model_says_whether_the_caller_can_export_apps():
+    for caps, expected in (((), False), (("edit_local_apps",), False), (("admin_all_objects",), True)):
+        assert apps.read_model(FakeGateway(capabilities=caps))["can_export"] is expected
+
+
+def test_a_get_with_export_returns_the_package_and_not_the_model():
+    class ExportGateway(FakeGateway):
+        def read_app_files(self, app):
+            self.calls.append(("read_app_files", app))
+            return [("default/app.conf", b"[launcher]\nversion = 2.0\n", 0o644)]
+
+    gateway = ExportGateway(capabilities=("admin_all_objects",))
+    status, body = apps.handle_request("GET", None, {"export": "myapp", "merge": "0"}, gateway, user="alice")
+    assert status == 200 and body["filename"] == "myapp-2.0.spl" and "apps" not in body
+    assert ("read_app_files", "myapp") in gateway.calls
+
+
+def test_export_errors_come_back_as_their_status():
+    status, body = apps.handle_request("GET", None, {"export": "myapp"}, FakeGateway(capabilities=("search",)))
+    assert status == 403 and body["messages"][0]["type"] == "ERROR"
+    status, _body = apps.handle_request("GET", None, {"export": "../x"}, FakeGateway(capabilities=("admin_all_objects",)))
+    assert status == 400
+
+
 # ------------------------------------- capability checks skip the theme lookup
 
 def test_a_details_click_reads_the_context_once_and_not_the_theme():
