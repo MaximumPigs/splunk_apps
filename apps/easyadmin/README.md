@@ -67,7 +67,7 @@ Open **Easy Admin > Role management**.
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
-| **Discard changes** | Drops all pending changes, on every tab. |
+| **Discard changes** | Drops all pending changes, on every tab, and any added columns. |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
@@ -116,6 +116,10 @@ is exported.
   Hover over the cell for the reason. Unticking cannot remove inherited
   access: change the role it comes from.
 - **Outlined** means an unsaved change.
+- **Highlighted column** (amber, with an `added here` badge) is a column you
+  added by name that no role has yet. It stays highlighted, across **Reload**
+  and across a save that does not give it to a role, until a save ticks it for
+  a role (then it is an ordinary column) or **Discard changes** removes it.
 
 Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
@@ -131,7 +135,7 @@ be seen and removed:
 | --- | --- |
 | `wildcard` | A pattern such as `*` or `_*`. As in Splunk itself, a pattern only matches internal indexes when it starts with an underscore. |
 | `not known here` | A name this instance has no index, capability or role for. Common when indexes are defined only on the indexers, or after something is deleted. |
-| `added here` | A column you added with **Add a column by name**; it disappears on reload unless you save a tick in it. |
+| `added here` | A column you added with **Add a column by name**, highlighted until it is saved. Saving a tick in it makes it an ordinary column; **Discard changes** removes it; **Reload** keeps it; refreshing the browser page loses it. |
 
 ### Settings tabs
 

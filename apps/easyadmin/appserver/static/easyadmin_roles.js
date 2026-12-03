@@ -130,6 +130,28 @@ require([
         return size(state.matrixPending) + size(state.settingsPending);
     }
 
+    function listsColumn(tab, name) {
+        var found = false;
+        $.each(tab.columns, function (i, column) {
+            if (column.name === name) { found = true; }
+        });
+        return found;
+    }
+
+    // Columns typed in by the user that no role has on the server yet: staged
+    // changes of their own, counted from the model so the count cannot drift.
+    function addedColumnCount() {
+        var count = 0;
+        if (!state.data) { return 0; }
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type !== 'matrix') { return; }
+            $.each(state.extraColumns[tab.id] || [], function (j, name) {
+                if (!listsColumn(tab, name)) { count += 1; }
+            });
+        });
+        return count;
+    }
+
     function el(tag, className, text) {
         var $node = $(document.createElement(tag));
         if (className) { $node.addClass(className); }
@@ -229,6 +251,15 @@ require([
                 if (tab.type === 'matrix' && !state.fieldByTab[tab.id]) {
                     state.fieldByTab[tab.id] = tab.fields[0].name;
                 }
+            });
+            // A column the server now lists (a save gave it to a role) is an
+            // ordinary column, not an added one: forget it, or it would come
+            // back as "added here" when its last tick is removed.
+            $.each(data.tabs, function (i, tab) {
+                if (tab.type !== 'matrix' || !state.extraColumns[tab.id]) { return; }
+                state.extraColumns[tab.id] = $.grep(state.extraColumns[tab.id], function (name) {
+                    return !listsColumn(tab, name);
+                });
             });
             // A pending change the server state now already satisfies is no
             // longer a change (someone else made it, or the save applied it).
@@ -352,7 +383,7 @@ require([
         var count = pendingCount();
         $root.find('.ea-save').prop('disabled', state.busy || !count)
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
-        $root.find('.ea-discard').prop('disabled', state.busy || !count);
+        $root.find('.ea-discard').prop('disabled', state.busy || !(count || addedColumnCount()));
     }
 
     function renderTabs() {
@@ -426,9 +457,10 @@ require([
             var addColumn = function () {
                 var name = $.trim($add.val());
                 var extra = state.extraColumns[tab.id] = state.extraColumns[tab.id] || [];
-                if (name && $.inArray(name, extra) === -1) { extra.push(name); }
+                if (name && $.inArray(name, extra) === -1 && !listsColumn(tab, name)) { extra.push(name); }
                 $add.val('');
                 renderBody(tab);
+                updateSaveButtons();
             };
             $add.on('keydown', function (event) {
                 if (event.which === 13) { addColumn(); }
@@ -456,6 +488,7 @@ require([
             $actions.append(el('button', 'btn ea-discard', 'Discard changes').on('click', function () {
                 state.matrixPending = newMap();
                 state.settingsPending = newMap();
+                state.extraColumns = {};
                 state.message = null;
                 render();
             }));
@@ -542,6 +575,7 @@ require([
                 $label.append(el('span', 'ea-badge', 'disabled'));
             }
             $th.attr('title', column.name);
+            if (column.kind === 'added') { $th.addClass('ea-column-added'); }
             $head.append($th.append($label));
         });
         $table.append(el('thead').append($head));
@@ -567,6 +601,9 @@ require([
                 }).prop('checked', checked).prop('disabled', !canEdit);
                 if (reason) {
                     $td.addClass('ea-effective').attr('title', reason);
+                }
+                if (column.kind === 'added') {
+                    $td.addClass('ea-added');
                 }
                 if (cellKey in state.matrixPending) {
                     $td.addClass('ea-changed');
@@ -845,7 +882,8 @@ require([
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
                 'effective through an imported role or a wildcard (hover for the reason). ' +
-                'An outlined cell is an unsaved change.';
+                'An outlined cell is an unsaved change. A highlighted column was added here and is ' +
+                'not saved yet: tick it for a role and save, or discard it.';
         }
         var hasList = $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
         return 'Each field is the value set on the role itself; "imported" shows what its ' +

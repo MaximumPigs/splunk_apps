@@ -45,6 +45,20 @@ def _classes(locator):
     return (locator.get_attribute("class") or "").split()
 
 
+def _column_header(page, name):
+    """A column header by its exact name (has_text is a substring match and finds the wrong one)."""
+    return page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s"))' % (ROOT, name))
+
+
+def _background(locator):
+    return locator.evaluate("el => getComputedStyle(el).backgroundColor")
+
+
+def _add_column(page, name):
+    page.locator(ROOT + " input.ea-add").fill(name)
+    page.locator(ROOT + " input.ea-add").press("Enter")
+
+
 def _open_tab(page, label):
     page.locator(ROOT + " .ea-tab", has_text=label).first.click()
     page.wait_for_selector(READY)
@@ -303,19 +317,68 @@ def test_discarding_a_list_setting_puts_back_the_list(roles_page, role):
 
 
 def test_add_a_column_by_name(roles_page, role, sandbox_client):
-    """A typed name becomes an 'added here' column that can be ticked and saved."""
+    """A typed name becomes a highlighted 'added here' column that can be ticked and saved."""
     page = roles_page
-    page.locator(ROOT + " input.ea-add").fill("splktest_added_index")
-    page.locator(ROOT + " input.ea-add").press("Enter")
-    header = page.locator(ROOT + " th.ea-column", has_text="splktest_added_index")
+    _add_column(page, "splktest_added_index")
+    header = _column_header(page, "splktest_added_index")
     assert header.locator(".ea-badge").inner_text() == "added here"
+    assert "ea-column-added" in _classes(header)
 
     _box(page, role, "splktest_added_index").check()
     _save(page)
     assert "splktest_added_index" in _as_set(_role(sandbox_client, role)["srchIndexesAllowed"])
-    # After the reload it is an entry this instance has no index for.
-    header = page.locator(ROOT + " th.ea-column", has_text="splktest_added_index")
+    # After the reload it is an entry this instance has no index for, and an ordinary column.
+    header = _column_header(page, "splktest_added_index")
     assert header.locator(".ea-badge").inner_text() == "not known here"
+    assert "ea-column-added" not in _classes(header)
+    assert "ea-added" not in _classes(_cell(_box(page, role, "splktest_added_index")))
+
+
+def test_added_column_is_highlighted_until_discarded(roles_page, role, shot):
+    """The request: an added column is highlighted until it is applied or discarded."""
+    page = roles_page
+    discard = page.locator(ROOT + " .ea-discard")
+    assert discard.is_disabled()
+
+    _add_column(page, "splktest_added_index")
+    header = _column_header(page, "splktest_added_index")
+    cell = _cell(_box(page, role, "splktest_added_index"))
+    assert "ea-column-added" in _classes(header)
+    assert "ea-added" in _classes(cell)
+    # The colour differs from an ordinary column's (not only a class), and the badge stays.
+    ordinary_header = _column_header(page, "_internal")
+    ordinary_cell = _cell(_box(page, role, "_internal"))
+    assert _background(header) != _background(ordinary_header)
+    assert _background(cell) != _background(ordinary_cell)
+    assert header.locator(".ea-badge").inner_text() == "added here"
+    shot(page, "edit-added-column")
+
+    # Nothing to save, but there is something to discard, from the click on.
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert discard.is_enabled()
+
+    # A tick in it keeps both the highlight and the changed outline, and survives Reload.
+    _box(page, role, "splktest_added_index").check()
+    assert "ea-added" in _classes(cell) and "ea-changed" in _classes(cell)
+    page.locator(ROOT + " .ea-actions button", has_text="Reload").click()
+    page.wait_for_selector(READY)
+    assert "ea-column-added" in _classes(_column_header(page, "splktest_added_index"))
+    assert _box(page, role, "splktest_added_index").is_checked()
+
+    discard.click()
+    assert _column_header(page, "splktest_added_index").count() == 0
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+    assert page.locator(ROOT + " .ea-discard").is_disabled()
+
+
+def test_added_column_without_ticks_survives_a_save(roles_page, role):
+    """Not applied and not discarded: an empty added column stays highlighted across a save."""
+    page = roles_page
+    _add_column(page, "splktest_added_index")
+    _box(page, role, "_internal").check()
+    _save(page)
+    assert "ea-column-added" in _classes(_column_header(page, "splktest_added_index"))
+    assert "ea-added" in _classes(_cell(_box(page, role, "splktest_added_index")))
 
 
 # ---------------------------------------------------------------- errors
@@ -351,6 +414,8 @@ def test_refused_role_is_listed_and_stays_unsaved(roles_page, role, sandbox_clie
     assert role in error
     box = _box(page, role, "splktest_no_such_capability", field="capabilities")
     assert box.is_checked() and "ea-changed" in _classes(_cell(box))
+    # Still not applied, so still highlighted.
+    assert "ea-column-added" in _classes(_column_header(page, "splktest_no_such_capability"))
     assert "splktest_no_such_capability" not in _as_set(_role(sandbox_client, role)["capabilities"])
 
 

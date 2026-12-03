@@ -28,6 +28,8 @@
     --ea-effective: #dcebf9;
     --ea-effective-hover: #cfe2f5;
     --ea-changed: #b86e00;
+    --ea-added-bg: #fdf0dc;
+    --ea-added-hover: #f7e2c0;
     --ea-count-bg: #f0a030;
     --ea-count-fg: #1a1c20;
     --ea-input-bg: #ffffff;
@@ -56,6 +58,8 @@
     --ea-effective: #1f3a57;
     --ea-effective-hover: #26476a;
     --ea-changed: #f0a030;
+    --ea-added-bg: #4a3512;
+    --ea-added-hover: #5a431a;
     --ea-count-bg: #f0a030;
     --ea-count-fg: #1a1c20;
     --ea-input-bg: #15181d;
@@ -279,6 +283,26 @@
 
 #easyadmin-roles .ea-table tbody tr:hover td.ea-effective {
     background: var(--ea-effective-hover);
+}
+
+/*
+ * A column added by name and not yet saved is a staged change of its own, so it
+ * takes the staged-change colour family used on the App management page. It is
+ * a background, not an outline, so a ticked cell in it still shows the amber
+ * outline of a changed cell; and it differs from the blue "effective" shade.
+ * The header is sticky, so its tint is opaque.
+ */
+#easyadmin-roles .ea-table thead th.ea-column-added {
+    background: var(--ea-added-bg);
+    box-shadow: inset 0 -3px 0 var(--ea-changed);
+}
+
+#easyadmin-roles .ea-table td.ea-added {
+    background: var(--ea-added-bg);
+}
+
+#easyadmin-roles .ea-table tbody tr:hover td.ea-added {
+    background: var(--ea-added-hover);
 }
 
 /* Tabs: one per area of role configuration. */

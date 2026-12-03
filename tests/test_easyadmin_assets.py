@@ -34,6 +34,14 @@ CONTRAST_PAIRS = [
     ("--ea-changed", "--ea-bg", 3.0),
 ]
 
+# Only the role management page highlights a staged added column: text on its tint, and the
+# changed-cell outline on it.
+ROLES_ONLY_CONTRAST_PAIRS = [
+    ("--ea-fg", "--ea-added-bg", 4.5),
+    ("--ea-fg", "--ea-added-hover", 4.5),
+    ("--ea-changed", "--ea-added-bg", 3.0),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -66,7 +74,7 @@ APPS_CONTRAST_PAIRS = [
 
 # (stylesheet, light palette selector, contrast pairs) for each page.
 SHEETS = [
-    ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS),
+    ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
     ("easyadmin_users.css", "#easyadmin-users", CONTRAST_PAIRS),
 ]
@@ -210,3 +218,19 @@ def test_an_open_panel_keeps_the_toolbar_clear():
     width = float(re.search(r"(?<![-\w])width\s*:\s*([\d.]+)px", panel[0]).group(1))
     padding = float(re.search(r"padding-right\s*:\s*([\d.]+)px", reserve[0]).group(1))
     assert padding >= width
+
+
+def test_an_added_column_keeps_its_highlight_on_hover():
+    """A column added by name and not yet saved is tinted like a staged change. The generic
+    row-hover rule outranks a plain td rule, so the hovered row needs its own rule or the
+    tint would vanish under the pointer."""
+    def background(selector):
+        found = []
+        for sel, body in _blocks("easyadmin_roles.css"):
+            if selector in [s.strip() for s in sel.split(",")]:
+                found.extend(re.findall(r"background\s*:\s*var\((--ea-[\w-]+)\)", body))
+        return found
+    assert background("#easyadmin-roles .ea-table td.ea-added") == ["--ea-added-bg"]
+    assert background("#easyadmin-roles .ea-table tbody tr:hover td.ea-added") == ["--ea-added-hover"]
+    # The header is sticky, so its tint must be opaque: a palette colour, not a transparent one.
+    assert background("#easyadmin-roles .ea-table thead th.ea-column-added") == ["--ea-added-bg"]
