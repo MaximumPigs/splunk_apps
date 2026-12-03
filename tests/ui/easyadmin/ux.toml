@@ -47,3 +47,11 @@ click = [
     '#easyadmin-apps button[data-fid="bulk-stage"]',
 ]
 ready = "#easyadmin-apps .ea-panel-refusal"
+
+# The export form for easyadmin itself: the choice about local settings.
+[[views.app_management.states]]
+name = "export"
+click = [
+    '#easyadmin-apps .ea-app[data-app="easyadmin"] .ea-export',
+]
+ready = "#easyadmin-apps .ea-panel .ea-export-choice"

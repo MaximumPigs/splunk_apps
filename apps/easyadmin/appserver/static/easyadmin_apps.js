@@ -1679,12 +1679,23 @@ require([
                 'aria-label': 'Discard new app ' + app.label + ' (' + app.name + ')',
                 title: 'Discard this new app and the changes staged into it'
             }));
-        } else if (app.target && state.data.can_create_apps) {
-            $titleRow.append(el('button', 'btn ea-clone', 'Clone...').prop('disabled', state.busy).attr({
-                type: 'button', 'data-app': app.name, 'data-fid': 'clone:' + app.name,
-                'aria-label': 'Clone app ' + app.label + ' (' + app.name + ')',
-                title: 'Stage a new app holding copies of this app\'s objects'
-            }));
+        } else {
+            if (app.target && state.data.can_create_apps) {
+                $titleRow.append(el('button', 'btn ea-clone', 'Clone...').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'clone:' + app.name,
+                    'aria-label': 'Clone app ' + app.label + ' (' + app.name + ')',
+                    title: 'Stage a new app holding copies of this app\'s objects'
+                }));
+            }
+            // The package is of the app's files as they are on disk: only for
+            // an app that is installed and listed, never the system folder.
+            if (app.target && app.name !== 'system' && state.data.can_export) {
+                $titleRow.append(el('button', 'btn ea-export', 'Export...').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'export:' + app.name,
+                    'aria-label': 'Export app ' + app.label + ' (' + app.name + ')',
+                    title: 'Download this app as a .spl package'
+                }));
+            }
         }
         $head.append($titleRow);
         var $meta = el('div', 'ea-app-meta');
@@ -2531,6 +2542,103 @@ require([
         update();
     }
 
+    function formatBytes(count) {
+        if (count >= 1024 * 1024) { return (count / (1024 * 1024)).toFixed(1) + ' MB'; }
+        return Math.max(1, Math.round(count / 1024)) + ' KB';
+    }
+
+    // The files an export left out, for the message: compiled Python is only
+    // counted (an installed app has dozens), anything else is named.
+    function leftOutText(paths) {
+        var named = [];
+        var compiled = 0;
+        $.each(paths, function (i, path) {
+            if (/(^|\/)__pycache__\//.test(path) || /\.py[co]$/.test(path)) { compiled += 1; } else { named.push(path); }
+        });
+        if (compiled) { named.push(plural(compiled, 'compiled Python file')); }
+        return named.join(', ');
+    }
+
+    // Hands the package to the browser as a download: the endpoint returns it
+    // as base64 inside JSON, as a persistent handler's payload is a string.
+    function saveBase64(filename, data) {
+        var binary = window.atob(data);
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i += 1) { bytes[i] = binary.charCodeAt(i); }
+        var url = window.URL.createObjectURL(new window.Blob([bytes], { type: 'application/gzip' }));
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        window.setTimeout(function () { window.URL.revokeObjectURL(url); }, 10000);
+    }
+
+    function downloadExport(panel) {
+        panel.working = true;
+        panel.status = null;
+        renderPanel();
+        $.ajax({ url: ENDPOINT, type: 'GET', dataType: 'json', cache: false,
+            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0' } })
+            .done(function (body) {
+                try {
+                    saveBase64(body.filename, body.data);
+                } catch (e) {
+                    panel.status = { ok: false, text: 'The package arrived but the browser could not save it.' };
+                    return;
+                }
+                var text = 'Downloaded ' + body.filename + ' (' + plural(body.files, 'file') + ', ' +
+                    formatBytes(body.bytes) + ').';
+                var left = leftOutText(body.excluded || []);
+                if (left) { text += ' Left out: ' + left + '.'; }
+                panel.status = { ok: true, text: text };
+            })
+            .fail(function (xhr) { panel.status = { ok: false, text: errorText(xhr) }; })
+            .always(function () {
+                panel.working = false;
+                if (state.panel === panel) {
+                    renderPanel();
+                    focusFid('export-download');
+                }
+            });
+    }
+
+    // The export form: what to do with the app's local settings, then Download.
+    function renderExportPanel($panel) {
+        var panel = state.panel;
+        var app = state.apps[panel.app];
+        $panel.append(el('h2', 'ea-panel-title', 'Export ' + (app ? app.label : panel.app))
+            .attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-muted', 'Downloads the app\'s files as one .spl package, to install as an app ' +
+            'elsewhere. To move knowledge objects into an existing app, stage a copy instead.'));
+        var $set = el('fieldset', 'ea-export-choice');
+        $set.append(el('legend', null, 'Local settings'));
+        $.each([[true, 'merge', 'Merge into default (how Splunk packages an app)'],
+            [false, 'keep', 'Keep local as its own folder (the app folder as it is on disk)']], function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: 'ea-export-merge', 'data-fid': 'export-' + option[1] })
+                .prop({ checked: panel.merge === option[0], disabled: !!panel.working })
+                .on('change', function () { panel.merge = option[0]; }));
+            $label.append(document.createTextNode(' ' + option[2]));
+            $set.append($label);
+        });
+        $panel.append($set);
+        $panel.append(el('p', 'ea-muted', 'Stored passwords (passwords.conf), compiled Python and symbolic links ' +
+            'are left out. Private objects belong to a user, not the app, so they are never included.'));
+        if (panel.status) {
+            $panel.append(el('div', 'ea-message ' + (panel.status.ok ? 'ea-success' : 'ea-error'), panel.status.text)
+                .attr({ role: panel.status.ok ? 'status' : 'alert', 'data-fid': 'export-status' }));
+        }
+        var $actions = el('div', 'ea-panel-actions');
+        $actions.append(el('button', 'btn btn-primary', panel.working ? 'Preparing...' : 'Download')
+            .prop('disabled', !!panel.working).attr({ type: 'button', 'data-fid': 'export-download' })
+            .on('click', function () { downloadExport(panel); }));
+        $actions.append(el('button', 'btn', 'Cancel').attr({ type: 'button', 'data-fid': 'export-cancel' })
+            .on('click', closePanel));
+        $panel.append($actions);
+    }
+
     function renderPanel() {
         var snap = snapshot();
         buildPanel();
@@ -2552,6 +2660,8 @@ require([
             renderObjectPanel($panel, state.byKey[state.panel.key]);
         } else if (state.panel.mode === 'newapp') {
             renderNewAppPanel($panel);
+        } else if (state.panel.mode === 'export') {
+            renderExportPanel($panel);
         } else {
             renderBulkPanel($panel);
         }
@@ -2983,6 +3093,11 @@ require([
     $root.on('click', '.ea-clone', function () {
         var name = this.getAttribute('data-app');
         openPanel(newAppPanel(name));
+    });
+
+    $root.on('click', '.ea-export', function () {
+        if (!leavePanel()) { return; }
+        openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, working: false, status: null });
     });
 
     $root.on('change', '.ea-select-app', function () {

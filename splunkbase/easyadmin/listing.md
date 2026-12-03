@@ -152,7 +152,8 @@ Open **Easy Admin > Role management**.
 | Control | What it does |
 | --- | --- |
 | **Show** | On a tab with several attributes, switches between them. Unsaved changes on all of them are kept. |
-| **Filter** | Narrows the columns (checkbox tabs) or the roles (settings tabs) to names containing the text. |
+| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
+| **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Discard changes** | Drops all pending changes. |

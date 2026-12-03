@@ -347,6 +347,96 @@ def test_apply_delta_preserves_order_and_drops_duplicates():
     assert core.apply_delta([], ["a", "a"], []) == ["a"]
 
 
+# ------------------------------------------- list caps, linear de-duplication
+
+PROVIDERS = "srchFederatedProvidersAllowed"
+
+
+class CountingText(str):
+    """A str that counts equality checks, to tell a set from a list scan."""
+
+    comparisons = 0
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        CountingText.comparisons += 1
+        return str.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+
+def test_list_setting_over_the_value_cap_is_refused():
+    values = ["p%d" % n for n in range(core.MAX_LIST_VALUES + 1)]
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("user", PROVIDERS, values, [])])
+    message = str(caught.value)
+    assert caught.value.status == 400
+    assert str(core.MAX_LIST_VALUES + 1) in message and str(core.MAX_LIST_VALUES) in message
+    assert PROVIDERS in message
+
+
+def test_list_setting_at_the_cap_is_accepted_in_order_without_duplicates():
+    unique = ["p%d" % n for n in range(core.MAX_LIST_VALUES - 3)]
+    values = unique + ["p0", "p1"] + ["last"]
+    assert len(values) == core.MAX_LIST_VALUES
+    plan = core.parse_changes([setting("user", PROVIDERS, values, [])])
+    wanted, _previous = plan["user"]["settings"][PROVIDERS]
+    assert wanted == unique + ["last"]
+
+
+def test_list_dedup_compares_in_linear_time():
+    CountingText.comparisons = 0
+    values = [CountingText("v%d" % n) for n in range(core.MAX_LIST_VALUES)]
+    plan = core.parse_changes([setting("user", PROVIDERS, values, [])])
+    assert len(plan["user"]["settings"][PROVIDERS][0]) == core.MAX_LIST_VALUES
+    # A list scan needs about 500,000 comparisons here; a set needs about one per value.
+    assert CountingText.comparisons < 10 * core.MAX_LIST_VALUES
+
+
+def test_apply_delta_compares_in_linear_time():
+    CountingText.comparisons = 0
+    grants = [CountingText("v%d" % n) for n in range(core.MAX_LIST_VALUES)]
+    assert len(core.apply_delta([], grants, [])) == core.MAX_LIST_VALUES
+    assert CountingText.comparisons < 10 * core.MAX_LIST_VALUES
+
+
+def _padded_body(total):
+    """A valid change plus padding, so the old code would apply it."""
+    head = json.dumps({"changes": [grant("user", "_internal")], "pad": ""})[:-2]
+    return head + "x" * (total - len(head) - 2) + '"}'
+
+
+def test_post_over_the_cap_is_refused_before_parsing_and_touches_nothing():
+    gateway = FakeGateway(roles={"user": {"srchIndexesAllowed": ["main"]}})
+    body = _padded_body(core.MAX_REQUEST_BYTES + 1)
+    status, result = core.handle_request("POST", body, gateway)
+    assert status == 413
+    text = result["messages"][0]["text"]
+    assert "16 MB" in text and "smaller batches" in text
+    assert gateway.writes == []
+
+
+def test_post_exactly_at_the_cap_is_not_refused_for_size():
+    head = '{"changes": [], "pad": "'
+    body = head + "x" * (core.MAX_REQUEST_BYTES - len(head) - 2) + '"}'
+    assert core.request_size(body) == core.MAX_REQUEST_BYTES
+    status, result = core.handle_request("POST", body, FakeGateway())
+    assert status == 400
+    assert "no changes" in json.dumps(result).lower()
+
+
+def test_the_role_cap_is_in_bytes_and_covers_form_bodies():
+    over = _padded_body(core.MAX_REQUEST_BYTES + 1)
+    assert core.handle_request("POST", over.encode("utf-8"), FakeGateway())[0] == 413
+    assert core.handle_request("POST", "changes=" + "x" * core.MAX_REQUEST_BYTES, FakeGateway())[0] == 413
+
+
+def test_both_pages_share_one_request_cap():
+    import easyadmin_apps_core as apps
+    assert apps.MAX_REQUEST_BYTES == core.MAX_REQUEST_BYTES == 16 * 1024 * 1024
+
+
 # ------------------------------------------------------------------- submit
 
 def test_submit_writes_each_role_once_across_tabs():

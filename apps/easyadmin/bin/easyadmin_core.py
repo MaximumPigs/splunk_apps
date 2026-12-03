@@ -149,6 +149,18 @@ EDIT_CAPABILITIES = ("edit_roles", "edit_roles_grantable")
 # runaway or hostile payload from making the handler issue unbounded writes.
 MAX_CHANGES = 5000
 
+# Values in one list setting (the Providers tab). Far above any real provider
+# list; it bounds the work done per change. Before this cap a 40,000-value list
+# kept the handler busy for 4.9 s on the live box, from any signed-in user.
+MAX_LIST_VALUES = 1000
+
+# The whole POST body of one save, in UTF-8 bytes. Splunk Web passed 64 MB
+# bodies through to the handler in a probe and splunkd's own
+# max_content_length is 2 GB, so the app sets its own backstop. The role page
+# and the app management page (easyadmin_apps_core) share it, so they cannot
+# drift apart.
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+
 # Longest single name or value accepted in a change. This bounds what gets
 # logged and forwarded; splunkd applies its own, tighter limits.
 MAX_VALUE_LENGTH = 4096
@@ -444,10 +456,17 @@ def _clean_setting(value, kind, field, position):
     if kind == "list":
         if not isinstance(value, list):
             raise EasyAdminError("Change %d: %s takes a list of values." % (position, field))
+        # Counted on the raw list, before any value is cleaned, so the cap
+        # bounds the work whatever the values are.
+        if len(value) > MAX_LIST_VALUES:
+            raise EasyAdminError("Change %d: %s has %d values; at most %d are accepted."
+                                 % (position, field, len(value), MAX_LIST_VALUES))
         cleaned = []
+        seen = set()
         for item in value:
             item = _clean_string(item, field + " value", position)
-            if item not in cleaned:
+            if item not in seen:
+                seen.add(item)
                 cleaned.append(item)
         return cleaned
     text = _clean_string(value, field, position, allow_empty=(kind == "text"))
@@ -534,8 +553,10 @@ def apply_delta(current, grant, revoke):
     """
     revoked = set(revoke)
     result = []
+    seen = set()
     for name in list(current) + list(grant):
-        if name not in revoked and name not in result:
+        if name not in revoked and name not in seen:
+            seen.add(name)
             result.append(name)
     return result
 
@@ -616,6 +637,33 @@ def submit_changes(gateway, raw_changes, user="unknown"):
     }
 
 
+def request_size(body):
+    """The size of a POST body in bytes (UTF-8 for text), 0 for no body."""
+    if body is None:
+        return 0
+    if isinstance(body, bytes):
+        return len(body)
+    return len(body.encode("utf-8", "replace"))
+
+
+def megabytes(count):
+    """A byte count for a message: "16 MB", "17.2 MB"; one decimal unless whole."""
+    value = round(count / (1024.0 * 1024.0), 1)
+    return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
+
+
+def check_request_size(body, user="unknown"):
+    """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413)."""
+    size = request_size(body)
+    if size > MAX_REQUEST_BYTES:
+        logger.warning("user=%s action=save refused: request is %d bytes, over the %d byte limit",
+                       user, size, MAX_REQUEST_BYTES)
+        raise EasyAdminError(
+            "This save is %s, and one save can send at most %s. Save the changes in smaller batches."
+            % (megabytes(size), megabytes(MAX_REQUEST_BYTES)), status=413)
+    return size
+
+
 def extract_changes(body):
     """Pull the change list out of a POST body.
 
@@ -652,6 +700,7 @@ def handle_request(method, body, gateway, user="unknown"):
         if method == "GET":
             return 200, read_model(gateway)
         if method == "POST":
+            check_request_size(body, user=user)
             return 200, submit_changes(gateway, extract_changes(body), user=user)
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:

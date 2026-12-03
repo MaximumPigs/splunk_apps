@@ -44,7 +44,9 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
     from urlparse import parse_qs
 
 import easyadmin_conf_core as conf_core
-from easyadmin_core import EasyAdminError, GatewayError, as_list, as_text, error_payload
+import easyadmin_export_core as export_core
+from easyadmin_core import (MAX_REQUEST_BYTES, EasyAdminError, GatewayError, as_list, as_text,
+                            error_payload, megabytes, request_size)
 
 logger = logging.getLogger("easyadmin")
 
@@ -111,8 +113,8 @@ MAX_CHANGES = 2000
 # probe passed bodies of 64 MB through Splunk Web to this handler, and
 # splunkd's own max_content_length is 2 GB. So the app sets its own cap. The
 # page mirrors it (easyadmin_apps.js) and refuses at staging; this is the
-# backstop. A 2000-object bulk permission change is about 6 MB.
-MAX_REQUEST_BYTES = 16 * 1024 * 1024
+# backstop. A 2000-object bulk permission change is about 6 MB. The value
+# lives in easyadmin_core, shared with the role page.
 MAX_NAME_LENGTH = 1024
 MAX_ROLES = 500
 
@@ -289,6 +291,9 @@ def build_model(app_entries, objects_by_type, failures, roles, users, context):
         "user": context.get("username") or "",
         "theme": context.get("theme"),
         "can_create_apps": can_create_apps(context),
+        # The export reads the app's files, which bypasses splunkd's per-object
+        # permissions: the same gate as the endpoint applies (export_core).
+        "can_export": "admin_all_objects" in (context.get("capabilities") or []),
     }
 
 
@@ -1198,21 +1203,6 @@ def _restart_required(gateway):
         return False
 
 
-def request_size(body):
-    """The size of a POST body in bytes (UTF-8 for text), 0 for no body."""
-    if body is None:
-        return 0
-    if isinstance(body, bytes):
-        return len(body)
-    return len(body.encode("utf-8", "replace"))
-
-
-def megabytes(count):
-    """A byte count for a message: "16 MB", "17.2 MB"; one decimal unless whole."""
-    value = round(count / (1024.0 * 1024.0), 1)
-    return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
-
-
 def check_request_size(body, user="unknown"):
     """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413)."""
     size = request_size(body)
@@ -1261,6 +1251,8 @@ def handle_request(method, body, query, gateway, user="unknown"):
     query = query or {}
     try:
         if method == "GET":
+            if query.get("export") is not None:
+                return 200, export_core.export_app(gateway, query, user)
             if query.get("type") is not None:
                 type_id, ns, app, name = parse_object_ref(query, "Object")
                 found = get_in_app(gateway, type_id, ns, app, name, full=True)

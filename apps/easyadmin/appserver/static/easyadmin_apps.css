@@ -553,6 +553,24 @@
     font-size: 12px;
 }
 
+#easyadmin-apps .ea-export-choice {
+    border: 0;
+    margin: 0 0 8px;
+    padding: 0;
+}
+
+#easyadmin-apps .ea-export-choice legend {
+    font-weight: 600;
+    color: var(--ea-fg);
+    border: 0;
+    margin-bottom: 4px;
+}
+
+#easyadmin-apps .ea-export-choice .ea-check {
+    display: flex;
+    margin-bottom: 4px;
+}
+
 #easyadmin-apps .ea-perms {
     border-collapse: collapse;
     width: 100%;

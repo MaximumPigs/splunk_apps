@@ -406,18 +406,114 @@ def test_imported_value_is_shown_under_a_setting(open_view, sandbox, shot):
     assert re.match(r"^imported: \d+$", cell.locator(".ea-imported").inner_text().strip())
 
 
-def test_filter_narrows_columns_and_roles(roles_page, role):
+NOTHING = "splktest_matches_nothing"
+
+
+def _role_filter(page, text):
+    """Fill "Filter roles" and wait for the grid it produces.
+
+    The page filters after a pause in typing, so what is on screen right after a
+    fill is the old grid: wait for the render that carries the new text.
+    """
+    page.locator(ROOT + " input.ea-role-filter").fill(text)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-role-filter') === text; }", arg=text)
+
+
+def _rows(page):
+    """The role names drawn, exactly (never has_text: names share prefixes)."""
+    return [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
+
+
+def _empty(page):
+    return page.locator(ROOT + " .ea-empty").inner_text()
+
+
+def test_role_and_column_filters_narrow_a_checkbox_tab_together(roles_page, role, shot):
+    """Indexes has Filter roles and Filter columns; each narrows its own axis."""
     page = roles_page
-    page.locator(ROOT + " input.ea-filter").fill("_inter")
+    assert page.locator(ROOT + " input.ea-role-filter").get_attribute("aria-label") == "Filter roles"
+    assert page.locator(ROOT + " input.ea-column-filter").get_attribute("aria-label") == "Filter columns"
+
+    _role_filter(page, role)
+    assert _rows(page) == [role]
+
+    page.locator(ROOT + " input.ea-column-filter").fill("_inter")
     names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
     assert names and all("_inter" in n for n in names)
-    page.locator(ROOT + " input.ea-filter").fill("splktest_matches_nothing")
-    assert page.locator(ROOT + " .ea-empty").inner_text() == "No columns match the filter."
+    assert _rows(page) == [role]
+    shot(page, "role-filter")
 
-    _open_tab(page, "Resources")
-    page.locator(ROOT + " input.ea-filter").fill(role)
-    rows = [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
-    assert rows == [role]
+    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
+    assert _empty(page) == "No columns match the filter."
+    page.locator(ROOT + " input.ea-column-filter").fill("")
+
+    _role_filter(page, NOTHING)
+    assert _empty(page) == "No roles match the filter."
+
+    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
+    assert _empty(page) == "No roles or columns match the filters."
+
+
+def test_role_filter_is_shared_by_every_tab(roles_page, role):
+    """One role filter for the whole page: its text and its narrowing follow the person."""
+    page = roles_page
+    _role_filter(page, role)
+    for label in ("Capabilities", "Inheritance", "Providers", "Restrictions", "Resources"):
+        _open_tab(page, label)
+        assert page.locator(ROOT + " input.ea-role-filter").input_value() == role
+        assert _rows(page) == [role]
+    # The settings tabs have the one role filter and no other.
+    assert page.locator(ROOT + " input.ea-filter").count() == 0
+    assert page.locator(ROOT + " input.ea-column-filter").count() == 0
+
+    _role_filter(page, NOTHING)
+    assert _empty(page) == "No roles match the filter."
+    # No role matches, so there is no table to wait for: wait for the message.
+    page.locator(ROOT + " .ea-tab", has_text="Indexes").first.click()
+    page.wait_for_selector(ROOT + " .ea-empty")
+    assert page.locator(ROOT + " input.ea-role-filter").input_value() == NOTHING
+    assert _empty(page) == "No roles match the filter."
+
+
+def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
+    """Typing filters once, after the pause; focus, caret and pending ticks survive."""
+    page = roles_page
+    box = _box(page, role, "_internal")
+    box.check()
+
+    page.evaluate("""(root) => {
+        window.__eaDraws = {tables: 0, bars: 0};
+        const count = (node, selector) => node.nodeType === 1
+            ? (node.matches(selector) ? 1 : 0) + node.querySelectorAll(selector).length : 0;
+        new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    window.__eaDraws.tables += count(node, 'table.ea-table');
+                    window.__eaDraws.bars += count(node, '.ea-toolbar');
+                }
+            }
+        }).observe(document.querySelector(root), {childList: true, subtree: true});
+    }""", ROOT)
+    page.locator(ROOT + " input.ea-role-filter").click()
+    page.locator(ROOT + " input.ea-role-filter").press_sequentially(role, delay=40)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-role-filter') === text; }", arg=role)
+    # Not one redraw per character, and the toolbar (and so the focus) untouched.
+    assert page.evaluate("() => Object.assign({}, window.__eaDraws)") == {"tables": 1, "bars": 0}
+    focus = page.evaluate("() => { const a = document.activeElement;"
+                          " return [a.className, a.value, a.selectionStart]; }")
+    assert "ea-role-filter" in focus[0].split() and focus[1] == role and focus[2] == len(role)
+
+    # Hiding the role keeps its pending change; showing it again draws it as before.
+    _role_filter(page, NOTHING)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _role_filter(page, role)
+    box = _box(page, role, "_internal")
+    assert box.is_checked() and "ea-changed" in _classes(_cell(box))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
 
 # ------------------------------------------------------------- read-only
