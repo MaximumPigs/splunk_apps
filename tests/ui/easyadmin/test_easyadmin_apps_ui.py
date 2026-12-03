@@ -1650,7 +1650,8 @@ def test_an_unstaged_setting_edit_is_asked_about_and_kept_if_declined(open_view,
     panel.locator("#ea-edit-value").fill("index=_audit")
     dialogs = _Dialogs(page, accept=False)
     page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard your edit to the setting "definition" of search macro "%s" and continue? '
+                            'It is not staged yet.' % name]
     assert page.locator(PANEL).count() == 1
     assert page.locator("#ea-edit-value").input_value() == "index=_audit"
     assert page.locator(ROOT + " .ea-busy").count() == 0
@@ -1672,8 +1673,8 @@ def test_a_half_typed_new_setting_counts_as_typing(open_view, macro):
     panel.locator("#ea-add-name").fill("errormsg")
     dialogs = _Dialogs(page)
     page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
-    assert len(dialogs.seen) == 2, dialogs.seen
-    assert "Discard what you typed" in dialogs.seen[0] and "Discard the staged changes" in dialogs.seen[1]
+    assert dialogs.seen == ['Discard the staged changes to 1 object and the new setting "errormsg" of search macro '
+                            '"%s"? Nothing has been applied yet.' % name]
     assert page.locator(PANEL).count() == 0
     assert page.locator(ROOT + " .ea-apply").is_disabled()
     panel = _open_object_panel(page, name)
@@ -1686,7 +1687,7 @@ def test_new_app_with_a_half_filled_form_asks_then_opens_a_fresh_form(open_view)
     _fill(page, "name", NEW_APP)
     dialogs = _Dialogs(page, accept=False)
     page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard what you typed in the New app form and continue? It is not staged yet.']
     assert page.locator(PANEL + ' input[data-fid="newapp-name"]').input_value() == NEW_APP
     dialogs.accept = True
     page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
@@ -1708,5 +1709,69 @@ def test_untouched_clone_form_and_bulk_choices(open_view, macro):
     page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
     page.locator(PANEL + " #ea-sharing").select_option("global")
     page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard the permissions you chose for 1 selected object and continue? '
+                            'They are not staged yet.']
     assert page.locator(PANEL).count() == 0
+
+
+def test_discard_changes_with_typing_declined_keeps_both(open_view, macro):
+    """One question names the staged changes and the typing; declining keeps both."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    panel = _open_object_panel(page, name)
+    panel.locator('button[data-fid="setting-edit:definition"]').click()
+    panel.locator("#ea-edit-value").fill("index=_audit")
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard the staged changes to 1 object and your edit to the setting "definition" of '
+                            'search macro "%s"? Nothing has been applied yet.' % name]
+    assert page.locator(PANEL).count() == 1
+    assert page.locator("#ea-edit-value").input_value() == "index=_audit"
+    assert page.locator(ROOT + " .ea-apply").is_enabled()
+    assert "will be deleted" in _object(page, "search", name).inner_text()
+
+
+def test_a_changed_clone_form_is_named_in_the_prompt(open_view):
+    page = _open(open_view)
+    label = page.locator(ROOT + ' .ea-app[data-app="search"] .ea-app-title').inner_text()
+    shown = '"%s" (search)' % label if label != "search" else '"search"'
+    page.locator(ROOT + ' button[data-fid="clone:search"]').click()
+    _fill(page, "name", CLONE_APP)
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard what you typed in the form to clone %s and continue? '
+                            'It is not staged yet.' % shown]
+    assert page.locator(PANEL).count() == 1
+    assert page.locator(PANEL + ' input[data-fid="newapp-name"]').input_value() == CLONE_APP
+
+
+def test_an_edit_and_a_new_setting_are_both_named(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    panel = _open_object_panel(page, name)
+    panel.locator('button[data-fid="setting-edit:definition"]').click()
+    panel.locator("#ea-edit-value").fill("index=_audit")
+    panel.locator("#ea-add-name").fill("errormsg")
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard your edit to the setting "definition" and the new setting "errormsg" of '
+                            'search macro "%s" and continue? They are not staged yet.' % name]
+    assert page.locator(PANEL).count() == 1
+
+
+def test_discard_changes_with_an_untouched_panel_asks_once(open_view, macro):
+    """Regression guard for the combined prompt: no typing, so it names the staged changes only."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    _open_object_panel(page, name)
+    dialogs = _Dialogs(page)
+    page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard the staged changes to 1 object? Nothing has been applied yet.']
+    assert page.locator(PANEL).count() == 0
+    assert page.locator(ROOT + " .ea-apply").is_disabled()

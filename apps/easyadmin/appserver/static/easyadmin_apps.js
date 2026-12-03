@@ -1325,11 +1325,14 @@ require([
         $actions.append(el('button', 'btn ea-discard', count ? 'Discard changes to ' + staged : 'Discard changes')
             .attr({ type: 'button', 'data-fid': 'discard' })
             .prop('disabled', state.busy || !count).on('click', function () {
-                if (!leavePanel()) { return; }
-                // Staged work can be large and is not recoverable: ask first.
-                if (!window.confirm('Discard the staged changes to ' + staged + '? Nothing has been applied yet.')) {
+                // Staged work can be large and is not recoverable: ask first, once,
+                // naming any typing in the open panel that goes with it.
+                var draft = panelDraft();
+                if (!window.confirm('Discard the staged changes to ' + staged + (draft ? ' and ' + draft.what : '') +
+                    '? Nothing has been applied yet.')) {
                     return;
                 }
+                leavePanel(true);
                 state.pending = newMap();
                 state.newApps = newMap();
                 syncApps();
@@ -2675,34 +2678,56 @@ require([
         return { mode: 'newapp', cloneOf: cloneOf, draft: newAppDraft(cloneOf), initial: newAppDraft(cloneOf) };
     }
 
-    // Whether the open panel holds input that is not staged yet, which closing
-    // it would lose. The object panel's other controls stage as they change.
-    function panelTyping() {
+    // What the open panel holds that is not staged yet, which closing it would
+    // lose, or null when it holds nothing. ``what`` names it, so the question
+    // asked before throwing it away says what is at stake; ``many`` picks
+    // "they are" over "it is". The object panel's other controls stage as they
+    // change.
+    function panelDraft() {
         var panel = state.panel;
-        if (!panel) { return false; }
+        if (!panel) { return null; }
         if (panel.mode === 'object') {
             var edit = state.settingEdit;
             var add = state.settingAdd[panel.key];
-            return !!((edit && edit.key === panel.key && edit.value !== edit.original) ||
-                (add && (add.name || add.value)));
+            var parts = [];
+            if (edit && edit.key === panel.key && edit.value !== edit.original) {
+                parts.push('your edit to the setting ' + quoted(edit.name));
+            }
+            if (add && (add.name || add.value)) {
+                var addName = $.trim(add.name || '');
+                parts.push(addName ? 'the new setting ' + quoted(addName) : 'the new setting you started');
+            }
+            if (!parts.length) { return null; }
+            // The object can be gone after a reload, which closes the panel
+            // anyway; say what is lost without it then.
+            var obj = state.byKey[panel.key];
+            var of = obj ? ' of ' + (state.typeLabels[obj.type] || obj.type).toLowerCase() + ' ' + quoted(obj.name) : '';
+            return { what: parts.join(' and ') + of, many: parts.length > 1 };
         }
         if (panel.mode === 'bulk') {
-            return !!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms));
+            if (!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms))) { return null; }
+            var count = 0;
+            $.each(keys(state.selected), function (i, k) { if (state.byKey[k]) { count += 1; } });
+            return { what: 'the permissions you chose for ' + plural(count, 'selected object'), many: true };
         }
         var changed = false;
         $.each(['name', 'label', 'visible', 'description', 'author', 'version'], function (i, field) {
             if (panel.draft && panel.initial && panel.draft[field] !== panel.initial[field]) { changed = true; }
         });
-        return changed;
+        if (!changed) { return null; }
+        return { what: panel.cloneOf ? 'what you typed in the form to clone ' + appText(panel.cloneOf)
+            : 'what you typed in the New app form', many: false };
     }
 
     // Called first by the toolbar's buttons, which the panel no longer covers.
     // Closes the open panel, asking first when that would lose typing; false
-    // means the person declined and the button must do nothing.
-    function leavePanel() {
+    // means the person declined and the button must do nothing. ``asked`` is
+    // true when the caller's own question already covered the typing.
+    function leavePanel(asked) {
         if (!state.panel) { return true; }
-        if (panelTyping() && !window.confirm('Discard what you typed in the panel and continue? ' +
-            'It is not staged yet.')) {
+        var draft = asked ? null : panelDraft();
+        if (draft && !window.confirm('Discard ' + draft.what + ' and continue? ' +
+            (draft.many ? 'They are' : 'It is') + ' not staged yet.')) {
             return false;
         }
         // The drafts go too, or a reopened panel would still show the editor.
