@@ -695,7 +695,7 @@ require([
     function csvText(rows) {
         // The byte order mark makes spreadsheet programs read the file as
         // UTF-8; written as an escape to keep this source ASCII.
-        return '﻿' + $.map(rows, function (row) {
+        return '\uFEFF' + $.map(rows, function (row) {
             return $.map(row, csvCell).join(',') + '\r\n';
         }).join('');
     }
