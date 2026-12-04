@@ -32,10 +32,14 @@ def _export(page):
 
 
 def _cell_of(rows, user, column):
-    """One cell: the row is found by an exact match on the first cell."""
+    """One cell: the row is found by an exact match on the first cell.
+
+    The column is looked up after the first one: the first header is "user", which is
+    also the name of a built-in role, so a plain ``index`` would return the name column.
+    """
     found = [r for r in rows[1:] if r[0] == user]
     assert len(found) == 1, "expected one row for %s, got %d" % (user, len(found))
-    return found[0][rows[0].index(column)]
+    return found[0][rows[0].index(column, 1)]
 
 
 def _message(page):
