@@ -234,3 +234,38 @@ def test_an_added_column_keeps_its_highlight_on_hover():
     assert background("#easyadmin-roles .ea-table tbody tr:hover td.ea-added") == ["--ea-added-hover"]
     # The header is sticky, so its tint must be opaque: a palette colour, not a transparent one.
     assert background("#easyadmin-roles .ea-table thead th.ea-column-added") == ["--ea-added-bg"]
+
+
+def _media_of_rules(css):
+    """[(media prelude or None, selector, body)] for each rule, tracking @media nesting by brace depth."""
+    text = _text(css)
+    found, stack, pos = [], [], 0
+    for m in re.finditer(r"[{}]", text):
+        chunk = text[pos:m.start()].strip()
+        if m.group() == "{":
+            if chunk.startswith("@media"):
+                stack.append(chunk)
+            else:
+                end = text.index("}", m.end())
+                found.append((stack[-1] if stack else None, chunk, text[m.end():end]))
+                stack.append(None)
+        else:
+            if stack:
+                stack.pop()
+        pos = m.end()
+    return found
+
+
+def test_the_toolbar_reserves_room_only_where_the_window_holds_both():
+    """Below a width the toolbar and the 440px panel cannot sit side by side: the reservation is then
+    dropped so the panel covers the toolbar as before 1.7.1 (the owner's choice, item 85). The width is
+    only sanity-checked here (padding plus room for the buttons); the UI test measures it in a browser."""
+    wanted = {"#easyadmin-apps.ea-panel-open .ea-toolbar", "#easyadmin-apps.ea-panel-open .ea-selection"}
+    rules = [(media, body) for media, sel, body in _media_of_rules("easyadmin_apps.css")
+             if wanted <= {s.strip() for s in sel.split(",")}]
+    assert rules, "no rule keeps the toolbar clear of an open panel"
+    media, body = rules[0]
+    assert media, "the reservation applies in every window width, so a narrow one squeezes the buttons"
+    floor = float(re.search(r"\(\s*min-width\s*:\s*([\d.]+)px\s*\)", media).group(1))
+    padding = float(re.search(r"padding-right\s*:\s*([\d.]+)px", body).group(1))
+    assert floor >= padding + 200

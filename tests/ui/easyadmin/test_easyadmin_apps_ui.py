@@ -1946,3 +1946,53 @@ def test_an_untouched_permissions_panel_closes_without_asking(open_view, macro):
     page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
     assert dialogs.seen == [] and page.locator(PANEL).count() == 0
     _idle(page)
+
+
+# Keep in step with the @media (min-width) in easyadmin_apps.css.
+NARROW_BREAKPOINT = 700
+
+
+def _stage_a_deletion(page, name):
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    assert page.locator(ROOT + " .ea-apply").is_enabled()
+
+
+def test_a_narrow_window_lets_the_panel_cover_the_toolbar(open_view, macro, shot):
+    """Below the breakpoint nothing is reserved for a panel: it covers the toolbar, as before 1.7.1,
+    and the buttons are reachable again once it is closed."""
+    name = macro()
+    page = _open(open_view)
+    _stage_a_deletion(page, name)
+    page.set_viewport_size({"width": NARROW_BREAKPOINT - 100, "height": 900})
+    parts = (".ea-toolbar", ".ea-selection")
+    padding = "e => getComputedStyle(e).paddingRight"
+    before = {part: page.locator(ROOT + " " + part).first.evaluate(padding) for part in parts}
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(PANEL).wait_for()
+    # Checked first: whether Apply is hit by the panel also depends on how the buttons wrap.
+    # The bars have a padding of their own, so compare with the panel closed, not with 0.
+    for part in parts:
+        now = page.locator(ROOT + " " + part).first.evaluate(padding)
+        assert now == before[part], (part, now, before[part])
+    covered = _uncovered(page, "apply")
+    assert covered.startswith("covered by") and "ea-panel" in covered, covered
+    shot(page, "app_management_panel_narrow_window")
+    page.keyboard.press("Escape")
+    page.locator(PANEL).wait_for(state="detached")
+    assert _uncovered(page, "apply") == "ok"
+
+
+def test_a_panel_just_above_the_breakpoint_still_reserves_room_for_itself(open_view, macro):
+    """Just above the breakpoint the toolbar and the selection bar still keep clear of the panel.
+    (The buttons themselves only all fit from about 1150px: measured, and left for a later change.)"""
+    name = macro()
+    page = _open(open_view)
+    _stage_a_deletion(page, name)
+    page.set_viewport_size({"width": NARROW_BREAKPOINT + 60, "height": 900})
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(PANEL).wait_for()
+    for part in (".ea-toolbar", ".ea-selection"):
+        padding = page.locator(ROOT + " " + part).first.evaluate("e => getComputedStyle(e).paddingRight")
+        assert padding == "456px", (part, padding)
