@@ -436,6 +436,38 @@ def test_reload_during_the_pause_keeps_the_typed_filter(open_view, macro):
     assert _redraws(page) == {"grids": 0, "bars": 0}
 
 
+def test_typing_and_deleting_a_character_in_the_pause_redraws_nothing(open_view):
+    """A character typed and deleted before the pause ends leaves the grid as it was."""
+    page = _open(open_view)
+    _app_filter(page, "easy")   # one filter already applied, the other empty
+    _watch_redraws(page)
+    # Both edits of both fields in one call, so the pause cannot run out in
+    # between on a slow machine.
+    page.evaluate("""(root) => {
+        const type = (selector, text) => {
+            const input = document.querySelector(root + ' ' + selector);
+            input.value = text;
+            input.dispatchEvent(new Event('input', {bubbles: true}));
+        };
+        type('.ea-app-filter', 'easyx');
+        type('.ea-app-filter', 'easy');
+        type('.ea-filter', 'x');
+        type('.ea-filter', '');
+    }""", ROOT)
+    page.wait_for_timeout(PAUSE_MS * 2)   # the timer has fired by now
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+    grid = page.locator(ROOT + " .ea-grid-wrap")
+    assert grid.get_attribute("data-app-filter") == "easy"
+    assert grid.get_attribute("data-filter") == ""
+    assert page.locator(ROOT + " .ea-app-filter").input_value() == "easy"
+    assert page.locator(ROOT + " .ea-filter").input_value() == ""
+    apps = page.locator(ROOT + " .ea-app").evaluate_all("nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert apps == ["easyadmin"]
+    # Positive control: a real change does redraw, so the observer is alive.
+    _app_filter(page, "easyadmin")
+    assert _redraws(page) == {"grids": 1, "bars": 0}
+
+
 def test_select_all_in_an_app_selects_what_it_shows(open_view, macro):
     """One tick in an app's header selects every object shown in it; half-ticked when only some are."""
     first, second = macro(), macro()
