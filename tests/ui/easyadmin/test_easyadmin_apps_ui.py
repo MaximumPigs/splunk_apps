@@ -12,6 +12,7 @@ import urllib.parse
 
 import pytest
 
+from splk import ux as splk_ux
 from splk.rest import SplunkError
 
 APP = "easyadmin"
@@ -176,6 +177,33 @@ def _struck(row):
     """Whether the row's name is drawn with a line through it (computed style, not the class)."""
     return "line-through" in row.locator(".ea-object-name").evaluate(
         "n => getComputedStyle(n).textDecorationLine")
+
+
+_COLOURS_JS = """n => {
+    const opaque = bg => {
+        const m = bg.match(/rgba?\\(([^)]+)\\)/);
+        const parts = m ? m[1].split(/[ ,\\/]+/).filter(Boolean) : [];
+        return parts.length === 3 || (parts.length === 4 && parseFloat(parts[3]) > 0.5);
+    };
+    let b = n;
+    while (b && b.nodeType === 1 && !opaque(getComputedStyle(b).backgroundColor)) { b = b.parentElement; }
+    return [getComputedStyle(n).color,
+            getComputedStyle(b && b.nodeType === 1 ? b : document.body).backgroundColor];
+}"""
+
+
+def _contrast(locator):
+    """WCAG contrast ratio of an element's text against the first opaque background at or above it."""
+    text, background = locator.evaluate(_COLOURS_JS)
+    lights = [splk_ux.relative_luminance(splk_ux.parse_css_color(c)) for c in (text, background)]
+    return (max(lights) + 0.05) / (min(lights) + 0.05)
+
+
+def _check_moving_out_row(origin):
+    """The struck "moving to" row reads as struck and is legible: name and label at WCAG AA (4.5)."""
+    assert _struck(origin)
+    assert _contrast(origin.locator(".ea-object-name")) >= 4.5
+    assert _contrast(origin.locator(".ea-badge-changed").first) >= 4.5
 
 
 def _apply(page):
@@ -979,7 +1007,8 @@ def _stage_move_to_launcher(page, name):
 
 def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, shot):
     """An object with a staged move is still listed in the app it is leaving, struck through
-    and labelled, as a deletion is; the box it is going to shows the real row, not struck."""
+    and labelled, as a deletion is; the box it is going to shows the real row, not struck.
+    The row is checked and drawn in both themes (the UX audit cannot stage a move)."""
     name = macro()
     page = _open(open_view)
     _stage_move_to_launcher(page, name)
@@ -992,7 +1021,7 @@ def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, sho
     assert origin.get_attribute("draggable") is None
     assert "ea-changed" in origin.get_attribute("class")
     # The label's meaning is carried by its style too (lesson ux-label-meaning-needs-matching-style).
-    assert _struck(origin)
+    _check_moving_out_row(origin)
 
     real = _object(page, "launcher", name)
     assert real.count() == 1 and "moving from search" in real.inner_text()
@@ -1006,6 +1035,12 @@ def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, sho
     page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
     page.keyboard.press("Escape")
     shot(page, "app_management_staged_move_origin")
+    # The audit cannot stage a move (its states only click, and the dev Splunk has no movable
+    # object), so the other theme is drawn here: flip the class the page sets itself. Last step,
+    # as any render() puts the page's own theme back.
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    _check_moving_out_row(origin)
+    shot(page, "app_management_staged_move_origin_other_theme")
 
 
 def test_the_struck_row_discards_the_move(open_view, macro):
