@@ -9,7 +9,8 @@
  *             at the next sign-in)
  *
  * It tracks every cell the user has changed, on both tabs, and submits all of
- * them in one request.
+ * them in one request. Either tab can also be exported to CSV, built in the
+ * page from the saved state.
  *
  * Rendering only: what a change means, validation and the writes themselves
  * live server-side in bin/easyadmin_users_core.py, where they are unit tested.
@@ -107,6 +108,7 @@ require([
         settingPending: newMap(), // user+field -> {value, previous}
         actionPending: newMap(),  // user+action -> true
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
+        exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
         busy: false,
         message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
@@ -405,6 +407,17 @@ require([
         $bar.append($filter);
 
         var $actions = el('span', 'ea-actions');
+        // Export reads only saved data and changes nothing, so a read-only
+        // user gets it too.
+        $actions.append(el('input', 'ea-export-inherit').attr({ type: 'checkbox', id: 'ea-export-inherit' })
+            .prop('checked', state.exportInheritance).on('change', function () {
+                state.exportInheritance = this.checked;
+            }));
+        $actions.append(el('label', 'ea-export-inherit-label', 'Show inheritance in CSV')
+            .attr('for', 'ea-export-inherit'));
+        $actions.append(el('button', 'btn ea-export', 'Export CSV')
+            .attr({ type: 'button', title: 'Saved values of the users shown, as a CSV file' })
+            .on('click', exportCsv));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
             load();
@@ -630,6 +643,7 @@ require([
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
         $wrap.attr('data-filter', state.filter);
+        updateExportButton();
         if (!state.data.users.length) {
             $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
             return;
@@ -644,6 +658,144 @@ require([
         } else {
             renderSettings($wrap, users);
         }
+    }
+
+    // ---------------------------------------------------------------- CSV export
+    //
+    // Built here from the saved model (state.data), never from the pending
+    // maps: the file is a record of what Splunk holds. Rows follow the user
+    // filter. Nothing goes to the server.
+
+    function exportIsEmpty() {
+        return !state.data.users.length || !visibleUsers().length;
+    }
+
+    // Called from renderBody, which the filter's input handler calls, so the
+    // label follows the text as it is typed.
+    function updateExportButton() {
+        $root.find('.ea-export').text(state.filter ? 'Export filtered CSV' : 'Export CSV')
+            .prop('disabled', state.busy || exportIsEmpty());
+    }
+
+    // Spreadsheet programs run a cell that starts with one of these as a
+    // formula, so a user's own text (a full name, an email) could act on
+    // whoever opens the file. A leading apostrophe makes it text. A plain
+    // whole number stays as it is.
+    function csvCell(value) {
+        var text = value === null || value === undefined ? '' : String(value);
+        if (/^[=+\-@\t\r]/.test(text) && !/^-?\d+$/.test(text)) {
+            text = "'" + text;
+        }
+        if (/[",\r\n]/.test(text)) {
+            text = '"' + text.replace(/"/g, '""') + '"';
+        }
+        return text;
+    }
+
+    function csvText(rows) {
+        // The byte order mark makes spreadsheet programs read the file as
+        // UTF-8; written as an escape to keep this source ASCII.
+        return '﻿' + $.map(rows, function (row) {
+            return $.map(row, csvCell).join(',') + '\r\n';
+        }).join('');
+    }
+
+    function roleRows(users) {
+        var roles = state.data.roles;
+        var rows = [['user'].concat($.map(roles, function (role) { return role.name; }))];
+        $.each(users, function (i, user) {
+            var row = [user.name];
+            $.each(roles, function (j, role) {
+                if ($.inArray(role.name, user.roles) !== -1) {
+                    row.push('X');
+                } else if (state.exportInheritance && user.inherited[role.name]) {
+                    row.push('I');
+                } else {
+                    row.push('');
+                }
+            });
+            rows.push(row);
+        });
+        return rows;
+    }
+
+    // The settings table, less its two actions: neither is state Splunk
+    // reports (a new password cannot be read back), and "locked out" is.
+    function settingRows(users) {
+        var head = ['user'];
+        $.each(state.data.fields, function (i, field) {
+            head.push(field.name);
+            if (state.exportInheritance && field.name === 'defaultApp') {
+                head.push('defaultApp (from roles)');
+            }
+        });
+        head.push('locked_out');
+        var rows = [head];
+        $.each(users, function (i, user) {
+            var row = [user.name];
+            $.each(state.data.fields, function (j, field) {
+                row.push(user[field.name]);
+                if (state.exportInheritance && field.name === 'defaultApp') {
+                    row.push(user.defaultAppEffective);
+                }
+            });
+            row.push(user.locked_out ? 'Yes' : 'No');
+            rows.push(row);
+        });
+        return rows;
+    }
+
+    function pad(number) {
+        return (number < 10 ? '0' : '') + number;
+    }
+
+    function exportFileName() {
+        var now = new Date();
+        return ['easyadmin-users', state.tabId,
+            now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate())].join('-') + '.csv';
+    }
+
+    // Unsaved changes that fall inside the file, which therefore does not show them.
+    function leftOutCount(users) {
+        var shown = newMap();
+        var count = 0;
+        var name;
+        $.each(users, function (i, user) { shown[user.name] = true; });
+        var maps = state.tabId === 'roles' ? [state.rolePending] : [state.settingPending, state.actionPending];
+        $.each(maps, function (i, map) {
+            for (name in map) {
+                if (shown[name.split(SEP)[0]]) { count += 1; }
+            }
+        });
+        return count;
+    }
+
+    function exportCsv() {
+        if (exportIsEmpty()) { return; }
+        var users = visibleUsers();
+        var rows = state.tabId === 'roles' ? roleRows(users) : settingRows(users);
+        var fileName = exportFileName();
+        var blob = new Blob([csvText(rows)], { type: 'text/csv;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+
+        var lines = ['Exported ' + fileName + ': ' + (rows.length - 1) + ' user(s), ' +
+            (rows[0].length - 1) + ' column(s).'];
+        if (state.filter) {
+            lines.push('Only the users matching "' + state.filter + '" were exported.');
+        }
+        var left = leftOutCount(users);
+        if (left) {
+            lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
     }
 
     function legend() {

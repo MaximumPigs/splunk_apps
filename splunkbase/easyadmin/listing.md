@@ -176,6 +176,17 @@ time zone and default app, an **Unlock** box on locked-out users and a
 cannot create or delete users or set passwords, and lists any user that is not a
 native Splunk user read-only.
 
+**Export CSV** on either tab saves it as `easyadmin-users-` followed by the tab
+name and the date, with one row per user. It is built in the page, holds the
+saved state only (unsaved changes are left out and counted), follows **Filter
+users**, and is open to read-only users.
+
+- **Roles**: one column per role. `X` means the user holds the role directly,
+  and with **Show inheritance in CSV** on, `I` means it is inherited.
+- **Settings**: `realname`, `email`, `tz`, `defaultApp` and `locked_out`. With
+  **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
+  user gets in the end.
+
 ### Exporting a tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per role. It is

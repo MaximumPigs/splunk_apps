@@ -177,7 +177,8 @@ appears then, not on each keystroke.
 Open **Easy Admin > User management**. It has two tabs, and changes on both are
 saved together with one **Save** (the same controls as Role management: a
 filter, **Reload**, **Discard changes**, the Save count, and the page follows
-your Splunk theme).
+your Splunk theme). **Export CSV** saves the open tab as a file: see
+[Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
 - **Roles** has the users down the side and every role across the top, one
   checkbox per cell. A tick means the user holds the role directly. A shaded
@@ -214,6 +215,30 @@ SAML), which must be changed there. The `type` values Splunk reports for such
 users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as
 read-only rather than recognising them by name.
+
+### Exporting a users tab to CSV
+
+**Export CSV** saves the open tab as a CSV file with one row per user, named
+`easyadmin-users-<tab>-<date>.csv`. It is built in the page: nothing is sent to
+the server, and read-only users can use it too.
+
+- **Roles**: one column per role. A cell says `X` where the user holds the role
+  directly. With **Show inheritance in CSV** on (the default, kept while the
+  page is open), a shaded cell says `I` (inherited). Anything else is blank.
+- **Settings**: one column each for `realname`, `email`, `tz` and `defaultApp`
+  (the value set on the user itself, blank when the user takes their roles'
+  default) and `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
+  on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user
+  gets in the end. **Next sign-in** is not exported: Splunk does not report it.
+- The file holds the **saved** state. Unsaved changes are left out and the page
+  says how many.
+- The export follows **Filter users**: only the users matching it are exported,
+  and the button then reads **Export filtered CSV**. It is disabled when no user
+  is shown.
+- Values with commas or quotes are quoted as CSV requires, and a cell that a
+  spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) is
+  written with a leading apostrophe. The file is UTF-8 and starts with a byte
+  order mark.
 
 ### How a user save is applied
 

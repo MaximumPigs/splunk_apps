@@ -129,7 +129,20 @@
 #easyadmin-users .ea-actions {
     margin-left: auto;
     display: inline-flex;
+    align-items: center;
     gap: 8px;
+}
+
+/* The export option sits beside the Export button: box and label on one line. */
+#easyadmin-users input.ea-export-inherit {
+    margin: 0 -4px 0 0;
+}
+
+#easyadmin-users .ea-export-inherit-label {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ea-fg);
 }
 
 #easyadmin-users .ea-message {
