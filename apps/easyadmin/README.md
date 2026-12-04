@@ -397,7 +397,7 @@ existing app, stage a copy.
 
 | Choice | What the package holds |
 | --- | --- |
-| **Merge into default (how Splunk packages an app)**, the first choice | Each `local/<name>.conf` is merged into `default/<name>.conf`, key by key with the local value winning and stanzas only `local` has added at the end, and `metadata/local.meta` is merged into `metadata/default.meta`. A file that exists only under `local` is moved to `default`, and a local view replaces the default one. Files with no local counterpart are copied byte for byte, comments included. The package has no `local` folder. A merged `.conf` is rewritten from its settings, so its comments are not kept. |
+| **Merge into default (how Splunk packages an app)**, the first choice | Each `local/<name>.conf` is merged into `default/<name>.conf`, key by key with the local value winning and stanzas only `local` has added at the end. Except in `app.conf`: the `[install]` settings Splunk keeps about this instance (`state`, `is_configured`, `install_source_checksum`, `install_source_local_checksum`) are not taken from `local`, so the package installs as the app shipped and passes AppInspect. A value the app's own `default/app.conf` sets is kept. Also, `metadata/local.meta` is merged into `metadata/default.meta`. A file that exists only under `local` is moved to `default`, and a local view replaces the default one. Files with no local counterpart are copied byte for byte, comments included. The package has no `local` folder. A merged `.conf` is rewritten from its settings, so its comments are not kept. |
 | **Keep local as its own folder (the app folder as it is on disk)** | Every file in the app's folder as it is, `local` and `local.meta` included. |
 
 Both choices leave out:

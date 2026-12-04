@@ -26,7 +26,10 @@ app's folder and this module builds the archive in memory.
 Two forms, chosen by the person:
 
 * merged: ``local`` settings are folded into ``default`` and ``local`` is
-  gone, the form Splunk itself packages and installs;
+  gone, the form Splunk itself packages and installs. The one exception is
+  the ``[install]`` keys of ``app.conf`` that record this instance's state
+  (INSTALL_STATE_KEYS): they are not taken from ``local``, as in ``default``
+  they fail AppInspect and would install the app already set up here;
 * unmerged: the folder as it is on disk, ``local`` kept as its own folder.
 
 Both leave out symbolic links (the reader skips them), compiled Python and
@@ -65,6 +68,12 @@ VERSION_RE = re.compile(r"^[0-9A-Za-z._+\-]{1,64}\Z")
 # Never exported (see the module docstring), matched by file name in any folder.
 LEFT_OUT_NAMES = ("passwords.conf",)
 
+# [install] keys Splunk writes into local/app.conf about this instance. Merged into
+# default they would fail AppInspect (is_configured = true, any install_source_*
+# checksum) or install the app in this instance's enabled state. The values the
+# app's own default/app.conf sets are kept.
+INSTALL_STATE_KEYS = ("is_configured", "state", "install_source_checksum", "install_source_local_checksum")
+
 # A fixed time in every member, so the same folder always gives the same bytes.
 FIXED_MTIME = 1577836800
 
@@ -100,15 +109,35 @@ def _decode(data):
     return data.decode("utf-8", "replace")
 
 
-def merge_conf(default_text, local_text):
+def drop_install_state(stanzas):
+    """``stanzas`` without the INSTALL_STATE_KEYS of the ``install`` stanza.
+
+    The stanza goes too when that leaves it empty, so no bare header is written.
+    The input is not changed.
+    """
+    result = []
+    for name, settings in stanzas:
+        if name == "install":
+            settings = {key: value for key, value in settings.items() if key not in INSTALL_STATE_KEYS}
+            if not settings:
+                continue
+        result.append((name, settings))
+    return result
+
+
+def merge_conf(default_text, local_text, local_filter=None):
     """Conf text with the local file's settings applied over the default's.
 
     Local values win key by key, and stanzas only local has are appended, as
-    Splunk layers the two files.
+    Splunk layers the two files. ``local_filter`` is applied to the parsed
+    local stanzas first.
     """
+    local = conf_core.parse_conf(local_text)
+    if local_filter is not None:
+        local = local_filter(local)
     merged = []
     index = {}
-    for name, settings in conf_core.parse_conf(default_text) + conf_core.parse_conf(local_text):
+    for name, settings in conf_core.parse_conf(default_text) + local:
         if name not in index:
             index[name] = {}
             merged.append((name, index[name]))
@@ -167,9 +196,17 @@ def plan_files(entries, merge):
         else:
             continue
         data, mode = kept[path]
+        # app.conf is filtered even with no default counterpart: it is rewritten from its settings.
+        keep_state = path != "local/app.conf"
         if merger is not None and target in files:
-            data = merger(_decode(files[target][0]), _decode(data)).encode("utf-8")
+            if keep_state:
+                data = merger(_decode(files[target][0]), _decode(data)).encode("utf-8")
+            else:
+                data = merger(_decode(files[target][0]), _decode(data),
+                              local_filter=drop_install_state).encode("utf-8")
             mode = files[target][1]
+        elif not keep_state:
+            data = serialise_conf(drop_install_state(conf_core.parse_conf(_decode(data)))).encode("utf-8")
         files[target] = (data, mode)
     return files, sorted(excluded)
 
