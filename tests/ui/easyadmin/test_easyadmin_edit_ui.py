@@ -540,3 +540,5 @@ def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
     assert "Read-only: your account does not hold the edit_roles" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
     assert page.locator(ROOT + " .ea-cell input").first.is_disabled()
+    # Export changes nothing, so a read-only user may use it.
+    assert page.locator(ROOT + " button.ea-export").is_enabled()

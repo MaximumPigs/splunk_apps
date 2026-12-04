@@ -156,6 +156,8 @@ Open **Easy Admin > Role management**.
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
+| **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
+| **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes. |
 | **x** beside a changed settings field | Discards that one change and keeps the others. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
@@ -173,6 +175,44 @@ time zone and default app, an **Unlock** box on locked-out users and a
 **Require a new password** box. It needs the `edit_user` capability to save,
 cannot create or delete users or set passwords, and lists any user that is not a
 native Splunk user read-only.
+
+**Export CSV** on either tab saves it as `easyadmin-users-` followed by the tab
+name and the date, with one row per user. It is built in the page, holds the
+saved state only (unsaved changes are left out and counted), follows **Filter
+users**, and is open to read-only users.
+
+- **Roles**: one column per role. `X` means the user holds the role directly,
+  and with **Show inheritance in CSV** on, `I` means it is inherited.
+- **Settings**: `realname`, `email`, `tz`, `defaultApp` and `locked_out`. With
+  **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
+  user gets in the end.
+
+### Exporting a tab to CSV
+
+**Export CSV** saves the open tab as a CSV file with one row per role. It is
+built in the page: nothing is sent to the server, and read-only users can use
+it too. The file is named `easyadmin-roles-` followed by the tab name and the date; on the Indexes tab
+the name also holds the attribute chosen in **Show**, and only that attribute
+is exported.
+
+- **Checkbox tabs** (Indexes, Capabilities, Inheritance): one column per item.
+  A cell says `X` where the box is ticked (the item is listed on the role).
+  With **Show inheritance in CSV** on, a shaded cell says `I` (inherited).
+  Anything else is blank.
+- **Settings tabs** (Providers, Restrictions, Resources): one column per
+  attribute, holding the value set on the role itself. With **Show
+  inheritance in CSV** on, each attribute is followed by an
+  `(imported)` column holding what the imported roles provide.
+  A list, such as several providers, is written as one cell with the values
+  separated by commas.
+- The file holds the **saved** state. Unsaved changes are left out and the page
+  says how many.
+- The export follows the filters: only the roles matching **Filter roles**, on
+  every tab, and on checkbox tabs only the columns matching **Filter columns**.
+  The button then reads **Export filtered CSV**. Columns added by name are not
+  exported.
+- Values with commas or quotes are quoted as CSV requires. The file is UTF-8
+  and starts with a byte order mark.
 
 ### Reading a checkbox
 

@@ -132,6 +132,22 @@
     gap: 8px;
 }
 
+/* The export option sits beside the Export button: box and label on one line. */
+#easyadmin-roles .ea-actions {
+    align-items: center;
+}
+
+#easyadmin-roles input.ea-export-inherit {
+    margin: 0 -4px 0 0;
+}
+
+#easyadmin-roles .ea-export-inherit-label {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ea-fg);
+}
+
 #easyadmin-roles .ea-message {
     padding: 8px 12px;
     margin-bottom: 8px;

@@ -105,6 +105,7 @@ require([
         matrixPending: newMap(),   // role+field+item -> true (grant) / false (revoke)
         settingsPending: newMap(), // role+field -> {value, previous}
         explicit: newMap(),  // role+field+item -> true for entries listed on the role
+        exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
         busy: false,
         message: null        // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
@@ -436,6 +437,17 @@ require([
         }
 
         var $actions = el('span', 'ea-actions');
+        // Export reads only saved data and changes nothing, so a read-only
+        // user gets it too.
+        $actions.append(el('input', 'ea-export-inherit').attr({ type: 'checkbox', id: 'ea-export-inherit' })
+            .prop('checked', state.exportInheritance).on('change', function () {
+                state.exportInheritance = this.checked;
+            }));
+        $actions.append(el('label', 'ea-export-inherit-label', 'Show inheritance in CSV')
+            .attr('for', 'ea-export-inherit'));
+        $actions.append(el('button', 'btn ea-export', 'Export CSV')
+            .attr('title', 'Saved values of the roles and columns shown, as a CSV file')
+            .on('click', function () { exportCsv(currentTab()); }));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
             load();
@@ -644,6 +656,7 @@ require([
         // The stamp lets a UI test wait for the redraw: the role filter applies
         // after a pause, so the grid is not observable right after typing.
         var $wrap = $root.find('.ea-table-wrap').empty().attr('data-role-filter', state.roleFilter);
+        updateExportButton(tab);
         if (!state.data.roles.length) {
             $wrap.append(el('p', 'ea-empty', 'No roles are visible to your account.'));
             return;
@@ -653,6 +666,179 @@ require([
         } else {
             renderSettings(tab, $wrap);
         }
+    }
+
+    // ---------------------------------------------------------------- CSV export
+    //
+    // Built here from the saved model (state.data), never from the pending
+    // maps: the file is a record of what Splunk holds. Rows follow the tab's
+    // filter. Nothing goes to the server.
+
+    function exportColumns(tab) {
+        // Columns typed in by the person are not Splunk's state and have no
+        // saved data, so they are not exported.
+        return $.grep(visibleColumns(tab), function (column) { return column.kind !== 'added'; });
+    }
+
+    // The role filter is one for the whole page, so it narrows the rows of
+    // every tab; the column filter narrows a checkbox tab's columns.
+    function exportRoles() {
+        return visibleRoles();
+    }
+
+    function columnFilterText(tab) {
+        return tab.type === 'matrix' ? (state.filterByTab[tab.id] || '') : '';
+    }
+
+    function isFiltered(tab) {
+        return !!(state.roleFilter || columnFilterText(tab));
+    }
+
+    function exportIsEmpty(tab) {
+        if (!state.data.roles.length) { return true; }
+        return tab.type === 'matrix' ? !exportColumns(tab).length : !exportRoles().length;
+    }
+
+    // Called from renderBody, which the filter's input handler calls, so the
+    // label follows the text as it is typed.
+    function updateExportButton(tab) {
+        $root.find('.ea-export').text(isFiltered(tab) ? 'Export filtered CSV' : 'Export CSV')
+            .prop('disabled', state.busy || exportIsEmpty(tab));
+    }
+
+    // Spreadsheet programs run a cell that starts with one of these as a
+    // formula, so a role's own text (a search filter, a default app) could
+    // act on whoever opens the file. A leading apostrophe makes it text. A
+    // plain whole number stays as it is: -1 is a real value here.
+    function csvCell(value) {
+        var text = value === null || value === undefined ? '' : String(value);
+        if (/^[=+\-@\t\r]/.test(text) && !/^-?\d+$/.test(text)) {
+            text = "'" + text;
+        }
+        if (/[",\r\n]/.test(text)) {
+            text = '"' + text.replace(/"/g, '""') + '"';
+        }
+        return text;
+    }
+
+    function csvText(rows) {
+        // The byte order mark makes spreadsheet programs read the file as
+        // UTF-8; written as an escape to keep this source ASCII.
+        return '\uFEFF' + $.map(rows, function (row) {
+            return $.map(row, csvCell).join(',') + '\r\n';
+        }).join('');
+    }
+
+    function matrixRows(tab) {
+        var field = state.fieldByTab[tab.id];
+        var columns = exportColumns(tab);
+        var rows = [['role'].concat($.map(columns, function (column) { return column.name; }))];
+        $.each(exportRoles(), function (i, role) {
+            var cell = (tab.cells[role.name] || {})[field] || { explicit: [], effective: {} };
+            var row = [role.name];
+            $.each(columns, function (j, column) {
+                if ($.inArray(column.name, cell.explicit) !== -1) {
+                    row.push('X');
+                } else if (state.exportInheritance && cell.effective[column.name]) {
+                    row.push('I');
+                } else {
+                    row.push('');
+                }
+            });
+            rows.push(row);
+        });
+        return rows;
+    }
+
+    function settingsRows(tab) {
+        var head = ['role'];
+        $.each(tab.fields, function (i, field) {
+            head.push(field.name);
+            if (state.exportInheritance) { head.push(field.name + ' (imported)'); }
+        });
+        var rows = [head];
+        $.each(exportRoles(), function (i, role) {
+            var row = [role.name];
+            $.each(tab.fields, function (j, field) {
+                var loaded = tab.values[role.name][field.name];
+                row.push(displayValue(field, loaded.value));
+                if (state.exportInheritance) {
+                    row.push(loaded.imported === null || loaded.imported === undefined ?
+                        '' : displayValue(field, loaded.imported));
+                }
+            });
+            rows.push(row);
+        });
+        return rows;
+    }
+
+    function pad(number) {
+        return (number < 10 ? '0' : '') + number;
+    }
+
+    function exportFileName(tab) {
+        var now = new Date();
+        var parts = ['easyadmin-roles', tab.id];
+        if (tab.type === 'matrix' && tab.fields.length > 1) { parts.push(state.fieldByTab[tab.id]); }
+        parts.push(now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()));
+        return parts.join('-') + '.csv';
+    }
+
+    // Unsaved changes that fall inside the file, which therefore does not show them.
+    function leftOutCount(tab) {
+        var count = 0;
+        var name;
+        if (tab.type === 'matrix') {
+            var field = state.fieldByTab[tab.id];
+            var shown = newMap();
+            var rows = newMap();
+            $.each(exportColumns(tab), function (i, column) { shown[column.name] = true; });
+            $.each(exportRoles(), function (i, role) { rows[role.name] = true; });
+            for (name in state.matrixPending) {
+                var parts = name.split(SEP);
+                if (rows[parts[0]] && parts[1] === field && shown[parts[2]]) { count += 1; }
+            }
+        } else {
+            var fields = newMap();
+            var roles = newMap();
+            $.each(tab.fields, function (i, f) { fields[f.name] = true; });
+            $.each(exportRoles(), function (i, role) { roles[role.name] = true; });
+            for (name in state.settingsPending) {
+                var bits = name.split(SEP);
+                if (roles[bits[0]] && fields[bits[1]]) { count += 1; }
+            }
+        }
+        return count;
+    }
+
+    function exportCsv(tab) {
+        if (exportIsEmpty(tab)) { return; }
+        var rows = tab.type === 'matrix' ? matrixRows(tab) : settingsRows(tab);
+        var fileName = exportFileName(tab);
+        var blob = new Blob([csvText(rows)], { type: 'text/csv;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+
+        var lines = ['Exported ' + fileName + ': ' + (rows.length - 1) + ' role(s), ' +
+            (rows[0].length - 1) + ' column(s).'];
+        if (state.roleFilter) {
+            lines.push('Only the roles matching "' + state.roleFilter + '" were exported.');
+        }
+        if (columnFilterText(tab)) {
+            lines.push('Only the columns matching "' + columnFilterText(tab) + '" were exported.');
+        }
+        var left = leftOutCount(tab);
+        if (left) {
+            lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
     }
 
     function legend(tab) {
