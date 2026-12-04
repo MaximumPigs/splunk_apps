@@ -1138,6 +1138,8 @@ require([
     // was already in the page, so these two are created once, outside the
     // part each render rebuilds, and only their text changes (A5). The
     // visible messages below them carry no role, to avoid a double reading.
+    // Three things write to the status region: announce() (the page's message),
+    // the Copy button, and announceCount() (the result count after a name filter).
     var $liveStatus = el('div', 'ea-sr-only').attr({ role: 'status', 'aria-live': 'polite' });
     var $liveAlert = el('div', 'ea-sr-only').attr({ role: 'alert', 'aria-live': 'assertive' });
     var $body = el('div', 'ea-body');
@@ -1157,6 +1159,10 @@ require([
         builtin: makeHiddenArea('builtin', 'Built-in apps', 'Hold here, then drop on a built-in app.')
     };
     var hiddenTargets = { empty: [], builtin: [] };   // apps in each area that take a drop, from the last grid drawn
+    var gridCount = '';        // "Showing N apps and M objects (...)." of the last grid drawn, for announceCount()
+    var countTimer = null;
+    var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
+    var lastAlert = '';
 
     function makeHiddenArea(kind, title, hint) {
         var area = {
@@ -1194,6 +1200,22 @@ require([
         $hiddenDrop.find('.ea-drop').removeClass('ea-drop');
     }
 
+    // After a name filter redraws the grid, speak the new count. The region is
+    // cleared first and set from a timer, as for Copy, so the count is read
+    // even when it equals the last one (each change is announced).
+    function announceCount(text) {
+        if (countTimer !== null) { clearTimeout(countTimer); }
+        $liveStatus.text('');
+        countTimer = setTimeout(function () {
+            countTimer = null;
+            $liveStatus.text(text);
+        }, 50);
+    }
+
+    // announce() compares with what it wrote itself, not with the region's
+    // text: a filter puts the count there, and comparing with the DOM would make
+    // the next render() write the unchanged message (for example "Staged 1
+    // object for deletion.") again, so a screen reader re-reads an old message.
     function announce() {
         var text = state.message ? state.message.lines.join(' ') : '';
         if (state.restartNotice) { text = (text ? text + ' ' : '') + RESTART_NOTICE; }
@@ -1204,14 +1226,22 @@ require([
             var statusText = conf.loading ? 'Reading ' + conf.name + '.conf from every app...' :
                 (conf.data && !alertText ? plural(conf.data.conflicting_stanzas, 'stanza') + ' with conflicts in ' +
                     conf.data.conf + '.conf.' : '');
-            if ($liveAlert.text() !== alertText) { $liveAlert.text(alertText); }
-            if ($liveStatus.text() !== statusText) { $liveStatus.text(statusText); }
+            setLive(alertText, statusText);
             return;
         }
         // Progress is never an alert, even while an error from Apply is kept.
         var error = !state.busy && state.message && state.message.kind === 'error';
-        if ($liveAlert.text() !== (error ? text : '')) { $liveAlert.text(error ? text : ''); }
-        if ($liveStatus.text() !== (error ? '' : text)) { $liveStatus.text(error ? '' : text); }
+        setLive(error ? text : '', error ? '' : text);
+    }
+
+    function setLive(alertText, statusText) {
+        if (alertText !== lastAlert) { lastAlert = alertText; $liveAlert.text(alertText); }
+        if (statusText !== lastStatus) {
+            lastStatus = statusText;
+            // A count still waiting to be spoken would overwrite this newer text.
+            if (countTimer !== null) { clearTimeout(countTimer); countTimer = null; }
+            $liveStatus.text(statusText);
+        }
     }
 
     // Kept until dismissed, unlike the message above it, which the next
@@ -1765,8 +1795,10 @@ require([
             shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf; }).length;
         });
         var allTypes = typeCount === state.data.types.length;
-        var summary = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
+        var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
             (allTypes ? 'all types' : typeCount + ' of ' + state.data.types.length + ' types') + ').';
+        gridCount = countText;
+        var summary = countText;
         if (builtinHidden) {
             summary += ' ' + plural(builtinHidden, 'built-in app is', 'built-in apps are') +
                 ' hidden; tick "Show Splunk\'s built-in apps" to see them.';
@@ -3085,6 +3117,7 @@ require([
             var found = $(next).find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
             if (found) { found.focus(); }
         }
+        announceCount(gridCount);
     }
 
     // --------------------------------------------------------------- events

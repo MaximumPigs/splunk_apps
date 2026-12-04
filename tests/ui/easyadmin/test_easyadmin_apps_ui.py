@@ -11,6 +11,7 @@ import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from splk import ux as splk_ux
 from splk.rest import SplunkError
@@ -388,6 +389,85 @@ def test_app_filter_waits_for_a_pause_then_renders_once(open_view):
     assert _redraws(page) == {"grids": 1, "bars": 0}
     classes, value, caret = _focus_state(page)
     assert "ea-app-filter" in classes.split() and value == "easyadmin" and caret == len("easyadmin")
+
+
+STATUS = ROOT + " [role=status]"
+
+
+def _wait_status(page, text):
+    """Wait for the polite live region to hold exactly ``text``.
+
+    The count is written from a timer after the region is cleared, so wait for
+    it. Exact comparison: "1 object" is a substring of "11 objects".
+    """
+    try:
+        page.wait_for_function(
+            "([sel, text]) => { const s = document.querySelector(sel);"
+            " return !!s && s.textContent === text; }", arg=[STATUS, text], timeout=5000)
+    except PlaywrightTimeout:
+        pytest.fail("the status region holds %r, not %r" % (page.locator(STATUS).text_content(), text))
+
+
+def _summary_sentence(page):
+    """The count sentence the page shows: the first sentence of its summary line."""
+    return re.match(r"^Showing .*?types?\)\.", page.locator(ROOT + " .ea-summary").inner_text()).group(0)
+
+
+def test_object_filter_announces_the_count(open_view, macro):
+    """After "Filter objects by name" narrows the list, a screen reader hears the new count."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")   # the types part depends on the Types menu
+    _wait_status(page, sentence)
+
+
+def test_app_filter_announces_the_count(open_view):
+    """The same after "Filter apps by name"."""
+    page = _open(open_view)
+    _app_filter(page, "easyadmin")
+    sentence = _summary_sentence(page)
+    assert re.match(r"^Showing 1 app and \d+ objects? \(.*\)\.$", sentence)
+    _wait_status(page, sentence)
+
+
+def test_an_unchanged_count_is_announced_again(open_view, macro):
+    """A filter change that leaves the count as it was still writes to the live region."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")
+    _wait_status(page, sentence)
+    page.evaluate("""(sel) => {
+        window.__eaStatusChanges = 0;
+        new MutationObserver(records => { window.__eaStatusChanges += records.length; })
+            .observe(document.querySelector(sel), {childList: true, characterData: true, subtree: true});
+    }""", STATUS)
+    _filter(page, name[:-1])   # no other object shares the prefix, so the count is the same
+    assert _summary_sentence(page) == sentence
+    _wait_status(page, sentence)
+    assert page.evaluate("() => window.__eaStatusChanges") >= 1
+
+
+def test_a_later_render_does_not_reread_an_old_message(open_view, macro):
+    """The count stays in the region when a later full render leaves the message as it was."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    assert "Staged 1 object for deletion" in page.locator(ROOT + " .ea-messages").inner_text()
+    _app_filter(page, "search")
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")
+    _wait_status(page, sentence)
+    page.locator(ROOT + ' input[data-fid="builtin"]').uncheck()   # a full render
+    page.locator(ROOT + ' input[data-fid="builtin"]').check()
+    page.wait_for_selector(ROOT + ' .ea-app[data-app="search"]')
+    page.wait_for_timeout(300)
+    assert page.locator(STATUS).text_content() == sentence
 
 
 def test_a_click_in_the_pause_acts_on_the_list_shown(open_view, macro):
