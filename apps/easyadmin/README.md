@@ -67,7 +67,7 @@ Open **Easy Admin > Role management**.
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
-| **Discard changes** | Drops all pending changes, on every tab. |
+| **Discard changes** | Drops all pending changes, on every tab, and any added columns. |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
@@ -116,6 +116,10 @@ is exported.
   Hover over the cell for the reason. Unticking cannot remove inherited
   access: change the role it comes from.
 - **Outlined** means an unsaved change.
+- **Highlighted column** (amber, with an `added here` badge) is a column you
+  added by name that no role has yet. It stays highlighted, across **Reload**
+  and across a save that does not give it to a role, until a save ticks it for
+  a role (then it is an ordinary column) or **Discard changes** removes it.
 
 Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
@@ -131,7 +135,7 @@ be seen and removed:
 | --- | --- |
 | `wildcard` | A pattern such as `*` or `_*`. As in Splunk itself, a pattern only matches internal indexes when it starts with an underscore. |
 | `not known here` | A name this instance has no index, capability or role for. Common when indexes are defined only on the indexers, or after something is deleted. |
-| `added here` | A column you added with **Add a column by name**; it disappears on reload unless you save a tick in it. |
+| `added here` | A column you added with **Add a column by name**, highlighted until it is saved. Saving a tick in it makes it an ordinary column; **Discard changes** removes it; **Reload** keeps it; refreshing the browser page loses it. |
 
 ### Settings tabs
 
@@ -287,9 +291,9 @@ added from the **Types** menu.
 
 | Control | What it does |
 | --- | --- |
-| **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. |
+| **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
-| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. Like the object filter, it applies after a short pause in typing. |
+| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
 | The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. |
 | Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, with its own list opening on hover. Both go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
@@ -299,10 +303,10 @@ added from the **Types** menu.
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
 | Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
-| A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | The page's buttons stay in view beside it. Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
+| A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
 | **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned and deleted. New apps are created first. |
 | The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, and so has the struck-through row of a staged move in the app it leaves. |
-| **Discard changes** | Drops every staged change, after asking. |
+| **Discard changes** | Drops every staged change, after asking. If an open panel also holds typing that is not staged, the same single question names it too (`Discard the staged changes to 1 object and your edit to the setting "definition" of search macro "x"?`), and declining keeps both. |
 
 A staged change is outlined and labelled on the object (`moving from search`,
 `copying to launcher`, `permissions changed`, `will be deleted`). A moved

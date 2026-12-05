@@ -104,7 +104,8 @@ def wait_for_marker(client, search, user, timeout=90):
     splunkd_access lines become searchable in the order they were written
     (observed on 10.6.1 with one ingestion pipeline: in batches that were
     always a prefix, never a later line before an earlier one; checked on
-    every live run by test_access_log_becomes_searchable_in_request_order), so
+    each live run by test_access_log_becomes_searchable_in_request_order, which
+    skips, visibly, when indexing lags the whole probe), so
     once this later request is searchable, an earlier request by ``user`` is
     too. Not observed with several pipelines or on an indexer cluster.
     Returns the marker's rows (empty when it never arrived).

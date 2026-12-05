@@ -1138,6 +1138,8 @@ require([
     // was already in the page, so these two are created once, outside the
     // part each render rebuilds, and only their text changes (A5). The
     // visible messages below them carry no role, to avoid a double reading.
+    // Three things write to the status region: announce() (the page's message),
+    // the Copy button, and announceCount() (the result count after a name filter).
     var $liveStatus = el('div', 'ea-sr-only').attr({ role: 'status', 'aria-live': 'polite' });
     var $liveAlert = el('div', 'ea-sr-only').attr({ role: 'alert', 'aria-live': 'assertive' });
     var $body = el('div', 'ea-body');
@@ -1157,6 +1159,10 @@ require([
         builtin: makeHiddenArea('builtin', 'Built-in apps', 'Hold here, then drop on a built-in app.')
     };
     var hiddenTargets = { empty: [], builtin: [] };   // apps in each area that take a drop, from the last grid drawn
+    var gridCount = '';        // "Showing N apps and M objects (...)." of the last grid drawn, for announceCount()
+    var countTimer = null;
+    var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
+    var lastAlert = '';
 
     function makeHiddenArea(kind, title, hint) {
         var area = {
@@ -1194,6 +1200,22 @@ require([
         $hiddenDrop.find('.ea-drop').removeClass('ea-drop');
     }
 
+    // After a name filter redraws the grid, speak the new count. The region is
+    // cleared first and set from a timer, as for Copy, so the count is read
+    // even when it equals the last one (each change is announced).
+    function announceCount(text) {
+        if (countTimer !== null) { clearTimeout(countTimer); }
+        $liveStatus.text('');
+        countTimer = setTimeout(function () {
+            countTimer = null;
+            $liveStatus.text(text);
+        }, 50);
+    }
+
+    // announce() compares with what it wrote itself, not with the region's
+    // text: a filter puts the count there, and comparing with the DOM would make
+    // the next render() write the unchanged message (for example "Staged 1
+    // object for deletion.") again, so a screen reader re-reads an old message.
     function announce() {
         var text = state.message ? state.message.lines.join(' ') : '';
         if (state.restartNotice) { text = (text ? text + ' ' : '') + RESTART_NOTICE; }
@@ -1204,14 +1226,22 @@ require([
             var statusText = conf.loading ? 'Reading ' + conf.name + '.conf from every app...' :
                 (conf.data && !alertText ? plural(conf.data.conflicting_stanzas, 'stanza') + ' with conflicts in ' +
                     conf.data.conf + '.conf.' : '');
-            if ($liveAlert.text() !== alertText) { $liveAlert.text(alertText); }
-            if ($liveStatus.text() !== statusText) { $liveStatus.text(statusText); }
+            setLive(alertText, statusText);
             return;
         }
         // Progress is never an alert, even while an error from Apply is kept.
         var error = !state.busy && state.message && state.message.kind === 'error';
-        if ($liveAlert.text() !== (error ? text : '')) { $liveAlert.text(error ? text : ''); }
-        if ($liveStatus.text() !== (error ? '' : text)) { $liveStatus.text(error ? '' : text); }
+        setLive(error ? text : '', error ? '' : text);
+    }
+
+    function setLive(alertText, statusText) {
+        if (alertText !== lastAlert) { lastAlert = alertText; $liveAlert.text(alertText); }
+        if (statusText !== lastStatus) {
+            lastStatus = statusText;
+            // A count still waiting to be spoken would overwrite this newer text.
+            if (countTimer !== null) { clearTimeout(countTimer); countTimer = null; }
+            $liveStatus.text(statusText);
+        }
     }
 
     // Kept until dismissed, unlike the message above it, which the next
@@ -1325,11 +1355,14 @@ require([
         $actions.append(el('button', 'btn ea-discard', count ? 'Discard changes to ' + staged : 'Discard changes')
             .attr({ type: 'button', 'data-fid': 'discard' })
             .prop('disabled', state.busy || !count).on('click', function () {
-                if (!leavePanel()) { return; }
-                // Staged work can be large and is not recoverable: ask first.
-                if (!window.confirm('Discard the staged changes to ' + staged + '? Nothing has been applied yet.')) {
+                // Staged work can be large and is not recoverable: ask first, once,
+                // naming any typing in the open panel that goes with it.
+                var draft = panelDraft();
+                if (!window.confirm('Discard the staged changes to ' + staged + (draft ? ' and ' + draft.what : '') +
+                    '? Nothing has been applied yet.')) {
                     return;
                 }
+                leavePanel(true);
                 state.pending = newMap();
                 state.newApps = newMap();
                 syncApps();
@@ -1762,8 +1795,10 @@ require([
             shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf; }).length;
         });
         var allTypes = typeCount === state.data.types.length;
-        var summary = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
+        var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
             (allTypes ? 'all types' : typeCount + ' of ' + state.data.types.length + ' types') + ').';
+        gridCount = countText;
+        var summary = countText;
         if (builtinHidden) {
             summary += ' ' + plural(builtinHidden, 'built-in app is', 'built-in apps are') +
                 ' hidden; tick "Show Splunk\'s built-in apps" to see them.';
@@ -2675,34 +2710,56 @@ require([
         return { mode: 'newapp', cloneOf: cloneOf, draft: newAppDraft(cloneOf), initial: newAppDraft(cloneOf) };
     }
 
-    // Whether the open panel holds input that is not staged yet, which closing
-    // it would lose. The object panel's other controls stage as they change.
-    function panelTyping() {
+    // What the open panel holds that is not staged yet, which closing it would
+    // lose, or null when it holds nothing. ``what`` names it, so the question
+    // asked before throwing it away says what is at stake; ``many`` picks
+    // "they are" over "it is". The object panel's other controls stage as they
+    // change.
+    function panelDraft() {
         var panel = state.panel;
-        if (!panel) { return false; }
+        if (!panel) { return null; }
         if (panel.mode === 'object') {
             var edit = state.settingEdit;
             var add = state.settingAdd[panel.key];
-            return !!((edit && edit.key === panel.key && edit.value !== edit.original) ||
-                (add && (add.name || add.value)));
+            var parts = [];
+            if (edit && edit.key === panel.key && edit.value !== edit.original) {
+                parts.push('your edit to the setting ' + quoted(edit.name));
+            }
+            if (add && (add.name || add.value)) {
+                var addName = $.trim(add.name || '');
+                parts.push(addName ? 'the new setting ' + quoted(addName) : 'the new setting you started');
+            }
+            if (!parts.length) { return null; }
+            // The object can be gone after a reload, which closes the panel
+            // anyway; say what is lost without it then.
+            var obj = state.byKey[panel.key];
+            var of = obj ? ' of ' + (state.typeLabels[obj.type] || obj.type).toLowerCase() + ' ' + quoted(obj.name) : '';
+            return { what: parts.join(' and ') + of, many: parts.length > 1 };
         }
         if (panel.mode === 'bulk') {
-            return !!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms));
+            if (!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms))) { return null; }
+            var count = 0;
+            $.each(keys(state.selected), function (i, k) { if (state.byKey[k]) { count += 1; } });
+            return { what: 'the permissions you chose for ' + plural(count, 'selected object'), many: true };
         }
         var changed = false;
         $.each(['name', 'label', 'visible', 'description', 'author', 'version'], function (i, field) {
             if (panel.draft && panel.initial && panel.draft[field] !== panel.initial[field]) { changed = true; }
         });
-        return changed;
+        if (!changed) { return null; }
+        return { what: panel.cloneOf ? 'what you typed in the form to clone ' + appText(panel.cloneOf)
+            : 'what you typed in the New app form', many: false };
     }
 
     // Called first by the toolbar's buttons, which the panel no longer covers.
     // Closes the open panel, asking first when that would lose typing; false
-    // means the person declined and the button must do nothing.
-    function leavePanel() {
+    // means the person declined and the button must do nothing. ``asked`` is
+    // true when the caller's own question already covered the typing.
+    function leavePanel(asked) {
         if (!state.panel) { return true; }
-        if (panelTyping() && !window.confirm('Discard what you typed in the panel and continue? ' +
-            'It is not staged yet.')) {
+        var draft = asked ? null : panelDraft();
+        if (draft && !window.confirm('Discard ' + draft.what + ' and continue? ' +
+            (draft.many ? 'They are' : 'It is') + ' not staged yet.')) {
             return false;
         }
         // The drafts go too, or a reopened panel would still show the editor.
@@ -3060,6 +3117,7 @@ require([
             var found = $(next).find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
             if (found) { found.focus(); }
         }
+        announceCount(gridCount);
     }
 
     // --------------------------------------------------------------- events

@@ -498,11 +498,16 @@
 
 /* While a panel is open the toolbar reserves the panel's 440px plus a gap, so
    New app, Reload, Discard and Apply wrap to the left of it and stay in view.
+   Below 700px the window cannot hold the toolbar and the panel side by side, so
+   nothing is reserved: the panel covers the toolbar as it did before 1.7.1 and
+   must be closed (Close or Escape) to reach the buttons.
    Plain px values: a variable here would be read as a palette colour by the
    asset tests. Only the toolbar moves; the grid keeps its layout. */
-#easyadmin-apps.ea-panel-open .ea-toolbar,
-#easyadmin-apps.ea-panel-open .ea-selection {
-    padding-right: 456px;
+@media (min-width: 700px) {
+    #easyadmin-apps.ea-panel-open .ea-toolbar,
+    #easyadmin-apps.ea-panel-open .ea-selection {
+        padding-right: 456px;
+    }
 }
 
 #easyadmin-apps .ea-panel-close {

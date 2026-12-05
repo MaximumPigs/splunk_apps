@@ -430,32 +430,40 @@ def test_access_log_becomes_searchable_in_request_order(splunk):
     # after each, list which are searchable: the set must always be 1..k. A
     # gap (a later marker searchable while an earlier one is not) would let the
     # absence check above pass falsely. Observed on 10.6.1, one ingestion pipeline.
+    # When indexing lags the whole probe the test skips (ordering not observed)
+    # rather than passing on a weaker check.
     import easyadmin_live_support as ea
     count = 40
     prefix, snapshots = ea.access_log_order_snapshots(splunk, count=count)
     assert snapshots, "the probe returned no snapshots; cannot check the ordering"
+    if not any(s[1] > 0 for s in snapshots):
+        # Indexing lagged the whole probe: no snapshot saw a marker, so the
+        # per-request ordering was not observed this run. Skip visibly rather
+        # than fall back to a weaker final-set check that cannot see a gap.
+        pytest.skip("indexing lagged the whole %d-request probe (%s): no marker was searchable,"
+                    " so the access-log ordering was not observed" % (count, prefix))
     assert _order_violations(snapshots) == [], \
         "markers became searchable out of order (sent, seen, low, top): %s" % _order_violations(snapshots)
-    if not any(s[1] > 0 for s in snapshots):
-        # Indexing lagged the whole probe: wait for the markers, then check once.
-        # Weaker than the per-request check (final set only, no transient gap)
-        # and not yet seen to run: every probe so far saw markers.
-        deadline = time.time() + 90
-        while True:
-            rows = splunk.oneshot(
-                'search index=_internal sourcetype=splunkd_access uri="*%s_*" | rex field=uri "%s_(?<m>\\d+)"'
-                ' | stats dc(m) as seen min(m) as low max(m) as top' % (prefix, prefix),
-                earliest="-15m", latest="now")
-            seen = int(rows[0].get("seen") or 0) if rows else 0
-            if seen or time.time() >= deadline:
-                break
-            time.sleep(3)
-        assert seen, "no marker became searchable within the probe; cannot check the ordering"
-        later = [(count, seen, int(rows[0]["low"]), int(rows[0]["top"]))]
-        assert _order_violations(later) == [], "markers searchable with a gap: %s" % later
 
 
 def test_order_check_flags_a_gap():
     # Shows the ordering check can fail: markers 2..3 searchable without 1.
     assert _order_violations([(5, 2, 2, 3)]) == [(5, 2, 2, 3)]
     assert _order_violations([(5, 3, 1, 3), (6, 0, 0, 0)]) == []
+
+
+def test_order_probe_skips_when_no_marker_was_searchable(monkeypatch):
+    # Offline: no snapshot saw a marker (indexing lagged the whole probe), which
+    # has never happened on a real run. The order test must then skip, visibly,
+    # and must not fall back to searching again. It is called directly because
+    # that is the only way to drive the skip path without a lagging indexer.
+    import easyadmin_live_support as ea
+
+    class NoSearchClient:
+        def oneshot(self, *args, **kwargs):
+            raise AssertionError("the fallback ran")
+
+    monkeypatch.setattr(ea, "access_log_order_snapshots",
+                        lambda client, count=40: ("splktest_order_x", [(1, 0, 0, 0), (2, 0, 0, 0)]))
+    with pytest.raises(pytest.skip.Exception):
+        test_access_log_becomes_searchable_in_request_order(NoSearchClient())

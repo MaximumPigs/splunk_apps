@@ -11,7 +11,9 @@ import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
+from splk import ux as splk_ux
 from splk.rest import SplunkError
 
 APP = "easyadmin"
@@ -176,6 +178,33 @@ def _struck(row):
     """Whether the row's name is drawn with a line through it (computed style, not the class)."""
     return "line-through" in row.locator(".ea-object-name").evaluate(
         "n => getComputedStyle(n).textDecorationLine")
+
+
+_COLOURS_JS = """n => {
+    const opaque = bg => {
+        const m = bg.match(/rgba?\\(([^)]+)\\)/);
+        const parts = m ? m[1].split(/[ ,\\/]+/).filter(Boolean) : [];
+        return parts.length === 3 || (parts.length === 4 && parseFloat(parts[3]) > 0.5);
+    };
+    let b = n;
+    while (b && b.nodeType === 1 && !opaque(getComputedStyle(b).backgroundColor)) { b = b.parentElement; }
+    return [getComputedStyle(n).color,
+            getComputedStyle(b && b.nodeType === 1 ? b : document.body).backgroundColor];
+}"""
+
+
+def _contrast(locator):
+    """WCAG contrast ratio of an element's text against the first opaque background at or above it."""
+    text, background = locator.evaluate(_COLOURS_JS)
+    lights = [splk_ux.relative_luminance(splk_ux.parse_css_color(c)) for c in (text, background)]
+    return (max(lights) + 0.05) / (min(lights) + 0.05)
+
+
+def _check_moving_out_row(origin):
+    """The struck "moving to" row reads as struck and is legible: name and label at WCAG AA (4.5)."""
+    assert _struck(origin)
+    assert _contrast(origin.locator(".ea-object-name")) >= 4.5
+    assert _contrast(origin.locator(".ea-badge-changed").first) >= 4.5
 
 
 def _apply(page):
@@ -362,6 +391,85 @@ def test_app_filter_waits_for_a_pause_then_renders_once(open_view):
     assert "ea-app-filter" in classes.split() and value == "easyadmin" and caret == len("easyadmin")
 
 
+STATUS = ROOT + " [role=status]"
+
+
+def _wait_status(page, text):
+    """Wait for the polite live region to hold exactly ``text``.
+
+    The count is written from a timer after the region is cleared, so wait for
+    it. Exact comparison: "1 object" is a substring of "11 objects".
+    """
+    try:
+        page.wait_for_function(
+            "([sel, text]) => { const s = document.querySelector(sel);"
+            " return !!s && s.textContent === text; }", arg=[STATUS, text], timeout=5000)
+    except PlaywrightTimeout:
+        pytest.fail("the status region holds %r, not %r" % (page.locator(STATUS).text_content(), text))
+
+
+def _summary_sentence(page):
+    """The count sentence the page shows: the first sentence of its summary line."""
+    return re.match(r"^Showing .*?types?\)\.", page.locator(ROOT + " .ea-summary").inner_text()).group(0)
+
+
+def test_object_filter_announces_the_count(open_view, macro):
+    """After "Filter objects by name" narrows the list, a screen reader hears the new count."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")   # the types part depends on the Types menu
+    _wait_status(page, sentence)
+
+
+def test_app_filter_announces_the_count(open_view):
+    """The same after "Filter apps by name"."""
+    page = _open(open_view)
+    _app_filter(page, "easyadmin")
+    sentence = _summary_sentence(page)
+    assert re.match(r"^Showing 1 app and \d+ objects? \(.*\)\.$", sentence)
+    _wait_status(page, sentence)
+
+
+def test_an_unchanged_count_is_announced_again(open_view, macro):
+    """A filter change that leaves the count as it was still writes to the live region."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")
+    _wait_status(page, sentence)
+    page.evaluate("""(sel) => {
+        window.__eaStatusChanges = 0;
+        new MutationObserver(records => { window.__eaStatusChanges += records.length; })
+            .observe(document.querySelector(sel), {childList: true, characterData: true, subtree: true});
+    }""", STATUS)
+    _filter(page, name[:-1])   # no other object shares the prefix, so the count is the same
+    assert _summary_sentence(page) == sentence
+    _wait_status(page, sentence)
+    assert page.evaluate("() => window.__eaStatusChanges") >= 1
+
+
+def test_a_later_render_does_not_reread_an_old_message(open_view, macro):
+    """The count stays in the region when a later full render leaves the message as it was."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    assert "Staged 1 object for deletion" in page.locator(ROOT + " .ea-messages").inner_text()
+    _app_filter(page, "search")
+    sentence = _summary_sentence(page)
+    assert sentence.startswith("Showing 1 app and 1 object (")
+    _wait_status(page, sentence)
+    page.locator(ROOT + ' input[data-fid="builtin"]').uncheck()   # a full render
+    page.locator(ROOT + ' input[data-fid="builtin"]').check()
+    page.wait_for_selector(ROOT + ' .ea-app[data-app="search"]')
+    page.wait_for_timeout(300)
+    assert page.locator(STATUS).text_content() == sentence
+
+
 def test_a_click_in_the_pause_acts_on_the_list_shown(open_view, macro):
     """Until the pause ends the grid shows the old list, so a select-all tick acts on that list."""
     first, second = macro(), macro()
@@ -406,6 +514,38 @@ def test_reload_during_the_pause_keeps_the_typed_filter(open_view, macro):
     page.evaluate("() => { window.__eaDraws = {grids: 0, bars: 0}; }")
     page.wait_for_timeout(PAUSE_MS + 50)   # a timer left behind would redraw by now
     assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
+def test_typing_and_deleting_a_character_in_the_pause_redraws_nothing(open_view):
+    """A character typed and deleted before the pause ends leaves the grid as it was."""
+    page = _open(open_view)
+    _app_filter(page, "easy")   # one filter already applied, the other empty
+    _watch_redraws(page)
+    # Both edits of both fields in one call, so the pause cannot run out in
+    # between on a slow machine.
+    page.evaluate("""(root) => {
+        const type = (selector, text) => {
+            const input = document.querySelector(root + ' ' + selector);
+            input.value = text;
+            input.dispatchEvent(new Event('input', {bubbles: true}));
+        };
+        type('.ea-app-filter', 'easyx');
+        type('.ea-app-filter', 'easy');
+        type('.ea-filter', 'x');
+        type('.ea-filter', '');
+    }""", ROOT)
+    page.wait_for_timeout(PAUSE_MS * 2)   # the timer has fired by now
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+    grid = page.locator(ROOT + " .ea-grid-wrap")
+    assert grid.get_attribute("data-app-filter") == "easy"
+    assert grid.get_attribute("data-filter") == ""
+    assert page.locator(ROOT + " .ea-app-filter").input_value() == "easy"
+    assert page.locator(ROOT + " .ea-filter").input_value() == ""
+    apps = page.locator(ROOT + " .ea-app").evaluate_all("nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert apps == ["easyadmin"]
+    # Positive control: a real change does redraw, so the observer is alive.
+    _app_filter(page, "easyadmin")
+    assert _redraws(page) == {"grids": 1, "bars": 0}
 
 
 def test_select_all_in_an_app_selects_what_it_shows(open_view, macro):
@@ -979,7 +1119,8 @@ def _stage_move_to_launcher(page, name):
 
 def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, shot):
     """An object with a staged move is still listed in the app it is leaving, struck through
-    and labelled, as a deletion is; the box it is going to shows the real row, not struck."""
+    and labelled, as a deletion is; the box it is going to shows the real row, not struck.
+    The row is checked and drawn in both themes (the UX audit cannot stage a move)."""
     name = macro()
     page = _open(open_view)
     _stage_move_to_launcher(page, name)
@@ -992,7 +1133,7 @@ def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, sho
     assert origin.get_attribute("draggable") is None
     assert "ea-changed" in origin.get_attribute("class")
     # The label's meaning is carried by its style too (lesson ux-label-meaning-needs-matching-style).
-    assert _struck(origin)
+    _check_moving_out_row(origin)
 
     real = _object(page, "launcher", name)
     assert real.count() == 1 and "moving from search" in real.inner_text()
@@ -1006,6 +1147,12 @@ def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, sho
     page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
     page.keyboard.press("Escape")
     shot(page, "app_management_staged_move_origin")
+    # The audit cannot stage a move (its states only click, and the dev Splunk has no movable
+    # object), so the other theme is drawn here: flip the class the page sets itself. Last step,
+    # as any render() puts the page's own theme back.
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    _check_moving_out_row(origin)
+    shot(page, "app_management_staged_move_origin_other_theme")
 
 
 def test_the_struck_row_discards_the_move(open_view, macro):
@@ -1650,7 +1797,8 @@ def test_an_unstaged_setting_edit_is_asked_about_and_kept_if_declined(open_view,
     panel.locator("#ea-edit-value").fill("index=_audit")
     dialogs = _Dialogs(page, accept=False)
     page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard your edit to the setting "definition" of search macro "%s" and continue? '
+                            'It is not staged yet.' % name]
     assert page.locator(PANEL).count() == 1
     assert page.locator("#ea-edit-value").input_value() == "index=_audit"
     assert page.locator(ROOT + " .ea-busy").count() == 0
@@ -1672,8 +1820,8 @@ def test_a_half_typed_new_setting_counts_as_typing(open_view, macro):
     panel.locator("#ea-add-name").fill("errormsg")
     dialogs = _Dialogs(page)
     page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
-    assert len(dialogs.seen) == 2, dialogs.seen
-    assert "Discard what you typed" in dialogs.seen[0] and "Discard the staged changes" in dialogs.seen[1]
+    assert dialogs.seen == ['Discard the staged changes to 1 object and the new setting "errormsg" of search macro '
+                            '"%s"? Nothing has been applied yet.' % name]
     assert page.locator(PANEL).count() == 0
     assert page.locator(ROOT + " .ea-apply").is_disabled()
     panel = _open_object_panel(page, name)
@@ -1686,7 +1834,7 @@ def test_new_app_with_a_half_filled_form_asks_then_opens_a_fresh_form(open_view)
     _fill(page, "name", NEW_APP)
     dialogs = _Dialogs(page, accept=False)
     page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard what you typed in the New app form and continue? It is not staged yet.']
     assert page.locator(PANEL + ' input[data-fid="newapp-name"]').input_value() == NEW_APP
     dialogs.accept = True
     page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
@@ -1708,5 +1856,143 @@ def test_untouched_clone_form_and_bulk_choices(open_view, macro):
     page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
     page.locator(PANEL + " #ea-sharing").select_option("global")
     page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
-    assert len(dialogs.seen) == 1 and "Discard what you typed" in dialogs.seen[0]
+    assert dialogs.seen == ['Discard the permissions you chose for 1 selected object and continue? '
+                            'They are not staged yet.']
     assert page.locator(PANEL).count() == 0
+
+
+def test_discard_changes_with_typing_declined_keeps_both(open_view, macro):
+    """One question names the staged changes and the typing; declining keeps both."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    panel = _open_object_panel(page, name)
+    panel.locator('button[data-fid="setting-edit:definition"]').click()
+    panel.locator("#ea-edit-value").fill("index=_audit")
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard the staged changes to 1 object and your edit to the setting "definition" of '
+                            'search macro "%s"? Nothing has been applied yet.' % name]
+    assert page.locator(PANEL).count() == 1
+    assert page.locator("#ea-edit-value").input_value() == "index=_audit"
+    assert page.locator(ROOT + " .ea-apply").is_enabled()
+    assert "will be deleted" in _object(page, "search", name).inner_text()
+
+
+def test_a_changed_clone_form_is_named_in_the_prompt(open_view):
+    page = _open(open_view)
+    label = page.locator(ROOT + ' .ea-app[data-app="search"] .ea-app-title').inner_text()
+    shown = '"%s" (search)' % label if label != "search" else '"search"'
+    page.locator(ROOT + ' button[data-fid="clone:search"]').click()
+    _fill(page, "name", CLONE_APP)
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard what you typed in the form to clone %s and continue? '
+                            'It is not staged yet.' % shown]
+    assert page.locator(PANEL).count() == 1
+    assert page.locator(PANEL + ' input[data-fid="newapp-name"]').input_value() == CLONE_APP
+
+
+def test_an_edit_and_a_new_setting_are_both_named(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    panel = _open_object_panel(page, name)
+    panel.locator('button[data-fid="setting-edit:definition"]').click()
+    panel.locator("#ea-edit-value").fill("index=_audit")
+    panel.locator("#ea-add-name").fill("errormsg")
+    dialogs = _Dialogs(page, accept=False)
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard your edit to the setting "definition" and the new setting "errormsg" of '
+                            'search macro "%s" and continue? They are not staged yet.' % name]
+    assert page.locator(PANEL).count() == 1
+
+
+def test_discard_changes_with_an_untouched_panel_asks_once(open_view, macro):
+    """Regression guard for the combined prompt: no typing, so it names the staged changes only."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    _open_object_panel(page, name)
+    dialogs = _Dialogs(page)
+    page.locator(ROOT + ' button[data-fid="discard"]').click(timeout=5000)
+    assert dialogs.seen == ['Discard the staged changes to 1 object? Nothing has been applied yet.']
+    assert page.locator(PANEL).count() == 0
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_an_untouched_permissions_panel_closes_without_asking(open_view, macro):
+    """Edit permissions opened and left alone (or a choice made and undone) is not typing."""
+    name = macro()
+    page = _open(open_view)
+    dialogs = _Dialogs(page)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    # 1. Opened, nothing touched: New app closes it and opens its own form, no question.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    page.locator(ROOT + ' button[data-fid="new-app"]').click(timeout=5000)
+    assert dialogs.seen == []
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "New app"
+    page.keyboard.press("Escape")
+    # 2. A sharing choice made and put back to "Leave unchanged" is not typing either.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    page.locator(PANEL + " #ea-sharing").select_option("global")
+    page.locator(PANEL + " #ea-sharing").select_option("")
+    page.locator(ROOT + ' button[data-fid="reload"]').click(timeout=5000)
+    assert dialogs.seen == [] and page.locator(PANEL).count() == 0
+    _idle(page)
+
+
+# Keep in step with the @media (min-width) in easyadmin_apps.css.
+NARROW_BREAKPOINT = 700
+
+
+def _stage_a_deletion(page, name):
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    assert page.locator(ROOT + " .ea-apply").is_enabled()
+
+
+def test_a_narrow_window_lets_the_panel_cover_the_toolbar(open_view, macro, shot):
+    """Below the breakpoint nothing is reserved for a panel: it covers the toolbar, as before 1.7.1,
+    and the buttons are reachable again once it is closed."""
+    name = macro()
+    page = _open(open_view)
+    _stage_a_deletion(page, name)
+    page.set_viewport_size({"width": NARROW_BREAKPOINT - 100, "height": 900})
+    parts = (".ea-toolbar", ".ea-selection")
+    padding = "e => getComputedStyle(e).paddingRight"
+    before = {part: page.locator(ROOT + " " + part).first.evaluate(padding) for part in parts}
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(PANEL).wait_for()
+    # Checked first: whether Apply is hit by the panel also depends on how the buttons wrap.
+    # The bars have a padding of their own, so compare with the panel closed, not with 0.
+    for part in parts:
+        now = page.locator(ROOT + " " + part).first.evaluate(padding)
+        assert now == before[part], (part, now, before[part])
+    covered = _uncovered(page, "apply")
+    assert covered.startswith("covered by") and "ea-panel" in covered, covered
+    shot(page, "app_management_panel_narrow_window")
+    page.keyboard.press("Escape")
+    page.locator(PANEL).wait_for(state="detached")
+    assert _uncovered(page, "apply") == "ok"
+
+
+def test_a_panel_just_above_the_breakpoint_still_reserves_room_for_itself(open_view, macro):
+    """Just above the breakpoint the toolbar and the selection bar still keep clear of the panel.
+    (The buttons themselves only all fit from about 1150px: measured, and left for a later change.)"""
+    name = macro()
+    page = _open(open_view)
+    _stage_a_deletion(page, name)
+    page.set_viewport_size({"width": NARROW_BREAKPOINT + 60, "height": 900})
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(PANEL).wait_for()
+    for part in (".ea-toolbar", ".ea-selection"):
+        padding = page.locator(ROOT + " " + part).first.evaluate("e => getComputedStyle(e).paddingRight")
+        assert padding == "456px", (part, padding)
