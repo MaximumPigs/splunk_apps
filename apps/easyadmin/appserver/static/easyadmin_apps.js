@@ -1268,8 +1268,14 @@ require([
     // starts and never added inside dragstart, because a browser may end the
     // drag when the page changes there. They are outside $body, so a render
     // does not remove them. There are two, each with its own list that opens
-    // on hover: apps the "Hide apps with no matching objects" switch hid, and
-    // Splunk's built-in apps while "Show Splunk's built-in apps" is unticked.
+    // on hover (one at a time, as they share the space above the row): apps
+    // the "Hide apps with no matching objects" switch hid, and Splunk's
+    // built-in apps while "Show Splunk's built-in apps" is unticked. A list is
+    // a wide panel of columns. When it is still taller than the window allows,
+    // strips at its top and bottom scroll it while the dragged objects are held
+    // over them: the wheel and a browser's autoscroll are unreliable mid-drag
+    // and nothing on screen says there is more. The strips are created here,
+    // once, and only shown or hidden afterwards.
     var $hiddenDrop = el('div', 'ea-hidden-drop').attr('aria-hidden', 'true');   // pointer aid; the panel lists every app for the keyboard
     var hiddenAreas = {
         empty: makeHiddenArea('empty', 'Hidden apps', 'Hold here, then drop on a hidden app.'),
@@ -1281,16 +1287,62 @@ require([
     var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
     var lastAlert = '';
 
+    var HIDDEN_SCROLL_STEP = 14;       // px per tick while held over a strip
+    var HIDDEN_SCROLL_EVERY = 16;      // ms between ticks. A timer, not dragover: how often that fires while the pointer is still differs by browser
+    var hiddenScrollTimer = null;      // the one running timer; two can never run at once
+    var hiddenScrollStrip = null;      // the strip being held
+
     function makeHiddenArea(kind, title, hint) {
         var area = {
             $box: el('div', 'ea-hidden-area').attr('data-kind', kind),
             $title: el('p', 'ea-hidden-title'),
-            $list: el('ul', 'ea-hidden-list')
+            $list: el('ul', 'ea-hidden-list'),
+            $up: el('div', 'ea-hidden-scroll').attr('data-dir', 'up'),
+            $down: el('div', 'ea-hidden-scroll').attr('data-dir', 'down')
         };
-        area.$box.append(area.$title, el('p', 'ea-muted ea-hidden-hint', hint), area.$list);
+        var $pop = el('div', 'ea-hidden-pop').append(area.$up, area.$list, area.$down);
+        area.$box.append(area.$title, el('p', 'ea-muted ea-hidden-hint', hint), $pop);
+        area.$list.on('scroll', function () { updateHiddenScroll(area); });
         area.title = title;
         $hiddenDrop.append(area.$box);
         return area;
+    }
+
+    // Show each strip only while there is more list in its direction. The count
+    // is of the apps not fully in view that way.
+    function updateHiddenScroll(area) {
+        var list = area.$list[0];
+        var overflow = list.scrollHeight > list.clientHeight + 1;
+        var above = overflow && list.scrollTop > 0;
+        var below = overflow && list.scrollTop + list.clientHeight < list.scrollHeight - 1;
+        var hiddenAbove = 0, hiddenBelow = 0;
+        if (above || below) {
+            var top = list.scrollTop, bottom = top + list.clientHeight;
+            area.$list.children().each(function () {
+                if (this.offsetTop < top - 1) { hiddenAbove++; }
+                if (this.offsetTop + this.offsetHeight > bottom + 1) { hiddenBelow++; }
+            });
+        }
+        area.$up.toggleClass('ea-scroll-more', above)
+            .text('\u25B2 ' + (hiddenAbove ? plural(hiddenAbove, 'more app') : 'More apps'));
+        area.$down.toggleClass('ea-scroll-more', below)
+            .text('\u25BC ' + (hiddenBelow ? plural(hiddenBelow, 'more app') : 'More apps'));
+        if (hiddenScrollStrip && !(hiddenScrollStrip.hasClass('ea-scroll-more'))) { stopHiddenScroll(); }
+    }
+
+    function stopHiddenScroll() {
+        if (hiddenScrollTimer !== null) { clearInterval(hiddenScrollTimer); hiddenScrollTimer = null; }
+        if (hiddenScrollStrip) { hiddenScrollStrip.removeClass('ea-scrolling'); hiddenScrollStrip = null; }
+    }
+
+    function startHiddenScroll($strip, area) {
+        stopHiddenScroll();
+        hiddenScrollStrip = $strip.addClass('ea-scrolling');
+        var sign = $strip.attr('data-dir') === 'up' ? -1 : 1;
+        hiddenScrollTimer = setInterval(function () {
+            area.$list[0].scrollTop += sign * HIDDEN_SCROLL_STEP;
+            updateHiddenScroll(area);   // also stops the timer at the end
+        }, HIDDEN_SCROLL_EVERY);
     }
 
     function showHiddenDrop() {
@@ -1300,6 +1352,7 @@ require([
             var targets = hiddenTargets[kind];
             area.$box.removeClass('ea-hidden-open');
             area.$list.empty();
+            area.$list[0].scrollTop = 0;
             if (!targets.length) { area.$box.removeClass('ea-show'); return; }
             any = true;
             area.$title.text(area.title + ' (' + targets.length + ')');
@@ -1313,6 +1366,7 @@ require([
     }
 
     function hideHiddenDrop() {
+        stopHiddenScroll();
         $hiddenDrop.removeClass('ea-show').find('.ea-hidden-area').removeClass('ea-show ea-hidden-open');
         $hiddenDrop.find('.ea-drop').removeClass('ea-drop');
     }
@@ -3391,9 +3445,32 @@ require([
     });
 
     // The list opens when the pointer enters the area and stays open until the
-    // drag ends, so it does not flicker as the pointer moves between items.
+    // drag ends or the other area is entered (they share the space above the
+    // row), so it does not flicker as the pointer moves between items. The
+    // strip counts are worked out once it is open, when it has a size.
     $root.on('dragenter', '.ea-hidden-area', function () {
-        if (state.dragKeys) { $(this).addClass('ea-hidden-open'); }
+        if (!state.dragKeys || $(this).hasClass('ea-hidden-open')) { return; }
+        stopHiddenScroll();
+        $hiddenDrop.find('.ea-hidden-area').removeClass('ea-hidden-open');
+        $(this).addClass('ea-hidden-open');
+        updateHiddenScroll(hiddenAreas[$(this).attr('data-kind')]);
+    });
+
+    // Held over a strip, the list scrolls from a timer until the pointer leaves it.
+    $root.on('dragenter', '.ea-hidden-scroll', function () {
+        if (!state.dragKeys) { return; }
+        var $strip = $(this);
+        if (hiddenScrollStrip && hiddenScrollStrip[0] === this) { return; }
+        startHiddenScroll($strip, hiddenAreas[$strip.closest('.ea-hidden-area').attr('data-kind')]);
+    });
+
+    $root.on('dragleave', '.ea-hidden-scroll', function (event) {
+        if (!this.contains(event.originalEvent.relatedTarget)) { stopHiddenScroll(); }
+    });
+
+    $root.on('drop', '.ea-hidden-scroll', function (event) {
+        event.preventDefault();   // a strip takes no drop; the drag ends and hides the areas
+        stopHiddenScroll();
     });
 
     $root.on('dragover', '.ea-hidden-area', function (event) {

@@ -782,6 +782,144 @@ def test_builtin_apps_are_reached_through_their_own_area_while_dragging(open_vie
     assert _acl(sandbox_client, "search", name)["app"] == "search"   # nothing written until Apply
 
 
+def _stub_hidden_apps(page, count):
+    """Add ``count`` apps with no objects to the model, so the switch hides them all.
+
+    They sort last ("ZZ hidden app 000"...), which makes the last one known. They
+    do not exist on the target: never Apply in a test that uses this. No objects,
+    so the page stays under the size that turns on lazy drawing.
+    """
+    import json
+
+    def stub(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        app_template = next(a for a in document["apps"] if a.get("target") and not a.get("builtin"))
+        for i in range(count):
+            document["apps"].append(dict(app_template, name="zz_hidden_app_%03d" % i,
+                                         label="ZZ hidden app %03d" % i, builtin=False, target=True))
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers={**response.headers, "content-type": "application/json"})
+
+    page.route("**/services/easyadmin/apps?**", stub)
+
+
+_FULLY_SHOWN = """(list) => {
+    const box = list.getBoundingClientRect();
+    const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight);
+    const left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+    return Array.from(list.querySelectorAll('.ea-hidden-target')).filter(n => {
+        const r = n.getBoundingClientRect();
+        return r.top >= top && r.bottom <= bottom && r.left >= left && r.right <= right;
+    }).length;
+}"""
+STRIP = HIDDEN_AREA + ' .ea-hidden-scroll[data-dir="%s"]'
+
+
+
+def test_a_long_hidden_apps_list_shows_many_apps_at_once(open_view, macro, page, shot):
+    """With hundreds of hidden apps the list is a wide panel of columns, not 13 rows in a narrow box."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    page.locator(HIDDEN_AREA + " .ea-hidden-list").wait_for()
+    listed = page.locator(HIDDEN_AREA + " .ea-hidden-target").count()
+    assert listed >= 300
+    shown = page.locator(HIDDEN_AREA + " .ea-hidden-list").evaluate(_FULLY_SHOWN)
+    assert shown >= 60, "%d of %d hidden apps fully visible" % (shown, listed)
+    box = page.locator(HIDDEN_AREA + " .ea-hidden-list").bounding_box()
+    assert box["y"] >= 0 and box["x"] >= 0
+    assert box["x"] + box["width"] <= page.viewport_size["width"]
+    shot(page, "app_management_hidden_apps_long_list")
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    shot(page, "app_management_hidden_apps_long_list_other_theme")
+    page.mouse.up()
+
+
+def test_every_hidden_app_is_reached_by_holding_over_the_more_strip(open_view, macro, page):
+    """No wheel and no browser autoscroll: holding over "more apps" scrolls the list until the last app shows."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    down, up = page.locator(STRIP % "down"), page.locator(STRIP % "up")
+    down.wait_for(state="visible")
+    assert up.is_visible() is False
+    assert "more apps" in down.inner_text()
+    box = down.bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    last = page.locator(HIDDEN_AREA + ' .ea-hidden-target[data-app="zz_hidden_app_299"]')
+
+    def last_shown():
+        # Measured each time: the list grows when the strip at its end goes.
+        list_box = page.locator(HIDDEN_AREA + " .ea-hidden-list").bounding_box()
+        r = last.bounding_box()
+        return r is not None and r["y"] >= list_box["y"] and r["y"] + r["height"] <= list_box["y"] + list_box["height"]
+
+    page.mouse.move(x, y, steps=5)
+    deadline = time.time() + 10
+    while not last_shown() and time.time() < deadline:
+        page.mouse.move(x, y + 1)   # a pointer that keeps still fires no dragover in some browsers
+        page.mouse.move(x, y)
+        page.wait_for_timeout(100)
+    assert last_shown(), "the last hidden app was not reached by holding over the strip"
+    assert down.is_visible() is False
+    assert up.is_visible() is True
+    _hover_hidden_app(page, "zz_hidden_app_299")
+    page.mouse.up()
+    assert 'Staged a move of 1 object to "ZZ hidden app 299" (zz_hidden_app_299)' in \
+        page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def test_opening_one_hidden_list_closes_the_other(open_view, macro, page):
+    """The two lists share the space above the row, so only one is open at a time."""
+    _stub_hidden_apps(page, 5)
+    name = macro()
+    _open(open_view, builtin=False)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    assert "ea-hidden-open" in page.locator(HIDDEN_AREA).get_attribute("class")
+    _open_hidden_area(page, BUILTIN_AREA)
+    assert "ea-hidden-open" in page.locator(BUILTIN_AREA).get_attribute("class")
+    assert "ea-hidden-open" not in page.locator(HIDDEN_AREA).get_attribute("class")
+    assert page.locator(BUILTIN_AREA + " .ea-hidden-list").is_visible()
+    assert page.locator(HIDDEN_AREA + " .ea-hidden-list").is_visible() is False
+    page.mouse.up()
+
+
+def test_the_hidden_list_stays_clear_of_the_open_panel(open_view, macro, page):
+    """With a panel open on the right, the areas and their list stay to its left."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view, builtin=False)   # built-in apps hidden too, so both areas stand in the row
+    _filter(page, name)
+    row = _object(page, "search", name)
+    row.locator(".ea-object-name").click()
+    page.wait_for_selector(ROOT + " #ea-panel-title")
+    panel_left = page.locator(ROOT + " .ea-panel").bounding_box()["x"]
+    box = row.bounding_box()
+    assert box["x"] + box["width"] <= panel_left, "the dragged row is under the panel"
+    _begin_drag(page, row)
+    _open_hidden_area(page)
+    page.locator(HIDDEN_AREA + " .ea-hidden-list").wait_for()
+    for selector in (HIDDEN_AREA, BUILTIN_AREA, HIDDEN_AREA + " .ea-hidden-list"):
+        if page.locator(selector).count():
+            r = page.locator(selector).bounding_box()
+            assert r["x"] + r["width"] <= panel_left, "%s reaches under the panel" % selector
+            assert r["x"] >= 0
+    page.mouse.up()
+
+
 def test_no_builtin_area_when_built_in_apps_are_shown(open_view, macro):
     """Ticking "Show Splunk's built-in apps" puts the boxes on show, so there is no area for them."""
     name = macro()
