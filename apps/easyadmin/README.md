@@ -326,6 +326,29 @@ are hidden by the filters."): a copy or move in the box it is going to, a move
 away ("1 staged move away") and a deletion in the box the object is in. A box
 that has such changes stays on show whatever the app filter says.
 
+### Large installations
+
+The page lists every object of 20 types, so it is as slow as the slowest
+`list` that splunkd answers. The app asks for the types in parallel (up to
+four at once) rather than one after another, and the reply carries
+`server_ms`, how long the app took to build it. Measured on a dev instance
+(Splunk 10.6.1) with 5,035 objects, the lists took 1.02 s one after another
+and 0.70 s with four at once (from the opt-in probe test
+`test_load_perf_probe`, run with `EASYADMIN_PERF_PROBE=1`; no verify stage runs
+it). Saved searches cost splunkd about 0.3 ms each,
+dashboards about 0.2 ms and macros about 0.04 ms; the app cannot lower that.
+
+On a page of 3,000 rows or more the browser skips drawing the boxes that are
+off screen until they are scrolled to, which is what made a stubbed page of
+300 apps and 20,000 objects paint after 5.1 s instead of 3.1 s (headless
+Chromium; the apps were stubbed and the objects copied from real ones). Smaller
+pages draw every box at once. On a large page, an off-screen box has no
+rendered text until it is scrolled to, so tools that read the page's drawn text
+(a full-page screenshot, for one) show those boxes empty. How screen readers
+and in-page search treat those boxes was not observed. The height of a box that
+has not been drawn yet is estimated (380 px), so the scrollbar length and
+position can shift as boxes are drawn.
+
 ### Creating and cloning apps
 
 **New app...** opens a form with these fields:
@@ -809,7 +832,8 @@ that is not an installed app is 404, a malformed name or `merge` value is 400,
 and an app over the size limits is 413. The model has `can_export`, true for
 callers who may export.
 
-`GET` returns `types`, `apps` (with `label`, `builtin` and `target`, whether
+`GET` returns `server_ms` (how long the app took to build the model, in
+milliseconds), `types`, `apps` (with `label`, `builtin` and `target`, whether
 objects can be moved into it), `objects`, `roles`, `users` and `warnings`
 (object types your account cannot list). Each object has `type`, `name`,
 `app`, `ns` (the namespace it lives in: its owner for a private object,

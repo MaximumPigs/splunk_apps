@@ -8,6 +8,8 @@ keeps the owner and sharing; an acl POST without ``sharing`` is a 400.
 """
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -201,6 +203,82 @@ def test_model_sorts_apps_and_objects_and_reports_unlistable_types():
     common = {t["id"] for t in model["types"] if t["common"]}
     assert {"savedsearch", "view", "macro", "lookupfile", "lookupdef"} <= common
     assert not common & {"panel", "timerange", "nav", "alertaction"}
+
+
+class SlowListGateway(FakeGateway):
+    """A gateway whose list calls take a moment, to see how many run at once."""
+
+    def __init__(self, *args, **kwargs):
+        FakeGateway.__init__(self, *args, **kwargs)
+        self.lock = threading.Lock()
+        self.running = 0
+        self.most_running = 0
+
+    def list_objects(self, endpoint):
+        with self.lock:
+            self.running += 1
+            self.most_running = max(self.most_running, self.running)
+        try:
+            time.sleep(0.02)
+            return FakeGateway.list_objects(self, endpoint)
+        finally:
+            with self.lock:
+                self.running -= 1
+
+
+def test_read_model_lists_types_concurrently():
+    # Both slow lists wait for each other: one after another, the barrier breaks.
+    barrier = threading.Barrier(2, timeout=2)
+
+    class MeetingGateway(FakeGateway):
+        def list_objects(self, endpoint):
+            if endpoint in ("saved/searches", "data/ui/views"):
+                barrier.wait()
+            return FakeGateway.list_objects(self, endpoint)
+
+    gateway = MeetingGateway([("savedsearch", entry("savedsearch", "s", "search")),
+                              ("view", entry("view", "v", "search"))])
+    model = apps.read_model(gateway)
+    assert sorted(o["name"] for o in model["objects"]) == ["s", "v"]
+
+
+def test_read_model_never_runs_more_lists_at_once_than_the_cap():
+    gateway = SlowListGateway([("macro", entry("macro", "m", "search"))])
+    apps.read_model(gateway)
+    assert 1 < gateway.most_running <= apps.MAX_PARALLEL_LISTS
+
+
+def test_read_model_concurrent_failures_are_still_reported():
+    class FailingGateway(FakeGateway):
+        def list_objects(self, endpoint):
+            if endpoint == "saved/searches":
+                raise GatewayError("Forbidden.", status=403)
+            return FakeGateway.list_objects(self, endpoint)
+
+        def list_role_names(self):
+            raise GatewayError("no roles", status=403)
+
+    gateway = FailingGateway([("macro", entry("macro", "m", "search")),
+                              ("view", entry("view", "v", "search"))])
+    model = apps.read_model(gateway)
+    assert model["warnings"] == ["Report or alert could not be listed: Forbidden.",
+                                 "Data model could not be listed: You do not have permission."]
+    assert sorted(o["name"] for o in model["objects"]) == ["m", "v"]
+    assert model["roles"] == []
+
+
+def test_read_model_lets_a_context_failure_through():
+    class NoContext(FakeGateway):
+        def current_context(self):
+            raise GatewayError("denied", status=401)
+
+    with pytest.raises(GatewayError):
+        apps.read_model(NoContext())
+
+
+def test_model_reports_server_ms():
+    model = apps.read_model(FakeGateway())
+    assert isinstance(model["server_ms"], int) and model["server_ms"] >= 0
 
 
 def test_search_and_enterprise_security_are_not_hidden_as_built_in():

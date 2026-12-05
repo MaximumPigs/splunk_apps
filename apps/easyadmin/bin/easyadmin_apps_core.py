@@ -35,7 +35,9 @@ Must remain valid on Python 3.9 as well as 3.13.
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 try:  # Python 3
     from urllib.parse import parse_qs, quote, unquote
@@ -302,31 +304,71 @@ def can_create_apps(context):
     return any(cap in caps for cap in CREATE_APP_CAPS)
 
 
+# How many splunkd list calls run at once. Measured on 10.6.1 with 5,035
+# objects: the lists took 1.02 s one after another, 0.70 s with 4 threads and
+# 0.78 s with 8, because splunkd builds each big list on one thread and the
+# threads then contend. The longest list (saved searches, about 0.3 ms each)
+# sets a floor that more threads do not lower.
+MAX_PARALLEL_LISTS = 4
+
+# Listed first so the longest call starts at once instead of queueing last.
+SLOW_TYPES = ("savedsearch", "view")
+
+
+def _list_names(gateway_call, error_message):
+    """Run a roles or users list: a failure is logged and gives no names."""
+    try:
+        return gateway_call()
+    except GatewayError as error:
+        logger.info(error_message, error)
+        return []
+
+
 def read_model(gateway):
+    started = time.monotonic()
     objects_by_type = {}
     failures = {}
-    for type_id, spec in TYPES.items():
+    order = sorted(TYPES, key=lambda type_id: type_id not in SLOW_TYPES)  # stable: slow first
+
+    def list_type(type_id):
         try:
-            objects_by_type[type_id] = gateway.list_objects(spec["endpoint"])
+            return type_id, gateway.list_objects(TYPES[type_id]["endpoint"]), None
         except GatewayError as error:
-            failures[type_id] = str(error)
-    try:
-        roles = gateway.list_role_names()
-    except GatewayError as error:
-        logger.info("Could not list roles for the permissions editor: %s", error)
-        roles = []
-    try:
-        users = gateway.list_user_names()
-    except GatewayError as error:
-        logger.info("Could not list users for the owner field: %s", error)
-        users = []
-    context = gateway.current_context()
-    model = build_model(gateway.list_apps(), objects_by_type, failures, roles, users, context)
+            return type_id, None, str(error)
+
+    # Each worker makes its own splunkd request and shares nothing but the
+    # gateway's session key. Results are keyed by type id and build_model sorts,
+    # so the order of completion does not matter.
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_LISTS) as pool:
+        lists = [pool.submit(list_type, type_id) for type_id in order]
+        roles_future = pool.submit(_list_names, gateway.list_role_names,
+                                   "Could not list roles for the permissions editor: %s")
+        users_future = pool.submit(_list_names, gateway.list_user_names,
+                                   "Could not list users for the owner field: %s")
+        context_future = pool.submit(gateway.current_context)
+        apps_future = pool.submit(gateway.list_apps)
+        for future in lists:
+            type_id, listed, failure = future.result()
+            if failure is None:
+                objects_by_type[type_id] = listed
+            else:
+                failures[type_id] = failure
+        roles = roles_future.result()
+        users = users_future.result()
+        # A failure here is not caught: the page cannot be built without them.
+        context = context_future.result()
+        apps_listed = apps_future.result()
+    model = build_model(apps_listed, objects_by_type, failures, roles, users, context)
     # Reading the files bypasses splunkd's per-object permissions, so only
     # callers who may see every object get the name of a local file (the same
     # gate as the details panel's own settings, see add_explicit).
     if "admin_all_objects" in (context.get("capabilities") or []):
         mark_local_changes(model["objects"], gateway.read_local_conf)
+    # Proves which code answered (a persistent handler can keep serving old code)
+    # and lets the probes tell the server's share of the page load.
+    model["server_ms"] = int((time.monotonic() - started) * 1000)
+    logger.info("App model for %s: %d objects, %d types listed, %d ms", context.get("username"),
+                len(model["objects"]), len(objects_by_type), model["server_ms"])
     return model
 
 

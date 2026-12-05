@@ -277,6 +277,19 @@
     min-width: 0;
 }
 
+/*
+ * On a large page (3,000 rows or more, marked by the script) the browser skips
+ * style and layout for boxes that are off screen. With 300 apps and 20,000
+ * objects (214,000 DOM nodes) that layout was a single 1.7 to 2.2 s task; with
+ * this rule the page painted at 3.1 s instead of 5.1 s (headless Chromium,
+ * response stubbed). ``auto`` remembers a box's real height once it has been
+ * drawn, so the scrollbar settles. Small pages keep every box rendered.
+ */
+#easyadmin-apps .ea-grid-large .ea-app {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 380px;
+}
+
 #easyadmin-apps .ea-app.ea-drop {
     border-color: var(--ea-drop);
     box-shadow: 0 0 0 2px var(--ea-drop);

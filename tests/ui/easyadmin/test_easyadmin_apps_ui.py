@@ -2098,3 +2098,46 @@ def test_a_panel_just_above_the_breakpoint_still_reserves_room_for_itself(open_v
     for part in (".ea-toolbar", ".ea-selection"):
         padding = page.locator(ROOT + " " + part).first.evaluate("e => getComputedStyle(e).paddingRight")
         assert padding == "456px", (part, padding)
+
+
+def test_a_box_far_down_the_page_lists_its_objects_once_scrolled_to(open_view, page):
+    """With 3,000 rows or more the boxes below the first screen are drawn lazily
+    (content-visibility); scrolling to the last one shows its rows, and a click on a row name opens
+    the panel. A small page keeps every box rendered."""
+    import json
+
+    def stub(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        template = next(o for o in document["objects"] if o["type"] == "macro" or o["type"] == "savedsearch")
+        app_template = next(a for a in document["apps"] if a.get("target") and not a.get("builtin"))
+        for i in range(120):
+            name = "zz_scroll_app_%03d" % i
+            app = dict(app_template, name=name, label="ZZ scroll app %03d" % i, builtin=False, target=True)
+            document["apps"].append(app)
+            for j in range(30):
+                obj = json.loads(json.dumps(template))
+                obj.update(name="scroll_obj_%03d_%d" % (i, j), app=name,
+                           key="%s|scroll|%s|%d" % (obj["type"], name, j))
+                if isinstance(obj.get("acl"), dict):
+                    obj["acl"]["app"] = name
+                document["objects"].append(obj)
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers={**response.headers, "content-type": "application/json"})
+
+    page.route("**/services/easyadmin/apps?**", stub)
+    open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + ' input[data-fid="hide-empty"]').uncheck()
+    assert page.locator(ROOT + " .ea-grid.ea-grid-large").count() == 1
+    last = page.locator(ROOT + ' .ea-app[data-app="zz_scroll_app_119"]')
+    last.scroll_into_view_if_needed()
+    row = last.locator(".ea-object-name:text-is(\"scroll_obj_119_29\")")
+    row.wait_for(state="visible")
+    assert last.locator(".ea-object").count() == 30
+    row.click()
+    page.wait_for_selector(ROOT + " #ea-panel-title")
+    assert "scroll_obj_119_29" in page.locator(ROOT + " #ea-panel-title").inner_text()

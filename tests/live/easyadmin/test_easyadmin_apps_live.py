@@ -591,3 +591,40 @@ def test_order_probe_skips_when_no_marker_was_searchable(monkeypatch):
                         lambda client, count=40: ("splktest_order_x", [(1, 0, 0, 0), (2, 0, 0, 0)]))
     with pytest.raises(pytest.skip.Exception):
         test_access_log_becomes_searchable_in_request_order(NoSearchClient())
+
+
+def test_model_holds_exactly_what_each_type_lists(splunk):
+    # The model is built from the per-type lists, read in parallel threads. This
+    # is the check that simpleRequest is safe there: a list that lost or mixed up
+    # entries under threads would differ from the same list read on its own.
+    import easyadmin_apps_core as core
+
+    document = model(splunk)
+    in_model = {}
+    for obj in document["objects"]:
+        in_model.setdefault(obj["type"], set()).add(obj["key"])
+    listed_types = 0
+    for type_id, spec in core.TYPES.items():
+        try:
+            entries = splunk.request("GET", "/servicesNS/-/-/%s" % spec["endpoint"],
+                                     {"count": 0, "f": "disabled"})["entry"]
+        except SplunkError:
+            continue  # a type the admin may not list: the model warns about it instead
+        listed_types += 1
+        direct = set()
+        for entry in entries:
+            built = core.build_object(type_id, {"name": entry.get("name"), "id": entry.get("id"),
+                                                "acl": entry.get("acl") or {}, "links": entry.get("links") or {},
+                                                "fields": entry.get("fields") or {},
+                                                "content": entry.get("content") or {}})
+            if built["name"] and built["app"]:
+                direct.add(built["key"])
+        assert in_model.get(type_id, set()) == direct, type_id
+    assert listed_types >= 10
+
+
+def test_model_reports_how_long_the_server_took(splunk):
+    # Proves the handler that answered is the one that lists in parallel (a
+    # persistent handler can keep serving old code after a deploy).
+    document = model(splunk)
+    assert isinstance(document["server_ms"], int) and document["server_ms"] >= 0

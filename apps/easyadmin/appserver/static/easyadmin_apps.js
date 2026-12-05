@@ -1222,6 +1222,11 @@ require([
     // The fields hold the drafts; state.filter and state.appFilter are what the
     // grid shows, so a click in the pause acts on the list the person can see.
     var FILTER_DELAY_MS = 250;
+    // From this many rows on, the boxes off screen are not laid out (see the
+    // ``ea-grid-large`` rule in the stylesheet). Below it layout is cheap, and
+    // a skipped box has no drawn text, which page capture and tests that read
+    // drawn text see as empty.
+    var LARGE_GRID_ROWS = 3000;
     var filterTimer = null;
 
     // Let a full render show the fields' text, and leave no timer to redraw
@@ -1974,7 +1979,7 @@ require([
             $wrap.append(el('p', 'ea-empty', none));
             return $wrap;
         }
-        var $grid = el('div', 'ea-grid');
+        var $grid = el('div', shown >= LARGE_GRID_ROWS ? 'ea-grid ea-grid-large' : 'ea-grid');
         $.each(apps, function (i, app) { $grid.append(renderApp(app, byApp[app.name] || [], hidden[app.name])); });
         return $wrap.append($grid);
     }
