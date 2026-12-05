@@ -165,6 +165,9 @@ require([
         typeLabels: newMap(),  // type id -> label
         apps: newMap(),        // app name -> app
         pending: newMap(),     // object key -> {moveTo, copyTo, acl, del, settings: {name: {value, previous}}}
+        // Staged clones: new object key -> {key, type, ns, app, name, source, sourceName}. Apart from
+        // pending: one object can have several (name_clone1, name_clone2), and pending holds one entry per object.
+        clones: newMap(),
         newApps: newMap(),     // app name -> {name, label, visible, description, author, version, cloneOf}
         restartNotice: false,  // splunkd asked for a restart after an Apply
         selected: newMap(),    // object key -> true
@@ -326,7 +329,74 @@ require([
     // False when ``app`` already holds an object of this type and name, so
     // a move or copy there would be refused at Apply.
     function clashFree(obj, app) {
-        return app === obj.app || !state.byKey[[obj.type, obj.ns, app, obj.name].join('\u0000')];
+        if (app === obj.app) { return true; }
+        var key = [obj.type, obj.ns, app, obj.name].join('\u0000');
+        return !state.byKey[key] && !state.clones[key];
+    }
+
+    // ------------------------------------------------------------- clones
+    //
+    // "Clone in this app": a second object of the same type in the same app, named
+    // <name>_clone1 (then 2, 3...), staged at once with nothing asked. Apply
+    // makes it with the original's settings, owner, sharing and roles.
+
+    // The lowest <name>_cloneK not taken. Taken means an object of this type in
+    // this app in any namespace (a private one in another user's namespace
+    // counts, as the page may not see it elsewhere), a staged clone there, or a
+    // staged copy or move of an object of this type into the app. A macro's
+    // trailing (N) is its argument count and must stay last: splunkd refuses
+    // m_clone1 for m(1) as it does not match the count, and accepts m_clone1(1).
+    function cloneName(obj) {
+        var base = obj.name;
+        var suffix = '';
+        var counted = obj.type === 'macro' ? /^(.+?)(\(\d+\))$/.exec(obj.name) : null;
+        if (counted) {
+            base = counted[1];
+            suffix = counted[2];
+        }
+        var taken = newMap();
+        $.each(state.data.objects, function (i, other) {
+            if (other.type === obj.type && other.app === obj.app) { taken[other.name] = true; }
+        });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (clone.type === obj.type && clone.app === obj.app) { taken[clone.name] = true; }
+        });
+        $.each(keys(state.pending), function (i, key) {
+            var pending = state.pending[key];
+            var other = state.byKey[key];
+            if (other && other.type === obj.type && (pending.copyTo === obj.app || pending.moveTo === obj.app)) {
+                taken[other.name] = true;
+            }
+        });
+        var count = 1;
+        while (taken[base + '_clone' + count + suffix]) { count += 1; }
+        return base + '_clone' + count + suffix;
+    }
+
+    function cloneBlocked(obj) {
+        var pending = state.pending[obj.key];
+        return !obj.copyable || !!(pending && pending.del);
+    }
+
+    // Stage a clone of ``obj``; false (and a message) when it is refused.
+    function stageClone(obj) {
+        if (cloneBlocked(obj)) {
+            state.message = { kind: 'info', lines: [quoted(obj.name) + ' cannot be cloned here.'] };
+            return false;
+        }
+        if (size(state.pending) + size(state.clones) >= MAX_CHANGES) {
+            state.message = { kind: 'error', lines: ['At most ' + MAX_CHANGES + ' objects can be changed at once. ' +
+                'Apply or discard some first.'] };
+            return false;
+        }
+        var name = cloneName(obj);
+        var key = [obj.type, obj.ns, obj.app, name].join('\u0000');
+        state.clones[key] = { key: key, type: obj.type, ns: obj.ns, app: obj.app, name: name,
+            source: obj.key, sourceName: obj.name };
+        state.message = { kind: 'info', lines: ['Staged a clone of ' + quoted(obj.name) + ' as ' + quoted(name) +
+            ' in ' + appText(obj.app) + '. Apply to create it.'] };
+        return true;
     }
 
     // The panel's version: says why and re-renders when there is a clash.
@@ -599,6 +669,7 @@ require([
         var parts = [];
         if (size(state.newApps)) { parts.push(plural(size(state.newApps), 'app')); }
         if (size(state.pending)) { parts.push(plural(size(state.pending), 'object')); }
+        if (size(state.clones)) { parts.push(plural(size(state.clones), 'clone')); }
         return parts.join(' and ');
     }
 
@@ -636,6 +707,13 @@ require([
                 }
             }
             changes.push(change);
+        });
+        // A clone is its own entry, named for the original; the server makes it first.
+        $.each(keys(state.clones), function (i, cloneKey) {
+            var clone = state.clones[cloneKey];
+            if (!state.byKey[clone.source]) { return; }
+            changes.push({ type: clone.type, ns: clone.ns, app: clone.app, name: clone.sourceName,
+                clone_as: clone.name });
         });
         return changes;
     }
@@ -685,6 +763,8 @@ require([
         });
         var newApps = newMap();
         $.each(keys(state.newApps), function (i, name) { newApps[name] = state.newApps[name]; });
+        var clones = newMap();
+        $.each(keys(state.clones), function (i, key) { clones[key] = state.clones[key]; });
         state.capRefusal = null;
         action();
         var limit = requestLimit();
@@ -692,6 +772,7 @@ require([
         if (bytes <= limit) { return true; }
         state.pending = pending;
         state.newApps = newApps;
+        state.clones = clones;
         syncApps();
         var text = 'Not staged: this would make the staged changes ' + sizeText(bytes, limit) +
             ', and one Apply can send at most ' + limitText(limit) + '. Apply what is staged first, then ' +
@@ -772,16 +853,31 @@ require([
                         acl: pending.acl, del: pending.del });
                 }
             });
+            // A staged clone whose original has gone, or whose name now exists
+            // (an earlier Apply made it, or someone else did), would be refused.
+            var droppedClones = 0;
+            $.each(keys(state.clones), function (i, cloneKey) {
+                if (!state.byKey[state.clones[cloneKey].source] || state.byKey[cloneKey]) {
+                    delete state.clones[cloneKey];
+                    droppedClones += 1;
+                }
+            });
             $.each(keys(state.selected), function (i, objKey) {
                 if (!state.byKey[objKey]) { delete state.selected[objKey]; }
             });
             if (state.panel && state.panel.mode === 'object' && !state.byKey[state.panel.key]) {
                 state.panel = null;
             }
-            if (dropped) {
+            if (dropped || droppedClones) {
                 var lines = state.message ? state.message.lines.slice() : [];
-                lines.push(plural(dropped, 'staged change was', 'staged changes were') +
-                    ' dropped because the object no longer exists where it was.');
+                if (dropped) {
+                    lines.push(plural(dropped, 'staged change was', 'staged changes were') +
+                        ' dropped because the object no longer exists where it was.');
+                }
+                if (droppedClones) {
+                    lines.push(plural(droppedClones, 'staged clone was', 'staged clones were') +
+                        ' dropped because the original is gone or an object of that name now exists.');
+                }
                 state.message = { kind: state.message ? state.message.kind : 'info', lines: lines };
             }
         }).fail(function (xhr) {
@@ -819,7 +915,9 @@ require([
         var acls = 0;
         var edits = 0;
         var deletes = 0;
+        var clones = 0;
         $.each(changes, function (i, change) {
+            if (change.clone_as) { clones += 1; }
             if (change['delete']) { deletes += 1; }
             if (change.settings) { edits += 1; }
             if (change.move_to) { moves += 1; }
@@ -828,6 +926,7 @@ require([
         });
         var parts = [];
         if (newApps.length) { parts.push('create ' + plural(newApps.length, 'app')); }
+        if (clones) { parts.push('clone ' + plural(clones, 'object')); }
         if (moves) { parts.push('move ' + plural(moves, 'object')); }
         if (copies) { parts.push('copy ' + plural(copies, 'object') + ' into another app'); }
         if (edits) { parts.push('change settings of ' + plural(edits, 'object')); }
@@ -877,7 +976,9 @@ require([
                 var obj = state.byKey[result.key];
                 var pending = state.pending[result.key];
                 if (result.status !== 'error') {
+                    // A clone's key is the new object's, so one of these is a staged clone.
                     delete state.pending[result.key];
+                    delete state.clones[result.key];
                     delete state.selected[result.key];
                     return;
                 }
@@ -989,10 +1090,16 @@ require([
                 (map[pending.copyTo] = map[pending.copyTo] || []).push({ ghostOf: obj });
             }
         });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (matches({ type: clone.type, name: clone.name })) {
+                (map[clone.app] = map[clone.app] || []).push({ clone: clone });
+            }
+        });
         return map;
     }
 
-    // App name -> {copy, move, out, del}: the staged changes the filters keep out
+    // App name -> {copy, move, out, del, clone}: the staged changes the filters keep out
     // of its list. A copy and a move are counted where the object is going, a
     // move away and a deletion where it is (a move is in both boxes). A clone
     // copies every type whatever the Types menu and name filter show, so the box
@@ -1001,7 +1108,7 @@ require([
     function hiddenStagedByApp() {
         var map = newMap();
         function count(app, kind) {
-            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0 };
+            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0, clone: 0 };
             entry[kind] += 1;
         }
         $.each(state.data.objects, function (i, obj) {
@@ -1010,6 +1117,10 @@ require([
             if (pending.copyTo) { count(pending.copyTo, 'copy'); }
             if (pending.moveTo) { count(pending.moveTo, 'move'); count(obj.app, 'out'); }
             if (pending.del) { count(obj.app, 'del'); }
+        });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (!matches({ type: clone.type, name: clone.name })) { count(clone.app, 'clone'); }
         });
         return map;
     }
@@ -1021,7 +1132,8 @@ require([
         if (entry.move) { parts.push(plural(entry.move, 'staged move')); }
         if (entry.out) { parts.push(plural(entry.out, 'staged move away', 'staged moves away')); }
         if (entry.del) { parts.push(plural(entry.del, 'staged deletion')); }
-        var total = entry.copy + entry.move + entry.out + entry.del;
+        if (entry.clone) { parts.push(plural(entry.clone, 'staged clone')); }
+        var total = entry.copy + entry.move + entry.out + entry.del + entry.clone;
         var head = parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0];
         return head + (total === 1 ? ' is' : ' are') + ' hidden by the filters.';
     }
@@ -1047,7 +1159,7 @@ require([
             if (app.pending) { return true; }   // staged: always on show, whatever the filters say
             if (hidden && hidden[app.name]) { return true; }
             if (byApp[app.name] && $.grep(byApp[app.name], function (item) {
-                return state.pending[(item.ghostOf || item).key];
+                return item.clone || state.pending[(item.ghostOf || item).key];
             }).length) {
                 return true;
             }
@@ -1336,7 +1448,7 @@ require([
         $hideEmpty.append(document.createTextNode(' ' + HIDE_EMPTY_LABEL));
         $bar.append($hideEmpty);
 
-        var count = size(state.pending) + size(state.newApps);
+        var count = size(state.pending) + size(state.clones) + size(state.newApps);
         var staged = stagedText();
         var $actions = el('span', 'ea-actions');
         if (state.data.can_create_apps) {
@@ -1364,6 +1476,7 @@ require([
                 }
                 leavePanel(true);
                 state.pending = newMap();
+                state.clones = newMap();
                 state.newApps = newMap();
                 syncApps();
                 state.message = { kind: 'info', lines: ['Discarded the staged changes to ' + staged + '.'] };
@@ -1553,7 +1666,23 @@ require([
     DISCARD.acl = { acl: null };
     DISCARD.settings = { settings: null };
 
+    // A staged clone's own row: its key is the new object's, not the original's.
+    function discardClone(cloneKey) {
+        var clone = state.clones[cloneKey];
+        if (!clone || state.busy) { return; }
+        state.capRefusal = null;
+        delete state.clones[cloneKey];
+        state.message = { kind: 'info', lines: ['Discarded the staged clone ' + quoted(clone.name) + ' of ' +
+            quoted(clone.sourceName) + '.'] };
+        render();
+        var fid = 'open:' + clone.source;
+        var found = $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0] ||
+            $root.find('.ea-apply')[0];
+        if (found) { found.focus(); }
+    }
+
     function discardOne(objKey, kind) {
+        if (kind === 'clone') { discardClone(objKey); return; }
         var obj = state.byKey[objKey];
         // While Apply runs the change has already been sent: keep it, so a
         // failure can still be retried.
@@ -1604,6 +1733,24 @@ require([
         $li.append(el('span', 'ea-tags').append(el('span', 'ea-badge ea-badge-changed', 'copy from ' + obj.app)
             .append(discardButton(obj, { kind: 'copy', text: 'copy from ' + obj.app + ' to ' +
                 state.pending[obj.key].copyTo }))));
+        return $li;
+    }
+
+    // A staged clone, shown in the app it will be made in: dashed like a copy. The
+    // row's key is the original's, so the name opens the original's panel (the
+    // clone does not exist yet); the clone's own key is on the discard button.
+    function renderClone(clone) {
+        var typeLabel = state.typeLabels[clone.type] || clone.type;
+        var $li = el('li', 'ea-object ea-changed ea-ghost').attr('data-key', clone.source);
+        $li.append(el('span', 'ea-select-spacer').attr('aria-hidden', 'true'));
+        $li.append(icon(clone.type, typeLabel));
+        $li.append(el('button', 'ea-object-name', clone.name).attr({
+            type: 'button', title: 'Staged clone of ' + typeLabel.toLowerCase() + ' ' + clone.sourceName,
+            'data-fid': 'cloned:' + clone.key
+        }));
+        var text = 'clone of ' + clone.sourceName;
+        $li.append(el('span', 'ea-tags').append(el('span', 'ea-badge ea-badge-changed', text)
+            .append(discardButton(clone, { kind: 'clone', text: text }))));
         return $li;
     }
 
@@ -1694,7 +1841,7 @@ require([
         if (!objects.length) { $box.addClass('ea-app-empty'); }
         var $head = el('header', 'ea-app-head');
         var $titleRow = el('div', 'ea-app-title-row');
-        var real = $.grep(objects, function (item) { return !item.ghostOf; });
+        var real = $.grep(objects, function (item) { return !item.ghostOf && !item.clone; });
         if (real.length) {
             // One tick selects every object shown in the box (after filters);
             // half-ticked when only some of them are selected.
@@ -1761,8 +1908,9 @@ require([
             $list.append(el('li', 'ea-empty', empty + (app.target ? ' Drop objects here to move or copy them.' : '')));
         }
         $.each(objects, function (i, item) {
-            $list.append(item.ghostOf ? (item.out ? renderMovingOut(item.ghostOf) : renderGhost(item.ghostOf)) :
-                renderObject(item));
+            $list.append(item.clone ? renderClone(item.clone) :
+                item.ghostOf ? (item.out ? renderMovingOut(item.ghostOf) : renderGhost(item.ghostOf)) :
+                    renderObject(item));
         });
         if (hiddenStaged) {
             $list.append(el('li', 'ea-hidden-staged', hiddenStagedText(hiddenStaged)));
@@ -1792,7 +1940,7 @@ require([
         var shown = 0;
         $.each(apps, function (i, app) {
             // Staged copies do not exist yet, so they are not counted.
-            shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf; }).length;
+            shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf && !item.clone; }).length;
         });
         var allTypes = typeCount === state.data.types.length;
         var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
@@ -1921,6 +2069,11 @@ require([
         }
 
         var rerender = function () { render(); };
+        var clonesOf = $.grep(keys(state.clones), function (key) { return state.clones[key].source === obj.key; });
+        if (clonesOf.length) {
+            $panel.append(el('p', 'ea-badge ea-badge-changed ea-panel-state', 'Staged: ' +
+                plural(clonesOf.length, 'clone') + '. Apply to create ' + (clonesOf.length === 1 ? 'it.' : 'them.')));
+        }
 
         // App (move)
         var $app = appOptions(el('select').attr({ id: 'ea-app', 'data-fid': 'panel-app' }), appOf(obj))
@@ -1972,6 +2125,27 @@ require([
                 'permissions in that app. The original stays where it is.'));
         }
         $panel.append($copyField);
+
+        // Not class ea-clone: that is the app box's "Clone..." button.
+        var $cloneButton = el('button', 'btn', 'Clone in this app').attr({
+            type: 'button', id: 'ea-clone-here', 'data-fid': 'panel-clone' })
+            .prop('disabled', cloneBlocked(obj) || state.busy)
+            .on('click', function () {
+                withinCap(function () { stageClone(obj); });
+                rerender();
+            });
+        var $cloneField = el('div', 'ea-field').append(el('label', null, 'Clone').attr('for', 'ea-clone-here'),
+            $cloneButton);
+        if (!obj.copyable) {
+            $cloneField.append(el('div', 'ea-muted', 'Objects of this type cannot be cloned, for the reasons ' +
+                'they cannot be copied.'));
+        } else if (pending && pending.del) {
+            $cloneField.append(el('div', 'ea-muted', 'This object is staged for deletion.'));
+        } else {
+            $cloneField.append(el('div', 'ea-muted', 'Creates ' + quoted(cloneName(obj)) + ' in this app with ' +
+                'the same settings and permissions.'));
+        }
+        $panel.append($cloneField);
 
         var aclEnabled = obj.can_change_perms && !(pending && pending.del);
         var setAcl = function (next) {
@@ -2828,7 +3002,7 @@ require([
 
     function renderTabs() {
         var $tabs = el('div', 'ea-tabs').attr({ role: 'tablist', 'aria-label': 'App management views' });
-        var pending = size(state.pending) + size(state.newApps);
+        var pending = size(state.pending) + size(state.clones) + size(state.newApps);
         $.each([['apps', 'Apps'], ['conf', 'Configuration precedence']], function (i, tab) {
             var active = state.tab === tab[0];
             var $tab = el('button', 'ea-tab', tab[1]).attr({
@@ -3276,7 +3450,7 @@ require([
 
     // Leaving with staged changes silently discards them; let the browser ask.
     $(window).on('beforeunload', function () {
-        if (size(state.pending) || size(state.newApps)) {
+        if (size(state.pending) || size(state.clones) || size(state.newApps)) {
             return 'There are staged changes that have not been applied.';
         }
         return undefined;

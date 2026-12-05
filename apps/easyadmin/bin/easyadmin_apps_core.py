@@ -767,6 +767,8 @@ def parse_changes(raw, allow_empty=False):
     Each entry addresses the object where the page last saw it (type, ns,
     app, name) and carries any of: ``move_to`` or ``copy_to`` (an app name),
     ``acl`` (sharing, owner, read, write) and ``delete`` (true, alone).
+    ``clone_as`` (a new name, alone) makes a second object in the same app;
+    its entry is keyed by the *new* object, so one source can have several.
     ``allow_empty`` is for a request that creates apps and changes nothing.
     """
     if raw is None and allow_empty:
@@ -782,12 +784,27 @@ def parse_changes(raw, allow_empty=False):
     for position, entry in enumerate(raw, 1):
         where = "Change %d" % position
         type_id, ns, app, name = parse_object_ref(entry, where)
-        key = object_key(type_id, ns, app, name)
+        clone_as = entry.get("clone_as")
+        if clone_as is not None:
+            clone_as = _clean_name(clone_as, "%s clone_as" % where)
+            if clone_as != clone_as.strip():
+                raise EasyAdminError("%s: clone_as has leading or trailing spaces." % where)
+            if clone_as == name:
+                raise EasyAdminError('%s: the clone of "%s" must differ in name from it.' % (where, name))
+            if TYPES[type_id]["copy"] is None:
+                raise EasyAdminError("%s: %s objects cannot be cloned." % (where, TYPES[type_id]["label"]))
+            if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings", "delete")):
+                raise EasyAdminError("%s: a clone is staged on its own." % where)
+        key = object_key(type_id, ns, app, clone_as if clone_as is not None else name)
         if key in seen:
             raise EasyAdminError("%s repeats an object listed earlier: \"%s\"." % (where, name))
         seen.add(key)
         change = {"key": key, "type": type_id, "ns": ns, "app": app, "name": name,
-                  "move_to": None, "copy_to": None, "acl": None, "delete": False, "settings": None}
+                  "move_to": None, "copy_to": None, "acl": None, "delete": False, "settings": None,
+                  "clone_as": clone_as}
+        if clone_as is not None:
+            changes.append(change)
+            continue
 
         if entry.get("delete") is not None:
             if entry.get("delete") is not True:
@@ -896,23 +913,30 @@ def copy_args(entry):
     return args
 
 
-def _copy_one(gateway, change, entry, user):
-    """Create a copy of the object in ``copy_to``; returns (status, message)."""
-    type_id, ns, name, target = change["type"], change["ns"], change["name"], change["copy_to"]
-    label = TYPES[type_id]["label"].lower()
-    new_path = object_path(type_id, ns, target, name)
+def _make_copy(gateway, change, entry, user, target, new_name, action, past, noun):
+    """Create ``entry``'s object as ``new_name`` in ``target``; returns (status, message).
+
+    The shared body of a copy to another app and a clone in the same one.
+    ``action`` is the log verb, ``past`` the verb in messages ("copied",
+    "cloned") and ``noun`` what the new object is called in the refusal.
+    """
+    type_id, ns, name = change["type"], change["ns"], change["name"]
+    new_path = object_path(type_id, ns, target, new_name)
     try:
-        get_in_app(gateway, type_id, ns, target, name)
-        return "error", '"%s" already exists in "%s", so it was not copied.' % (name, target)
+        get_in_app(gateway, type_id, ns, target, new_name)
+        return "error", '"%s" already exists in "%s", so %s was not %s.' % (
+            new_name, target, '"%s"' % name if new_name != name else "it", past)
     except GatewayError as error:
         if error.status != 404:
             raise
     full = get_in_app(gateway, type_id, ns, change["app"], name, full=True)
+    args = copy_args(full)
+    args["name"] = new_name
     gateway.create_object("/servicesNS/%s/%s/%s" % (quote(ns, safe=""), quote(target, safe=""),
-                                                     TYPES[type_id]["endpoint"]), copy_args(full))
-    logger.info("user=%s action=copy type=%s app=%s to=%s owner_ns=%s name=%s",
-                user, type_id, change["app"], target, ns, json.dumps(name))
-    # The copy gets the source's sharing, owner and roles. A private copy
+                                                     TYPES[type_id]["endpoint"]), args)
+    logger.info("user=%s action=%s type=%s app=%s to=%s owner_ns=%s name=%s as=%s",
+                user, action, type_id, change["app"], target, ns, json.dumps(name), json.dumps(new_name))
+    # The new object gets the source's sharing, owner and roles. A private one
     # already has its owner's namespace, and splunkd keeps it private.
     acl = entry.get("acl") or {}
     sharing = as_text(acl.get("sharing")) or "app"
@@ -928,15 +952,47 @@ def _copy_one(gateway, change, entry, user):
             # it is removed again rather than kept half-made.
             try:
                 gateway.delete_object(new_path)
-                undone = "the copy was removed again"
+                undone = "the %s was removed again" % noun
             except GatewayError as cleanup:
-                logger.warning("user=%s copy of %s in %s left behind: %s", user, json.dumps(name), target, cleanup)
-                undone = 'the copy could not be removed and is still in "%s": check its permissions' % target
-            logger.warning("user=%s copy of %s to %s: permissions refused: %s", user, json.dumps(name), target, error)
-            return "error", '"%s" was not copied to "%s": its permissions could not be set (%s), so %s.' % (
-                name, target, error, undone)
+                logger.warning("user=%s %s of %s as %s in %s left behind: %s",
+                               user, noun, json.dumps(name), json.dumps(new_name), target, cleanup)
+                undone = 'the %s could not be removed and is still in "%s": check its permissions' % (noun, target)
+            logger.warning("user=%s %s of %s as %s in %s: permissions refused: %s",
+                           user, noun, json.dumps(name), json.dumps(new_name), target, error)
+            if new_name == name:
+                return "error", '"%s" was not %s to "%s": its permissions could not be set (%s), so %s.' % (
+                    name, past, target, error, undone)
+            return "error", '"%s" was not %s as "%s" in "%s": its permissions could not be set (%s), so %s.' % (
+                name, past, new_name, target, error, undone)
+    return "applied", None
+
+
+def _copy_one(gateway, change, entry, user):
+    """Create a copy of the object in ``copy_to``; returns (status, message)."""
+    type_id, name, target = change["type"], change["name"], change["copy_to"]
+    status, message = _make_copy(gateway, change, entry, user, target, name, "copy", "copied", "copy")
+    if status == "error":
+        return status, message
     change["copied"] = True
-    return "applied", 'Copied %s "%s" to "%s".' % (label, name, target)
+    return "applied", 'Copied %s "%s" to "%s".' % (TYPES[type_id]["label"].lower(), name, target)
+
+
+def _clone_one(gateway, change, user):
+    """Create ``clone_as`` next to the object, in the same app. (status, message, None)."""
+    type_id, ns, app, name, new_name = (change["type"], change["ns"], change["app"], change["name"],
+                                        change["clone_as"])
+    try:
+        entry = get_in_app(gateway, type_id, ns, app, name)
+    except GatewayError as error:
+        if error.status == 404:
+            return ("error", '"%s" is no longer in "%s": it was moved, renamed or deleted elsewhere. '
+                    "Reload to see where it is now." % (name, app), None)
+        raise
+    status, message = _make_copy(gateway, change, entry, user, app, new_name, "clone", "cloned", "clone")
+    if status == "error":
+        return status, message, None
+    return ("applied", 'Cloned %s "%s" as "%s" in "%s".' % (
+        TYPES[type_id]["label"].lower(), name, new_name, app), None)
 
 
 def _squash(text):
@@ -1041,6 +1097,8 @@ def _apply_one(gateway, change, user):
     ones the page saw before anything moved. Each later step reports what
     already happened if it fails.
     """
+    if change.get("clone_as") is not None:
+        return _clone_one(gateway, change, user)
     if not change.get("settings"):
         return _apply_object(gateway, change, user)
     status, message = _apply_settings(gateway, change, user)
@@ -1161,6 +1219,11 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
     app_results = [_create_one(gateway, spec, user) for spec in specs]
     not_created = set(r["name"] for r in app_results if r["status"] != "applied")
     results = []
+    # A clone copies the source as the page saw it. The same Apply may move,
+    # edit or delete that source, and the clone must neither be refused for
+    # that nor copy the edited values, so clones go first (a stable sort).
+    # The page finds results by key, so the order of results does not matter.
+    changes.sort(key=lambda c: c["clone_as"] is None)
     for change in changes:
         target = change["move_to"] or change["copy_to"]
         if target in not_created:

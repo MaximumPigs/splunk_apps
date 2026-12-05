@@ -49,7 +49,8 @@ def _sweep_orphans(client):
         for entry in entries:
             # Also the conf tab's clashing macro (easyadmin_ui_conf_<ms>): its fixture
             # swallows a failed delete, and one left over made these counts one too high.
-            found = re.fullmatch(r"easyadmin_ui_(?:conf_)?(\d{13})", entry["name"])
+            # A clone left behind (``_clone1``, ``_clone1(1)``) would also break those counts.
+            found = re.fullmatch(r"easyadmin_ui_(?:conf_)?(\d{13})(?:_clone\d+)?(?:\(\d+\))?", entry["name"])
             if found and int(found.group(1)) < _STARTED_MS and entry["acl"]["app"] == app:
                 try:
                     client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(entry["name"])))
@@ -63,20 +64,34 @@ def macro(sandbox_client):
     _sweep_orphans(sandbox_client)
     made = []
 
-    def create(definition="index=_internal"):
-        name = "easyadmin_ui_%d" % int(time.time() * 1000)
-        sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros",
-                               {"name": name, "definition": definition})
+    def create(definition="index=_internal", args=None, suffix=""):
+        # ``suffix`` is a macro's "(N)": the name's stamp stays in front of it.
+        name = "easyadmin_ui_%d%s" % (int(time.time() * 1000), suffix)
+        form = {"name": name, "definition": definition}
+        if args:
+            form["args"] = args
+        sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros", form)
         made.append(name)
         return name
 
     yield create
     for name in made:
+        stem = re.sub(r"\(\d+\)$", "", name)
+        clone = re.compile(re.escape(stem) + r"_clone\d+(?:\(\d+\))?")
         for app in ("search", "launcher"):
+            doomed = [name]
+            # A staged clone Apply made is named for its original, so it is found by that.
             try:
-                sandbox_client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(name)))
+                entries = sandbox_client.request("GET", "/servicesNS/nobody/%s/admin/macros" % app,
+                                                 {"count": 0, "search": "name=%s_clone*" % stem})["entry"]
+                doomed += [e["name"] for e in entries if clone.fullmatch(e["name"]) and e["acl"]["app"] == app]
             except SplunkError:
                 pass
+            for doomed_name in doomed:
+                try:
+                    sandbox_client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(doomed_name)))
+                except SplunkError:
+                    pass
 
 
 def _open(open_view, builtin=True):
@@ -1213,6 +1228,90 @@ def test_a_staged_copy_can_be_discarded_from_its_dashed_row(open_view, macro):
     assert page.locator(ROOT + " .ea-apply").is_disabled()
 
 
+def _clone_definition(client, name):
+    entry = client.request("GET", "/servicesNS/nobody/search/admin/macros/%s" % q(name))["entry"][0]
+    return entry["content"]["definition"], entry["acl"]["sharing"], entry["acl"]["app"]
+
+
+def test_clone_from_the_panel_stages_numbered_copies_in_the_same_app(open_view, macro, sandbox_client, shot):
+    """One click on Clone stages <name>_clone1 at once, a second click _clone2; Apply makes both."""
+    name = macro(definition="index=_internal | head 3")
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    button = panel.locator('button[data-fid="panel-clone"]')
+    assert button.is_enabled()
+    assert '"%s_clone1"' % name in panel.inner_text()
+    button.click()
+    first = _object(page, "search", name + "_clone1")
+    assert first.count() == 1 and "ea-ghost" in first.get_attribute("class")
+    assert "clone of " + name in first.inner_text()
+    # The keyboard stays on the button, and the help text moves on to the next free name.
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "panel-clone"
+    assert '"%s_clone2"' % name in panel.inner_text()
+    button.click()
+    assert _object(page, "search", name + "_clone2").count() == 1
+    assert "Staged: 2 clones" in panel.inner_text()
+    shot(page, "clone staged in the panel")
+    page.keyboard.press("Escape")
+    prompt = _apply(page)
+    assert "clone 2 objects" in prompt
+    for clone in (name + "_clone1", name + "_clone2"):
+        assert _clone_definition(sandbox_client, clone) == ("index=_internal | head 3", "app", "search"), clone
+        row = _object(page, "search", clone)
+        assert row.count() == 1 and "ea-ghost" not in row.get_attribute("class")
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_a_staged_clone_can_be_discarded_from_its_dashed_row(open_view, macro):
+    """The x on a clone's row drops that clone and leaves nothing staged."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    row = _object(page, "search", name + "_clone1")
+    assert row.count() == 1
+    row.locator('.ea-discard-one[data-kind="clone"]').click()
+    assert _object(page, "search", name + "_clone1").count() == 0
+    assert _object(page, "search", name).count() == 1
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_clone_of_a_macro_with_arguments_names_it_before_the_count(open_view, macro, sandbox_client):
+    """m(1) is cloned as m_clone1(1), and a taken _clone1 is skipped."""
+    name = macro(args="x", suffix="(1)")
+    base = name[:-len("(1)")]
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros",
+                           {"name": base + "_clone1(1)", "definition": "index=_internal", "args": "x"})
+    page = _open(open_view)
+    _filter(page, base)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    assert _object(page, "search", base + "_clone2(1)").count() == 1
+    page.keyboard.press("Escape")
+    _apply(page)
+    entry = sandbox_client.request("GET", "/servicesNS/nobody/search/admin/macros/%s" % q(base + "_clone2(1)"))["entry"][0]
+    assert entry["content"]["args"] == "x"
+
+
+def test_clone_is_unavailable_for_a_type_that_cannot_be_copied(open_view, sandbox_client):
+    """A tag or field extraction cannot be cloned: the button is disabled and says why."""
+    document = sandbox_client.request("GET", "/services/easyadmin/apps")
+    # A name with a quote would need escaping in the locator.
+    source = next((o for o in document["objects"] if o["type"] in ("extraction", "tag") and not o["copyable"]
+                   and '"' not in o["name"]), None)
+    if source is None:
+        pytest.skip("this target has no tag or field extraction to look at")
+    page = _open(open_view)
+    _filter(page, source["name"])
+    _object(page, source["app"], source["name"]).first.locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    assert panel.locator('button[data-fid="panel-clone"]').is_disabled()
+    assert "cannot be cloned" in panel.inner_text()
+
+
 def test_panel_shows_the_objects_own_settings_first(open_view, macro, shot):
     """The panel lists only the settings set in the object; inherited ones come on request."""
     name = macro()
@@ -1703,7 +1802,10 @@ def _uncovered(page, fid):
             return 'outside the window';
         }
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return hit && (hit === b || b.contains(hit)) ? 'ok' : 'covered by ' + (hit ? hit.className : 'nothing');
+        if (hit && (hit === b || b.contains(hit))) { return 'ok'; }
+        // Whatever the panel holds at that spot (a field, a button) is what is hit, not the panel's own box.
+        const inPanel = hit && hit.closest('.ea-panel') ? ' (inside ea-panel)' : '';
+        return 'covered by ' + (hit ? hit.className : 'nothing') + inPanel;
     }""", [ROOT, fid])
 
 

@@ -551,6 +551,122 @@ def test_copy_done_but_original_permissions_refused_reports_the_copy():
     assert "/servicesNS/nobody/myapp/admin/macros/m1" in gateway.objects
 
 
+# ------------------------------------------------------------------ clone
+
+def test_clone_creates_a_second_object_in_the_same_app_with_the_sources_permissions():
+    source = entry("macro", "m1", "search", sharing="global", read=("*",), write=("admin", "power"),
+                   content={"definition": "index=x", "disabled": False}, fields=MACRO_FIELDS)
+    gateway = FakeGateway([("macro", source)])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")], user="admin")
+    assert result["applied"] == 1, result
+    outcome = result["results"][0]
+    assert outcome["message"] == 'Cloned search macro "m1" as "m1_clone1" in "search".'
+    assert outcome["key"] == apps.object_key("macro", "nobody", "search", "m1_clone1")
+    assert outcome["copied_to"] is None and outcome["moved_to"] is None
+    create = [c for c in gateway.calls if c[0] == "create"][0]
+    assert create[1] == "/servicesNS/nobody/search/admin/macros"
+    assert create[2] == {"name": "m1_clone1", "definition": "index=x", "disabled": "0"}
+    acl = [c for c in gateway.calls if c[0] == "acl"][0]
+    assert acl[1] == "/servicesNS/nobody/search/admin/macros/m1_clone1"
+    assert acl[2] == {"sharing": "global", "owner": "nobody", "perms.read": "*", "perms.write": "admin,power"}
+    # The original is untouched.
+    assert "/servicesNS/nobody/search/admin/macros/m1" in gateway.objects
+    assert not [c for c in gateway.calls if c[0] in ("delete", "move")]
+
+
+def test_private_clone_stays_in_its_owners_namespace():
+    source = entry("macro", "mine", "search", owner="alice", sharing="user", content={"definition": "x"},
+                   fields=MACRO_FIELDS)
+    gateway = FakeGateway([("macro", source)])
+    result = apps.submit_changes(gateway, [change("macro", "mine", "search", ns="alice", clone_as="mine_clone1")])
+    assert result["applied"] == 1, result
+    assert [c[1] for c in gateway.calls if c[0] == "create"] == ["/servicesNS/alice/search/admin/macros"]
+    assert not [c for c in gateway.calls if c[0] == "acl"]
+    assert result["results"][0]["key"] == apps.object_key("macro", "alice", "search", "mine_clone1")
+
+
+def test_clone_refuses_a_name_the_app_already_has():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", fields=MACRO_FIELDS)),
+                           ("macro", entry("macro", "m1_clone1", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert result["failed"] == 1
+    assert result["results"][0]["message"] == '"m1_clone1" already exists in "search", so "m1" was not cloned.'
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_two_clones_of_one_object_in_one_request():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"},
+                                           fields=MACRO_FIELDS))])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1"),
+                                           change("macro", "m1", "search", clone_as="m1_clone2")])
+    assert result["applied"] == 2, result
+    assert [r["key"] for r in result["results"]] == [apps.object_key("macro", "nobody", "search", n)
+                                                     for n in ("m1_clone1", "m1_clone2")]
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes([change("macro", "m1", "search", clone_as="m1_clone1"),
+                            change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert "repeats an object" in str(caught.value)
+
+
+@pytest.mark.parametrize("edit", [{"delete": True}, {"move_to": "myapp"}])
+def test_clones_run_before_other_changes_to_the_source(edit):
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"},
+                                           fields=MACRO_FIELDS))])
+    # The delete or move is listed first; the clone must still copy the source as it was.
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", **edit),
+                                           change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert result["applied"] == 2, result
+    kinds = [c[0] for c in gateway.calls if c[0] in ("create", "delete", "move")]
+    assert kinds == ["create", "delete" if "delete" in edit else "move"]
+    assert result["results"][0]["key"] == apps.object_key("macro", "nobody", "search", "m1_clone1")
+
+
+def test_a_clone_whose_permissions_cannot_be_set_is_removed_again():
+    source = entry("savedsearch", "Report", "search", owner="alice", sharing="global",
+                   content={"search": "index=x"}, fields={"required": [], "optional": ["search"], "wildcard": []})
+    gateway = FakeGateway([("savedsearch", source)],
+                          refuse_acl=["/servicesNS/nobody/search/saved/searches/Report_clone1"])
+    result = apps.submit_changes(gateway, [change("savedsearch", "Report", "search", clone_as="Report_clone1")])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error"
+    assert 'was not cloned as "Report_clone1"' in outcome["message"] and "removed again" in outcome["message"]
+    assert ("delete", "/servicesNS/nobody/search/saved/searches/Report_clone1") in gateway.calls
+    assert "/servicesNS/nobody/search/saved/searches/Report_clone1" not in gateway.objects
+
+
+def test_clone_of_an_object_that_has_gone_is_reported():
+    gateway = FakeGateway([])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error" and 'no longer in "search"' in outcome["message"]
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+@pytest.mark.parametrize("raw, message", [
+    ([change("macro", "m", "search", clone_as="m_clone1", move_to="myapp")], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1", copy_to="myapp")], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1", delete=True)], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1",
+             acl={"sharing": "app", "owner": "nobody", "read": [], "write": []})], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1",
+             settings=[{"name": "definition", "value": "x", "previous": "y"}])], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="")], "must be a non-empty string"),
+    ([change("macro", "m", "search", clone_as="m")], "must differ"),
+    ([change("macro", "m", "search", clone_as=" m_clone1")], "leading or trailing spaces"),
+    ([change("macro", "m", "search", clone_as="m_clone1 ")], "leading or trailing spaces"),
+    ([change("macro", "m", "search", clone_as="m\n_clone1")], "control characters"),
+    ([change("macro", "m", "search", clone_as=5)], "must be a non-empty string"),
+    ([change("tag", "eventtype=web", "search", clone_as="x_clone1")], "cannot be cloned"),
+    ([change("lookupfile", "a.csv", "search", clone_as="b.csv")], "cannot be cloned"),
+    ([change("nav", "default", "search", clone_as="default_clone1")], "cannot be cloned"),
+    ([change("extraction", "st : EXTRACT-x", "search", clone_as="x_clone1")], "cannot be cloned"),
+])
+def test_clone_requests_are_validated(raw, message):
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes(raw)
+    assert message in str(caught.value)
+
+
 # ------------------------------------------------------- explicit settings
 
 def test_explicit_settings_merge_the_objects_own_layers():

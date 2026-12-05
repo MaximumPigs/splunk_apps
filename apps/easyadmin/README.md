@@ -14,7 +14,7 @@ It has three pages:
   any number of cells, then save them all at once. See
   [User management](#user-management).
 - **App management** shows every app as a box holding its knowledge objects.
-  Drag objects between apps, or select several and move, copy,
+  Drag objects between apps, or select several and move, copy, clone,
   re-permission or delete them, then apply all the changes at once. Create a
   new app, or clone one with copies of its objects, in the same way. A second tab,
   **Configuration precedence**, shows like btool which file every setting
@@ -302,10 +302,11 @@ added from the **Types** menu.
 | **Export...** in an app's title | Opens a panel to download the app as `<app>-<version>.spl`: see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
-| Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
+| **Clone in this app**, in an object's panel | Stages a second object in the same app at once, asking for nothing: `<name>_clone1`, or `_clone2`, `_clone3`... when that name is taken. For a macro with arguments the number goes before the count (`m(1)` becomes `m_clone1(1)`). It shows as a dashed `clone of <name>` row with a ×: see [Cloning an object](#cloning-an-object). |
+| Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
 | A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
 | **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned and deleted. New apps are created first. |
-| The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, and so has the struck-through row of a staged move in the app it leaves. |
+| The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
 | **Discard changes** | Drops every staged change, after asking. If an open panel also holds typing that is not staged, the same single question names it too (`Discard the staged changes to 1 object and your edit to the setting "definition" of search macro "x"?`), and declining keeps both. |
 
 A staged change is outlined and labelled on the object (`moving from search`,
@@ -316,10 +317,10 @@ and labelled `moving to launcher`; that row cannot be ticked or dragged, and
 its × drops the move. The object is counted once, in the box it is going to,
 while the box it leaves counts the struck row as "1 staged". A staged copy
 shows in its target as a dashed `copy from` row, and the original stays where
-it is.
+it is. A staged clone shows in the object's own app as a dashed `clone of` row.
 
 The filters narrow what a box lists, but a clone copies every type. Staged
-copies, moves and deletions that the **Types** menu or the name filter keep out
+copies, moves, clones and deletions that the **Types** menu or the name filter keep out
 of a box are counted in a line at its foot ("1 staged copy and 1 staged move
 are hidden by the filters."): a copy or move in the box it is going to, a move
 away ("1 staged move away") and a deletion in the box the object is in. A box
@@ -539,6 +540,29 @@ original's settings. These types cannot be copied:
 - lookup table files, which need Splunk's upload staging folder;
 - navigation menus, which belong to their app. Nothing is written until **Apply**. Leaving the page
 with staged changes asks first.
+
+### Cloning an object
+
+**Clone in this app** in an object's panel stages a second object in the same
+app, at once and without asking for a name. It has the original's settings,
+owner, sharing and read and write roles; the original is not changed. Any type
+that can be [copied](#copying-objects) can be cloned, and no other. The button
+is disabled, with the reason, for the others.
+
+- **Name.** `<name>_clone1`; if the app already has an object of that type with
+  that name, or one is staged, `_clone2`, then
+  `_clone3`, and so on: the lowest number not taken. Clicking again stages the
+  next one. The panel says which name it will use.
+- **Macros with arguments.** The count stays last: `m(1)` is cloned as
+  `m_clone1(1)`. Splunk refuses `m(1)_clone1`.
+- **Order.** In one **Apply** the clones are made first, from the object as it
+  was before the same Apply moves, edits or deletes it, so staging a clone and
+  then deleting the original keeps the clone.
+- **Data models.** The clone's name is the new one, but its display name is the
+  original's, so rename it in Splunk to tell the two apart in the data model
+  list.
+- A private object is cloned privately, for the same owner.
+- The row's × drops the clone.
 
 ### Objects in an app's default folder
 
@@ -818,7 +842,14 @@ and `author`.
 ```
 
 `copy_to` (an app name) creates a copy there instead of moving; it cannot be
-combined with `move_to` or `delete`. `settings` is a list (at most 200) of
+combined with `move_to` or `delete`. `clone_as` (a new name) creates a second
+object of that name in the same app and namespace, with the original's settings,
+owner, sharing and roles. It stands alone in its entry (no `move_to`, `copy_to`,
+`acl`, `settings` or `delete`), must differ from `name` and have no leading or
+trailing spaces, and is refused for the types that cannot be copied. An object
+can have several clone entries. The result's `key` is the new object's key, not
+the original's. Clones run before the other changes in the request, and one
+whose name already exists is reported as an error and not overwritten. `settings` is a list (at most 200) of
 `{"name", "value", "previous"}`, where `previous` is the value the caller read
 (`null` for a setting the object did not set) and an edit is refused when the
 file has another; it can go with `move_to`, `copy_to` and `acl`, not with
@@ -880,7 +911,7 @@ was not created is not attempted and is reported as an error.
   copy them instead.
 - Props-based objects (field extractions, aliases, calculated fields,
   automatic lookups, source type renaming), tags, lookup table files and
-  navigation menus cannot be copied.
+  navigation menus cannot be copied or cloned.
 - A local setting cannot be deleted (see
   [Why local settings cannot be deleted](#why-local-settings-cannot-be-deleted)),
   and dashboards, navigation menus, prebuilt panels and lookup table files
