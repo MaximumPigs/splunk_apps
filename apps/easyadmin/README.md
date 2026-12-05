@@ -63,6 +63,7 @@ Open **Easy Admin > Role management**.
 | --- | --- |
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
+| **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles** and **Filter columns**, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
@@ -116,6 +117,7 @@ is exported.
   Hover over the cell for the reason. Unticking cannot remove inherited
   access: change the role it comes from.
 - **Outlined** means an unsaved change.
+- **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself.
 - **Highlighted column** (amber, with an `added here` badge) is a column you
   added by name that no role has yet. It stays highlighted, across **Reload**
   and across a save that does not give it to a role, until a save ticks it for
@@ -189,6 +191,15 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because
   Splunk refuses a user with no role.
+  The box in a role's column header ticks that role for every user shown, and
+  the box beside a user's name ticks every role shown for that user; if they
+  are all ticked already, it unticks them. Both follow the filter, and a user
+  that cannot be edited is left alone. Unticking a column keeps each user's
+  last role, and the page says how many users kept it (`1 user(s) kept <role>:
+  a user must keep at least one role.`). Unticking a row keeps one role: the
+  first, in column order, that the user held when the page loaded (`<user>
+  keeps <role>: a user must keep at least one role.`). A tick box is staged
+  like any other change until you save.
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
   default", leaves the choice to the user's roles), **Locked out** and **Next

@@ -73,7 +73,8 @@ Inheritance tab shows which roles each role imports. The Providers,
 Restrictions and Resources tabs hold the federated providers, the search
 filter, the default app, search job limits, time windows and disk quota as
 editable fields. Change as many cells as you need, on as many tabs as you
-need, and submit them together.
+need, and submit them together. A tick box on each row and column header ticks or
+unticks the whole row or column shown.
 
 The grids are honest about what they show. A tick means the item is listed on
 the role itself. Where a role has an item some other way - through a role it

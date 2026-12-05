@@ -218,6 +218,90 @@ def test_the_last_role_cannot_be_unticked(users_page, user, role):
     assert only.is_disabled()
 
 
+# ------------------------------------------------- tick boxes in the headers
+
+def _column_box(page, role):
+    """The tick-all box in a role's column header, by the role's exact name."""
+    return page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column'
+                        % (ROOT, role))
+
+
+def _row_box(page, user):
+    """The tick-all box in a user's row header, by the user's exact name."""
+    return page.locator('%s th.ea-user:has(.ea-user-name:text-is("%s")) .ea-select-row' % (ROOT, user))
+
+
+def _indeterminate(locator):
+    return locator.evaluate("el => el.indeterminate")
+
+
+def _filter_users(page, text):
+    page.locator(ROOT + " .ea-filter").fill(text)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, text))
+
+
+def _prefix(name):
+    """The part of a sandbox name shared by users made with one label."""
+    return name.rsplit("_", 1)[0] + "_"
+
+
+def _info_lines(page):
+    return [t.strip() for t in page.locator(ROOT + " .ea-messages .ea-message.ea-info div").all_inner_texts()]
+
+
+def test_a_role_column_box_ticks_the_role_for_every_user_shown_and_saves(sandbox, open_view, role, splunk):
+    first, _p1 = sandbox.create_user(roles=["user"], label="easyadmin_uui_ca")
+    second, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_uui_ca")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, _prefix(first))
+    box = _column_box(page, role)
+    assert box.count() == 1
+    box.click()
+    assert _box(page, first, role).is_checked() and _box(page, second, role).is_checked()
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    _save(page)
+    assert _roles(splunk, first) == {"user", role}
+    assert _roles(splunk, second) == {"user", role}
+
+
+def test_unticking_a_role_column_keeps_each_users_last_role(sandbox, open_view, role):
+    first, _p1 = sandbox.create_user(roles=["user", role], label="easyadmin_uui_cb")
+    second, _p2 = sandbox.create_user(roles=[role], label="easyadmin_uui_cb")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, _prefix(first))
+    box = _column_box(page, role)
+    assert box.count() == 1
+    assert box.is_checked()
+    box.click()
+    assert not _box(page, first, role).is_checked()
+    assert _box(page, second, role).is_checked() and _box(page, second, role).is_disabled()
+    assert _indeterminate(box)
+    assert _info_lines(page) == ["1 user(s) kept %s: a user must keep at least one role." % role]
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    # Ticking the column again keeps nothing back, so the old note goes.
+    box.click()
+    assert _box(page, first, role).is_checked()
+    assert _info_lines(page) == []
+
+
+def test_a_user_row_box_ticks_every_role_and_unticking_keeps_the_role_held(users_page, user):
+    page = users_page
+    box = _row_box(page, user)
+    assert box.count() == 1
+    columns = page.locator(ROOT + " th.ea-column").count()
+    assert columns > 1
+    box.click()
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save %d change(s)" % (columns - 1)
+    box.click()
+    assert _box(page, user, "user").is_checked() and _box(page, user, "user").is_disabled()
+    assert page.locator('%s input[data-user="%s"]:checked' % (ROOT, user)).count() == 1
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert _info_lines(page) == ["%s keeps user: a user must keep at least one role." % user]
+    # Not saved: ticking every role would grant admin to a throwaway user for nothing.
+
+
 # -------------------------------------------------------- own account
 
 def test_changing_your_own_roles_warns_and_is_still_allowed(splunk, sandbox, web, role, shot):
@@ -364,7 +448,7 @@ def test_a_failed_first_load_offers_a_retry(web, page):
 
 # ---------------------------------------------------------- read-only
 
-def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page, web, user, shot):
+def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page, web, user, role, shot):
     """No LDAP or SAML on the dev target, so the model is stubbed to report one as such.
 
     This proves the page's handling of the model's ``editable`` and ``reason``; what the
@@ -388,6 +472,11 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page
     shot(page, "user_management-read-only-user")
     assert _box(page, user, "user").is_disabled()
     assert _box(page, user, "user").is_checked()
+    assert _row_box(page, user).is_disabled()
+    # A column box leaves a read-only user's cells alone.
+    _column_box(page, role).click()
+    assert not _box(page, user, role).is_checked()
+    assert "ea-changed" not in _classes(_cell(_box(page, user, role)))
     header = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % user)
     assert header.locator(".ea-reason").inner_text() == reason
     assert header.locator(".ea-readonly").inner_text() == "read-only"
@@ -414,6 +503,8 @@ def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     assert "Read-only: your account does not hold the edit_user capability" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
     assert _box(page, name, viewer_role).is_disabled()
+    assert page.locator(ROOT + " .ea-select-column").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
 
 
 # ------------------------------------------------------------- filter

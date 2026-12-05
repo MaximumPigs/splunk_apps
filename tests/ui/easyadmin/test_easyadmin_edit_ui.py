@@ -581,6 +581,100 @@ def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
 
+# ------------------------------------------------- tick boxes in the headers
+
+def _column_box(page, name):
+    """The tick-all box in a column's header, by the column's exact name."""
+    return page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column'
+                        % (ROOT, name))
+
+
+def _row_box(page, name):
+    """The tick-all box in a role's row header, by the role's exact name."""
+    return page.locator('%s th.ea-role:has(.ea-role-name:text-is("%s")) .ea-select-row'
+                        % (ROOT, name))
+
+
+def _prefix(name):
+    """The part of a sandbox name shared by roles made with one label."""
+    return name.rsplit("_", 1)[0] + "_"
+
+
+def _indeterminate(locator):
+    return locator.evaluate("el => el.indeterminate")
+
+
+def test_a_column_box_ticks_that_column_for_every_role_shown(sandbox, open_view):
+    """The box in a column header ticks the column for the roles shown, and only those."""
+    first = sandbox.create_role(label="easyadmin_ta", srchIndexesAllowed="main")
+    second = sandbox.create_role(label="easyadmin_ta", srchIndexesAllowed="main")
+    other = sandbox.create_role(label="easyadmin_tb", srchIndexesAllowed="main")
+    page = open_view(APP, VIEW, ready=READY)
+    _role_filter(page, _prefix(first))
+    shown = _rows(page)
+    assert first in shown and second in shown and other not in shown
+
+    box = _column_box(page, "_internal")
+    assert box.count() == 1
+    assert not box.is_checked() and not _indeterminate(box)
+    box.click()
+    for name in (first, second):
+        assert _box(page, name, "_internal").is_checked()
+        assert "ea-changed" in _classes(_cell(_box(page, name, "_internal")))
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _role_filter(page, "")
+    assert not _box(page, other, "_internal").is_checked()
+    _role_filter(page, _prefix(first))
+    box = _column_box(page, "_internal")
+    assert box.is_checked()
+    box.click()
+    assert not _box(page, first, "_internal").is_checked()
+    assert not _box(page, second, "_internal").is_checked()
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_a_row_box_ticks_every_column_shown_and_saves(roles_page, role, sandbox_client):
+    """The box in a role's header ticks every column shown for it, and the save writes them."""
+    page = roles_page
+    _role_filter(page, role)
+    page.locator(ROOT + " input.ea-column-filter").fill("_int")
+    names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+    assert names and all("_int" in n for n in names)
+
+    box = _row_box(page, role)
+    assert box.count() == 1
+    assert not box.is_checked() and not _indeterminate(box)
+    _box(page, role, names[0]).check()
+    assert _indeterminate(box)
+    box.click()
+    for name in names:
+        assert _box(page, role, name).is_checked()
+    assert box.is_checked() and not _indeterminate(box)
+    _save(page)
+    assert _as_set(_role(sandbox_client, role)["srchIndexesAllowed"]) == set(names) | {"main"}
+
+
+def test_on_inheritance_a_row_box_leaves_out_the_roles_own_column(sandbox, open_view):
+    """A role cannot import itself, so its own column is not ticked by the row box."""
+    first = sandbox.create_role(label="easyadmin_ti")
+    second = sandbox.create_role(label="easyadmin_ti")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    prefix = _prefix(first)
+    _role_filter(page, prefix)
+    page.locator(ROOT + " input.ea-column-filter").fill(prefix)
+    box = _row_box(page, first)
+    assert box.count() == 1
+    box.click()
+    field = "imported_roles"
+    assert _box(page, first, second, field).is_checked()
+    assert not _box(page, first, first, field).is_checked()
+    assert "ea-changed" not in _classes(_cell(_box(page, first, first, field)))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
 # ------------------------------------------------------------- read-only
 
 def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
@@ -605,5 +699,7 @@ def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
     assert "Read-only: your account does not hold the edit_roles" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
     assert page.locator(ROOT + " .ea-cell input").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-column").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
     # Export changes nothing, so a read-only user may use it.
     assert page.locator(ROOT + " button.ea-export").is_enabled()

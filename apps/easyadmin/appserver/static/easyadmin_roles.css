@@ -409,3 +409,17 @@
     text-overflow: ellipsis;
     max-width: 220px;
 }
+
+/*
+ * The tick-all boxes in the headers: a column's box sits under its rotated
+ * label, centred over the cells; a row's box sits before the role's name.
+ */
+#easyadmin-roles .ea-table thead th.ea-column .ea-select-column {
+    display: block;
+    margin: 6px auto 0;
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-select-row {
+    margin: 0 8px 0 0;
+    vertical-align: middle;
+}

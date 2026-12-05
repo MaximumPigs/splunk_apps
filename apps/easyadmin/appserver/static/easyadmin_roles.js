@@ -517,8 +517,19 @@ require([
         return $box;
     }
 
-    function roleHeader(role) {
-        var $name = el('th', 'ea-role', role.name);
+    // withBox: a checkbox tab's row header gets the tick-all box; the settings
+    // tabs have no cells to tick. The name sits in its own span so the header's
+    // text stays exactly the role name.
+    function roleHeader(role, withBox) {
+        var $name = el('th', 'ea-role');
+        if (withBox) {
+            $name.append(el('input', 'ea-select-row').attr({
+                type: 'checkbox',
+                'aria-label': 'Tick or untick every column shown for ' + role.name,
+                title: 'Tick or untick every column shown for ' + role.name
+            }));
+        }
+        $name.append(el('span', 'ea-role-name', role.name));
         if (role.imported_roles.length) {
             $name.attr('title', role.name + ' inherits from: ' + role.imported_roles.join(', '));
         }
@@ -576,7 +587,14 @@ require([
             }
             $th.attr('title', column.name);
             if (column.kind === 'added') { $th.addClass('ea-column-added'); }
-            $head.append($th.append($label));
+            $th.append($label);
+            $th.append(el('input', 'ea-select-column').attr({
+                type: 'checkbox',
+                'data-col-index': String(i),
+                'aria-label': 'Tick or untick ' + column.name + ' for every role shown',
+                title: 'Tick or untick ' + column.name + ' for every role shown'
+            }));
+            $head.append($th);
         });
         $table.append(el('thead').append($head));
 
@@ -584,7 +602,7 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         $.each(roles, function (j, role) {
-            var $tr = el('tr').append(roleHeader(role));
+            var $tr = el('tr').append(roleHeader(role, true));
             var cell = (tab.cells[role.name] || {})[field] || { explicit: [], effective: {} };
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
@@ -612,7 +630,100 @@ require([
             });
             $body.append($tr);
         });
-        $wrap.append($table.append($body));
+        $table.append($body);
+        refreshSelectBoxes($table[0]);
+        $wrap.append($table);
+    }
+
+    // ------------------------------------------------- tick boxes in headers
+    //
+    // The box in a column header ticks that column for every role shown, the
+    // box in a row header ticks every column shown for that role. They work on
+    // the drawn table, which holds exactly the rows and columns the filters
+    // leave, and read the boxes' own state, so there is no second copy of it.
+    // Anything new that reads state.matrixPending while drawing must also be
+    // brought up to date in lineChanged / refreshSelectBoxes (pattern
+    // large-list-filter-debounce: grep every reader first).
+
+    // A role cannot import itself, so that one cell is left out of "tick all".
+    function cellEligible(input) {
+        if (!state.data.can_edit) { return false; }
+        return !(input.getAttribute('data-field') === 'imported_roles' &&
+            input.getAttribute('data-item') === input.getAttribute('data-role'));
+    }
+
+    // Checked when every cell it covers is ticked, half-ticked when some are,
+    // disabled when it covers nothing the person may change.
+    function setSelectBox(box, ticked, eligible) {
+        box.disabled = !eligible;
+        box.checked = eligible > 0 && ticked === eligible;
+        box.indeterminate = ticked > 0 && ticked < eligible;
+    }
+
+    function rowCells(tr) {
+        var inputs = [];
+        var i;
+        for (i = 1; i < tr.cells.length; i += 1) { inputs.push(tr.cells[i].firstChild); }
+        return inputs;
+    }
+
+    function columnCells(table, index) {
+        var rows = table.tBodies[0].rows;
+        var inputs = [];
+        var i;
+        for (i = 0; i < rows.length; i += 1) { inputs.push(rows[i].cells[index + 1].firstChild); }
+        return inputs;
+    }
+
+    function updateLineBox(box, inputs) {
+        var ticked = 0;
+        var eligible = 0;
+        var i;
+        for (i = 0; i < inputs.length; i += 1) {
+            if (cellEligible(inputs[i])) {
+                eligible += 1;
+                if (inputs[i].checked) { ticked += 1; }
+            }
+        }
+        setSelectBox(box, ticked, eligible);
+    }
+
+    // Every header box, in one pass over the cells.
+    function refreshSelectBoxes(table) {
+        var rows = table.tBodies[0].rows;
+        var heads = table.tHead.rows[0].cells;
+        var columns = heads.length - 1;
+        var ticked = [];
+        var eligible = [];
+        var i;
+        var j;
+        for (j = 0; j < columns; j += 1) { ticked.push(0); eligible.push(0); }
+        for (i = 0; i < rows.length; i += 1) {
+            var rowTicked = 0;
+            var rowEligible = 0;
+            for (j = 0; j < columns; j += 1) {
+                var input = rows[i].cells[j + 1].firstChild;
+                if (cellEligible(input)) {
+                    rowEligible += 1;
+                    eligible[j] += 1;
+                    if (input.checked) { rowTicked += 1; ticked[j] += 1; }
+                }
+            }
+            setSelectBox(rows[i].cells[0].querySelector('.ea-select-row'), rowTicked, rowEligible);
+        }
+        for (j = 0; j < columns; j += 1) {
+            setSelectBox(heads[j + 1].querySelector('.ea-select-column'), ticked[j], eligible[j]);
+        }
+    }
+
+    // After one cell moved: its row's box and its column's box.
+    function lineChanged(input) {
+        var td = input.parentNode;
+        var tr = td.parentNode;
+        var table = tr.parentNode.parentNode;
+        updateLineBox(tr.cells[0].querySelector('.ea-select-row'), rowCells(tr));
+        updateLineBox(table.tHead.rows[0].cells[td.cellIndex].querySelector('.ea-select-column'),
+            columnCells(table, td.cellIndex - 1));
     }
 
     function displayValue(field, value) {
@@ -652,7 +763,7 @@ require([
 
         var $body = el('tbody');
         $.each(roles, function (j, role) {
-            var $tr = el('tr').append(roleHeader(role));
+            var $tr = el('tr').append(roleHeader(role, false));
             $.each(tab.fields, function (i, field) {
                 var loaded = tab.values[role.name][field.name];
                 var cellKey = key(role.name, field.name);
@@ -883,7 +994,8 @@ require([
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
                 'effective through an imported role or a wildcard (hover for the reason). ' +
                 'An outlined cell is an unsaved change. A highlighted column was added here and is ' +
-                'not saved yet: tick it for a role and save, or discard it.';
+                'not saved yet: tick it for a role and save, or discard it. The box in a column ' +
+                'or row header ticks or unticks every cell shown in it.';
         }
         var hasList = $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
@@ -946,16 +1058,43 @@ require([
     }
 
     // One delegated handler for every checkbox in a matrix, rather than one per cell.
-    $root.on('change', '.ea-cell input[data-item]', function () {
-        var cellKey = key(this.getAttribute('data-role'), this.getAttribute('data-field'),
-            this.getAttribute('data-item'));
+    // Stages what one cell now shows. No tab-count refresh in here: a bulk tick
+    // stages hundreds of cells and the tabs are rebuilt once afterwards.
+    function stageCell(input) {
+        var cellKey = key(input.getAttribute('data-role'), input.getAttribute('data-field'),
+            input.getAttribute('data-item'));
         var explicit = state.explicit[cellKey] === true;
-        if (this.checked === explicit) {
+        if (input.checked === explicit) {
             delete state.matrixPending[cellKey];   // flipped back: no longer a change
         } else {
-            state.matrixPending[cellKey] = this.checked;
+            state.matrixPending[cellKey] = input.checked;
         }
-        $(this).closest('td').toggleClass('ea-changed', cellKey in state.matrixPending);
+        $(input).closest('td').toggleClass('ea-changed', cellKey in state.matrixPending);
+    }
+
+    $root.on('change', '.ea-cell input[data-item]', function () {
+        stageCell(this);
+        lineChanged(this);
+        refreshTabCounts();
+    });
+
+    // The header boxes: tick every cell they cover, or untick them all when
+    // they are all ticked already. Each cell goes through stageCell, so one
+    // flipped back to its saved state stops being a change.
+    $root.on('change', '.ea-select-column, .ea-select-row', function () {
+        var table = $(this).closest('table')[0];
+        var inputs = $(this).hasClass('ea-select-row')
+            ? rowCells($(this).closest('tr')[0])
+            : columnCells(table, parseInt(this.getAttribute('data-col-index'), 10));
+        var cells = $.grep(inputs, cellEligible);
+        var target = !(cells.length && $.grep(cells, function (input) { return !input.checked; }).length === 0);
+        $.each(cells, function (i, input) {
+            if (input.checked !== target) {
+                input.checked = target;
+                stageCell(input);
+            }
+        });
+        refreshSelectBoxes(table);
         refreshTabCounts();
     });
 

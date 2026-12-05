@@ -410,3 +410,17 @@
 #easyadmin-users .ea-cell input[type="checkbox"]:disabled {
     opacity: 0.6;
 }
+
+/*
+ * The tick-all boxes in the headers: a role's box sits under its rotated
+ * label, centred over the cells; a user's box sits before the name.
+ */
+#easyadmin-users .ea-table thead th.ea-column .ea-select-column {
+    display: block;
+    margin: 6px auto 0;
+}
+
+#easyadmin-users .ea-table th.ea-user .ea-select-row {
+    margin: 0 8px 0 0;
+    vertical-align: middle;
+}
