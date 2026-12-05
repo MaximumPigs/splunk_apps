@@ -581,6 +581,82 @@ def test_select_all_in_an_app_selects_what_it_shows(open_view, macro):
     assert page.locator(ROOT + " .ea-selection strong").count() == 0
 
 
+def _bar_text(page):
+    """The selection bar's count, exactly ("1 object selected" is inside "11 objects selected")."""
+    return page.locator(ROOT + " .ea-selection strong").inner_text()
+
+
+def _same_focus(page, tick):
+    """Is the focused element the very node ``tick`` points at (not a redrawn twin)?"""
+    return tick.evaluate("n => document.activeElement === n")
+
+
+def test_ticking_an_object_redraws_neither_grid_nor_toolbar(open_view, macro):
+    """A tick updates the bar and the app's select-all in place: no grid or toolbar redraw, focus kept."""
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    box = page.locator(ROOT + ' .ea-app[data-app="search"]')
+    one = _object(page, "search", first).locator(".ea-select")
+    two = _object(page, "search", second).locator(".ea-select")
+    _watch_redraws(page)
+    one.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "1 object selected"
+    assert box.locator(".ea-select-app").evaluate("n => n.indeterminate && !n.checked") is True
+    assert _same_focus(page, one)
+    two.check()
+    assert _bar_text(page) == "2 objects selected"
+    assert box.locator(".ea-select-app").evaluate("n => n.checked && !n.indeterminate") is True
+    two.uncheck()
+    one.uncheck()
+    assert page.locator(ROOT + " .ea-selection strong").count() == 0
+    assert box.locator(".ea-select-app").evaluate("n => !n.checked && !n.indeterminate") is True
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
+def test_select_all_in_an_app_redraws_neither_grid_nor_toolbar(open_view, macro):
+    """The app's select-all ticks its own rows in place; the grid and toolbar are not drawn again."""
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    box = page.locator(ROOT + ' .ea-app[data-app="search"]')
+    _watch_redraws(page)
+    box.locator(".ea-select-app").check()
+    assert _bar_text(page) == "2 objects selected"
+    assert _object(page, "search", first).locator(".ea-select").is_checked()
+    assert _object(page, "search", second).locator(".ea-select").is_checked()
+    box.locator(".ea-select-app").uncheck()
+    assert page.locator(ROOT + " .ea-selection strong").count() == 0
+    assert not _object(page, "search", first).locator(".ea-select").is_checked()
+    assert not _object(page, "search", second).locator(".ea-select").is_checked()
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
+def test_ticking_with_the_permissions_panel_open_updates_its_count(open_view, macro):
+    """The open "Edit permissions" panel follows the ticks and keeps what was chosen in it.
+
+    On the old code the title and the draft already held (a full render rebuilt the panel
+    from its draft); it fails first on the redraw assertion only.
+    """
+    first, second = macro(), macro()
+    page = _open(open_view)
+    dialogs = _Dialogs(page)
+    _filter(page, "easyadmin_ui_")
+    _object(page, "search", first).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    page.locator(PANEL + " #ea-sharing").select_option("global")
+    _watch_redraws(page)
+    _object(page, "search", second).locator(".ea-select").check()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 2 selected objects"
+    assert page.locator(PANEL + " #ea-sharing").input_value() == "global"
+    _object(page, "search", second).locator(".ea-select").uncheck()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    assert page.locator(PANEL + " #ea-sharing").input_value() == "global"
+    assert dialogs.seen == []
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
 def test_sharing_is_colour_coded_and_labelled(open_view, macro, sandbox_client):
     """Each object's sharing badge has its own colour class and says its level in words."""
     name = macro()

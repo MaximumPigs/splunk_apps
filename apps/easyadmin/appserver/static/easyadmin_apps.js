@@ -3353,12 +3353,40 @@ require([
         announceCount(gridCount);
     }
 
+    // The selection changed (a tick, or an app's select-all): update what it drives
+    // and nothing else. A full render() here cost 1 s at 5,000 rows and 2.5 s at
+    // 20,000, for a tick. Three things read state.selected while drawing: the app's
+    // select-all box (checked or half-ticked), the selection bar, and the open bulk
+    // permissions panel. Keep this function in step with anything new that does.
+    // ``box`` is the .ea-app section the tick is in; its ticks are the same set
+    // renderApp counts, and reading them is O(rows in the box), not O(model).
+    function selectionChanged(box) {
+        if (box) {
+            var $ticks = $(box).find('.ea-select');
+            var picked = $ticks.filter(':checked').length;
+            $(box).find('.ea-select-app').first().prop({
+                checked: $ticks.length > 0 && picked === $ticks.length,
+                indeterminate: picked > 0 && picked < $ticks.length
+            });
+        }
+        // jQuery's replaceWith, not replaceChild: the bar's buttons have directly
+        // bound handlers whose data jQuery must clean up.
+        $root.find('.ea-selection').first().replaceWith(renderSelectionBar());
+        if (state.panel && state.panel.mode === 'bulk') {
+            // buildPanel, not renderPanel: its snapshot and restore scan every
+            // [data-fid] on the page, and focus is on the tick, which is untouched.
+            buildPanel();
+        }
+    }
+
     // --------------------------------------------------------------- events
 
     $root.on('change', '.ea-select', function () {
         var objKey = $(this).closest('.ea-object').attr('data-key');
         if (this.checked) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
-        render();   // the selection bar and the app's select-all box both change
+        // Not flushFilters(): as with a select-all, a tick acts on the list the person
+        // can see; a pending filter redraws the grid later from state.selected.
+        selectionChanged($(this).closest('.ea-app')[0]);
     });
 
     // Left and Right move between the tabs, as in any tab list.
@@ -3392,13 +3420,16 @@ require([
     });
 
     $root.on('change', '.ea-select-app', function () {
-        var objects = objectsByApp()[this.getAttribute('data-app')] || [];
+        var box = $(this).closest('.ea-app')[0];
         var on = this.checked;
-        $.each(objects, function (i, obj) {
-            if (obj.ghostOf) { return; }   // a staged copy or a move's old row cannot be selected
-            if (on) { state.selected[obj.key] = true; } else { delete state.selected[obj.key]; }
+        // The box's own ticks are the objects shown in it: a staged copy or a move's
+        // old row draws a spacer, not a tick, so it cannot be selected.
+        $(box).find('.ea-select').each(function () {
+            var objKey = $(this).closest('.ea-object').attr('data-key');
+            if (on) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
+            this.checked = on;
         });
-        render();
+        selectionChanged(box);
     });
 
     // A click anywhere outside the type menu closes it, as a drop-down should.

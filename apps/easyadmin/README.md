@@ -351,6 +351,13 @@ and in-page search treat those boxes was not observed. The height of a box that
 has not been drawn yet is estimated (380 px), so the scrollbar length and
 position can shift as boxes are drawn.
 
+Ticking an object, or an app's select-all box, updates only the selection bar, that app's select-all box and, if it is open, the **Edit permissions** panel; before 1.10.3 each tick drew the whole page again. Measured in headless Chromium with the apps stubbed (300 apps; the objects copied from real ones, so 4,034 and 19,034 rows were on the page), from the click to the next painted frame (opt-in probe `test_tick_perf_probe`, run with `EASYADMIN_PERF_PROBE=1`):
+
+| Rows on the page | A tick before 1.10.3 | A tick from 1.10.3 | One app's select-all before | and from 1.10.3 |
+| --- | --- | --- | --- | --- |
+| 4,034 (5,000 objects asked for) | 0.34 to 0.92 s | 0.02 s | 0.29 s | 0.02 s |
+| 19,034 (20,000 objects asked for) | 1.0 to 3.0 s | 0.03 to 0.27 s (the first tick 0.27 s, the next three 0.03 to 0.09 s) | 0.96 s | 0.03 s |
+
 ### Creating and cloning apps
 
 **New app...** opens a form with these fields:

@@ -250,3 +250,54 @@ def test_load_perf_probe(open_view, page, artifacts):
     with open(path, "w") as handle:
         json.dump(out, handle, indent=2)
     print(json.dumps({k: v for k, v in out.items() if k != "profile"}))
+
+
+TICKS = """async (indexes) => {
+  const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  const out = [];
+  for (const i of indexes) {
+    const tick = document.querySelectorAll('#easyadmin-apps .ea-select')[i];
+    const t0 = performance.now();
+    tick.click();
+    const handler = performance.now() - t0;
+    await frame();
+    const bar = document.querySelector('#easyadmin-apps .ea-selection strong');
+    out.push({tick: i, handler_ms: Math.round(handler), to_paint_ms: Math.round(performance.now() - t0),
+      bar: bar ? bar.textContent : null});
+  }
+  return out;
+}"""
+
+SELECT_ALL = """async () => {
+  const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  const box = document.querySelector('#easyadmin-apps .ea-select-app');
+  const t0 = performance.now();
+  box.click();
+  const handler = performance.now() - t0;
+  await frame();
+  const bar = document.querySelector('#easyadmin-apps .ea-selection strong');
+  return {handler_ms: Math.round(handler), to_paint_ms: Math.round(performance.now() - t0),
+    bar: bar ? bar.textContent : null};
+}"""
+
+
+@pytest.mark.skipif(os.environ.get("EASYADMIN_PERF_PROBE") != "1",
+                    reason="timing probe; set EASYADMIN_PERF_PROBE=1 to run it")
+@pytest.mark.parametrize("objects", [5000, 20000])
+def test_tick_perf_probe(open_view, page, artifacts, objects):
+    """Times four ticks and one app's select-all on a large model, each to the next frame.
+
+    Same stub as the other probes (300 apps, the target's own objects plus copies up to
+    ``objects``). Results: build/reports/ui/easyadmin/probe-tick-perf-<objects>.json.
+    """
+    seen = {}
+    _stub_to(page, N_APPS_LOAD, objects, seen)
+    page.set_default_timeout(120000)
+    t = open_view(APP, VIEW, ready=ROOT + " .ea-grid")
+    out = {"apps": N_APPS_LOAD, "objects": objects, "rows": t.locator(ROOT + " .ea-object").count()}
+    out["ticks"] = t.evaluate(TICKS, [i * 7 for i in range(4)])
+    out["select_all"] = t.evaluate(SELECT_ALL)
+    path = os.path.join(artifacts, "probe-tick-perf-%d.json" % objects)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(out, handle, indent=1)
+    print(json.dumps(out))
