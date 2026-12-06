@@ -63,11 +63,14 @@ Open **Easy Admin > Role management**.
 | --- | --- |
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
-| **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles** and **Filter columns**, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
+| **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
+| **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
+| **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
+| **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the three boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
-| **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
+| **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or one of the hide boxes has hidden something (so at first, on the Indexes tab). See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes, on every tab, and any added columns. |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
@@ -102,8 +105,10 @@ is exported.
   says how many.
 - The export follows the filters: only the roles matching **Filter roles**, on
   every tab, and on checkbox tabs only the columns matching **Filter columns**.
-  The button then reads **Export filtered CSV**. Columns added by name are not
-  exported.
+  It also follows the three hide boxes: what they hide is not in the file, and
+  the page says how many roles or columns each left out (for example `7
+  internal index column(s) were left out.`). The button then reads **Export
+  filtered CSV**. Columns added by name are not exported.
 - Values with commas or quotes are quoted as CSV requires. The file is UTF-8
   and starts with a byte order mark.
 
@@ -200,6 +205,12 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   first, in column order, that the user held when the page loaded (`<user>
   keeps <role>: a user must keep at least one role.`). A tick box is staged
   like any other change until you save.
+  Two boxes above the grid, both unticked at first and not remembered between
+  visits, narrow it: **Hide rows with no ticks** hides users who hold none of
+  the roles listed, **Hide columns with no ticks** hides roles that none of the
+  users shown holds (for example after filtering to one user). A user or role
+  with an unsaved change stays on show, and a line beside the boxes says how
+  many were hidden. The boxes are not drawn on the Settings tab.
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
   default", leaves the choice to the user's roles), **Locked out** and **Next
@@ -249,8 +260,10 @@ the server, and read-only users can use it too.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
 - The export follows **Filter users**: only the users matching it are exported,
-  and the button then reads **Export filtered CSV**. It is disabled when no user
-  is shown.
+  and the button then reads **Export filtered CSV**. On the Roles tab it also
+  follows **Hide rows with no ticks** and **Hide columns with no ticks**, and
+  the page says how many users or role columns they left out. It is disabled
+  when no user is shown.
 - Values with commas or quotes are quoted as CSV requires, and a cell that a
   spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) is
   written with a leading apostrophe. The file is UTF-8 and starts with a byte

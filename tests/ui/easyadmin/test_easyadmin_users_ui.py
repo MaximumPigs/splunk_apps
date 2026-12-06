@@ -532,6 +532,105 @@ def test_the_filter_narrows_the_rows_after_a_pause(sandbox, open_view):
     assert page.locator(ROOT + " .ea-empty").inner_text() == 'No users match "no-such-user-anywhere".'
 
 
+# ------------------------------------------------------------- hide boxes (item 132)
+
+def _hide(page, which, on):
+    """Set a hide box ("rows" or "columns") and wait for the redraw it causes."""
+    cls = {"rows": "ea-hide-empty-rows", "columns": "ea-hide-empty-columns"}[which]
+    page.locator("%s input.%s" % (ROOT, cls)).set_checked(on)
+    page.wait_for_function(
+        """() => {
+            const root = document.querySelector('#easyadmin-users');
+            const names = [['rows', '.ea-hide-empty-rows'], ['columns', '.ea-hide-empty-columns']];
+            const want = names.filter(n => root.querySelector('input' + n[1]).checked)
+                              .map(n => n[0]).join(',');
+            return root.querySelector('.ea-table-wrap').getAttribute('data-hide') === want;
+        }""")
+
+
+def _filter_users(page, text):
+    page.locator(ROOT + " .ea-filter").fill(text)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, text))
+
+
+def _role_columns(page):
+    return [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+
+
+def _user_rows(page):
+    return [n.strip() for n in page.locator(ROOT + " .ea-user-name").all_inner_texts()]
+
+
+def test_hide_columns_with_no_ticks_shows_only_roles_held_by_users_shown(sandbox, open_view, shot):
+    """Filtered to one user, only the roles that user holds stay as columns."""
+    held = sandbox.create_role(label="easyadmin_uhc", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[held], label="easyadmin_uhc")
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(ROOT + " input.ea-hide-empty-columns").is_checked() is False
+    assert page.locator(ROOT + " label.ea-check:has(input.ea-hide-empty-columns)").inner_text().strip() \
+        == "Hide columns with no ticks"
+    all_roles = _role_columns(page)
+    assert held in all_roles and len(all_roles) > 2
+    _filter_users(page, name)
+
+    _hide(page, "columns", True)
+    assert _role_columns(page) == [held]
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() \
+        == "Hidden: %d role column(s) with no ticks." % (len(all_roles) - 1)
+    shot(page, "users-hide-columns")
+
+    _hide(page, "columns", False)
+    assert set(all_roles) <= set(_role_columns(page))
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() == ""
+
+
+def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
+    """The box is on the Roles tab only, and a user with a role shown stays."""
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uhr")
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(ROOT + " input.ea-hide-empty-rows").count() == 1
+    _filter_users(page, name)
+    _hide(page, "rows", True)
+    assert _user_rows(page) == [name]
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " .ea-view-options").count() == 0
+    _open_tab(page, "Roles")
+    assert page.locator(ROOT + " .ea-view-options").count() == 1
+
+
+def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
+    """A role ticked for a user stays as a column while the change is unsaved."""
+    other = sandbox.create_role(label="easyadmin_uhs", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uhs")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, name)
+    _box(page, name, other).check()
+    _hide(page, "columns", True)
+    assert set(_role_columns(page)) == {"user", other}
+    _box(page, name, other).uncheck()
+    _hide(page, "columns", False)
+    _hide(page, "columns", True)
+    assert _role_columns(page) == ["user"]
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_the_column_box_follows_the_column_after_hiding(sandbox, open_view):
+    """data-col-index indexes the drawn columns, so the box ticks the role it sits over."""
+    held = sandbox.create_role(label="easyadmin_uhb", imported_roles="user")
+    first, _p1 = sandbox.create_user(roles=[held], label="easyadmin_uhb")
+    second, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_uhb")
+    page = open_view(APP, VIEW, ready=READY)
+    prefix = first.rsplit("_", 1)[0] + "_"
+    _filter_users(page, prefix)
+    _hide(page, "columns", True)
+    assert set(_role_columns(page)) == {held, "user"}
+    box = page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column' % (ROOT, held))
+    box.click()
+    assert _box(page, second, held).is_checked()
+    assert _box(page, first, held).is_checked()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
 # -------------------------------------------------------------- theme
 
 def test_page_follows_the_users_theme(web, open_view, shot):

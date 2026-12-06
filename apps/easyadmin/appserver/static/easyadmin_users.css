@@ -435,3 +435,30 @@
     margin: 0 8px 0 0;
     vertical-align: middle;
 }
+
+/* The boxes that hide rows, columns and internal indexes, under the toolbar.
+ * Looks like the apps page's "Hide apps with no matching objects" box. */
+#easyadmin-users .ea-view-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    margin-bottom: 10px;
+}
+
+#easyadmin-users .ea-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-users .ea-check input {
+    margin: 0;
+}
+
+#easyadmin-users .ea-hidden-note {
+    font-size: 12px;
+    color: var(--ea-muted);
+}

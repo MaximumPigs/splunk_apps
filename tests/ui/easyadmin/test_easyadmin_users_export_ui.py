@@ -9,7 +9,7 @@ browser saved and parses it with ``csv.reader``. Users and roles come from
 import csv
 import re
 
-from test_easyadmin_users_ui import APP, READY, ROOT, VIEW, _box, _open_tab
+from test_easyadmin_users_ui import APP, READY, ROOT, VIEW, _box, _hide, _open_tab
 
 EXPORT = ROOT + " button.ea-export"
 INHERIT = ROOT + " input.ea-export-inherit"
@@ -146,3 +146,25 @@ def test_values_with_commas_and_quotes_round_trip_and_formulas_become_text(sandb
     _, rows = _export(page)
     assert _cell_of(rows, quoted, "realname") == 'Doe, "Jo"'
     assert _cell_of(rows, formula, "realname") == "'=SUM(1,2)"
+
+
+def test_export_follows_the_hide_columns_box_and_says_so(sandbox, open_view):
+    """With Hide columns with no ticks the file holds only the roles of the users shown."""
+    held = sandbox.create_role(label="easyadmin_uxh", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[held], label="easyadmin_uxh")
+    page = open_view(APP, VIEW, ready=READY)
+    button = page.locator(EXPORT)
+    assert button.inner_text().strip() == "Export CSV"
+    _filter(page, name)
+    _hide(page, "columns", True)
+    assert button.inner_text().strip() == "Export filtered CSV"
+    _, rows = _export(page)
+    assert rows[0] == ["user", held]
+    assert [r[0] for r in rows[1:]] == [name]
+    assert re.search(r"\d+ role column\(s\) with no ticks were left out\.", _message(page))
+
+    _hide(page, "columns", False)
+    _filter(page, "")
+    assert button.inner_text().strip() == "Export CSV"
+    _, rows = _export(page)
+    assert len(rows[0]) > 2 and "left out" not in _message(page)

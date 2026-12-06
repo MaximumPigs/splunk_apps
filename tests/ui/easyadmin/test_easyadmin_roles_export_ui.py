@@ -11,7 +11,8 @@ import re
 
 import pytest
 
-from test_easyadmin_edit_ui import APP, READY, ROOT, VIEW, _box, _open_tab, _role_filter, _setting
+from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _columns, _hide, _open_tab, _role_filter,
+                                    _prefix, _setting, _show_internal)
 
 EXPORT = ROOT + " button.ea-export"
 INHERIT = ROOT + " input.ea-export-inherit"
@@ -59,7 +60,7 @@ def pair(sandbox):
 def test_indexes_csv_marks_listed_and_inherited(open_view, pair, shot):
     """Listed cells say X, inherited (shaded) ones I, the rest are blank."""
     parent, child = pair
-    page = open_view(APP, VIEW, ready=READY)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
     shot(page, "export-toolbar-matrix")
     name, rows = _export(page)
     assert re.match(r"^easyadmin-roles-indexes-srchIndexesAllowed-\d{4}-\d{2}-\d{2}\.csv$", name)
@@ -74,7 +75,7 @@ def test_indexes_csv_marks_listed_and_inherited(open_view, pair, shot):
 def test_without_inheritance_only_listed_cells_are_marked(open_view, pair):
     """Unticking Show inheritance in CSV leaves the shaded cells blank, and it sticks."""
     parent, child = pair
-    page = open_view(APP, VIEW, ready=READY)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
     page.locator(INHERIT).uncheck()
     _, rows = _export(page)
     assert _cell_of(rows, child, "_internal") == ""
@@ -88,7 +89,7 @@ def test_show_selector_picks_the_exported_attribute(open_view, sandbox):
     """The file holds only the attribute the Show selector shows."""
     role = sandbox.create_role(label="easyadmin_exp_d", srchIndexesAllowed="_internal",
                                srchIndexesDefault="main")
-    page = open_view(APP, VIEW, ready=READY)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
     page.locator(ROOT + " select.ea-field").select_option("srchIndexesDefault")
     page.wait_for_selector(READY)
     name, rows = _export(page)
@@ -100,7 +101,7 @@ def test_show_selector_picks_the_exported_attribute(open_view, sandbox):
 def test_export_follows_the_filter_and_says_so(open_view, sandbox):
     """Both filters narrow what is exported and the button and message say so."""
     role = sandbox.create_role(label="easyadmin_exp_f", srchIndexesAllowed="main")
-    page = open_view(APP, VIEW, ready=READY)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
     button = page.locator(EXPORT)
     assert button.inner_text().strip() == "Export CSV"
     page.locator(ROOT + " input.ea-column-filter").fill("main")
@@ -135,7 +136,7 @@ def test_export_follows_the_filter_and_says_so(open_view, sandbox):
 def test_unsaved_changes_are_left_out_and_counted(open_view, pair):
     """The file holds what Splunk has saved; the page counts what it left out."""
     parent, child = pair
-    page = open_view(APP, VIEW, ready=READY)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
     _box(page, child, "_internal").check()
     _, rows = _export(page)
     assert _cell_of(rows, child, "_internal") != "X"
@@ -214,3 +215,43 @@ def test_formula_like_cells_get_a_leading_apostrophe(open_view, page, sandbox):
     assert _cell_of(rows, first, "srchFilter") == "'" + injected[first]
     assert _cell_of(rows, second, "srchFilter") == "'@SUM(1)"
     assert _cell_of(rows, third, "srchFilter") == "'-2+3"
+
+
+def test_export_leaves_out_hidden_internal_indexes_and_says_so(sandbox, open_view):
+    """The file follows the grid: hidden internal columns are not in it, and the page says so."""
+    role = sandbox.create_role(label="easyadmin_exh", srchIndexesAllowed="main")
+    page = open_view(APP, VIEW, ready=READY)
+    button = page.locator(EXPORT)
+    assert button.inner_text().strip() == "Export filtered CSV"
+    _, rows = _export(page)
+    assert "main" in rows[0] and "_internal" not in rows[0]
+    assert re.search(r"\d+ internal index column\(s\) were left out\.", _message(page))
+
+    _hide(page, "internal", False)
+    assert button.inner_text().strip() == "Export CSV"
+    _, rows = _export(page)
+    assert "_internal" in rows[0] and "main" in rows[0]
+    assert "left out" not in _message(page)
+
+
+def test_export_follows_the_rows_and_columns_boxes(sandbox, open_view):
+    """Hiding rows or columns with no ticks narrows the file and each says what it left out."""
+    ticked = sandbox.create_role(label="easyadmin_exr", srchIndexesAllowed="main")
+    bare = sandbox.create_role(label="easyadmin_exr")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _role_filter(page, _prefix(ticked))
+    button = page.locator(EXPORT)
+    assert button.inner_text().strip() == "Export filtered CSV"
+    _hide(page, "rows", True)
+    _hide(page, "columns", True)
+    _, rows = _export(page)
+    assert rows[0] == ["role", "main"]
+    assert [r[0] for r in rows[1:]] == [ticked]
+    message = _message(page)
+    assert "1 role(s) with no ticks were left out." in message
+    assert re.search(r"\d+ column\(s\) with no ticks were left out\.", message)
+
+    _hide(page, "rows", False)
+    _hide(page, "columns", False)
+    _, rows = _export(page)
+    assert {r[0] for r in rows[1:]} == {ticked, bare}

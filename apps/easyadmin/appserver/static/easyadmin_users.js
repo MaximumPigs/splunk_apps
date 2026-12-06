@@ -104,6 +104,9 @@ require([
         byName: newMap(),      // user name -> its row in data.users
         tabId: 'roles',
         filter: '',            // applied filter text
+        hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
+        hideEmptyColumns: false,  // Hide columns with no ticks
+        grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
         rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
         settingPending: newMap(), // user+field -> {value, previous}
         actionPending: newMap(),  // user+action -> true
@@ -416,7 +419,7 @@ require([
         $actions.append(el('label', 'ea-export-inherit-label', 'Show inheritance in CSV')
             .attr('for', 'ea-export-inherit'));
         $actions.append(el('button', 'btn ea-export', 'Export CSV')
-            .attr({ type: 'button', title: 'Saved values of the users shown, as a CSV file' })
+            .attr({ type: 'button', title: 'Saved values of the users and roles shown, as a CSV file' })
             .on('click', exportCsv));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
@@ -516,8 +519,82 @@ require([
         });
     }
 
-    function renderRoles($wrap, users) {
-        var roles = state.data.roles;
+    // ------------------------------------------------ hide boxes (Roles tab)
+    //
+    // The users the filter leaves, then: "Hide rows with no ticks" keeps a user
+    // with a tick or an unsaved change among the roles, "Hide columns with no
+    // ticks" keeps a role held (or staged) for one of the users the filter
+    // leaves. The columns read the users before the rows were hidden, so a
+    // ticked cell keeps both its row and its column. A tick is a box shown
+    // ticked, saved or staged; a shaded, inherited cell is not one.
+
+    function cellTicked(userName, roleName) {
+        var cellKey = key(userName, 'roles', roleName);
+        return cellKey in state.rolePending || state.explicit[cellKey] === true;
+    }
+
+    function shownGrid(named) {
+        var all = state.data.roles;
+        var users = named;
+        var roles = all;
+        if (state.hideEmptyRows) {
+            users = $.grep(named, function (user) {
+                var i;
+                for (i = 0; i < all.length; i += 1) {
+                    if (cellTicked(user.name, all[i].name)) { return true; }
+                }
+                return false;
+            });
+        }
+        if (state.hideEmptyColumns) {
+            roles = $.grep(all, function (role) {
+                var i;
+                for (i = 0; i < named.length; i += 1) {
+                    if (cellTicked(named[i].name, role.name)) { return true; }
+                }
+                return false;
+            });
+        }
+        return { users: users, roles: roles,
+            hidden: { rows: named.length - users.length, columns: all.length - roles.length } };
+    }
+
+    function hiddenNote(grid) {
+        var parts = [];
+        if (grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
+        if (grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
+    }
+
+    function hideStamp() {
+        var on = [];
+        if (state.hideEmptyRows) { on.push('rows'); }
+        if (state.hideEmptyColumns) { on.push('columns'); }
+        return on.join(',');
+    }
+
+    function renderViewOptions() {
+        var $row = el('div', 'ea-view-options');
+        var options = [
+            { cls: 'ea-hide-empty-rows', prop: 'hideEmptyRows', label: 'Hide rows with no ticks',
+                title: 'Hides users with no tick in the roles shown. A user with an unsaved change stays.' },
+            { cls: 'ea-hide-empty-columns', prop: 'hideEmptyColumns', label: 'Hide columns with no ticks',
+                title: 'Hides roles that none of the users shown holds. A role with an unsaved change stays.' }
+        ];
+        $.each(options, function (i, option) {
+            var $input = el('input', option.cls).attr('type', 'checkbox')
+                .prop('checked', state[option.prop]).on('change', function () {
+                    state[option.prop] = this.checked;
+                    renderBody();
+                });
+            $row.append(el('label', 'ea-check').attr('title', option.title)
+                .append($input).append(el('span', null, option.label)));
+        });
+        $row.append(el('span', 'ea-hidden-note'));
+        return $row;
+    }
+
+    function renderRoles($wrap, users, roles) {
         var $table = el('table', 'ea-table');
         var $head = el('tr');
         $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
@@ -748,21 +825,40 @@ require([
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
         $wrap.attr('data-filter', state.filter);
-        updateExportButton();
+        state.grid = null;
         if (!state.data.users.length) {
+            updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
             return;
         }
         var users = visibleUsers();
         if (!users.length) {
             $wrap.append(el('p', 'ea-empty', 'No users match "' + state.filter + '".'));
+            updateExportButton();
             return;
         }
         if (state.tabId === 'roles') {
-            renderRoles($wrap, users);
+            var grid = shownGrid(users);
+            state.grid = grid;
+            $wrap.attr('data-hide', hideStamp());
+            $root.find('.ea-hidden-note').text(hiddenNote(grid));
+            if (!grid.roles.length) {
+                // No role column left means no user has a tick either: name both boxes.
+                $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
+                    (state.hideEmptyRows ? '"Hide columns with no ticks" or "Hide rows with no ticks"'
+                        : '"Hide columns with no ticks"') + ' to see them.'));
+            } else if (!grid.users.length) {
+                $wrap.append(el('p', 'ea-empty',
+                    'No user shown has a tick. Untick "Hide rows with no ticks" to see them.'));
+            } else {
+                renderRoles($wrap, grid.users, grid.roles);
+            }
         } else {
+            $wrap.attr('data-hide', '');
             renderSettings($wrap, users);
         }
+        // After the grid: the export follows the grid just drawn.
+        updateExportButton();
     }
 
     // ---------------------------------------------------------------- CSV export
@@ -771,14 +867,31 @@ require([
     // maps: the file is a record of what Splunk holds. Rows follow the user
     // filter. Nothing goes to the server.
 
+    // The Roles grid as last drawn: the file follows what the person sees, hide
+    // boxes included. Cell ticks do not redraw, so this is never newer than the screen.
+    function drawnGrid() {
+        return state.grid || shownGrid(visibleUsers());
+    }
+
+    function exportUsers() {
+        return state.tabId === 'roles' ? drawnGrid().users : visibleUsers();
+    }
+
     function exportIsEmpty() {
-        return !state.data.users.length || !visibleUsers().length;
+        if (!state.data.users.length || !visibleUsers().length) { return true; }
+        return state.tabId === 'roles' && (!drawnGrid().users.length || !drawnGrid().roles.length);
+    }
+
+    function isFiltered() {
+        if (state.filter) { return true; }
+        var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
+        return !!(hidden && (hidden.rows || hidden.columns));
     }
 
     // Called from renderBody, which the filter's input handler calls, so the
     // label follows the text as it is typed.
     function updateExportButton() {
-        $root.find('.ea-export').text(state.filter ? 'Export filtered CSV' : 'Export CSV')
+        $root.find('.ea-export').text(isFiltered() ? 'Export filtered CSV' : 'Export CSV')
             .prop('disabled', state.busy || exportIsEmpty());
     }
 
@@ -805,8 +918,7 @@ require([
         }).join('');
     }
 
-    function roleRows(users) {
-        var roles = state.data.roles;
+    function roleRows(users, roles) {
         var rows = [['user'].concat($.map(roles, function (role) { return role.name; }))];
         $.each(users, function (i, user) {
             var row = [user.name];
@@ -861,15 +973,19 @@ require([
     }
 
     // Unsaved changes that fall inside the file, which therefore does not show them.
-    function leftOutCount(users) {
+    function leftOutCount(users, roles) {
         var shown = newMap();
+        var shownRoles = newMap();
         var count = 0;
         var name;
         $.each(users, function (i, user) { shown[user.name] = true; });
+        $.each(roles || [], function (i, role) { shownRoles[role.name] = true; });
         var maps = state.tabId === 'roles' ? [state.rolePending] : [state.settingPending, state.actionPending];
         $.each(maps, function (i, map) {
             for (name in map) {
-                if (shown[name.split(SEP)[0]]) { count += 1; }
+                var parts = name.split(SEP);
+                // On the Roles tab a role column the boxes hid is not in the file either.
+                if (shown[parts[0]] && (!roles || shownRoles[parts[2]])) { count += 1; }
             }
         });
         return count;
@@ -877,8 +993,10 @@ require([
 
     function exportCsv() {
         if (exportIsEmpty()) { return; }
-        var users = visibleUsers();
-        var rows = state.tabId === 'roles' ? roleRows(users) : settingRows(users);
+        var onRoles = state.tabId === 'roles';
+        var grid = onRoles ? drawnGrid() : null;
+        var users = exportUsers();
+        var rows = onRoles ? roleRows(users, grid.roles) : settingRows(users);
         var fileName = exportFileName();
         var blob = new Blob([csvText(rows)], { type: 'text/csv;charset=utf-8' });
         var url = URL.createObjectURL(blob);
@@ -895,7 +1013,13 @@ require([
         if (state.filter) {
             lines.push('Only the users matching "' + state.filter + '" were exported.');
         }
-        var left = leftOutCount(users);
+        if (grid && grid.hidden.rows) {
+            lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
+        }
+        if (grid && grid.hidden.columns) {
+            lines.push(grid.hidden.columns + ' role column(s) with no ticks were left out.');
+        }
+        var left = leftOutCount(users, grid ? grid.roles : null);
         if (left) {
             lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
         }
@@ -909,6 +1033,8 @@ require([
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
+                'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
+                'an unsaved change stays. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
         return 'Each field is the value set on the user itself. An empty default app means the ' +
@@ -936,6 +1062,7 @@ require([
         }
         $root.append(renderTabs());
         $root.append(renderToolbar());
+        if (state.tabId === 'roles') { $root.append(renderViewOptions()); }
         $root.append(renderMessage());
         $root.append(el('p', 'ea-legend', legend()));
         $root.append(el('div', 'ea-table-wrap'));
