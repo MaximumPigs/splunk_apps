@@ -201,32 +201,92 @@
     color: var(--ea-fg);
 }
 
-#easyadmin-users .ea-table thead th {
+/*
+ * The header row is the sticky element, not each cell: a sticky cell is its own
+ * stacking context, so the next column's background would paint over an angled
+ * name that reaches into it.
+ */
+#easyadmin-users .ea-table thead {
     position: sticky;
     top: 0;
     z-index: 2;
+}
+
+#easyadmin-users .ea-table thead th {
     background: var(--ea-head);
     vertical-align: bottom;
     font-weight: 600;
 }
 
 /*
- * Column names (and their badges) read bottom-to-top so each column is one
- * checkbox wide; there are usually far more items than roles.
+ * The containing block for the angled name; no z-index, or the cell becomes a stacking context.
+ *
+ * Each column header is drawn as a parallelogram that leans at the names' angle, so a name is
+ * written between two grid lines at its own angle instead of across vertical ones. The vertical
+ * line runs up through the tick-box part (::after, 28px: the same figure as the name's bottom
+ * below and LABEL_BELOW in the page script) and turns to 40 degrees above it (::before, a strip
+ * skewed 90 - 40 = 50 degrees about its bottom-left corner). The real right border goes
+ * transparent, not away, so the column keeps its width. The strip is opaque: the last columns'
+ * strips reach past the table's right edge and must not change colour there.
+ */
+#easyadmin-users .ea-table thead th.ea-column {
+    position: relative;
+    border-right-color: transparent;
+}
+
+#easyadmin-users .ea-table thead th.ea-column::after {
+    content: '';
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    height: 29px;
+    border-right: 1px solid var(--ea-grid);
+}
+
+#easyadmin-users .ea-table thead th.ea-column::before {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    left: 0;
+    right: -1px;
+    top: 0;
+    bottom: 28px;
+    border-right: 1px solid var(--ea-grid);
+    background: var(--ea-head);
+    transform-origin: 0 100%;
+    transform: skewX(-50deg);
+}
+
+/* The first name is framed on its left too, starting on the corner cell's border. */
+#easyadmin-users .ea-table thead th.ea-corner + th.ea-column::before {
+    left: -1px;
+    border-left: 1px solid var(--ea-grid);
+}
+
+/*
+ * Column names (and their badges) rise to the right at 40 degrees, along the
+ * column's right-hand grid line (left: 100%, 4px in from the corner, 1px off the line), which reads
+ * more easily than sideways text and still keeps each column one checkbox wide;
+ * there are usually far more items than roles. The name is out of the flow, so
+ * the page script sets the header row's height from the longest name.
  */
 #easyadmin-users .ea-table thead th.ea-column .ea-column-label {
-    display: inline-block;
-    writing-mode: vertical-rl;
-    transform: rotate(180deg);
+    position: absolute;
+    z-index: 1;
+    left: 100%;
+    bottom: 28px;
+    line-height: 16px;
+    transform-origin: 0 100%;
+    transform: rotate(-40deg) translate(4px, -1px);
     white-space: nowrap;
-    max-height: 220px;
+    max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
 #easyadmin-users .ea-table thead th.ea-column .ea-badge {
-    margin: 6px 0 0 0;
-    padding: 6px 0;
+    margin: 0 0 0 6px;
+    padding: 0 6px;
 }
 
 #easyadmin-users .ea-table th.ea-role,
@@ -334,11 +394,43 @@
     vertical-align: top;
 }
 
+/* The field and, when the cell holds an unsaved change, the x that discards it. */
+#easyadmin-users .ea-setting-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
 #easyadmin-users .ea-setting-cell input[type="text"] {
     margin: 0;
+    flex: 1 1 auto;
     width: 100%;
     min-width: 120px;
     box-sizing: border-box;
+}
+
+/* The x beside a staged change: discards that one change. 24 x 24 px is the
+   smallest target WCAG 2.5.8 accepts without a spacing exception. */
+#easyadmin-users .ea-discard-one {
+    flex: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-users .ea-discard-one:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-discard-one:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
 }
 
 #easyadmin-users .ea-imported {
@@ -352,27 +444,39 @@
 }
 
 /* User rows: the name, a mark on the signed-in account, and for an account
- * that cannot be edited here, the reason. */
+ * that cannot be edited here, a "read-only" mark and a tag with how it signs
+ * in (the reason is their hover text). */
 #easyadmin-users .ea-table th.ea-user {
     max-width: 280px;
     white-space: normal;
 }
 
-#easyadmin-users .ea-user .ea-reason {
-    margin-top: 2px;
-    font-size: inherit;
-    color: var(--ea-muted);
-}
-
-#easyadmin-users .ea-user .ea-readonly {
+#easyadmin-users .ea-user .ea-readonly,
+#easyadmin-users .ea-user .ea-signin {
+    cursor: help;
+    white-space: nowrap;
     background: var(--ea-info-bg);
     color: var(--ea-fg);
     border: 1px solid var(--ea-info-edge);
 }
 
+/* Read by screen readers, not drawn. */
+#easyadmin-users .ea-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
 /* The settings table's selects and its two action columns. */
 #easyadmin-users .ea-setting-cell select {
     margin: 0;
+    flex: 1 1 auto;
     width: 100%;
     min-width: 140px;
     box-sizing: border-box;
@@ -409,4 +513,45 @@
  * read-only user) is drawn dimmer so it does not look like a plain "off". */
 #easyadmin-users .ea-cell input[type="checkbox"]:disabled {
     opacity: 0.6;
+}
+
+/*
+ * The tick-all boxes in the headers: a role's box sits under its angled
+ * label, centred over the cells; a user's box sits before the name.
+ */
+#easyadmin-users .ea-table thead th.ea-column .ea-select-column {
+    display: block;
+    margin: 6px auto 0;
+}
+
+#easyadmin-users .ea-table th.ea-user .ea-select-row {
+    margin: 0 8px 0 0;
+    vertical-align: middle;
+}
+
+/* The boxes that hide rows, columns and internal indexes, under the toolbar.
+ * Looks like the apps page's "Hide apps with no matching objects" box. */
+#easyadmin-users .ea-view-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    margin-bottom: 10px;
+}
+
+#easyadmin-users .ea-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-users .ea-check input {
+    margin: 0;
+}
+
+#easyadmin-users .ea-hidden-note {
+    font-size: 12px;
+    color: var(--ea-muted);
 }

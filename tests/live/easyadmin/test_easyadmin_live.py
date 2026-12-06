@@ -107,16 +107,10 @@ def test_app_declares_light_and_dark_themes(splunk):
     assert {t.strip() for t in themes.split(",")} == {"light", "dark"}
 
 
-def test_model_reports_the_callers_theme_preference(splunk):
-    """The page reloads into the user's theme, so the endpoint must report it."""
-    context = splunk.request("GET", "/services/authentication/current-context")
-    username = context["entry"][0]["content"]["username"]
-    prefs = splunk.request("GET", "/servicesNS/%s/user-prefs/data/user-prefs/general"
-                           % urllib.parse.quote(username))
-    stored = str(prefs["entry"][0]["content"].get("theme") or "").strip().lower()
-    expected = stored if stored in ("light", "dark") else None
-
-    assert splunk.request("GET", ENDPOINT)["theme"] == expected
+def test_models_have_no_theme_field(splunk):
+    """The pages read the preference from user-prefs themselves; no model reports it."""
+    for path in ("/services/easyadmin/roles", "/services/easyadmin/users", "/services/easyadmin/apps"):
+        assert "theme" not in splunk.request("GET", path), path
 
 
 def test_model_has_every_tab(splunk):

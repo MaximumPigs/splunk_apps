@@ -124,8 +124,36 @@ class AppsGateway(roles_rest.SplunkdGateway):
                  "content": entry.get("content") or {}}
                 for entry in document.get("entry") or []]
 
+    @staticmethod
+    def _app_entries(document):
+        # Own list, not SplunkdGateway._entries (the role page uses that and
+        # needs no acl): the page shows each app's own permissions.
+        return [{"name": entry.get("name"), "content": entry.get("content") or {},
+                 "acl": entry.get("acl") or {}}
+                for entry in document.get("entry") or []]
+
     def list_apps(self):
-        return self._entries(self._request("/services/apps/local", getargs={"count": 0}))
+        return self._app_entries(self._request("/services/apps/local", getargs={"count": 0}))
+
+    def get_app(self, name):
+        """One app as list_apps gives it, or GatewayError 404."""
+        # ``name`` is checked by easyadmin_apps_core.parse_app_acls and quoted
+        # here, so it cannot change the path.
+        try:
+            entries = self._app_entries(self._request("/services/apps/local/%s" % quote(name, safe="")))
+        except core.GatewayError as error:
+            if error.status != 404:
+                raise
+            entries = []
+        if not entries:
+            raise core.GatewayError("App not found.", status=404)
+        return entries[0]
+
+    def set_app_acl(self, name, postargs):
+        # The caller's own token: splunkd decides whether they may change it.
+        # ``postargs`` is built by easyadmin_apps_core.app_acl_postargs.
+        self._request("/services/apps/local/%s/acl" % quote(name, safe=""), method="POST",
+                      postargs=dict(postargs))
 
     def list_objects(self, endpoint):
         # -/- lists every app and every owner's objects the caller may see,
@@ -146,7 +174,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
     def current_context(self):
         content = self._context_content()
         username = content.get("username")
-        return {"username": username, "theme": self._user_theme(username),
+        return {"username": username,
                 "capabilities": core.as_list(content.get("capabilities"))}
 
     def read_local_conf(self, conf, app):

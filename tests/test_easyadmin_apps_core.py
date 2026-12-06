@@ -8,6 +8,8 @@ keeps the owner and sharing; an acl POST without ``sharing`` is a 400.
 """
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -36,10 +38,23 @@ def entry(type_id, name, app, owner="nobody", sharing="app", ns=None, local=True
     }
 
 
+# What apps/local reports for an ordinary app (observed on 10.6.1).
+DEFAULT_APP_ACL = {"app": "system", "owner": "nobody", "sharing": "app",
+                   "perms": {"read": "*", "write": ["admin", "power"]},
+                   "can_change_perms": True, "can_share_app": True, "can_share_global": True}
+
+
 class FakeGateway(object):
     def __init__(self, objects=(), app_names=("search", "myapp", "other"), refuse_acl=(),
-                 refuse_create=None, restart=False, capabilities=("edit_local_apps",)):
+                 refuse_create=None, restart=False, capabilities=("edit_local_apps",), app_acls=None,
+                 refuse_app_acl=None):
         self.app_names = list(app_names)
+        # app name -> the acl splunkd reports for it (eai:acl); a bare string role is
+        # what REST JSON gives for a one-role list.
+        self.app_acls = {name: dict(DEFAULT_APP_ACL) for name in self.app_names}
+        for name, acl in (app_acls or {}).items():
+            self.app_acls[name] = dict(DEFAULT_APP_ACL, **acl)
+        self.refuse_app_acl = dict(refuse_app_acl or {})  # app name -> HTTP status splunkd answers
         self.refuse_create = dict(refuse_create or {})   # app name -> HTTP status splunkd answers
         self.restart = restart                           # True, False or a GatewayError to raise
         self.capabilities = list(capabilities)
@@ -49,8 +64,8 @@ class FakeGateway(object):
         self.refuse_acl = set(refuse_acl)
         self.calls = []
         # Kept apart from calls: some tests assert calls exactly. Which of the
-        # two context reads ran matters, since current_context costs a second
-        # splunkd request (the theme) that capability checks do not need.
+        # two context reads ran matters: capability checks must use the narrow
+        # caller_capabilities, only the page model reads the full context.
         self.context_reads = []
 
     @staticmethod
@@ -59,9 +74,24 @@ class FakeGateway(object):
         return apps.object_path(type_id, ns, app, item["name"])
 
     def list_apps(self):
-        return [{"name": name, "content": {"label": name.title(), "core": name in ("search", "launcher", "SplunkEnterpriseSecuritySuite"),
-                                           "visible": True, "disabled": False, "version": "1.0"}}
+        return [{"name": name, "acl": self.app_acls.get(name) or dict(DEFAULT_APP_ACL),
+                 "content": {"label": name.title(), "core": name in ("search", "launcher", "SplunkEnterpriseSecuritySuite"),
+                             "visible": True, "disabled": False, "version": "1.0"}}
                 for name in self.app_names]
+
+    def get_app(self, name):
+        self.calls.append(("get_app", name))
+        if name not in self.app_names:
+            raise GatewayError("Not found.", status=404)
+        return next(a for a in self.list_apps() if a["name"] == name)
+
+    def set_app_acl(self, name, postargs):
+        self.calls.append(("app_acl", name, dict(postargs)))
+        if name in self.refuse_app_acl:
+            raise GatewayError("Permission denied.", status=self.refuse_app_acl[name])
+        acl = self.app_acls[name]
+        acl["sharing"] = postargs["sharing"]
+        acl["perms"] = {"read": postargs["perms.read"], "write": postargs["perms.write"]}
 
     def list_objects(self, endpoint):
         if endpoint == "datamodel/model":
@@ -196,11 +226,87 @@ def test_model_sorts_apps_and_objects_and_reports_unlistable_types():
     assert [o["name"] for o in model["objects"] if o["app"] == "search"] == ["Alpha", "zeta"]
     assert model["warnings"] == ["Data model could not be listed: You do not have permission."]
     assert model["roles"] == ["admin", "power", "user"]
-    assert model["user"] == "admin" and model["theme"] == "dark"
+    assert model["user"] == "admin" and "theme" not in model
     assert [t["id"] for t in model["types"]] == list(apps.TYPES)
     common = {t["id"] for t in model["types"] if t["common"]}
     assert {"savedsearch", "view", "macro", "lookupfile", "lookupdef"} <= common
     assert not common & {"panel", "timerange", "nav", "alertaction"}
+
+
+class SlowListGateway(FakeGateway):
+    """A gateway whose list calls take a moment, to see how many run at once."""
+
+    def __init__(self, *args, **kwargs):
+        FakeGateway.__init__(self, *args, **kwargs)
+        self.lock = threading.Lock()
+        self.running = 0
+        self.most_running = 0
+
+    def list_objects(self, endpoint):
+        with self.lock:
+            self.running += 1
+            self.most_running = max(self.most_running, self.running)
+        try:
+            time.sleep(0.02)
+            return FakeGateway.list_objects(self, endpoint)
+        finally:
+            with self.lock:
+                self.running -= 1
+
+
+def test_read_model_lists_types_concurrently():
+    # Both slow lists wait for each other: one after another, the barrier breaks.
+    barrier = threading.Barrier(2, timeout=2)
+
+    class MeetingGateway(FakeGateway):
+        def list_objects(self, endpoint):
+            if endpoint in ("saved/searches", "data/ui/views"):
+                barrier.wait()
+            return FakeGateway.list_objects(self, endpoint)
+
+    gateway = MeetingGateway([("savedsearch", entry("savedsearch", "s", "search")),
+                              ("view", entry("view", "v", "search"))])
+    model = apps.read_model(gateway)
+    assert sorted(o["name"] for o in model["objects"]) == ["s", "v"]
+
+
+def test_read_model_never_runs_more_lists_at_once_than_the_cap():
+    gateway = SlowListGateway([("macro", entry("macro", "m", "search"))])
+    apps.read_model(gateway)
+    assert 1 < gateway.most_running <= apps.MAX_PARALLEL_LISTS
+
+
+def test_read_model_concurrent_failures_are_still_reported():
+    class FailingGateway(FakeGateway):
+        def list_objects(self, endpoint):
+            if endpoint == "saved/searches":
+                raise GatewayError("Forbidden.", status=403)
+            return FakeGateway.list_objects(self, endpoint)
+
+        def list_role_names(self):
+            raise GatewayError("no roles", status=403)
+
+    gateway = FailingGateway([("macro", entry("macro", "m", "search")),
+                              ("view", entry("view", "v", "search"))])
+    model = apps.read_model(gateway)
+    assert model["warnings"] == ["Report or alert could not be listed: Forbidden.",
+                                 "Data model could not be listed: You do not have permission."]
+    assert sorted(o["name"] for o in model["objects"]) == ["m", "v"]
+    assert model["roles"] == []
+
+
+def test_read_model_lets_a_context_failure_through():
+    class NoContext(FakeGateway):
+        def current_context(self):
+            raise GatewayError("denied", status=401)
+
+    with pytest.raises(GatewayError):
+        apps.read_model(NoContext())
+
+
+def test_model_reports_server_ms():
+    model = apps.read_model(FakeGateway())
+    assert isinstance(model["server_ms"], int) and model["server_ms"] >= 0
 
 
 def test_search_and_enterprise_security_are_not_hidden_as_built_in():
@@ -551,6 +657,122 @@ def test_copy_done_but_original_permissions_refused_reports_the_copy():
     assert "/servicesNS/nobody/myapp/admin/macros/m1" in gateway.objects
 
 
+# ------------------------------------------------------------------ clone
+
+def test_clone_creates_a_second_object_in_the_same_app_with_the_sources_permissions():
+    source = entry("macro", "m1", "search", sharing="global", read=("*",), write=("admin", "power"),
+                   content={"definition": "index=x", "disabled": False}, fields=MACRO_FIELDS)
+    gateway = FakeGateway([("macro", source)])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")], user="admin")
+    assert result["applied"] == 1, result
+    outcome = result["results"][0]
+    assert outcome["message"] == 'Cloned search macro "m1" as "m1_clone1" in "search".'
+    assert outcome["key"] == apps.object_key("macro", "nobody", "search", "m1_clone1")
+    assert outcome["copied_to"] is None and outcome["moved_to"] is None
+    create = [c for c in gateway.calls if c[0] == "create"][0]
+    assert create[1] == "/servicesNS/nobody/search/admin/macros"
+    assert create[2] == {"name": "m1_clone1", "definition": "index=x", "disabled": "0"}
+    acl = [c for c in gateway.calls if c[0] == "acl"][0]
+    assert acl[1] == "/servicesNS/nobody/search/admin/macros/m1_clone1"
+    assert acl[2] == {"sharing": "global", "owner": "nobody", "perms.read": "*", "perms.write": "admin,power"}
+    # The original is untouched.
+    assert "/servicesNS/nobody/search/admin/macros/m1" in gateway.objects
+    assert not [c for c in gateway.calls if c[0] in ("delete", "move")]
+
+
+def test_private_clone_stays_in_its_owners_namespace():
+    source = entry("macro", "mine", "search", owner="alice", sharing="user", content={"definition": "x"},
+                   fields=MACRO_FIELDS)
+    gateway = FakeGateway([("macro", source)])
+    result = apps.submit_changes(gateway, [change("macro", "mine", "search", ns="alice", clone_as="mine_clone1")])
+    assert result["applied"] == 1, result
+    assert [c[1] for c in gateway.calls if c[0] == "create"] == ["/servicesNS/alice/search/admin/macros"]
+    assert not [c for c in gateway.calls if c[0] == "acl"]
+    assert result["results"][0]["key"] == apps.object_key("macro", "alice", "search", "mine_clone1")
+
+
+def test_clone_refuses_a_name_the_app_already_has():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", fields=MACRO_FIELDS)),
+                           ("macro", entry("macro", "m1_clone1", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert result["failed"] == 1
+    assert result["results"][0]["message"] == '"m1_clone1" already exists in "search", so "m1" was not cloned.'
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_two_clones_of_one_object_in_one_request():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"},
+                                           fields=MACRO_FIELDS))])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1"),
+                                           change("macro", "m1", "search", clone_as="m1_clone2")])
+    assert result["applied"] == 2, result
+    assert [r["key"] for r in result["results"]] == [apps.object_key("macro", "nobody", "search", n)
+                                                     for n in ("m1_clone1", "m1_clone2")]
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes([change("macro", "m1", "search", clone_as="m1_clone1"),
+                            change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert "repeats an object" in str(caught.value)
+
+
+@pytest.mark.parametrize("edit", [{"delete": True}, {"move_to": "myapp"}])
+def test_clones_run_before_other_changes_to_the_source(edit):
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"},
+                                           fields=MACRO_FIELDS))])
+    # The delete or move is listed first; the clone must still copy the source as it was.
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", **edit),
+                                           change("macro", "m1", "search", clone_as="m1_clone1")])
+    assert result["applied"] == 2, result
+    kinds = [c[0] for c in gateway.calls if c[0] in ("create", "delete", "move")]
+    assert kinds == ["create", "delete" if "delete" in edit else "move"]
+    assert result["results"][0]["key"] == apps.object_key("macro", "nobody", "search", "m1_clone1")
+
+
+def test_a_clone_whose_permissions_cannot_be_set_is_removed_again():
+    source = entry("savedsearch", "Report", "search", owner="alice", sharing="global",
+                   content={"search": "index=x"}, fields={"required": [], "optional": ["search"], "wildcard": []})
+    gateway = FakeGateway([("savedsearch", source)],
+                          refuse_acl=["/servicesNS/nobody/search/saved/searches/Report_clone1"])
+    result = apps.submit_changes(gateway, [change("savedsearch", "Report", "search", clone_as="Report_clone1")])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error"
+    assert 'was not cloned as "Report_clone1"' in outcome["message"] and "removed again" in outcome["message"]
+    assert ("delete", "/servicesNS/nobody/search/saved/searches/Report_clone1") in gateway.calls
+    assert "/servicesNS/nobody/search/saved/searches/Report_clone1" not in gateway.objects
+
+
+def test_clone_of_an_object_that_has_gone_is_reported():
+    gateway = FakeGateway([])
+    result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error" and 'no longer in "search"' in outcome["message"]
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+@pytest.mark.parametrize("raw, message", [
+    ([change("macro", "m", "search", clone_as="m_clone1", move_to="myapp")], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1", copy_to="myapp")], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1", delete=True)], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1",
+             acl={"sharing": "app", "owner": "nobody", "read": [], "write": []})], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="m_clone1",
+             settings=[{"name": "definition", "value": "x", "previous": "y"}])], "staged on its own"),
+    ([change("macro", "m", "search", clone_as="")], "must be a non-empty string"),
+    ([change("macro", "m", "search", clone_as="m")], "must differ"),
+    ([change("macro", "m", "search", clone_as=" m_clone1")], "leading or trailing spaces"),
+    ([change("macro", "m", "search", clone_as="m_clone1 ")], "leading or trailing spaces"),
+    ([change("macro", "m", "search", clone_as="m\n_clone1")], "control characters"),
+    ([change("macro", "m", "search", clone_as=5)], "must be a non-empty string"),
+    ([change("tag", "eventtype=web", "search", clone_as="x_clone1")], "cannot be cloned"),
+    ([change("lookupfile", "a.csv", "search", clone_as="b.csv")], "cannot be cloned"),
+    ([change("nav", "default", "search", clone_as="default_clone1")], "cannot be cloned"),
+    ([change("extraction", "st : EXTRACT-x", "search", clone_as="x_clone1")], "cannot be cloned"),
+])
+def test_clone_requests_are_validated(raw, message):
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes(raw)
+    assert message in str(caught.value)
+
+
 # ------------------------------------------------------- explicit settings
 
 def test_explicit_settings_merge_the_objects_own_layers():
@@ -846,9 +1068,9 @@ def test_export_errors_come_back_as_their_status():
     assert status == 400
 
 
-# ------------------------------------- capability checks skip the theme lookup
+# -------------------------------------- capability checks read only the capabilities
 
-def test_a_details_click_reads_the_context_once_and_not_the_theme():
+def test_a_details_click_reads_only_the_capabilities():
     gateway = ConfGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"}))],
                           files={"local": "[m1]\ndefinition = x\n"})
     status, body = apps.handle_request("GET", None, {"type": "macro", "ns": "nobody", "app": "search", "name": "m1"},
@@ -865,13 +1087,13 @@ def test_a_details_click_without_admin_all_objects_still_reads_the_context_once(
     assert gateway.context_reads == ["caller_capabilities"]
 
 
-def test_the_model_still_reads_the_full_context_for_the_theme():
+def test_the_model_reads_the_full_context_and_has_no_theme():
     gateway = FakeGateway()
-    assert apps.read_model(gateway)["theme"] == "dark"
+    assert "theme" not in apps.read_model(gateway)
     assert gateway.context_reads == ["current_context"]
 
 
-def test_creating_apps_checks_capabilities_without_the_theme():
+def test_creating_apps_reads_only_the_capabilities():
     gateway = FakeGateway(capabilities=("edit_local_apps",))
     apps.submit_changes(gateway, None, raw_apps=[new_app()])
     assert gateway.context_reads == ["caller_capabilities"]
@@ -1061,3 +1283,118 @@ def test_the_model_reads_no_files_without_admin_all_objects():
     model = apps.read_model(gateway)
     assert gateway.local_reads == []
     assert [o["local_file"] for o in model["objects"]] == [None]
+
+
+# ------------------------------------------------------- app permissions
+
+def app_acl(app="myapp", sharing="app", read=("*",), write=("admin",)):
+    return {"app": app, "sharing": sharing, "read": list(read), "write": list(write)}
+
+
+def test_model_lists_each_apps_permissions_and_what_splunkd_allows():
+    gateway = FakeGateway(app_acls={
+        "myapp": {"sharing": "global", "owner": "alice", "perms": {"read": "*", "write": ["admin", "sc_admin"]}},
+        "other": {"can_change_perms": False, "can_share_global": False, "perms": {"read": ["admin"], "write": "admin"}},
+    }, objects=[("macro", entry("macro", "ghost", "hidden_app")),
+                         ("macro", entry("macro", "sysmacro", "system", local=False))])
+    by_name = {a["name"]: a for a in apps.read_model(gateway)["apps"]}
+    mine = by_name["myapp"]
+    assert (mine["sharing"], mine["owner"], mine["read"], mine["write"]) == (
+        "global", "alice", ["*"], ["admin", "sc_admin"])
+    assert (mine["can_change_perms"], mine["can_share_app"], mine["can_share_global"]) == (True, True, True)
+    other = by_name["other"]
+    assert (other["read"], other["write"]) == (["admin"], ["admin"])
+    assert (other["can_change_perms"], other["can_share_global"]) == (False, False)
+    # An app splunkd did not list, and etc/system, can never be re-permissioned.
+    for name in ("system", "hidden_app"):
+        assert by_name[name]["can_change_perms"] is False and by_name[name]["read"] == []
+
+
+def test_an_app_without_an_acl_cannot_be_re_permissioned():
+    assert apps.build_app({"name": "x", "content": {}})["can_change_perms"] is False
+
+
+def test_app_acl_is_written_with_the_apps_own_owner_and_comma_joined_roles():
+    gateway = FakeGateway(app_acls={"myapp": {"owner": "alice"}})
+    result = apps.submit_changes(gateway, None, user="admin", raw_app_acls=[
+        app_acl("myapp", "global", read=["admin", "power"], write=[])])
+    assert [c for c in gateway.calls if c[0] == "app_acl"] == [
+        ("app_acl", "myapp", {"sharing": "global", "owner": "alice", "perms.read": "admin,power", "perms.write": ""})]
+    assert result["app_acls"] == [{"app": "myapp", "status": "applied",
+                                   "message": 'Changed the permissions of the app "myapp".'}]
+    assert (result["applied"], result["failed"], result["results"], result["apps"]) == (1, 0, [], [])
+
+
+def test_app_acls_alone_need_no_changes_or_apps():
+    result = apps.submit_changes(FakeGateway(), [], raw_apps=None, raw_app_acls=[app_acl()])
+    assert result["applied"] == 1
+    status, result = apps.handle_request("POST", json.dumps({"app_acls": [app_acl()]}), {}, FakeGateway())
+    assert status == 200 and result["applied"] == 1
+
+
+@pytest.mark.parametrize("raw, text", [
+    ({"app": "myapp"}, "must be a list"),
+    ([app_acl("a%d" % n) for n in range(apps.MAX_APP_ACLS + 1)], "At most"),
+    ([dict(app_acl(), owner="admin")], "owner"),
+    ([dict(app_acl(), visible=True)], "visible"),
+    ([app_acl("system")], "not a valid"),
+    ([app_acl("..")], "not a valid"),
+    ([app_acl("a/b")], "not a valid"),
+    ([app_acl("")], "non-empty"),
+    ([app_acl(sharing="user")], "sharing"),
+    ([app_acl(sharing="everyone")], "sharing"),
+    ([app_acl(read=["a,b"])], "comma"),
+    ([dict(app_acl(), read="admin")], "list of role names"),
+    ([app_acl(), app_acl()], "twice"),
+    (["myapp"], "must be an object"),
+])
+def test_invalid_app_acls_are_refused_and_nothing_is_written(raw, text):
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search"))])
+    with pytest.raises(apps.EasyAdminError, match=text) as caught:
+        apps.submit_changes(gateway, [change("macro", "m1", "search", delete=True)], raw_app_acls=raw)
+    assert caught.value.status == 400
+    assert gateway.calls == []
+
+
+def test_app_acl_refused_by_splunkd_is_reported_per_app_and_the_rest_apply():
+    gateway = FakeGateway(refuse_app_acl={"myapp": 403})
+    result = apps.submit_changes(gateway, None, raw_app_acls=[app_acl("myapp"), app_acl("other")])
+    by_app = {r["app"]: r for r in result["app_acls"]}
+    assert by_app["myapp"]["status"] == "error" and "myapp" in by_app["myapp"]["message"]
+    assert "Permission denied." in by_app["myapp"]["message"]
+    assert by_app["other"]["status"] == "applied"
+    assert (result["applied"], result["failed"]) == (1, 1)
+
+
+def test_app_acl_for_an_app_the_caller_may_not_change_is_not_sent():
+    gateway = FakeGateway(app_acls={"myapp": {"can_change_perms": False},
+                                    "other": {"can_share_global": False}})
+    result = apps.submit_changes(gateway, None, raw_app_acls=[app_acl("myapp"), app_acl("other", "global")])
+    assert [r["status"] for r in result["app_acls"]] == ["error", "error"]
+    assert "not allowed" in result["app_acls"][0]["message"] and "all apps" in result["app_acls"][1]["message"]
+    assert not [c for c in gateway.calls if c[0] == "app_acl"]
+    assert result["failed"] == 2
+
+
+def test_app_acl_for_an_app_no_longer_installed_is_reported():
+    gateway = FakeGateway()
+    result = apps.submit_changes(gateway, None, raw_app_acls=[app_acl("gone")])
+    assert result["app_acls"][0]["status"] == "error" and "no longer installed" in result["app_acls"][0]["message"]
+    assert not [c for c in gateway.calls if c[0] == "app_acl"]
+
+
+def test_app_acls_are_applied_after_object_changes():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search"))])
+    apps.submit_changes(gateway, [change("macro", "m1", "search", delete=True)],
+                        raw_apps=[new_app()], raw_app_acls=[app_acl()])
+    kinds = [c[0] for c in gateway.calls]
+    assert kinds.index("create_app") < kinds.index("delete") < kinds.index("app_acl")
+
+
+def test_post_passes_app_acls_through_handle_request():
+    gateway = FakeGateway([("macro", entry("macro", "m1", "search"))])
+    body = json.dumps({"changes": [change("macro", "m1", "search", delete=True)], "app_acls": [app_acl()]})
+    status, result = apps.handle_request("POST", body, {}, gateway)
+    assert status == 200 and result["applied"] == 2 and len(result["app_acls"]) == 1
+    status, result = apps.handle_request("POST", json.dumps({"app_acls": [app_acl("system")]}), {}, gateway)
+    assert status == 400

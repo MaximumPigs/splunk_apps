@@ -116,15 +116,28 @@ def users_page(open_view, user, role):
 
 
 def _theme_preference(web, page):
-    return page.evaluate(
-        """async (url) => {
-            const response = await fetch(url, {credentials: "same-origin",
-                                               headers: {"X-Requested-With": "XMLHttpRequest"}});
-            if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
-            return (await response.json()).theme;
-        }""",
-        web.url(ENDPOINT),
+    """The signed-in user's saved theme ("light", "dark" or None).
+
+    Read inside the page, as the browser's own session, the way the page's
+    script does it: current-context for the name, then that user's user-prefs.
+    The rule is the page's: only an explicit light or dark counts.
+    """
+    stored = page.evaluate(
+        """async () => {
+            const get = async (url) => {
+                const response = await fetch(url, {credentials: "same-origin",
+                                                   headers: {"X-Requested-With": "XMLHttpRequest"}});
+                if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
+                return (await response.json()).entry[0].content;
+            };
+            const base = "/splunkd/__raw";
+            const user = (await get(base + "/services/authentication/current-context?output_mode=json")).username;
+            return (await get(base + "/servicesNS/" + encodeURIComponent(user)
+                              + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
+        }"""
     )
+    text = str(stored or "").strip().lower()
+    return text if text in ("light", "dark") else None
 
 
 # ---------------------------------------------------------------- rendering
@@ -216,6 +229,90 @@ def test_the_last_role_cannot_be_unticked(users_page, user, role):
     assert not only.is_disabled()
     _box(page, user, role).uncheck()
     assert only.is_disabled()
+
+
+# ------------------------------------------------- tick boxes in the headers
+
+def _column_box(page, role):
+    """The tick-all box in a role's column header, by the role's exact name."""
+    return page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column'
+                        % (ROOT, role))
+
+
+def _row_box(page, user):
+    """The tick-all box in a user's row header, by the user's exact name."""
+    return page.locator('%s th.ea-user:has(.ea-user-name:text-is("%s")) .ea-select-row' % (ROOT, user))
+
+
+def _indeterminate(locator):
+    return locator.evaluate("el => el.indeterminate")
+
+
+def _filter_users(page, text):
+    page.locator(ROOT + " .ea-filter").fill(text)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, text))
+
+
+def _prefix(name):
+    """The part of a sandbox name shared by users made with one label."""
+    return name.rsplit("_", 1)[0] + "_"
+
+
+def _info_lines(page):
+    return [t.strip() for t in page.locator(ROOT + " .ea-messages .ea-message.ea-info div").all_inner_texts()]
+
+
+def test_a_role_column_box_ticks_the_role_for_every_user_shown_and_saves(sandbox, open_view, role, splunk):
+    first, _p1 = sandbox.create_user(roles=["user"], label="easyadmin_uui_ca")
+    second, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_uui_ca")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, _prefix(first))
+    box = _column_box(page, role)
+    assert box.count() == 1
+    box.click()
+    assert _box(page, first, role).is_checked() and _box(page, second, role).is_checked()
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    _save(page)
+    assert _roles(splunk, first) == {"user", role}
+    assert _roles(splunk, second) == {"user", role}
+
+
+def test_unticking_a_role_column_keeps_each_users_last_role(sandbox, open_view, role):
+    first, _p1 = sandbox.create_user(roles=["user", role], label="easyadmin_uui_cb")
+    second, _p2 = sandbox.create_user(roles=[role], label="easyadmin_uui_cb")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, _prefix(first))
+    box = _column_box(page, role)
+    assert box.count() == 1
+    assert box.is_checked()
+    box.click()
+    assert not _box(page, first, role).is_checked()
+    assert _box(page, second, role).is_checked() and _box(page, second, role).is_disabled()
+    assert _indeterminate(box)
+    assert _info_lines(page) == ["1 user(s) kept %s: a user must keep at least one role." % role]
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    # Ticking the column again keeps nothing back, so the old note goes.
+    box.click()
+    assert _box(page, first, role).is_checked()
+    assert _info_lines(page) == []
+
+
+def test_a_user_row_box_ticks_every_role_and_unticking_keeps_the_role_held(users_page, user):
+    page = users_page
+    box = _row_box(page, user)
+    assert box.count() == 1
+    columns = page.locator(ROOT + " th.ea-column").count()
+    assert columns > 1
+    box.click()
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save %d change(s)" % (columns - 1)
+    box.click()
+    assert _box(page, user, "user").is_checked() and _box(page, user, "user").is_disabled()
+    assert page.locator('%s input[data-user="%s"]:checked' % (ROOT, user)).count() == 1
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert _info_lines(page) == ["%s keeps user: a user must keep at least one role." % user]
+    # Not saved: ticking every role would grant admin to a throwaway user for nothing.
 
 
 # -------------------------------------------------------- own account
@@ -364,7 +461,7 @@ def test_a_failed_first_load_offers_a_retry(web, page):
 
 # ---------------------------------------------------------- read-only
 
-def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page, web, user, shot):
+def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(page, web, user, role, shot):
     """No LDAP or SAML on the dev target, so the model is stubbed to report one as such.
 
     This proves the page's handling of the model's ``editable`` and ``reason``; what the
@@ -388,9 +485,22 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page
     shot(page, "user_management-read-only-user")
     assert _box(page, user, "user").is_disabled()
     assert _box(page, user, "user").is_checked()
+    assert _row_box(page, user).is_disabled()
+    # A column box leaves a read-only user's cells alone.
+    _column_box(page, role).click()
+    assert not _box(page, user, role).is_checked()
+    assert "ea-changed" not in _classes(_cell(_box(page, user, role)))
     header = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % user)
-    assert header.locator(".ea-reason").inner_text() == reason
+    # The sentence is no longer drawn as a line: the sign-in type is a tag and the
+    # reason is its hover text (and read by screen readers).
+    assert header.locator(".ea-reason").count() == 0
+    assert header.locator(".ea-signin").inner_text() == "LDAP"
+    assert header.locator(".ea-signin").get_attribute("title") == reason
+    assert header.locator(".ea-sr-only").text_content() == reason
     assert header.locator(".ea-readonly").inner_text() == "read-only"
+    assert header.locator(".ea-readonly").get_attribute("title") == reason
+    assert ("is read-only and tagged with how it signs in (such as SAML); hover the tag for why."
+            in page.locator(ROOT + " .ea-legend").inner_text())
     _open_tab(page, "Settings")
     for field in ("realname", "email", "tz", "defaultApp"):
         assert _input(page, user, field).is_disabled()
@@ -414,6 +524,32 @@ def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     assert "Read-only: your account does not hold the edit_user capability" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
     assert _box(page, name, viewer_role).is_disabled()
+    assert page.locator(ROOT + " .ea-select-column").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
+
+
+def test_a_user_without_edit_user_can_read_their_theme_preference(sandbox, web):
+    """The page reads the theme from the user's own prefs, so no extra rights are needed.
+
+    A refused read would leave such a user in whichever theme Splunk drew.
+    """
+    viewer_role = sandbox.create_role(label="easyadmin_uui_pref", imported_roles="user")
+    name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_uui_pref")
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [viewer_role])
+    statuses = []
+    try:
+        page = web.new_user_page(name, password)
+        # Splunk Web reads the same endpoint for itself, so this sees more than the
+        # page's own request; what matters is that none of them is refused.
+        own = "/servicesNS/%s/user-prefs/data/user-prefs/general" % name
+        page.on("response", lambda r: statuses.append(r.status)
+                if r.url.split("?")[0].endswith(own) else None)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Read-only session failed: %s" % exc)
+    assert statuses and set(statuses) == {200}, "preference requests answered %r" % statuses
 
 
 # ------------------------------------------------------------- filter
@@ -433,6 +569,216 @@ def test_the_filter_narrows_the_rows_after_a_pause(sandbox, open_view):
     assert page.locator(ROOT + " .ea-empty").inner_text() == 'No users match "no-such-user-anywhere".'
 
 
+# ------------------------------------------------------------- hide boxes (item 132)
+
+def _hide(page, which, on):
+    """Set a hide box ("rows" or "columns") and wait for the redraw it causes."""
+    cls = {"rows": "ea-hide-empty-rows", "columns": "ea-hide-empty-columns"}[which]
+    page.locator("%s input.%s" % (ROOT, cls)).set_checked(on)
+    page.wait_for_function(
+        """() => {
+            const root = document.querySelector('#easyadmin-users');
+            const names = [['rows', '.ea-hide-empty-rows'], ['columns', '.ea-hide-empty-columns']];
+            const want = names.filter(n => root.querySelector('input' + n[1]).checked)
+                              .map(n => n[0]).join(',');
+            return root.querySelector('.ea-table-wrap').getAttribute('data-hide') === want;
+        }""")
+
+
+def _filter_users(page, text):
+    page.locator(ROOT + " .ea-filter").fill(text)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, text))
+
+
+def _role_columns(page):
+    return [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+
+
+def _user_rows(page):
+    return [n.strip() for n in page.locator(ROOT + " .ea-user-name").all_inner_texts()]
+
+
+def test_hide_columns_with_no_ticks_shows_only_roles_held_by_users_shown(sandbox, open_view, shot):
+    """Filtered to one user, only the roles that user holds stay as columns."""
+    held = sandbox.create_role(label="easyadmin_uhc", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[held], label="easyadmin_uhc")
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(ROOT + " input.ea-hide-empty-columns").is_checked() is False
+    assert page.locator(ROOT + " label.ea-check:has(input.ea-hide-empty-columns)").inner_text().strip() \
+        == "Hide columns with no ticks"
+    all_roles = _role_columns(page)
+    assert held in all_roles and len(all_roles) > 2
+    _filter_users(page, name)
+
+    _hide(page, "columns", True)
+    assert _role_columns(page) == [held]
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() \
+        == "Hidden: %d role column(s) with no ticks." % (len(all_roles) - 1)
+    shot(page, "users-hide-columns")
+
+    _hide(page, "columns", False)
+    assert set(all_roles) <= set(_role_columns(page))
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() == ""
+
+
+def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
+    """The box is on the Roles tab only, and a user with a role shown stays."""
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uhr")
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(ROOT + " input.ea-hide-empty-rows").count() == 1
+    _filter_users(page, name)
+    _hide(page, "rows", True)
+    assert _user_rows(page) == [name]
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " .ea-view-options").count() == 0
+    _open_tab(page, "Roles")
+    assert page.locator(ROOT + " .ea-view-options").count() == 1
+
+
+def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
+    """A role ticked for a user stays as a column while the change is unsaved."""
+    other = sandbox.create_role(label="easyadmin_uhs", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uhs")
+    page = open_view(APP, VIEW, ready=READY)
+    _filter_users(page, name)
+    _box(page, name, other).check()
+    _hide(page, "columns", True)
+    assert set(_role_columns(page)) == {"user", other}
+    _box(page, name, other).uncheck()
+    _hide(page, "columns", False)
+    _hide(page, "columns", True)
+    assert _role_columns(page) == ["user"]
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_the_column_box_follows_the_column_after_hiding(sandbox, open_view):
+    """data-col-index indexes the drawn columns, so the box ticks the role it sits over."""
+    held = sandbox.create_role(label="easyadmin_uhb", imported_roles="user")
+    first, _p1 = sandbox.create_user(roles=[held], label="easyadmin_uhb")
+    second, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_uhb")
+    page = open_view(APP, VIEW, ready=READY)
+    prefix = first.rsplit("_", 1)[0] + "_"
+    _filter_users(page, prefix)
+    _hide(page, "columns", True)
+    assert set(_role_columns(page)) == {held, "user"}
+    box = page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column' % (ROOT, held))
+    box.click()
+    assert _box(page, second, held).is_checked()
+    assert _box(page, first, held).is_checked()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
+# ------------------------------------------------------------- Filter roles (item 133)
+
+NOTHING = "no-such-role-anywhere"
+
+
+def _filter_roles(page, text):
+    """Fill "Filter roles" and wait for the redraw that carries the text.
+
+    The grid is redrawn after a pause in typing, so right after a fill the old
+    grid is still on screen. The attribute is compared in the page: a CSS
+    attribute selector breaks on quotes in the text.
+    """
+    page.locator(ROOT + " input.ea-role-filter").fill(text)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-users .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-role-filter') === text; }", arg=text)
+
+
+def _has_role_filter(page):
+    """Fail fast (not by timeout) when the field does not exist."""
+    assert page.locator(ROOT + " input.ea-role-filter").count() == 1
+
+
+def test_filter_roles_narrows_the_role_columns_after_a_pause(sandbox, open_view, shot):
+    first = sandbox.create_role(label="easyadmin_ufr_a", imported_roles="user")
+    second = sandbox.create_role(label="easyadmin_ufr_b", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[first], label="easyadmin_ufr")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    field = page.locator(ROOT + " input.ea-role-filter")
+    assert field.get_attribute("aria-label") == "Filter roles"
+    assert field.get_attribute("placeholder") == "Filter roles"
+    assert page.locator(ROOT + " input.ea-filter").get_attribute("title")
+    before_users = _user_rows(page)
+    assert {first, second} <= set(_role_columns(page))
+
+    _filter_roles(page, first)
+    assert _role_columns(page) == [first]
+    assert _user_rows(page) == before_users
+    shot(page, "users-filter-roles")
+
+    _filter_roles(page, first.upper())
+    assert _role_columns(page) == [first]
+
+    _filter_roles(page, NOTHING)
+    assert page.locator(ROOT + " .ea-empty").inner_text() == 'No roles match "%s".' % NOTHING
+
+    _filter_roles(page, first)
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " input.ea-role-filter").count() == 0
+    _open_tab(page, "Roles")
+    assert page.locator(ROOT + " input.ea-role-filter").input_value() == first
+    assert _role_columns(page) == [first]
+    assert name in _user_rows(page)
+
+    _filter_roles(page, "")
+    assert {first, second} <= set(_role_columns(page))
+
+
+def test_filter_roles_with_hide_rows_lists_who_holds_a_role(sandbox, open_view):
+    held = sandbox.create_role(label="easyadmin_ufh", imported_roles="user")
+    holder, _p1 = sandbox.create_user(roles=[held], label="easyadmin_ufh_u")
+    other, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_ufh_u")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    # The sandbox strips underscores from a label, so take the shared prefix from the names.
+    _filter_users(page, holder.rsplit("_", 1)[0])
+    assert set(_user_rows(page)) == {holder, other}
+    _filter_roles(page, held)
+    _hide(page, "rows", True)
+    assert _user_rows(page) == [holder]
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() \
+        == "Hidden: 1 user(s) with no ticks."
+
+
+def test_a_role_hidden_by_filter_roles_still_counts_as_held(sandbox, open_view):
+    """The last-role guard counts the roles a user holds, not only the columns drawn."""
+    held = sandbox.create_role(label="easyadmin_ufg", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user", held], label="easyadmin_ufg")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    _filter_users(page, name)
+    _filter_roles(page, held)
+    assert _role_columns(page) == [held]
+    assert _box(page, name, held).is_enabled()
+    _box(page, name, held).uncheck()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _box(page, name, held).check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save changes"
+    # Every shown role ticked, so the row box unticks: the hidden role is the one kept.
+    page.locator('%s tr:has(.ea-user-name:text-is("%s")) .ea-select-row' % (ROOT, name)).click()
+    assert not _box(page, name, held).is_checked()
+    assert "keeps" not in page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def test_a_change_on_a_role_hidden_by_filter_roles_is_kept(sandbox, open_view):
+    wanted = sandbox.create_role(label="easyadmin_ufk_a", imported_roles="user")
+    other = sandbox.create_role(label="easyadmin_ufk_b", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_ufk")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    _filter_users(page, name)
+    _box(page, name, wanted).check()
+    _filter_roles(page, other)
+    assert _role_columns(page) == [other]
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _filter_roles(page, "")
+    assert _box(page, name, wanted).is_checked()
+    assert "ea-changed" in _classes(_cell(_box(page, name, wanted)))
+
+
 # -------------------------------------------------------------- theme
 
 def test_page_follows_the_users_theme(web, open_view, shot):
@@ -443,3 +789,156 @@ def test_page_follows_the_users_theme(web, open_view, shot):
     shot(page, "user_management-preference-%s" % preference)
     dark = "ea-dark" in (page.get_attribute(ROOT, "class") or "")
     assert dark == (preference == "dark")
+
+
+# ------------------------------------------------- angled column names
+
+JS_ANGLE_CHECK = """(root) => {
+    const table = document.querySelector(root + " table.ea-table");
+    const head = table.tHead.getBoundingClientRect();
+    const labels = Array.from(table.querySelectorAll("th.ea-column .ea-column-label"));
+    const m = new DOMMatrix(getComputedStyle(labels[0]).transform);
+    const out = {angle: Math.atan2(m.b, m.a) * 180 / Math.PI, outside: [], covers: [], wide: []};
+    labels.forEach((label) => {
+        const r = label.getBoundingClientRect();
+        const th = label.closest("th");
+        const box = th.querySelector(".ea-select-column").getBoundingClientRect();
+        const name = label.querySelector(".ea-column-name").textContent;
+        if (r.top < head.top - 1) { out.outside.push(name); }
+        if (r.bottom > box.top + 1) { out.covers.push(name); }
+        if (th.getBoundingClientRect().width >= 48) { out.wide.push(name); }
+    });
+    return out;
+}"""
+
+JS_WITHIN_LINES = """(root) => {
+    // Item 140: every name sits between the two slanted grid lines of its own column. The lines
+    // are the strip (th::before) behind the name; the name's corners are worked out from its
+    // pre-transform box and computed matrix, then measured across the lines.
+    const table = document.querySelector(root + " table.ea-table");
+    const out = {offending: [], strips: []};
+    const a = 40 * Math.PI / 180, sin = Math.sin(a), cos = Math.cos(a);
+    table.querySelectorAll("th.ea-column").forEach((th) => {
+        const label = th.querySelector(".ea-column-label");
+        const name = label.querySelector(".ea-column-name").textContent;
+        const strip = getComputedStyle(th, "::before");
+        const c = new DOMMatrix(strip.transform).c;
+        if (strip.content === "none" || !c || strip.borderRightWidth !== "1px"
+                || Math.abs(Math.atan(1 / Math.abs(c)) * 180 / Math.PI - 40) > 1) {
+            out.strips.push(name + " (" + strip.content + ", " + strip.transform + ", " + strip.borderRightWidth + ")");
+            return;
+        }
+        const r = th.getBoundingClientRect();
+        const ox = r.left + th.clientLeft + label.offsetLeft;
+        const oy = r.top + th.clientTop + label.offsetTop + label.offsetHeight;
+        const m = new DOMMatrix(getComputedStyle(label).transform);
+        const w = label.offsetWidth, h = label.offsetHeight;
+        // A point on the right-hand line: the strip's bottom-right corner.
+        const y0 = r.top + th.clientTop + th.clientHeight - parseFloat(strip.bottom);
+        const x0 = r.right - 1;
+        const across = (r.width) * sin;
+        [[0, 0], [w, 0], [0, -h], [w, -h]].forEach((pt) => {
+            const p = m.transformPoint(new DOMPoint(pt[0], pt[1]));
+            const d = (ox + p.x - x0) * -sin + (oy + p.y - y0) * -cos;
+            if (d < -1 || d > across + 1) { out.offending.push(name + " " + d.toFixed(1) + "/" + across.toFixed(1)); }
+        });
+    });
+    return out;
+}"""
+
+JS_STICKY_CHECK = """(root) => {
+    const wrap = document.querySelector(root + " .ea-table-wrap");
+    if (wrap.scrollHeight <= wrap.clientHeight) { return null; }
+    wrap.scrollTop = 200;
+    const head = document.querySelector(root + " table.ea-table thead").getBoundingClientRect();
+    return head.top - wrap.getBoundingClientRect().top;
+}"""
+
+
+def _assert_names_rise_at_an_angle(page):
+    """Names rise to the right at 40 degrees (a computed matrix angle of -40), the header row is
+    tall enough for the longest one, no name covers a tick box, each column stays one box wide,
+    every name lies between its column's two slanted grid lines (item 140) and the header row stays at the top of the grid when it scrolls."""
+    found = page.evaluate(JS_ANGLE_CHECK, ROOT)
+    assert abs(found["angle"] + 40) <= 1, found
+    assert found["outside"] == [], "names cut off above the header: %s" % found
+    assert found["covers"] == [], "names reach down over a tick box: %s" % found
+    assert found["wide"] == [], "columns wider than one box: %s" % found
+    inside = page.evaluate(JS_WITHIN_LINES, ROOT)
+    assert inside["strips"] == [], "no slanted grid line behind these names: %s" % inside
+    assert inside["offending"] == [], "names written outside their grid lines: %s" % inside
+    offset = page.evaluate(JS_STICKY_CHECK, ROOT)
+    if offset is not None:
+        assert abs(offset) <= 1, "header row left the top of the grid: %s" % offset
+
+
+def test_column_names_rise_at_an_angle(sandbox, open_view, user, shot):
+    """Role names across the top of the Roles tab, one with a long name."""
+    sandbox.create_role(label="easyadmin_angled_long_name")
+    page = open_view(APP, VIEW, ready=READY)
+    shot(page, "users-angled-column-names")
+    _assert_names_rise_at_an_angle(page)
+
+
+# ------------------------------------------- the x on a staged setting (item 137)
+
+def _discard(page, user, field):
+    return _cell(_input(page, user, field)).locator(".ea-discard-one")
+
+
+def _is_focused(locator):
+    return locator.evaluate("n => n === document.activeElement")
+
+
+def test_each_staged_user_setting_has_its_own_discard_button(splunk, users_page, user, shot):
+    """A changed settings field has an x that puts back its loaded value and nothing else."""
+    page = users_page
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " .ea-discard-one").count() == 0
+    realname_before = _input(page, user, "realname").input_value()
+    default_app_before = _input(page, user, "defaultApp").input_value()
+    _input(page, user, "realname").fill("Test Person")
+    _input(page, user, "realname").blur()
+    _input(page, user, "tz").fill("Australia/Sydney")
+    _input(page, user, "tz").blur()
+    _input(page, user, "defaultApp").select_option("search")
+    for field in ("realname", "tz", "defaultApp"):
+        assert _discard(page, user, field).count() == 1, field
+    assert _discard(page, user, "email").count() == 0
+    assert _discard(page, user, "realname").get_attribute("aria-label") == (
+        "Discard the unsaved change to Full name for " + user)
+    shot(page, "user_management-setting-discard")
+
+    _discard(page, user, "realname").click()
+    assert _input(page, user, "realname").input_value() == realname_before
+    assert "ea-changed" not in _classes(_cell(_input(page, user, "realname")))
+    assert _discard(page, user, "realname").count() == 0
+    assert _is_focused(_input(page, user, "realname"))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _discard(page, user, "defaultApp").click()
+    assert _input(page, user, "defaultApp").input_value() == default_app_before
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+    assert _save(page) == "Apply 1 change(s) to 1 user(s)?"
+    content = _content(splunk, user)
+    assert content["tz"] == "Australia/Sydney"
+    assert content.get("realname") in (None, realname_before)
+    # splunkd reports the effective default app, so only check that "search" was not written.
+    assert content.get("defaultApp") != "search"
+
+
+def test_typing_more_then_discarding_a_user_setting_drops_it(users_page, user):
+    """Clicking the x while still typing blurs the input first; the click must still land."""
+    page = users_page
+    _open_tab(page, "Settings")
+    before = _input(page, user, "email").input_value()
+    _input(page, user, "email").fill("one@example.com")
+    _input(page, user, "email").blur()
+    assert _discard(page, user, "email").count() == 1
+
+    _input(page, user, "email").fill("two@example.com")   # no blur: still editing
+    _discard(page, user, "email").click()
+    assert _input(page, user, "email").input_value() == before
+    assert _discard(page, user, "email").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()

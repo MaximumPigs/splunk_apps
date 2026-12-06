@@ -162,3 +162,142 @@ def test_filter_perf_probe(open_view, page, artifacts):
     path = os.path.join(artifacts, "probe-filter-perf.json")
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(out, handle, indent=1)
+
+
+N_APPS_LOAD = 300
+N_OBJECTS_LOAD = 20000
+
+LOAD_HOOKS = """
+  window.__t = {};
+  const open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    if (String(url).indexOf('easyadmin/apps') >= 0 && method === 'GET') {
+      window.__t.request = performance.now();
+      this.addEventListener('load', () => { window.__t.response = performance.now(); });
+    }
+    return open.apply(this, arguments);
+  };
+  new MutationObserver(() => {
+    if (!window.__t.grid && document.querySelector('#easyadmin-apps .ea-grid')) {
+      window.__t.grid = performance.now();
+      requestAnimationFrame(() => setTimeout(() => { window.__t.painted = performance.now(); }, 0));
+    }
+  }).observe(document, {subtree: true, childList: true});
+  try {
+    new PerformanceObserver(list => {
+      for (const e of list.getEntries()) {
+        (window.__t.long = window.__t.long || []).push([Math.round(e.startTime), Math.round(e.duration)]);
+      }
+    }).observe({type: 'longtask', buffered: true});
+  } catch (e) {}
+"""
+
+
+def _stub_to(page, apps, objects, seen):
+    """Stub the model up to ``apps`` and ``objects``: real objects are spread over the stub apps,
+    and copies of them make up the rest. ``seen`` gets the real request's time and size."""
+    import time
+
+    def handle(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        started = time.time()
+        response = route.fetch()
+        document = response.json()
+        seen["server_s"] = round(time.time() - started, 2)
+        seen["real_objects"] = len(document["objects"])
+        seen["server_ms_field"] = document.get("server_ms")
+        body = json.dumps(_to_scale(document, apps, objects))
+        seen["bytes"] = len(body)
+        route.fulfill(response=response, body=body,
+                      headers={**response.headers, "content-type": "application/json"})
+    page.route("**/services/easyadmin/apps?**", handle)
+
+
+def _to_scale(model, n_apps, n_objects):
+    global N_APPS, N_OBJECTS
+    saved = (N_APPS, N_OBJECTS)
+    N_APPS, N_OBJECTS = n_apps, max(n_objects - len(model["objects"]), 0)
+    try:
+        return _big(model)
+    finally:
+        N_APPS, N_OBJECTS = saved
+
+
+@pytest.mark.skipif(os.environ.get("EASYADMIN_PERF_PROBE") != "1",
+                    reason="timing probe; set EASYADMIN_PERF_PROBE=1 to run it")
+def test_load_perf_probe(open_view, page, artifacts):
+    """Times the first load at 300 apps and 20,000 objects, from navigation start to the first paint.
+
+    The apps are stubbed (creating one needs a restart); the objects are the target's own plus
+    copies up to the total. Results: build/reports/ui/easyadmin/probe-load-perf.json.
+    """
+    seen = {}
+    _stub_to(page, N_APPS_LOAD, N_OBJECTS_LOAD, seen)
+    page.add_init_script(LOAD_HOOKS)
+    cdp = page.context.new_cdp_session(page)
+    out = {"apps": N_APPS_LOAD, "objects": N_OBJECTS_LOAD}
+    out["profile"] = _profile(cdp, lambda: open_view(APP, VIEW, ready=READY))
+    page.wait_for_timeout(500)
+    out["timing_ms"] = page.evaluate("""() => { const t = window.__t; const r = {};
+        for (const k of ['request', 'response', 'grid', 'painted']) { r[k] = Math.round(t[k]); }
+        r.long_tasks = (t.long || []).filter(x => x[1] > 200); return r; }""")
+    out["server"] = seen
+    out["rows"] = page.locator(ROOT + " .ea-object").count()
+    path = os.path.join(os.environ.get("EASYADMIN_PERF_OUT", artifacts), "probe-load-perf.json")
+    with open(path, "w") as handle:
+        json.dump(out, handle, indent=2)
+    print(json.dumps({k: v for k, v in out.items() if k != "profile"}))
+
+
+TICKS = """async (indexes) => {
+  const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  const out = [];
+  for (const i of indexes) {
+    const tick = document.querySelectorAll('#easyadmin-apps .ea-select')[i];
+    const t0 = performance.now();
+    tick.click();
+    const handler = performance.now() - t0;
+    await frame();
+    const bar = document.querySelector('#easyadmin-apps .ea-selection strong');
+    out.push({tick: i, handler_ms: Math.round(handler), to_paint_ms: Math.round(performance.now() - t0),
+      bar: bar ? bar.textContent : null});
+  }
+  return out;
+}"""
+
+SELECT_ALL = """async () => {
+  const frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+  const box = document.querySelector('#easyadmin-apps .ea-select-app');
+  const t0 = performance.now();
+  box.click();
+  const handler = performance.now() - t0;
+  await frame();
+  const bar = document.querySelector('#easyadmin-apps .ea-selection strong');
+  return {handler_ms: Math.round(handler), to_paint_ms: Math.round(performance.now() - t0),
+    bar: bar ? bar.textContent : null};
+}"""
+
+
+@pytest.mark.skipif(os.environ.get("EASYADMIN_PERF_PROBE") != "1",
+                    reason="timing probe; set EASYADMIN_PERF_PROBE=1 to run it")
+@pytest.mark.parametrize("objects", [5000, 20000])
+def test_tick_perf_probe(open_view, page, artifacts, objects):
+    """Times four ticks and one app's select-all on a large model, each to the next frame.
+
+    Same stub as the other probes (300 apps, the target's own objects plus copies up to
+    ``objects``). Results: build/reports/ui/easyadmin/probe-tick-perf-<objects>.json.
+    """
+    seen = {}
+    _stub_to(page, N_APPS_LOAD, objects, seen)
+    page.set_default_timeout(120000)
+    t = open_view(APP, VIEW, ready=ROOT + " .ea-grid")
+    out = {"apps": N_APPS_LOAD, "objects": objects, "rows": t.locator(ROOT + " .ea-object").count()}
+    out["ticks"] = t.evaluate(TICKS, [i * 7 for i in range(4)])
+    out["select_all"] = t.evaluate(SELECT_ALL)
+    path = os.path.join(artifacts, "probe-tick-perf-%d.json" % objects)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(out, handle, indent=1)
+    print(json.dumps(out))

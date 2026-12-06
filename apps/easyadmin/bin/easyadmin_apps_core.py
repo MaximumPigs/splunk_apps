@@ -18,7 +18,10 @@
 
 The page shows every app with the knowledge objects it holds, and lets an
 administrator move objects between apps, change their sharing, owner and
-permissions, or delete them, all staged and applied at once.
+permissions, or delete them, all staged and applied at once. It also changes
+an app's own permissions (its read and write roles and whether its
+config-file-only settings are shared with all apps), as Apps > Manage Apps >
+Permissions does.
 
 What splunkd allows for an object is read from the object itself, never
 assumed per type. Observed on 10.6.1 and pinned by tests/live/easyadmin/
@@ -35,7 +38,9 @@ Must remain valid on Python 3.9 as well as 3.13.
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 try:  # Python 3
     from urllib.parse import parse_qs, quote, unquote
@@ -146,6 +151,13 @@ NEW_APP_KEYS = ("name", "label", "visible", "description", "author", "version")
 # capability allows a create.
 CREATE_APP_CAPS = ("admin_all_objects", "edit_local_apps")
 
+# Changing an app's own permissions. An app cannot be private (splunkd reports
+# can_share_user 0 for it), so "user" is not offered. One entry per app, so the
+# cap is the number of apps a request could name.
+APP_SHARING = ("app", "global")
+MAX_APP_ACLS = 500
+APP_ACL_KEYS = ("app", "sharing", "read", "write")
+
 
 def _is_true(value):
     if isinstance(value, bool):
@@ -225,8 +237,15 @@ def build_object(type_id, entry):
     }
 
 
+# etc/system and an app splunkd did not list have no acl of their own to change.
+NO_APP_ACL = {"sharing": "app", "owner": "nobody", "read": [], "write": [], "can_change_perms": False,
+              "can_share_app": False, "can_share_global": False}
+
+
 def build_app(entry):
     content = entry.get("content") or {}
+    acl = entry.get("acl") or {}
+    perms = acl.get("perms") or {}
     name = as_text(entry.get("name"))
     return {
         "name": name,
@@ -240,12 +259,21 @@ def build_app(entry):
         "description": as_text(content.get("description"))[:MAX_APP_TEXT],
         "author": as_text(content.get("author"))[:MAX_APP_TEXT],
         "target": True,
+        # The app's own permissions (eai:acl of apps/local). Without an acl
+        # splunkd has not said the caller may change it, so it is not offered.
+        "sharing": as_text(acl.get("sharing")) or "app",
+        "owner": as_text(acl.get("owner")) or "nobody",
+        "read": as_list(perms.get("read")),
+        "write": as_list(perms.get("write")),
+        "can_change_perms": _is_true(acl.get("can_change_perms", False)),
+        "can_share_app": _is_true(acl.get("can_share_app", True)),
+        "can_share_global": _is_true(acl.get("can_share_global", True)),
     }
 
 
 def _system_app():
     return {"name": SYSTEM_APP, "label": "System (etc/system)", "builtin": True,
-            "visible": False, "disabled": False, "version": "", "target": False}
+            "visible": False, "disabled": False, "version": "", "target": False, **NO_APP_ACL}
 
 
 def _missing_app(name):
@@ -253,7 +281,7 @@ def _missing_app(name):
     # the user cannot see). Show it so its objects are not hidden, but do not
     # offer it as a destination.
     return {"name": name, "label": name, "builtin": False, "visible": False,
-            "disabled": False, "version": "", "target": False}
+            "disabled": False, "version": "", "target": False, **NO_APP_ACL}
 
 
 def build_model(app_entries, objects_by_type, failures, roles, users, context):
@@ -289,7 +317,6 @@ def build_model(app_entries, objects_by_type, failures, roles, users, context):
         "roles": sorted(set(roles), key=lambda r: r.lower()),
         "users": sorted(set(users), key=lambda u: u.lower()),
         "user": context.get("username") or "",
-        "theme": context.get("theme"),
         "can_create_apps": can_create_apps(context),
         # The export reads the app's files, which bypasses splunkd's per-object
         # permissions: the same gate as the endpoint applies (export_core).
@@ -302,31 +329,71 @@ def can_create_apps(context):
     return any(cap in caps for cap in CREATE_APP_CAPS)
 
 
+# How many splunkd list calls run at once. Measured on 10.6.1 with 5,035
+# objects: the lists took 1.02 s one after another, 0.70 s with 4 threads and
+# 0.78 s with 8, because splunkd builds each big list on one thread and the
+# threads then contend. The longest list (saved searches, about 0.3 ms each)
+# sets a floor that more threads do not lower.
+MAX_PARALLEL_LISTS = 4
+
+# Listed first so the longest call starts at once instead of queueing last.
+SLOW_TYPES = ("savedsearch", "view")
+
+
+def _list_names(gateway_call, error_message):
+    """Run a roles or users list: a failure is logged and gives no names."""
+    try:
+        return gateway_call()
+    except GatewayError as error:
+        logger.info(error_message, error)
+        return []
+
+
 def read_model(gateway):
+    started = time.monotonic()
     objects_by_type = {}
     failures = {}
-    for type_id, spec in TYPES.items():
+    order = sorted(TYPES, key=lambda type_id: type_id not in SLOW_TYPES)  # stable: slow first
+
+    def list_type(type_id):
         try:
-            objects_by_type[type_id] = gateway.list_objects(spec["endpoint"])
+            return type_id, gateway.list_objects(TYPES[type_id]["endpoint"]), None
         except GatewayError as error:
-            failures[type_id] = str(error)
-    try:
-        roles = gateway.list_role_names()
-    except GatewayError as error:
-        logger.info("Could not list roles for the permissions editor: %s", error)
-        roles = []
-    try:
-        users = gateway.list_user_names()
-    except GatewayError as error:
-        logger.info("Could not list users for the owner field: %s", error)
-        users = []
-    context = gateway.current_context()
-    model = build_model(gateway.list_apps(), objects_by_type, failures, roles, users, context)
+            return type_id, None, str(error)
+
+    # Each worker makes its own splunkd request and shares nothing but the
+    # gateway's session key. Results are keyed by type id and build_model sorts,
+    # so the order of completion does not matter.
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_LISTS) as pool:
+        lists = [pool.submit(list_type, type_id) for type_id in order]
+        roles_future = pool.submit(_list_names, gateway.list_role_names,
+                                   "Could not list roles for the permissions editor: %s")
+        users_future = pool.submit(_list_names, gateway.list_user_names,
+                                   "Could not list users for the owner field: %s")
+        context_future = pool.submit(gateway.current_context)
+        apps_future = pool.submit(gateway.list_apps)
+        for future in lists:
+            type_id, listed, failure = future.result()
+            if failure is None:
+                objects_by_type[type_id] = listed
+            else:
+                failures[type_id] = failure
+        roles = roles_future.result()
+        users = users_future.result()
+        # A failure here is not caught: the page cannot be built without them.
+        context = context_future.result()
+        apps_listed = apps_future.result()
+    model = build_model(apps_listed, objects_by_type, failures, roles, users, context)
     # Reading the files bypasses splunkd's per-object permissions, so only
     # callers who may see every object get the name of a local file (the same
     # gate as the details panel's own settings, see add_explicit).
     if "admin_all_objects" in (context.get("capabilities") or []):
         mark_local_changes(model["objects"], gateway.read_local_conf)
+    # Proves which code answered (a persistent handler can keep serving old code)
+    # and lets the probes tell the server's share of the page load.
+    model["server_ms"] = int((time.monotonic() - started) * 1000)
+    logger.info("App model for %s: %d objects, %d types listed, %d ms", context.get("username"),
+                len(model["objects"]), len(objects_by_type), model["server_ms"])
     return model
 
 
@@ -604,6 +671,80 @@ def _clean_roles(value, what):
 
 # ----------------------------------------------------------------- changes
 
+def parse_app_acls(raw):
+    """Validate the apps whose own permissions change: [{app, sharing, read, write}].
+
+    The owner is never taken from the request: splunkd needs one on the acl
+    POST, so the app's current owner is read at Apply (as Splunk Web's own
+    page, which has no owner field, does).
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise EasyAdminError("'app_acls' must be a list.")
+    if len(raw) > MAX_APP_ACLS:
+        raise EasyAdminError("At most %d apps can have their permissions changed at once." % MAX_APP_ACLS)
+    specs = []
+    seen = set()
+    for position, entry in enumerate(raw, 1):
+        where = "App permissions %d" % position
+        if not isinstance(entry, dict):
+            raise EasyAdminError("%s must be an object." % where)
+        unknown = sorted(str(key) for key in entry if key not in APP_ACL_KEYS)
+        if unknown:
+            raise EasyAdminError("%s has settings that are not accepted: %s." % (where, ", ".join(unknown)))
+        name = _clean_name(entry.get("app"), "%s: the app" % where)
+        if not APP_NAME_RE.match(name) or name == SYSTEM_APP:
+            raise EasyAdminError('%s: "%s" is not a valid app to change.' % (where, name[:100]))
+        if name in seen:
+            raise EasyAdminError('%s: the app "%s" is named twice in this request.' % (where, name))
+        seen.add(name)
+        sharing = entry.get("sharing")
+        if sharing not in APP_SHARING:
+            raise EasyAdminError("%s: sharing must be one of: %s." % (where, ", ".join(APP_SHARING)))
+        specs.append({"app": name, "sharing": sharing,
+                      "read": _clean_roles(entry.get("read"), "%s: the read roles" % where),
+                      "write": _clean_roles(entry.get("write"), "%s: the write roles" % where)})
+    return specs
+
+
+def app_acl_postargs(spec, owner):
+    """The form fields for apps/local/<app>/acl. An empty role list is sent as ""."""
+    return {"sharing": spec["sharing"], "owner": owner,
+            "perms.read": ",".join(spec["read"]), "perms.write": ",".join(spec["write"])}
+
+
+def _apply_app_acl(gateway, spec, user):
+    """Change one app's permissions; returns its per-app result."""
+    name = spec["app"]
+
+    def failed(message):
+        return {"app": name, "status": "error", "message": message}
+
+    try:
+        current = build_app(gateway.get_app(name))
+        if not current["can_change_perms"]:
+            logger.warning("user=%s action=app_acl app=%s refused: splunkd does not allow this account to change it",
+                           user, json.dumps(name))
+            return failed('You are not allowed to change the permissions of the app "%s".' % name)
+        if not current["can_share_" + spec["sharing"]]:
+            logger.warning("user=%s action=app_acl app=%s refused: cannot share as %s", user, json.dumps(name),
+                           spec["sharing"])
+            return failed('You are not allowed to share the app "%s" with %s.' % (
+                name, "all apps" if spec["sharing"] == "global" else "this app only"))
+        gateway.set_app_acl(name, app_acl_postargs(spec, current["owner"]))
+    except GatewayError as error:
+        logger.warning("user=%s action=app_acl app=%s refused: status=%s %s",
+                       user, json.dumps(name), error.status, json.dumps(str(error)))
+        if error.status == 404:
+            return failed('The app "%s" is no longer installed. Reload the page.' % name)
+        return failed('The permissions of the app "%s" were not changed: %s' % (name, error))
+    logger.info("user=%s action=app_acl app=%s acl=%s", user, json.dumps(name),
+                json.dumps({"sharing": spec["sharing"], "read": spec["read"], "write": spec["write"]},
+                           sort_keys=True))
+    return {"app": name, "status": "applied", "message": 'Changed the permissions of the app "%s".' % name}
+
+
 def _app_text(value, what, maximum, required=False):
     if value is None or value == "":
         if required:
@@ -767,6 +908,8 @@ def parse_changes(raw, allow_empty=False):
     Each entry addresses the object where the page last saw it (type, ns,
     app, name) and carries any of: ``move_to`` or ``copy_to`` (an app name),
     ``acl`` (sharing, owner, read, write) and ``delete`` (true, alone).
+    ``clone_as`` (a new name, alone) makes a second object in the same app;
+    its entry is keyed by the *new* object, so one source can have several.
     ``allow_empty`` is for a request that creates apps and changes nothing.
     """
     if raw is None and allow_empty:
@@ -782,12 +925,27 @@ def parse_changes(raw, allow_empty=False):
     for position, entry in enumerate(raw, 1):
         where = "Change %d" % position
         type_id, ns, app, name = parse_object_ref(entry, where)
-        key = object_key(type_id, ns, app, name)
+        clone_as = entry.get("clone_as")
+        if clone_as is not None:
+            clone_as = _clean_name(clone_as, "%s clone_as" % where)
+            if clone_as != clone_as.strip():
+                raise EasyAdminError("%s: clone_as has leading or trailing spaces." % where)
+            if clone_as == name:
+                raise EasyAdminError('%s: the clone of "%s" must differ in name from it.' % (where, name))
+            if TYPES[type_id]["copy"] is None:
+                raise EasyAdminError("%s: %s objects cannot be cloned." % (where, TYPES[type_id]["label"]))
+            if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings", "delete")):
+                raise EasyAdminError("%s: a clone is staged on its own." % where)
+        key = object_key(type_id, ns, app, clone_as if clone_as is not None else name)
         if key in seen:
             raise EasyAdminError("%s repeats an object listed earlier: \"%s\"." % (where, name))
         seen.add(key)
         change = {"key": key, "type": type_id, "ns": ns, "app": app, "name": name,
-                  "move_to": None, "copy_to": None, "acl": None, "delete": False, "settings": None}
+                  "move_to": None, "copy_to": None, "acl": None, "delete": False, "settings": None,
+                  "clone_as": clone_as}
+        if clone_as is not None:
+            changes.append(change)
+            continue
 
         if entry.get("delete") is not None:
             if entry.get("delete") is not True:
@@ -896,23 +1054,30 @@ def copy_args(entry):
     return args
 
 
-def _copy_one(gateway, change, entry, user):
-    """Create a copy of the object in ``copy_to``; returns (status, message)."""
-    type_id, ns, name, target = change["type"], change["ns"], change["name"], change["copy_to"]
-    label = TYPES[type_id]["label"].lower()
-    new_path = object_path(type_id, ns, target, name)
+def _make_copy(gateway, change, entry, user, target, new_name, action, past, noun):
+    """Create ``entry``'s object as ``new_name`` in ``target``; returns (status, message).
+
+    The shared body of a copy to another app and a clone in the same one.
+    ``action`` is the log verb, ``past`` the verb in messages ("copied",
+    "cloned") and ``noun`` what the new object is called in the refusal.
+    """
+    type_id, ns, name = change["type"], change["ns"], change["name"]
+    new_path = object_path(type_id, ns, target, new_name)
     try:
-        get_in_app(gateway, type_id, ns, target, name)
-        return "error", '"%s" already exists in "%s", so it was not copied.' % (name, target)
+        get_in_app(gateway, type_id, ns, target, new_name)
+        return "error", '"%s" already exists in "%s", so %s was not %s.' % (
+            new_name, target, '"%s"' % name if new_name != name else "it", past)
     except GatewayError as error:
         if error.status != 404:
             raise
     full = get_in_app(gateway, type_id, ns, change["app"], name, full=True)
+    args = copy_args(full)
+    args["name"] = new_name
     gateway.create_object("/servicesNS/%s/%s/%s" % (quote(ns, safe=""), quote(target, safe=""),
-                                                     TYPES[type_id]["endpoint"]), copy_args(full))
-    logger.info("user=%s action=copy type=%s app=%s to=%s owner_ns=%s name=%s",
-                user, type_id, change["app"], target, ns, json.dumps(name))
-    # The copy gets the source's sharing, owner and roles. A private copy
+                                                     TYPES[type_id]["endpoint"]), args)
+    logger.info("user=%s action=%s type=%s app=%s to=%s owner_ns=%s name=%s as=%s",
+                user, action, type_id, change["app"], target, ns, json.dumps(name), json.dumps(new_name))
+    # The new object gets the source's sharing, owner and roles. A private one
     # already has its owner's namespace, and splunkd keeps it private.
     acl = entry.get("acl") or {}
     sharing = as_text(acl.get("sharing")) or "app"
@@ -928,15 +1093,47 @@ def _copy_one(gateway, change, entry, user):
             # it is removed again rather than kept half-made.
             try:
                 gateway.delete_object(new_path)
-                undone = "the copy was removed again"
+                undone = "the %s was removed again" % noun
             except GatewayError as cleanup:
-                logger.warning("user=%s copy of %s in %s left behind: %s", user, json.dumps(name), target, cleanup)
-                undone = 'the copy could not be removed and is still in "%s": check its permissions' % target
-            logger.warning("user=%s copy of %s to %s: permissions refused: %s", user, json.dumps(name), target, error)
-            return "error", '"%s" was not copied to "%s": its permissions could not be set (%s), so %s.' % (
-                name, target, error, undone)
+                logger.warning("user=%s %s of %s as %s in %s left behind: %s",
+                               user, noun, json.dumps(name), json.dumps(new_name), target, cleanup)
+                undone = 'the %s could not be removed and is still in "%s": check its permissions' % (noun, target)
+            logger.warning("user=%s %s of %s as %s in %s: permissions refused: %s",
+                           user, noun, json.dumps(name), json.dumps(new_name), target, error)
+            if new_name == name:
+                return "error", '"%s" was not %s to "%s": its permissions could not be set (%s), so %s.' % (
+                    name, past, target, error, undone)
+            return "error", '"%s" was not %s as "%s" in "%s": its permissions could not be set (%s), so %s.' % (
+                name, past, new_name, target, error, undone)
+    return "applied", None
+
+
+def _copy_one(gateway, change, entry, user):
+    """Create a copy of the object in ``copy_to``; returns (status, message)."""
+    type_id, name, target = change["type"], change["name"], change["copy_to"]
+    status, message = _make_copy(gateway, change, entry, user, target, name, "copy", "copied", "copy")
+    if status == "error":
+        return status, message
     change["copied"] = True
-    return "applied", 'Copied %s "%s" to "%s".' % (label, name, target)
+    return "applied", 'Copied %s "%s" to "%s".' % (TYPES[type_id]["label"].lower(), name, target)
+
+
+def _clone_one(gateway, change, user):
+    """Create ``clone_as`` next to the object, in the same app. (status, message, None)."""
+    type_id, ns, app, name, new_name = (change["type"], change["ns"], change["app"], change["name"],
+                                        change["clone_as"])
+    try:
+        entry = get_in_app(gateway, type_id, ns, app, name)
+    except GatewayError as error:
+        if error.status == 404:
+            return ("error", '"%s" is no longer in "%s": it was moved, renamed or deleted elsewhere. '
+                    "Reload to see where it is now." % (name, app), None)
+        raise
+    status, message = _make_copy(gateway, change, entry, user, app, new_name, "clone", "cloned", "clone")
+    if status == "error":
+        return status, message, None
+    return ("applied", 'Cloned %s "%s" as "%s" in "%s".' % (
+        TYPES[type_id]["label"].lower(), name, new_name, app), None)
 
 
 def _squash(text):
@@ -1041,6 +1238,8 @@ def _apply_one(gateway, change, user):
     ones the page saw before anything moved. Each later step reports what
     already happened if it fails.
     """
+    if change.get("clone_as") is not None:
+        return _clone_one(gateway, change, user)
     if not change.get("settings"):
         return _apply_object(gateway, change, user)
     status, message = _apply_settings(gateway, change, user)
@@ -1139,13 +1338,16 @@ def _apply_object(gateway, change, user):
     return ("applied", 'Changed the permissions of %s "%s".' % (label, name), None)
 
 
-def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
-    """Create the requested apps, then apply every change, and report each outcome.
+def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None, raw_app_acls=None):
+    """Create the requested apps, apply every change, then change app permissions; report each outcome.
 
     splunkd has no transaction across objects, so a failure on one does not
     stop the rest; the page keeps the failed ones pending to retry. Apps come
     first so that a change can copy or move an object into one of them. A
-    change aimed at an app that could not be created is not attempted.
+    change aimed at an app that could not be created is not attempted. An
+    app's own permissions go last: they do not depend on any object, and a
+    change that removes the caller's access to an app cannot then get in the
+    way of an object change made in the same Apply.
     """
     if raw_apps is not None and not isinstance(raw_apps, list):
         raise EasyAdminError("'apps' must be a list.")
@@ -1155,12 +1357,19 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
         raise EasyAdminError("Creating apps needs the admin_all_objects or edit_local_apps capability.",
                              status=403)
     specs = parse_new_apps(raw_apps, [a.get("name") or "" for a in gateway.list_apps()]) if wants_apps else []
-    changes = parse_changes(raw_changes, allow_empty=wants_apps)
-    if not specs and not changes:
+    # Parsed before anything is written, so a bad request writes nothing.
+    acl_specs = parse_app_acls(raw_app_acls)
+    changes = parse_changes(raw_changes, allow_empty=wants_apps or bool(acl_specs))
+    if not specs and not changes and not acl_specs:
         raise EasyAdminError("There is nothing to apply.")
     app_results = [_create_one(gateway, spec, user) for spec in specs]
     not_created = set(r["name"] for r in app_results if r["status"] != "applied")
     results = []
+    # A clone copies the source as the page saw it. The same Apply may move,
+    # edit or delete that source, and the clone must neither be refused for
+    # that nor copy the edited values, so clones go first (a stable sort).
+    # The page finds results by key, so the order of results does not matter.
+    changes.sort(key=lambda c: c["clone_as"] is None)
     for change in changes:
         target = change["move_to"] or change["copy_to"]
         if target in not_created:
@@ -1184,10 +1393,12 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
                         "copy_instead": bool(change.get("copy_instead")),
                         # The settings were written even if a later step failed.
                         "settings_applied": bool(change.get("settings_applied"))})
-    everything = app_results + results
+    acl_results = [_apply_app_acl(gateway, spec, user) for spec in acl_specs]
+    everything = app_results + results + acl_results
     return {
         "apps": app_results,
         "results": results,
+        "app_acls": acl_results,
         "applied": sum(1 for r in everything if r["status"] == "applied"),
         "failed": sum(1 for r in everything if r["status"] == "error"),
         "restart_required": _restart_required(gateway),
@@ -1262,7 +1473,7 @@ def handle_request(method, body, query, gateway, user="unknown"):
             check_request_size(body, user)
             document = extract_document(body)
             return 200, submit_changes(gateway, document.get("changes"), user=user,
-                                       raw_apps=document.get("apps"))
+                                       raw_apps=document.get("apps"), raw_app_acls=document.get("app_acls"))
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:
         return error.status, error_payload(str(error))

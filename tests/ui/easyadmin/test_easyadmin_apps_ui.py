@@ -49,7 +49,8 @@ def _sweep_orphans(client):
         for entry in entries:
             # Also the conf tab's clashing macro (easyadmin_ui_conf_<ms>): its fixture
             # swallows a failed delete, and one left over made these counts one too high.
-            found = re.fullmatch(r"easyadmin_ui_(?:conf_)?(\d{13})", entry["name"])
+            # A clone left behind (``_clone1``, ``_clone1(1)``) would also break those counts.
+            found = re.fullmatch(r"easyadmin_ui_(?:conf_)?(\d{13})(?:_clone\d+)?(?:\(\d+\))?", entry["name"])
             if found and int(found.group(1)) < _STARTED_MS and entry["acl"]["app"] == app:
                 try:
                     client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(entry["name"])))
@@ -63,20 +64,34 @@ def macro(sandbox_client):
     _sweep_orphans(sandbox_client)
     made = []
 
-    def create(definition="index=_internal"):
-        name = "easyadmin_ui_%d" % int(time.time() * 1000)
-        sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros",
-                               {"name": name, "definition": definition})
+    def create(definition="index=_internal", args=None, suffix=""):
+        # ``suffix`` is a macro's "(N)": the name's stamp stays in front of it.
+        name = "easyadmin_ui_%d%s" % (int(time.time() * 1000), suffix)
+        form = {"name": name, "definition": definition}
+        if args:
+            form["args"] = args
+        sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros", form)
         made.append(name)
         return name
 
     yield create
     for name in made:
+        stem = re.sub(r"\(\d+\)$", "", name)
+        clone = re.compile(re.escape(stem) + r"_clone\d+(?:\(\d+\))?")
         for app in ("search", "launcher"):
+            doomed = [name]
+            # A staged clone Apply made is named for its original, so it is found by that.
             try:
-                sandbox_client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(name)))
+                entries = sandbox_client.request("GET", "/servicesNS/nobody/%s/admin/macros" % app,
+                                                 {"count": 0, "search": "name=%s_clone*" % stem})["entry"]
+                doomed += [e["name"] for e in entries if clone.fullmatch(e["name"]) and e["acl"]["app"] == app]
             except SplunkError:
                 pass
+            for doomed_name in doomed:
+                try:
+                    sandbox_client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(doomed_name)))
+                except SplunkError:
+                    pass
 
 
 def _open(open_view, builtin=True):
@@ -566,6 +581,82 @@ def test_select_all_in_an_app_selects_what_it_shows(open_view, macro):
     assert page.locator(ROOT + " .ea-selection strong").count() == 0
 
 
+def _bar_text(page):
+    """The selection bar's count, exactly ("1 object selected" is inside "11 objects selected")."""
+    return page.locator(ROOT + " .ea-selection strong").inner_text()
+
+
+def _same_focus(page, tick):
+    """Is the focused element the very node ``tick`` points at (not a redrawn twin)?"""
+    return tick.evaluate("n => document.activeElement === n")
+
+
+def test_ticking_an_object_redraws_neither_grid_nor_toolbar(open_view, macro):
+    """A tick updates the bar and the app's select-all in place: no grid or toolbar redraw, focus kept."""
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    box = page.locator(ROOT + ' .ea-app[data-app="search"]')
+    one = _object(page, "search", first).locator(".ea-select")
+    two = _object(page, "search", second).locator(".ea-select")
+    _watch_redraws(page)
+    one.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "1 object selected"
+    assert box.locator(".ea-select-app").evaluate("n => n.indeterminate && !n.checked") is True
+    assert _same_focus(page, one)
+    two.check()
+    assert _bar_text(page) == "2 objects selected"
+    assert box.locator(".ea-select-app").evaluate("n => n.checked && !n.indeterminate") is True
+    two.uncheck()
+    one.uncheck()
+    assert page.locator(ROOT + " .ea-selection strong").count() == 0
+    assert box.locator(".ea-select-app").evaluate("n => !n.checked && !n.indeterminate") is True
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
+def test_select_all_in_an_app_redraws_neither_grid_nor_toolbar(open_view, macro):
+    """The app's select-all ticks its own rows in place; the grid and toolbar are not drawn again."""
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    box = page.locator(ROOT + ' .ea-app[data-app="search"]')
+    _watch_redraws(page)
+    box.locator(".ea-select-app").check()
+    assert _bar_text(page) == "2 objects selected"
+    assert _object(page, "search", first).locator(".ea-select").is_checked()
+    assert _object(page, "search", second).locator(".ea-select").is_checked()
+    box.locator(".ea-select-app").uncheck()
+    assert page.locator(ROOT + " .ea-selection strong").count() == 0
+    assert not _object(page, "search", first).locator(".ea-select").is_checked()
+    assert not _object(page, "search", second).locator(".ea-select").is_checked()
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
+def test_ticking_with_the_permissions_panel_open_updates_its_count(open_view, macro):
+    """The open "Edit permissions" panel follows the ticks and keeps what was chosen in it.
+
+    On the old code the title and the draft already held (a full render rebuilt the panel
+    from its draft); it fails first on the redraw assertion only.
+    """
+    first, second = macro(), macro()
+    page = _open(open_view)
+    dialogs = _Dialogs(page)
+    _filter(page, "easyadmin_ui_")
+    _object(page, "search", first).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    page.locator(PANEL + " #ea-sharing").select_option("global")
+    _watch_redraws(page)
+    _object(page, "search", second).locator(".ea-select").check()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 2 selected objects"
+    assert page.locator(PANEL + " #ea-sharing").input_value() == "global"
+    _object(page, "search", second).locator(".ea-select").uncheck()
+    assert page.locator(PANEL + " #ea-panel-title").inner_text() == "Permissions for 1 selected object"
+    assert page.locator(PANEL + " #ea-sharing").input_value() == "global"
+    assert dialogs.seen == []
+    assert _redraws(page) == {"grids": 0, "bars": 0}
+
+
 def test_sharing_is_colour_coded_and_labelled(open_view, macro, sandbox_client):
     """Each object's sharing badge has its own colour class and says its level in words."""
     name = macro()
@@ -765,6 +856,144 @@ def test_builtin_apps_are_reached_through_their_own_area_while_dragging(open_vie
     assert _object(page, "launcher", name).count() == 1   # staged, so the box shows
     assert page.locator(BUILTIN_AREA).count() == 0   # gone with the drag
     assert _acl(sandbox_client, "search", name)["app"] == "search"   # nothing written until Apply
+
+
+def _stub_hidden_apps(page, count):
+    """Add ``count`` apps with no objects to the model, so the switch hides them all.
+
+    They sort last ("ZZ hidden app 000"...), which makes the last one known. They
+    do not exist on the target: never Apply in a test that uses this. No objects,
+    so the page stays under the size that turns on lazy drawing.
+    """
+    import json
+
+    def stub(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        app_template = next(a for a in document["apps"] if a.get("target") and not a.get("builtin"))
+        for i in range(count):
+            document["apps"].append(dict(app_template, name="zz_hidden_app_%03d" % i,
+                                         label="ZZ hidden app %03d" % i, builtin=False, target=True))
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers={**response.headers, "content-type": "application/json"})
+
+    page.route("**/services/easyadmin/apps?**", stub)
+
+
+_FULLY_SHOWN = """(list) => {
+    const box = list.getBoundingClientRect();
+    const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight);
+    const left = Math.max(box.left, 0), right = Math.min(box.right, window.innerWidth);
+    return Array.from(list.querySelectorAll('.ea-hidden-target')).filter(n => {
+        const r = n.getBoundingClientRect();
+        return r.top >= top && r.bottom <= bottom && r.left >= left && r.right <= right;
+    }).length;
+}"""
+STRIP = HIDDEN_AREA + ' .ea-hidden-scroll[data-dir="%s"]'
+
+
+
+def test_a_long_hidden_apps_list_shows_many_apps_at_once(open_view, macro, page, shot):
+    """With hundreds of hidden apps the list is a wide panel of columns, not 13 rows in a narrow box."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    page.locator(HIDDEN_AREA + " .ea-hidden-list").wait_for()
+    listed = page.locator(HIDDEN_AREA + " .ea-hidden-target").count()
+    assert listed >= 300
+    shown = page.locator(HIDDEN_AREA + " .ea-hidden-list").evaluate(_FULLY_SHOWN)
+    assert shown >= 60, "%d of %d hidden apps fully visible" % (shown, listed)
+    box = page.locator(HIDDEN_AREA + " .ea-hidden-list").bounding_box()
+    assert box["y"] >= 0 and box["x"] >= 0
+    assert box["x"] + box["width"] <= page.viewport_size["width"]
+    shot(page, "app_management_hidden_apps_long_list")
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    shot(page, "app_management_hidden_apps_long_list_other_theme")
+    page.mouse.up()
+
+
+def test_every_hidden_app_is_reached_by_holding_over_the_more_strip(open_view, macro, page):
+    """No wheel and no browser autoscroll: holding over "more apps" scrolls the list until the last app shows."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    down, up = page.locator(STRIP % "down"), page.locator(STRIP % "up")
+    down.wait_for(state="visible")
+    assert up.is_visible() is False
+    assert "more apps" in down.inner_text()
+    box = down.bounding_box()
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    last = page.locator(HIDDEN_AREA + ' .ea-hidden-target[data-app="zz_hidden_app_299"]')
+
+    def last_shown():
+        # Measured each time: the list grows when the strip at its end goes.
+        list_box = page.locator(HIDDEN_AREA + " .ea-hidden-list").bounding_box()
+        r = last.bounding_box()
+        return r is not None and r["y"] >= list_box["y"] and r["y"] + r["height"] <= list_box["y"] + list_box["height"]
+
+    page.mouse.move(x, y, steps=5)
+    deadline = time.time() + 10
+    while not last_shown() and time.time() < deadline:
+        page.mouse.move(x, y + 1)   # a pointer that keeps still fires no dragover in some browsers
+        page.mouse.move(x, y)
+        page.wait_for_timeout(100)
+    assert last_shown(), "the last hidden app was not reached by holding over the strip"
+    assert down.is_visible() is False
+    assert up.is_visible() is True
+    _hover_hidden_app(page, "zz_hidden_app_299")
+    page.mouse.up()
+    assert 'Staged a move of 1 object to "ZZ hidden app 299" (zz_hidden_app_299)' in \
+        page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def test_opening_one_hidden_list_closes_the_other(open_view, macro, page):
+    """The two lists share the space above the row, so only one is open at a time."""
+    _stub_hidden_apps(page, 5)
+    name = macro()
+    _open(open_view, builtin=False)
+    _filter(page, name)
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    assert "ea-hidden-open" in page.locator(HIDDEN_AREA).get_attribute("class")
+    _open_hidden_area(page, BUILTIN_AREA)
+    assert "ea-hidden-open" in page.locator(BUILTIN_AREA).get_attribute("class")
+    assert "ea-hidden-open" not in page.locator(HIDDEN_AREA).get_attribute("class")
+    assert page.locator(BUILTIN_AREA + " .ea-hidden-list").is_visible()
+    assert page.locator(HIDDEN_AREA + " .ea-hidden-list").is_visible() is False
+    page.mouse.up()
+
+
+def test_the_hidden_list_stays_clear_of_the_open_panel(open_view, macro, page):
+    """With a panel open on the right, the areas and their list stay to its left."""
+    _stub_hidden_apps(page, 300)
+    name = macro()
+    _open(open_view, builtin=False)   # built-in apps hidden too, so both areas stand in the row
+    _filter(page, name)
+    row = _object(page, "search", name)
+    row.locator(".ea-object-name").click()
+    page.wait_for_selector(ROOT + " #ea-panel-title")
+    panel_left = page.locator(ROOT + " .ea-panel").bounding_box()["x"]
+    box = row.bounding_box()
+    assert box["x"] + box["width"] <= panel_left, "the dragged row is under the panel"
+    _begin_drag(page, row)
+    _open_hidden_area(page)
+    page.locator(HIDDEN_AREA + " .ea-hidden-list").wait_for()
+    for selector in (HIDDEN_AREA, BUILTIN_AREA, HIDDEN_AREA + " .ea-hidden-list"):
+        if page.locator(selector).count():
+            r = page.locator(selector).bounding_box()
+            assert r["x"] + r["width"] <= panel_left, "%s reaches under the panel" % selector
+            assert r["x"] >= 0
+    page.mouse.up()
 
 
 def test_no_builtin_area_when_built_in_apps_are_shown(open_view, macro):
@@ -1211,6 +1440,90 @@ def test_a_staged_copy_can_be_discarded_from_its_dashed_row(open_view, macro):
     assert page.locator(ROOT + ' .ea-app[data-app="launcher"] .ea-ghost').count() == 0
     assert "copying to" not in _object(page, "search", name).inner_text()
     assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def _clone_definition(client, name):
+    entry = client.request("GET", "/servicesNS/nobody/search/admin/macros/%s" % q(name))["entry"][0]
+    return entry["content"]["definition"], entry["acl"]["sharing"], entry["acl"]["app"]
+
+
+def test_clone_from_the_panel_stages_numbered_copies_in_the_same_app(open_view, macro, sandbox_client, shot):
+    """One click on Clone stages <name>_clone1 at once, a second click _clone2; Apply makes both."""
+    name = macro(definition="index=_internal | head 3")
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    button = panel.locator('button[data-fid="panel-clone"]')
+    assert button.is_enabled()
+    assert '"%s_clone1"' % name in panel.inner_text()
+    button.click()
+    first = _object(page, "search", name + "_clone1")
+    assert first.count() == 1 and "ea-ghost" in first.get_attribute("class")
+    assert "clone of " + name in first.inner_text()
+    # The keyboard stays on the button, and the help text moves on to the next free name.
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "panel-clone"
+    assert '"%s_clone2"' % name in panel.inner_text()
+    button.click()
+    assert _object(page, "search", name + "_clone2").count() == 1
+    assert "Staged: 2 clones" in panel.inner_text()
+    shot(page, "clone staged in the panel")
+    page.keyboard.press("Escape")
+    prompt = _apply(page)
+    assert "clone 2 objects" in prompt
+    for clone in (name + "_clone1", name + "_clone2"):
+        assert _clone_definition(sandbox_client, clone) == ("index=_internal | head 3", "app", "search"), clone
+        row = _object(page, "search", clone)
+        assert row.count() == 1 and "ea-ghost" not in row.get_attribute("class")
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_a_staged_clone_can_be_discarded_from_its_dashed_row(open_view, macro):
+    """The x on a clone's row drops that clone and leaves nothing staged."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    row = _object(page, "search", name + "_clone1")
+    assert row.count() == 1
+    row.locator('.ea-discard-one[data-kind="clone"]').click()
+    assert _object(page, "search", name + "_clone1").count() == 0
+    assert _object(page, "search", name).count() == 1
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_clone_of_a_macro_with_arguments_names_it_before_the_count(open_view, macro, sandbox_client):
+    """m(1) is cloned as m_clone1(1), and a taken _clone1 is skipped."""
+    name = macro(args="x", suffix="(1)")
+    base = name[:-len("(1)")]
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros",
+                           {"name": base + "_clone1(1)", "definition": "index=_internal", "args": "x"})
+    page = _open(open_view)
+    _filter(page, base)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    assert _object(page, "search", base + "_clone2(1)").count() == 1
+    page.keyboard.press("Escape")
+    _apply(page)
+    entry = sandbox_client.request("GET", "/servicesNS/nobody/search/admin/macros/%s" % q(base + "_clone2(1)"))["entry"][0]
+    assert entry["content"]["args"] == "x"
+
+
+def test_clone_is_unavailable_for_a_type_that_cannot_be_copied(open_view, sandbox_client):
+    """A tag or field extraction cannot be cloned: the button is disabled and says why."""
+    document = sandbox_client.request("GET", "/services/easyadmin/apps")
+    # A name with a quote would need escaping in the locator.
+    source = next((o for o in document["objects"] if o["type"] in ("extraction", "tag") and not o["copyable"]
+                   and '"' not in o["name"]), None)
+    if source is None:
+        pytest.skip("this target has no tag or field extraction to look at")
+    page = _open(open_view)
+    _filter(page, source["name"])
+    _object(page, source["app"], source["name"]).first.locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    assert panel.locator('button[data-fid="panel-clone"]').is_disabled()
+    assert "cannot be cloned" in panel.inner_text()
 
 
 def test_panel_shows_the_objects_own_settings_first(open_view, macro, shot):
@@ -1703,7 +2016,10 @@ def _uncovered(page, fid):
             return 'outside the window';
         }
         const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return hit && (hit === b || b.contains(hit)) ? 'ok' : 'covered by ' + (hit ? hit.className : 'nothing');
+        if (hit && (hit === b || b.contains(hit))) { return 'ok'; }
+        // Whatever the panel holds at that spot (a field, a button) is what is hit, not the panel's own box.
+        const inPanel = hit && hit.closest('.ea-panel') ? ' (inside ea-panel)' : '';
+        return 'covered by ' + (hit ? hit.className : 'nothing') + inPanel;
     }""", [ROOT, fid])
 
 
@@ -1996,3 +2312,203 @@ def test_a_panel_just_above_the_breakpoint_still_reserves_room_for_itself(open_v
     for part in (".ea-toolbar", ".ea-selection"):
         padding = page.locator(ROOT + " " + part).first.evaluate("e => getComputedStyle(e).paddingRight")
         assert padding == "456px", (part, padding)
+
+
+def test_a_box_far_down_the_page_lists_its_objects_once_scrolled_to(open_view, page):
+    """With 3,000 rows or more the boxes below the first screen are drawn lazily
+    (content-visibility); scrolling to the last one shows its rows, and a click on a row name opens
+    the panel. A small page keeps every box rendered."""
+    import json
+
+    def stub(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        template = next(o for o in document["objects"] if o["type"] == "macro" or o["type"] == "savedsearch")
+        app_template = next(a for a in document["apps"] if a.get("target") and not a.get("builtin"))
+        for i in range(120):
+            name = "zz_scroll_app_%03d" % i
+            app = dict(app_template, name=name, label="ZZ scroll app %03d" % i, builtin=False, target=True)
+            document["apps"].append(app)
+            for j in range(30):
+                obj = json.loads(json.dumps(template))
+                obj.update(name="scroll_obj_%03d_%d" % (i, j), app=name,
+                           key="%s|scroll|%s|%d" % (obj["type"], name, j))
+                if isinstance(obj.get("acl"), dict):
+                    obj["acl"]["app"] = name
+                document["objects"].append(obj)
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers={**response.headers, "content-type": "application/json"})
+
+    page.route("**/services/easyadmin/apps?**", stub)
+    open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + ' input[data-fid="hide-empty"]').uncheck()
+    assert page.locator(ROOT + " .ea-grid.ea-grid-large").count() == 1
+    last = page.locator(ROOT + ' .ea-app[data-app="zz_scroll_app_119"]')
+    last.scroll_into_view_if_needed()
+    row = last.locator(".ea-object-name:text-is(\"scroll_obj_119_29\")")
+    row.wait_for(state="visible")
+    assert last.locator(".ea-object").count() == 30
+    row.click()
+    page.wait_for_selector(ROOT + " #ea-panel-title")
+    assert "scroll_obj_119_29" in page.locator(ROOT + " #ea-panel-title").inner_text()
+
+
+# ------------------------------------------------- an app's own permissions
+#
+# fillcontinuous is a repo app, so the sandbox snapshots its permissions around
+# each test; the one test that applies a change records the original first.
+
+PERMS_APP = "fillcontinuous"
+
+
+def _app_acl(client, app=PERMS_APP):
+    return client.request("GET", "/services/apps/local/%s" % q(app))["entry"][0]["acl"]
+
+
+def _names(value):
+    if not value:
+        return set()
+    return {value} if isinstance(value, str) else set(value)
+
+
+def _open_app_permissions(page, app=PERMS_APP):
+    """Show every app (the box may have no objects), open its Permissions... panel, return the panel."""
+    _show_empty_apps(page)
+    page.locator(ROOT + ' [data-fid="perms:%s"]' % app).click()
+    panel = page.locator(ROOT + " .ea-panel")
+    panel.wait_for()
+    return panel
+
+
+def _staged_text(page, app=PERMS_APP):
+    return page.locator(ROOT + ' .ea-app[data-app="%s"] .ea-app-meta' % app).inner_text()
+
+
+def test_app_permissions_panel_shows_the_apps_roles_and_sharing(open_view, sandbox_client, shot):
+    """The panel opens from the app's title and shows what Apps > Manage Apps > Permissions shows."""
+    acl = _app_acl(sandbox_client)
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    assert panel.locator("h2").inner_text() == "Permissions of " + page.locator(
+        ROOT + ' .ea-app[data-app="%s"] .ea-app-title' % PERMS_APP).inner_text()
+    assert "Sharing for config-file-only objects" in panel.locator("legend").inner_text()
+    labels = panel.locator(".ea-app-sharing label").all_inner_texts()
+    assert [t.strip().split(" (")[0] for t in labels] == ["This app only", "All apps"]
+    assert "All apps (system)" in labels[1]
+    expected = "global" if acl["sharing"] == "global" else "app"
+    assert panel.locator('[data-fid="appperms-sharing:%s"]' % expected).is_checked()
+    perms = acl.get("perms") or {}
+    for kind in ("read", "write"):
+        for role in _names(perms.get(kind)):
+            # A role the target does not have (sc_admin) is still listed, so a save keeps it.
+            assert panel.locator('[data-fid="appperms-%s:%s"]' % (kind, role)).is_checked(), (kind, role)
+    # Everyone comes first, as in Splunk's own page.
+    assert panel.locator("tbody tr").first.locator("th").inner_text() == "Everyone (*)"
+    assert panel.locator(".ea-badge-changed").count() == 0
+    shot(page, "app_management_app_permissions")
+
+
+def test_app_permission_change_is_staged_with_a_badge_and_can_be_discarded(open_view, macro, sandbox_client):
+    """A tick stages at once; the box says so in the same style as an object, and the x undoes it."""
+    acl = _app_acl(sandbox_client)
+    writers = _names((acl.get("perms") or {}).get("write"))
+    name = macro()   # before the page loads, which lists it
+    page = _open(open_view)
+    # An object's staged change, to compare the badge with.
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + " .ea-panel #ea-sharing").select_option("global")
+    object_badge = _object(page, "search", name).locator(".ea-badge-changed").first
+    wanted = ["color", "backgroundColor", "borderTopColor", "fontSize", "fontWeight"]
+    js = "e => { const s = getComputedStyle(e); return %s.map(k => s[k]); }" % wanted
+    object_style = object_badge.evaluate(js)
+    page.keyboard.press("Escape")
+    _filter(page, "")
+
+    panel = _open_app_permissions(page)
+    tick = panel.locator('[data-fid="appperms-write:power"]')
+    tick.set_checked("power" not in writers)
+    assert "Staged: permissions changed" in panel.inner_text()
+    page.keyboard.press("Escape")
+    assert page.locator(ROOT + " .ea-panel").count() == 0
+    assert "permissions changed" in _staged_text(page)
+    assert "the permissions of 1 app" in page.locator(ROOT + " .ea-apply").inner_text()
+    badge = page.locator(ROOT + ' .ea-app[data-app="%s"] .ea-badge-changed' % PERMS_APP)
+    assert badge.evaluate(js) == object_style
+    # An app with staged permissions stays on show, though it lists no object here and the switch hides such apps.
+    page.locator(HIDE).check()
+    assert badge.count() == 1
+    page.locator(HIDE).uncheck()
+    assert badge.locator("button").get_attribute("aria-label") == (
+        "Discard staged change: permissions changed (%s)" % page.locator(
+            ROOT + ' .ea-app[data-app="%s"] .ea-app-title' % PERMS_APP).inner_text())
+
+    badge.locator("button").click()
+    assert "permissions changed" not in _staged_text(page)
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "perms:" + PERMS_APP
+    # Only the object's change is left, and nothing was written.
+    assert "the permissions of" not in page.locator(ROOT + " .ea-apply").inner_text()
+    assert _app_acl(sandbox_client) == acl
+
+
+def test_apply_confirmation_names_each_app_and_warns_when_no_role_reads_it(open_view, sandbox_client):
+    """Removing every read role is allowed, but the confirmation says so; declining writes nothing."""
+    acl = _app_acl(sandbox_client)
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    ticked = panel.locator('input[data-fid^="appperms-read:"]:checked')
+    while ticked.count():
+        # A fresh locator each time: a tick stages at once and the panel is drawn again.
+        ticked.first.click()
+    assert "No role will be able to read this app." in panel.inner_text()
+    page.keyboard.press("Escape")
+    seen = {}
+
+    def answer(dialog):
+        seen["message"] = dialog.message
+        dialog.dismiss()
+    page.once("dialog", answer)
+    page.locator(ROOT + " .ea-apply").click()
+    message = seen["message"]
+    assert "change the permissions of 1 app:" in message and PERMS_APP in message
+    assert "No role will have read access to" in message
+    # Declined: still staged, nothing written.
+    assert "permissions changed" in _staged_text(page)
+    assert _app_acl(sandbox_client) == acl
+
+
+def test_app_permission_change_applies_and_is_read_back(open_view, sandbox, sandbox_client):
+    """Apply writes the staged roles to splunkd, and the badge goes."""
+    sandbox.set_app_permissions(PERMS_APP)   # records the original, restored at the end of the test
+    acl = _app_acl(sandbox_client)
+    writers = _names((acl.get("perms") or {}).get("write"))
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    panel.locator('[data-fid="appperms-write:power"]').set_checked("power" not in writers)
+    page.keyboard.press("Escape")
+    prompt = _apply(page)
+    assert "change the permissions of 1 app" in prompt and "No role will have read access" not in prompt
+    after = _app_acl(sandbox_client)
+    assert _names(after["perms"]["write"]) == (writers - {"power"} if "power" in writers else writers | {"power"})
+    assert _names(after["perms"]["read"]) == _names((acl.get("perms") or {}).get("read"))
+    assert after["sharing"] == acl["sharing"] and after["owner"] == acl["owner"]
+    assert 'Changed the permissions of the app "%s".' % PERMS_APP in page.locator(ROOT + " .ea-messages").inner_text()
+    _show_empty_apps(page)
+    assert "permissions changed" not in _staged_text(page)
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_built_in_apps_offer_permissions_only_when_shown(open_view):
+    """launcher is built in: its box, and so its Permissions... button, show only with the tick box."""
+    page = _open(open_view, builtin=False)
+    _show_empty_apps(page)
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    page.locator(ROOT + ' input[data-fid="builtin"]').check()
+    page.wait_for_selector(ROOT + ' .ea-app[data-app="launcher"]')
+    assert page.locator(ROOT + ' [data-fid="perms:launcher"]').count() == 1
+    # Never on etc/system, which is not an app.
+    assert page.locator(ROOT + ' [data-fid="perms:system"]').count() == 0

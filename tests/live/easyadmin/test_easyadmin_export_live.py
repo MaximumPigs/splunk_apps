@@ -119,3 +119,38 @@ def test_the_search_app_exports_or_is_refused_cleanly_by_size(splunk):
     files = files_of(body)
     assert "search/default/app.conf" in files
     print("search export: %d files, %d bytes, %.1fs" % (body["files"], body["bytes"], time.time() - started))
+
+
+INSTALL_STATE_KEYS = ("is_configured", "state", "install_source_checksum", "install_source_local_checksum")
+
+
+def install_section(text):
+    """The [install] settings of conf text, read the way the export reads them."""
+    from easyadmin_conf_core import parse_conf
+    return dict(parse_conf(text)).get("install", {})
+
+
+@pytest.fixture
+def configured_app(splunk):
+    """easyadmin marked as set up: splunkd writes [install] is_configured = 1 to its local/app.conf.
+
+    Marking an app configured needs no restart. Resetting it leaves is_configured = 0 in local/app.conf,
+    which changes nothing for the app. The app's default/app.conf sets is_configured = false.
+    """
+    splunk.request("POST", "/services/apps/local/easyadmin", {"configured": "1"})
+    try:
+        yield
+    finally:
+        splunk.request("POST", "/services/apps/local/easyadmin", {"configured": "0"})
+
+
+def test_merged_export_drops_the_install_state_of_this_instance(splunk, configured_app):
+    # A local is_configured = true merged into default would fail AppInspect's check_that_setup_has_not_been_performed.
+    unmerged = files_of(splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "0"}))
+    merged = files_of(splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1"}))
+    assert install_section(unmerged["easyadmin/local/app.conf"]).get("is_configured") == "1", "precondition"
+    shipped = install_section(unmerged["easyadmin/default/app.conf"])
+    packaged = install_section(merged["easyadmin/default/app.conf"])
+    for key in INSTALL_STATE_KEYS:
+        assert packaged.get(key) == shipped.get(key), key
+    assert not [n for n in merged if n.startswith("easyadmin/local/")]

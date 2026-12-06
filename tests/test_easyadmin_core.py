@@ -252,24 +252,12 @@ def test_model_reports_whether_user_can_edit(capabilities, expected):
     assert model({}, user_capabilities=capabilities)["can_edit"] is expected
 
 
-@pytest.mark.parametrize("value, expected", [
-    ("dark", "dark"),
-    ("light", "light"),
-    (" Dark ", "dark"),
-    ("default_system_theme", None),  # leave Splunk's own choice alone
-    ("", None),
-    (None, None),
-    ("purple", None),
-])
-def test_theme_preference(value, expected):
-    assert core.theme_preference(value) == expected
-
-
-def test_model_carries_the_users_theme_preference():
+def test_model_has_no_theme_field():
+    """The pages read the preference from user-prefs themselves; the model must not carry it."""
     gateway = FakeGateway({})
     gateway.context["theme"] = "dark"
-    assert core.read_model(gateway)["theme"] == "dark"
-    assert model({})["theme"] is None
+    assert "theme" not in core.read_model(gateway)
+    assert "theme" not in model({})
 
 
 def test_model_reports_the_users_own_roles_and_sorts_roles():

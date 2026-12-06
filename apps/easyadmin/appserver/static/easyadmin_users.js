@@ -31,6 +31,10 @@ require([
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/users');
+    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
+    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
+        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
+        + '/user-prefs/data/user-prefs/general');
     // Joins user, field and item into one key. NUL cannot occur in any of them.
     var SEP = '\u0000';
     var FILTER_DELAY_MS = 250;
@@ -41,8 +45,9 @@ require([
     // ---------------------------------------------------------------- theme
     //
     // The page follows the user's theme preference. Classic dashboards do
-    // not pick it up on their own, so the page reloads with ?theme= when
-    // Splunk drew the other theme (matchSplunkTheme). The panel's palette
+    // not pick it up on their own, so the page reads the preference first
+    // (start) and reloads with ?theme= when Splunk drew the other theme
+    // (matchSplunkTheme), before any data is fetched. The panel's palette
     // then matches whatever Splunk drew, by measuring the background behind
     // it rather than depending on how a given Splunk version marks its dark
     // theme in the DOM.
@@ -79,7 +84,7 @@ require([
 
     // Classic dashboards take their theme from the dashboard itself or the
     // ?theme= URL parameter, not from the user's theme preference. When the
-    // preference (from the app's endpoint) is light or dark and Splunk drew
+    // preference (from user-prefs) is light or dark and Splunk drew
     // the other one, reload once with ?theme=<preference>. Returns true when
     // a reload is under way.
     //
@@ -103,7 +108,13 @@ require([
         data: null,            // last model from the server
         byName: newMap(),      // user name -> its row in data.users
         tabId: 'roles',
-        filter: '',            // applied filter text
+        filter: '',            // user filter text the grid shows
+        filterDraft: '',       // what the Filter users field holds
+        roleFilter: '',        // role filter text the grid shows (Roles tab only)
+        roleFilterDraft: '',   // what the Filter roles field holds
+        hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
+        hideEmptyColumns: false,  // Hide columns with no ticks
+        grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
         rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
         settingPending: newMap(), // user+field -> {value, previous}
         actionPending: newMap(),  // user+action -> true
@@ -113,6 +124,32 @@ require([
         message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
     var filterTimer = null;
+
+    // state.filter / state.roleFilter are what the grid shows; the drafts are
+    // what the fields hold. Only the timer (or a full render, which rebuilds
+    // the fields from the drafts) copies draft to shown, so a click during the
+    // pause acts on the grid the person can see and the fields never disagree
+    // with it after a redraw (pattern large-list-filter-debounce).
+    function flushFilters() {
+        if (filterTimer) {
+            window.clearTimeout(filterTimer);
+            filterTimer = null;
+        }
+        state.filter = state.filterDraft;
+        state.roleFilter = state.roleFilterDraft;
+    }
+
+    function filterSoon() {
+        if (filterTimer) { window.clearTimeout(filterTimer); }
+        filterTimer = window.setTimeout(function () {
+            filterTimer = null;
+            if (!state.data || (state.filter === state.filterDraft &&
+                    state.roleFilter === state.roleFilterDraft)) { return; }
+            state.filter = state.filterDraft;
+            state.roleFilter = state.roleFilterDraft;
+            renderBody();
+        }, FILTER_DELAY_MS);
+    }
 
     // A prototype-less object, so a user called "constructor" is just a key.
     function newMap() {
@@ -218,6 +255,33 @@ require([
         }
     }
 
+    // Reads the theme preference from the user's own user-prefs through Splunk
+    // Web's proxy (the model endpoint does not report it), and reloads in that
+    // theme *before* the model is fetched, so the data is loaded once, not once
+    // per theme. A preference
+    // that cannot be read is not an error: the page stays in the theme Splunk
+    // drew and loads its data.
+    function start() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: PREFS_ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false,
+            timeout: 5000
+        }).done(function (prefs) {
+            var entry = prefs && prefs.entry && prefs.entry[0];
+            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
+                return;  // reloading in the right theme; no data is loaded yet
+            }
+            load();
+        }).fail(function () {
+            load();
+        });
+    }
+
     function load() {
         state.busy = true;
         render();
@@ -228,9 +292,6 @@ require([
             data: { output_mode: 'json' },
             cache: false
         }).done(function (data) {
-            if (matchSplunkTheme(data.theme)) {
-                return;  // reloading in the right theme; nothing to render
-            }
             state.data = data;
             indexUsers(data);
             pruneSatisfied();
@@ -391,20 +452,31 @@ require([
         var canEdit = state.data.can_edit;
 
         var $filter = el('input', 'ea-filter')
-            .attr({ type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users' })
-            .val(state.filter);
+            .attr({
+                type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users',
+                title: 'Shows only the users whose name or full name contains the text'
+            })
+            .val(state.filterDraft);
         // A site can have hundreds of users: wait for a pause in typing, and
         // redraw only the grid, not the toolbar the person is typing in.
         $filter.on('input', function () {
-            var text = $(this).val();
-            if (filterTimer) { window.clearTimeout(filterTimer); }
-            filterTimer = window.setTimeout(function () {
-                filterTimer = null;
-                state.filter = text;
-                renderBody();
-            }, FILTER_DELAY_MS);
+            state.filterDraft = $(this).val();
+            filterSoon();
         });
         $bar.append($filter);
+        // Not class ea-filter: the tests (and the page) find "Filter users" by it.
+        if (state.tabId === 'roles') {
+            $bar.append(el('input', 'ea-role-filter')
+                .attr({
+                    type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
+                    title: 'Shows only the role columns whose name contains the text'
+                })
+                .val(state.roleFilterDraft)
+                .on('input', function () {
+                    state.roleFilterDraft = $(this).val();
+                    filterSoon();
+                }));
+        }
 
         var $actions = el('span', 'ea-actions');
         // Export reads only saved data and changes nothing, so a read-only
@@ -416,7 +488,7 @@ require([
         $actions.append(el('label', 'ea-export-inherit-label', 'Show inheritance in CSV')
             .attr('for', 'ea-export-inherit'));
         $actions.append(el('button', 'btn ea-export', 'Export CSV')
-            .attr({ type: 'button', title: 'Saved values of the users shown, as a CSV file' })
+            .attr({ type: 'button', title: 'Saved values of the users and roles shown, as a CSV file' })
             .on('click', exportCsv));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
@@ -468,16 +540,25 @@ require([
     }
 
     // The first column: the user's name, a "you" mark on the signed-in
-    // account, and for an account that cannot be edited here, why.
-    function userHeader(user) {
+    // account, and for an account that cannot be edited here, a tag with how it
+    // signs in. The reason is the tag's hover text (and read by screen readers).
+    function userHeader(user, withBox) {
         var $name = el('th', 'ea-role ea-user').attr('scope', 'row');
+        if (withBox) {
+            $name.append(el('input', 'ea-select-row').attr({
+                type: 'checkbox',
+                'aria-label': 'Tick or untick every role shown for ' + user.name,
+                title: 'Tick or untick every role shown for ' + user.name
+            }));
+        }
         $name.append(el('span', 'ea-user-name', user.name));
         if (user.name === state.data.user_name) {
             $name.append(el('span', 'ea-badge ea-you', 'you'));
         }
         if (!user.editable) {
-            $name.append(el('span', 'ea-badge ea-readonly', 'read-only'));
-            $name.append(el('div', 'ea-reason', user.reason));
+            $name.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', user.reason));
+            $name.append(el('span', 'ea-badge ea-signin', user.type).attr('title', user.reason));
+            $name.append(el('span', 'ea-sr-only', user.reason));
         }
         if (user.realname) {
             $name.attr('title', user.name + ' (' + user.realname + ')');
@@ -494,8 +575,10 @@ require([
     // box is disabled. Recomputed for one row whenever one of its boxes moves.
     function guardRow($tr, user) {
         var canEdit = state.data.can_edit && user.editable;
-        var ticked = $tr.find('input[type="checkbox"]:checked').length;
-        $tr.find('input[type="checkbox"]').each(function () {
+        // Cells only: the row's own tick-all box is not a role.
+        // Plus the roles held in columns Filter roles hides: they still count.
+        var ticked = $tr.find('td.ea-cell input:checked').length + outsideOf(user.name);
+        $tr.find('td.ea-cell input').each(function () {
             var last = this.checked && ticked === 1;
             $(this).prop('disabled', !canEdit || last);
             if (canEdit && last) {
@@ -506,8 +589,153 @@ require([
         });
     }
 
-    function renderRoles($wrap, users) {
-        var roles = state.data.roles;
+    // ------------------------------------------------ hide boxes (Roles tab)
+    //
+    // The users the user filter leaves and the roles the role filter leaves,
+    // then: "Hide rows with no ticks" keeps a user with a tick or an unsaved
+    // change among those roles, "Hide columns with no ticks" keeps a role held
+    // (or staged) for one of those users. The columns read the users before the
+    // rows were hidden, so a ticked cell keeps both its row and its column. A tick is a box shown
+    // ticked, saved or staged; a shaded, inherited cell is not one.
+
+    function cellTicked(userName, roleName) {
+        var cellKey = key(userName, 'roles', roleName);
+        return cellKey in state.rolePending || state.explicit[cellKey] === true;
+    }
+
+    function visibleRoles() {
+        var needle = state.roleFilter.toLowerCase();
+        if (!needle) { return state.data.roles; }
+        return $.grep(state.data.roles, function (role) {
+            return role.name.toLowerCase().indexOf(needle) !== -1;
+        });
+    }
+
+    // For each user, how many roles they hold (saved or staged) in columns that
+    // are not drawn because Filter roles removed them. The last-role guard adds
+    // these to the ticks it can see. A column the boxes hide has no tick for any
+    // user shown, so without a role filter this is empty. One pass over the
+    // saved and staged roles, not one per cell.
+    function heldOutside(roles) {
+        var outside = newMap();
+        if (!state.roleFilter) { return outside; }
+        var drawn = newMap();
+        var name;
+        $.each(roles, function (i, role) { drawn[role.name] = true; });
+        for (name in state.explicit) {
+            var parts = name.split(SEP);
+            if (!drawn[parts[2]] && state.rolePending[name] !== false) {
+                outside[parts[0]] = (outside[parts[0]] || 0) + 1;
+            }
+        }
+        for (name in state.rolePending) {
+            var pendingParts = name.split(SEP);
+            if (state.rolePending[name] === true && !drawn[pendingParts[2]] &&
+                    state.explicit[name] !== true) {
+                outside[pendingParts[0]] = (outside[pendingParts[0]] || 0) + 1;
+            }
+        }
+        return outside;
+    }
+
+    function shownGrid(named) {
+        var all = visibleRoles();
+        var users = named;
+        var roles = all;
+        if (state.hideEmptyRows) {
+            users = $.grep(named, function (user) {
+                var i;
+                for (i = 0; i < all.length; i += 1) {
+                    if (cellTicked(user.name, all[i].name)) { return true; }
+                }
+                return false;
+            });
+        }
+        if (state.hideEmptyColumns) {
+            roles = $.grep(all, function (role) {
+                var i;
+                for (i = 0; i < named.length; i += 1) {
+                    if (cellTicked(named[i].name, role.name)) { return true; }
+                }
+                return false;
+            });
+        }
+        return { users: users, roles: roles, namedRoles: all.length, outside: heldOutside(roles),
+            hidden: { rows: named.length - users.length, columns: all.length - roles.length } };
+    }
+
+    // Roles a user holds in columns that are not drawn.
+    function outsideOf(userName) {
+        return (state.grid && state.grid.outside[userName]) || 0;
+    }
+
+    function hiddenNote(grid) {
+        var parts = [];
+        if (grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
+        if (grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
+    }
+
+    function hideStamp() {
+        var on = [];
+        if (state.hideEmptyRows) { on.push('rows'); }
+        if (state.hideEmptyColumns) { on.push('columns'); }
+        return on.join(',');
+    }
+
+    function renderViewOptions() {
+        var $row = el('div', 'ea-view-options');
+        var options = [
+            { cls: 'ea-hide-empty-rows', prop: 'hideEmptyRows', label: 'Hide rows with no ticks',
+                title: 'Hides users with no tick in the roles shown. A user with an unsaved change stays.' },
+            { cls: 'ea-hide-empty-columns', prop: 'hideEmptyColumns', label: 'Hide columns with no ticks',
+                title: 'Hides roles that none of the users shown holds. A role with an unsaved change stays.' }
+        ];
+        $.each(options, function (i, option) {
+            var $input = el('input', option.cls).attr('type', 'checkbox')
+                .prop('checked', state[option.prop]).on('change', function () {
+                    state[option.prop] = this.checked;
+                    renderBody();
+                });
+            $row.append(el('label', 'ea-check').attr('title', option.title)
+                .append($input).append(el('span', null, option.label)));
+        });
+        $row.append(el('span', 'ea-hidden-note'));
+        return $row;
+    }
+
+    // Column names are drawn out of the flow at LABEL_ANGLE degrees, so they take no room
+    // in the header row: size the row for the longest one (its width times sin(angle), plus
+    // a line's height times cos(angle), the tick box below and some slack for a late web
+    // font). Every width is read before the one write, so a big grid is measured once.
+    var LABEL_ANGLE = 40;
+    var LABEL_MAX_WIDTH = 220;
+    // LABEL_BELOW must equal the CSS `bottom: 28px` of the name and of the slanted grid-line strip.
+    var LABEL_BELOW = 28;
+    // The name starts this far along the column's right-hand line (the CSS translate).
+    var LABEL_INSET = 4;
+    var LABEL_SLACK = 4;
+
+    function fitColumnHeads(table) {
+        var labels = table.tHead.querySelectorAll('.ea-column-label');
+        if (!labels.length) { return; }
+        var radians = LABEL_ANGLE * Math.PI / 180;
+        var widest = 0;
+        var tallest = 0;
+        var i;
+        for (i = 0; i < labels.length; i += 1) {
+            widest = Math.max(widest, labels[i].offsetWidth);
+            // A label holding an x is taller than a line of text.
+            tallest = Math.max(tallest, labels[i].offsetHeight);
+        }
+        // A grid in a hidden container measures 0: assume the longest allowed name.
+        if (!widest) { widest = LABEL_MAX_WIDTH; }
+        var line = tallest || 18;
+        table.tHead.rows[0].style.height = Math.ceil(
+            (widest + LABEL_INSET) * Math.sin(radians) + (line + 1) * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
+    }
+
+    function renderRoles($wrap, users, roles) {
         var $table = el('table', 'ea-table');
         var $head = el('tr');
         $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
@@ -516,6 +744,12 @@ require([
             $th.append(el('span', 'ea-column-label').append(el('span', 'ea-column-name', role.name)));
             var title = role.name;
             if (role.imported_roles.length) { title += ' inherits from: ' + role.imported_roles.join(', '); }
+            $th.append(el('input', 'ea-select-column').attr({
+                type: 'checkbox',
+                'data-col-index': String(i),
+                'aria-label': 'Tick or untick ' + role.name + ' for every user shown',
+                title: 'Tick or untick ' + role.name + ' for every user shown'
+            }));
             $head.append($th.attr('title', title));
         });
         $table.append(el('thead').append($head));
@@ -524,7 +758,7 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         $.each(users, function (j, user) {
-            var $tr = el('tr').append(userHeader(user));
+            var $tr = el('tr').append(userHeader(user, true));
             $.each(roles, function (i, role) {
                 var cellKey = key(user.name, 'roles', role.name);
                 var reason = user.inherited[role.name];
@@ -542,7 +776,97 @@ require([
             guardRow($tr, user);
             $body.append($tr);
         });
-        $wrap.append($table.append($body));
+        $table.append($body);
+        refreshSelectBoxes($table[0]);
+        $wrap.append($table);
+        fitColumnHeads($table[0]);
+    }
+
+    // ------------------------------------------------- tick boxes in headers
+    //
+    // The box in a role's column header ticks that role for every user shown;
+    // the box in a user's row header ticks every role shown for that user. They
+    // work on the drawn table (exactly the rows the filter leaves) and read the
+    // boxes' own state. Anything new that reads state.rolePending while drawing
+    // must also be brought up to date in lineChanged / refreshSelectBoxes
+    // (pattern large-list-filter-debounce: grep every reader first).
+
+    // Cells of a user this account may not edit are never ticked in bulk.
+    function cellEligible(input) {
+        var user = state.byName[input.getAttribute('data-user')];
+        return !!(state.data.can_edit && user && user.editable);
+    }
+
+    function setSelectBox(box, ticked, eligible) {
+        box.disabled = !eligible;
+        box.checked = eligible > 0 && ticked === eligible;
+        box.indeterminate = ticked > 0 && ticked < eligible;
+    }
+
+    function rowCells(tr) {
+        var inputs = [];
+        var i;
+        for (i = 1; i < tr.cells.length; i += 1) { inputs.push(tr.cells[i].firstChild); }
+        return inputs;
+    }
+
+    function columnCells(table, index) {
+        var rows = table.tBodies[0].rows;
+        var inputs = [];
+        var i;
+        for (i = 0; i < rows.length; i += 1) { inputs.push(rows[i].cells[index + 1].firstChild); }
+        return inputs;
+    }
+
+    function updateLineBox(box, inputs) {
+        var ticked = 0;
+        var eligible = 0;
+        var i;
+        for (i = 0; i < inputs.length; i += 1) {
+            if (cellEligible(inputs[i])) {
+                eligible += 1;
+                if (inputs[i].checked) { ticked += 1; }
+            }
+        }
+        setSelectBox(box, ticked, eligible);
+    }
+
+    // Every header box, in one pass over the cells.
+    function refreshSelectBoxes(table) {
+        var rows = table.tBodies[0].rows;
+        var heads = table.tHead.rows[0].cells;
+        var columns = heads.length - 1;
+        var ticked = [];
+        var eligible = [];
+        var i;
+        var j;
+        for (j = 0; j < columns; j += 1) { ticked.push(0); eligible.push(0); }
+        for (i = 0; i < rows.length; i += 1) {
+            var rowTicked = 0;
+            var rowEligible = 0;
+            for (j = 0; j < columns; j += 1) {
+                var input = rows[i].cells[j + 1].firstChild;
+                if (cellEligible(input)) {
+                    rowEligible += 1;
+                    eligible[j] += 1;
+                    if (input.checked) { rowTicked += 1; ticked[j] += 1; }
+                }
+            }
+            setSelectBox(rows[i].cells[0].querySelector('.ea-select-row'), rowTicked, rowEligible);
+        }
+        for (j = 0; j < columns; j += 1) {
+            setSelectBox(heads[j + 1].querySelector('.ea-select-column'), ticked[j], eligible[j]);
+        }
+    }
+
+    // After one cell moved: its row's box and its column's box.
+    function lineChanged(input) {
+        var td = input.parentNode;
+        var tr = td.parentNode;
+        var table = tr.parentNode.parentNode;
+        updateLineBox(tr.cells[0].querySelector('.ea-select-row'), rowCells(tr));
+        updateLineBox(table.tHead.rows[0].cells[td.cellIndex].querySelector('.ea-select-column'),
+            columnCells(table, td.cellIndex - 1));
     }
 
     function settingValue(user, field) {
@@ -554,7 +878,7 @@ require([
         var current = settingValue(user, 'defaultApp');
         var inherited = '(role default: ' + (user.defaultAppEffective || 'none') + ')';
         var $select = el('select', 'ea-setting-input').attr({
-            'data-user': user.name, 'data-field': 'defaultApp',
+            'data-user': user.name, 'data-field': 'defaultApp', 'data-label': 'Default app',
             'aria-label': user.name + ' / Default app'
         });
         $select.append(el('option', null, inherited).attr('value', ''));
@@ -573,11 +897,23 @@ require([
     function textInput(user, field, label, canEdit, placeholder) {
         var $input = el('input', 'ea-setting-input').attr({
             type: 'text', spellcheck: 'false',
-            'data-user': user.name, 'data-field': field,
+            'data-user': user.name, 'data-field': field, 'data-label': label,
             'aria-label': user.name + ' / ' + label
         }).val(settingValue(user, field)).prop('disabled', !canEdit);
         if (placeholder) { $input.attr('placeholder', placeholder); }
         return $input;
+    }
+
+    // The x beside a staged setting: discards that one change. Names go in with attr() only.
+    // Rendered disabled while a save runs.
+    function discardButton(user, field) {
+        return el('button', 'ea-discard-one', '\u00d7').prop('disabled', state.busy).attr({
+            type: 'button',
+            'data-user': user,
+            'data-field': field.name,
+            'aria-label': 'Discard the unsaved change to ' + field.label + ' for ' + user,
+            title: 'Discard this change'
+        });
     }
 
     function actionBox(user, action, label, canEdit) {
@@ -605,16 +941,21 @@ require([
         var $body = el('tbody');
         $.each(users, function (j, user) {
             var canEdit = state.data.can_edit && user.editable;
-            var $tr = el('tr').append(userHeader(user));
+            var $tr = el('tr').append(userHeader(user, false));
             $.each(state.data.fields, function (i, field) {
                 var $td = el('td', 'ea-cell ea-setting-cell');
+                var $row = el('div', 'ea-setting-row');
                 if (field.name === 'defaultApp') {
-                    $td.append(appSelect(user, canEdit));
+                    $row.append(appSelect(user, canEdit));
                 } else {
-                    $td.append(textInput(user, field.name, field.label, canEdit,
+                    $row.append(textInput(user, field.name, field.label, canEdit,
                         field.name === 'tz' ? 'e.g. Europe/London' : null));
                 }
-                if (key(user.name, field.name) in state.settingPending) { $td.addClass('ea-changed'); }
+                if (key(user.name, field.name) in state.settingPending) {
+                    $td.addClass('ea-changed');
+                    $row.append(discardButton(user.name, field));
+                }
+                $td.append($row);
                 $tr.append($td);
             });
             var $locked = el('td', 'ea-cell ea-setting-cell');
@@ -642,22 +983,43 @@ require([
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr('data-filter', state.filter);
-        updateExportButton();
+        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter });
+        state.grid = null;
         if (!state.data.users.length) {
+            updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
             return;
         }
         var users = visibleUsers();
         if (!users.length) {
             $wrap.append(el('p', 'ea-empty', 'No users match "' + state.filter + '".'));
+            updateExportButton();
             return;
         }
         if (state.tabId === 'roles') {
-            renderRoles($wrap, users);
+            var grid = shownGrid(users);
+            state.grid = grid;
+            $wrap.attr('data-hide', hideStamp());
+            $root.find('.ea-hidden-note').text(hiddenNote(grid));
+            if (!grid.namedRoles && state.roleFilter) {
+                $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
+            } else if (!grid.roles.length) {
+                // No role column left means no user has a tick either: name both boxes.
+                $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
+                    (state.hideEmptyRows ? '"Hide columns with no ticks" or "Hide rows with no ticks"'
+                        : '"Hide columns with no ticks"') + ' to see them.'));
+            } else if (!grid.users.length) {
+                $wrap.append(el('p', 'ea-empty',
+                    'No user shown has a tick. Untick "Hide rows with no ticks" to see them.'));
+            } else {
+                renderRoles($wrap, grid.users, grid.roles);
+            }
         } else {
+            $wrap.attr('data-hide', '');
             renderSettings($wrap, users);
         }
+        // After the grid: the export follows the grid just drawn.
+        updateExportButton();
     }
 
     // ---------------------------------------------------------------- CSV export
@@ -666,14 +1028,32 @@ require([
     // maps: the file is a record of what Splunk holds. Rows follow the user
     // filter. Nothing goes to the server.
 
+    // The Roles grid as last drawn: the file follows what the person sees, hide
+    // boxes included. Cell ticks do not redraw, so this is never newer than the screen.
+    function drawnGrid() {
+        return state.grid || shownGrid(visibleUsers());
+    }
+
+    function exportUsers() {
+        return state.tabId === 'roles' ? drawnGrid().users : visibleUsers();
+    }
+
     function exportIsEmpty() {
-        return !state.data.users.length || !visibleUsers().length;
+        if (!state.data.users.length || !visibleUsers().length) { return true; }
+        return state.tabId === 'roles' && (!drawnGrid().users.length || !drawnGrid().roles.length);
+    }
+
+    function isFiltered() {
+        if (state.filter) { return true; }
+        if (state.tabId === 'roles' && state.roleFilter) { return true; }
+        var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
+        return !!(hidden && (hidden.rows || hidden.columns));
     }
 
     // Called from renderBody, which the filter's input handler calls, so the
     // label follows the text as it is typed.
     function updateExportButton() {
-        $root.find('.ea-export').text(state.filter ? 'Export filtered CSV' : 'Export CSV')
+        $root.find('.ea-export').text(isFiltered() ? 'Export filtered CSV' : 'Export CSV')
             .prop('disabled', state.busy || exportIsEmpty());
     }
 
@@ -700,8 +1080,7 @@ require([
         }).join('');
     }
 
-    function roleRows(users) {
-        var roles = state.data.roles;
+    function roleRows(users, roles) {
         var rows = [['user'].concat($.map(roles, function (role) { return role.name; }))];
         $.each(users, function (i, user) {
             var row = [user.name];
@@ -756,15 +1135,19 @@ require([
     }
 
     // Unsaved changes that fall inside the file, which therefore does not show them.
-    function leftOutCount(users) {
+    function leftOutCount(users, roles) {
         var shown = newMap();
+        var shownRoles = newMap();
         var count = 0;
         var name;
         $.each(users, function (i, user) { shown[user.name] = true; });
+        $.each(roles || [], function (i, role) { shownRoles[role.name] = true; });
         var maps = state.tabId === 'roles' ? [state.rolePending] : [state.settingPending, state.actionPending];
         $.each(maps, function (i, map) {
             for (name in map) {
-                if (shown[name.split(SEP)[0]]) { count += 1; }
+                var parts = name.split(SEP);
+                // On the Roles tab a role column the boxes hid is not in the file either.
+                if (shown[parts[0]] && (!roles || shownRoles[parts[2]])) { count += 1; }
             }
         });
         return count;
@@ -772,8 +1155,10 @@ require([
 
     function exportCsv() {
         if (exportIsEmpty()) { return; }
-        var users = visibleUsers();
-        var rows = state.tabId === 'roles' ? roleRows(users) : settingRows(users);
+        var onRoles = state.tabId === 'roles';
+        var grid = onRoles ? drawnGrid() : null;
+        var users = exportUsers();
+        var rows = onRoles ? roleRows(users, grid.roles) : settingRows(users);
         var fileName = exportFileName();
         var blob = new Blob([csvText(rows)], { type: 'text/csv;charset=utf-8' });
         var url = URL.createObjectURL(blob);
@@ -790,7 +1175,16 @@ require([
         if (state.filter) {
             lines.push('Only the users matching "' + state.filter + '" were exported.');
         }
-        var left = leftOutCount(users);
+        if (grid && state.roleFilter) {
+            lines.push('Only the role columns matching "' + state.roleFilter + '" were exported.');
+        }
+        if (grid && grid.hidden.rows) {
+            lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
+        }
+        if (grid && grid.hidden.columns) {
+            lines.push(grid.hidden.columns + ' role column(s) with no ticks were left out.');
+        }
+        var left = leftOutCount(users, grid ? grid.roles : null);
         if (left) {
             lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
         }
@@ -802,16 +1196,23 @@ require([
         if (state.tabId === 'roles') {
             return 'A tick means the user holds the role directly. A shaded cell is already ' +
                 'effective through another of the user\'s roles (hover for the reason). ' +
-                'An outlined cell is an unsaved change. A user Splunk does not report as a ' +
-                'native Splunk user is read-only, with the reason shown.';
+                'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
+                'or unticks every cell shown in it, but a user always keeps at least one role. ' +
+                'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
+                'change on a role it hides is kept and still counted in Save. ' +
+                'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
+                'an unsaved change stays. ' +
+                'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
         return 'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
+            'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
     }
 
     function render() {
+        flushFilters();
         applyTheme();
         $root.empty();
         if (!state.data) {
@@ -830,6 +1231,7 @@ require([
         }
         $root.append(renderTabs());
         $root.append(renderToolbar());
+        if (state.tabId === 'roles') { $root.append(renderViewOptions()); }
         $root.append(renderMessage());
         $root.append(el('p', 'ea-legend', legend()));
         $root.append(el('div', 'ea-table-wrap'));
@@ -843,18 +1245,98 @@ require([
     }
 
     // One delegated handler for every checkbox in the grid, rather than one per cell.
-    $root.on('change', '.ea-cell input[data-item]', function () {
-        var userName = this.getAttribute('data-user');
-        var cellKey = key(userName, 'roles', this.getAttribute('data-item'));
+    // Stages what one cell now shows. No tab-count refresh in here: a bulk tick
+    // stages hundreds of cells and the tabs are rebuilt once afterwards.
+    function stageCell(input) {
+        var cellKey = key(input.getAttribute('data-user'), 'roles', input.getAttribute('data-item'));
         var explicit = state.explicit[cellKey] === true;
-        if (this.checked === explicit) {
+        if (input.checked === explicit) {
             delete state.rolePending[cellKey];   // flipped back: no longer a change
         } else {
-            state.rolePending[cellKey] = this.checked;
+            state.rolePending[cellKey] = input.checked;
         }
-        $(this).closest('td').toggleClass('ea-changed', cellKey in state.rolePending);
-        guardRow($(this).closest('tr'), state.byName[userName]);
+        $(input).closest('td').toggleClass('ea-changed', cellKey in state.rolePending);
+    }
+
+    $root.on('change', '.ea-cell input[data-item]', function () {
+        stageCell(this);
+        guardRow($(this).closest('tr'), state.byName[this.getAttribute('data-user')]);
+        lineChanged(this);
         refreshTabCounts();
+    });
+
+    function unticked(input) { return !input.checked; }
+
+    // Unticking a whole row keeps one role, as a user must hold one: the first
+    // role (in column order) the user held when the page loaded, else the first
+    // still ticked. Returns the input kept.
+    function roleToKeep(inputs) {
+        var kept = null;
+        $.each(inputs, function (i, input) {
+            if (input.checked && state.explicit[key(input.getAttribute('data-user'), 'roles',
+                    input.getAttribute('data-item'))] === true) {
+                kept = input;
+                return false;
+            }
+            return true;
+        });
+        return kept || $.grep(inputs, function (input) { return input.checked; })[0] || null;
+    }
+
+    // The header boxes: tick every cell they cover, or untick them when they are
+    // all ticked already. Each cell goes through stageCell, so one flipped back
+    // to its saved state stops being a change; each affected row is guarded again.
+    $root.on('change', '.ea-select-column, .ea-select-row', function () {
+        var table = $(this).closest('table')[0];
+        var isRow = $(this).hasClass('ea-select-row');
+        var inputs = isRow ? rowCells($(this).closest('tr')[0])
+            : columnCells(table, parseInt(this.getAttribute('data-col-index'), 10));
+        var cells = $.grep(inputs, cellEligible);
+        var tick = !!$.grep(cells, unticked).length;
+        var lines = [];
+        var skipped = 0;
+        var lastRole = '';
+        var keepName = '';
+
+        var outsideRole = isRow && !tick && cells.length &&
+            outsideOf(cells[0].getAttribute('data-user')) > 0;
+        if (isRow && !tick && cells.length && !outsideRole) {
+            var keep = roleToKeep(cells);
+            keepName = keep ? keep.getAttribute('data-item') : '';
+            cells = $.grep(cells, function (input) { return input !== keep; });
+            if (keep) {
+                lines.push(keep.getAttribute('data-user') + ' keeps ' + keepName +
+                    ': a user must keep at least one role.');
+            }
+        }
+        $.each(cells, function (i, input) {
+            if (input.checked === tick) { return; }
+            if (!tick && !isRow && outsideOf(input.getAttribute('data-user')) === 0 &&
+                    $(input).closest('tr').find('td.ea-cell input:checked').length === 1) {
+                skipped += 1;   // the user's last role: it stays
+                lastRole = input.getAttribute('data-item');
+                return;
+            }
+            input.checked = tick;
+            stageCell(input);
+        });
+        if (skipped) {
+            lines.push(skipped + ' user(s) kept ' + lastRole + ': a user must keep at least one role.');
+        }
+        var $rows = isRow ? $(this).closest('tr') : $(table).find('tbody tr');
+        $rows.each(function () {
+            var name = $(this).find('td.ea-cell input').first().attr('data-user');
+            guardRow($(this), state.byName[name]);
+        });
+        refreshSelectBoxes(table);
+        refreshTabCounts();
+        // Only the message box is replaced: a full render would redraw a grid
+        // of thousands of rows. A bulk tick that kept nothing also clears the
+        // last "kept" note, which no longer describes the grid.
+        if (lines.length || (state.message && state.message.kind === 'info')) {
+            state.message = lines.length ? { kind: 'info', lines: lines } : null;
+            $root.find('.ea-messages').replaceWith(renderMessage());
+        }
     });
 
     // And one for every settings field. "change" fires once editing is done,
@@ -870,8 +1352,38 @@ require([
         } else {
             state.settingPending[cellKey] = { value: value, previous: loaded };
         }
-        $(this).closest('td').toggleClass('ea-changed', cellKey in state.settingPending);
+        var $cell = $(this).closest('td');
+        $cell.toggleClass('ea-changed', cellKey in state.settingPending);
+        // Add the x only if there is none: a recreated button would swallow the click that
+        // caused this blur (change fires on mousedown, click on mouseup).
+        var $row = $cell.find('.ea-setting-row');
+        var $button = $row.find('.ea-discard-one');
+        if (cellKey in state.settingPending) {
+            if (!$button.length) {
+                $row.append(discardButton(userName, { name: field, label: this.getAttribute('data-label') }));
+            }
+        } else {
+            $button.remove();
+        }
         refreshTabCounts();
+    });
+
+    // The x beside a staged setting. Updated in place, not with render(), so the grid keeps its
+    // scroll position; focus goes back to the field. A null loaded value (no default app set)
+    // becomes '' so the select falls back to its "(role default: ...)" option.
+    $root.on('click', '.ea-setting-cell .ea-discard-one', function () {
+        if (state.busy) { return; }
+        var userName = this.getAttribute('data-user');
+        var field = this.getAttribute('data-field');
+        var $cell = $(this).closest('td');
+        var $input = $cell.find('.ea-setting-input');
+        var loaded = loadedSetting(userName, field);
+        delete state.settingPending[key(userName, field)];
+        $input.val(loaded === null || loaded === undefined ? '' : loaded);
+        $cell.removeClass('ea-changed');
+        $(this).remove();
+        refreshTabCounts();
+        $input.trigger('focus');
     });
 
     $root.on('change', 'input.ea-action', function () {
@@ -893,5 +1405,5 @@ require([
         return undefined;
     });
 
-    load();
+    start();
 });

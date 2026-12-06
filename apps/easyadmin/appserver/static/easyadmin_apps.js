@@ -28,6 +28,10 @@ require([
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/apps');
+    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
+    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
+        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
+        + '/user-prefs/data/user-prefs/general');
     var CONF_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/conf');
     // A long list of <details> is slow to draw; past this the view asks for a filter.
     var MAX_STANZAS = 300;
@@ -38,8 +42,9 @@ require([
     // ---------------------------------------------------------------- theme
     //
     // Same approach as the role management page (playbook follow-user-theme):
-    // reload once with ?theme=<preference> when Splunk drew the other theme,
-    // then style the panel from the background Splunk actually drew.
+    // read the preference first (start), reload once with ?theme=<preference>
+    // when Splunk drew the other theme, before any data is fetched, then style
+    // the panel from the background Splunk actually drew.
 
     function luminance(css) {
         var parts = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/.exec(css || '');
@@ -165,7 +170,13 @@ require([
         typeLabels: newMap(),  // type id -> label
         apps: newMap(),        // app name -> app
         pending: newMap(),     // object key -> {moveTo, copyTo, acl, del, settings: {name: {value, previous}}}
+        // Staged clones: new object key -> {key, type, ns, app, name, source, sourceName}. Apart from
+        // pending: one object can have several (name_clone1, name_clone2), and pending holds one entry per object.
+        clones: newMap(),
         newApps: newMap(),     // app name -> {name, label, visible, description, author, version, cloneOf}
+        // Staged changes to an existing app's own permissions: app name -> {sharing, read, write}.
+        // Apart from pending, which is keyed by object. The owner is not staged: the server keeps the app's own.
+        appAcls: newMap(),
         restartNotice: false,  // splunkd asked for a restart after an Apply
         selected: newMap(),    // object key -> true
         details: newMap(),     // object key -> settings from the server, or 'loading' / {error}
@@ -199,7 +210,7 @@ require([
         showBuiltin: false,
         // Not remembered between page loads, like showBuiltin (owner's decision).
         hideEmpty: true,       // hide apps that list no object, with or without a filter applied
-        panel: null,          // {mode: 'object', key}, {mode: 'bulk'} or {mode: 'newapp', cloneOf, draft}
+        panel: null,          // {mode: 'object', key}, {mode: 'bulk'}, {mode: 'appperms', app} or {mode: 'newapp', cloneOf, draft}
         busy: false,
         message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
         dragKeys: null
@@ -305,6 +316,29 @@ require([
         }
     }
 
+    // An app's own permissions: what splunkd reports now, and what is staged.
+    function currentAppAcl(app) {
+        return { sharing: app.sharing, read: app.read.slice(), write: app.write.slice() };
+    }
+
+    function sameAppAcl(a, b) {
+        return a.sharing === b.sharing && sameList(a.read, b.read) && sameList(a.write, b.write);
+    }
+
+    // The app's permissions as they will be once the staged change applies.
+    function appAclOf(app) {
+        return state.appAcls[app.name] || currentAppAcl(app);
+    }
+
+    // Stage an app's permissions, dropping the entry when it matches what the app has now.
+    function setAppAcl(app, acl) {
+        if (sameAppAcl(acl, currentAppAcl(app))) {
+            delete state.appAcls[app.name];
+        } else {
+            state.appAcls[app.name] = { sharing: acl.sharing, read: acl.read.slice(), write: acl.write.slice() };
+        }
+    }
+
     // An app as people see it: its label, with the directory name when different.
     // In quotes, so a name reads as a name inside a message.
     function appText(name) {
@@ -326,7 +360,74 @@ require([
     // False when ``app`` already holds an object of this type and name, so
     // a move or copy there would be refused at Apply.
     function clashFree(obj, app) {
-        return app === obj.app || !state.byKey[[obj.type, obj.ns, app, obj.name].join('\u0000')];
+        if (app === obj.app) { return true; }
+        var key = [obj.type, obj.ns, app, obj.name].join('\u0000');
+        return !state.byKey[key] && !state.clones[key];
+    }
+
+    // ------------------------------------------------------------- clones
+    //
+    // "Clone in this app": a second object of the same type in the same app, named
+    // <name>_clone1 (then 2, 3...), staged at once with nothing asked. Apply
+    // makes it with the original's settings, owner, sharing and roles.
+
+    // The lowest <name>_cloneK not taken. Taken means an object of this type in
+    // this app in any namespace (a private one in another user's namespace
+    // counts, as the page may not see it elsewhere), a staged clone there, or a
+    // staged copy or move of an object of this type into the app. A macro's
+    // trailing (N) is its argument count and must stay last: splunkd refuses
+    // m_clone1 for m(1) as it does not match the count, and accepts m_clone1(1).
+    function cloneName(obj) {
+        var base = obj.name;
+        var suffix = '';
+        var counted = obj.type === 'macro' ? /^(.+?)(\(\d+\))$/.exec(obj.name) : null;
+        if (counted) {
+            base = counted[1];
+            suffix = counted[2];
+        }
+        var taken = newMap();
+        $.each(state.data.objects, function (i, other) {
+            if (other.type === obj.type && other.app === obj.app) { taken[other.name] = true; }
+        });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (clone.type === obj.type && clone.app === obj.app) { taken[clone.name] = true; }
+        });
+        $.each(keys(state.pending), function (i, key) {
+            var pending = state.pending[key];
+            var other = state.byKey[key];
+            if (other && other.type === obj.type && (pending.copyTo === obj.app || pending.moveTo === obj.app)) {
+                taken[other.name] = true;
+            }
+        });
+        var count = 1;
+        while (taken[base + '_clone' + count + suffix]) { count += 1; }
+        return base + '_clone' + count + suffix;
+    }
+
+    function cloneBlocked(obj) {
+        var pending = state.pending[obj.key];
+        return !obj.copyable || !!(pending && pending.del);
+    }
+
+    // Stage a clone of ``obj``; false (and a message) when it is refused.
+    function stageClone(obj) {
+        if (cloneBlocked(obj)) {
+            state.message = { kind: 'info', lines: [quoted(obj.name) + ' cannot be cloned here.'] };
+            return false;
+        }
+        if (size(state.pending) + size(state.clones) >= MAX_CHANGES) {
+            state.message = { kind: 'error', lines: ['At most ' + MAX_CHANGES + ' objects can be changed at once. ' +
+                'Apply or discard some first.'] };
+            return false;
+        }
+        var name = cloneName(obj);
+        var key = [obj.type, obj.ns, obj.app, name].join('\u0000');
+        state.clones[key] = { key: key, type: obj.type, ns: obj.ns, app: obj.app, name: name,
+            source: obj.key, sourceName: obj.name };
+        state.message = { kind: 'info', lines: ['Staged a clone of ' + quoted(obj.name) + ' as ' + quoted(name) +
+            ' in ' + appText(obj.app) + '. Apply to create it.'] };
+        return true;
     }
 
     // The panel's version: says why and re-renders when there is a clash.
@@ -599,7 +700,16 @@ require([
         var parts = [];
         if (size(state.newApps)) { parts.push(plural(size(state.newApps), 'app')); }
         if (size(state.pending)) { parts.push(plural(size(state.pending), 'object')); }
+        if (size(state.clones)) { parts.push(plural(size(state.clones), 'clone')); }
+        if (size(state.appAcls)) { parts.push('the permissions of ' + plural(size(state.appAcls), 'app')); }
         return parts.join(' and ');
+    }
+
+    function collectAppAcls() {
+        return $.map(keys(state.appAcls), function (name) {
+            var acl = state.appAcls[name];
+            return { app: name, sharing: acl.sharing, read: acl.read, write: acl.write };
+        });
     }
 
     function collectNewApps() {
@@ -637,13 +747,20 @@ require([
             }
             changes.push(change);
         });
+        // A clone is its own entry, named for the original; the server makes it first.
+        $.each(keys(state.clones), function (i, cloneKey) {
+            var clone = state.clones[cloneKey];
+            if (!state.byKey[clone.source]) { return; }
+            changes.push({ type: clone.type, ns: clone.ns, app: clone.app, name: clone.sourceName,
+                clone_as: clone.name });
+        });
         return changes;
     }
 
     // The body Apply sends. Measured and sent from this one function, so the
     // size the page checks at staging is the size the server counts.
     function requestBody() {
-        return JSON.stringify({ apps: collectNewApps(), changes: collectChanges() });
+        return JSON.stringify({ apps: collectNewApps(), changes: collectChanges(), app_acls: collectAppAcls() });
     }
 
     function requestBytes() {
@@ -685,6 +802,10 @@ require([
         });
         var newApps = newMap();
         $.each(keys(state.newApps), function (i, name) { newApps[name] = state.newApps[name]; });
+        var clones = newMap();
+        $.each(keys(state.clones), function (i, key) { clones[key] = state.clones[key]; });
+        var appAcls = newMap();
+        $.each(keys(state.appAcls), function (i, name) { appAcls[name] = state.appAcls[name]; });
         state.capRefusal = null;
         action();
         var limit = requestLimit();
@@ -692,6 +813,8 @@ require([
         if (bytes <= limit) { return true; }
         state.pending = pending;
         state.newApps = newApps;
+        state.clones = clones;
+        state.appAcls = appAcls;
         syncApps();
         var text = 'Not staged: this would make the staged changes ' + sizeText(bytes, limit) +
             ', and one Apply can send at most ' + limitText(limit) + '. Apply what is staged first, then ' +
@@ -715,6 +838,33 @@ require([
         syncApps();
     }
 
+    // Reads the theme preference from the user's own user-prefs through Splunk
+    // Web's proxy (the model endpoint does not report it), and reloads in that
+    // theme *before* the model is fetched, so the data is loaded once, not once
+    // per theme. A preference
+    // that cannot be read is not an error: the page stays in the theme Splunk
+    // drew and loads its data.
+    function start() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: PREFS_ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false,
+            timeout: 5000
+        }).done(function (prefs) {
+            var entry = prefs && prefs.entry && prefs.entry[0];
+            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
+                return;  // reloading in the right theme; no data is loaded yet
+            }
+            load();
+        }).fail(function () {
+            load();
+        });
+    }
+
     function load() {
         state.busy = true;
         state.busyText = state.data ? 'Reloading apps and knowledge objects...' : null;
@@ -726,9 +876,6 @@ require([
             data: { output_mode: 'json' },
             cache: false
         }).done(function (data) {
-            if (matchSplunkTheme(data.theme)) {
-                return;  // reloading in the right theme; nothing to render
-            }
             state.data = data;
             index(data);
             if (!state.types) { state.types = commonTypes(); }
@@ -772,16 +919,53 @@ require([
                         acl: pending.acl, del: pending.del });
                 }
             });
+            // A staged clone whose original has gone, or whose name now exists
+            // (an earlier Apply made it, or someone else did), would be refused.
+            var droppedClones = 0;
+            $.each(keys(state.clones), function (i, cloneKey) {
+                if (!state.byKey[state.clones[cloneKey].source] || state.byKey[cloneKey]) {
+                    delete state.clones[cloneKey];
+                    droppedClones += 1;
+                }
+            });
+            // Staged app permissions for an app that is gone, or that the
+            // account can no longer change, cannot be applied; the rest are
+            // set again so one that now matches the app is dropped.
+            var droppedAcls = 0;
+            $.each(keys(state.appAcls), function (i, name) {
+                var staged = state.appAcls[name];
+                var app = state.apps[name];
+                delete state.appAcls[name];
+                if (!app || !app.can_change_perms) {
+                    droppedAcls += 1;
+                } else {
+                    setAppAcl(app, staged);
+                }
+            });
             $.each(keys(state.selected), function (i, objKey) {
                 if (!state.byKey[objKey]) { delete state.selected[objKey]; }
             });
             if (state.panel && state.panel.mode === 'object' && !state.byKey[state.panel.key]) {
                 state.panel = null;
             }
-            if (dropped) {
+            if (state.panel && state.panel.mode === 'appperms' &&
+                    !(state.apps[state.panel.app] && state.apps[state.panel.app].can_change_perms)) {
+                state.panel = null;
+            }
+            if (dropped || droppedClones || droppedAcls) {
                 var lines = state.message ? state.message.lines.slice() : [];
-                lines.push(plural(dropped, 'staged change was', 'staged changes were') +
-                    ' dropped because the object no longer exists where it was.');
+                if (dropped) {
+                    lines.push(plural(dropped, 'staged change was', 'staged changes were') +
+                        ' dropped because the object no longer exists where it was.');
+                }
+                if (droppedClones) {
+                    lines.push(plural(droppedClones, 'staged clone was', 'staged clones were') +
+                        ' dropped because the original is gone or an object of that name now exists.');
+                }
+                if (droppedAcls) {
+                    lines.push(plural(droppedAcls, 'staged app permission change was', 'staged app permission changes were') +
+                        ' dropped because the app is gone or your account can no longer change its permissions.');
+                }
                 state.message = { kind: state.message ? state.message.kind : 'info', lines: lines };
             }
         }).fail(function (xhr) {
@@ -813,13 +997,16 @@ require([
     function apply() {
         var changes = collectChanges();
         var newApps = collectNewApps();
-        if (!changes.length && !newApps.length) { return; }
+        var appAcls = collectAppAcls();
+        if (!changes.length && !newApps.length && !appAcls.length) { return; }
         var moves = 0;
         var copies = 0;
         var acls = 0;
         var edits = 0;
         var deletes = 0;
+        var clones = 0;
         $.each(changes, function (i, change) {
+            if (change.clone_as) { clones += 1; }
             if (change['delete']) { deletes += 1; }
             if (change.settings) { edits += 1; }
             if (change.move_to) { moves += 1; }
@@ -828,21 +1015,30 @@ require([
         });
         var parts = [];
         if (newApps.length) { parts.push('create ' + plural(newApps.length, 'app')); }
+        if (clones) { parts.push('clone ' + plural(clones, 'object')); }
         if (moves) { parts.push('move ' + plural(moves, 'object')); }
         if (copies) { parts.push('copy ' + plural(copies, 'object') + ' into another app'); }
         if (edits) { parts.push('change settings of ' + plural(edits, 'object')); }
         if (acls) { parts.push('change the permissions of ' + plural(acls, 'object')); }
         if (deletes) { parts.push('delete ' + plural(deletes, 'object')); }
+        if (appAcls.length) {
+            parts.push('change the permissions of ' + plural(appAcls.length, 'app') + ': ' +
+                $.map(appAcls, function (acl) { return appText(acl.app); }).join(', '));
+        }
         var prompt = 'Apply changes to ' + stagedText() + ': ' + parts.join(', ') + '?';
         if (deletes) {
             prompt += '\n\nDeleting cannot be undone.';
         }
+        // Removing every read role hides the app from everyone, so each one is named.
+        $.each(appAcls, function (i, acl) {
+            if (!acl.read.length) { prompt += '\n\nNo role will have read access to ' + appText(acl.app) + '.'; }
+        });
         if (!window.confirm(prompt)) {
             return;
         }
 
         state.busy = true;
-        state.busyText = 'Applying ' + plural(changes.length + newApps.length, 'change') + '...';
+        state.busyText = 'Applying ' + plural(changes.length + newApps.length + appAcls.length, 'change') + '...';
         state.message = null;
         render();
         $.ajax({
@@ -861,6 +1057,7 @@ require([
             var appLines = [];
             var copiesInstead = 0;
             var aclOnOriginal = [];
+            var aclLines = [];
             // An app that was created is a real app now; one that was not
             // stays staged, with its copies, so Apply can try again.
             $.each(body.apps || [], function (i, result) {
@@ -872,12 +1069,24 @@ require([
                 }
             });
             syncApps();
+            // An app's permission change that was written is no longer staged;
+            // one splunkd refused stays, to retry or to undo.
+            $.each(body.app_acls || [], function (i, result) {
+                if (result.status === 'error') {
+                    failures.push(result.message);
+                } else {
+                    aclLines.push(result.message);
+                    delete state.appAcls[result.app];
+                }
+            });
             if (body.restart_required) { state.restartNotice = true; }
             $.each(body.results || [], function (i, result) {
                 var obj = state.byKey[result.key];
                 var pending = state.pending[result.key];
                 if (result.status !== 'error') {
+                    // A clone's key is the new object's, so one of these is a staged clone.
                     delete state.pending[result.key];
+                    delete state.clones[result.key];
                     delete state.selected[result.key];
                     return;
                 }
@@ -933,9 +1142,13 @@ require([
                     function (r) { return r.message; });
                 var heading = appLines.length ?
                     plural(appLines.length, 'app') + ' created' + (done.length ? ', and changes applied to ' +
-                        plural(done.length, 'object') : '') + ':' :
-                    'Applied changes to ' + plural(done.length, 'object') + ':';
-                state.message = { kind: 'success', lines: [heading].concat(appLines).concat(done.slice(0, 10))
+                        plural(done.length, 'object') : '') + (aclLines.length ? ', and the permissions of ' +
+                        plural(aclLines.length, 'app') + ' changed' : '') + ':' :
+                    done.length || !aclLines.length ? 'Applied changes to ' + plural(done.length, 'object') +
+                        (aclLines.length ? ' and to the permissions of ' + plural(aclLines.length, 'app') : '') + ':' :
+                        'Changed the permissions of ' + plural(aclLines.length, 'app') + ':';
+                state.message = { kind: 'success', lines: [heading].concat(appLines).concat(aclLines)
+                    .concat(done.slice(0, 10))
                     .concat(done.length > 10 ? ['...and ' + (done.length - 10) + ' more.'] : []) };
             }
             load();
@@ -989,10 +1202,16 @@ require([
                 (map[pending.copyTo] = map[pending.copyTo] || []).push({ ghostOf: obj });
             }
         });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (matches({ type: clone.type, name: clone.name })) {
+                (map[clone.app] = map[clone.app] || []).push({ clone: clone });
+            }
+        });
         return map;
     }
 
-    // App name -> {copy, move, out, del}: the staged changes the filters keep out
+    // App name -> {copy, move, out, del, clone}: the staged changes the filters keep out
     // of its list. A copy and a move are counted where the object is going, a
     // move away and a deletion where it is (a move is in both boxes). A clone
     // copies every type whatever the Types menu and name filter show, so the box
@@ -1001,7 +1220,7 @@ require([
     function hiddenStagedByApp() {
         var map = newMap();
         function count(app, kind) {
-            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0 };
+            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0, clone: 0 };
             entry[kind] += 1;
         }
         $.each(state.data.objects, function (i, obj) {
@@ -1010,6 +1229,10 @@ require([
             if (pending.copyTo) { count(pending.copyTo, 'copy'); }
             if (pending.moveTo) { count(pending.moveTo, 'move'); count(obj.app, 'out'); }
             if (pending.del) { count(obj.app, 'del'); }
+        });
+        $.each(keys(state.clones), function (i, key) {
+            var clone = state.clones[key];
+            if (!matches({ type: clone.type, name: clone.name })) { count(clone.app, 'clone'); }
         });
         return map;
     }
@@ -1021,7 +1244,8 @@ require([
         if (entry.move) { parts.push(plural(entry.move, 'staged move')); }
         if (entry.out) { parts.push(plural(entry.out, 'staged move away', 'staged moves away')); }
         if (entry.del) { parts.push(plural(entry.del, 'staged deletion')); }
-        var total = entry.copy + entry.move + entry.out + entry.del;
+        if (entry.clone) { parts.push(plural(entry.clone, 'staged clone')); }
+        var total = entry.copy + entry.move + entry.out + entry.del + entry.clone;
         var head = parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0];
         return head + (total === 1 ? ' is' : ' are') + ' hidden by the filters.';
     }
@@ -1045,9 +1269,10 @@ require([
         var builtin = [];
         var shown = $.grep(appList(), function (app) {
             if (app.pending) { return true; }   // staged: always on show, whatever the filters say
+            if (state.appAcls[app.name]) { return true; }   // likewise its staged permissions
             if (hidden && hidden[app.name]) { return true; }
             if (byApp[app.name] && $.grep(byApp[app.name], function (item) {
-                return state.pending[(item.ghostOf || item).key];
+                return item.clone || state.pending[(item.ghostOf || item).key];
             }).length) {
                 return true;
             }
@@ -1110,6 +1335,11 @@ require([
     // The fields hold the drafts; state.filter and state.appFilter are what the
     // grid shows, so a click in the pause acts on the list the person can see.
     var FILTER_DELAY_MS = 250;
+    // From this many rows on, the boxes off screen are not laid out (see the
+    // ``ea-grid-large`` rule in the stylesheet). Below it layout is cheap, and
+    // a skipped box has no drawn text, which page capture and tests that read
+    // drawn text see as empty.
+    var LARGE_GRID_ROWS = 3000;
     var filterTimer = null;
 
     // Let a full render show the fields' text, and leave no timer to redraw
@@ -1151,8 +1381,14 @@ require([
     // starts and never added inside dragstart, because a browser may end the
     // drag when the page changes there. They are outside $body, so a render
     // does not remove them. There are two, each with its own list that opens
-    // on hover: apps the "Hide apps with no matching objects" switch hid, and
-    // Splunk's built-in apps while "Show Splunk's built-in apps" is unticked.
+    // on hover (one at a time, as they share the space above the row): apps
+    // the "Hide apps with no matching objects" switch hid, and Splunk's
+    // built-in apps while "Show Splunk's built-in apps" is unticked. A list is
+    // a wide panel of columns. When it is still taller than the window allows,
+    // strips at its top and bottom scroll it while the dragged objects are held
+    // over them: the wheel and a browser's autoscroll are unreliable mid-drag
+    // and nothing on screen says there is more. The strips are created here,
+    // once, and only shown or hidden afterwards.
     var $hiddenDrop = el('div', 'ea-hidden-drop').attr('aria-hidden', 'true');   // pointer aid; the panel lists every app for the keyboard
     var hiddenAreas = {
         empty: makeHiddenArea('empty', 'Hidden apps', 'Hold here, then drop on a hidden app.'),
@@ -1164,16 +1400,62 @@ require([
     var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
     var lastAlert = '';
 
+    var HIDDEN_SCROLL_STEP = 14;       // px per tick while held over a strip
+    var HIDDEN_SCROLL_EVERY = 16;      // ms between ticks. A timer, not dragover: how often that fires while the pointer is still differs by browser
+    var hiddenScrollTimer = null;      // the one running timer; two can never run at once
+    var hiddenScrollStrip = null;      // the strip being held
+
     function makeHiddenArea(kind, title, hint) {
         var area = {
             $box: el('div', 'ea-hidden-area').attr('data-kind', kind),
             $title: el('p', 'ea-hidden-title'),
-            $list: el('ul', 'ea-hidden-list')
+            $list: el('ul', 'ea-hidden-list'),
+            $up: el('div', 'ea-hidden-scroll').attr('data-dir', 'up'),
+            $down: el('div', 'ea-hidden-scroll').attr('data-dir', 'down')
         };
-        area.$box.append(area.$title, el('p', 'ea-muted ea-hidden-hint', hint), area.$list);
+        var $pop = el('div', 'ea-hidden-pop').append(area.$up, area.$list, area.$down);
+        area.$box.append(area.$title, el('p', 'ea-muted ea-hidden-hint', hint), $pop);
+        area.$list.on('scroll', function () { updateHiddenScroll(area); });
         area.title = title;
         $hiddenDrop.append(area.$box);
         return area;
+    }
+
+    // Show each strip only while there is more list in its direction. The count
+    // is of the apps not fully in view that way.
+    function updateHiddenScroll(area) {
+        var list = area.$list[0];
+        var overflow = list.scrollHeight > list.clientHeight + 1;
+        var above = overflow && list.scrollTop > 0;
+        var below = overflow && list.scrollTop + list.clientHeight < list.scrollHeight - 1;
+        var hiddenAbove = 0, hiddenBelow = 0;
+        if (above || below) {
+            var top = list.scrollTop, bottom = top + list.clientHeight;
+            area.$list.children().each(function () {
+                if (this.offsetTop < top - 1) { hiddenAbove++; }
+                if (this.offsetTop + this.offsetHeight > bottom + 1) { hiddenBelow++; }
+            });
+        }
+        area.$up.toggleClass('ea-scroll-more', above)
+            .text('\u25B2 ' + (hiddenAbove ? plural(hiddenAbove, 'more app') : 'More apps'));
+        area.$down.toggleClass('ea-scroll-more', below)
+            .text('\u25BC ' + (hiddenBelow ? plural(hiddenBelow, 'more app') : 'More apps'));
+        if (hiddenScrollStrip && !(hiddenScrollStrip.hasClass('ea-scroll-more'))) { stopHiddenScroll(); }
+    }
+
+    function stopHiddenScroll() {
+        if (hiddenScrollTimer !== null) { clearInterval(hiddenScrollTimer); hiddenScrollTimer = null; }
+        if (hiddenScrollStrip) { hiddenScrollStrip.removeClass('ea-scrolling'); hiddenScrollStrip = null; }
+    }
+
+    function startHiddenScroll($strip, area) {
+        stopHiddenScroll();
+        hiddenScrollStrip = $strip.addClass('ea-scrolling');
+        var sign = $strip.attr('data-dir') === 'up' ? -1 : 1;
+        hiddenScrollTimer = setInterval(function () {
+            area.$list[0].scrollTop += sign * HIDDEN_SCROLL_STEP;
+            updateHiddenScroll(area);   // also stops the timer at the end
+        }, HIDDEN_SCROLL_EVERY);
     }
 
     function showHiddenDrop() {
@@ -1183,6 +1465,7 @@ require([
             var targets = hiddenTargets[kind];
             area.$box.removeClass('ea-hidden-open');
             area.$list.empty();
+            area.$list[0].scrollTop = 0;
             if (!targets.length) { area.$box.removeClass('ea-show'); return; }
             any = true;
             area.$title.text(area.title + ' (' + targets.length + ')');
@@ -1196,6 +1479,7 @@ require([
     }
 
     function hideHiddenDrop() {
+        stopHiddenScroll();
         $hiddenDrop.removeClass('ea-show').find('.ea-hidden-area').removeClass('ea-show ea-hidden-open');
         $hiddenDrop.find('.ea-drop').removeClass('ea-drop');
     }
@@ -1336,7 +1620,7 @@ require([
         $hideEmpty.append(document.createTextNode(' ' + HIDE_EMPTY_LABEL));
         $bar.append($hideEmpty);
 
-        var count = size(state.pending) + size(state.newApps);
+        var count = size(state.pending) + size(state.clones) + size(state.newApps) + size(state.appAcls);
         var staged = stagedText();
         var $actions = el('span', 'ea-actions');
         if (state.data.can_create_apps) {
@@ -1364,7 +1648,9 @@ require([
                 }
                 leavePanel(true);
                 state.pending = newMap();
+                state.clones = newMap();
                 state.newApps = newMap();
+                state.appAcls = newMap();
                 syncApps();
                 state.message = { kind: 'info', lines: ['Discarded the staged changes to ' + staged + '.'] };
                 render();
@@ -1553,7 +1839,23 @@ require([
     DISCARD.acl = { acl: null };
     DISCARD.settings = { settings: null };
 
+    // A staged clone's own row: its key is the new object's, not the original's.
+    function discardClone(cloneKey) {
+        var clone = state.clones[cloneKey];
+        if (!clone || state.busy) { return; }
+        state.capRefusal = null;
+        delete state.clones[cloneKey];
+        state.message = { kind: 'info', lines: ['Discarded the staged clone ' + quoted(clone.name) + ' of ' +
+            quoted(clone.sourceName) + '.'] };
+        render();
+        var fid = 'open:' + clone.source;
+        var found = $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0] ||
+            $root.find('.ea-apply')[0];
+        if (found) { found.focus(); }
+    }
+
     function discardOne(objKey, kind) {
+        if (kind === 'clone') { discardClone(objKey); return; }
         var obj = state.byKey[objKey];
         // While Apply runs the change has already been sent: keep it, so a
         // failure can still be retried.
@@ -1604,6 +1906,24 @@ require([
         $li.append(el('span', 'ea-tags').append(el('span', 'ea-badge ea-badge-changed', 'copy from ' + obj.app)
             .append(discardButton(obj, { kind: 'copy', text: 'copy from ' + obj.app + ' to ' +
                 state.pending[obj.key].copyTo }))));
+        return $li;
+    }
+
+    // A staged clone, shown in the app it will be made in: dashed like a copy. The
+    // row's key is the original's, so the name opens the original's panel (the
+    // clone does not exist yet); the clone's own key is on the discard button.
+    function renderClone(clone) {
+        var typeLabel = state.typeLabels[clone.type] || clone.type;
+        var $li = el('li', 'ea-object ea-changed ea-ghost').attr('data-key', clone.source);
+        $li.append(el('span', 'ea-select-spacer').attr('aria-hidden', 'true'));
+        $li.append(icon(clone.type, typeLabel));
+        $li.append(el('button', 'ea-object-name', clone.name).attr({
+            type: 'button', title: 'Staged clone of ' + typeLabel.toLowerCase() + ' ' + clone.sourceName,
+            'data-fid': 'cloned:' + clone.key
+        }));
+        var text = 'clone of ' + clone.sourceName;
+        $li.append(el('span', 'ea-tags').append(el('span', 'ea-badge ea-badge-changed', text)
+            .append(discardButton(clone, { kind: 'clone', text: text }))));
         return $li;
     }
 
@@ -1692,9 +2012,10 @@ require([
         if (!app.target) { $box.addClass('ea-app-fixed'); }
         if (app.pending) { $box.addClass('ea-app-new'); }
         if (!objects.length) { $box.addClass('ea-app-empty'); }
+        if (state.appAcls[app.name]) { $box.addClass('ea-app-changed'); }
         var $head = el('header', 'ea-app-head');
         var $titleRow = el('div', 'ea-app-title-row');
-        var real = $.grep(objects, function (item) { return !item.ghostOf; });
+        var real = $.grep(objects, function (item) { return !item.ghostOf && !item.clone; });
         if (real.length) {
             // One tick selects every object shown in the box (after filters);
             // half-ticked when only some of them are selected.
@@ -1729,6 +2050,14 @@ require([
                     title: 'Download this app as a .spl package'
                 }));
             }
+            // Only where splunkd says the account may change this app's permissions.
+            if (app.target && app.name !== 'system' && app.can_change_perms) {
+                $titleRow.append(el('button', 'btn ea-app-perms', 'Permissions...').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'perms:' + app.name,
+                    'aria-label': 'Permissions of app ' + app.label + ' (' + app.name + ')',
+                    title: 'Change who can read and write this app, and whether other apps see its settings'
+                }));
+            }
         }
         $head.append($titleRow);
         var $meta = el('div', 'ea-app-meta');
@@ -1742,6 +2071,14 @@ require([
             (staged ? ', ' + staged + ' staged' : '')));
         if (app.pending) {
             $meta.append(el('span', 'ea-badge ea-badge-changed', app.cloneOf ? 'clone of ' + app.cloneOf : 'new app'));
+        }
+        if (state.appAcls[app.name]) {
+            $meta.append(el('span', 'ea-badge ea-badge-changed', 'permissions changed').append(
+                el('button', 'ea-discard-app-perms', '\u00d7').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'discard-app-perms:' + app.name,
+                    'aria-label': 'Discard staged change: permissions changed (' + app.label + ')',
+                    title: 'Discard this staged change'
+                })));
         }
         if (app.builtin) { $meta.append(el('span', 'ea-badge', 'built-in')); }
         if (app.disabled) { $meta.append(el('span', 'ea-badge', 'disabled')); }
@@ -1761,8 +2098,9 @@ require([
             $list.append(el('li', 'ea-empty', empty + (app.target ? ' Drop objects here to move or copy them.' : '')));
         }
         $.each(objects, function (i, item) {
-            $list.append(item.ghostOf ? (item.out ? renderMovingOut(item.ghostOf) : renderGhost(item.ghostOf)) :
-                renderObject(item));
+            $list.append(item.clone ? renderClone(item.clone) :
+                item.ghostOf ? (item.out ? renderMovingOut(item.ghostOf) : renderGhost(item.ghostOf)) :
+                    renderObject(item));
         });
         if (hiddenStaged) {
             $list.append(el('li', 'ea-hidden-staged', hiddenStagedText(hiddenStaged)));
@@ -1792,7 +2130,7 @@ require([
         var shown = 0;
         $.each(apps, function (i, app) {
             // Staged copies do not exist yet, so they are not counted.
-            shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf; }).length;
+            shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf && !item.clone; }).length;
         });
         var allTypes = typeCount === state.data.types.length;
         var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
@@ -1826,7 +2164,7 @@ require([
             $wrap.append(el('p', 'ea-empty', none));
             return $wrap;
         }
-        var $grid = el('div', 'ea-grid');
+        var $grid = el('div', shown >= LARGE_GRID_ROWS ? 'ea-grid ea-grid-large' : 'ea-grid');
         $.each(apps, function (i, app) { $grid.append(renderApp(app, byApp[app.name] || [], hidden[app.name])); });
         return $wrap.append($grid);
     }
@@ -1921,6 +2259,11 @@ require([
         }
 
         var rerender = function () { render(); };
+        var clonesOf = $.grep(keys(state.clones), function (key) { return state.clones[key].source === obj.key; });
+        if (clonesOf.length) {
+            $panel.append(el('p', 'ea-badge ea-badge-changed ea-panel-state', 'Staged: ' +
+                plural(clonesOf.length, 'clone') + '. Apply to create ' + (clonesOf.length === 1 ? 'it.' : 'them.')));
+        }
 
         // App (move)
         var $app = appOptions(el('select').attr({ id: 'ea-app', 'data-fid': 'panel-app' }), appOf(obj))
@@ -1972,6 +2315,27 @@ require([
                 'permissions in that app. The original stays where it is.'));
         }
         $panel.append($copyField);
+
+        // Not class ea-clone: that is the app box's "Clone..." button.
+        var $cloneButton = el('button', 'btn', 'Clone in this app').attr({
+            type: 'button', id: 'ea-clone-here', 'data-fid': 'panel-clone' })
+            .prop('disabled', cloneBlocked(obj) || state.busy)
+            .on('click', function () {
+                withinCap(function () { stageClone(obj); });
+                rerender();
+            });
+        var $cloneField = el('div', 'ea-field').append(el('label', null, 'Clone').attr('for', 'ea-clone-here'),
+            $cloneButton);
+        if (!obj.copyable) {
+            $cloneField.append(el('div', 'ea-muted', 'Objects of this type cannot be cloned, for the reasons ' +
+                'they cannot be copied.'));
+        } else if (pending && pending.del) {
+            $cloneField.append(el('div', 'ea-muted', 'This object is staged for deletion.'));
+        } else {
+            $cloneField.append(el('div', 'ea-muted', 'Creates ' + quoted(cloneName(obj)) + ' in this app with ' +
+                'the same settings and permissions.'));
+        }
+        $panel.append($cloneField);
 
         var aclEnabled = obj.can_change_perms && !(pending && pending.del);
         var setAcl = function (next) {
@@ -2416,6 +2780,58 @@ require([
         }
     }
 
+    // The panel for one app's own permissions: the same two settings as Apps >
+    // Manage Apps > Permissions. Every change is staged at once, as in the
+    // object panel, so nothing typed here is lost on closing.
+    function renderAppPermsPanel($panel) {
+        var app = state.apps[state.panel.app];
+        var acl = appAclOf(app);
+        var staged = !!state.appAcls[app.name];
+        $panel.append(el('h2', 'ea-panel-title', 'Permissions of ' + app.label).attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-muted').append(el('code', null, app.name)));
+        if (staged) {
+            $panel.append(el('p', 'ea-badge ea-badge-changed ea-panel-state',
+                'Staged: permissions changed. Apply to make the change.'));
+        }
+        var setAcl = function (next) {
+            withinCap(function () { setAppAcl(app, next); });
+            render();
+        };
+        var $set = el('fieldset', 'ea-export-choice ea-app-sharing');
+        $set.append(el('legend', null, 'Sharing for config-file-only objects'));
+        $.each([['app', 'This app only (' + app.label + ')', app.can_share_app],
+            ['global', 'All apps (system)', app.can_share_global]], function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: 'ea-app-sharing', value: option[0],
+                'data-fid': 'appperms-sharing:' + option[0] })
+                .prop({ checked: acl.sharing === option[0], disabled: !option[2] })
+                .on('change', function () {
+                    if (this.checked) { setAcl($.extend({}, acl, { sharing: option[0] })); }
+                }));
+            $label.append(document.createTextNode(' ' + option[1]));
+            $set.append($label);
+        });
+        $panel.append($set);
+        if (!app.can_share_app || !app.can_share_global) {
+            $panel.append(el('p', 'ea-muted', 'Your account cannot share this app ' +
+                (!app.can_share_app ? 'with this app only' + (!app.can_share_global ? ' or ' : '') : '') +
+                (!app.can_share_global ? 'with all apps' : '') + ', so that choice is unavailable.'));
+        }
+        $panel.append(aclEditor(acl, true, 'appperms-', setAcl));
+        if (!acl.read.length) {
+            $panel.append(el('p', 'ea-message ea-error ea-panel-warning', 'No role will be able to read this app.')
+                .attr('role', 'alert'));
+        }
+        var $actions = el('div', 'ea-panel-actions');
+        if (staged) {
+            $actions.append(el('button', 'btn', 'Undo staged changes').attr({ type: 'button', 'data-fid': 'appperms-undo' })
+                .on('click', function () { state.capRefusal = null; delete state.appAcls[app.name]; render(); }));
+        }
+        $actions.append(el('button', 'btn', 'Close').attr({ type: 'button', 'data-fid': 'appperms-close' })
+            .on('click', closePanel));
+        $panel.append($actions);
+    }
+
     function renderBulkPanel($panel) {
         var selected = $.map(keys(state.selected), function (k) { return state.byKey[k] || null; });
         var editable = $.grep(selected, function (obj) { return obj.can_change_perms; });
@@ -2697,6 +3113,8 @@ require([
             renderNewAppPanel($panel);
         } else if (state.panel.mode === 'export') {
             renderExportPanel($panel);
+        } else if (state.panel.mode === 'appperms') {
+            renderAppPermsPanel($panel);
         } else {
             renderBulkPanel($panel);
         }
@@ -2736,6 +3154,7 @@ require([
             var of = obj ? ' of ' + (state.typeLabels[obj.type] || obj.type).toLowerCase() + ' ' + quoted(obj.name) : '';
             return { what: parts.join(' and ') + of, many: parts.length > 1 };
         }
+        if (panel.mode === 'appperms') { return null; }   // every change is staged as it is made
         if (panel.mode === 'bulk') {
             if (!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms))) { return null; }
             var count = 0;
@@ -2828,7 +3247,7 @@ require([
 
     function renderTabs() {
         var $tabs = el('div', 'ea-tabs').attr({ role: 'tablist', 'aria-label': 'App management views' });
-        var pending = size(state.pending) + size(state.newApps);
+        var pending = size(state.pending) + size(state.clones) + size(state.newApps);
         $.each([['apps', 'Apps'], ['conf', 'Configuration precedence']], function (i, tab) {
             var active = state.tab === tab[0];
             var $tab = el('button', 'ea-tab', tab[1]).attr({
@@ -3120,12 +3539,40 @@ require([
         announceCount(gridCount);
     }
 
+    // The selection changed (a tick, or an app's select-all): update what it drives
+    // and nothing else. A full render() here cost 1 s at 5,000 rows and 2.5 s at
+    // 20,000, for a tick. Three things read state.selected while drawing: the app's
+    // select-all box (checked or half-ticked), the selection bar, and the open bulk
+    // permissions panel. Keep this function in step with anything new that does.
+    // ``box`` is the .ea-app section the tick is in; its ticks are the same set
+    // renderApp counts, and reading them is O(rows in the box), not O(model).
+    function selectionChanged(box) {
+        if (box) {
+            var $ticks = $(box).find('.ea-select');
+            var picked = $ticks.filter(':checked').length;
+            $(box).find('.ea-select-app').first().prop({
+                checked: $ticks.length > 0 && picked === $ticks.length,
+                indeterminate: picked > 0 && picked < $ticks.length
+            });
+        }
+        // jQuery's replaceWith, not replaceChild: the bar's buttons have directly
+        // bound handlers whose data jQuery must clean up.
+        $root.find('.ea-selection').first().replaceWith(renderSelectionBar());
+        if (state.panel && state.panel.mode === 'bulk') {
+            // buildPanel, not renderPanel: its snapshot and restore scan every
+            // [data-fid] on the page, and focus is on the tick, which is untouched.
+            buildPanel();
+        }
+    }
+
     // --------------------------------------------------------------- events
 
     $root.on('change', '.ea-select', function () {
         var objKey = $(this).closest('.ea-object').attr('data-key');
         if (this.checked) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
-        render();   // the selection bar and the app's select-all box both change
+        // Not flushFilters(): as with a select-all, a tick acts on the list the person
+        // can see; a pending filter redraws the grid later from state.selected.
+        selectionChanged($(this).closest('.ea-app')[0]);
     });
 
     // Left and Right move between the tabs, as in any tab list.
@@ -3153,19 +3600,44 @@ require([
         openPanel(newAppPanel(name));
     });
 
+    $root.on('click', '.ea-app-perms', function () {
+        if (!leavePanel()) { return; }
+        openPanel({ mode: 'appperms', app: this.getAttribute('data-app') });
+    });
+
+    // The x on an app's "permissions changed" badge. Focus returns to that
+    // app's Permissions... button, or to Apply when the filters hide the box.
+    $root.on('click', '.ea-discard-app-perms', function (event) {
+        event.stopPropagation();
+        var name = this.getAttribute('data-app');
+        if (!state.appAcls[name] || state.busy) { return; }
+        state.capRefusal = null;
+        delete state.appAcls[name];
+        state.message = { kind: 'info', lines: ['Discarded the staged change "permissions changed" for ' +
+            appText(name) + '.'] };
+        render();
+        var fid = 'perms:' + name;
+        var found = $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0] ||
+            $root.find('.ea-apply')[0];
+        if (found) { found.focus(); }
+    });
+
     $root.on('click', '.ea-export', function () {
         if (!leavePanel()) { return; }
         openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, working: false, status: null });
     });
 
     $root.on('change', '.ea-select-app', function () {
-        var objects = objectsByApp()[this.getAttribute('data-app')] || [];
+        var box = $(this).closest('.ea-app')[0];
         var on = this.checked;
-        $.each(objects, function (i, obj) {
-            if (obj.ghostOf) { return; }   // a staged copy or a move's old row cannot be selected
-            if (on) { state.selected[obj.key] = true; } else { delete state.selected[obj.key]; }
+        // The box's own ticks are the objects shown in it: a staged copy or a move's
+        // old row draws a spacer, not a tick, so it cannot be selected.
+        $(box).find('.ea-select').each(function () {
+            var objKey = $(this).closest('.ea-object').attr('data-key');
+            if (on) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
+            this.checked = on;
         });
-        render();
+        selectionChanged(box);
     });
 
     // A click anywhere outside the type menu closes it, as a drop-down should.
@@ -3212,9 +3684,32 @@ require([
     });
 
     // The list opens when the pointer enters the area and stays open until the
-    // drag ends, so it does not flicker as the pointer moves between items.
+    // drag ends or the other area is entered (they share the space above the
+    // row), so it does not flicker as the pointer moves between items. The
+    // strip counts are worked out once it is open, when it has a size.
     $root.on('dragenter', '.ea-hidden-area', function () {
-        if (state.dragKeys) { $(this).addClass('ea-hidden-open'); }
+        if (!state.dragKeys || $(this).hasClass('ea-hidden-open')) { return; }
+        stopHiddenScroll();
+        $hiddenDrop.find('.ea-hidden-area').removeClass('ea-hidden-open');
+        $(this).addClass('ea-hidden-open');
+        updateHiddenScroll(hiddenAreas[$(this).attr('data-kind')]);
+    });
+
+    // Held over a strip, the list scrolls from a timer until the pointer leaves it.
+    $root.on('dragenter', '.ea-hidden-scroll', function () {
+        if (!state.dragKeys) { return; }
+        var $strip = $(this);
+        if (hiddenScrollStrip && hiddenScrollStrip[0] === this) { return; }
+        startHiddenScroll($strip, hiddenAreas[$strip.closest('.ea-hidden-area').attr('data-kind')]);
+    });
+
+    $root.on('dragleave', '.ea-hidden-scroll', function (event) {
+        if (!this.contains(event.originalEvent.relatedTarget)) { stopHiddenScroll(); }
+    });
+
+    $root.on('drop', '.ea-hidden-scroll', function (event) {
+        event.preventDefault();   // a strip takes no drop; the drag ends and hides the areas
+        stopHiddenScroll();
     });
 
     $root.on('dragover', '.ea-hidden-area', function (event) {
@@ -3276,11 +3771,11 @@ require([
 
     // Leaving with staged changes silently discards them; let the browser ask.
     $(window).on('beforeunload', function () {
-        if (size(state.pending) || size(state.newApps)) {
+        if (size(state.pending) || size(state.clones) || size(state.newApps) || size(state.appAcls)) {
             return 'There are staged changes that have not been applied.';
         }
         return undefined;
     });
 
-    load();
+    start();
 });

@@ -11,6 +11,7 @@ Each test checks the page (what a person sees) and, after a save, splunkd
 itself through the admin REST client (what was really written).
 """
 
+import json
 import re
 
 import pytest
@@ -59,6 +60,45 @@ def _add_column(page, name):
     page.locator(ROOT + " input.ea-add").press("Enter")
 
 
+_HIDE_BOXES = {"internal": "ea-hide-internal", "rows": "ea-hide-empty-rows",
+               "columns": "ea-hide-empty-columns"}
+
+
+def _hide(page, which, on):
+    """Set one of the hide boxes ("internal", "rows", "columns") and wait for the redraw.
+
+    The grid carries a ``data-hide`` stamp naming the boxes it was drawn with, so the
+    wait is for the stamp the boxes now call for, not for a pause.
+    """
+    page.locator("%s input.%s" % (ROOT, _HIDE_BOXES[which])).set_checked(on)
+    page.wait_for_function(
+        """() => {
+            const root = document.querySelector('#easyadmin-roles');
+            const names = [['internal', '.ea-hide-internal'], ['rows', '.ea-hide-empty-rows'],
+                           ['columns', '.ea-hide-empty-columns']];
+            const want = names.filter(n => { const b = root.querySelector('input' + n[1]);
+                                             return b && b.checked; }).map(n => n[0]).join(',');
+            const wrap = root.querySelector('.ea-table-wrap');
+            return !!wrap && wrap.getAttribute('data-hide') === want;
+        }""")
+
+
+def _show_internal(page):
+    """Untick Hide internal indexes, which is ticked when the page opens."""
+    if page.locator(ROOT + " input.ea-hide-internal").is_checked():
+        _hide(page, "internal", False)
+    return page
+
+
+def _columns(page):
+    """The column names drawn, exactly."""
+    return [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+
+
+def _note(page):
+    return page.locator(ROOT + " .ea-hidden-note").inner_text().strip()
+
+
 def _open_tab(page, label):
     page.locator(ROOT + " .ea-tab", has_text=label).first.click()
     page.wait_for_selector(READY)
@@ -105,7 +145,8 @@ def role(sandbox):
 
 @pytest.fixture
 def roles_page(open_view, role):
-    return open_view(APP, VIEW, ready=READY)
+    # Internal indexes are hidden when the page opens; most tests tick _internal.
+    return _show_internal(open_view(APP, VIEW, ready=READY))
 
 
 # ------------------------------------------------------- pending changes
@@ -486,6 +527,14 @@ def _role_filter(page, text):
         " return !!w && w.getAttribute('data-role-filter') === text; }", arg=text)
 
 
+def _column_filter(page, text):
+    """Fill "Filter columns" and wait for the grid it produces (it waits for a pause too)."""
+    page.locator(ROOT + " input.ea-column-filter").fill(text)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-column-filter') === text; }", arg=text)
+
+
 def _rows(page):
     """The role names drawn, exactly (never has_text: names share prefixes)."""
     return [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
@@ -504,21 +553,21 @@ def test_role_and_column_filters_narrow_a_checkbox_tab_together(roles_page, role
     _role_filter(page, role)
     assert _rows(page) == [role]
 
-    page.locator(ROOT + " input.ea-column-filter").fill("_inter")
+    _column_filter(page, "_inter")
     names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
     assert names and all("_inter" in n for n in names)
     assert _rows(page) == [role]
     shot(page, "role-filter")
 
-    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
-    assert _empty(page) == "No columns match the filter."
-    page.locator(ROOT + " input.ea-column-filter").fill("")
+    _column_filter(page, NOTHING)
+    assert _empty(page) == 'No columns match "%s".' % NOTHING
+    _column_filter(page, "")
 
     _role_filter(page, NOTHING)
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
 
-    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
-    assert _empty(page) == "No roles or columns match the filters."
+    _column_filter(page, NOTHING)
+    assert _empty(page) == 'No roles match "%s" and no columns match "%s".' % (NOTHING, NOTHING)
 
 
 def test_role_filter_is_shared_by_every_tab(roles_page, role):
@@ -534,12 +583,12 @@ def test_role_filter_is_shared_by_every_tab(roles_page, role):
     assert page.locator(ROOT + " input.ea-column-filter").count() == 0
 
     _role_filter(page, NOTHING)
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
     # No role matches, so there is no table to wait for: wait for the message.
     page.locator(ROOT + " .ea-tab", has_text="Indexes").first.click()
     page.wait_for_selector(ROOT + " .ea-empty")
     assert page.locator(ROOT + " input.ea-role-filter").input_value() == NOTHING
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
 
 
 def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
@@ -581,6 +630,347 @@ def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
 
+def test_a_failed_first_load_offers_a_retry(web, page):
+    page.route("**/services/easyadmin/roles?**", lambda route: route.fulfill(
+        status=500, body=json.dumps({"messages": [{"type": "ERROR", "text": "boom"}]}),
+        headers={"content-type": "application/json"}))
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=ROOT + " .ea-retry")
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    error = page.locator(ROOT + " .ea-message.ea-error")
+    assert "boom" in error.inner_text()
+    # The outcome is announced to a screen reader, as on User management.
+    assert error.get_attribute("role") == "alert"
+    box = page.locator(ROOT + " .ea-messages")
+    assert box.get_attribute("role") == "status" and box.get_attribute("aria-live") == "polite"
+    page.unroute("**/services/easyadmin/roles?**")
+    page.locator(ROOT + " .ea-retry").click()
+    page.wait_for_selector(READY)
+
+
+def test_column_filter_waits_for_a_pause_and_keeps_focus(roles_page):
+    """Typing in Filter columns redraws the grid once, after the pause, and keeps the caret."""
+    page = roles_page
+    page.evaluate("""(root) => {
+        window.__eaDraws = {tables: 0, bars: 0};
+        const count = (node, selector) => node.nodeType === 1
+            ? (node.matches(selector) ? 1 : 0) + node.querySelectorAll(selector).length : 0;
+        new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    window.__eaDraws.tables += count(node, 'table.ea-table');
+                    window.__eaDraws.bars += count(node, '.ea-toolbar');
+                }
+            }
+        }).observe(document.querySelector(root), {childList: true, subtree: true});
+    }""", ROOT)
+    page.locator(ROOT + " input.ea-column-filter").click()
+    page.locator(ROOT + " input.ea-column-filter").press_sequentially("_int", delay=40)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-column-filter') === text; }", arg="_int")
+    assert page.evaluate("() => Object.assign({}, window.__eaDraws)") == {"tables": 1, "bars": 0}
+    focus = page.evaluate("() => { const a = document.activeElement;"
+                          " return [a.className, a.value, a.selectionStart]; }")
+    assert "ea-column-filter" in focus[0].split() and focus[1] == "_int" and focus[2] == 4
+    names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+    assert names and all("_int" in n for n in names)
+
+
+def test_grid_headers_have_scope_and_filters_have_hover_text(roles_page):
+    """Header cells say what they head (a screen reader reads a cell with its headers)."""
+    page = roles_page
+
+    def scopes(selector):
+        return page.locator(ROOT + " " + selector).evaluate_all("els => els.map(e => e.getAttribute('scope'))")
+
+    assert scopes("th.ea-corner") == ["col"]
+    assert scopes("th.ea-column") and set(scopes("th.ea-column")) == {"col"}
+    assert scopes("th.ea-role") and set(scopes("th.ea-role")) == {"row"}
+    assert page.locator(ROOT + " input.ea-role-filter").get_attribute("title")
+    assert page.locator(ROOT + " input.ea-column-filter").get_attribute("title")
+    assert page.locator(ROOT + " button.ea-export").get_attribute("type") == "button"
+
+    _open_tab(page, "Resources")
+    assert scopes("th.ea-corner") == ["col"]
+    assert scopes("th.ea-setting") and set(scopes("th.ea-setting")) == {"col"}
+    assert scopes("th.ea-role") and set(scopes("th.ea-role")) == {"row"}
+    assert page.locator(ROOT + " input.ea-role-filter").get_attribute("title")
+
+
+# ------------------------------------------------- tick boxes in the headers
+
+def _column_box(page, name):
+    """The tick-all box in a column's header, by the column's exact name."""
+    return page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s")) .ea-select-column'
+                        % (ROOT, name))
+
+
+def _row_box(page, name):
+    """The tick-all box in a role's row header, by the role's exact name."""
+    return page.locator('%s th.ea-role:has(.ea-role-name:text-is("%s")) .ea-select-row'
+                        % (ROOT, name))
+
+
+def _prefix(name):
+    """The part of a sandbox name shared by roles made with one label."""
+    return name.rsplit("_", 1)[0] + "_"
+
+
+def _indeterminate(locator):
+    return locator.evaluate("el => el.indeterminate")
+
+
+def test_a_column_box_ticks_that_column_for_every_role_shown(sandbox, open_view):
+    """The box in a column header ticks the column for the roles shown, and only those."""
+    first = sandbox.create_role(label="easyadmin_ta", srchIndexesAllowed="main")
+    second = sandbox.create_role(label="easyadmin_ta", srchIndexesAllowed="main")
+    other = sandbox.create_role(label="easyadmin_tb", srchIndexesAllowed="main")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _role_filter(page, _prefix(first))
+    shown = _rows(page)
+    assert first in shown and second in shown and other not in shown
+
+    box = _column_box(page, "_internal")
+    assert box.count() == 1
+    assert not box.is_checked() and not _indeterminate(box)
+    box.click()
+    for name in (first, second):
+        assert _box(page, name, "_internal").is_checked()
+        assert "ea-changed" in _classes(_cell(_box(page, name, "_internal")))
+    assert box.is_checked() and not _indeterminate(box)
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _role_filter(page, "")
+    assert not _box(page, other, "_internal").is_checked()
+    _role_filter(page, _prefix(first))
+    box = _column_box(page, "_internal")
+    assert box.is_checked()
+    box.click()
+    assert not _box(page, first, "_internal").is_checked()
+    assert not _box(page, second, "_internal").is_checked()
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_a_row_box_ticks_every_column_shown_and_saves(roles_page, role, sandbox_client):
+    """The box in a role's header ticks every column shown for it, and the save writes them."""
+    page = roles_page
+    _role_filter(page, role)
+    _column_filter(page, "_int")
+    names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+    assert names and all("_int" in n for n in names)
+
+    box = _row_box(page, role)
+    assert box.count() == 1
+    assert not box.is_checked() and not _indeterminate(box)
+    _box(page, role, names[0]).check()
+    assert _indeterminate(box)
+    box.click()
+    for name in names:
+        assert _box(page, role, name).is_checked()
+    assert box.is_checked() and not _indeterminate(box)
+    _save(page)
+    assert _as_set(_role(sandbox_client, role)["srchIndexesAllowed"]) == set(names) | {"main"}
+
+
+def test_on_inheritance_a_row_box_leaves_out_the_roles_own_column(sandbox, open_view):
+    """A role cannot import itself, so its own column is not ticked by the row box."""
+    first = sandbox.create_role(label="easyadmin_ti")
+    second = sandbox.create_role(label="easyadmin_ti")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    prefix = _prefix(first)
+    _role_filter(page, prefix)
+    _column_filter(page, prefix)
+    box = _row_box(page, first)
+    assert box.count() == 1
+    box.click()
+    field = "imported_roles"
+    assert _box(page, first, second, field).is_checked()
+    assert not _box(page, first, first, field).is_checked()
+    assert "ea-changed" not in _classes(_cell(_box(page, first, first, field)))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
+# ------------------------------------------------- the hide boxes (item 132)
+
+ENDPOINT = "/splunkd/__raw/services/easyadmin/roles?output_mode=json"
+INTERNAL_BOX = ROOT + " input.ea-hide-internal"
+
+
+def _model(web, page):
+    """The page's own model, fetched as the browser's session does."""
+    return page.evaluate(
+        """async (url) => (await (await fetch(url, {credentials: "same-origin",
+            headers: {"X-Requested-With": "XMLHttpRequest"}})).json())""",
+        web.url(ENDPOINT))
+
+
+def test_internal_indexes_are_hidden_at_first_and_can_be_shown(web, sandbox, open_view, shot):
+    """Hide internal indexes starts ticked, names what it hid, and leaves wildcards alone."""
+    sandbox.create_role(label="easyadmin_hi", srchIndexesAllowed="_*")
+    page = open_view(APP, VIEW, ready=READY)
+    model = _model(web, page)
+    indexes = [t for t in model["tabs"] if t["id"] == "indexes"][0]
+    internal = [c["name"] for c in indexes["columns"] if c.get("internal") and c["kind"] != "wildcard"]
+    wild = [c["name"] for c in indexes["columns"] if c.get("internal") and c["kind"] == "wildcard"]
+    assert "_internal" in internal
+
+    box = page.locator(INTERNAL_BOX)
+    assert box.count() == 1 and box.is_checked()
+    assert page.locator(ROOT + " label.ea-check:has(input.ea-hide-internal)").inner_text().strip() \
+        == "Hide internal indexes"
+    shown = _columns(page)
+    assert "main" in shown and not set(internal) & set(shown)
+    # A wildcard is a grant, not an index: it stays on show.
+    assert set(wild) <= set(shown) and "_*" in shown
+    assert _note(page) == "Hidden: %d internal index column(s)." % len(internal)
+    assert page.locator(ROOT + " .ea-table-wrap").get_attribute("data-hide") == "internal"
+    shot(page, "hide-internal-on")
+
+    _hide(page, "internal", False)
+    assert set(internal) <= set(_columns(page))
+    assert _note(page) == ""
+    shot(page, "hide-internal-off")
+
+    # Not drawn where there is no internal index to hide.
+    _open_tab(page, "Capabilities")
+    assert page.locator(INTERNAL_BOX).count() == 0
+    assert page.locator(ROOT + " input.ea-hide-empty-rows").count() == 1
+    assert page.locator(ROOT + " input.ea-hide-empty-columns").count() == 1
+    # Nor on a settings tab.
+    _open_tab(page, "Resources")
+    assert page.locator(ROOT + " .ea-view-options").count() == 0
+
+
+def test_hide_rows_with_no_ticks_keeps_roles_with_a_tick(sandbox, open_view, shot):
+    """A role with no tick in the columns shown is hidden, and counted."""
+    ticked = sandbox.create_role(label="easyadmin_hr", srchIndexesAllowed="main")
+    bare = sandbox.create_role(label="easyadmin_hr")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _role_filter(page, _prefix(ticked))
+    assert set(_rows(page)) == {ticked, bare}
+    assert page.locator(ROOT + " input.ea-hide-empty-rows").is_checked() is False
+
+    _hide(page, "rows", True)
+    assert _rows(page) == [ticked]
+    assert _note(page) == "Hidden: 1 row(s) with no ticks."
+    shot(page, "hide-rows-on")
+
+    _hide(page, "rows", False)
+    assert set(_rows(page)) == {ticked, bare}
+    assert _note(page) == ""
+
+
+def test_hide_columns_with_no_ticks_follows_the_roles_shown(sandbox, open_view):
+    """Only the columns a role shown ticks stay; a column added by hand stays too."""
+    ticked = sandbox.create_role(label="easyadmin_hc", srchIndexesAllowed="main")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _role_filter(page, ticked)
+    before = _columns(page)
+    assert "main" in before and len(before) > 1
+
+    _hide(page, "columns", True)
+    assert _columns(page) == ["main"]
+    assert _note(page) == "Hidden: %d column(s) with no ticks." % (len(before) - 1)
+
+    _add_column(page, "splktest_added_column")
+    assert _columns(page) == ["main", "splktest_added_column"]
+    assert "ea-column-added" in _classes(_column_header(page, "splktest_added_column"))
+
+    _hide(page, "columns", False)
+    assert set(before) <= set(_columns(page))
+
+
+def test_a_line_with_an_unsaved_change_stays_on_show(sandbox, open_view):
+    """Unticking a role's last box stages a change, so its row and column stay."""
+    only = sandbox.create_role(label="easyadmin_hs", srchIndexesAllowed="main")
+    page = open_view(APP, VIEW, ready=READY)
+    _role_filter(page, only)
+    _hide(page, "rows", True)
+    _hide(page, "columns", True)
+    assert _rows(page) == [only] and _columns(page) == ["main"]
+
+    _box(page, only, "main").uncheck()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    # A redraw (the internal box) keeps the row and the column: they hold a change.
+    _hide(page, "internal", False)
+    assert _rows(page) == [only] and _columns(page) == ["main"]
+    assert "ea-changed" in _classes(_cell(_box(page, only, "main")))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+    # A change made while internal indexes show keeps that column once they are hidden.
+    _hide(page, "columns", False)
+    _box(page, only, "_internal").check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    _hide(page, "columns", True)
+    _hide(page, "internal", True)
+    assert set(_columns(page)) == {"main", "_internal"}
+
+
+def test_a_tick_added_then_removed_is_no_change_and_the_row_hides(sandbox, open_view):
+    """A line stays only for a change that is still a change."""
+    ticked = sandbox.create_role(label="easyadmin_hu", srchIndexesAllowed="main")
+    bare = sandbox.create_role(label="easyadmin_hu")
+    page = open_view(APP, VIEW, ready=READY)
+    _role_filter(page, _prefix(ticked))
+    _box(page, bare, "main").check()
+    _hide(page, "rows", True)
+    assert set(_rows(page)) == {ticked, bare}
+
+    _box(page, bare, "main").uncheck()
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    _hide(page, "internal", False)
+    assert _rows(page) == [ticked]
+
+
+def test_empty_messages_name_the_box_that_hid_everything(sandbox, open_view, shot):
+    """When the boxes leave nothing, the message says which boxes to untick."""
+    bare = sandbox.create_role(label="easyadmin_he")
+    page = open_view(APP, VIEW, ready=READY)
+    _role_filter(page, bare)
+    _hide(page, "rows", True)
+    assert _empty(page) == 'No role shown has a tick. Untick "Hide rows with no ticks" to see them.'
+    shot(page, "hide-rows-empty")
+
+    _hide(page, "columns", True)
+    assert _empty(page) == ('No column shown has a tick. Untick "Hide columns with no ticks", '
+                            '"Hide internal indexes" or "Hide rows with no ticks" to see them.')
+    # The name filters keep their own messages.
+    _role_filter(page, NOTHING)
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
+    _role_filter(page, bare)
+    _hide(page, "rows", False)
+    _hide(page, "columns", False)
+    assert _rows(page) == [bare]
+
+
+def test_header_boxes_act_on_the_columns_shown_after_hiding(sandbox, open_view):
+    """The column box ticks the column it sits over, whichever columns were hidden before it."""
+    one = sandbox.create_role(label="easyadmin_hb", srchIndexesAllowed="main")
+    two = sandbox.create_role(label="easyadmin_hb")
+    three = sandbox.create_role(label="easyadmin_hb", srchIndexesAllowed="_internal")
+    page = open_view(APP, VIEW, ready=READY)
+    _role_filter(page, _prefix(one))
+    _hide(page, "internal", False)
+    _hide(page, "columns", True)
+    assert set(_columns(page)) == {"main", "_internal"}
+
+    _column_box(page, "main").click()
+    assert _box(page, two, "main").is_checked()
+    assert not _box(page, two, "_internal").is_checked()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _row_box(page, two).click()   # main is already ticked: ticks the other drawn column only
+    assert _box(page, two, "_internal").is_checked()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 3 change(s)"
+    # Nothing outside the drawn columns was touched.
+    _hide(page, "columns", False)
+    ticked = page.locator('%s input[data-role="%s"]:checked' % (ROOT, two)).count()
+    assert ticked == 2
+
+
 # ------------------------------------------------------------- read-only
 
 def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
@@ -605,5 +995,164 @@ def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
     assert "Read-only: your account does not hold the edit_roles" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
     assert page.locator(ROOT + " .ea-cell input").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-column").first.is_disabled()
+    assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
     # Export changes nothing, so a read-only user may use it.
     assert page.locator(ROOT + " button.ea-export").is_enabled()
+
+
+# ------------------------------------------------- angled column names
+
+JS_ANGLE_CHECK = """(root) => {
+    const table = document.querySelector(root + " table.ea-table");
+    const head = table.tHead.getBoundingClientRect();
+    const labels = Array.from(table.querySelectorAll("th.ea-column .ea-column-label"));
+    const m = new DOMMatrix(getComputedStyle(labels[0]).transform);
+    const out = {angle: Math.atan2(m.b, m.a) * 180 / Math.PI, outside: [], covers: [], wide: []};
+    labels.forEach((label) => {
+        const r = label.getBoundingClientRect();
+        const th = label.closest("th");
+        const box = th.querySelector(".ea-select-column").getBoundingClientRect();
+        const name = label.querySelector(".ea-column-name").textContent;
+        if (r.top < head.top - 1) { out.outside.push(name); }
+        if (r.bottom > box.top + 1) { out.covers.push(name); }
+        if (th.getBoundingClientRect().width >= 48) { out.wide.push(name); }
+    });
+    return out;
+}"""
+
+JS_WITHIN_LINES = """(root) => {
+    // Item 140: every name sits between the two slanted grid lines of its own column. The lines
+    // are the strip (th::before) behind the name; the name's corners are worked out from its
+    // pre-transform box and computed matrix, then measured across the lines.
+    const table = document.querySelector(root + " table.ea-table");
+    const out = {offending: [], strips: []};
+    const a = 40 * Math.PI / 180, sin = Math.sin(a), cos = Math.cos(a);
+    table.querySelectorAll("th.ea-column").forEach((th) => {
+        const label = th.querySelector(".ea-column-label");
+        const name = label.querySelector(".ea-column-name").textContent;
+        const strip = getComputedStyle(th, "::before");
+        const c = new DOMMatrix(strip.transform).c;
+        if (strip.content === "none" || !c || strip.borderRightWidth !== "1px"
+                || Math.abs(Math.atan(1 / Math.abs(c)) * 180 / Math.PI - 40) > 1) {
+            out.strips.push(name + " (" + strip.content + ", " + strip.transform + ", " + strip.borderRightWidth + ")");
+            return;
+        }
+        const r = th.getBoundingClientRect();
+        const ox = r.left + th.clientLeft + label.offsetLeft;
+        const oy = r.top + th.clientTop + label.offsetTop + label.offsetHeight;
+        const m = new DOMMatrix(getComputedStyle(label).transform);
+        const w = label.offsetWidth, h = label.offsetHeight;
+        // A point on the right-hand line: the strip's bottom-right corner.
+        const y0 = r.top + th.clientTop + th.clientHeight - parseFloat(strip.bottom);
+        const x0 = r.right - 1;
+        const across = (r.width) * sin;
+        [[0, 0], [w, 0], [0, -h], [w, -h]].forEach((pt) => {
+            const p = m.transformPoint(new DOMPoint(pt[0], pt[1]));
+            const d = (ox + p.x - x0) * -sin + (oy + p.y - y0) * -cos;
+            if (d < -1 || d > across + 1) { out.offending.push(name + " " + d.toFixed(1) + "/" + across.toFixed(1)); }
+        });
+    });
+    return out;
+}"""
+
+JS_STICKY_CHECK = """(root) => {
+    const wrap = document.querySelector(root + " .ea-table-wrap");
+    if (wrap.scrollHeight <= wrap.clientHeight) { return null; }
+    wrap.scrollTop = 200;
+    const head = document.querySelector(root + " table.ea-table thead").getBoundingClientRect();
+    return head.top - wrap.getBoundingClientRect().top;
+}"""
+
+
+def _assert_names_rise_at_an_angle(page):
+    """Names rise to the right at 40 degrees (a computed matrix angle of -40), the header row is
+    tall enough for the longest one, no name covers a tick box, each column stays one box wide,
+    every name lies between its column's two slanted grid lines (item 140) and the header row stays at the top of the grid when it scrolls."""
+    found = page.evaluate(JS_ANGLE_CHECK, ROOT)
+    assert abs(found["angle"] + 40) <= 1, found
+    assert found["outside"] == [], "names cut off above the header: %s" % found
+    assert found["covers"] == [], "names reach down over a tick box: %s" % found
+    assert found["wide"] == [], "columns wider than one box: %s" % found
+    inside = page.evaluate(JS_WITHIN_LINES, ROOT)
+    assert inside["strips"] == [], "no slanted grid line behind these names: %s" % inside
+    assert inside["offending"] == [], "names written outside their grid lines: %s" % inside
+    offset = page.evaluate(JS_STICKY_CHECK, ROOT)
+    if offset is not None:
+        assert abs(offset) <= 1, "header row left the top of the grid: %s" % offset
+
+
+def test_column_names_rise_at_an_angle(sandbox, open_view, shot):
+    """Role names across the top of the Inheritance tab, one with a long name."""
+    sandbox.create_role(label="easyadmin_angled_long_name")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    _assert_names_rise_at_an_angle(page)
+    shot(page, "angled-column-names")
+
+
+# ------------------------------------------- the x on an added column (item 137)
+
+def _column_x(page, name):
+    """The x inside one added column's header."""
+    return _column_header(page, name).locator(".ea-discard-column")
+
+
+def test_an_added_column_has_its_own_discard_button(roles_page, role, sandbox_client, shot):
+    """Every added column has an x before its name; it drops that column and its ticks only."""
+    page = roles_page
+    _open_tab(page, "Indexes")
+    long_name = "splktest_added_a_" + "x" * 43
+    _add_column(page, long_name)
+    _add_column(page, "splktest_added_b")
+    _box(page, role, long_name).check()
+    _box(page, role, "splktest_added_b").check()
+    _box(page, role, "_internal").check()
+
+    for name in (long_name, "splktest_added_b"):
+        assert _column_header(page, name).locator(".ea-discard-column").count() == 1
+    assert _column_header(page, "_internal").locator(".ea-discard-column").count() == 0
+    assert _column_x(page, long_name).get_attribute("aria-label") == "Discard the added column " + long_name
+    # The label is capped at 220px wide: the x comes first so a long name cannot push it out.
+    x = _column_x(page, long_name)
+    assert x.is_visible()
+    box, header = x.bounding_box(), page.locator(ROOT + " table.ea-table thead tr").bounding_box()
+    assert box["y"] >= header["y"] - 1 and box["y"] + box["height"] <= header["y"] + header["height"] + 1, (box, header)
+    shot(page, "edit-added-column-discard")
+    _assert_names_rise_at_an_angle(page)
+
+    x.click()
+    assert _column_header(page, long_name).count() == 0
+    assert _column_x(page, "splktest_added_b").count() == 1
+    assert _box(page, role, "splktest_added_b").is_checked()
+    assert "ea-changed" in _classes(_cell(_box(page, role, "_internal")))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    assert page.locator(ROOT + " .ea-tab-active .ea-tab-count").inner_text() == "2"
+    assert _is_focused(page.locator(ROOT + " input.ea-add"))
+    assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip() == (
+        'Discarded the added column "%s" and its 1 unsaved tick(s).' % long_name)
+
+    assert _save(page) == "Apply 2 change(s) to 1 role(s)?"
+    content = _as_set(_role(sandbox_client, role)["srchIndexesAllowed"])
+    assert {"splktest_added_b", "_internal"} <= content
+    assert long_name not in content
+
+
+def test_discarding_an_added_column_drops_its_ticks_on_every_attribute(roles_page, role):
+    """The Indexes tab has Allowed and Default: ticks under both go with the column."""
+    page = roles_page
+    _open_tab(page, "Indexes")
+    _add_column(page, "splktest_added_c")
+    _box(page, role, "splktest_added_c").check()
+    page.locator(ROOT + " select.ea-field").select_option("srchIndexesDefault")
+    page.wait_for_selector(READY)
+    _box(page, role, "splktest_added_c", "srchIndexesDefault").check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _column_x(page, "splktest_added_c").click()
+    assert _column_header(page, "splktest_added_c").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+    page.locator(ROOT + " select.ea-field").select_option("srchIndexesAllowed")
+    page.wait_for_selector(READY)
+    assert _column_header(page, "splktest_added_c").count() == 0

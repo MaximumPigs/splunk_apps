@@ -277,6 +277,19 @@
     min-width: 0;
 }
 
+/*
+ * On a large page (3,000 rows or more, marked by the script) the browser skips
+ * style and layout for boxes that are off screen. With 300 apps and 20,000
+ * objects (214,000 DOM nodes) that layout was a single 1.7 to 2.2 s task; with
+ * this rule the page painted at 3.1 s instead of 5.1 s (headless Chromium,
+ * response stubbed). ``auto`` remembers a box's real height once it has been
+ * drawn, so the scrollbar settles. Small pages keep every box rendered.
+ */
+#easyadmin-apps .ea-grid-large .ea-app {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 380px;
+}
+
 #easyadmin-apps .ea-app.ea-drop {
     border-color: var(--ea-drop);
     box-shadow: 0 0 0 2px var(--ea-drop);
@@ -289,7 +302,15 @@
  * "Built-in apps" (hidden until "Show Splunk's built-in apps" is ticked). Each
  * is a box of its own in a row fixed to the window's bottom centre, so showing
  * them never moves anything under the pointer, and they clear Splunk's left
- * navigation and the panel on the right. Hovering a box opens its list.
+ * navigation. Hovering a box opens its list in a panel of columns above the
+ * row, as wide as the window allows and no taller than the space above the
+ * row, so hundreds of apps show at once. Only one list is open at a time: they
+ * share that space. A list that still does not fit has a strip at each end
+ * ("More apps") that scrolls it while the dragged objects are held over it:
+ * the wheel and a browser's edge autoscroll are unreliable mid-drag and show
+ * nothing to say there is more. While the details panel is open the row and
+ * the list stay to its left.
+ * Plain px, vw and vh only: the asset tests read a variable in a rule as a colour.
  */
 #easyadmin-apps .ea-hidden-drop,
 #easyadmin-apps .ea-hidden-area {
@@ -307,6 +328,14 @@
     z-index: 950;
 }
 
+/* The panel is 440px wide plus a 16px gap: centre the row in what is left of the window. */
+@media (min-width: 700px) {
+    #easyadmin-apps.ea-panel-open .ea-hidden-drop.ea-show {
+        left: calc((100vw - 456px) / 2);
+    }
+}
+
+/* Not positioned, so the list below is placed against the fixed row. */
 #easyadmin-apps .ea-hidden-area.ea-show {
     display: block;
     width: 320px;
@@ -329,23 +358,77 @@
     font-size: 12px;
 }
 
-#easyadmin-apps .ea-hidden-list {
+/* 200px each side leaves room for Splunk's left navigation around the centred panel. */
+#easyadmin-apps .ea-hidden-pop {
     display: none;
+    flex-direction: column;
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    box-sizing: border-box;
+    width: 960px;
+    max-width: calc(100vw - 400px);
+    max-height: calc(100vh - 220px);
+    color: var(--ea-fg);
+    background: var(--ea-bg);
+    border: 2px dashed var(--ea-drop);
+    box-shadow: 0 2px 8px var(--ea-shadow);
+}
+
+@media (min-width: 700px) {
+    #easyadmin-apps.ea-panel-open .ea-hidden-pop {
+        max-width: calc(100vw - 456px - 240px);
+    }
+}
+
+#easyadmin-apps .ea-hidden-area.ea-hidden-open .ea-hidden-pop {
+    display: flex;
+}
+
+#easyadmin-apps .ea-hidden-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    align-content: start;
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
     list-style: none;
     margin: 0;
     padding: 0;
-    max-height: 50vh;
     overflow-y: auto;
-    border-top: 1px solid var(--ea-border);
-}
-
-#easyadmin-apps .ea-hidden-area.ea-hidden-open .ea-hidden-list {
-    display: block;
 }
 
 #easyadmin-apps .ea-hidden-target {
-    padding: 6px 12px;
+    padding: 4px 8px;
+    font-size: 12px;
+    line-height: 16px;
     border-bottom: 1px solid var(--ea-grid);
+    overflow-wrap: anywhere;
+}
+
+/* Shown only while there is more in that direction. */
+#easyadmin-apps .ea-hidden-scroll {
+    display: none;
+    flex: 0 0 auto;
+    padding: 6px 12px;
+    text-align: center;
+    font-weight: 600;
+    color: var(--ea-fg);
+    background: var(--ea-head);
+    border-top: 1px solid var(--ea-border);
+    border-bottom: 1px solid var(--ea-border);
+}
+
+#easyadmin-apps .ea-hidden-scroll.ea-scroll-more {
+    display: block;
+}
+
+#easyadmin-apps .ea-hidden-scroll.ea-scrolling {
+    color: var(--ea-fg);
+    background: var(--ea-drop-bg);
+    outline: 2px solid var(--ea-drop);
+    outline-offset: -2px;
 }
 
 #easyadmin-apps .ea-hidden-target.ea-drop {
@@ -959,6 +1042,7 @@
     min-width: 0;
 }
 
+#easyadmin-apps .ea-app-perms,
 #easyadmin-apps .ea-clone {
     flex: none;
     margin-left: auto;
@@ -1136,4 +1220,41 @@
 
 #easyadmin-apps .ea-setting-problem {
     min-height: 1em;
+}
+
+/* An app with staged permissions is outlined like a staged object: the same colour, and a text badge beside it. */
+#easyadmin-apps .ea-app.ea-app-changed {
+    box-shadow: inset 3px 0 0 var(--ea-changed);
+}
+
+#easyadmin-apps .ea-app.ea-app-changed .ea-app-head {
+    background: var(--ea-changed-bg);
+}
+
+/* The x on an app's "permissions changed" badge: the same look as the one on an object's badge. */
+#easyadmin-apps .ea-discard-app-perms {
+    margin-left: 4px;
+    padding: 0 3px;
+    min-width: 16px;
+    min-height: 16px;
+    border: none;
+    background: none;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-apps .ea-discard-app-perms:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+#easyadmin-apps .ea-discard-app-perms:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-apps .ea-panel-warning {
+    display: block;
+    padding: 4px 8px;
 }

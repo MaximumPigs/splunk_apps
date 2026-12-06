@@ -32,7 +32,7 @@ class FakeGateway(object):
             roles if roles is not None else {"user": {}, "power": {}, "admin": {}}).items())
         self.apps = list(apps)
         self.context = {"username": username, "capabilities": list(user_capabilities),
-                        "roles": ["admin"], "theme": None}
+                        "roles": ["admin"]}
         self.refuse = set(refuse)      # users splunkd will not let us write
         self.drop_roles = set(drop_roles)  # roles splunkd silently ignores
         self.writes = []
@@ -175,6 +175,10 @@ def refused(raw, match, known=KNOWN):
         users_core.parse_changes(raw, known)
     assert match in str(error.value)
     return error.value
+
+
+def test_model_has_no_theme_field():
+    assert "theme" not in model({})
 
 
 @pytest.mark.parametrize("field", ["password", "oldpassword", "theme", "createrole",

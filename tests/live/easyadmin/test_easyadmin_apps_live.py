@@ -50,11 +50,31 @@ def objects(splunk):
     """Create local macros and views; delete them afterwards from every app and namespace."""
     made = []
 
-    def macro(owner="nobody", app="search"):
-        name = "easyadmin_live_%d_%d" % (int(time.time() * 1000), len(made))
-        splunk.request("POST", "/servicesNS/%s/%s/admin/macros" % (q(owner), app),
-                       {"name": name, "definition": "index=_internal"})
+    def macro(owner="nobody", app="search", args=None, suffix=""):
+        # ``suffix`` is a macro's "(N)": the stamp stays before it.
+        name = "easyadmin_live_%d_%d%s" % (int(time.time() * 1000), len(made), suffix)
+        form = {"name": name, "definition": "index=_internal"}
+        if args:
+            form["args"] = args
+        splunk.request("POST", "/servicesNS/%s/%s/admin/macros" % (q(owner), app), form)
         made.append(("admin/macros", name, owner))
+        return name
+
+    def track(endpoint, name, owner="nobody"):
+        """Delete this object at the end too: a clone's name is new, so the test registers it."""
+        made.append((endpoint, name, owner))
+
+    def datamodel():
+        name = "easyadmin_live_dm_%d" % int(time.time() * 1000)
+        body = {"modelName": name, "displayName": "Easyadmin live probe", "description": "",
+                "objectSummary": {"Event-Based": 1, "Transaction-Based": 0, "Search-Based": 0},
+                "objects": [{"objectName": "root", "displayName": "Root", "parentName": "BaseEvent",
+                             "comment": "", "fields": [], "calculations": [], "lineage": "root",
+                             "constraints": [{"search": "index=_internal", "owner": "root"}]}],
+                "objectNameList": ["root"]}
+        splunk.request("POST", "/servicesNS/nobody/search/datamodel/model",
+                       {"name": name, "description": json.dumps(body)})
+        made.append(("datamodel/model", name, "nobody"))
         return name
 
     def view(app="search"):
@@ -64,7 +84,8 @@ def objects(splunk):
         made.append(("data/ui/views", name, "nobody"))
         return name
 
-    yield type("Objects", (), {"macro": staticmethod(macro), "view": staticmethod(view)})
+    yield type("Objects", (), {"macro": staticmethod(macro), "view": staticmethod(view),
+                               "track": staticmethod(track), "datamodel": staticmethod(datamodel)})
 
     for endpoint, name, owner in made:
         for ns in {owner, "nobody", "admin"}:
@@ -331,6 +352,109 @@ def test_props_objects_and_tags_are_not_offered_for_copying(splunk):
     assert caught.value.status == 400 and "cannot be copied" in str(caught.value)
 
 
+# ------------------------------------------------------------------ cloning
+
+def _entry(splunk, ns, app, endpoint, name):
+    return splunk.request("GET", "/servicesNS/%s/%s/%s/%s" % (q(ns), q(app), endpoint, q(name)))["entry"][0]
+
+
+def test_clone_creates_a_copy_in_the_same_app_and_keeps_the_original(splunk, objects):
+    name = objects.macro()
+    clone = name + "_clone1"
+    objects.track("admin/macros", clone)
+    splunk.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(name),
+                   {"sharing": "global", "owner": "nobody", "perms.read": "*", "perms.write": "admin,power"})
+    obj = find(model(splunk), "macro", name)
+    result = apply(splunk, [ref(obj, clone_as=clone)])
+    assert result["applied"] == 1, result
+    outcome = result["results"][0]
+    assert outcome["message"] == 'Cloned search macro "%s" as "%s" in "search".' % (name, clone)
+    assert outcome["key"] == "\u0000".join(["macro", "nobody", "search", clone])
+    source = _entry(splunk, "nobody", "search", "admin/macros", name)
+    copy = _entry(splunk, "nobody", "search", "admin/macros", clone)
+    assert copy["acl"]["app"] == "search"
+    for field in ("owner", "sharing"):
+        assert copy["acl"][field] == source["acl"][field]
+    assert copy["acl"]["perms"] == source["acl"]["perms"] == {"read": ["*"], "write": ["admin", "power"]}
+    assert copy["content"]["definition"] == source["content"]["definition"] == "index=_internal"
+    # Naming the clone a second time is refused, not overwritten.
+    again = apply(splunk, [ref(obj, clone_as=clone)])
+    assert again["failed"] == 1 and 'already exists in "search"' in again["results"][0]["message"]
+    # The page lists both.
+    listed = model(splunk)
+    assert find(listed, "macro", name) and find(listed, "macro", clone)
+
+
+def test_clone_of_a_macro_with_arguments_keeps_the_count_at_the_end(splunk, objects):
+    name = objects.macro(args="x", suffix="(1)")
+    base = name[:-len("(1)")]
+    clone = base + "_clone1(1)"
+    objects.track("admin/macros", clone)
+    obj = find(model(splunk), "macro", name)
+    result = apply(splunk, [ref(obj, clone_as=clone)])
+    assert result["applied"] == 1, result
+    assert _entry(splunk, "nobody", "search", "admin/macros", clone)["content"]["args"] == "x"
+    # The page's other choice, the suffix after the count, is what splunkd refuses.
+    wrong = apply(splunk, [ref(obj, clone_as=name + "_clone2")])
+    assert wrong["failed"] == 1, wrong
+    assert find(model(splunk), "macro", name + "_clone2") is None
+
+
+def test_private_clone_stays_private_to_its_owner(splunk, objects):
+    name = objects.macro(owner="admin")
+    clone = name + "_clone1"
+    objects.track("admin/macros", clone, "admin")
+    obj = find(model(splunk), "macro", name)
+    assert obj["sharing"] == "user" and obj["ns"] == "admin"
+    result = apply(splunk, [ref(obj, clone_as=clone)])
+    assert result["applied"] == 1, result
+    copied = find(model(splunk), "macro", clone)
+    assert (copied["app"], copied["sharing"], copied["ns"], copied["owner"]) == ("search", "user", "admin", "admin")
+
+
+def test_clone_of_a_dashboard_and_a_data_model_keeps_their_source(splunk, objects):
+    view = objects.view()
+    view_clone = view + "_clone1"
+    objects.track("data/ui/views", view_clone)
+    model_name = objects.datamodel()
+    model_clone = model_name + "_clone1"
+    objects.track("datamodel/model", model_clone)
+    document = model(splunk)
+    result = apply(splunk, [ref(find(document, "view", view), clone_as=view_clone),
+                            ref(find(document, "datamodel", model_name), clone_as=model_clone)])
+    assert result["applied"] == 2, result
+    source = _entry(splunk, "nobody", "search", "data/ui/views", view)["content"]["eai:data"]
+    assert _entry(splunk, "nobody", "search", "data/ui/views", view_clone)["content"]["eai:data"] == source
+    copied = json.loads(_entry(splunk, "nobody", "search", "datamodel/model", model_clone)["content"]["description"])
+    original = json.loads(_entry(splunk, "nobody", "search", "datamodel/model", model_name)["content"]["description"])
+    assert copied["modelName"] == model_clone
+    # Observed on 10.6.1: the display name is the source's.
+    assert copied["displayName"] == original["displayName"] == "Easyadmin live probe"
+
+
+def test_clone_is_made_before_the_source_is_deleted_in_the_same_apply(splunk, objects):
+    name = objects.macro()
+    clone = name + "_clone1"
+    objects.track("admin/macros", clone)
+    obj = find(model(splunk), "macro", name)
+    result = apply(splunk, [ref(obj, delete=True), ref(obj, clone_as=clone)])
+    assert result["applied"] == 2, result
+    assert find(model(splunk), "macro", name) is None
+    assert find(model(splunk), "macro", clone) is not None
+
+
+def test_clone_requests_for_other_edits_or_types_are_refused(splunk, objects):
+    name = objects.macro()
+    obj = find(model(splunk), "macro", name)
+    with pytest.raises(SplunkError) as caught:
+        apply(splunk, [ref(obj, clone_as=name + "_clone1", move_to="launcher")])
+    assert caught.value.status == 400 and "staged on its own" in str(caught.value)
+    source = next(o for o in model(splunk)["objects"] if o["type"] == "extraction")
+    with pytest.raises(SplunkError) as caught:
+        apply(splunk, [ref(source, clone_as="x_clone1")])
+    assert caught.value.status == 400 and "cannot be cloned" in str(caught.value)
+
+
 # -------------------------------------------------------- explicit settings
 
 def _details(client, obj):
@@ -386,13 +510,13 @@ def test_shipped_reports_are_not_offered_as_movable(splunk):
         assert shipped[0]["copyable"] is True
 
 
-def test_details_and_precedence_do_not_read_the_theme_preference(splunk, sandbox, objects, search):
-    # The capability check behind the details panel and the precedence view
-    # needs current-context only. Reading the theme (user-prefs) as well cost
-    # a second splunkd request per click, so splunkd's own access log must
-    # show current-context for this user and never user-prefs. The model GET
-    # does read the theme, so this sandbox user must never call it: the
-    # object is found with the admin client.
+def test_no_easyadmin_endpoint_reads_the_theme_preference(splunk, sandbox, objects, search):
+    # The models, the details panel and the precedence view need
+    # current-context only. Reading the theme (user-prefs) as well cost a
+    # second splunkd request per call, so splunkd's own access log must show
+    # current-context for this user and never user-prefs. The object is found
+    # with the admin client; the sandbox user then calls the details, conf and
+    # all three model endpoints.
     #
     # An absent line proves nothing while the log is still being indexed (it
     # lags the request by seconds), so the absence is only checked after a
@@ -410,6 +534,8 @@ def test_details_and_precedence_do_not_read_the_theme_preference(splunk, sandbox
     details = _details(client, obj)
     assert details["explicit"] is not None   # the capability check still sees admin_all_objects
     assert client.request("GET", "/services/easyadmin/conf")["confs"]
+    for path in ("roles", "users", "apps"):
+        client.request("GET", "/services/easyadmin/" + path)
     context = ea.wait_for_access_rows(search, user, "/services/authentication/current-context*")
     assert context, "no current-context request by %s in splunkd_access within 90s" % user
     marker_rows = ea.wait_for_marker(client, search, user)
@@ -467,3 +593,40 @@ def test_order_probe_skips_when_no_marker_was_searchable(monkeypatch):
                         lambda client, count=40: ("splktest_order_x", [(1, 0, 0, 0), (2, 0, 0, 0)]))
     with pytest.raises(pytest.skip.Exception):
         test_access_log_becomes_searchable_in_request_order(NoSearchClient())
+
+
+def test_model_holds_exactly_what_each_type_lists(splunk):
+    # The model is built from the per-type lists, read in parallel threads. This
+    # is the check that simpleRequest is safe there: a list that lost or mixed up
+    # entries under threads would differ from the same list read on its own.
+    import easyadmin_apps_core as core
+
+    document = model(splunk)
+    in_model = {}
+    for obj in document["objects"]:
+        in_model.setdefault(obj["type"], set()).add(obj["key"])
+    listed_types = 0
+    for type_id, spec in core.TYPES.items():
+        try:
+            entries = splunk.request("GET", "/servicesNS/-/-/%s" % spec["endpoint"],
+                                     {"count": 0, "f": "disabled"})["entry"]
+        except SplunkError:
+            continue  # a type the admin may not list: the model warns about it instead
+        listed_types += 1
+        direct = set()
+        for entry in entries:
+            built = core.build_object(type_id, {"name": entry.get("name"), "id": entry.get("id"),
+                                                "acl": entry.get("acl") or {}, "links": entry.get("links") or {},
+                                                "fields": entry.get("fields") or {},
+                                                "content": entry.get("content") or {}})
+            if built["name"] and built["app"]:
+                direct.add(built["key"])
+        assert in_model.get(type_id, set()) == direct, type_id
+    assert listed_types >= 10
+
+
+def test_model_reports_how_long_the_server_took(splunk):
+    # Proves the handler that answered is the one that lists in parallel (a
+    # persistent handler can keep serving old code after a deploy).
+    document = model(splunk)
+    assert isinstance(document["server_ms"], int) and document["server_ms"] >= 0

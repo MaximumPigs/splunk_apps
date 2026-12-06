@@ -107,6 +107,41 @@ def test_merged_continuation_lines_survive():
     assert conf_core.parse_conf(merged)[0][1]["x"] == "1"
 
 
+def test_merged_local_install_state_keys_are_dropped_and_defaults_kept():
+    _name, gz, _info = export.build_package("demo", entries(**{
+        "default/app.conf": APP_CONF + b"\n[install]\nstate = enabled\nis_configured = false\nbuild = 3\n",
+        "local/app.conf": (b"[install]\nstate = disabled\nis_configured = true\n"
+                           b"install_source_checksum = abc\ninstall_source_local_checksum = def\nbuild = 4\n\n"
+                           b"[ui]\nlabel = Changed\n")}), merge=True)
+    app_conf = conf_of(members(gz), "demo/default/app.conf")
+    assert app_conf["install"] == {"state": "enabled", "is_configured": "false", "build": "4"}
+    assert app_conf["ui"]["label"] == "Changed"
+
+
+def test_merged_local_only_app_conf_is_filtered_too():
+    items = [e for e in entries(**{
+        "local/app.conf": (b"[launcher]\nversion = 2.0.0\n\n[install]\nis_configured = true\n"
+                           b"install_source_checksum = abc\n")}) if e[0] != "default/app.conf"]
+    name, gz, _info = export.build_package("demo", items, merge=True)
+    app_conf = conf_of(members(gz), "demo/default/app.conf")
+    assert "install" not in app_conf and app_conf["launcher"] == {"version": "2.0.0"}
+    assert name == "demo-2.0.0.spl"
+
+
+def test_merged_install_stanza_emptied_by_the_drop_is_not_written():
+    _name, gz, _info = export.build_package("demo", entries(**{
+        "local/app.conf": b"[install]\ninstall_source_checksum = abc\n"}), merge=True)
+    text = members(gz)["demo/default/app.conf"].decode()
+    assert "[install]" not in text and "install_source_checksum" not in text
+
+
+def test_drop_install_state_leaves_its_input_and_other_stanzas_alone():
+    stanzas = [("install", {"state": "disabled", "build": "2"}), ("package", {"state": "x"})]
+    result = export.drop_install_state(stanzas)
+    assert result == [("install", {"build": "2"}), ("package", {"state": "x"})]
+    assert stanzas[0][1] == {"state": "disabled", "build": "2"}
+
+
 # ---------------------------------------------------------------- unmerged
 
 def test_unmerged_keeps_local_and_local_meta_unchanged():
@@ -116,6 +151,12 @@ def test_unmerged_keeps_local_and_local_meta_unchanged():
     assert files["demo/metadata/local.meta"] == b"[macros/one]\nowner = admin\n"
     assert files["demo/default/macros.conf"].startswith(b"# shipped macros")
     assert files["demo/local/data/ui/views/v.xml"] == b"<view>local</view>"
+
+
+def test_unmerged_keeps_local_app_conf_install_keys_byte_for_byte():
+    text = b"[install]\nis_configured = true\ninstall_source_checksum = abc\n"
+    _name, gz, _info = export.build_package("demo", entries(**{"local/app.conf": text}), merge=False)
+    assert members(gz)["demo/local/app.conf"] == text
 
 
 # ----------------------------------------------------------------- left out
