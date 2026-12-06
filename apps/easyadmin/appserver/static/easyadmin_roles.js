@@ -28,6 +28,10 @@ require([
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/roles');
+    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
+    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
+        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
+        + '/user-prefs/data/user-prefs/general');
     // Joins role, field and item into one key. NUL cannot occur in any of them.
     var SEP = '\u0000';
 
@@ -36,8 +40,9 @@ require([
     // ---------------------------------------------------------------- theme
     //
     // The page follows the user's theme preference. Classic dashboards do
-    // not pick it up on their own, so the page reloads with ?theme= when
-    // Splunk drew the other theme (matchSplunkTheme). The panel's palette
+    // not pick it up on their own, so the page reads the preference first
+    // (start) and reloads with ?theme= when Splunk drew the other theme
+    // (matchSplunkTheme), before any data is fetched. The panel's palette
     // then matches whatever Splunk drew, by measuring the background behind
     // it rather than depending on how a given Splunk version marks its dark
     // theme in the DOM.
@@ -234,6 +239,33 @@ require([
         return found;
     }
 
+    // Reads the theme preference from the user's own user-prefs through Splunk
+    // Web's proxy (the same splunkd endpoint the app's server side reads, with
+    // the same token), and reloads in that theme *before* the model is
+    // fetched, so the data is loaded once, not once per theme. A preference
+    // that cannot be read is not an error: the page stays in the theme Splunk
+    // drew and loads its data.
+    function start() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: PREFS_ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false,
+            timeout: 5000
+        }).done(function (prefs) {
+            var entry = prefs && prefs.entry && prefs.entry[0];
+            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
+                return;  // reloading in the right theme; no data is loaded yet
+            }
+            load();
+        }).fail(function () {
+            load();
+        });
+    }
+
     function load() {
         state.busy = true;
         render();
@@ -244,9 +276,6 @@ require([
             data: { output_mode: 'json' },
             cache: false
         }).done(function (data) {
-            if (matchSplunkTheme(data.theme)) {
-                return;  // reloading in the right theme; nothing to render
-            }
             state.data = data;
             state.explicit = indexExplicit(data);
             if (!state.tabId && data.tabs.length) {
@@ -1440,5 +1469,5 @@ require([
         return undefined;
     });
 
-    load();
+    start();
 });

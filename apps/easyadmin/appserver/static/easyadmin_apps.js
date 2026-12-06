@@ -28,6 +28,10 @@ require([
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/apps');
+    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
+    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
+        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
+        + '/user-prefs/data/user-prefs/general');
     var CONF_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/conf');
     // A long list of <details> is slow to draw; past this the view asks for a filter.
     var MAX_STANZAS = 300;
@@ -38,8 +42,9 @@ require([
     // ---------------------------------------------------------------- theme
     //
     // Same approach as the role management page (playbook follow-user-theme):
-    // reload once with ?theme=<preference> when Splunk drew the other theme,
-    // then style the panel from the background Splunk actually drew.
+    // read the preference first (start), reload once with ?theme=<preference>
+    // when Splunk drew the other theme, before any data is fetched, then style
+    // the panel from the background Splunk actually drew.
 
     function luminance(css) {
         var parts = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/.exec(css || '');
@@ -833,6 +838,33 @@ require([
         syncApps();
     }
 
+    // Reads the theme preference from the user's own user-prefs through Splunk
+    // Web's proxy (the same splunkd endpoint the app's server side reads, with
+    // the same token), and reloads in that theme *before* the model is
+    // fetched, so the data is loaded once, not once per theme. A preference
+    // that cannot be read is not an error: the page stays in the theme Splunk
+    // drew and loads its data.
+    function start() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: PREFS_ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false,
+            timeout: 5000
+        }).done(function (prefs) {
+            var entry = prefs && prefs.entry && prefs.entry[0];
+            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
+                return;  // reloading in the right theme; no data is loaded yet
+            }
+            load();
+        }).fail(function () {
+            load();
+        });
+    }
+
     function load() {
         state.busy = true;
         state.busyText = state.data ? 'Reloading apps and knowledge objects...' : null;
@@ -844,9 +876,6 @@ require([
             data: { output_mode: 'json' },
             cache: false
         }).done(function (data) {
-            if (matchSplunkTheme(data.theme)) {
-                return;  // reloading in the right theme; nothing to render
-            }
             state.data = data;
             index(data);
             if (!state.types) { state.types = commonTypes(); }
@@ -3748,5 +3777,5 @@ require([
         return undefined;
     });
 
-    load();
+    start();
 });

@@ -88,3 +88,53 @@ def test_other_theme_in_url_is_corrected_once(web, open_view, shot):
     shot(page, "role_management-from-%s" % other)
     assert "theme=%s" % preference in page.url
     assert ("ea-dark" in (page.get_attribute(ROOT, "class") or "")) == (preference == "dark")
+
+
+# Each page and the path of the model it fetches. The third item is the
+# selector that exists only once that model has loaded and drawn.
+MODEL_VIEWS = [
+    ("role_management", "roles", "#easyadmin-roles table.ea-table"),
+    ("user_management", "users", "#easyadmin-users table.ea-table"),
+    ("app_management", "apps", "#easyadmin-apps .ea-grid"),
+]
+
+
+@pytest.mark.parametrize("view,name,ready", MODEL_VIEWS, ids=[v[0] for v in MODEL_VIEWS])
+def test_opened_in_the_other_theme_the_model_is_fetched_once(web, open_view, view, name, ready):
+    """The page decides its theme before it loads data, so the data loads once.
+
+    It used to fetch the whole model, find out from it that Splunk drew the
+    other theme, reload, and fetch the model again: slow on a big instance.
+    """
+    page = open_view(APP, VIEW, ready=READY)
+    preference = _theme_preference(web, page)
+    if preference not in ("light", "dark"):
+        pytest.skip("signed-in user has no light/dark theme preference (got %r)" % preference)
+    other = "light" if preference == "dark" else "dark"
+
+    # Only the page's own model, not Splunk's servicesNS/.../easyadmin/apps/local
+    # and not the apps page's separate /conf request.
+    suffix = "/services/easyadmin/" + name
+    fetched = []
+
+    def on_request(request):
+        if request.method == "GET" and request.url.split("?")[0].endswith(suffix):
+            fetched.append((request.url, request.frame.url))
+
+    page.on("request", on_request)
+    try:
+        page = open_view(APP, view, theme=other, ready=ready)
+        page.wait_for_timeout(1000)  # a late second request would land here
+    finally:
+        page.remove_listener("request", on_request)
+    assert "theme=%s" % preference in page.url
+    assert len(fetched) == 1, "model fetched %d times: %r" % (len(fetched), fetched)
+    assert "theme=%s" % preference in fetched[0][1], "fetched while still in the other theme"
+
+
+def test_page_loads_when_the_theme_preference_cannot_be_read(open_view, page, page_log):
+    """A failed preference request is not an error: the page still loads its data."""
+    page.route("**/user-prefs/data/user-prefs/general*", lambda route: route.abort())
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(READY).count() == 1
+    assert page_log(page).page_errors == []

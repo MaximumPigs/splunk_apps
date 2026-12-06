@@ -515,6 +515,30 @@ def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
 
 
+def test_a_user_without_edit_user_can_read_their_theme_preference(sandbox, web):
+    """The page reads the theme from the user's own prefs, so no extra rights are needed.
+
+    A refused read would leave such a user in whichever theme Splunk drew.
+    """
+    viewer_role = sandbox.create_role(label="easyadmin_uui_pref", imported_roles="user")
+    name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_uui_pref")
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [viewer_role])
+    statuses = []
+    try:
+        page = web.new_user_page(name, password)
+        # Splunk Web reads the same endpoint for itself, so this sees more than the
+        # page's own request; what matters is that none of them is refused.
+        own = "/servicesNS/%s/user-prefs/data/user-prefs/general" % name
+        page.on("response", lambda r: statuses.append(r.status)
+                if r.url.split("?")[0].endswith(own) else None)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Read-only session failed: %s" % exc)
+    assert statuses and set(statuses) == {200}, "preference requests answered %r" % statuses
+
+
 # ------------------------------------------------------------- filter
 
 def test_the_filter_narrows_the_rows_after_a_pause(sandbox, open_view):
