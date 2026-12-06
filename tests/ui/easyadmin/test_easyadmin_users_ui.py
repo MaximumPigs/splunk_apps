@@ -448,7 +448,7 @@ def test_a_failed_first_load_offers_a_retry(web, page):
 
 # ---------------------------------------------------------- read-only
 
-def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page, web, user, role, shot):
+def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(page, web, user, role, shot):
     """No LDAP or SAML on the dev target, so the model is stubbed to report one as such.
 
     This proves the page's handling of the model's ``editable`` and ``reason``; what the
@@ -478,8 +478,16 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_the_reason(page
     assert not _box(page, user, role).is_checked()
     assert "ea-changed" not in _classes(_cell(_box(page, user, role)))
     header = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % user)
-    assert header.locator(".ea-reason").inner_text() == reason
+    # The sentence is no longer drawn as a line: the sign-in type is a tag and the
+    # reason is its hover text (and read by screen readers).
+    assert header.locator(".ea-reason").count() == 0
+    assert header.locator(".ea-signin").inner_text() == "LDAP"
+    assert header.locator(".ea-signin").get_attribute("title") == reason
+    assert header.locator(".ea-sr-only").text_content() == reason
     assert header.locator(".ea-readonly").inner_text() == "read-only"
+    assert header.locator(".ea-readonly").get_attribute("title") == reason
+    assert ("is read-only and tagged with how it signs in (such as SAML); hover the tag for why."
+            in page.locator(ROOT + " .ea-legend").inner_text())
     _open_tab(page, "Settings")
     for field in ("realname", "email", "tz", "defaultApp"):
         assert _input(page, user, field).is_disabled()

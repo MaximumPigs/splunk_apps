@@ -468,7 +468,8 @@ require([
     }
 
     // The first column: the user's name, a "you" mark on the signed-in
-    // account, and for an account that cannot be edited here, why.
+    // account, and for an account that cannot be edited here, a tag with how it
+    // signs in. The reason is the tag's hover text (and read by screen readers).
     function userHeader(user, withBox) {
         var $name = el('th', 'ea-role ea-user').attr('scope', 'row');
         if (withBox) {
@@ -483,8 +484,9 @@ require([
             $name.append(el('span', 'ea-badge ea-you', 'you'));
         }
         if (!user.editable) {
-            $name.append(el('span', 'ea-badge ea-readonly', 'read-only'));
-            $name.append(el('div', 'ea-reason', user.reason));
+            $name.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', user.reason));
+            $name.append(el('span', 'ea-badge ea-signin', user.type).attr('title', user.reason));
+            $name.append(el('span', 'ea-sr-only', user.reason));
         }
         if (user.realname) {
             $name.attr('title', user.name + ' (' + user.realname + ')');
@@ -907,7 +909,7 @@ require([
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
-                'A user Splunk does not report as a native Splunk user is read-only, with the reason shown.';
+                'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
         return 'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +

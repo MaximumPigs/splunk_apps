@@ -224,8 +224,9 @@ warning, not a block, as on Role management.
 
 **Users that sign in elsewhere.** Only users Splunk reports with the type
 `Splunk` can be edited. Any other user is listed read-only, with a "read-only"
-mark and the reason, and the app refuses a write to them even if asked
-directly. This is meant for users whose roles come from group mappings (LDAP or
+badge and a second badge showing the type Splunk reports for the user (such as
+`SAML`); hovering either gives the reason, and the app refuses a write to them
+even if asked directly. This is meant for users whose roles come from group mappings (LDAP or
 SAML), which must be changed there. The `type` values Splunk reports for such
 users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as

@@ -352,22 +352,33 @@
 }
 
 /* User rows: the name, a mark on the signed-in account, and for an account
- * that cannot be edited here, the reason. */
+ * that cannot be edited here, a "read-only" mark and a tag with how it signs
+ * in (the reason is their hover text). */
 #easyadmin-users .ea-table th.ea-user {
     max-width: 280px;
     white-space: normal;
 }
 
-#easyadmin-users .ea-user .ea-reason {
-    margin-top: 2px;
-    font-size: inherit;
-    color: var(--ea-muted);
-}
-
-#easyadmin-users .ea-user .ea-readonly {
+#easyadmin-users .ea-user .ea-readonly,
+#easyadmin-users .ea-user .ea-signin {
+    cursor: help;
+    white-space: nowrap;
     background: var(--ea-info-bg);
     color: var(--ea-fg);
     border: 1px solid var(--ea-info-edge);
+}
+
+/* Read by screen readers, not drawn. */
+#easyadmin-users .ea-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
 }
 
 /* The settings table's selects and its two action columns. */
