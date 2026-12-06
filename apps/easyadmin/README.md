@@ -36,6 +36,9 @@ Roles**, then a role's name) can change, and nothing more. Its tabs follow
 the editor's: each attribute below was matched to the editor's control on
 Splunk Enterprise 10.6.1.
 
+Column names on the checkbox tabs are drawn at an angle, rising to the right, so
+each column stays one checkbox wide; hover a header for its full name.
+
 | Tab | Columns | Role attributes | Editor tab and control |
 | --- | --- | --- | --- |
 | **Indexes** | every index, one checkbox each | `srchIndexesAllowed`, `srchIndexesDefault` | Indexes: *Included*, *Default* (and its wildcard box) |
@@ -192,7 +195,8 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
 [Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
 - **Roles** has the users down the side and every role across the top, one
-  checkbox per cell. A tick means the user holds the role directly. A shaded
+  checkbox per cell. The role names are drawn at an angle, rising to the right.
+  A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because
   Splunk refuses a user with no role.

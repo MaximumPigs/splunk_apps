@@ -236,6 +236,22 @@ def test_an_added_column_keeps_its_highlight_on_hover():
     assert background("#easyadmin-roles .ea-table thead th.ea-column-added") == ["--ea-added-bg"]
 
 
+@pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
+def test_column_names_are_drawn_at_an_angle(css, page):
+    """Column names rise to the right at 40 degrees. A sticky header cell is its own stacking
+    context, so the next column's background would paint over a name that reaches into it: the
+    header row (thead) is the sticky element, and the cells are not."""
+    def rules(selector):
+        return [body for sel, body in _blocks(css)
+                if selector in [s.strip() for s in sel.split(",")]]
+    root = "#easyadmin-%s .ea-table" % page
+    label = " ".join(rules(root + " thead th.ea-column .ea-column-label"))
+    assert "rotate(-40deg)" in label
+    assert "writing-mode" not in label
+    assert "position: sticky" in " ".join(rules(root + " thead"))
+    assert "position: sticky" not in " ".join(rules(root + " thead th"))
+
+
 def _media_of_rules(css):
     """[(media prelude or None, selector, body)] for each rule, tracking @media nesting by brace depth."""
     text = _text(css)

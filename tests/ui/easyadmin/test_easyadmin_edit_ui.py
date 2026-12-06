@@ -921,3 +921,55 @@ def test_read_only_user_sees_a_read_only_page(web, sandbox, shot):
     assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
     # Export changes nothing, so a read-only user may use it.
     assert page.locator(ROOT + " button.ea-export").is_enabled()
+
+
+# ------------------------------------------------- angled column names
+
+JS_ANGLE_CHECK = """(root) => {
+    const table = document.querySelector(root + " table.ea-table");
+    const head = table.tHead.getBoundingClientRect();
+    const labels = Array.from(table.querySelectorAll("th.ea-column .ea-column-label"));
+    const m = new DOMMatrix(getComputedStyle(labels[0]).transform);
+    const out = {angle: Math.atan2(m.b, m.a) * 180 / Math.PI, outside: [], covers: [], wide: []};
+    labels.forEach((label) => {
+        const r = label.getBoundingClientRect();
+        const th = label.closest("th");
+        const box = th.querySelector(".ea-select-column").getBoundingClientRect();
+        const name = label.querySelector(".ea-column-name").textContent;
+        if (r.top < head.top - 1) { out.outside.push(name); }
+        if (r.bottom > box.top + 1) { out.covers.push(name); }
+        if (th.getBoundingClientRect().width >= 48) { out.wide.push(name); }
+    });
+    return out;
+}"""
+
+JS_STICKY_CHECK = """(root) => {
+    const wrap = document.querySelector(root + " .ea-table-wrap");
+    if (wrap.scrollHeight <= wrap.clientHeight) { return null; }
+    wrap.scrollTop = 200;
+    const head = document.querySelector(root + " table.ea-table thead").getBoundingClientRect();
+    return head.top - wrap.getBoundingClientRect().top;
+}"""
+
+
+def _assert_names_rise_at_an_angle(page):
+    """Names rise to the right at 40 degrees (a computed matrix angle of -40), the header row is
+    tall enough for the longest one, no name covers a tick box, each column stays one box wide
+    and the header row stays at the top of the grid when it scrolls."""
+    found = page.evaluate(JS_ANGLE_CHECK, ROOT)
+    assert abs(found["angle"] + 40) <= 1, found
+    assert found["outside"] == [], "names cut off above the header: %s" % found
+    assert found["covers"] == [], "names reach down over a tick box: %s" % found
+    assert found["wide"] == [], "columns wider than one box: %s" % found
+    offset = page.evaluate(JS_STICKY_CHECK, ROOT)
+    if offset is not None:
+        assert abs(offset) <= 1, "header row left the top of the grid: %s" % offset
+
+
+def test_column_names_rise_at_an_angle(sandbox, open_view, shot):
+    """Role names across the top of the Inheritance tab, one with a long name."""
+    sandbox.create_role(label="easyadmin_angled_long_name")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    _assert_names_rise_at_an_angle(page)
+    shot(page, "angled-column-names")

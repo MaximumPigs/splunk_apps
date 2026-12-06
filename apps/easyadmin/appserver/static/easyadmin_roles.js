@@ -703,6 +703,31 @@ require([
         return $row;
     }
 
+    // Column names are drawn out of the flow at LABEL_ANGLE degrees, so they take no room
+    // in the header row: size the row for the longest one (its width times sin(angle), plus
+    // a line's height times cos(angle), the tick box below and some slack for a late web
+    // font). Every width is read before the one write, so a big grid is measured once.
+    var LABEL_ANGLE = 40;
+    var LABEL_MAX_WIDTH = 220;
+    var LABEL_BELOW = 28;
+    var LABEL_SLACK = 4;
+
+    function fitColumnHeads(table) {
+        var labels = table.tHead.querySelectorAll('.ea-column-label');
+        if (!labels.length) { return; }
+        var radians = LABEL_ANGLE * Math.PI / 180;
+        var widest = 0;
+        var i;
+        for (i = 0; i < labels.length; i += 1) {
+            widest = Math.max(widest, labels[i].offsetWidth);
+        }
+        // A grid in a hidden container measures 0: assume the longest allowed name.
+        if (!widest) { widest = LABEL_MAX_WIDTH; }
+        var line = labels[0].offsetHeight || 18;
+        table.tHead.rows[0].style.height = Math.ceil(
+            widest * Math.sin(radians) + line * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
+    }
+
     function renderMatrix(tab, $wrap) {
         var grid = shownGrid(tab);
         state.grid = { tab: tab.id, grid: grid };
@@ -783,6 +808,7 @@ require([
         $table.append($body);
         refreshSelectBoxes($table[0]);
         $wrap.append($table);
+        fitColumnHeads($table[0]);
     }
 
     // ------------------------------------------------- tick boxes in headers

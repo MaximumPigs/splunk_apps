@@ -208,32 +208,51 @@
     color: var(--ea-fg);
 }
 
-#easyadmin-roles .ea-table thead th {
+/*
+ * The header row is the sticky element, not each cell: a sticky cell is its own
+ * stacking context, so the next column's background would paint over an angled
+ * name that reaches into it.
+ */
+#easyadmin-roles .ea-table thead {
     position: sticky;
     top: 0;
     z-index: 2;
+}
+
+#easyadmin-roles .ea-table thead th {
     background: var(--ea-head);
     vertical-align: bottom;
     font-weight: 600;
 }
 
+/* The containing block for the angled name; no z-index, or the cell becomes a stacking context. */
+#easyadmin-roles .ea-table thead th.ea-column {
+    position: relative;
+}
+
 /*
- * Column names (and their badges) read bottom-to-top so each column is one
- * checkbox wide; there are usually far more items than roles.
+ * Column names (and their badges) rise to the right at 40 degrees, which reads
+ * more easily than sideways text and still keeps each column one checkbox wide;
+ * there are usually far more items than roles. The name is out of the flow, so
+ * the page script sets the header row's height from the longest name.
  */
 #easyadmin-roles .ea-table thead th.ea-column .ea-column-label {
-    display: inline-block;
-    writing-mode: vertical-rl;
-    transform: rotate(180deg);
+    position: absolute;
+    z-index: 1;
+    left: 50%;
+    bottom: 28px;
+    margin-left: -4px;
+    transform-origin: 0 100%;
+    transform: rotate(-40deg);
     white-space: nowrap;
-    max-height: 220px;
+    max-width: 220px;
     overflow: hidden;
     text-overflow: ellipsis;
 }
 
 #easyadmin-roles .ea-table thead th.ea-column .ea-badge {
-    margin: 6px 0 0 0;
-    padding: 6px 0;
+    margin: 0 0 0 6px;
+    padding: 0 6px;
 }
 
 #easyadmin-roles .ea-table th.ea-role,
@@ -411,7 +430,7 @@
 }
 
 /*
- * The tick-all boxes in the headers: a column's box sits under its rotated
+ * The tick-all boxes in the headers: a column's box sits under its angled
  * label, centred over the cells; a row's box sits before the role's name.
  */
 #easyadmin-roles .ea-table thead th.ea-column .ea-select-column {
