@@ -65,7 +65,7 @@ Open **Easy Admin > Role management**.
 | Control | What it does |
 | --- | --- |
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
-| **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
+| **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. Like **Filter roles** it applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. When a filter leaves nothing, the page names the text: `No roles match "abc".`, `No columns match "abc".`, or both in one line. |
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
@@ -78,7 +78,7 @@ Open **Easy Admin > Role management**.
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
-| **Reload** | Fetches the current state again. Pending changes are kept. |
+| **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. |
 
 The app follows the light or dark theme chosen in your Splunk account
 preferences. Classic dashboards do not pick that preference up on their own,
@@ -305,6 +305,23 @@ the server, and read-only users can use it too.
   are listed with Splunk's reason and stay marked as unsaved.
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
+
+## Role management and User management side by side
+
+The two pages share their controls and behave alike: the filters (**Filter roles** on both,
+**Filter users** and **Filter columns**), each applying after a short pause in typing; the hide
+boxes; the tick boxes in the headers; the x beside a staged change; **Export CSV**; **Reload**;
+**Discard changes**; the **Save** count; and your Splunk theme. If either page cannot load, it shows
+Splunk's reason and a **Try again** button, and its messages are announced to a screen reader. The
+filters carry a hover text saying what they match.
+
+What differs, on purpose:
+
+- **Add a column by name** is only on Role management. A user can only hold a role that exists, and
+  Splunk silently drops an unknown role name, so User management has nothing to add.
+- **Hide internal indexes** and **Show** appear only where a Role management tab has them.
+- The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
+  User management, because roles have no such things.
 
 ## App management
 

@@ -423,7 +423,10 @@ require([
         var canEdit = state.data.can_edit;
 
         var $filter = el('input', 'ea-filter')
-            .attr({ type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users' })
+            .attr({
+                type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users',
+                title: 'Shows only the users whose name or full name contains the text'
+            })
             .val(state.filterDraft);
         // A site can have hundreds of users: wait for a pause in typing, and
         // redraw only the grid, not the toolbar the person is typing in.

@@ -11,6 +11,7 @@ Each test checks the page (what a person sees) and, after a save, splunkd
 itself through the admin REST client (what was really written).
 """
 
+import json
 import re
 
 import pytest
@@ -526,6 +527,14 @@ def _role_filter(page, text):
         " return !!w && w.getAttribute('data-role-filter') === text; }", arg=text)
 
 
+def _column_filter(page, text):
+    """Fill "Filter columns" and wait for the grid it produces (it waits for a pause too)."""
+    page.locator(ROOT + " input.ea-column-filter").fill(text)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-column-filter') === text; }", arg=text)
+
+
 def _rows(page):
     """The role names drawn, exactly (never has_text: names share prefixes)."""
     return [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
@@ -544,21 +553,21 @@ def test_role_and_column_filters_narrow_a_checkbox_tab_together(roles_page, role
     _role_filter(page, role)
     assert _rows(page) == [role]
 
-    page.locator(ROOT + " input.ea-column-filter").fill("_inter")
+    _column_filter(page, "_inter")
     names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
     assert names and all("_inter" in n for n in names)
     assert _rows(page) == [role]
     shot(page, "role-filter")
 
-    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
-    assert _empty(page) == "No columns match the filter."
-    page.locator(ROOT + " input.ea-column-filter").fill("")
+    _column_filter(page, NOTHING)
+    assert _empty(page) == 'No columns match "%s".' % NOTHING
+    _column_filter(page, "")
 
     _role_filter(page, NOTHING)
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
 
-    page.locator(ROOT + " input.ea-column-filter").fill(NOTHING)
-    assert _empty(page) == "No roles or columns match the filters."
+    _column_filter(page, NOTHING)
+    assert _empty(page) == 'No roles match "%s" and no columns match "%s".' % (NOTHING, NOTHING)
 
 
 def test_role_filter_is_shared_by_every_tab(roles_page, role):
@@ -574,12 +583,12 @@ def test_role_filter_is_shared_by_every_tab(roles_page, role):
     assert page.locator(ROOT + " input.ea-column-filter").count() == 0
 
     _role_filter(page, NOTHING)
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
     # No role matches, so there is no table to wait for: wait for the message.
     page.locator(ROOT + " .ea-tab", has_text="Indexes").first.click()
     page.wait_for_selector(ROOT + " .ea-empty")
     assert page.locator(ROOT + " input.ea-role-filter").input_value() == NOTHING
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
 
 
 def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
@@ -619,6 +628,75 @@ def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
     box = _box(page, role, "_internal")
     assert box.is_checked() and "ea-changed" in _classes(_cell(box))
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+
+def test_a_failed_first_load_offers_a_retry(web, page):
+    page.route("**/services/easyadmin/roles?**", lambda route: route.fulfill(
+        status=500, body=json.dumps({"messages": [{"type": "ERROR", "text": "boom"}]}),
+        headers={"content-type": "application/json"}))
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=ROOT + " .ea-retry")
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    error = page.locator(ROOT + " .ea-message.ea-error")
+    assert "boom" in error.inner_text()
+    # The outcome is announced to a screen reader, as on User management.
+    assert error.get_attribute("role") == "alert"
+    box = page.locator(ROOT + " .ea-messages")
+    assert box.get_attribute("role") == "status" and box.get_attribute("aria-live") == "polite"
+    page.unroute("**/services/easyadmin/roles?**")
+    page.locator(ROOT + " .ea-retry").click()
+    page.wait_for_selector(READY)
+
+
+def test_column_filter_waits_for_a_pause_and_keeps_focus(roles_page):
+    """Typing in Filter columns redraws the grid once, after the pause, and keeps the caret."""
+    page = roles_page
+    page.evaluate("""(root) => {
+        window.__eaDraws = {tables: 0, bars: 0};
+        const count = (node, selector) => node.nodeType === 1
+            ? (node.matches(selector) ? 1 : 0) + node.querySelectorAll(selector).length : 0;
+        new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    window.__eaDraws.tables += count(node, 'table.ea-table');
+                    window.__eaDraws.bars += count(node, '.ea-toolbar');
+                }
+            }
+        }).observe(document.querySelector(root), {childList: true, subtree: true});
+    }""", ROOT)
+    page.locator(ROOT + " input.ea-column-filter").click()
+    page.locator(ROOT + " input.ea-column-filter").press_sequentially("_int", delay=40)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-roles .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-column-filter') === text; }", arg="_int")
+    assert page.evaluate("() => Object.assign({}, window.__eaDraws)") == {"tables": 1, "bars": 0}
+    focus = page.evaluate("() => { const a = document.activeElement;"
+                          " return [a.className, a.value, a.selectionStart]; }")
+    assert "ea-column-filter" in focus[0].split() and focus[1] == "_int" and focus[2] == 4
+    names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
+    assert names and all("_int" in n for n in names)
+
+
+def test_grid_headers_have_scope_and_filters_have_hover_text(roles_page):
+    """Header cells say what they head (a screen reader reads a cell with its headers)."""
+    page = roles_page
+
+    def scopes(selector):
+        return page.locator(ROOT + " " + selector).evaluate_all("els => els.map(e => e.getAttribute('scope'))")
+
+    assert scopes("th.ea-corner") == ["col"]
+    assert scopes("th.ea-column") and set(scopes("th.ea-column")) == {"col"}
+    assert scopes("th.ea-role") and set(scopes("th.ea-role")) == {"row"}
+    assert page.locator(ROOT + " input.ea-role-filter").get_attribute("title")
+    assert page.locator(ROOT + " input.ea-column-filter").get_attribute("title")
+    assert page.locator(ROOT + " button.ea-export").get_attribute("type") == "button"
+
+    _open_tab(page, "Resources")
+    assert scopes("th.ea-corner") == ["col"]
+    assert scopes("th.ea-setting") and set(scopes("th.ea-setting")) == {"col"}
+    assert scopes("th.ea-role") and set(scopes("th.ea-role")) == {"row"}
+    assert page.locator(ROOT + " input.ea-role-filter").get_attribute("title")
 
 
 # ------------------------------------------------- tick boxes in the headers
@@ -679,7 +757,7 @@ def test_a_row_box_ticks_every_column_shown_and_saves(roles_page, role, sandbox_
     """The box in a role's header ticks every column shown for it, and the save writes them."""
     page = roles_page
     _role_filter(page, role)
-    page.locator(ROOT + " input.ea-column-filter").fill("_int")
+    _column_filter(page, "_int")
     names = [n.strip() for n in page.locator(ROOT + " .ea-column-name").all_inner_texts()]
     assert names and all("_int" in n for n in names)
 
@@ -704,7 +782,7 @@ def test_on_inheritance_a_row_box_leaves_out_the_roles_own_column(sandbox, open_
     _open_tab(page, "Inheritance")
     prefix = _prefix(first)
     _role_filter(page, prefix)
-    page.locator(ROOT + " input.ea-column-filter").fill(prefix)
+    _column_filter(page, prefix)
     box = _row_box(page, first)
     assert box.count() == 1
     box.click()
@@ -861,7 +939,7 @@ def test_empty_messages_name_the_box_that_hid_everything(sandbox, open_view, sho
                             '"Hide internal indexes" or "Hide rows with no ticks" to see them.')
     # The name filters keep their own messages.
     _role_filter(page, NOTHING)
-    assert _empty(page) == "No roles match the filter."
+    assert _empty(page) == 'No roles match "%s".' % NOTHING
     _role_filter(page, bare)
     _hide(page, "rows", False)
     _hide(page, "columns", False)

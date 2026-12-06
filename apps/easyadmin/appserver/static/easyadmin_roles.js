@@ -98,7 +98,8 @@ require([
         data: null,          // last model from the server
         tabId: null,         // the tab on show
         fieldByTab: {},      // matrix tab id -> the attribute it is showing
-        filterByTab: {},     // matrix tab id -> column filter text
+        filterByTab: {},     // matrix tab id -> column filter text the grid shows
+        filterDraftByTab: {},// matrix tab id -> what its Filter columns field holds
         roleFilter: '',      // role filter text the grid shows (every tab)
         roleFilterDraft: '', // what the Filter roles field holds
         hideInternal: true,      // Hide internal indexes (page-wide, not remembered)
@@ -436,7 +437,10 @@ require([
         }
 
         var $roleFilter = el('input', 'ea-role-filter')
-            .attr({ type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles' })
+            .attr({
+                type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
+                title: 'Shows only the roles whose name contains the text, on every tab'
+            })
             .val(state.roleFilterDraft)
             .on('input', function () {
                 state.roleFilterDraft = $(this).val();
@@ -446,11 +450,15 @@ require([
 
         if (tab.type === 'matrix') {
             var $filter = el('input', 'ea-filter ea-column-filter')
-                .attr({ type: 'text', placeholder: 'Filter columns', 'aria-label': 'Filter columns' })
-                .val(state.filterByTab[tab.id] || '')
+                .attr({
+                    type: 'text', placeholder: 'Filter columns', 'aria-label': 'Filter columns',
+                    title: 'Shows only the columns whose name contains the text, on this tab'
+                })
+                .val(state.filterDraftByTab[tab.id] || '')
                 .on('input', function () {
-                    state.filterByTab[tab.id] = $(this).val();
-                    renderBody(tab);
+                    // Indexes can have hundreds of columns: wait for a pause, as Filter roles does.
+                    state.filterDraftByTab[tab.id] = $(this).val();
+                    filterSoon();
                 });
             $bar.append($filter);
         }
@@ -482,6 +490,7 @@ require([
         $actions.append(el('label', 'ea-export-inherit-label', 'Show inheritance in CSV')
             .attr('for', 'ea-export-inherit'));
         $actions.append(el('button', 'btn ea-export', 'Export CSV')
+            .attr('type', 'button')
             .attr('title', 'Saved values of the roles and columns shown, as a CSV file')
             .on('click', function () { exportCsv(currentTab()); }));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
@@ -503,12 +512,15 @@ require([
     }
 
     function renderMessage() {
-        var $box = el('div', 'ea-messages');
+        // role=status and role=alert make a screen reader announce the outcome of
+        // a save, an error, and the read-only notice.
+        var $box = el('div', 'ea-messages').attr({ role: 'status', 'aria-live': 'polite' });
         if (state.busy) {
             $box.append(el('div', 'ea-message ea-info', 'Working...'));
         }
         if (state.message) {
             var $message = el('div', 'ea-message ea-' + state.message.kind);
+            if (state.message.kind === 'error') { $message.attr('role', 'alert'); }
             $.each(state.message.lines, function (i, line) {
                 $message.append(el('div', null, line));
             });
@@ -525,7 +537,7 @@ require([
     // tabs have no cells to tick. The name sits in its own span so the header's
     // text stays exactly the role name.
     function roleHeader(role, withBox) {
-        var $name = el('th', 'ea-role');
+        var $name = el('th', 'ea-role').attr('scope', 'row');
         if (withBox) {
             $name.append(el('input', 'ea-select-row').attr({
                 type: 'checkbox',
@@ -742,8 +754,10 @@ require([
 
         if (!grid.namedRoles || !grid.namedColumns) {
             $wrap.append(el('p', 'ea-empty',
-                !grid.namedRoles && !grid.namedColumns ? 'No roles or columns match the filters.'
-                    : !grid.namedRoles ? 'No roles match the filter.' : 'No columns match the filter.'));
+                !grid.namedRoles && !grid.namedColumns
+                    ? 'No roles match "' + state.roleFilter + '" and no columns match "' + columnFilterText(tab) + '".'
+                    : !grid.namedRoles ? 'No roles match "' + state.roleFilter + '".'
+                        : 'No columns match "' + columnFilterText(tab) + '".'));
             return;
         }
         if (!roles.length || !columns.length) {
@@ -753,9 +767,9 @@ require([
 
         var $table = el('table', 'ea-table');
         var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'Role'));
+        $head.append(el('th', 'ea-corner', 'Role').attr('scope', 'col'));
         $.each(columns, function (i, column) {
-            var $th = el('th', 'ea-column');
+            var $th = el('th', 'ea-column').attr('scope', 'col');
             var $label = el('span', 'ea-column-label');
             // First, before the name: the label is capped in width and clipped, so an x after
             // a long name would be cut off. Inside the label, so the column stays one box wide.
@@ -936,15 +950,15 @@ require([
         var canEdit = state.data.can_edit;
         var roles = visibleRoles();
         if (!roles.length) {
-            $wrap.append(el('p', 'ea-empty', 'No roles match the filter.'));
+            $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
             return;
         }
 
         var $table = el('table', 'ea-table ea-settings');
         var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'Role'));
+        $head.append(el('th', 'ea-corner', 'Role').attr('scope', 'col'));
         $.each(tab.fields, function (i, field) {
-            var $th = el('th', 'ea-setting');
+            var $th = el('th', 'ea-setting').attr('scope', 'col');
             $th.append(el('div', null, field.label));
             $th.append(el('div', 'ea-attr', field.name));
             $head.append($th);
@@ -995,6 +1009,7 @@ require([
         // after a pause, so the grid is not observable right after typing.
         var $wrap = $root.find('.ea-table-wrap').empty().attr({
             'data-role-filter': state.roleFilter,
+            'data-column-filter': columnFilterText(tab),
             'data-hide': tab.type === 'matrix' ? hideStamp(tab) : ''
         });
         state.grid = null;
@@ -1223,10 +1238,10 @@ require([
             'The \u00d7 beside it discards that change.';
     }
 
-    // The role filter waits for a pause in typing, as the filters on the apps
-    // page do. One filter serves every tab, so the field holds the draft and
-    // state.roleFilter is what the grid shows: a click during the pause acts on
-    // the rows the person can see.
+    // The filters wait for a pause in typing, as the filters on the apps
+    // page do. A field holds the draft and state.roleFilter / state.filterByTab
+    // is what the grid shows: a click during the pause acts on the rows and
+    // columns the person can see.
     var FILTER_DELAY_MS = 250;
     var filterTimer = null;
 
@@ -1238,15 +1253,21 @@ require([
             filterTimer = null;
         }
         state.roleFilter = state.roleFilterDraft;
+        $.each(state.filterDraftByTab, function (id, text) { state.filterByTab[id] = text; });
     }
 
     function filterSoon() {
         if (filterTimer !== null) { clearTimeout(filterTimer); }
         filterTimer = setTimeout(function () {
             filterTimer = null;
-            if (!state.data || state.roleFilter === state.roleFilterDraft) { return; }
-            state.roleFilter = state.roleFilterDraft;
-            renderBody(currentTab());
+            if (!state.data) { return; }
+            var tab = currentTab();
+            var shownColumns = state.filterByTab[tab.id] || '';
+            var draftColumns = state.filterDraftByTab[tab.id] || '';
+            var changed = state.roleFilter !== state.roleFilterDraft || shownColumns !== draftColumns;
+            // Copy every draft, not only the one on show: flushFilters does the same.
+            flushFilters();
+            if (changed) { renderBody(tab); }
         }, FILTER_DELAY_MS);
     }
 
@@ -1258,6 +1279,13 @@ require([
             $root.append(renderMessage());
             if (!state.busy && !state.message) {
                 $root.append(el('p', null, 'Loading roles...'));
+            }
+            if (!state.busy && state.message) {
+                // The first load failed: there is no toolbar yet, so offer a retry here.
+                $root.append(el('button', 'btn ea-retry', 'Try again').attr('type', 'button').on('click', function () {
+                    state.message = null;
+                    load();
+                }));
             }
             return;
         }

@@ -11,8 +11,8 @@ import re
 
 import pytest
 
-from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _columns, _hide, _open_tab, _role_filter,
-                                    _prefix, _setting, _show_internal)
+from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _column_filter, _columns, _hide, _open_tab,
+                                    _prefix, _role_filter, _setting, _show_internal)
 
 EXPORT = ROOT + " button.ea-export"
 INHERIT = ROOT + " input.ea-export-inherit"
@@ -104,7 +104,7 @@ def test_export_follows_the_filter_and_says_so(open_view, sandbox):
     page = _show_internal(open_view(APP, VIEW, ready=READY))
     button = page.locator(EXPORT)
     assert button.inner_text().strip() == "Export CSV"
-    page.locator(ROOT + " input.ea-column-filter").fill("main")
+    _column_filter(page, "main")
     # Updated by the filter's own input handler: no other click in between.
     assert button.inner_text().strip() == "Export filtered CSV"
     # A column typed in by the person is not Splunk's state, so never exported.
@@ -115,11 +115,11 @@ def test_export_follows_the_filter_and_says_so(open_view, sandbox):
     assert "main_typed_here" not in rows[0]
     assert 'matching "main"' in _message(page)
 
-    page.locator(ROOT + " input.ea-column-filter").fill("splktest_matches_nothing")
+    _column_filter(page, "splktest_matches_nothing")
     assert button.is_disabled()
 
     # The role filter is one for the page: it narrows the rows of every tab.
-    page.locator(ROOT + " input.ea-column-filter").fill("")
+    _column_filter(page, "")
     _role_filter(page, role)
     assert button.inner_text().strip() == "Export filtered CSV"
     _, rows = _export(page)

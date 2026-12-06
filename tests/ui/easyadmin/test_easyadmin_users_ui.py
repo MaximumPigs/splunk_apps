@@ -663,6 +663,7 @@ def test_filter_roles_narrows_the_role_columns_after_a_pause(sandbox, open_view,
     field = page.locator(ROOT + " input.ea-role-filter")
     assert field.get_attribute("aria-label") == "Filter roles"
     assert field.get_attribute("placeholder") == "Filter roles"
+    assert page.locator(ROOT + " input.ea-filter").get_attribute("title")
     before_users = _user_rows(page)
     assert {first, second} <= set(_role_columns(page))
 
