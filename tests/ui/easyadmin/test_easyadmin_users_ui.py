@@ -631,6 +631,116 @@ def test_the_column_box_follows_the_column_after_hiding(sandbox, open_view):
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
 
+# ------------------------------------------------------------- Filter roles (item 133)
+
+NOTHING = "no-such-role-anywhere"
+
+
+def _filter_roles(page, text):
+    """Fill "Filter roles" and wait for the redraw that carries the text.
+
+    The grid is redrawn after a pause in typing, so right after a fill the old
+    grid is still on screen. The attribute is compared in the page: a CSS
+    attribute selector breaks on quotes in the text.
+    """
+    page.locator(ROOT + " input.ea-role-filter").fill(text)
+    page.wait_for_function(
+        "(text) => { const w = document.querySelector('#easyadmin-users .ea-table-wrap');"
+        " return !!w && w.getAttribute('data-role-filter') === text; }", arg=text)
+
+
+def _has_role_filter(page):
+    """Fail fast (not by timeout) when the field does not exist."""
+    assert page.locator(ROOT + " input.ea-role-filter").count() == 1
+
+
+def test_filter_roles_narrows_the_role_columns_after_a_pause(sandbox, open_view, shot):
+    first = sandbox.create_role(label="easyadmin_ufr_a", imported_roles="user")
+    second = sandbox.create_role(label="easyadmin_ufr_b", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[first], label="easyadmin_ufr")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    field = page.locator(ROOT + " input.ea-role-filter")
+    assert field.get_attribute("aria-label") == "Filter roles"
+    assert field.get_attribute("placeholder") == "Filter roles"
+    before_users = _user_rows(page)
+    assert {first, second} <= set(_role_columns(page))
+
+    _filter_roles(page, first)
+    assert _role_columns(page) == [first]
+    assert _user_rows(page) == before_users
+    shot(page, "users-filter-roles")
+
+    _filter_roles(page, first.upper())
+    assert _role_columns(page) == [first]
+
+    _filter_roles(page, NOTHING)
+    assert page.locator(ROOT + " .ea-empty").inner_text() == 'No roles match "%s".' % NOTHING
+
+    _filter_roles(page, first)
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " input.ea-role-filter").count() == 0
+    _open_tab(page, "Roles")
+    assert page.locator(ROOT + " input.ea-role-filter").input_value() == first
+    assert _role_columns(page) == [first]
+    assert name in _user_rows(page)
+
+    _filter_roles(page, "")
+    assert {first, second} <= set(_role_columns(page))
+
+
+def test_filter_roles_with_hide_rows_lists_who_holds_a_role(sandbox, open_view):
+    held = sandbox.create_role(label="easyadmin_ufh", imported_roles="user")
+    holder, _p1 = sandbox.create_user(roles=[held], label="easyadmin_ufh_u")
+    other, _p2 = sandbox.create_user(roles=["user"], label="easyadmin_ufh_u")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    # The sandbox strips underscores from a label, so take the shared prefix from the names.
+    _filter_users(page, holder.rsplit("_", 1)[0])
+    assert set(_user_rows(page)) == {holder, other}
+    _filter_roles(page, held)
+    _hide(page, "rows", True)
+    assert _user_rows(page) == [holder]
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() \
+        == "Hidden: 1 user(s) with no ticks."
+
+
+def test_a_role_hidden_by_filter_roles_still_counts_as_held(sandbox, open_view):
+    """The last-role guard counts the roles a user holds, not only the columns drawn."""
+    held = sandbox.create_role(label="easyadmin_ufg", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user", held], label="easyadmin_ufg")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    _filter_users(page, name)
+    _filter_roles(page, held)
+    assert _role_columns(page) == [held]
+    assert _box(page, name, held).is_enabled()
+    _box(page, name, held).uncheck()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _box(page, name, held).check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save changes"
+    # Every shown role ticked, so the row box unticks: the hidden role is the one kept.
+    page.locator('%s tr:has(.ea-user-name:text-is("%s")) .ea-select-row' % (ROOT, name)).click()
+    assert not _box(page, name, held).is_checked()
+    assert "keeps" not in page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def test_a_change_on_a_role_hidden_by_filter_roles_is_kept(sandbox, open_view):
+    wanted = sandbox.create_role(label="easyadmin_ufk_a", imported_roles="user")
+    other = sandbox.create_role(label="easyadmin_ufk_b", imported_roles="user")
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_ufk")
+    page = open_view(APP, VIEW, ready=READY)
+    _has_role_filter(page)
+    _filter_users(page, name)
+    _box(page, name, wanted).check()
+    _filter_roles(page, other)
+    assert _role_columns(page) == [other]
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _filter_roles(page, "")
+    assert _box(page, name, wanted).is_checked()
+    assert "ea-changed" in _classes(_cell(_box(page, name, wanted)))
+
+
 # -------------------------------------------------------------- theme
 
 def test_page_follows_the_users_theme(web, open_view, shot):

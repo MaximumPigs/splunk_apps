@@ -186,8 +186,8 @@ appears then, not on each keystroke.
 ## User management
 
 Open **Easy Admin > User management**. It has two tabs, and changes on both are
-saved together with one **Save** (the same controls as Role management: a
-filter, **Reload**, **Discard changes**, the Save count, and the page follows
+saved together with one **Save** (the same controls as Role management:
+filters, **Reload**, **Discard changes**, the Save count, and the page follows
 your Splunk theme). **Export CSV** saves the open tab as a file: see
 [Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
@@ -198,7 +198,7 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   Splunk refuses a user with no role.
   The box in a role's column header ticks that role for every user shown, and
   the box beside a user's name ticks every role shown for that user; if they
-  are all ticked already, it unticks them. Both follow the filter, and a user
+  are all ticked already, it unticks them. Both follow the filters, and a user
   that cannot be edited is left alone. Unticking a column keeps each user's
   last role, and the page says how many users kept it (`1 user(s) kept <role>:
   a user must keep at least one role.`). Unticking a row keeps one role: the
@@ -211,6 +211,16 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   users shown holds (for example after filtering to one user). A user or role
   with an unsaved change stays on show, and a line beside the boxes says how
   many were hidden. The boxes are not drawn on the Settings tab.
+  **Filter roles** (next to **Filter users**, on this tab only) shows only the
+  role columns whose name contains the text, ignoring case, as on Role
+  management; the users listed do not change. It applies after a short pause
+  in typing, its text is kept when you move to Settings and back, and with no
+  match the grid says `No roles match "<text>".` The header tick boxes and the
+  two hide boxes work on the columns it leaves, so filtering to one role and
+  ticking **Hide rows with no ticks** lists the users who hold that role
+  directly. An unsaved change on a role it hides is kept and still counted in
+  **Save**, and a role it hides still counts towards "a user keeps at least one
+  role".
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
   default", leaves the choice to the user's roles), **Locked out** and **Next
@@ -261,7 +271,8 @@ the server, and read-only users can use it too.
   says how many.
 - The export follows **Filter users**: only the users matching it are exported,
   and the button then reads **Export filtered CSV**. On the Roles tab it also
-  follows **Hide rows with no ticks** and **Hide columns with no ticks**, and
+  follows **Filter roles** (only the role columns matching it are exported, and
+  the page says so), **Hide rows with no ticks** and **Hide columns with no ticks**, and
   the page says how many users or role columns they left out. It is disabled
   when no user is shown.
 - Values with commas or quotes are quoted as CSV requires, and a cell that a

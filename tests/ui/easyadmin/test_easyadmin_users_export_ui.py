@@ -168,3 +168,36 @@ def test_export_follows_the_hide_columns_box_and_says_so(sandbox, open_view):
     assert button.inner_text().strip() == "Export CSV"
     _, rows = _export(page)
     assert len(rows[0]) > 2 and "left out" not in _message(page)
+
+
+def test_export_follows_filter_roles_and_says_so(sandbox, open_view):
+    """The file holds only the role columns the filter leaves; Settings has none to narrow."""
+    held = sandbox.create_role(label="easyadmin_uxr", imported_roles="user")
+    name, _password = sandbox.create_user(roles=[held], label="easyadmin_uxr")
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(ROOT + " input.ea-role-filter").count() == 1
+    button = page.locator(EXPORT)
+    assert button.inner_text().strip() == "Export CSV"
+    _filter(page, name)
+    page.locator(ROOT + " input.ea-role-filter").fill(held)
+    page.wait_for_function(
+        "(text) => document.querySelector('#easyadmin-users .ea-table-wrap')"
+        ".getAttribute('data-role-filter') === text", arg=held)
+    assert button.inner_text().strip() == "Export filtered CSV"
+    _, rows = _export(page)
+    assert rows[0] == ["user", held]
+    assert [r[0] for r in rows[1:]] == [name]
+    assert 'Only the role columns matching "%s" were exported.' % held in _message(page)
+
+    _open_tab(page, "Settings")
+    _filter(page, "")
+    assert button.inner_text().strip() == "Export CSV"
+    _, rows = _export(page)
+    assert rows[0][:2] == ["user", "realname"]
+
+    _open_tab(page, "Roles")
+    page.locator(ROOT + " input.ea-role-filter").fill("")
+    page.wait_for_function(
+        "() => document.querySelector('#easyadmin-users .ea-table-wrap')"
+        ".getAttribute('data-role-filter') === ''")
+    assert button.inner_text().strip() == "Export CSV"

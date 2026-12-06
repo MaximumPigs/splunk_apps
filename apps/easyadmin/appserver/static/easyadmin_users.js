@@ -103,7 +103,10 @@ require([
         data: null,            // last model from the server
         byName: newMap(),      // user name -> its row in data.users
         tabId: 'roles',
-        filter: '',            // applied filter text
+        filter: '',            // user filter text the grid shows
+        filterDraft: '',       // what the Filter users field holds
+        roleFilter: '',        // role filter text the grid shows (Roles tab only)
+        roleFilterDraft: '',   // what the Filter roles field holds
         hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
         hideEmptyColumns: false,  // Hide columns with no ticks
         grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
@@ -116,6 +119,32 @@ require([
         message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
     var filterTimer = null;
+
+    // state.filter / state.roleFilter are what the grid shows; the drafts are
+    // what the fields hold. Only the timer (or a full render, which rebuilds
+    // the fields from the drafts) copies draft to shown, so a click during the
+    // pause acts on the grid the person can see and the fields never disagree
+    // with it after a redraw (pattern large-list-filter-debounce).
+    function flushFilters() {
+        if (filterTimer) {
+            window.clearTimeout(filterTimer);
+            filterTimer = null;
+        }
+        state.filter = state.filterDraft;
+        state.roleFilter = state.roleFilterDraft;
+    }
+
+    function filterSoon() {
+        if (filterTimer) { window.clearTimeout(filterTimer); }
+        filterTimer = window.setTimeout(function () {
+            filterTimer = null;
+            if (!state.data || (state.filter === state.filterDraft &&
+                    state.roleFilter === state.roleFilterDraft)) { return; }
+            state.filter = state.filterDraft;
+            state.roleFilter = state.roleFilterDraft;
+            renderBody();
+        }, FILTER_DELAY_MS);
+    }
 
     // A prototype-less object, so a user called "constructor" is just a key.
     function newMap() {
@@ -395,19 +424,27 @@ require([
 
         var $filter = el('input', 'ea-filter')
             .attr({ type: 'text', placeholder: 'Filter users', 'aria-label': 'Filter users' })
-            .val(state.filter);
+            .val(state.filterDraft);
         // A site can have hundreds of users: wait for a pause in typing, and
         // redraw only the grid, not the toolbar the person is typing in.
         $filter.on('input', function () {
-            var text = $(this).val();
-            if (filterTimer) { window.clearTimeout(filterTimer); }
-            filterTimer = window.setTimeout(function () {
-                filterTimer = null;
-                state.filter = text;
-                renderBody();
-            }, FILTER_DELAY_MS);
+            state.filterDraft = $(this).val();
+            filterSoon();
         });
         $bar.append($filter);
+        // Not class ea-filter: the tests (and the page) find "Filter users" by it.
+        if (state.tabId === 'roles') {
+            $bar.append(el('input', 'ea-role-filter')
+                .attr({
+                    type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
+                    title: 'Shows only the role columns whose name contains the text'
+                })
+                .val(state.roleFilterDraft)
+                .on('input', function () {
+                    state.roleFilterDraft = $(this).val();
+                    filterSoon();
+                }));
+        }
 
         var $actions = el('span', 'ea-actions');
         // Export reads only saved data and changes nothing, so a read-only
@@ -507,7 +544,8 @@ require([
     function guardRow($tr, user) {
         var canEdit = state.data.can_edit && user.editable;
         // Cells only: the row's own tick-all box is not a role.
-        var ticked = $tr.find('td.ea-cell input:checked').length;
+        // Plus the roles held in columns Filter roles hides: they still count.
+        var ticked = $tr.find('td.ea-cell input:checked').length + outsideOf(user.name);
         $tr.find('td.ea-cell input').each(function () {
             var last = this.checked && ticked === 1;
             $(this).prop('disabled', !canEdit || last);
@@ -521,11 +559,11 @@ require([
 
     // ------------------------------------------------ hide boxes (Roles tab)
     //
-    // The users the filter leaves, then: "Hide rows with no ticks" keeps a user
-    // with a tick or an unsaved change among the roles, "Hide columns with no
-    // ticks" keeps a role held (or staged) for one of the users the filter
-    // leaves. The columns read the users before the rows were hidden, so a
-    // ticked cell keeps both its row and its column. A tick is a box shown
+    // The users the user filter leaves and the roles the role filter leaves,
+    // then: "Hide rows with no ticks" keeps a user with a tick or an unsaved
+    // change among those roles, "Hide columns with no ticks" keeps a role held
+    // (or staged) for one of those users. The columns read the users before the
+    // rows were hidden, so a ticked cell keeps both its row and its column. A tick is a box shown
     // ticked, saved or staged; a shaded, inherited cell is not one.
 
     function cellTicked(userName, roleName) {
@@ -533,8 +571,43 @@ require([
         return cellKey in state.rolePending || state.explicit[cellKey] === true;
     }
 
+    function visibleRoles() {
+        var needle = state.roleFilter.toLowerCase();
+        if (!needle) { return state.data.roles; }
+        return $.grep(state.data.roles, function (role) {
+            return role.name.toLowerCase().indexOf(needle) !== -1;
+        });
+    }
+
+    // For each user, how many roles they hold (saved or staged) in columns that
+    // are not drawn because Filter roles removed them. The last-role guard adds
+    // these to the ticks it can see. A column the boxes hide has no tick for any
+    // user shown, so without a role filter this is empty. One pass over the
+    // saved and staged roles, not one per cell.
+    function heldOutside(roles) {
+        var outside = newMap();
+        if (!state.roleFilter) { return outside; }
+        var drawn = newMap();
+        var name;
+        $.each(roles, function (i, role) { drawn[role.name] = true; });
+        for (name in state.explicit) {
+            var parts = name.split(SEP);
+            if (!drawn[parts[2]] && state.rolePending[name] !== false) {
+                outside[parts[0]] = (outside[parts[0]] || 0) + 1;
+            }
+        }
+        for (name in state.rolePending) {
+            var pendingParts = name.split(SEP);
+            if (state.rolePending[name] === true && !drawn[pendingParts[2]] &&
+                    state.explicit[name] !== true) {
+                outside[pendingParts[0]] = (outside[pendingParts[0]] || 0) + 1;
+            }
+        }
+        return outside;
+    }
+
     function shownGrid(named) {
-        var all = state.data.roles;
+        var all = visibleRoles();
         var users = named;
         var roles = all;
         if (state.hideEmptyRows) {
@@ -555,8 +628,13 @@ require([
                 return false;
             });
         }
-        return { users: users, roles: roles,
+        return { users: users, roles: roles, namedRoles: all.length, outside: heldOutside(roles),
             hidden: { rows: named.length - users.length, columns: all.length - roles.length } };
+    }
+
+    // Roles a user holds in columns that are not drawn.
+    function outsideOf(userName) {
+        return (state.grid && state.grid.outside[userName]) || 0;
     }
 
     function hiddenNote(grid) {
@@ -824,7 +902,7 @@ require([
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr('data-filter', state.filter);
+        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter });
         state.grid = null;
         if (!state.data.users.length) {
             updateExportButton();
@@ -842,7 +920,9 @@ require([
             state.grid = grid;
             $wrap.attr('data-hide', hideStamp());
             $root.find('.ea-hidden-note').text(hiddenNote(grid));
-            if (!grid.roles.length) {
+            if (!grid.namedRoles && state.roleFilter) {
+                $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
+            } else if (!grid.roles.length) {
                 // No role column left means no user has a tick either: name both boxes.
                 $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
                     (state.hideEmptyRows ? '"Hide columns with no ticks" or "Hide rows with no ticks"'
@@ -884,6 +964,7 @@ require([
 
     function isFiltered() {
         if (state.filter) { return true; }
+        if (state.tabId === 'roles' && state.roleFilter) { return true; }
         var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
         return !!(hidden && (hidden.rows || hidden.columns));
     }
@@ -1013,6 +1094,9 @@ require([
         if (state.filter) {
             lines.push('Only the users matching "' + state.filter + '" were exported.');
         }
+        if (grid && state.roleFilter) {
+            lines.push('Only the role columns matching "' + state.roleFilter + '" were exported.');
+        }
         if (grid && grid.hidden.rows) {
             lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
         }
@@ -1033,6 +1117,8 @@ require([
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
+                'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
+                'change on a role it hides is kept and still counted in Save. ' +
                 'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
                 'an unsaved change stays. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
@@ -1044,6 +1130,7 @@ require([
     }
 
     function render() {
+        flushFilters();
         applyTheme();
         $root.empty();
         if (!state.data) {
@@ -1129,7 +1216,9 @@ require([
         var lastRole = '';
         var keepName = '';
 
-        if (isRow && !tick && cells.length) {
+        var outsideRole = isRow && !tick && cells.length &&
+            outsideOf(cells[0].getAttribute('data-user')) > 0;
+        if (isRow && !tick && cells.length && !outsideRole) {
             var keep = roleToKeep(cells);
             keepName = keep ? keep.getAttribute('data-item') : '';
             cells = $.grep(cells, function (input) { return input !== keep; });
@@ -1140,7 +1229,7 @@ require([
         }
         $.each(cells, function (i, input) {
             if (input.checked === tick) { return; }
-            if (!tick && !isRow &&
+            if (!tick && !isRow && outsideOf(input.getAttribute('data-user')) === 0 &&
                     $(input).closest('tr').find('td.ea-cell input:checked').length === 1) {
                 skipped += 1;   // the user's last role: it stays
                 lastRole = input.getAttribute('data-item');
