@@ -1042,6 +1042,7 @@
     min-width: 0;
 }
 
+#easyadmin-apps .ea-app-perms,
 #easyadmin-apps .ea-clone {
     flex: none;
     margin-left: auto;
@@ -1219,4 +1220,41 @@
 
 #easyadmin-apps .ea-setting-problem {
     min-height: 1em;
+}
+
+/* An app with staged permissions is outlined like a staged object: the same colour, and a text badge beside it. */
+#easyadmin-apps .ea-app.ea-app-changed {
+    box-shadow: inset 3px 0 0 var(--ea-changed);
+}
+
+#easyadmin-apps .ea-app.ea-app-changed .ea-app-head {
+    background: var(--ea-changed-bg);
+}
+
+/* The x on an app's "permissions changed" badge: the same look as the one on an object's badge. */
+#easyadmin-apps .ea-discard-app-perms {
+    margin-left: 4px;
+    padding: 0 3px;
+    min-width: 16px;
+    min-height: 16px;
+    border: none;
+    background: none;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-apps .ea-discard-app-perms:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+#easyadmin-apps .ea-discard-app-perms:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-apps .ea-panel-warning {
+    display: block;
+    padding: 4px 8px;
 }

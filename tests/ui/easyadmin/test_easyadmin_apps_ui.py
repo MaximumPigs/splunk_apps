@@ -2355,3 +2355,160 @@ def test_a_box_far_down_the_page_lists_its_objects_once_scrolled_to(open_view, p
     row.click()
     page.wait_for_selector(ROOT + " #ea-panel-title")
     assert "scroll_obj_119_29" in page.locator(ROOT + " #ea-panel-title").inner_text()
+
+
+# ------------------------------------------------- an app's own permissions
+#
+# fillcontinuous is a repo app, so the sandbox snapshots its permissions around
+# each test; the one test that applies a change records the original first.
+
+PERMS_APP = "fillcontinuous"
+
+
+def _app_acl(client, app=PERMS_APP):
+    return client.request("GET", "/services/apps/local/%s" % q(app))["entry"][0]["acl"]
+
+
+def _names(value):
+    if not value:
+        return set()
+    return {value} if isinstance(value, str) else set(value)
+
+
+def _open_app_permissions(page, app=PERMS_APP):
+    """Show every app (the box may have no objects), open its Permissions... panel, return the panel."""
+    _show_empty_apps(page)
+    page.locator(ROOT + ' [data-fid="perms:%s"]' % app).click()
+    panel = page.locator(ROOT + " .ea-panel")
+    panel.wait_for()
+    return panel
+
+
+def _staged_text(page, app=PERMS_APP):
+    return page.locator(ROOT + ' .ea-app[data-app="%s"] .ea-app-meta' % app).inner_text()
+
+
+def test_app_permissions_panel_shows_the_apps_roles_and_sharing(open_view, sandbox_client, shot):
+    """The panel opens from the app's title and shows what Apps > Manage Apps > Permissions shows."""
+    acl = _app_acl(sandbox_client)
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    assert panel.locator("h2").inner_text() == "Permissions of " + page.locator(
+        ROOT + ' .ea-app[data-app="%s"] .ea-app-title' % PERMS_APP).inner_text()
+    assert "Sharing for config-file-only objects" in panel.locator("legend").inner_text()
+    labels = panel.locator(".ea-app-sharing label").all_inner_texts()
+    assert [t.strip().split(" (")[0] for t in labels] == ["This app only", "All apps"]
+    assert "All apps (system)" in labels[1]
+    expected = "global" if acl["sharing"] == "global" else "app"
+    assert panel.locator('[data-fid="appperms-sharing:%s"]' % expected).is_checked()
+    perms = acl.get("perms") or {}
+    for kind in ("read", "write"):
+        for role in _names(perms.get(kind)):
+            # A role the target does not have (sc_admin) is still listed, so a save keeps it.
+            assert panel.locator('[data-fid="appperms-%s:%s"]' % (kind, role)).is_checked(), (kind, role)
+    # Everyone comes first, as in Splunk's own page.
+    assert panel.locator("tbody tr").first.locator("th").inner_text() == "Everyone (*)"
+    assert panel.locator(".ea-badge-changed").count() == 0
+    shot(page, "app_management_app_permissions")
+
+
+def test_app_permission_change_is_staged_with_a_badge_and_can_be_discarded(open_view, macro, sandbox_client):
+    """A tick stages at once; the box says so in the same style as an object, and the x undoes it."""
+    acl = _app_acl(sandbox_client)
+    writers = _names((acl.get("perms") or {}).get("write"))
+    name = macro()   # before the page loads, which lists it
+    page = _open(open_view)
+    # An object's staged change, to compare the badge with.
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    page.locator(ROOT + " .ea-panel #ea-sharing").select_option("global")
+    object_badge = _object(page, "search", name).locator(".ea-badge-changed").first
+    wanted = ["color", "backgroundColor", "borderTopColor", "fontSize", "fontWeight"]
+    js = "e => { const s = getComputedStyle(e); return %s.map(k => s[k]); }" % wanted
+    object_style = object_badge.evaluate(js)
+    page.keyboard.press("Escape")
+    _filter(page, "")
+
+    panel = _open_app_permissions(page)
+    tick = panel.locator('[data-fid="appperms-write:power"]')
+    tick.set_checked("power" not in writers)
+    assert "Staged: permissions changed" in panel.inner_text()
+    page.keyboard.press("Escape")
+    assert page.locator(ROOT + " .ea-panel").count() == 0
+    assert "permissions changed" in _staged_text(page)
+    assert "the permissions of 1 app" in page.locator(ROOT + " .ea-apply").inner_text()
+    badge = page.locator(ROOT + ' .ea-app[data-app="%s"] .ea-badge-changed' % PERMS_APP)
+    assert badge.evaluate(js) == object_style
+    # An app with staged permissions stays on show, though it lists no object here and the switch hides such apps.
+    page.locator(HIDE).check()
+    assert badge.count() == 1
+    page.locator(HIDE).uncheck()
+    assert badge.locator("button").get_attribute("aria-label") == (
+        "Discard staged change: permissions changed (%s)" % page.locator(
+            ROOT + ' .ea-app[data-app="%s"] .ea-app-title' % PERMS_APP).inner_text())
+
+    badge.locator("button").click()
+    assert "permissions changed" not in _staged_text(page)
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "perms:" + PERMS_APP
+    # Only the object's change is left, and nothing was written.
+    assert "the permissions of" not in page.locator(ROOT + " .ea-apply").inner_text()
+    assert _app_acl(sandbox_client) == acl
+
+
+def test_apply_confirmation_names_each_app_and_warns_when_no_role_reads_it(open_view, sandbox_client):
+    """Removing every read role is allowed, but the confirmation says so; declining writes nothing."""
+    acl = _app_acl(sandbox_client)
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    ticked = panel.locator('input[data-fid^="appperms-read:"]:checked')
+    while ticked.count():
+        # A fresh locator each time: a tick stages at once and the panel is drawn again.
+        ticked.first.click()
+    assert "No role will be able to read this app." in panel.inner_text()
+    page.keyboard.press("Escape")
+    seen = {}
+
+    def answer(dialog):
+        seen["message"] = dialog.message
+        dialog.dismiss()
+    page.once("dialog", answer)
+    page.locator(ROOT + " .ea-apply").click()
+    message = seen["message"]
+    assert "change the permissions of 1 app:" in message and PERMS_APP in message
+    assert "No role will have read access to" in message
+    # Declined: still staged, nothing written.
+    assert "permissions changed" in _staged_text(page)
+    assert _app_acl(sandbox_client) == acl
+
+
+def test_app_permission_change_applies_and_is_read_back(open_view, sandbox, sandbox_client):
+    """Apply writes the staged roles to splunkd, and the badge goes."""
+    sandbox.set_app_permissions(PERMS_APP)   # records the original, restored at the end of the test
+    acl = _app_acl(sandbox_client)
+    writers = _names((acl.get("perms") or {}).get("write"))
+    page = _open(open_view, builtin=False)
+    panel = _open_app_permissions(page)
+    panel.locator('[data-fid="appperms-write:power"]').set_checked("power" not in writers)
+    page.keyboard.press("Escape")
+    prompt = _apply(page)
+    assert "change the permissions of 1 app" in prompt and "No role will have read access" not in prompt
+    after = _app_acl(sandbox_client)
+    assert _names(after["perms"]["write"]) == (writers - {"power"} if "power" in writers else writers | {"power"})
+    assert _names(after["perms"]["read"]) == _names((acl.get("perms") or {}).get("read"))
+    assert after["sharing"] == acl["sharing"] and after["owner"] == acl["owner"]
+    assert 'Changed the permissions of the app "%s".' % PERMS_APP in page.locator(ROOT + " .ea-messages").inner_text()
+    _show_empty_apps(page)
+    assert "permissions changed" not in _staged_text(page)
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_built_in_apps_offer_permissions_only_when_shown(open_view):
+    """launcher is built in: its box, and so its Permissions... button, show only with the tick box."""
+    page = _open(open_view, builtin=False)
+    _show_empty_apps(page)
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    page.locator(ROOT + ' input[data-fid="builtin"]').check()
+    page.wait_for_selector(ROOT + ' .ea-app[data-app="launcher"]')
+    assert page.locator(ROOT + ' [data-fid="perms:launcher"]').count() == 1
+    # Never on etc/system, which is not an app.
+    assert page.locator(ROOT + ' [data-fid="perms:system"]').count() == 0

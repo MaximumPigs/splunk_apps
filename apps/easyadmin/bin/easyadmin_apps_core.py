@@ -18,7 +18,10 @@
 
 The page shows every app with the knowledge objects it holds, and lets an
 administrator move objects between apps, change their sharing, owner and
-permissions, or delete them, all staged and applied at once.
+permissions, or delete them, all staged and applied at once. It also changes
+an app's own permissions (its read and write roles and whether its
+config-file-only settings are shared with all apps), as Apps > Manage Apps >
+Permissions does.
 
 What splunkd allows for an object is read from the object itself, never
 assumed per type. Observed on 10.6.1 and pinned by tests/live/easyadmin/
@@ -148,6 +151,13 @@ NEW_APP_KEYS = ("name", "label", "visible", "description", "author", "version")
 # capability allows a create.
 CREATE_APP_CAPS = ("admin_all_objects", "edit_local_apps")
 
+# Changing an app's own permissions. An app cannot be private (splunkd reports
+# can_share_user 0 for it), so "user" is not offered. One entry per app, so the
+# cap is the number of apps a request could name.
+APP_SHARING = ("app", "global")
+MAX_APP_ACLS = 500
+APP_ACL_KEYS = ("app", "sharing", "read", "write")
+
 
 def _is_true(value):
     if isinstance(value, bool):
@@ -227,8 +237,15 @@ def build_object(type_id, entry):
     }
 
 
+# etc/system and an app splunkd did not list have no acl of their own to change.
+NO_APP_ACL = {"sharing": "app", "owner": "nobody", "read": [], "write": [], "can_change_perms": False,
+              "can_share_app": False, "can_share_global": False}
+
+
 def build_app(entry):
     content = entry.get("content") or {}
+    acl = entry.get("acl") or {}
+    perms = acl.get("perms") or {}
     name = as_text(entry.get("name"))
     return {
         "name": name,
@@ -242,12 +259,21 @@ def build_app(entry):
         "description": as_text(content.get("description"))[:MAX_APP_TEXT],
         "author": as_text(content.get("author"))[:MAX_APP_TEXT],
         "target": True,
+        # The app's own permissions (eai:acl of apps/local). Without an acl
+        # splunkd has not said the caller may change it, so it is not offered.
+        "sharing": as_text(acl.get("sharing")) or "app",
+        "owner": as_text(acl.get("owner")) or "nobody",
+        "read": as_list(perms.get("read")),
+        "write": as_list(perms.get("write")),
+        "can_change_perms": _is_true(acl.get("can_change_perms", False)),
+        "can_share_app": _is_true(acl.get("can_share_app", True)),
+        "can_share_global": _is_true(acl.get("can_share_global", True)),
     }
 
 
 def _system_app():
     return {"name": SYSTEM_APP, "label": "System (etc/system)", "builtin": True,
-            "visible": False, "disabled": False, "version": "", "target": False}
+            "visible": False, "disabled": False, "version": "", "target": False, **NO_APP_ACL}
 
 
 def _missing_app(name):
@@ -255,7 +281,7 @@ def _missing_app(name):
     # the user cannot see). Show it so its objects are not hidden, but do not
     # offer it as a destination.
     return {"name": name, "label": name, "builtin": False, "visible": False,
-            "disabled": False, "version": "", "target": False}
+            "disabled": False, "version": "", "target": False, **NO_APP_ACL}
 
 
 def build_model(app_entries, objects_by_type, failures, roles, users, context):
@@ -645,6 +671,80 @@ def _clean_roles(value, what):
 
 
 # ----------------------------------------------------------------- changes
+
+def parse_app_acls(raw):
+    """Validate the apps whose own permissions change: [{app, sharing, read, write}].
+
+    The owner is never taken from the request: splunkd needs one on the acl
+    POST, so the app's current owner is read at Apply (as Splunk Web's own
+    page, which has no owner field, does).
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise EasyAdminError("'app_acls' must be a list.")
+    if len(raw) > MAX_APP_ACLS:
+        raise EasyAdminError("At most %d apps can have their permissions changed at once." % MAX_APP_ACLS)
+    specs = []
+    seen = set()
+    for position, entry in enumerate(raw, 1):
+        where = "App permissions %d" % position
+        if not isinstance(entry, dict):
+            raise EasyAdminError("%s must be an object." % where)
+        unknown = sorted(str(key) for key in entry if key not in APP_ACL_KEYS)
+        if unknown:
+            raise EasyAdminError("%s has settings that are not accepted: %s." % (where, ", ".join(unknown)))
+        name = _clean_name(entry.get("app"), "%s: the app" % where)
+        if not APP_NAME_RE.match(name) or name == SYSTEM_APP:
+            raise EasyAdminError('%s: "%s" is not a valid app to change.' % (where, name[:100]))
+        if name in seen:
+            raise EasyAdminError('%s: the app "%s" is named twice in this request.' % (where, name))
+        seen.add(name)
+        sharing = entry.get("sharing")
+        if sharing not in APP_SHARING:
+            raise EasyAdminError("%s: sharing must be one of: %s." % (where, ", ".join(APP_SHARING)))
+        specs.append({"app": name, "sharing": sharing,
+                      "read": _clean_roles(entry.get("read"), "%s: the read roles" % where),
+                      "write": _clean_roles(entry.get("write"), "%s: the write roles" % where)})
+    return specs
+
+
+def app_acl_postargs(spec, owner):
+    """The form fields for apps/local/<app>/acl. An empty role list is sent as ""."""
+    return {"sharing": spec["sharing"], "owner": owner,
+            "perms.read": ",".join(spec["read"]), "perms.write": ",".join(spec["write"])}
+
+
+def _apply_app_acl(gateway, spec, user):
+    """Change one app's permissions; returns its per-app result."""
+    name = spec["app"]
+
+    def failed(message):
+        return {"app": name, "status": "error", "message": message}
+
+    try:
+        current = build_app(gateway.get_app(name))
+        if not current["can_change_perms"]:
+            logger.warning("user=%s action=app_acl app=%s refused: splunkd does not allow this account to change it",
+                           user, json.dumps(name))
+            return failed('You are not allowed to change the permissions of the app "%s".' % name)
+        if not current["can_share_" + spec["sharing"]]:
+            logger.warning("user=%s action=app_acl app=%s refused: cannot share as %s", user, json.dumps(name),
+                           spec["sharing"])
+            return failed('You are not allowed to share the app "%s" with %s.' % (
+                name, "all apps" if spec["sharing"] == "global" else "this app only"))
+        gateway.set_app_acl(name, app_acl_postargs(spec, current["owner"]))
+    except GatewayError as error:
+        logger.warning("user=%s action=app_acl app=%s refused: status=%s %s",
+                       user, json.dumps(name), error.status, json.dumps(str(error)))
+        if error.status == 404:
+            return failed('The app "%s" is no longer installed. Reload the page.' % name)
+        return failed('The permissions of the app "%s" were not changed: %s' % (name, error))
+    logger.info("user=%s action=app_acl app=%s acl=%s", user, json.dumps(name),
+                json.dumps({"sharing": spec["sharing"], "read": spec["read"], "write": spec["write"]},
+                           sort_keys=True))
+    return {"app": name, "status": "applied", "message": 'Changed the permissions of the app "%s".' % name}
+
 
 def _app_text(value, what, maximum, required=False):
     if value is None or value == "":
@@ -1239,13 +1339,16 @@ def _apply_object(gateway, change, user):
     return ("applied", 'Changed the permissions of %s "%s".' % (label, name), None)
 
 
-def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
-    """Create the requested apps, then apply every change, and report each outcome.
+def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None, raw_app_acls=None):
+    """Create the requested apps, apply every change, then change app permissions; report each outcome.
 
     splunkd has no transaction across objects, so a failure on one does not
     stop the rest; the page keeps the failed ones pending to retry. Apps come
     first so that a change can copy or move an object into one of them. A
-    change aimed at an app that could not be created is not attempted.
+    change aimed at an app that could not be created is not attempted. An
+    app's own permissions go last: they do not depend on any object, and a
+    change that removes the caller's access to an app cannot then get in the
+    way of an object change made in the same Apply.
     """
     if raw_apps is not None and not isinstance(raw_apps, list):
         raise EasyAdminError("'apps' must be a list.")
@@ -1255,8 +1358,10 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
         raise EasyAdminError("Creating apps needs the admin_all_objects or edit_local_apps capability.",
                              status=403)
     specs = parse_new_apps(raw_apps, [a.get("name") or "" for a in gateway.list_apps()]) if wants_apps else []
-    changes = parse_changes(raw_changes, allow_empty=wants_apps)
-    if not specs and not changes:
+    # Parsed before anything is written, so a bad request writes nothing.
+    acl_specs = parse_app_acls(raw_app_acls)
+    changes = parse_changes(raw_changes, allow_empty=wants_apps or bool(acl_specs))
+    if not specs and not changes and not acl_specs:
         raise EasyAdminError("There is nothing to apply.")
     app_results = [_create_one(gateway, spec, user) for spec in specs]
     not_created = set(r["name"] for r in app_results if r["status"] != "applied")
@@ -1289,10 +1394,12 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None):
                         "copy_instead": bool(change.get("copy_instead")),
                         # The settings were written even if a later step failed.
                         "settings_applied": bool(change.get("settings_applied"))})
-    everything = app_results + results
+    acl_results = [_apply_app_acl(gateway, spec, user) for spec in acl_specs]
+    everything = app_results + results + acl_results
     return {
         "apps": app_results,
         "results": results,
+        "app_acls": acl_results,
         "applied": sum(1 for r in everything if r["status"] == "applied"),
         "failed": sum(1 for r in everything if r["status"] == "error"),
         "restart_required": _restart_required(gateway),
@@ -1367,7 +1474,7 @@ def handle_request(method, body, query, gateway, user="unknown"):
             check_request_size(body, user)
             document = extract_document(body)
             return 200, submit_changes(gateway, document.get("changes"), user=user,
-                                       raw_apps=document.get("apps"))
+                                       raw_apps=document.get("apps"), raw_app_acls=document.get("app_acls"))
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:
         return error.status, error_payload(str(error))

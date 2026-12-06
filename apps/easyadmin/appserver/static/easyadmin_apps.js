@@ -169,6 +169,9 @@ require([
         // pending: one object can have several (name_clone1, name_clone2), and pending holds one entry per object.
         clones: newMap(),
         newApps: newMap(),     // app name -> {name, label, visible, description, author, version, cloneOf}
+        // Staged changes to an existing app's own permissions: app name -> {sharing, read, write}.
+        // Apart from pending, which is keyed by object. The owner is not staged: the server keeps the app's own.
+        appAcls: newMap(),
         restartNotice: false,  // splunkd asked for a restart after an Apply
         selected: newMap(),    // object key -> true
         details: newMap(),     // object key -> settings from the server, or 'loading' / {error}
@@ -202,7 +205,7 @@ require([
         showBuiltin: false,
         // Not remembered between page loads, like showBuiltin (owner's decision).
         hideEmpty: true,       // hide apps that list no object, with or without a filter applied
-        panel: null,          // {mode: 'object', key}, {mode: 'bulk'} or {mode: 'newapp', cloneOf, draft}
+        panel: null,          // {mode: 'object', key}, {mode: 'bulk'}, {mode: 'appperms', app} or {mode: 'newapp', cloneOf, draft}
         busy: false,
         message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
         dragKeys: null
@@ -305,6 +308,29 @@ require([
             state.pending[obj.key] = pending;
         } else {
             delete state.pending[obj.key];
+        }
+    }
+
+    // An app's own permissions: what splunkd reports now, and what is staged.
+    function currentAppAcl(app) {
+        return { sharing: app.sharing, read: app.read.slice(), write: app.write.slice() };
+    }
+
+    function sameAppAcl(a, b) {
+        return a.sharing === b.sharing && sameList(a.read, b.read) && sameList(a.write, b.write);
+    }
+
+    // The app's permissions as they will be once the staged change applies.
+    function appAclOf(app) {
+        return state.appAcls[app.name] || currentAppAcl(app);
+    }
+
+    // Stage an app's permissions, dropping the entry when it matches what the app has now.
+    function setAppAcl(app, acl) {
+        if (sameAppAcl(acl, currentAppAcl(app))) {
+            delete state.appAcls[app.name];
+        } else {
+            state.appAcls[app.name] = { sharing: acl.sharing, read: acl.read.slice(), write: acl.write.slice() };
         }
     }
 
@@ -670,7 +696,15 @@ require([
         if (size(state.newApps)) { parts.push(plural(size(state.newApps), 'app')); }
         if (size(state.pending)) { parts.push(plural(size(state.pending), 'object')); }
         if (size(state.clones)) { parts.push(plural(size(state.clones), 'clone')); }
+        if (size(state.appAcls)) { parts.push('the permissions of ' + plural(size(state.appAcls), 'app')); }
         return parts.join(' and ');
+    }
+
+    function collectAppAcls() {
+        return $.map(keys(state.appAcls), function (name) {
+            var acl = state.appAcls[name];
+            return { app: name, sharing: acl.sharing, read: acl.read, write: acl.write };
+        });
     }
 
     function collectNewApps() {
@@ -721,7 +755,7 @@ require([
     // The body Apply sends. Measured and sent from this one function, so the
     // size the page checks at staging is the size the server counts.
     function requestBody() {
-        return JSON.stringify({ apps: collectNewApps(), changes: collectChanges() });
+        return JSON.stringify({ apps: collectNewApps(), changes: collectChanges(), app_acls: collectAppAcls() });
     }
 
     function requestBytes() {
@@ -765,6 +799,8 @@ require([
         $.each(keys(state.newApps), function (i, name) { newApps[name] = state.newApps[name]; });
         var clones = newMap();
         $.each(keys(state.clones), function (i, key) { clones[key] = state.clones[key]; });
+        var appAcls = newMap();
+        $.each(keys(state.appAcls), function (i, name) { appAcls[name] = state.appAcls[name]; });
         state.capRefusal = null;
         action();
         var limit = requestLimit();
@@ -773,6 +809,7 @@ require([
         state.pending = pending;
         state.newApps = newApps;
         state.clones = clones;
+        state.appAcls = appAcls;
         syncApps();
         var text = 'Not staged: this would make the staged changes ' + sizeText(bytes, limit) +
             ', and one Apply can send at most ' + limitText(limit) + '. Apply what is staged first, then ' +
@@ -862,13 +899,31 @@ require([
                     droppedClones += 1;
                 }
             });
+            // Staged app permissions for an app that is gone, or that the
+            // account can no longer change, cannot be applied; the rest are
+            // set again so one that now matches the app is dropped.
+            var droppedAcls = 0;
+            $.each(keys(state.appAcls), function (i, name) {
+                var staged = state.appAcls[name];
+                var app = state.apps[name];
+                delete state.appAcls[name];
+                if (!app || !app.can_change_perms) {
+                    droppedAcls += 1;
+                } else {
+                    setAppAcl(app, staged);
+                }
+            });
             $.each(keys(state.selected), function (i, objKey) {
                 if (!state.byKey[objKey]) { delete state.selected[objKey]; }
             });
             if (state.panel && state.panel.mode === 'object' && !state.byKey[state.panel.key]) {
                 state.panel = null;
             }
-            if (dropped || droppedClones) {
+            if (state.panel && state.panel.mode === 'appperms' &&
+                    !(state.apps[state.panel.app] && state.apps[state.panel.app].can_change_perms)) {
+                state.panel = null;
+            }
+            if (dropped || droppedClones || droppedAcls) {
                 var lines = state.message ? state.message.lines.slice() : [];
                 if (dropped) {
                     lines.push(plural(dropped, 'staged change was', 'staged changes were') +
@@ -877,6 +932,10 @@ require([
                 if (droppedClones) {
                     lines.push(plural(droppedClones, 'staged clone was', 'staged clones were') +
                         ' dropped because the original is gone or an object of that name now exists.');
+                }
+                if (droppedAcls) {
+                    lines.push(plural(droppedAcls, 'staged app permission change was', 'staged app permission changes were') +
+                        ' dropped because the app is gone or your account can no longer change its permissions.');
                 }
                 state.message = { kind: state.message ? state.message.kind : 'info', lines: lines };
             }
@@ -909,7 +968,8 @@ require([
     function apply() {
         var changes = collectChanges();
         var newApps = collectNewApps();
-        if (!changes.length && !newApps.length) { return; }
+        var appAcls = collectAppAcls();
+        if (!changes.length && !newApps.length && !appAcls.length) { return; }
         var moves = 0;
         var copies = 0;
         var acls = 0;
@@ -932,16 +992,24 @@ require([
         if (edits) { parts.push('change settings of ' + plural(edits, 'object')); }
         if (acls) { parts.push('change the permissions of ' + plural(acls, 'object')); }
         if (deletes) { parts.push('delete ' + plural(deletes, 'object')); }
+        if (appAcls.length) {
+            parts.push('change the permissions of ' + plural(appAcls.length, 'app') + ': ' +
+                $.map(appAcls, function (acl) { return appText(acl.app); }).join(', '));
+        }
         var prompt = 'Apply changes to ' + stagedText() + ': ' + parts.join(', ') + '?';
         if (deletes) {
             prompt += '\n\nDeleting cannot be undone.';
         }
+        // Removing every read role hides the app from everyone, so each one is named.
+        $.each(appAcls, function (i, acl) {
+            if (!acl.read.length) { prompt += '\n\nNo role will have read access to ' + appText(acl.app) + '.'; }
+        });
         if (!window.confirm(prompt)) {
             return;
         }
 
         state.busy = true;
-        state.busyText = 'Applying ' + plural(changes.length + newApps.length, 'change') + '...';
+        state.busyText = 'Applying ' + plural(changes.length + newApps.length + appAcls.length, 'change') + '...';
         state.message = null;
         render();
         $.ajax({
@@ -960,6 +1028,7 @@ require([
             var appLines = [];
             var copiesInstead = 0;
             var aclOnOriginal = [];
+            var aclLines = [];
             // An app that was created is a real app now; one that was not
             // stays staged, with its copies, so Apply can try again.
             $.each(body.apps || [], function (i, result) {
@@ -971,6 +1040,16 @@ require([
                 }
             });
             syncApps();
+            // An app's permission change that was written is no longer staged;
+            // one splunkd refused stays, to retry or to undo.
+            $.each(body.app_acls || [], function (i, result) {
+                if (result.status === 'error') {
+                    failures.push(result.message);
+                } else {
+                    aclLines.push(result.message);
+                    delete state.appAcls[result.app];
+                }
+            });
             if (body.restart_required) { state.restartNotice = true; }
             $.each(body.results || [], function (i, result) {
                 var obj = state.byKey[result.key];
@@ -1034,9 +1113,13 @@ require([
                     function (r) { return r.message; });
                 var heading = appLines.length ?
                     plural(appLines.length, 'app') + ' created' + (done.length ? ', and changes applied to ' +
-                        plural(done.length, 'object') : '') + ':' :
-                    'Applied changes to ' + plural(done.length, 'object') + ':';
-                state.message = { kind: 'success', lines: [heading].concat(appLines).concat(done.slice(0, 10))
+                        plural(done.length, 'object') : '') + (aclLines.length ? ', and the permissions of ' +
+                        plural(aclLines.length, 'app') + ' changed' : '') + ':' :
+                    done.length || !aclLines.length ? 'Applied changes to ' + plural(done.length, 'object') +
+                        (aclLines.length ? ' and to the permissions of ' + plural(aclLines.length, 'app') : '') + ':' :
+                        'Changed the permissions of ' + plural(aclLines.length, 'app') + ':';
+                state.message = { kind: 'success', lines: [heading].concat(appLines).concat(aclLines)
+                    .concat(done.slice(0, 10))
                     .concat(done.length > 10 ? ['...and ' + (done.length - 10) + ' more.'] : []) };
             }
             load();
@@ -1157,6 +1240,7 @@ require([
         var builtin = [];
         var shown = $.grep(appList(), function (app) {
             if (app.pending) { return true; }   // staged: always on show, whatever the filters say
+            if (state.appAcls[app.name]) { return true; }   // likewise its staged permissions
             if (hidden && hidden[app.name]) { return true; }
             if (byApp[app.name] && $.grep(byApp[app.name], function (item) {
                 return item.clone || state.pending[(item.ghostOf || item).key];
@@ -1507,7 +1591,7 @@ require([
         $hideEmpty.append(document.createTextNode(' ' + HIDE_EMPTY_LABEL));
         $bar.append($hideEmpty);
 
-        var count = size(state.pending) + size(state.clones) + size(state.newApps);
+        var count = size(state.pending) + size(state.clones) + size(state.newApps) + size(state.appAcls);
         var staged = stagedText();
         var $actions = el('span', 'ea-actions');
         if (state.data.can_create_apps) {
@@ -1537,6 +1621,7 @@ require([
                 state.pending = newMap();
                 state.clones = newMap();
                 state.newApps = newMap();
+                state.appAcls = newMap();
                 syncApps();
                 state.message = { kind: 'info', lines: ['Discarded the staged changes to ' + staged + '.'] };
                 render();
@@ -1898,6 +1983,7 @@ require([
         if (!app.target) { $box.addClass('ea-app-fixed'); }
         if (app.pending) { $box.addClass('ea-app-new'); }
         if (!objects.length) { $box.addClass('ea-app-empty'); }
+        if (state.appAcls[app.name]) { $box.addClass('ea-app-changed'); }
         var $head = el('header', 'ea-app-head');
         var $titleRow = el('div', 'ea-app-title-row');
         var real = $.grep(objects, function (item) { return !item.ghostOf && !item.clone; });
@@ -1935,6 +2021,14 @@ require([
                     title: 'Download this app as a .spl package'
                 }));
             }
+            // Only where splunkd says the account may change this app's permissions.
+            if (app.target && app.name !== 'system' && app.can_change_perms) {
+                $titleRow.append(el('button', 'btn ea-app-perms', 'Permissions...').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'perms:' + app.name,
+                    'aria-label': 'Permissions of app ' + app.label + ' (' + app.name + ')',
+                    title: 'Change who can read and write this app, and whether other apps see its settings'
+                }));
+            }
         }
         $head.append($titleRow);
         var $meta = el('div', 'ea-app-meta');
@@ -1948,6 +2042,14 @@ require([
             (staged ? ', ' + staged + ' staged' : '')));
         if (app.pending) {
             $meta.append(el('span', 'ea-badge ea-badge-changed', app.cloneOf ? 'clone of ' + app.cloneOf : 'new app'));
+        }
+        if (state.appAcls[app.name]) {
+            $meta.append(el('span', 'ea-badge ea-badge-changed', 'permissions changed').append(
+                el('button', 'ea-discard-app-perms', '\u00d7').prop('disabled', state.busy).attr({
+                    type: 'button', 'data-app': app.name, 'data-fid': 'discard-app-perms:' + app.name,
+                    'aria-label': 'Discard staged change: permissions changed (' + app.label + ')',
+                    title: 'Discard this staged change'
+                })));
         }
         if (app.builtin) { $meta.append(el('span', 'ea-badge', 'built-in')); }
         if (app.disabled) { $meta.append(el('span', 'ea-badge', 'disabled')); }
@@ -2649,6 +2751,58 @@ require([
         }
     }
 
+    // The panel for one app's own permissions: the same two settings as Apps >
+    // Manage Apps > Permissions. Every change is staged at once, as in the
+    // object panel, so nothing typed here is lost on closing.
+    function renderAppPermsPanel($panel) {
+        var app = state.apps[state.panel.app];
+        var acl = appAclOf(app);
+        var staged = !!state.appAcls[app.name];
+        $panel.append(el('h2', 'ea-panel-title', 'Permissions of ' + app.label).attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-muted').append(el('code', null, app.name)));
+        if (staged) {
+            $panel.append(el('p', 'ea-badge ea-badge-changed ea-panel-state',
+                'Staged: permissions changed. Apply to make the change.'));
+        }
+        var setAcl = function (next) {
+            withinCap(function () { setAppAcl(app, next); });
+            render();
+        };
+        var $set = el('fieldset', 'ea-export-choice ea-app-sharing');
+        $set.append(el('legend', null, 'Sharing for config-file-only objects'));
+        $.each([['app', 'This app only (' + app.label + ')', app.can_share_app],
+            ['global', 'All apps (system)', app.can_share_global]], function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: 'ea-app-sharing', value: option[0],
+                'data-fid': 'appperms-sharing:' + option[0] })
+                .prop({ checked: acl.sharing === option[0], disabled: !option[2] })
+                .on('change', function () {
+                    if (this.checked) { setAcl($.extend({}, acl, { sharing: option[0] })); }
+                }));
+            $label.append(document.createTextNode(' ' + option[1]));
+            $set.append($label);
+        });
+        $panel.append($set);
+        if (!app.can_share_app || !app.can_share_global) {
+            $panel.append(el('p', 'ea-muted', 'Your account cannot share this app ' +
+                (!app.can_share_app ? 'with this app only' + (!app.can_share_global ? ' or ' : '') : '') +
+                (!app.can_share_global ? 'with all apps' : '') + ', so that choice is unavailable.'));
+        }
+        $panel.append(aclEditor(acl, true, 'appperms-', setAcl));
+        if (!acl.read.length) {
+            $panel.append(el('p', 'ea-message ea-error ea-panel-warning', 'No role will be able to read this app.')
+                .attr('role', 'alert'));
+        }
+        var $actions = el('div', 'ea-panel-actions');
+        if (staged) {
+            $actions.append(el('button', 'btn', 'Undo staged changes').attr({ type: 'button', 'data-fid': 'appperms-undo' })
+                .on('click', function () { state.capRefusal = null; delete state.appAcls[app.name]; render(); }));
+        }
+        $actions.append(el('button', 'btn', 'Close').attr({ type: 'button', 'data-fid': 'appperms-close' })
+            .on('click', closePanel));
+        $panel.append($actions);
+    }
+
     function renderBulkPanel($panel) {
         var selected = $.map(keys(state.selected), function (k) { return state.byKey[k] || null; });
         var editable = $.grep(selected, function (obj) { return obj.can_change_perms; });
@@ -2930,6 +3084,8 @@ require([
             renderNewAppPanel($panel);
         } else if (state.panel.mode === 'export') {
             renderExportPanel($panel);
+        } else if (state.panel.mode === 'appperms') {
+            renderAppPermsPanel($panel);
         } else {
             renderBulkPanel($panel);
         }
@@ -2969,6 +3125,7 @@ require([
             var of = obj ? ' of ' + (state.typeLabels[obj.type] || obj.type).toLowerCase() + ' ' + quoted(obj.name) : '';
             return { what: parts.join(' and ') + of, many: parts.length > 1 };
         }
+        if (panel.mode === 'appperms') { return null; }   // every change is staged as it is made
         if (panel.mode === 'bulk') {
             if (!(panel.draft && (panel.draft.sharing || panel.draft.owner || panel.draft.perms))) { return null; }
             var count = 0;
@@ -3414,6 +3571,28 @@ require([
         openPanel(newAppPanel(name));
     });
 
+    $root.on('click', '.ea-app-perms', function () {
+        if (!leavePanel()) { return; }
+        openPanel({ mode: 'appperms', app: this.getAttribute('data-app') });
+    });
+
+    // The x on an app's "permissions changed" badge. Focus returns to that
+    // app's Permissions... button, or to Apply when the filters hide the box.
+    $root.on('click', '.ea-discard-app-perms', function (event) {
+        event.stopPropagation();
+        var name = this.getAttribute('data-app');
+        if (!state.appAcls[name] || state.busy) { return; }
+        state.capRefusal = null;
+        delete state.appAcls[name];
+        state.message = { kind: 'info', lines: ['Discarded the staged change "permissions changed" for ' +
+            appText(name) + '.'] };
+        render();
+        var fid = 'perms:' + name;
+        var found = $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0] ||
+            $root.find('.ea-apply')[0];
+        if (found) { found.focus(); }
+    });
+
     $root.on('click', '.ea-export', function () {
         if (!leavePanel()) { return; }
         openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, working: false, status: null });
@@ -3563,7 +3742,7 @@ require([
 
     // Leaving with staged changes silently discards them; let the browser ask.
     $(window).on('beforeunload', function () {
-        if (size(state.pending) || size(state.clones) || size(state.newApps)) {
+        if (size(state.pending) || size(state.clones) || size(state.newApps) || size(state.appAcls)) {
             return 'There are staged changes that have not been applied.';
         }
         return undefined;

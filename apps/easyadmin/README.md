@@ -311,12 +311,13 @@ added from the **Types** menu.
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
 | **Delete** | Stages the ticked objects for deletion. |
 | **Export...** in an app's title | Opens a panel to download the app as `<app>-<version>.spl`: see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
+| **Permissions...** in an app's title | Opens a panel with the app's own permissions, as in **Apps > Manage Apps > Permissions**: **Sharing for config-file-only objects** (**This app only** or **All apps (system)**) and a table of read and write roles, **Everyone (\*)** first. A role the app lists that the Splunk instance does not have (for example `sc_admin`) stays in the table, so a change keeps it. Every tick is staged at once: the box gets a `permissions changed` badge with a × that undoes it, and **Undo staged changes** in the panel does the same. Shown only when splunkd says your account may change that app's permissions (`can_change_perms`), and not on the system box or a staged new app. A built-in app has the button once **Show Splunk's built-in apps** is ticked. See [Changing an app's permissions](#changing-an-apps-permissions). |
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
 | **Clone in this app**, in an object's panel | Stages a second object in the same app at once, asking for nothing: `<name>_clone1`, or `_clone2`, `_clone3`... when that name is taken. For a macro with arguments the number goes before the count (`m(1)` becomes `m_clone1(1)`). It shows as a dashed `clone of <name>` row with a ×: see [Cloning an object](#cloning-an-object). |
 | Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
 | A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
-| **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned and deleted. New apps are created first. |
+| **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned and deleted, and names each app whose own permissions change. When a staged change leaves an app with no read role, the confirmation adds `No role will have read access to <app>.` New apps are created first and app permissions last. |
 | The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
 | **Discard changes** | Drops every staged change, after asking. If an open panel also holds typing that is not staged, the same single question names it too (`Discard the staged changes to 1 object and your edit to the setting "definition" of search macro "x"?`), and declining keeps both. |
 
@@ -641,6 +642,32 @@ calculated fields, automatic lookups, source type renaming, tags, dashboards,
 navigation and panels are not covered (their details panel shows the `local`
 layer badges).
 
+### Changing an app's permissions
+
+**Permissions...** in an app's title changes the app itself, not its objects:
+the roles that may read and write it, and **Sharing for config-file-only
+objects** (the same two settings and wording as Splunk's own **Apps > Manage
+Apps > Permissions** page). The owner and the app's **Visible** setting are not
+changed here, and **New app...** and **Clone...** still leave a new app with
+splunkd's defaults.
+
+- It stages like every other change: the box is outlined, shows a
+  `permissions changed` badge with a ×, and **Apply changes to the permissions
+  of 1 app** writes it after the confirmation. A refused app is named with
+  splunkd's reason and the others still apply.
+- An app with a staged permission change stays on show whatever the filters,
+  **Hide apps with no matching objects** and the built-in tick box say.
+- Choosing no read role is allowed. The panel says `No role will be able to
+  read this app.` and the confirmation names the app; declining it writes
+  nothing.
+- The app's current owner is kept: the page sends none.
+- A power user (the `power` role) sees the app but not the button; splunkd
+  reports it as not changeable for that account, and a request sent anyway is
+  refused for that app (`You are not allowed to change the permissions of the
+  app ...`) with nothing written. (Observed on Splunk Enterprise 10.6.1.)
+- Each change is logged as `action=app_acl` with the app and the sharing, read
+  and write values.
+
 ### How changes are applied
 
 - Each object is re-read just before it is changed. If it is no longer where
@@ -722,7 +749,8 @@ capabilities:
   asking to grant a role it may not is refused. A user without `edit_user` sees
   only their own row. (Both observed on Splunk Enterprise 10.6.1.)
 - The app is visible to `admin` and `sc_admin` by default. To open it to
-  another role, change the app's read permission in **Apps > Manage Apps**.
+  another role, change the app's read permission with **Permissions...** on the
+  App management page, or in **Apps > Manage Apps**.
 
 On the App management page, what you can move, re-permission or delete is
 what Splunk lets your account do in **Settings > Knowledge**. Anything it
@@ -742,7 +770,8 @@ Exporting an app needs `admin_all_objects` as well, because the files are
 read from disk; a package never holds `passwords.conf`.
 
 Role edits, object moves, copies, permission changes, settings edits (the
-names of the settings, never their values) and deletions, app creations and
+names of the settings, never their values) and deletions, app creations,
+changes to an app's own permissions and
 app exports (user, app, merged or not, file count and size, never content)
 are logged to
 `$SPLUNK_HOME/var/log/splunk/easyadmin.log`, with the user, the role or
@@ -924,6 +953,24 @@ first. The response gains `apps` (one `name`, `status` and `message` per app,
 counted in `applied` and `failed`) and `restart_required`, read from splunkd
 once everything has run. A change whose `move_to` or `copy_to` names an app that
 was not created is not attempted and is reported as an error.
+
+To change an app's own permissions, add an `app_acls` list (at most 500, one
+entry per app, each app named once); `changes` and `apps` may then be empty:
+
+```json
+{"app_acls": [{"app": "my_app", "sharing": "global", "read": ["admin", "power"], "write": ["admin"]}]}
+```
+
+Only `app`, `sharing` (`app` or `global`; `user` is refused, an app cannot be
+private), `read` and `write` (lists of role names, none containing a comma) are
+accepted; the owner is never taken from the request but read from the app. The
+app is read first: one that is gone is reported as no longer installed, and one
+splunkd says the caller may not change, or may not share at that level, is
+refused without a write. They are applied last, after the objects. The response
+gains `app_acls` (one `app`, `status` and `message` per app, counted in
+`applied` and `failed`). A bad entry refuses the whole request with HTTP 400
+before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
+`write`, `can_change_perms`, `can_share_app` and `can_share_global`.
 
 ## Limitations
 

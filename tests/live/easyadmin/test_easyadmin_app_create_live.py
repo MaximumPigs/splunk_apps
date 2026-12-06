@@ -217,3 +217,106 @@ def test_a_request_with_nothing_in_it_is_refused(splunk):
     with pytest.raises(SplunkError) as caught:
         post(splunk, {"apps": [], "changes": []})
     assert caught.value.status == 400
+
+
+# ------------------------------------------------- an app's own permissions
+#
+# These use the throwaway app above, never a repo app: an acl write to an
+# installed app leaves a local.meta that would mask later default.meta changes.
+
+def app_acl(splunk, name):
+    return splunk.request("GET", "/services/apps/local/%s" % q(name))["entry"][0]["acl"]
+
+
+def roles(value):
+    """REST JSON gives a one-role list as a bare string, and an empty one as [""] (observed on 10.6.1)."""
+    if not value:
+        return set()
+    return {r for r in ([value] if isinstance(value, str) else value) if r}
+
+
+def model_app(client, name):
+    return next(a for a in client.request("GET", ENDPOINT)["apps"] if a["name"] == name)
+
+
+def test_app_permissions_are_written_and_read_back(splunk, created):
+    name = created["name"]
+    result = post(splunk, {"app_acls": [{"app": name, "sharing": "global", "read": ["admin", "power"],
+                                         "write": ["admin"]}]})
+    assert result["app_acls"] == [{"app": name, "status": "applied",
+                                   "message": 'Changed the permissions of the app "%s".' % name}]
+    assert (result["applied"], result["failed"], result["results"], result["apps"]) == (1, 0, [], [])
+    acl = app_acl(splunk, name)
+    assert acl["sharing"] == "global"
+    assert roles(acl["perms"]["read"]) == {"admin", "power"} and roles(acl["perms"]["write"]) == {"admin"}
+    # The model lists the same, and says the caller may change it.
+    listed = model_app(splunk, name)
+    assert listed["sharing"] == "global" and set(listed["read"]) == {"admin", "power"}
+    assert listed["write"] == ["admin"] and listed["can_change_perms"] is True
+    assert listed["can_share_app"] is True and listed["can_share_global"] is True
+    # The owner is kept, not sent by the page.
+    assert listed["owner"] == acl["owner"]
+
+    result = post(splunk, {"app_acls": [{"app": name, "sharing": "app", "read": ["*"], "write": ["admin"]}]})
+    assert (result["applied"], result["failed"]) == (1, 0)
+    acl = app_acl(splunk, name)
+    assert acl["sharing"] == "app" and roles(acl["perms"]["read"]) == {"*"}
+    assert roles(acl["perms"]["write"]) == {"admin"} and acl["owner"] == listed["owner"]
+
+
+def test_an_empty_write_list_is_written_as_empty(splunk, created):
+    name = created["name"]
+    result = post(splunk, {"app_acls": [{"app": name, "sharing": "app", "read": ["admin"], "write": []}]})
+    assert (result["applied"], result["failed"]) == (1, 0), result
+    acl = app_acl(splunk, name)
+    assert roles(acl["perms"]["read"]) == {"admin"} and roles(acl["perms"]["write"]) == set()
+    # The page's model reads that as no write role, not as a role with no name.
+    assert model_app(splunk, name)["write"] == []
+    post(splunk, {"app_acls": [{"app": name, "sharing": "app", "read": ["*"], "write": ["admin"]}]})
+
+
+def test_an_app_that_is_not_installed_is_reported_and_the_rest_apply(splunk, created):
+    name = created["name"]
+    result = post(splunk, {"app_acls": [
+        {"app": PREFIX + "missing", "sharing": "app", "read": ["*"], "write": ["admin"]},
+        {"app": name, "sharing": "app", "read": ["*"], "write": ["admin", "power"]}]})
+    by_app = {r["app"]: r for r in result["app_acls"]}
+    assert by_app[PREFIX + "missing"]["status"] == "error"
+    assert "no longer installed" in by_app[PREFIX + "missing"]["message"]
+    assert by_app[name]["status"] == "applied"
+    assert (result["applied"], result["failed"]) == (1, 1)
+    post(splunk, {"app_acls": [{"app": name, "sharing": "app", "read": ["*"], "write": ["admin"]}]})
+
+
+@pytest.mark.parametrize("acl, text", [
+    ({"app": "system", "sharing": "app", "read": ["*"], "write": ["admin"]}, "not a valid app"),
+    ({"app": "{name}", "sharing": "user", "read": ["*"], "write": ["admin"]}, "sharing must be one of"),
+    ({"app": "{name}", "sharing": "app", "read": ["*"], "write": ["admin"], "owner": "alice"}, "owner"),
+    ({"app": "{name}", "sharing": "app", "read": ["a,b"], "write": ["admin"]}, "comma"),
+])
+def test_invalid_app_permissions_are_refused_and_nothing_is_written(splunk, created, acl, text):
+    name = created["name"]
+    before = app_acl(splunk, name)
+    acl = dict(acl, app=acl["app"].replace("{name}", name))
+    with pytest.raises(SplunkError) as caught:
+        post(splunk, {"app_acls": [acl]})
+    assert caught.value.status == 400 and text in str(caught.value)
+    assert app_acl(splunk, name) == before
+
+
+def test_a_power_user_cannot_change_app_permissions(splunk, sandbox, created):
+    name = created["name"]
+    before = app_acl(splunk, name)
+    user, password = sandbox.create_user(roles=["power"], label="easyadmin_app_acl")
+    client = splunk.as_user(user, password)
+    # Observed on 10.6.1: a power user sees the app, with splunkd's own word that they may not change it
+    # (can_change_perms false, and neither sharing level allowed), so the page offers no button.
+    listed = [a for a in client.request("GET", ENDPOINT)["apps"] if a["name"] == name]
+    assert len(listed) == 1 and listed[0]["can_change_perms"] is False
+    assert (listed[0]["can_share_app"], listed[0]["can_share_global"]) == (False, False)
+    # Sent anyway, the apply refuses it for that app without calling splunkd's write.
+    result = post(client, {"app_acls": [{"app": name, "sharing": "global", "read": ["*"], "write": ["power"]}]})
+    assert (result["applied"], result["failed"]) == (0, 1), result
+    assert result["app_acls"][0]["status"] == "error"
+    assert "not allowed to change the permissions" in result["app_acls"][0]["message"]
+    assert app_acl(splunk, name) == before
