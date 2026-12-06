@@ -317,7 +317,6 @@ def build_model(app_entries, objects_by_type, failures, roles, users, context):
         "roles": sorted(set(roles), key=lambda r: r.lower()),
         "users": sorted(set(users), key=lambda u: u.lower()),
         "user": context.get("username") or "",
-        "theme": context.get("theme"),
         "can_create_apps": can_create_apps(context),
         # The export reads the app's files, which bypasses splunkd's per-object
         # permissions: the same gate as the endpoint applies (export_core).

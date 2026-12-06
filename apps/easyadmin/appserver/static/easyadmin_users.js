@@ -84,7 +84,7 @@ require([
 
     // Classic dashboards take their theme from the dashboard itself or the
     // ?theme= URL parameter, not from the user's theme preference. When the
-    // preference (from the app's endpoint) is light or dark and Splunk drew
+    // preference (from user-prefs) is light or dark and Splunk drew
     // the other one, reload once with ?theme=<preference>. Returns true when
     // a reload is under way.
     //
@@ -256,9 +256,9 @@ require([
     }
 
     // Reads the theme preference from the user's own user-prefs through Splunk
-    // Web's proxy (the same splunkd endpoint the app's server side reads, with
-    // the same token), and reloads in that theme *before* the model is
-    // fetched, so the data is loaded once, not once per theme. A preference
+    // Web's proxy (the model endpoint does not report it), and reloads in that
+    // theme *before* the model is fetched, so the data is loaded once, not once
+    // per theme. A preference
     // that cannot be read is not an error: the page stays in the theme Splunk
     // drew and loads its data.
     function start() {

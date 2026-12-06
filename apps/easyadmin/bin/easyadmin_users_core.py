@@ -25,7 +25,7 @@ A gateway provides:
     list_users()         -> [{"name": str, "content": dict}, ...]
     list_roles()         -> [{"name": str, "content": dict}, ...]
     list_apps()          -> [{"name": str, "content": dict}, ...]
-    current_context()    -> {"username": str, "capabilities": [...], "roles": [...], "theme": ...}
+    current_context()    -> {"username": str, "capabilities": [...], "roles": [...]}
     get_user(name)       -> content dict of one user
     update_user(name, {field: [value, ...] or "value"})
 
@@ -55,7 +55,7 @@ from collections import OrderedDict
 import easyadmin_core as core
 from easyadmin_core import (  # noqa: F401  (re-exported: the REST script and tests use them)
     EasyAdminError, GatewayError, MAX_VALUE_LENGTH, as_list, as_text, error_payload,
-    extract_changes, theme_preference)
+    extract_changes)
 
 logger = logging.getLogger("easyadmin")
 
@@ -164,7 +164,6 @@ def build_model(user_entries, role_entries, app_names, context):
         "can_edit": EDIT_CAPABILITY in as_list(context.get("capabilities")),
         "user_name": as_text(context.get("username")),
         "user_roles": as_list(context.get("roles")),
-        "theme": theme_preference(context.get("theme")),
         "roles": [{"name": e["name"], "imported_roles": imports[e["name"]]} for e in roles],
         "apps": sorted(set(n for n in app_names if n), key=lambda n: n.lower()),
         "users": [_user_row(e, imports) for e in users],

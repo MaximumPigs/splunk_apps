@@ -64,8 +64,8 @@ class FakeGateway(object):
         self.refuse_acl = set(refuse_acl)
         self.calls = []
         # Kept apart from calls: some tests assert calls exactly. Which of the
-        # two context reads ran matters, since current_context costs a second
-        # splunkd request (the theme) that capability checks do not need.
+        # two context reads ran matters: capability checks must use the narrow
+        # caller_capabilities, only the page model reads the full context.
         self.context_reads = []
 
     @staticmethod
@@ -226,7 +226,7 @@ def test_model_sorts_apps_and_objects_and_reports_unlistable_types():
     assert [o["name"] for o in model["objects"] if o["app"] == "search"] == ["Alpha", "zeta"]
     assert model["warnings"] == ["Data model could not be listed: You do not have permission."]
     assert model["roles"] == ["admin", "power", "user"]
-    assert model["user"] == "admin" and model["theme"] == "dark"
+    assert model["user"] == "admin" and "theme" not in model
     assert [t["id"] for t in model["types"]] == list(apps.TYPES)
     common = {t["id"] for t in model["types"] if t["common"]}
     assert {"savedsearch", "view", "macro", "lookupfile", "lookupdef"} <= common
@@ -1068,9 +1068,9 @@ def test_export_errors_come_back_as_their_status():
     assert status == 400
 
 
-# ------------------------------------- capability checks skip the theme lookup
+# -------------------------------------- capability checks read only the capabilities
 
-def test_a_details_click_reads_the_context_once_and_not_the_theme():
+def test_a_details_click_reads_only_the_capabilities():
     gateway = ConfGateway([("macro", entry("macro", "m1", "search", content={"definition": "x"}))],
                           files={"local": "[m1]\ndefinition = x\n"})
     status, body = apps.handle_request("GET", None, {"type": "macro", "ns": "nobody", "app": "search", "name": "m1"},
@@ -1087,13 +1087,13 @@ def test_a_details_click_without_admin_all_objects_still_reads_the_context_once(
     assert gateway.context_reads == ["caller_capabilities"]
 
 
-def test_the_model_still_reads_the_full_context_for_the_theme():
+def test_the_model_reads_the_full_context_and_has_no_theme():
     gateway = FakeGateway()
-    assert apps.read_model(gateway)["theme"] == "dark"
+    assert "theme" not in apps.read_model(gateway)
     assert gateway.context_reads == ["current_context"]
 
 
-def test_creating_apps_checks_capabilities_without_the_theme():
+def test_creating_apps_reads_only_the_capabilities():
     gateway = FakeGateway(capabilities=("edit_local_apps",))
     apps.submit_changes(gateway, None, raw_apps=[new_app()])
     assert gateway.context_reads == ["caller_capabilities"]

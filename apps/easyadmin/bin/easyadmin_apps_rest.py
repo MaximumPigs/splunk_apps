@@ -174,7 +174,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
     def current_context(self):
         content = self._context_content()
         username = content.get("username")
-        return {"username": username, "theme": self._user_theme(username),
+        return {"username": username,
                 "capabilities": core.as_list(content.get("capabilities"))}
 
     def read_local_conf(self, conf, app):

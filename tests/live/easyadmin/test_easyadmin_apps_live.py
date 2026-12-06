@@ -510,13 +510,13 @@ def test_shipped_reports_are_not_offered_as_movable(splunk):
         assert shipped[0]["copyable"] is True
 
 
-def test_details_and_precedence_do_not_read_the_theme_preference(splunk, sandbox, objects, search):
-    # The capability check behind the details panel and the precedence view
-    # needs current-context only. Reading the theme (user-prefs) as well cost
-    # a second splunkd request per click, so splunkd's own access log must
-    # show current-context for this user and never user-prefs. The model GET
-    # does read the theme, so this sandbox user must never call it: the
-    # object is found with the admin client.
+def test_no_easyadmin_endpoint_reads_the_theme_preference(splunk, sandbox, objects, search):
+    # The models, the details panel and the precedence view need
+    # current-context only. Reading the theme (user-prefs) as well cost a
+    # second splunkd request per call, so splunkd's own access log must show
+    # current-context for this user and never user-prefs. The object is found
+    # with the admin client; the sandbox user then calls the details, conf and
+    # all three model endpoints.
     #
     # An absent line proves nothing while the log is still being indexed (it
     # lags the request by seconds), so the absence is only checked after a
@@ -534,6 +534,8 @@ def test_details_and_precedence_do_not_read_the_theme_preference(splunk, sandbox
     details = _details(client, obj)
     assert details["explicit"] is not None   # the capability check still sees admin_all_objects
     assert client.request("GET", "/services/easyadmin/conf")["confs"]
+    for path in ("roles", "users", "apps"):
+        client.request("GET", "/services/easyadmin/" + path)
     context = ea.wait_for_access_rows(search, user, "/services/authentication/current-context*")
     assert context, "no current-context request by %s in splunkd_access within 90s" % user
     marker_rows = ea.wait_for_marker(client, search, user)

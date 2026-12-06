@@ -116,15 +116,28 @@ def users_page(open_view, user, role):
 
 
 def _theme_preference(web, page):
-    return page.evaluate(
-        """async (url) => {
-            const response = await fetch(url, {credentials: "same-origin",
-                                               headers: {"X-Requested-With": "XMLHttpRequest"}});
-            if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
-            return (await response.json()).theme;
-        }""",
-        web.url(ENDPOINT),
+    """The signed-in user's saved theme ("light", "dark" or None).
+
+    Read inside the page, as the browser's own session, the way the page's
+    script does it: current-context for the name, then that user's user-prefs.
+    The rule is the page's: only an explicit light or dark counts.
+    """
+    stored = page.evaluate(
+        """async () => {
+            const get = async (url) => {
+                const response = await fetch(url, {credentials: "same-origin",
+                                                   headers: {"X-Requested-With": "XMLHttpRequest"}});
+                if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
+                return (await response.json()).entry[0].content;
+            };
+            const base = "/splunkd/__raw";
+            const user = (await get(base + "/services/authentication/current-context?output_mode=json")).username;
+            return (await get(base + "/servicesNS/" + encodeURIComponent(user)
+                              + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
+        }"""
     )
+    text = str(stored or "").strip().lower()
+    return text if text in ("light", "dark") else None
 
 
 # ---------------------------------------------------------------- rendering

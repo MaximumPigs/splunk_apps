@@ -21,20 +21,28 @@ ENDPOINT = "/splunkd/__raw/services/easyadmin/roles?output_mode=json"
 
 
 def _theme_preference(web, page):
-    """The theme the endpoint reports for the signed-in user ("light", "dark" or None).
+    """The signed-in user's saved theme ("light", "dark" or None).
 
-    Fetched inside the page so it runs as the browser's own session, exactly
-    as the page's script does.
+    Read inside the page, as the browser's own session, the way the page's
+    script does it: current-context for the name, then that user's user-prefs.
+    The rule is the page's: only an explicit light or dark counts.
     """
-    return page.evaluate(
-        """async (url) => {
-            const response = await fetch(url, {credentials: "same-origin",
-                                               headers: {"X-Requested-With": "XMLHttpRequest"}});
-            if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
-            return (await response.json()).theme;
-        }""",
-        web.url(ENDPOINT),
+    stored = page.evaluate(
+        """async () => {
+            const get = async (url) => {
+                const response = await fetch(url, {credentials: "same-origin",
+                                                   headers: {"X-Requested-With": "XMLHttpRequest"}});
+                if (!response.ok) { throw new Error("HTTP " + response.status + " from " + url); }
+                return (await response.json()).entry[0].content;
+            };
+            const base = "/splunkd/__raw";
+            const user = (await get(base + "/services/authentication/current-context?output_mode=json")).username;
+            return (await get(base + "/servicesNS/" + encodeURIComponent(user)
+                              + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
+        }"""
     )
+    text = str(stored or "").strip().lower()
+    return text if text in ("light", "dark") else None
 
 
 def test_role_grid_renders(open_view, shot, page_log):

@@ -324,7 +324,7 @@ def test_the_audit_log_names_the_settings_and_never_their_values(caplog):
     assert len(lines) == 1 and '"definition"' in lines[0] and "TOPSECRETVALUE" not in lines[0]
 
 
-def test_applying_a_settings_change_does_not_read_the_theme():
+def test_applying_a_settings_change_reads_only_the_capabilities():
     gateway = macro_gateway()
     body = apps.submit_changes(gateway, [edit("macro", "m1", [setting("definition", "new", "old")])], user="admin")
     assert body["results"][0]["status"] == "applied"

@@ -65,8 +65,7 @@ class UsersGateway(roles_rest.SplunkdGateway):
         username = content.get("username")
         return {"username": username,
                 "capabilities": core.as_list(content.get("capabilities")),
-                "roles": core.as_list(content.get("roles")),
-                "theme": self._user_theme(username)}
+                "roles": core.as_list(content.get("roles"))}
 
     def list_users(self):
         # count=0 lifts the default page size of 30. splunkd lists only the

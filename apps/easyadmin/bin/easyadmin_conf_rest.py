@@ -221,7 +221,7 @@ class ConfHandler(PersistentServerConnectionApplication):
                 if isinstance(pair, (list, tuple)) and len(pair) == 2:
                     query[pair[0]] = pair[1]
             gateway = roles_rest.SplunkdGateway(session.get("authtoken"))
-            # Only capabilities are read, so skip the theme lookup.
+            # Only the capabilities are needed.
             context = {"capabilities": gateway.caller_capabilities()}
             context["user"] = session.get("user") or "unknown"
             status, payload = conf_core.handle_request(
