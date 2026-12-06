@@ -717,13 +717,16 @@ require([
         if (!labels.length) { return; }
         var radians = LABEL_ANGLE * Math.PI / 180;
         var widest = 0;
+        var tallest = 0;
         var i;
         for (i = 0; i < labels.length; i += 1) {
             widest = Math.max(widest, labels[i].offsetWidth);
+            // A label holding an x is taller than a line of text.
+            tallest = Math.max(tallest, labels[i].offsetHeight);
         }
         // A grid in a hidden container measures 0: assume the longest allowed name.
         if (!widest) { widest = LABEL_MAX_WIDTH; }
-        var line = labels[0].offsetHeight || 18;
+        var line = tallest || 18;
         table.tHead.rows[0].style.height = Math.ceil(
             widest * Math.sin(radians) + line * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
     }
@@ -754,6 +757,17 @@ require([
         $.each(columns, function (i, column) {
             var $th = el('th', 'ea-column');
             var $label = el('span', 'ea-column-label');
+            // First, before the name: the label is capped in width and clipped, so an x after
+            // a long name would be cut off. Inside the label, so the column stays one box wide.
+            if (column.kind === 'added' && canEdit) {
+                $label.append(el('button', 'ea-discard-one ea-discard-column', '\u00d7')
+                    .prop('disabled', state.busy).attr({
+                        type: 'button',
+                        'data-item': column.name,
+                        'aria-label': 'Discard the added column ' + column.name,
+                        title: 'Discard this added column and its unsaved ticks'
+                    }));
+            }
             $label.append(el('span', 'ea-column-name', column.name));
             if (KIND_LABELS[column.kind]) {
                 $label.append(el('span', 'ea-badge', KIND_LABELS[column.kind]));
@@ -1196,7 +1210,8 @@ require([
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
                 'effective through an imported role or a wildcard (hover for the reason). ' +
                 'An outlined cell is an unsaved change. A highlighted column was added here and is ' +
-                'not saved yet: tick it for a role and save, or discard it. The box in a column ' +
+                'not saved yet: tick it for a role and save, or discard it with the \u00d7 before its name. ' +
+                'Click an outlined cell again to undo that change. The box in a column ' +
                 'or row header ticks or unticks every cell shown in it. The boxes above the grid ' +
                 'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
                 'an unsaved change stays.';
@@ -1354,6 +1369,39 @@ require([
         $(this).remove();
         refreshTabCounts();
         $input.trigger('focus');
+    });
+
+    // The x on an added column: drops the column and every unsaved tick in it, under every
+    // attribute of the tab (the Indexes tab has Allowed and Default), or those ticks would
+    // still be saved with the column no longer drawn. Redraws only the grid, keeping its scroll.
+    $root.on('click', '.ea-discard-column', function () {
+        if (state.busy) { return; }
+        var tab = currentTab();
+        var name = this.getAttribute('data-item');
+        state.extraColumns[tab.id] = $.grep(state.extraColumns[tab.id] || [], function (n) {
+            return n !== name;
+        });
+        var fields = {};
+        $.each(tab.fields, function (i, field) { fields[field.name] = true; });
+        var dropped = 0;
+        $.each(Object.keys(state.matrixPending), function (i, cellKey) {
+            var parts = cellKey.split(SEP);   // role, attribute, item
+            if (parts[2] === name && fields[parts[1]]) {
+                delete state.matrixPending[cellKey];
+                dropped += 1;
+            }
+        });
+        state.message = { kind: 'info', lines: ['Discarded the added column "' + name + '"' +
+            (dropped ? ' and its ' + dropped + ' unsaved tick(s)' : '') + '.'] };
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap.scrollTop;
+        var left = wrap.scrollLeft;
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        renderBody(tab);
+        wrap.scrollTop = top;
+        wrap.scrollLeft = left;
+        refreshTabCounts();
+        $root.find('input.ea-add').trigger('focus');
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

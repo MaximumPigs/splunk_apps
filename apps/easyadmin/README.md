@@ -70,12 +70,14 @@ Open **Easy Admin > Role management**.
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
 | **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the three boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
-| **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. |
+| **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or one of the hide boxes has hidden something (so at first, on the Indexes tab). See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes, on every tab, and any added columns. |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
+| **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
+| A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account
@@ -129,7 +131,7 @@ is exported.
 - **Highlighted column** (amber, with an `added here` badge) is a column you
   added by name that no role has yet. It stays highlighted, across **Reload**
   and across a save that does not give it to a role, until a save ticks it for
-  a role (then it is an ordinary column) or **Discard changes** removes it.
+  a role (then it is an ordinary column), its **x** removes it, or **Discard changes** removes every added column.
 
 Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
@@ -145,7 +147,7 @@ be seen and removed:
 | --- | --- |
 | `wildcard` | A pattern such as `*` or `_*`. As in Splunk itself, a pattern only matches internal indexes when it starts with an underscore. |
 | `not known here` | A name this instance has no index, capability or role for. Common when indexes are defined only on the indexers, or after something is deleted. |
-| `added here` | A column you added with **Add a column by name**, highlighted until it is saved. Saving a tick in it makes it an ordinary column; **Discard changes** removes it; **Reload** keeps it; refreshing the browser page loses it. |
+| `added here` | A column you added with **Add a column by name**, highlighted until it is saved. Saving a tick in it makes it an ordinary column; its **x** or **Discard changes** removes it; **Reload** keeps it; refreshing the browser page loses it. |
 
 ### Settings tabs
 
@@ -229,6 +231,14 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   **Default app** (a list of the installed apps; the first choice, "role
   default", leaves the choice to the user's roles), **Locked out** and **Next
   sign-in**.
+
+Every staged change can be undone on its own where it is shown. A changed
+settings field is outlined and has an **x** beside it, which puts the loaded
+value back (the "role default" choice for a default app that was not set) and
+leaves every other change as it was; the **x** appears when you leave the field,
+and pressing it while you are still typing in that field works too. A staged
+role tick is undone by clicking the box again, and **Unlock** or **Require a
+new password** by unticking it.
 
 What the page can change, and what it deliberately cannot:
 

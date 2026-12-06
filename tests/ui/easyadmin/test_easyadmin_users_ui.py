@@ -802,3 +802,67 @@ def test_column_names_rise_at_an_angle(sandbox, open_view, user, shot):
     page = open_view(APP, VIEW, ready=READY)
     shot(page, "users-angled-column-names")
     _assert_names_rise_at_an_angle(page)
+
+
+# ------------------------------------------- the x on a staged setting (item 137)
+
+def _discard(page, user, field):
+    return _cell(_input(page, user, field)).locator(".ea-discard-one")
+
+
+def _is_focused(locator):
+    return locator.evaluate("n => n === document.activeElement")
+
+
+def test_each_staged_user_setting_has_its_own_discard_button(splunk, users_page, user, shot):
+    """A changed settings field has an x that puts back its loaded value and nothing else."""
+    page = users_page
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " .ea-discard-one").count() == 0
+    realname_before = _input(page, user, "realname").input_value()
+    default_app_before = _input(page, user, "defaultApp").input_value()
+    _input(page, user, "realname").fill("Test Person")
+    _input(page, user, "realname").blur()
+    _input(page, user, "tz").fill("Australia/Sydney")
+    _input(page, user, "tz").blur()
+    _input(page, user, "defaultApp").select_option("search")
+    for field in ("realname", "tz", "defaultApp"):
+        assert _discard(page, user, field).count() == 1, field
+    assert _discard(page, user, "email").count() == 0
+    assert _discard(page, user, "realname").get_attribute("aria-label") == (
+        "Discard the unsaved change to Full name for " + user)
+    shot(page, "user_management-setting-discard")
+
+    _discard(page, user, "realname").click()
+    assert _input(page, user, "realname").input_value() == realname_before
+    assert "ea-changed" not in _classes(_cell(_input(page, user, "realname")))
+    assert _discard(page, user, "realname").count() == 0
+    assert _is_focused(_input(page, user, "realname"))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _discard(page, user, "defaultApp").click()
+    assert _input(page, user, "defaultApp").input_value() == default_app_before
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+
+    assert _save(page) == "Apply 1 change(s) to 1 user(s)?"
+    content = _content(splunk, user)
+    assert content["tz"] == "Australia/Sydney"
+    assert content.get("realname") in (None, realname_before)
+    # splunkd reports the effective default app, so only check that "search" was not written.
+    assert content.get("defaultApp") != "search"
+
+
+def test_typing_more_then_discarding_a_user_setting_drops_it(users_page, user):
+    """Clicking the x while still typing blurs the input first; the click must still land."""
+    page = users_page
+    _open_tab(page, "Settings")
+    before = _input(page, user, "email").input_value()
+    _input(page, user, "email").fill("one@example.com")
+    _input(page, user, "email").blur()
+    assert _discard(page, user, "email").count() == 1
+
+    _input(page, user, "email").fill("two@example.com")   # no blur: still editing
+    _discard(page, user, "email").click()
+    assert _input(page, user, "email").input_value() == before
+    assert _discard(page, user, "email").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()

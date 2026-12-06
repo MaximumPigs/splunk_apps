@@ -973,3 +973,70 @@ def test_column_names_rise_at_an_angle(sandbox, open_view, shot):
     _open_tab(page, "Inheritance")
     _assert_names_rise_at_an_angle(page)
     shot(page, "angled-column-names")
+
+
+# ------------------------------------------- the x on an added column (item 137)
+
+def _column_x(page, name):
+    """The x inside one added column's header."""
+    return _column_header(page, name).locator(".ea-discard-column")
+
+
+def test_an_added_column_has_its_own_discard_button(roles_page, role, sandbox_client, shot):
+    """Every added column has an x before its name; it drops that column and its ticks only."""
+    page = roles_page
+    _open_tab(page, "Indexes")
+    long_name = "splktest_added_a_" + "x" * 43
+    _add_column(page, long_name)
+    _add_column(page, "splktest_added_b")
+    _box(page, role, long_name).check()
+    _box(page, role, "splktest_added_b").check()
+    _box(page, role, "_internal").check()
+
+    for name in (long_name, "splktest_added_b"):
+        assert _column_header(page, name).locator(".ea-discard-column").count() == 1
+    assert _column_header(page, "_internal").locator(".ea-discard-column").count() == 0
+    assert _column_x(page, long_name).get_attribute("aria-label") == "Discard the added column " + long_name
+    # The label is capped at 220px wide: the x comes first so a long name cannot push it out.
+    x = _column_x(page, long_name)
+    assert x.is_visible()
+    box, header = x.bounding_box(), page.locator(ROOT + " table.ea-table thead tr").bounding_box()
+    assert box["y"] >= header["y"] - 1 and box["y"] + box["height"] <= header["y"] + header["height"] + 1, (box, header)
+    shot(page, "edit-added-column-discard")
+    _assert_names_rise_at_an_angle(page)
+
+    x.click()
+    assert _column_header(page, long_name).count() == 0
+    assert _column_x(page, "splktest_added_b").count() == 1
+    assert _box(page, role, "splktest_added_b").is_checked()
+    assert "ea-changed" in _classes(_cell(_box(page, role, "_internal")))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+    assert page.locator(ROOT + " .ea-tab-active .ea-tab-count").inner_text() == "2"
+    assert _is_focused(page.locator(ROOT + " input.ea-add"))
+    assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip() == (
+        'Discarded the added column "%s" and its 1 unsaved tick(s).' % long_name)
+
+    assert _save(page) == "Apply 2 change(s) to 1 role(s)?"
+    content = _as_set(_role(sandbox_client, role)["srchIndexesAllowed"])
+    assert {"splktest_added_b", "_internal"} <= content
+    assert long_name not in content
+
+
+def test_discarding_an_added_column_drops_its_ticks_on_every_attribute(roles_page, role):
+    """The Indexes tab has Allowed and Default: ticks under both go with the column."""
+    page = roles_page
+    _open_tab(page, "Indexes")
+    _add_column(page, "splktest_added_c")
+    _box(page, role, "splktest_added_c").check()
+    page.locator(ROOT + " select.ea-field").select_option("srchIndexesDefault")
+    page.wait_for_selector(READY)
+    _box(page, role, "splktest_added_c", "srchIndexesDefault").check()
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 2 change(s)"
+
+    _column_x(page, "splktest_added_c").click()
+    assert _column_header(page, "splktest_added_c").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+    page.locator(ROOT + " select.ea-field").select_option("srchIndexesAllowed")
+    page.wait_for_selector(READY)
+    assert _column_header(page, "splktest_added_c").count() == 0

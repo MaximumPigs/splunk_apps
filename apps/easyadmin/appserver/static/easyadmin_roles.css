@@ -250,6 +250,20 @@
     text-overflow: ellipsis;
 }
 
+/* The x of an added column sits first in the rotated label, so a long name cannot push it
+   out of the label's clipped width. The inset outline keeps the focus ring inside that clip. */
+#easyadmin-roles .ea-table thead th.ea-column .ea-discard-column {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-right: 4px;
+    vertical-align: middle;
+}
+
+#easyadmin-roles .ea-table thead th.ea-column .ea-discard-column:focus-visible {
+    outline-offset: -2px;
+}
+
 #easyadmin-roles .ea-table thead th.ea-column .ea-badge {
     margin: 0 0 0 6px;
     padding: 0 6px;

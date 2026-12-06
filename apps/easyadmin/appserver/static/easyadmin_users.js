@@ -840,7 +840,7 @@ require([
         var current = settingValue(user, 'defaultApp');
         var inherited = '(role default: ' + (user.defaultAppEffective || 'none') + ')';
         var $select = el('select', 'ea-setting-input').attr({
-            'data-user': user.name, 'data-field': 'defaultApp',
+            'data-user': user.name, 'data-field': 'defaultApp', 'data-label': 'Default app',
             'aria-label': user.name + ' / Default app'
         });
         $select.append(el('option', null, inherited).attr('value', ''));
@@ -859,11 +859,23 @@ require([
     function textInput(user, field, label, canEdit, placeholder) {
         var $input = el('input', 'ea-setting-input').attr({
             type: 'text', spellcheck: 'false',
-            'data-user': user.name, 'data-field': field,
+            'data-user': user.name, 'data-field': field, 'data-label': label,
             'aria-label': user.name + ' / ' + label
         }).val(settingValue(user, field)).prop('disabled', !canEdit);
         if (placeholder) { $input.attr('placeholder', placeholder); }
         return $input;
+    }
+
+    // The x beside a staged setting: discards that one change. Names go in with attr() only.
+    // Rendered disabled while a save runs.
+    function discardButton(user, field) {
+        return el('button', 'ea-discard-one', '\u00d7').prop('disabled', state.busy).attr({
+            type: 'button',
+            'data-user': user,
+            'data-field': field.name,
+            'aria-label': 'Discard the unsaved change to ' + field.label + ' for ' + user,
+            title: 'Discard this change'
+        });
     }
 
     function actionBox(user, action, label, canEdit) {
@@ -894,13 +906,18 @@ require([
             var $tr = el('tr').append(userHeader(user, false));
             $.each(state.data.fields, function (i, field) {
                 var $td = el('td', 'ea-cell ea-setting-cell');
+                var $row = el('div', 'ea-setting-row');
                 if (field.name === 'defaultApp') {
-                    $td.append(appSelect(user, canEdit));
+                    $row.append(appSelect(user, canEdit));
                 } else {
-                    $td.append(textInput(user, field.name, field.label, canEdit,
+                    $row.append(textInput(user, field.name, field.label, canEdit,
                         field.name === 'tz' ? 'e.g. Europe/London' : null));
                 }
-                if (key(user.name, field.name) in state.settingPending) { $td.addClass('ea-changed'); }
+                if (key(user.name, field.name) in state.settingPending) {
+                    $td.addClass('ea-changed');
+                    $row.append(discardButton(user.name, field));
+                }
+                $td.append($row);
                 $tr.append($td);
             });
             var $locked = el('td', 'ea-cell ea-setting-cell');
@@ -1141,7 +1158,7 @@ require([
         if (state.tabId === 'roles') {
             return 'A tick means the user holds the role directly. A shaded cell is already ' +
                 'effective through another of the user\'s roles (hover for the reason). ' +
-                'An outlined cell is an unsaved change. The box in a column or row header ticks ' +
+                'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
                 'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
                 'change on a role it hides is kept and still counted in Save. ' +
@@ -1151,6 +1168,7 @@ require([
         }
         return 'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
+            'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
     }
@@ -1296,8 +1314,38 @@ require([
         } else {
             state.settingPending[cellKey] = { value: value, previous: loaded };
         }
-        $(this).closest('td').toggleClass('ea-changed', cellKey in state.settingPending);
+        var $cell = $(this).closest('td');
+        $cell.toggleClass('ea-changed', cellKey in state.settingPending);
+        // Add the x only if there is none: a recreated button would swallow the click that
+        // caused this blur (change fires on mousedown, click on mouseup).
+        var $row = $cell.find('.ea-setting-row');
+        var $button = $row.find('.ea-discard-one');
+        if (cellKey in state.settingPending) {
+            if (!$button.length) {
+                $row.append(discardButton(userName, { name: field, label: this.getAttribute('data-label') }));
+            }
+        } else {
+            $button.remove();
+        }
         refreshTabCounts();
+    });
+
+    // The x beside a staged setting. Updated in place, not with render(), so the grid keeps its
+    // scroll position; focus goes back to the field. A null loaded value (no default app set)
+    // becomes '' so the select falls back to its "(role default: ...)" option.
+    $root.on('click', '.ea-setting-cell .ea-discard-one', function () {
+        if (state.busy) { return; }
+        var userName = this.getAttribute('data-user');
+        var field = this.getAttribute('data-field');
+        var $cell = $(this).closest('td');
+        var $input = $cell.find('.ea-setting-input');
+        var loaded = loadedSetting(userName, field);
+        delete state.settingPending[key(userName, field)];
+        $input.val(loaded === null || loaded === undefined ? '' : loaded);
+        $cell.removeClass('ea-changed');
+        $(this).remove();
+        refreshTabCounts();
+        $input.trigger('focus');
     });
 
     $root.on('change', 'input.ea-action', function () {
