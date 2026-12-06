@@ -1021,6 +1021,41 @@ JS_ANGLE_CHECK = """(root) => {
     return out;
 }"""
 
+JS_WITHIN_LINES = """(root) => {
+    // Item 140: every name sits between the two slanted grid lines of its own column. The lines
+    // are the strip (th::before) behind the name; the name's corners are worked out from its
+    // pre-transform box and computed matrix, then measured across the lines.
+    const table = document.querySelector(root + " table.ea-table");
+    const out = {offending: [], strips: []};
+    const a = 40 * Math.PI / 180, sin = Math.sin(a), cos = Math.cos(a);
+    table.querySelectorAll("th.ea-column").forEach((th) => {
+        const label = th.querySelector(".ea-column-label");
+        const name = label.querySelector(".ea-column-name").textContent;
+        const strip = getComputedStyle(th, "::before");
+        const c = new DOMMatrix(strip.transform).c;
+        if (strip.content === "none" || !c || strip.borderRightWidth !== "1px"
+                || Math.abs(Math.atan(1 / Math.abs(c)) * 180 / Math.PI - 40) > 1) {
+            out.strips.push(name + " (" + strip.content + ", " + strip.transform + ", " + strip.borderRightWidth + ")");
+            return;
+        }
+        const r = th.getBoundingClientRect();
+        const ox = r.left + th.clientLeft + label.offsetLeft;
+        const oy = r.top + th.clientTop + label.offsetTop + label.offsetHeight;
+        const m = new DOMMatrix(getComputedStyle(label).transform);
+        const w = label.offsetWidth, h = label.offsetHeight;
+        // A point on the right-hand line: the strip's bottom-right corner.
+        const y0 = r.top + th.clientTop + th.clientHeight - parseFloat(strip.bottom);
+        const x0 = r.right - 1;
+        const across = (r.width) * sin;
+        [[0, 0], [w, 0], [0, -h], [w, -h]].forEach((pt) => {
+            const p = m.transformPoint(new DOMPoint(pt[0], pt[1]));
+            const d = (ox + p.x - x0) * -sin + (oy + p.y - y0) * -cos;
+            if (d < -1 || d > across + 1) { out.offending.push(name + " " + d.toFixed(1) + "/" + across.toFixed(1)); }
+        });
+    });
+    return out;
+}"""
+
 JS_STICKY_CHECK = """(root) => {
     const wrap = document.querySelector(root + " .ea-table-wrap");
     if (wrap.scrollHeight <= wrap.clientHeight) { return null; }
@@ -1032,13 +1067,16 @@ JS_STICKY_CHECK = """(root) => {
 
 def _assert_names_rise_at_an_angle(page):
     """Names rise to the right at 40 degrees (a computed matrix angle of -40), the header row is
-    tall enough for the longest one, no name covers a tick box, each column stays one box wide
-    and the header row stays at the top of the grid when it scrolls."""
+    tall enough for the longest one, no name covers a tick box, each column stays one box wide,
+    every name lies between its column's two slanted grid lines (item 140) and the header row stays at the top of the grid when it scrolls."""
     found = page.evaluate(JS_ANGLE_CHECK, ROOT)
     assert abs(found["angle"] + 40) <= 1, found
     assert found["outside"] == [], "names cut off above the header: %s" % found
     assert found["covers"] == [], "names reach down over a tick box: %s" % found
     assert found["wide"] == [], "columns wider than one box: %s" % found
+    inside = page.evaluate(JS_WITHIN_LINES, ROOT)
+    assert inside["strips"] == [], "no slanted grid line behind these names: %s" % inside
+    assert inside["offending"] == [], "names written outside their grid lines: %s" % inside
     offset = page.evaluate(JS_STICKY_CHECK, ROOT)
     if offset is not None:
         assert abs(offset) <= 1, "header row left the top of the grid: %s" % offset

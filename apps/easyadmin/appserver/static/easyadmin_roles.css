@@ -225,13 +225,54 @@
     font-weight: 600;
 }
 
-/* The containing block for the angled name; no z-index, or the cell becomes a stacking context. */
+/*
+ * The containing block for the angled name; no z-index, or the cell becomes a stacking context.
+ *
+ * Each column header is drawn as a parallelogram that leans at the names' angle, so a name is
+ * written between two grid lines at its own angle instead of across vertical ones. The vertical
+ * line runs up through the tick-box part (::after, 28px: the same figure as the name's bottom
+ * below and LABEL_BELOW in the page script) and turns to 40 degrees above it (::before, a strip
+ * skewed 90 - 40 = 50 degrees about its bottom-left corner). The real right border goes
+ * transparent, not away, so the column keeps its width. The strip is opaque: the last columns'
+ * strips reach past the table's right edge and must not change colour there.
+ */
 #easyadmin-roles .ea-table thead th.ea-column {
     position: relative;
+    border-right-color: transparent;
+}
+
+#easyadmin-roles .ea-table thead th.ea-column::after {
+    content: '';
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    height: 29px;
+    border-right: 1px solid var(--ea-grid);
+}
+
+#easyadmin-roles .ea-table thead th.ea-column::before {
+    content: '';
+    position: absolute;
+    z-index: 1;
+    left: 0;
+    right: -1px;
+    top: 0;
+    bottom: 28px;
+    border-right: 1px solid var(--ea-grid);
+    background: var(--ea-head);
+    transform-origin: 0 100%;
+    transform: skewX(-50deg);
+}
+
+/* The first name is framed on its left too, starting on the corner cell's border. */
+#easyadmin-roles .ea-table thead th.ea-corner + th.ea-column::before {
+    left: -1px;
+    border-left: 1px solid var(--ea-grid);
 }
 
 /*
- * Column names (and their badges) rise to the right at 40 degrees, which reads
+ * Column names (and their badges) rise to the right at 40 degrees, along the
+ * column's right-hand grid line (left: 100%, 4px in from the corner, 1px off the line), which reads
  * more easily than sideways text and still keeps each column one checkbox wide;
  * there are usually far more items than roles. The name is out of the flow, so
  * the page script sets the header row's height from the longest name.
@@ -239,11 +280,11 @@
 #easyadmin-roles .ea-table thead th.ea-column .ea-column-label {
     position: absolute;
     z-index: 1;
-    left: 50%;
+    left: 100%;
     bottom: 28px;
-    margin-left: -4px;
+    line-height: 16px;
     transform-origin: 0 100%;
-    transform: rotate(-40deg);
+    transform: rotate(-40deg) translate(4px, -1px);
     white-space: nowrap;
     max-width: 220px;
     overflow: hidden;
@@ -328,6 +369,12 @@
 #easyadmin-roles .ea-table thead th.ea-column-added {
     background: var(--ea-added-bg);
     box-shadow: inset 0 -3px 0 var(--ea-changed);
+    /* The x (24px, WCAG 2.5.8) must fit between the slanted lines: 38px across is 24.4px. */
+    min-width: 21px;
+}
+
+#easyadmin-roles .ea-table thead th.ea-column-added::before {
+    background: var(--ea-added-bg);
 }
 
 #easyadmin-roles .ea-table td.ea-added {

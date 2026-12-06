@@ -750,7 +750,10 @@ require([
     // font). Every width is read before the one write, so a big grid is measured once.
     var LABEL_ANGLE = 40;
     var LABEL_MAX_WIDTH = 220;
+    // LABEL_BELOW must equal the CSS `bottom: 28px` of the name and of the slanted grid-line strip.
     var LABEL_BELOW = 28;
+    // The name starts this far along the column's right-hand line (the CSS translate).
+    var LABEL_INSET = 4;
     var LABEL_SLACK = 4;
 
     function fitColumnHeads(table) {
@@ -769,7 +772,7 @@ require([
         if (!widest) { widest = LABEL_MAX_WIDTH; }
         var line = tallest || 18;
         table.tHead.rows[0].style.height = Math.ceil(
-            widest * Math.sin(radians) + line * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
+            (widest + LABEL_INSET) * Math.sin(radians) + (line + 1) * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
     }
 
     function renderMatrix(tab, $wrap) {

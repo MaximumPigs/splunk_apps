@@ -234,6 +234,8 @@ def test_an_added_column_keeps_its_highlight_on_hover():
     assert background("#easyadmin-roles .ea-table tbody tr:hover td.ea-added") == ["--ea-added-hover"]
     # The header is sticky, so its tint must be opaque: a palette colour, not a transparent one.
     assert background("#easyadmin-roles .ea-table thead th.ea-column-added") == ["--ea-added-bg"]
+    # The slanted part of the header (the strip behind the name) follows the tint.
+    assert background("#easyadmin-roles .ea-table thead th.ea-column-added::before") == ["--ea-added-bg"]
 
 
 @pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
@@ -250,6 +252,26 @@ def test_column_names_are_drawn_at_an_angle(css, page):
     assert "writing-mode" not in label
     assert "position: sticky" in " ".join(rules(root + " thead"))
     assert "position: sticky" not in " ".join(rules(root + " thead th"))
+
+
+@pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
+def test_the_grid_lines_behind_the_names_lean_at_the_same_angle(css, page):
+    """Item 140: the lines either side of a name were vertical, so the name crossed them. A strip
+    behind the name is skewed 50 degrees (90 - 40) and drawn in the grid colour; the real
+    right-hand border turns transparent above the tick box so only the strip's line shows there."""
+    def rules(selector):
+        return " ".join(body for sel, body in _blocks(css)
+                        if selector in [s.strip() for s in sel.split(",")])
+    root = "#easyadmin-%s .ea-table thead th.ea-column" % page
+    strip = rules(root + "::before")
+    assert "skewX(-50deg)" in strip
+    assert re.search(r"border-right\s*:\s*1px solid var\(--ea-grid\)", strip)
+    assert "background: var(--ea-head)" in strip, "an opaque strip, or the table's edge shows through"
+    assert "border-right-color: transparent" in rules(root)
+    # The vertical part below the strip is drawn by ::after, in the same grid colour.
+    assert re.search(r"border-right\s*:\s*1px solid var\(--ea-grid\)", rules(root + "::after"))
+    # The name starts on the strip's right-hand line.
+    assert re.search(r"left\s*:\s*100%", rules(root + " .ea-column-label"))
 
 
 def _media_of_rules(css):
@@ -285,3 +307,16 @@ def test_the_toolbar_reserves_room_only_where_the_window_holds_both():
     floor = float(re.search(r"\(\s*min-width\s*:\s*([\d.]+)px\s*\)", media).group(1))
     padding = float(re.search(r"padding-right\s*:\s*([\d.]+)px", body).group(1))
     assert floor >= padding + 200
+
+
+@pytest.mark.parametrize("css,js", [("easyadmin_roles.css", "easyadmin_roles.js"),
+                                    ("easyadmin_users.css", "easyadmin_users.js")])
+def test_the_name_offset_in_css_equals_label_below_in_the_page_script(css, js):
+    """Item 140: the page script sizes the header from LABEL_BELOW; the name and the slanted
+    strip sit that far above the tick box in the CSS. If one changes alone, names are clipped
+    or float away from their lines."""
+    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+        below = int(re.search(r"var LABEL_BELOW = (\d+);", handle.read()).group(1))
+    with open(os.path.join(STATIC, css), encoding="utf-8") as handle:
+        offsets = {int(v) for v in re.findall(r"\bbottom:\s*(\d+)px", _strip_comments(handle.read()))}
+    assert below in offsets

@@ -37,7 +37,9 @@ the editor's: each attribute below was matched to the editor's control on
 Splunk Enterprise 10.6.1.
 
 Column names on the checkbox tabs are drawn at an angle, rising to the right, so
-each column stays one checkbox wide; hover a header for its full name.
+each column stays one checkbox wide; hover a header for its full name. The grid
+lines either side of a name lean at the same angle, so each name is written
+between its own two lines.
 
 | Tab | Columns | Role attributes | Editor tab and control |
 | --- | --- | --- | --- |
@@ -199,7 +201,8 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
 [Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
 - **Roles** has the users down the side and every role across the top, one
-  checkbox per cell. The role names are drawn at an angle, rising to the right.
+  checkbox per cell. The role names are drawn at an angle, rising to the right,
+  between grid lines that lean at the same angle.
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because

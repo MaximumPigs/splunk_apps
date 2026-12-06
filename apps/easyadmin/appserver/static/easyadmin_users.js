@@ -710,7 +710,10 @@ require([
     // font). Every width is read before the one write, so a big grid is measured once.
     var LABEL_ANGLE = 40;
     var LABEL_MAX_WIDTH = 220;
+    // LABEL_BELOW must equal the CSS `bottom: 28px` of the name and of the slanted grid-line strip.
     var LABEL_BELOW = 28;
+    // The name starts this far along the column's right-hand line (the CSS translate).
+    var LABEL_INSET = 4;
     var LABEL_SLACK = 4;
 
     function fitColumnHeads(table) {
@@ -718,15 +721,18 @@ require([
         if (!labels.length) { return; }
         var radians = LABEL_ANGLE * Math.PI / 180;
         var widest = 0;
+        var tallest = 0;
         var i;
         for (i = 0; i < labels.length; i += 1) {
             widest = Math.max(widest, labels[i].offsetWidth);
+            // A label holding an x is taller than a line of text.
+            tallest = Math.max(tallest, labels[i].offsetHeight);
         }
         // A grid in a hidden container measures 0: assume the longest allowed name.
         if (!widest) { widest = LABEL_MAX_WIDTH; }
-        var line = labels[0].offsetHeight || 18;
+        var line = tallest || 18;
         table.tHead.rows[0].style.height = Math.ceil(
-            widest * Math.sin(radians) + line * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
+            (widest + LABEL_INSET) * Math.sin(radians) + (line + 1) * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
     }
 
     function renderRoles($wrap, users, roles) {
