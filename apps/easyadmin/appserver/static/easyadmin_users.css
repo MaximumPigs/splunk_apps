@@ -443,12 +443,39 @@
     max-width: 220px;
 }
 
-/* User rows: the name, a mark on the signed-in account, and for an account
- * that cannot be edited here, a "read-only" mark and a tag with how it signs
- * in (the reason is their hover text). */
+/* User rows: the name, and on a line under it a mark on the signed-in account
+ * and, for an account that cannot be edited here, a "read-only" mark and a tag
+ * with how it signs in (the reason is their hover text). The marks have their
+ * own line so a long name never pushes them past the column's grid line. */
 #easyadmin-users .ea-table th.ea-user {
     max-width: 280px;
     white-space: normal;
+}
+
+#easyadmin-users .ea-user-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+#easyadmin-users .ea-user-label {
+    min-width: 0;
+}
+
+#easyadmin-users .ea-user-name {
+    display: block;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-users .ea-user-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+}
+
+#easyadmin-users .ea-user-tags .ea-badge {
+    margin-left: 0;
 }
 
 #easyadmin-users .ea-user .ea-readonly,
@@ -525,8 +552,8 @@
 }
 
 #easyadmin-users .ea-table th.ea-user .ea-select-row {
-    margin: 0 8px 0 0;
-    vertical-align: middle;
+    margin: 2px 0 0;
+    flex: none;
 }
 
 /* The boxes that hide rows, columns and internal indexes, under the toolbar.

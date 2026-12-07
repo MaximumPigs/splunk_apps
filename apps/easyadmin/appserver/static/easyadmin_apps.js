@@ -1185,9 +1185,23 @@ require([
             app.label.toLowerCase().indexOf(needle) !== -1;
     }
 
-    // App name -> objects to show in its box, placed where pending moves put them,
-    // and a struck-through row where a move takes them from (it is still there
-    // until Apply, and a deletion keeps its row too).
+    // A box's rows with the staged ones first (a copy, a move, a deletion, a clone,
+    // a changed object), each part in its existing order. A box scrolls after
+    // 320px, and a staged row buried by the type and name order is easy to miss
+    // before Apply (item 143). Two lists joined, not a sort: it must stay stable.
+    function stagedFirst(rows) {
+        var staged = [];
+        var rest = [];
+        $.each(rows, function (i, item) {
+            var isStaged = item.clone || item.ghostOf || state.pending[item.key];
+            (isStaged ? staged : rest).push(item);
+        });
+        return staged.concat(rest);
+    }
+
+    // App name -> objects to show in its box, staged rows first, placed where
+    // pending moves put them, and a struck-through row where a move takes them
+    // from (it is still there until Apply, and a deletion keeps its row too).
     function objectsByApp() {
         var map = newMap();
         $.each(state.data.objects, function (i, obj) {
@@ -1208,6 +1222,7 @@ require([
                 (map[clone.app] = map[clone.app] || []).push({ clone: clone });
             }
         });
+        $.each(keys(map), function (i, app) { map[app] = stagedFirst(map[app]); });
         return map;
     }
 
@@ -1263,10 +1278,17 @@ require([
     // object (lesson ux-filter-hides-drop-target).
     // Likewise the built-in apps, hidden until "Show Splunk's built-in apps" is
     // ticked: they get their own area while dragging.
-    // Returns {shown: apps to draw, empty: apps the switch hid, builtin: built-in apps the tick box hid}.
+    // The two areas list every app that is not on show, whichever filter hid it,
+    // the app filter included: a filter must not strand a drop target. That is
+    // `drop`, kept apart from `empty` and `builtin` because those count what the
+    // switch and the tick box hid (the summary and the "No apps match" messages
+    // say so), which an app the name filter hides is not.
+    // Returns {shown: apps to draw, empty: apps the switch hid, builtin: built-in
+    // apps the tick box hid, drop: {empty, builtin}: the apps each area lists}.
     function appsOnShow(byApp, hidden) {
         var empty = [];
         var builtin = [];
+        var drop = { empty: [], builtin: [] };
         var shown = $.grep(appList(), function (app) {
             if (app.pending) { return true; }   // staged: always on show, whatever the filters say
             if (state.appAcls[app.name]) { return true; }   // likewise its staged permissions
@@ -1276,19 +1298,25 @@ require([
             }).length) {
                 return true;
             }
-            if (!appMatches(app)) { return false; }
+            if (!appMatches(app)) {
+                // Hidden by the app filter: in no count, but still a drop target.
+                (app.builtin && !state.showBuiltin ? drop.builtin : drop.empty).push(app);
+                return false;
+            }
             if (app.builtin && !state.showBuiltin) {
                 builtin.push(app);
+                drop.builtin.push(app);
                 return false;
             }
             // No row at all, ghosts included: the box would list nothing.
             if (state.hideEmpty && !(byApp[app.name] || []).length) {
                 empty.push(app);
+                drop.empty.push(app);
                 return false;
             }
             return true;
         });
-        return { shown: shown, empty: empty, builtin: builtin };
+        return { shown: shown, empty: empty, builtin: builtin, drop: drop };
     }
 
     function targetApps() {
@@ -1382,8 +1410,9 @@ require([
     // drag when the page changes there. They are outside $body, so a render
     // does not remove them. There are two, each with its own list that opens
     // on hover (one at a time, as they share the space above the row): apps
-    // the "Hide apps with no matching objects" switch hid, and Splunk's
-    // built-in apps while "Show Splunk's built-in apps" is unticked. A list is
+    // the "Filter apps by name" field or the "Hide apps with no matching
+    // objects" switch hid, and Splunk's built-in apps while "Show Splunk's
+    // built-in apps" is unticked (those too when the name filter hides them). A list is
     // a wide panel of columns. When it is still taller than the window allows,
     // strips at its top and bottom scroll it while the dragged objects are held
     // over them: the wheel and a browser's autoscroll are unreliable mid-drag
@@ -1594,6 +1623,7 @@ require([
 
         $bar.append(el('input', 'ea-app-filter').attr({
             type: 'text', placeholder: 'Filter apps by name', 'aria-label': 'Filter apps by name',
+            title: 'Hidden apps can still take a drop: drag objects over the "Hidden apps" area.',
             'data-fid': 'app-filter'
         }).val(state.appFilterDraft).on('input', function () {
             state.appFilterDraft = $(this).val();
@@ -2114,11 +2144,11 @@ require([
         var hidden = hiddenStagedByApp();
         var onShow = appsOnShow(byApp, hidden);
         var apps = onShow.shown;
-        // Kept for the drag code: the apps the switch hid that can take a drop,
+        // Kept for the drag code: the apps the filters hid that can take a drop,
         // so dragstart does not rebuild the model of thousands of objects.
         hiddenTargets = {
-            empty: $.grep(onShow.empty, function (app) { return app.target; }),
-            builtin: $.grep(onShow.builtin, function (app) { return app.target; })
+            empty: $.grep(onShow.drop.empty, function (app) { return app.target; }),
+            builtin: $.grep(onShow.drop.builtin, function (app) { return app.target; })
         };
         // Names the filters it was drawn with: tests wait on these, as the redraw
         // after a pause in typing is not otherwise observable.

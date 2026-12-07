@@ -507,6 +507,63 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(p
     assert _action(page, user, "force_password_change").is_disabled()
 
 
+def test_user_badges_sit_under_the_name_inside_the_cell(page, web, user, shot):
+    """The marks go on a line below the name, so a long name cannot push them past the grid.
+
+    The model is stubbed (render-only, nothing is saved): the sandbox user is read-only with
+    type SAML, and a copy of it with a long name that has no spaces is added. The signed-in
+    account carries the "you" mark without any stubbing.
+    """
+    long_name = "splktest_" + "a_really_quite_long_username_" * 2
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        copy = None
+        for row in document["users"]:
+            if row["name"] == user:
+                row.update({"type": "SAML", "editable": False, "reason": "Signed in through SAML."})
+                copy = dict(row, name=long_name)
+        assert copy is not None, "the sandbox user is not in the model"
+        document["users"].append(copy)
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+
+    def check(tab):
+        cells = [page.locator(ROOT + " th.ea-user:has(.ea-you)"),
+                 page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % user),
+                 page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % long_name)]
+        for cell in cells:
+            assert cell.count() == 1, tab
+            cell_box = cell.bounding_box()
+            name_box = cell.locator(".ea-user-name").bounding_box()
+            assert name_box["x"] + name_box["width"] <= cell_box["x"] + cell_box["width"] + 1, \
+                "%s: the name leaves the cell" % tab
+            badges = cell.locator(".ea-badge")
+            assert badges.count() >= 1, tab
+            for index in range(badges.count()):
+                box = badges.nth(index).bounding_box()
+                assert box["y"] >= name_box["y"] + name_box["height"] - 1, \
+                    "%s: a badge is not below the name" % tab
+                assert box["x"] >= cell_box["x"] - 1, "%s: a badge leaves the cell on the left" % tab
+                assert box["x"] + box["width"] <= cell_box["x"] + cell_box["width"] + 1, \
+                    "%s: a badge leaves the cell on the right" % tab
+            assert cell.evaluate("el => el.scrollWidth <= el.clientWidth"), "%s: the cell scrolls" % tab
+            # The cell must not simply grow to fit a long name: its own max-width is 280px.
+            assert cell_box["width"] <= 310, "%s: the cell is %dpx wide" % (tab, cell_box["width"])
+
+    check("Roles")
+    shot(page, "user_management-badges-roles")
+    _open_tab(page, "Settings")
+    check("Settings")
+    shot(page, "user_management-badges-settings")
+
+
 def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     viewer_role = sandbox.create_role(label="easyadmin_uui_ro", imported_roles="user")
     name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_uui_ro")

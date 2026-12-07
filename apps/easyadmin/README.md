@@ -272,6 +272,9 @@ users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as
 read-only rather than recognising them by name.
 
+The badges (these two, and "you" on your own account) sit on a line under the
+user's name, so a long name does not push them out of the column.
+
 ### Exporting a users tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per user, named
@@ -332,7 +335,8 @@ What differs, on purpose:
 
 Open **Easy Admin > App management**. Every app is a box, in alphabetical
 order of the name in its title. Each box lists the app's knowledge objects,
-grouped by type, each with an icon for its type. The legend above the boxes
+staged rows first (see below), then the rest grouped by type, each with an icon
+for its type. The legend above the boxes
 names every icon. An object shows its sharing, colour-coded and in words:
 **Private** (purple), **This app** (blue), **All apps** (green), or **System**
 for objects in `etc/system`. It also shows whether it is disabled.
@@ -365,9 +369,9 @@ added from the **Types** menu.
 | --- | --- |
 | **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
-| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
+| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
 | The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. |
-| Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
+| Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Filter apps by name** or **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, including those the name filter hides, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
 | **Delete** | Stages the ticked objects for deletion. |
@@ -391,6 +395,12 @@ its × drops the move. The object is counted once, in the box it is going to,
 while the box it leaves counts the struck row as "1 staged". A staged copy
 shows in its target as a dashed `copy from` row, and the original stays where
 it is. A staged clone shows in the object's own app as a dashed `clone of` row.
+
+Staged rows sit at the top of their box, so staged work is not lost in a long
+list: objects with a staged change, the struck row of a staged move, the dashed
+rows of staged copies and clones. They keep the box's usual order among
+themselves, and the rest follow. An object's row moves to the top when a change
+is staged on it, and back to its place when the change is discarded.
 
 The filters narrow what a box lists, but a clone copies every type. Staged
 copies, moves, clones and deletions that the **Types** menu or the name filter keep out

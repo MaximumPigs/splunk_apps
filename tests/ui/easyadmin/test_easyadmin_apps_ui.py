@@ -790,6 +790,52 @@ def test_dropping_a_default_object_on_a_hidden_app_stages_a_copy(open_view, sand
     assert ghost.count() == 1 and "copy from search" in ghost.inner_text()
 
 
+def test_apps_hidden_by_the_app_filter_are_listed_in_the_hidden_apps_area(open_view, macro, sandbox_client):
+    """Item 145: an app that "Filter apps by name" hides is listed in "Hidden apps" too, and takes a drop."""
+    name = macro()
+    page = _open(open_view)
+    _room_to_drag(page)
+    _app_filter(page, "search")
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    assert page.locator(ROOT + ' .ea-app[data-app="search"]').count() == 1
+    summary = page.locator(ROOT + " .ea-grid-wrap .ea-summary").inner_text()
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    listed = page.locator(HIDDEN_AREA + " .ea-hidden-target").evaluate_all(
+        "nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert "launcher" in listed
+    assert "search" not in listed   # on show, so a box of its own
+    _hover_hidden_app(page, "launcher")
+    page.mouse.up()
+    assert 'Staged a move of 1 object to "Home" (launcher)' in page.locator(ROOT + " .ea-messages").inner_text()
+    assert _object(page, "launcher", name).count() == 1   # staged, so the box shows
+    assert _acl(sandbox_client, "search", name)["app"] == "search"   # nothing written until Apply
+    # The drop areas are separate from the summary: it counts only the apps the switch hid (those that match
+    # the filter), not every app the filter hides.
+    matching = [n for n in listed if "search" in n]
+    count = re.search(r"(\d+) apps? with no matching objects", summary)
+    assert (int(count.group(1)) if count else 0) == len(matching)
+
+
+def test_builtin_apps_hidden_by_the_app_filter_stay_in_the_builtin_area(open_view, macro):
+    """Item 145: with built-in apps unticked, the app filter does not drop a built-in app from its area."""
+    name = macro()
+    page = _open(open_view, builtin=False)
+    _room_to_drag(page)
+    _app_filter(page, "search")
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page, BUILTIN_AREA)
+    listed = page.locator(BUILTIN_AREA + " .ea-hidden-target").evaluate_all(
+        "nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert "launcher" in listed
+    other = page.locator(HIDDEN_AREA + " .ea-hidden-target")
+    assert "launcher" not in (other.evaluate_all("nodes => nodes.map(n => n.getAttribute('data-app'))") if other.count() else [])
+    page.mouse.move(1400, 300, steps=5)   # past the last box
+    page.mouse.up()
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
 def test_a_cancelled_drag_removes_the_hidden_apps_area(open_view, macro):
     """Letting go over empty space ends the drag: the area goes and nothing is staged."""
     name = macro()
@@ -2512,3 +2558,39 @@ def test_built_in_apps_offer_permissions_only_when_shown(open_view):
     assert page.locator(ROOT + ' [data-fid="perms:launcher"]').count() == 1
     # Never on etc/system, which is not an app.
     assert page.locator(ROOT + ' [data-fid="perms:system"]').count() == 0
+
+
+def _names_in(page, app):
+    """The names in an app's box, top to bottom."""
+    return page.locator('%s .ea-app[data-app="%s"] .ea-objects .ea-object-name' % (ROOT, app)).all_inner_texts()
+
+
+def test_staged_rows_are_listed_first_in_their_boxes(open_view, macro, sandbox_client, cleanup_launcher_macros, shot):
+    """Staged rows (a copy, a move, a deletion, a clone) sit at the top of their box, in the
+    box's usual order; discarding one puts its row back in its place (item 143)."""
+    own = "easyadmin_ui_%d" % int(time.time() * 1000)   # made first, so it sorts first in launcher
+    sandbox_client.request("POST", "/servicesNS/nobody/launcher/admin/macros",
+                           {"name": own, "definition": "index=_internal"})
+    cleanup_launcher_macros.append(own)
+    a, b, c, d, e = [macro() for _ in range(5)]
+    page = _open(open_view)
+
+    _stage(page, b, "copy-selected", "launcher")
+    _stage(page, c, "move-selected", "launcher")
+    _stage(page, e, "delete-selected")
+    _filter(page, a)
+    _object(page, "search", a).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    page.keyboard.press("Escape")
+    _filter(page, "easyadmin_ui_")
+
+    assert _names_in(page, "search") == [b, c, e, a + "_clone1", a, d]
+    assert _names_in(page, "launcher") == [b, c, own]
+    for app in ("search", "launcher"):
+        changed = page.locator('%s .ea-app[data-app="%s"] .ea-objects .ea-object' % (ROOT, app)).evaluate_all(
+            "rows => rows.map(r => r.classList.contains('ea-changed'))")
+        assert changed == sorted(changed, reverse=True), (app, changed)   # one block of staged rows, then the rest
+
+    _object(page, "search", e).locator('.ea-discard-one[data-kind="del"]').click()
+    assert _names_in(page, "search") == [b, c, a + "_clone1", a, d, e]
+    shot(page, "app_management_staged_first")
