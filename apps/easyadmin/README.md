@@ -272,6 +272,9 @@ users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as
 read-only rather than recognising them by name.
 
+The badges (these two, and "you" on your own account) sit on a line under the
+user's name, so a long name does not push them out of the column.
+
 ### Exporting a users tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per user, named

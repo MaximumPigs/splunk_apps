@@ -539,27 +539,39 @@ require([
         });
     }
 
-    // The first column: the user's name, a "you" mark on the signed-in
-    // account, and for an account that cannot be edited here, a tag with how it
-    // signs in. The reason is the tag's hover text (and read by screen readers).
+    // The first column: the user's name, and on a line under it the marks: "you"
+    // on the signed-in account and, for an account that cannot be edited here, a
+    // tag with how it signs in. The reason is the tag's hover text (and read by
+    // screen readers). The marks sit under the name so a long name never pushes
+    // them past the column's edge.
     function userHeader(user, withBox) {
         var $name = el('th', 'ea-role ea-user').attr('scope', 'row');
+        var $head = el('div', 'ea-user-head');
+        var $label = el('div', 'ea-user-label');
+        var $tags = el('div', 'ea-user-tags');
         if (withBox) {
-            $name.append(el('input', 'ea-select-row').attr({
+            $head.append(el('input', 'ea-select-row').attr({
                 type: 'checkbox',
                 'aria-label': 'Tick or untick every role shown for ' + user.name,
                 title: 'Tick or untick every role shown for ' + user.name
             }));
         }
-        $name.append(el('span', 'ea-user-name', user.name));
+        $label.append(el('span', 'ea-user-name', user.name));
         if (user.name === state.data.user_name) {
-            $name.append(el('span', 'ea-badge ea-you', 'you'));
+            $tags.append(el('span', 'ea-badge ea-you', 'you'));
         }
         if (!user.editable) {
-            $name.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', user.reason));
-            $name.append(el('span', 'ea-badge ea-signin', user.type).attr('title', user.reason));
-            $name.append(el('span', 'ea-sr-only', user.reason));
+            $tags.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', user.reason));
+            $tags.append(el('span', 'ea-badge ea-signin', user.type).attr('title', user.reason));
         }
+        if ($tags.children().length) {
+            $label.append($tags);
+        }
+        if (!user.editable) {
+            $label.append(el('span', 'ea-sr-only', user.reason));
+        }
+        $head.append($label);
+        $name.append($head);
         if (user.realname) {
             $name.attr('title', user.name + ' (' + user.realname + ')');
         }
