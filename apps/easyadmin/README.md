@@ -332,7 +332,8 @@ What differs, on purpose:
 
 Open **Easy Admin > App management**. Every app is a box, in alphabetical
 order of the name in its title. Each box lists the app's knowledge objects,
-grouped by type, each with an icon for its type. The legend above the boxes
+staged rows first (see below), then the rest grouped by type, each with an icon
+for its type. The legend above the boxes
 names every icon. An object shows its sharing, colour-coded and in words:
 **Private** (purple), **This app** (blue), **All apps** (green), or **System**
 for objects in `etc/system`. It also shows whether it is disabled.
@@ -391,6 +392,12 @@ its × drops the move. The object is counted once, in the box it is going to,
 while the box it leaves counts the struck row as "1 staged". A staged copy
 shows in its target as a dashed `copy from` row, and the original stays where
 it is. A staged clone shows in the object's own app as a dashed `clone of` row.
+
+Staged rows sit at the top of their box, so staged work is not lost in a long
+list: objects with a staged change, the struck row of a staged move, the dashed
+rows of staged copies and clones. They keep the box's usual order among
+themselves, and the rest follow. An object's row moves to the top when a change
+is staged on it, and back to its place when the change is discarded.
 
 The filters narrow what a box lists, but a clone copies every type. Staged
 copies, moves, clones and deletions that the **Types** menu or the name filter keep out

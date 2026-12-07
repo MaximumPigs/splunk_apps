@@ -2512,3 +2512,39 @@ def test_built_in_apps_offer_permissions_only_when_shown(open_view):
     assert page.locator(ROOT + ' [data-fid="perms:launcher"]').count() == 1
     # Never on etc/system, which is not an app.
     assert page.locator(ROOT + ' [data-fid="perms:system"]').count() == 0
+
+
+def _names_in(page, app):
+    """The names in an app's box, top to bottom."""
+    return page.locator('%s .ea-app[data-app="%s"] .ea-objects .ea-object-name' % (ROOT, app)).all_inner_texts()
+
+
+def test_staged_rows_are_listed_first_in_their_boxes(open_view, macro, sandbox_client, cleanup_launcher_macros, shot):
+    """Staged rows (a copy, a move, a deletion, a clone) sit at the top of their box, in the
+    box's usual order; discarding one puts its row back in its place (item 143)."""
+    own = "easyadmin_ui_%d" % int(time.time() * 1000)   # made first, so it sorts first in launcher
+    sandbox_client.request("POST", "/servicesNS/nobody/launcher/admin/macros",
+                           {"name": own, "definition": "index=_internal"})
+    cleanup_launcher_macros.append(own)
+    a, b, c, d, e = [macro() for _ in range(5)]
+    page = _open(open_view)
+
+    _stage(page, b, "copy-selected", "launcher")
+    _stage(page, c, "move-selected", "launcher")
+    _stage(page, e, "delete-selected")
+    _filter(page, a)
+    _object(page, "search", a).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    page.keyboard.press("Escape")
+    _filter(page, "easyadmin_ui_")
+
+    assert _names_in(page, "search") == [b, c, e, a + "_clone1", a, d]
+    assert _names_in(page, "launcher") == [b, c, own]
+    for app in ("search", "launcher"):
+        changed = page.locator('%s .ea-app[data-app="%s"] .ea-objects .ea-object' % (ROOT, app)).evaluate_all(
+            "rows => rows.map(r => r.classList.contains('ea-changed'))")
+        assert changed == sorted(changed, reverse=True), (app, changed)   # one block of staged rows, then the rest
+
+    _object(page, "search", e).locator('.ea-discard-one[data-kind="del"]').click()
+    assert _names_in(page, "search") == [b, c, a + "_clone1", a, d, e]
+    shot(page, "app_management_staged_first")

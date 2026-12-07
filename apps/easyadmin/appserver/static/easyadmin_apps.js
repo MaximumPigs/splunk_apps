@@ -1185,9 +1185,23 @@ require([
             app.label.toLowerCase().indexOf(needle) !== -1;
     }
 
-    // App name -> objects to show in its box, placed where pending moves put them,
-    // and a struck-through row where a move takes them from (it is still there
-    // until Apply, and a deletion keeps its row too).
+    // A box's rows with the staged ones first (a copy, a move, a deletion, a clone,
+    // a changed object), each part in its existing order. A box scrolls after
+    // 320px, and a staged row buried by the type and name order is easy to miss
+    // before Apply (item 143). Two lists joined, not a sort: it must stay stable.
+    function stagedFirst(rows) {
+        var staged = [];
+        var rest = [];
+        $.each(rows, function (i, item) {
+            var isStaged = item.clone || item.ghostOf || state.pending[item.key];
+            (isStaged ? staged : rest).push(item);
+        });
+        return staged.concat(rest);
+    }
+
+    // App name -> objects to show in its box, staged rows first, placed where
+    // pending moves put them, and a struck-through row where a move takes them
+    // from (it is still there until Apply, and a deletion keeps its row too).
     function objectsByApp() {
         var map = newMap();
         $.each(state.data.objects, function (i, obj) {
@@ -1208,6 +1222,7 @@ require([
                 (map[clone.app] = map[clone.app] || []).push({ clone: clone });
             }
         });
+        $.each(keys(map), function (i, app) { map[app] = stagedFirst(map[app]); });
         return map;
     }
 
