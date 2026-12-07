@@ -790,6 +790,52 @@ def test_dropping_a_default_object_on_a_hidden_app_stages_a_copy(open_view, sand
     assert ghost.count() == 1 and "copy from search" in ghost.inner_text()
 
 
+def test_apps_hidden_by_the_app_filter_are_listed_in_the_hidden_apps_area(open_view, macro, sandbox_client):
+    """Item 145: an app that "Filter apps by name" hides is listed in "Hidden apps" too, and takes a drop."""
+    name = macro()
+    page = _open(open_view)
+    _room_to_drag(page)
+    _app_filter(page, "search")
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    assert page.locator(ROOT + ' .ea-app[data-app="search"]').count() == 1
+    summary = page.locator(ROOT + " .ea-grid-wrap .ea-summary").inner_text()
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page)
+    listed = page.locator(HIDDEN_AREA + " .ea-hidden-target").evaluate_all(
+        "nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert "launcher" in listed
+    assert "search" not in listed   # on show, so a box of its own
+    _hover_hidden_app(page, "launcher")
+    page.mouse.up()
+    assert 'Staged a move of 1 object to "Home" (launcher)' in page.locator(ROOT + " .ea-messages").inner_text()
+    assert _object(page, "launcher", name).count() == 1   # staged, so the box shows
+    assert _acl(sandbox_client, "search", name)["app"] == "search"   # nothing written until Apply
+    # The drop areas are separate from the summary: it counts only the apps the switch hid (those that match
+    # the filter), not every app the filter hides.
+    matching = [n for n in listed if "search" in n]
+    count = re.search(r"(\d+) apps? with no matching objects", summary)
+    assert (int(count.group(1)) if count else 0) == len(matching)
+
+
+def test_builtin_apps_hidden_by_the_app_filter_stay_in_the_builtin_area(open_view, macro):
+    """Item 145: with built-in apps unticked, the app filter does not drop a built-in app from its area."""
+    name = macro()
+    page = _open(open_view, builtin=False)
+    _room_to_drag(page)
+    _app_filter(page, "search")
+    assert page.locator(ROOT + ' .ea-app[data-app="launcher"]').count() == 0
+    _begin_drag(page, _object(page, "search", name))
+    _open_hidden_area(page, BUILTIN_AREA)
+    listed = page.locator(BUILTIN_AREA + " .ea-hidden-target").evaluate_all(
+        "nodes => nodes.map(n => n.getAttribute('data-app'))")
+    assert "launcher" in listed
+    other = page.locator(HIDDEN_AREA + " .ea-hidden-target")
+    assert "launcher" not in (other.evaluate_all("nodes => nodes.map(n => n.getAttribute('data-app'))") if other.count() else [])
+    page.mouse.move(1400, 300, steps=5)   # past the last box
+    page.mouse.up()
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
 def test_a_cancelled_drag_removes_the_hidden_apps_area(open_view, macro):
     """Letting go over empty space ends the drag: the area goes and nothing is staged."""
     name = macro()
