@@ -71,8 +71,14 @@ class AppFolderReader(object):
     def __init__(self, splunk_home):
         self._apps_dir = os.path.join(splunk_home, "etc", "apps")
 
-    def read(self, app):
-        """[(path relative to the app, bytes, mode)] for every regular file."""
+    def read(self, app, folders=None):
+        """[(path relative to the app, bytes, mode)] for every regular file.
+
+        ``folders`` (a constant from easyadmin_export_core, never the request)
+        limits the read to those top-level folders. The walk is pruned rather
+        than the result filtered, so a big bin/ or lib/ that a configuration-only
+        export leaves out does not count towards the caps or get read.
+        """
         try:
             listed = os.listdir(self._apps_dir)
         except OSError:
@@ -86,6 +92,9 @@ class AppFolderReader(object):
         for folder, dirs, names in os.walk(root, followlinks=False):
             # os.walk lists a link to a folder among dirs without following it.
             dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+            if folders is not None and folder == root:
+                dirs[:] = [d for d in dirs if d in folders]
+                names = []
             for name in sorted(names):
                 path = os.path.join(folder, name)
                 real = os.path.realpath(path)
@@ -191,9 +200,9 @@ class AppsGateway(roles_rest.SplunkdGateway):
         """The object's own layers of <conf>.conf: app default and local, owner's folder."""
         return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
 
-    def read_app_files(self, app):
+    def read_app_files(self, app, folders=None):
         """The files of one app's folder (see AppFolderReader)."""
-        return AppFolderReader(os.environ["SPLUNK_HOME"]).read(app)
+        return AppFolderReader(os.environ["SPLUNK_HOME"]).read(app, folders)
 
     def get_object(self, path, full=False):
         # The path is built by easyadmin_apps_core.object_path from a known

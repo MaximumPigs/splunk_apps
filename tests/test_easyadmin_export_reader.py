@@ -39,13 +39,20 @@ def home(tmp_path):
     (app / "default" / "app.conf").write_bytes(b"[launcher]\nversion = 1\n")
     (app / "bin" / "run.sh").write_bytes(b"#!/bin/sh\n")
     os.chmod(str(app / "bin" / "run.sh"), 0o755)
+    for folder in ("local", "metadata", "lookups", "appserver/static"):
+        (app / folder).mkdir(parents=True)
+    (app / "local" / "app.conf").write_bytes(b"[ui]\nlabel = x\n")
+    (app / "metadata" / "default.meta").write_bytes(b"[]\n")
+    (app / "lookups" / "x.csv").write_bytes(b"a\n")
+    (app / "appserver" / "static" / "a.js").write_bytes(b"x")
+    (app / "README.md").write_bytes(b"r")
     (tmp_path / "etc" / "apps" / "other").mkdir()
     (tmp_path / "outside.txt").write_bytes(b"secret")
     return tmp_path
 
 
-def read(apps_rest, home, app="demo"):
-    return {path: (data, mode) for path, data, mode in apps_rest.AppFolderReader(str(home)).read(app)}
+def read(apps_rest, home, app="demo", **kwargs):
+    return {path: (data, mode) for path, data, mode in apps_rest.AppFolderReader(str(home)).read(app, **kwargs)}
 
 
 def test_reads_every_file_with_a_relative_path_and_its_mode(apps_rest, home):
@@ -108,6 +115,44 @@ def test_the_gateway_reads_through_the_reader(apps_rest, home, monkeypatch):
     monkeypatch.setenv("SPLUNK_HOME", str(home))
     gateway = apps_rest.AppsGateway("token")
     assert "default/app.conf" in {p for p, _d, _m in gateway.read_app_files("demo")}
+
+
+# ------------------------------------------------ folders= (item 148)
+# New argument: before the change these failed with a TypeError.
+
+def test_folders_prunes_everything_else_at_the_top_level(apps_rest, home):
+    files = read(apps_rest, home, folders=export.CONFIG_FOLDERS)
+    assert set(files) == {"default/app.conf", "local/app.conf", "metadata/default.meta", "lookups/x.csv"}
+
+
+def test_folders_does_not_read_pruned_files(apps_rest, home, monkeypatch):
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 100)
+    (home / "etc" / "apps" / "demo" / "bin" / "big.bin").write_bytes(b"x" * 500)
+    with pytest.raises(EasyAdminError) as caught:
+        read(apps_rest, home)
+    assert caught.value.status == 413
+    assert "default/app.conf" in read(apps_rest, home, folders=export.CONFIG_FOLDERS)
+
+
+def test_a_symlinked_config_folder_is_still_not_followed(apps_rest, home):
+    outside = home / "elsewhere"
+    outside.mkdir()
+    (outside / "x.txt").write_bytes(b"x")
+    app = home / "etc" / "apps" / "demo"
+    (app / "lookups" / "x.csv").unlink()
+    (app / "lookups").rmdir()
+    try:
+        os.symlink(str(outside), str(app / "lookups"))
+    except (OSError, NotImplementedError):
+        pytest.skip("no symbolic links here")
+    assert not [p for p in read(apps_rest, home, folders=export.CONFIG_FOLDERS) if p.startswith("lookups")]
+
+
+def test_the_gateway_passes_folders_on(apps_rest, home, monkeypatch):
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    gateway = apps_rest.AppsGateway("token")
+    names = {p for p, _d, _m in gateway.read_app_files("demo", folders=("metadata",))}
+    assert names == {"metadata/default.meta"}
 
 
 # ------------------------------------------------ AppsGateway.copy_lookup_file (item 147)

@@ -375,7 +375,7 @@ added from the **Types** menu.
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
 | **Delete** | Stages the ticked objects for deletion. |
-| **Export...** in an app's title | Opens a panel to download the app as `<app>-<version>.spl`: see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
+| **Export...** in an app's title | Opens a panel to download the app as a package (`<app>-<version>.spl` or `.tgz`): see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
 | **Permissions...** in an app's title | Opens a panel with the app's own permissions, as in **Apps > Manage Apps > Permissions**: **Sharing for config-file-only objects** (**This app only** or **All apps (system)**) and a table of read and write roles, **Everyone (\*)** first. A role the app lists that the Splunk instance does not have (for example `sc_admin`) stays in the table, so a change keeps it. Every tick is staged at once: the box gets a `permissions changed` badge with a × that undoes it, and **Undo staged changes** in the panel does the same. Shown only when splunkd says your account may change that app's permissions (`can_change_perms`), and not on the system box or a staged new app. A built-in app has the button once **Show Splunk's built-in apps** is ticked. See [Changing an app's permissions](#changing-an-apps-permissions). |
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
@@ -498,13 +498,30 @@ copies stay staged and can be applied again.
 
 ### Exporting an app
 
-**Export...** in an app's title opens a panel with one choice and a
-**Download** button. It saves the app's files as one package named
-`<app>-<version>.spl` (for example `easyadmin-1.9.2.spl`), a gzipped tar with
-the app's folder at its top. The version is the one in the app's `app.conf` (`[launcher] version`, else
+**Export...** in an app's title opens a panel with three choices (**Local
+settings**, **Contents** and **Format**) and a **Download** button. It saves the
+app's files as one package named `<app>-<version>.spl` (for example
+`easyadmin-1.9.2.spl`), a gzipped tar with the app's folder at its top. The
+version is the one in the app's `app.conf` (`[launcher] version`, else
 `[id] version`), local settings included; an app that sets neither, such as
-`launcher` on Splunk 10.6.1, is saved as `<app>.spl`. There is no `.tgz`
-choice: the two are the same format.
+`launcher` on Splunk 10.6.1, is saved as `<app>.spl`.
+
+**Format** is `.spl` (the first choice) or `.tgz`. A `.spl` is already a
+gzipped tar, so the `.tgz` is the same package byte for byte, with only the
+extension changed (`<app>-<version>.tgz`, or `<app>.tgz`). The name does not
+change with **Contents**.
+
+**Contents** is **Everything (the app folder)**, the first choice, or
+**Configuration only**. The second holds only the files inside the app's
+top-level `default`, `local`, `metadata` and `lookups` folders: the `.conf` and
+`.meta` files, dashboards and navigation XML, and lookup files (every file in
+`lookups`, so a `.kmz` or other non-CSV file comes too). It leaves out `bin`
+(scripts), `appserver`, `lib`, `static`, any other folder, and the files at the
+app's top level (`README`, `LICENSE`, `app.manifest`). It is for getting an app
+where a proxy blocks binary downloads. A dashboard that relies on the app's own
+scripts or stylesheets will not work until those are installed. **Local
+settings** works the same in both. The panel's message after a download says
+when it was configuration only.
 
 This is separate from moving knowledge objects: the package holds the app's
 files, to install it as an app somewhere else. To move objects into an
@@ -868,7 +885,7 @@ read from disk; a package never holds `passwords.conf`.
 Role edits, object moves, copies, permission changes, settings edits (the
 names of the settings, never their values) and deletions, app creations,
 changes to an app's own permissions and
-app exports (user, app, merged or not, file count and size, never content)
+app exports (user, app, merged or not, contents, format, file count and size, never content)
 are logged to
 `$SPLUNK_HOME/var/log/splunk/easyadmin.log`, with the user, the role or
 object, and what was written:
@@ -965,15 +982,16 @@ are returned unless `all=1`.
 ```
 GET  /services/easyadmin/apps
 GET  /services/easyadmin/apps?type=macro&ns=nobody&app=search&name=my_macro
-GET  /services/easyadmin/apps?export=my_app&merge=1
+GET  /services/easyadmin/apps?export=my_app&merge=1&contents=config&format=tgz
 POST /services/easyadmin/apps
 ```
 
 `GET` with `export` returns one app's package instead of the model (see
 [Exporting an app](#exporting-an-app)): `filename`, `bytes`, `files`, `merged`,
-`excluded` (the paths left out) and `data`, the `.spl` as base64. `merge` is
-`1` (the default) or `0`. It needs `admin_all_objects` (403 otherwise); a name
-that is not an installed app is 404, a malformed name or `merge` value is 400,
+`contents`, `format`, `excluded` (the paths left out) and `data`, the package as
+base64. `merge` is `1` (the default) or `0`; `contents` is `all` (the default)
+or `config`; `format` is `spl` (the default) or `tgz`. It needs `admin_all_objects` (403 otherwise); a name
+that is not an installed app is 404, a malformed name or a `merge`, `contents` or `format` value is 400,
 and an app over the size limits is 413. The model has `can_export`, true for
 callers who may export.
 

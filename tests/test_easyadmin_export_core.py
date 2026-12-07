@@ -240,15 +240,24 @@ def test_serialise_round_trips_continuations_and_keys_before_a_header():
 # -------------------------------------------------------------- query / gate
 
 def test_query_accepts_a_name_and_a_merge_flag():
-    assert export.parse_export_query({"export": "my_app-1.x", "merge": "0"}) == ("my_app-1.x", False)
-    assert export.parse_export_query({"export": "my_app"}) == ("my_app", True)
-    assert export.parse_export_query({"export": "a", "merge": "1"}) == ("a", True)
+    assert export.parse_export_query({"export": "my_app-1.x", "merge": "0"}) == ("my_app-1.x", False, False, "spl")
+    assert export.parse_export_query({"export": "my_app"}) == ("my_app", True, False, "spl")
+    assert export.parse_export_query({"export": "a", "merge": "1"}) == ("a", True, False, "spl")
+
+
+def test_query_accepts_contents_and_format():
+    assert export.parse_export_query({"export": "a", "contents": "config", "format": "tgz"}) == ("a", True, True, "tgz")
+    assert export.parse_export_query({"export": "a", "contents": "all", "format": "spl"}) == ("a", True, False, "spl")
 
 
 @pytest.mark.parametrize("query", [{"export": ""}, {"export": ".."}, {"export": "."}, {"export": "a/b"},
                                    {"export": "a\\b"}, {"export": "a\n"}, {"export": "x" * 101},
                                    {"export": "a", "merge": "2"}, {"export": "a", "merge": ""},
-                                   {"export": "a", "merge": "true"}])
+                                   {"export": "a", "merge": "true"},
+                                   {"export": "a", "contents": ""}, {"export": "a", "contents": "everything"},
+                                   {"export": "a", "contents": "CONFIG"},
+                                   {"export": "a", "format": ""}, {"export": "a", "format": "tar"},
+                                   {"export": "a", "format": "SPL"}, {"export": "a", "format": "tar.gz"}])
 def test_query_refuses_bad_values_with_400(query):
     with pytest.raises(EasyAdminError) as caught:
         export.parse_export_query(query)
@@ -261,12 +270,14 @@ class Gateway(object):
         self.files = entries() if files is None else files
         self.error = error
         self.read = []
+        self.folders = []
 
     def caller_capabilities(self):
         return list(self.capabilities)
 
-    def read_app_files(self, app):
+    def read_app_files(self, app, folders=None):
         self.read.append(app)
+        self.folders.append(folders)
         if self.error:
             raise self.error
         return self.files
@@ -327,3 +338,72 @@ def test_a_package_over_the_file_cap_is_a_413(monkeypatch):
     with pytest.raises(EasyAdminError) as caught:
         export.build_package("demo", many, merge=False)
     assert caught.value.status == 413
+
+
+# ------------------------------------------------- configuration only / .tgz (item 148)
+# New arguments: before the change these failed with a TypeError or a wrong tuple.
+
+CONFIG_EXTRAS = {"appserver/static/a.js": b"x", "README.md": b"r", "app.manifest": b"{}",
+                 "lib/x/y.py": b"y", "defaults.txt": b"top level file, not a folder"}
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_config_only_keeps_default_local_metadata_and_lookups(merge):
+    _name, gz, info = export.build_package("demo", entries(**CONFIG_EXTRAS), merge=merge, config_only=True)
+    files = members(gz)
+    tops = {name.split("/")[1] for name in files}
+    assert tops == ({"default", "metadata", "lookups"} if merge else {"default", "local", "metadata", "lookups"})
+    assert files["demo/lookups/l.csv"] == b"a,b\n1,2\n"
+    for gone in ("bin/script.py", "appserver/static/a.js", "README.md", "app.manifest", "lib/x/y.py", "defaults.txt"):
+        assert "demo/" + gone not in files
+        assert gone not in info["excluded"]
+    assert info["config_only"] is True
+
+
+def test_config_only_still_merges_local_and_leaves_out_passwords():
+    extra = {"local/passwords.conf": b"[credential::a]\npassword = $1$x\n"}
+    _name, gz, info = export.build_package("demo", entries(**extra), merge=True, config_only=True)
+    files = members(gz)
+    assert "three" in conf_of(files, "demo/default/macros.conf")
+    assert not [n for n in files if "/local/" in n or n.endswith("passwords.conf")]
+    assert "local/passwords.conf" in info["excluded"]
+
+
+def test_everything_is_still_the_default():
+    _name, gz, info = export.build_package("demo", entries(**CONFIG_EXTRAS), merge=True)
+    files = members(gz)
+    assert "demo/bin/script.py" in files and "demo/README.md" in files
+    assert info["config_only"] is False and info["format"] == "spl"
+
+
+def test_is_config_path_wants_a_file_inside_one_of_the_folders():
+    assert export.is_config_path("default/app.conf") and export.is_config_path("lookups/a/b.csv")
+    assert not export.is_config_path("default") and not export.is_config_path("defaults.txt")
+    assert not export.is_config_path("bin/default/x.conf") and not export.is_config_path("README.md")
+
+
+def test_tgz_is_the_same_bytes_with_a_tgz_name():
+    spl = export.build_package("demo", entries(), merge=True, fmt="spl")
+    tgz = export.build_package("demo", entries(), merge=True, fmt="tgz")
+    assert spl[0] == "demo-1.0.0.spl" and tgz[0] == "demo-1.0.0.tgz"
+    assert spl[1] == tgz[1] and tgz[2]["format"] == "tgz"
+    assert export.package_name("demo", {}, fmt="tgz") == "demo.tgz"
+
+
+def test_export_reads_everything_by_default_and_only_the_config_folders_when_asked():
+    gateway = Gateway()
+    export.export_app(gateway, {"export": "demo"}, "alice")
+    export.export_app(gateway, {"export": "demo", "contents": "config"}, "alice")
+    assert gateway.folders == [None, export.CONFIG_FOLDERS]
+
+
+def test_the_payload_and_audit_line_carry_contents_and_format(caplog):
+    caplog.set_level("INFO", logger="easyadmin")
+    payload = export.export_app(Gateway(), {"export": "demo", "contents": "config", "format": "tgz"}, "alice")
+    assert payload["contents"] == "config" and payload["format"] == "tgz"
+    assert payload["filename"] == "demo-1.0.0.tgz"
+    assert not [n for n in members(base64.b64decode(payload["data"])) if "/bin/" in n]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "contents=config" in text and "format=tgz" in text
+    default = export.export_app(Gateway(), {"export": "demo"}, "alice")
+    assert default["contents"] == "all" and default["format"] == "spl"

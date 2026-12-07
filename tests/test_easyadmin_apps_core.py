@@ -1057,7 +1057,7 @@ def test_model_says_whether_the_caller_can_export_apps():
 
 def test_a_get_with_export_returns_the_package_and_not_the_model():
     class ExportGateway(FakeGateway):
-        def read_app_files(self, app):
+        def read_app_files(self, app, folders=None):
             self.calls.append(("read_app_files", app))
             return [("default/app.conf", b"[launcher]\nversion = 2.0\n", 0o644)]
 
@@ -1065,6 +1065,20 @@ def test_a_get_with_export_returns_the_package_and_not_the_model():
     status, body = apps.handle_request("GET", None, {"export": "myapp", "merge": "0"}, gateway, user="alice")
     assert status == 200 and body["filename"] == "myapp-2.0.spl" and "apps" not in body
     assert ("read_app_files", "myapp") in gateway.calls
+
+
+def test_a_get_with_contents_and_format_names_the_package_tgz():
+    # New in item 148: before it, the name stayed .spl whatever the query said.
+    class ExportGateway(FakeGateway):
+        def read_app_files(self, app, folders=None):
+            self.calls.append(("read_app_files", app, folders))
+            return [("default/app.conf", b"[launcher]\nversion = 2.0\n", 0o644)]
+
+    gateway = ExportGateway(capabilities=("admin_all_objects",))
+    query = {"export": "myapp", "contents": "config", "format": "tgz"}
+    status, body = apps.handle_request("GET", None, query, gateway, user="alice")
+    assert status == 200 and body["filename"] == "myapp-2.0.tgz" and body["contents"] == "config"
+    assert ("read_app_files", "myapp", ("default", "local", "metadata", "lookups")) in gateway.calls
 
 
 def test_export_errors_come_back_as_their_status():

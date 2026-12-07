@@ -2097,7 +2097,7 @@ require([
                 $titleRow.append(el('button', 'btn ea-export', 'Export...').prop('disabled', state.busy).attr({
                     type: 'button', 'data-app': app.name, 'data-fid': 'export:' + app.name,
                     'aria-label': 'Export app ' + app.label + ' (' + app.name + ')',
-                    title: 'Download this app as a .spl package'
+                    title: 'Download this app as a package'
                 }));
             }
             // Only where splunkd says the account may change this app's permissions.
@@ -3086,7 +3086,8 @@ require([
         panel.status = null;
         renderPanel();
         $.ajax({ url: ENDPOINT, type: 'GET', dataType: 'json', cache: false,
-            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0' } })
+            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0',
+                contents: panel.contents, format: panel.format } })
             .done(function (body) {
                 try {
                     saveBase64(body.filename, body.data);
@@ -3096,6 +3097,9 @@ require([
                 }
                 var text = 'Downloaded ' + body.filename + ' (' + plural(body.files, 'file') + ', ' +
                     formatBytes(body.bytes) + ').';
+                if (body.contents === 'config') {
+                    text += ' Configuration only: the default, local, metadata and lookups folders.';
+                }
                 var left = leftOutText(body.excluded || []);
                 if (left) { text += ' Left out: ' + left + '.'; }
                 panel.status = { ok: true, text: text };
@@ -3110,13 +3114,28 @@ require([
             });
     }
 
-    // The export form: what to do with the app's local settings, then Download.
+    // One group of radio buttons of the export form: [value, fid suffix, label] options.
+    function exportChoice(panel, legend, name, key, options) {
+        var $set = el('fieldset', 'ea-export-choice');
+        $set.append(el('legend', null, legend));
+        $.each(options, function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: name, 'data-fid': 'export-' + option[1] })
+                .prop({ checked: panel[key] === option[0], disabled: !!panel.working })
+                .on('change', function () { panel[key] = option[0]; }));
+            $label.append(document.createTextNode(' ' + option[2]));
+            $set.append($label);
+        });
+        return $set;
+    }
+
+    // The export form: local settings, contents and format, then Download.
     function renderExportPanel($panel) {
         var panel = state.panel;
         var app = state.apps[panel.app];
         $panel.append(el('h2', 'ea-panel-title', 'Export ' + (app ? app.label : panel.app))
             .attr({ tabindex: '-1', id: 'ea-panel-title' }));
-        $panel.append(el('p', 'ea-muted', 'Downloads the app\'s files as one .spl package, to install as an app ' +
+        $panel.append(el('p', 'ea-muted', 'Downloads the app\'s files as one package (.spl or .tgz), to install as an app ' +
             'elsewhere. To move knowledge objects into an existing app, stage a copy instead.'));
         var $set = el('fieldset', 'ea-export-choice');
         $set.append(el('legend', null, 'Local settings'));
@@ -3130,6 +3149,11 @@ require([
             $set.append($label);
         });
         $panel.append($set);
+        $panel.append(exportChoice(panel, 'Contents', 'ea-export-contents', 'contents', [
+            ['all', 'all', 'Everything (the app folder)'],
+            ['config', 'config', 'Configuration only (default, local, metadata and lookups; no scripts or other files)']]));
+        $panel.append(exportChoice(panel, 'Format', 'ea-export-format', 'format', [
+            ['spl', 'spl', '.spl'], ['tgz', 'tgz', '.tgz (the same package, named .tgz)']]));
         $panel.append(el('p', 'ea-muted', 'Stored passwords (passwords.conf), compiled Python and symbolic links ' +
             'are left out. Private objects belong to a user, not the app, so they are never included.'));
         if (panel.status) {
@@ -3679,7 +3703,8 @@ require([
 
     $root.on('click', '.ea-export', function () {
         if (!leavePanel()) { return; }
-        openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, working: false, status: null });
+        openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, contents: 'all', format: 'spl',
+            working: false, status: null });
     });
 
     $root.on('change', '.ea-select-app', function () {
