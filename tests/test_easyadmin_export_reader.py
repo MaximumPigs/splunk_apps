@@ -108,3 +108,63 @@ def test_the_gateway_reads_through_the_reader(apps_rest, home, monkeypatch):
     monkeypatch.setenv("SPLUNK_HOME", str(home))
     gateway = apps_rest.AppsGateway("token")
     assert "default/app.conf" in {p for p, _d, _m in gateway.read_app_files("demo")}
+
+
+# ------------------------------------------------ AppsGateway.copy_lookup_file (item 147)
+# New code: before it existed these tests failed with an AttributeError.
+
+def _lookup_gateway(apps_rest, monkeypatch, home):
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    gateway = apps_rest.AppsGateway.__new__(apps_rest.AppsGateway)
+    posted = []
+
+    def request(path, method="GET", postargs=None, **kwargs):
+        # What splunkd would do: the staged file must exist while it is posted.
+        posted.append((path, method, dict(postargs), os.path.isfile(postargs["eai:data"])))
+
+    gateway._request = request
+    return gateway, posted
+
+
+@pytest.fixture
+def lookup_home(tmp_path):
+    lookups = tmp_path / "etc" / "apps" / "a" / "lookups"
+    lookups.mkdir(parents=True)
+    (lookups / "x.csv").write_bytes(b"n\n1\n")
+    (tmp_path / "etc" / "system" / "local").mkdir(parents=True)
+    (tmp_path / "etc" / "system" / "local" / "server.conf").write_bytes(b"[general]\n")
+    return tmp_path
+
+
+def test_a_lookup_file_is_staged_posted_and_the_staged_file_removed(apps_rest, monkeypatch, lookup_home):
+    gateway, posted = _lookup_gateway(apps_rest, monkeypatch, lookup_home)
+    gateway.copy_lookup_file(str(lookup_home / "etc/apps/a/lookups/x.csv"), "nobody", "b", "y.csv")
+    path, method, args, existed = posted[0]
+    assert (path, method) == ("/servicesNS/nobody/b/data/lookup-table-files", "POST")
+    assert args["name"] == "y.csv" and existed
+    assert args["eai:data"].startswith(str(lookup_home / "var/run/splunk/lookup_tmp"))
+    assert args["eai:data"].endswith("_x.csv")
+    assert os.listdir(str(lookup_home / "var/run/splunk/lookup_tmp")) == []
+
+
+def test_the_staged_file_is_removed_when_splunkd_refuses_it(apps_rest, monkeypatch, lookup_home):
+    gateway, posted = _lookup_gateway(apps_rest, monkeypatch, lookup_home)
+
+    def refuse(path, method="GET", postargs=None, **kwargs):
+        raise GatewayError("refused", status=400)
+    gateway._request = refuse
+    with pytest.raises(GatewayError):
+        gateway.copy_lookup_file(str(lookup_home / "etc/apps/a/lookups/x.csv"), "nobody", "b", "y.csv")
+    assert os.listdir(str(lookup_home / "var/run/splunk/lookup_tmp")) == []
+
+
+def test_a_link_or_a_path_outside_the_lookups_folders_is_refused(apps_rest, monkeypatch, lookup_home):
+    gateway, posted = _lookup_gateway(apps_rest, monkeypatch, lookup_home)
+    link = lookup_home / "etc" / "apps" / "a" / "lookups" / "link.csv"
+    link.symlink_to(lookup_home / "etc" / "system" / "local" / "server.conf")
+    for path in (str(link), str(lookup_home / "etc/system/local/server.conf"), "/etc/passwd", "",
+                 str(lookup_home / "etc/apps/a/lookups/missing.csv")):
+        with pytest.raises(GatewayError) as caught:
+            gateway.copy_lookup_file(path, "nobody", "b", "y.csv")
+        assert caught.value.status == 400
+    assert posted == []

@@ -57,44 +57,55 @@ logger = logging.getLogger("easyadmin")
 
 # Every kind of knowledge object the page lists, in the order its legend shows
 # them. ``endpoint`` is the splunkd collection under /servicesNS/<user>/<app>/.
-# ``copy`` says how a copy is made in another app: "fields" posts the
-# object's writable fields (from its "fields" list) to the same endpoint in
-# the target app. None means it cannot be copied (all observed on 10.6.1):
-# - props-based objects and tags: their endpoints refuse a create with the
-#   source's arguments ("missing: stanza, type"; "already exists"), and the
-#   configs/conf-props and conf-tags fallback is not reliable either: it
-#   answers 409 for a stanza that is only visible from another app, reports
-#   saved/fvtags as belonging to whichever app asks, and a write of a value
-#   equal to the one in effect left nothing on disk;
-# - lookup table files need Splunk's staging folder;
-# - a navigation menu belongs to its app.
+# ``copy`` says how a copy is made in another app, ``clone`` whether the object
+# can also be cloned in its own app. ``copy`` is one of (all observed on 10.6.1):
+# - "fields" posts the object's writable fields (from its "fields" list) to
+#   the same endpoint in the target app;
+# - "props" builds the create arguments of a props-based object from what
+#   splunkd reports (props_copy_args). The listing's fields are not the create
+#   fields (a field extraction lists type "Inline" and the create wants EXTRACT
+#   or REPORT; aliases and output fields carry an index the create refuses),
+#   which is why the first attempt (1.4.0) failed. Posted with the create's own
+#   names, the write lands in the target app's local props.conf;
+# - "tags" builds ``tag.<n>`` arguments (tag_copy_args). It lands in the target
+#   app's tags.conf only when no tag for the same field=value is visible from
+#   there: otherwise splunkd answers 200 and writes nothing, so a tag shared
+#   with all apps cannot be copied (copy_block);
+# - "lookupfile" stages the file in splunkd's lookup_tmp folder and posts its
+#   path, the only route splunkd accepts (AppsGateway.copy_lookup_file).
+# None means it cannot be copied: an alert action is a stanza plus a script in
+# its app's bin folder, which an app cannot copy, and splunkd merges alert
+# actions by name across apps (the owner's decision on #147: move only).
+# A clone keeps the type's name rule (``<name>_clone1``), which only holds for
+# the "fields" types: it would change a tag's value, a props object's class or
+# a lookup file's extension.
 # ``common`` marks what users create day to day (reports, dashboards, lookups,
 # macros...): the page shows those types at first and leaves the
 # administrator's ones (navigation, panels, time ranges...) to be added.
 # admin/directory was not used: on 10.6.1 it omits lookup table files, data
 # models and calculated fields (75 of them on the dev target).
 TYPES = OrderedDict((t["id"], t) for t in (
-    {"id": "savedsearch", "label": "Report or alert", "endpoint": "saved/searches", "common": True, "copy": "fields"},
-    {"id": "view", "label": "Dashboard", "endpoint": "data/ui/views", "common": True, "copy": "fields"},
-    {"id": "nav", "label": "Navigation menu", "endpoint": "data/ui/nav", "common": False, "copy": None},
-    {"id": "panel", "label": "Prebuilt panel", "endpoint": "data/ui/panels", "common": False, "copy": "fields"},
-    {"id": "macro", "label": "Search macro", "endpoint": "admin/macros", "common": True, "copy": "fields"},
-    {"id": "eventtype", "label": "Event type", "endpoint": "saved/eventtypes", "common": True, "copy": "fields"},
-    {"id": "tag", "label": "Tag", "endpoint": "saved/fvtags", "common": True, "copy": None},
-    {"id": "extraction", "label": "Field extraction", "endpoint": "data/props/extractions", "common": True, "copy": None},
-    {"id": "fieldalias", "label": "Field alias", "endpoint": "data/props/fieldaliases", "common": True, "copy": None},
-    {"id": "calcfield", "label": "Calculated field", "endpoint": "data/props/calcfields", "common": True, "copy": None},
-    {"id": "autolookup", "label": "Automatic lookup", "endpoint": "data/props/lookups", "common": True, "copy": None},
+    {"id": "savedsearch", "label": "Report or alert", "endpoint": "saved/searches", "common": True, "copy": "fields", "clone": True},
+    {"id": "view", "label": "Dashboard", "endpoint": "data/ui/views", "common": True, "copy": "fields", "clone": True},
+    {"id": "nav", "label": "Navigation menu", "endpoint": "data/ui/nav", "common": False, "copy": "fields", "clone": False},
+    {"id": "panel", "label": "Prebuilt panel", "endpoint": "data/ui/panels", "common": False, "copy": "fields", "clone": True},
+    {"id": "macro", "label": "Search macro", "endpoint": "admin/macros", "common": True, "copy": "fields", "clone": True},
+    {"id": "eventtype", "label": "Event type", "endpoint": "saved/eventtypes", "common": True, "copy": "fields", "clone": True},
+    {"id": "tag", "label": "Tag", "endpoint": "saved/fvtags", "common": True, "copy": "tags", "clone": False},
+    {"id": "extraction", "label": "Field extraction", "endpoint": "data/props/extractions", "common": True, "copy": "props", "clone": False},
+    {"id": "fieldalias", "label": "Field alias", "endpoint": "data/props/fieldaliases", "common": True, "copy": "props", "clone": False},
+    {"id": "calcfield", "label": "Calculated field", "endpoint": "data/props/calcfields", "common": True, "copy": "props", "clone": False},
+    {"id": "autolookup", "label": "Automatic lookup", "endpoint": "data/props/lookups", "common": True, "copy": "props", "clone": False},
     {"id": "sourcetyperename", "label": "Source type renaming",
-     "endpoint": "data/props/sourcetype-rename", "common": False, "copy": None},
-    {"id": "transform", "label": "Field transformation", "endpoint": "data/transforms/extractions", "common": False, "copy": "fields"},
-    {"id": "lookupdef", "label": "Lookup definition", "endpoint": "data/transforms/lookups", "common": True, "copy": "fields"},
-    {"id": "lookupfile", "label": "Lookup table file", "endpoint": "data/lookup-table-files", "common": True, "copy": None},
-    {"id": "workflow", "label": "Workflow action", "endpoint": "data/ui/workflow-actions", "common": True, "copy": "fields"},
-    {"id": "timerange", "label": "Time range", "endpoint": "data/ui/times", "common": False, "copy": "fields"},
-    {"id": "datamodel", "label": "Data model", "endpoint": "datamodel/model", "common": True, "copy": "fields"},
-    {"id": "collection", "label": "KV store collection", "endpoint": "storage/collections/config", "common": False, "copy": "fields"},
-    {"id": "alertaction", "label": "Alert action", "endpoint": "data/ui/alerts", "common": False, "copy": None},
+     "endpoint": "data/props/sourcetype-rename", "common": False, "copy": "props", "clone": False},
+    {"id": "transform", "label": "Field transformation", "endpoint": "data/transforms/extractions", "common": False, "copy": "fields", "clone": True},
+    {"id": "lookupdef", "label": "Lookup definition", "endpoint": "data/transforms/lookups", "common": True, "copy": "fields", "clone": True},
+    {"id": "lookupfile", "label": "Lookup table file", "endpoint": "data/lookup-table-files", "common": True, "copy": "lookupfile", "clone": False},
+    {"id": "workflow", "label": "Workflow action", "endpoint": "data/ui/workflow-actions", "common": True, "copy": "fields", "clone": True},
+    {"id": "timerange", "label": "Time range", "endpoint": "data/ui/times", "common": False, "copy": "fields", "clone": True},
+    {"id": "datamodel", "label": "Data model", "endpoint": "datamodel/model", "common": True, "copy": "fields", "clone": True},
+    {"id": "collection", "label": "KV store collection", "endpoint": "storage/collections/config", "common": False, "copy": "fields", "clone": True},
+    {"id": "alertaction", "label": "Alert action", "endpoint": "data/ui/alerts", "common": False, "copy": None, "clone": False},
 ))
 
 SHARING = ("user", "app", "global")
@@ -196,6 +207,21 @@ def object_path(type_id, ns, app, name):
                                         TYPES[type_id]["endpoint"], quote(name, safe=""))
 
 
+def copy_block(type_id, sharing):
+    """Why an object cannot be copied to another app: None, "alertaction" or "global_tag".
+
+    A tag shared with all apps is visible from every app, and splunkd answers
+    a create in another app with 200 without writing it (observed on 10.6.1,
+    lesson splunkd-props-tags-copy-unreliable). That depends on the object's
+    sharing, so it is decided per object, not per type.
+    """
+    if TYPES[type_id]["copy"] is None:
+        return "alertaction"
+    if type_id == "tag" and sharing == "global":
+        return "global_tag"
+    return None
+
+
 def build_object(type_id, entry):
     """Normalise one REST entry (name, id, acl, links, content) for the page."""
     acl = entry.get("acl") or {}
@@ -226,7 +252,10 @@ def build_object(type_id, entry):
         # thus it cannot be moved"; observed on 10.6.1). Other types drop the
         # links as well.
         "movable": "move" in links and _is_true(acl.get("removable", True)),
-        "copyable": TYPES[type_id]["copy"] is not None,
+        "copyable": copy_block(type_id, sharing) is None,
+        # Why it cannot be copied (None when it can): the page words the reason.
+        "copy_reason": copy_block(type_id, sharing),
+        "cloneable": TYPES[type_id]["clone"],
         "removable": "remove" in links and _is_true(acl.get("removable", True)),
         "can_change_perms": _is_true(acl.get("can_change_perms")),
         "can_share_global": _is_true(acl.get("can_share_global", True)),
@@ -932,7 +961,7 @@ def parse_changes(raw, allow_empty=False):
                 raise EasyAdminError("%s: clone_as has leading or trailing spaces." % where)
             if clone_as == name:
                 raise EasyAdminError('%s: the clone of "%s" must differ in name from it.' % (where, name))
-            if TYPES[type_id]["copy"] is None:
+            if not TYPES[type_id]["clone"]:
                 raise EasyAdminError("%s: %s objects cannot be cloned." % (where, TYPES[type_id]["label"]))
             if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings", "delete")):
                 raise EasyAdminError("%s: a clone is staged on its own." % where)
@@ -1054,6 +1083,111 @@ def copy_args(entry):
     return args
 
 
+_PROPS_PREFIX = {"extraction": ("EXTRACT-", "REPORT-"), "fieldalias": ("FIELDALIAS-",),
+                 "calcfield": ("EVAL-",), "autolookup": ("LOOKUP-",)}
+_ALIAS_RE = re.compile(r"^alias\.\d+\.(.+)$")
+_OUTPUT_RE = re.compile(r"^lookup\.field\.output\.\d+\.(.+)$")
+
+
+def _index_of(key):
+    match = re.search(r"\.(\d+)\.", key)
+    return int(match.group(1)) if match else 0
+
+
+def _text(value):
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return as_text(value)
+
+
+def props_copy_args(type_id, entry):
+    """The create arguments of a props-based object, from what splunkd reports for it.
+
+    The create endpoints name their fields differently from the listing
+    (observed on 10.6.1): an extraction lists ``type: Inline`` and the create
+    wants EXTRACT or REPORT; aliases and automatic lookups list their fields
+    with an index (``alias.0.a``, ``lookup.field.output.0.f``) that the create
+    refuses. Everything is read from ``content`` and the entry's name is not
+    parsed, as a stanza may contain ``::`` and spaces. A missing part raises
+    EasyAdminError naming it: nothing is posted from a guess.
+    """
+    content = entry.get("content") or {}
+
+    def need(key):
+        value = content.get(key)
+        if value is None or as_text(value) == "":
+            raise EasyAdminError("splunkd did not report its %s." % key)
+        return as_text(value)
+
+    if type_id == "sourcetyperename":
+        return {"name": need("stanza"), "value": need("value")}
+    attribute = need("attribute")
+    prefix = next((p for p in _PROPS_PREFIX[type_id] if attribute.startswith(p)), None)
+    if prefix is None or len(attribute) == len(prefix):
+        raise EasyAdminError("splunkd did not report its name in the form %s<name>." % _PROPS_PREFIX[type_id][0])
+    args = {"name": attribute[len(prefix):], "stanza": need("stanza")}
+    if type_id == "extraction":
+        args["type"] = "EXTRACT" if prefix == "EXTRACT-" else "REPORT"
+        args["value"] = need("value")
+        if content.get("safe_encoding") not in (None, ""):
+            args["safe_encoding"] = _text(content["safe_encoding"])
+    elif type_id == "fieldalias":
+        args["overwrite"] = _text(content.get("overwrite", False))
+        aliases = sorted((k for k in content if _ALIAS_RE.match(k)), key=_index_of)
+        for key in aliases:
+            args["alias." + _ALIAS_RE.match(key).group(1)] = _text(content[key])
+        if not aliases:
+            raise EasyAdminError("splunkd did not report its aliases.")
+    elif type_id == "calcfield":
+        args["name"] = as_text(content.get("field.name")) or args["name"]
+        args["value"] = need("value")
+    else:  # autolookup
+        args["transform"] = need("transform")
+        args["overwrite"] = _text(content.get("overwrite", False))
+        for key in sorted((k for k in content if k.startswith("lookup.field.")), key=_index_of):
+            match = _OUTPUT_RE.match(key)
+            args[("lookup.field.output." + match.group(1)) if match else key] = _text(content[key])
+    return args
+
+
+def tag_copy_args(entry):
+    """The create arguments of a tag: its name (field=value) and one ``tag.<n>`` per enabled tag.
+
+    splunkd reports only enabled tags, so a disabled one is not copied.
+    """
+    names = [t for t in as_list((entry.get("content") or {}).get("tags")) if t]
+    if not names:
+        raise EasyAdminError("splunkd did not report any enabled tag on it.")
+    args = {"name": as_text(entry.get("name"))}
+    for index, tag in enumerate(names):
+        args["tag.%d" % index] = tag
+    return args
+
+
+def lookup_source_ok(path, splunk_home):
+    """True when ``path`` is a file inside an app's (or a user's) lookups folder.
+
+    The path is what splunkd reported for a lookup table file; it is checked
+    before the file is staged because the handler runs as the Splunk user,
+    which can read far more than the caller may. ``path`` must be absolute,
+    free of ``..`` and exactly ``<home>/etc/apps/<app>/lookups/<file>`` or
+    ``<home>/etc/users/<user>/<app>/lookups/<file>``. The caller resolves links
+    first (os.path.realpath) and refuses anything that is not a regular file.
+    """
+    if not path or "\x00" in path or ".." in path.replace("\\", "/").split("/"):
+        return False
+    home = splunk_home.replace("\\", "/").rstrip("/")
+    parts = path.replace("\\", "/")
+    if not parts.startswith(home + "/etc/"):
+        return False
+    rest = parts[len(home) + len("/etc/"):].split("/")
+    if rest[0] == "apps":
+        return len(rest) == 4 and rest[2] == "lookups" and all(rest[1:])
+    if rest[0] == "users":
+        return len(rest) == 5 and rest[3] == "lookups" and all(rest[1:])
+    return False
+
+
 def _make_copy(gateway, change, entry, user, target, new_name, action, past, noun):
     """Create ``entry``'s object as ``new_name`` in ``target``; returns (status, message).
 
@@ -1071,10 +1205,44 @@ def _make_copy(gateway, change, entry, user, target, new_name, action, past, nou
         if error.status != 404:
             raise
     full = get_in_app(gateway, type_id, ns, change["app"], name, full=True)
-    args = copy_args(full)
-    args["name"] = new_name
-    gateway.create_object("/servicesNS/%s/%s/%s" % (quote(ns, safe=""), quote(target, safe=""),
-                                                     TYPES[type_id]["endpoint"]), args)
+    mode = TYPES[type_id]["copy"]
+    label = TYPES[type_id]["label"]
+    collection = "/servicesNS/%s/%s/%s" % (quote(ns, safe=""), quote(target, safe=""), TYPES[type_id]["endpoint"])
+    if mode == "tags":
+        # Unlike every other check, this one deliberately does not use
+        # get_in_app: a tag for this field=value visible from the target at all
+        # (shared with all apps from elsewhere) is the very reason splunkd
+        # would answer 200 and write nothing.
+        try:
+            visible = gateway.get_object(new_path)
+        except GatewayError as error:
+            if error.status != 404:
+                raise
+        else:
+            home = as_text((visible.get("acl") or {}).get("app")) or "another app"
+            if as_text((visible.get("acl") or {}).get("sharing")) == "global":
+                return "error", ('%s "%s" was not copied to "%s": a tag for it is shared with all apps from "%s", '
+                                 'so splunkd would not write a copy in "%s". Share it with its app only, or '
+                                 'move it.' % (label, name, target, home, target))
+            return "error", ('%s "%s" was not copied to "%s": a tag for the same field and value is already '
+                             'visible there (from "%s"), so splunkd would not write a copy.' % (
+                                 label, name, target, home))
+    try:
+        if mode == "lookupfile":
+            # The path comes from splunkd's own entry for the object, read with
+            # the caller's token: never from the request.
+            gateway.copy_lookup_file(as_text((full.get("content") or {}).get("eai:data")), ns, target, new_name)
+        else:
+            if mode == "props":
+                args = props_copy_args(type_id, full)
+            elif mode == "tags":
+                args = tag_copy_args(full)
+            else:
+                args = copy_args(full)
+                args["name"] = new_name
+            gateway.create_object(collection, args)
+    except EasyAdminError as error:
+        return "error", '%s "%s" could not be %s: %s' % (label, name, past, error)
     logger.info("user=%s action=%s type=%s app=%s to=%s owner_ns=%s name=%s as=%s",
                 user, action, type_id, change["app"], target, ns, json.dumps(name), json.dumps(new_name))
     # The new object gets the source's sharing, owner and roles. A private one
@@ -1270,6 +1438,7 @@ def _apply_object(gateway, change, user):
                     "Reload to see where it is now." % (name, app), None)
         raise
     links = entry.get("links") or {}
+    sharing = as_text((entry.get("acl") or {}).get("sharing")) or "app"
 
     removable = _is_true((entry.get("acl") or {}).get("removable", True))
     if change["delete"]:
@@ -1288,7 +1457,7 @@ def _apply_object(gateway, change, user):
     moved_to = None
     if change["move_to"]:
         if "move" not in links or not removable:
-            change["copy_instead"] = TYPES[type_id]["copy"] is not None
+            change["copy_instead"] = copy_block(type_id, sharing) is None
             return ("error", '"%s" ships in the "%s" app\'s default folder, so it cannot be moved.%s' % (
                 name, app, " Copy it instead." if change["copy_instead"] else ""), None)
         # ``user`` keeps the object in its namespace: the owner's for a
@@ -1301,7 +1470,7 @@ def _apply_object(gateway, change, user):
             # one reach it: say so in plain words, and let the page offer a copy.
             if "cannot be deleted" not in str(error):
                 raise
-            change["copy_instead"] = TYPES[type_id]["copy"] is not None
+            change["copy_instead"] = copy_block(type_id, sharing) is None
             return ("error", '"%s" ships in the "%s" app\'s default folder, so splunkd will not move it.%s' % (
                 name, app, " Copy it instead." if change["copy_instead"] else ""), None)
         logger.info("user=%s action=move type=%s app=%s to=%s owner_ns=%s name=%s",

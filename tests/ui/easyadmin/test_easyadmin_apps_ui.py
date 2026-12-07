@@ -1556,11 +1556,11 @@ def test_clone_of_a_macro_with_arguments_names_it_before_the_count(open_view, ma
     assert entry["content"]["args"] == "x"
 
 
-def test_clone_is_unavailable_for_a_type_that_cannot_be_copied(open_view, sandbox_client):
-    """A tag or field extraction cannot be cloned: the button is disabled and says why."""
+def test_clone_is_unavailable_for_a_type_that_cannot_be_cloned(open_view, sandbox_client):
+    """A tag or field extraction cannot be cloned in its own app: the button is disabled and says why."""
     document = sandbox_client.request("GET", "/services/easyadmin/apps")
     # A name with a quote would need escaping in the locator.
-    source = next((o for o in document["objects"] if o["type"] in ("extraction", "tag") and not o["copyable"]
+    source = next((o for o in document["objects"] if o["type"] in ("extraction", "tag") and not o["cloneable"]
                    and '"' not in o["name"]), None)
     if source is None:
         pytest.skip("this target has no tag or field extraction to look at")
@@ -1570,6 +1570,89 @@ def test_clone_is_unavailable_for_a_type_that_cannot_be_copied(open_view, sandbo
     panel = page.locator(ROOT + " .ea-panel")
     assert panel.locator('button[data-fid="panel-clone"]').is_disabled()
     assert "cannot be cloned" in panel.inner_text()
+
+
+@pytest.fixture
+def knowledge(sandbox_client):
+    """Create knowledge objects in search with easyadmin_ui_ names; delete exactly those afterwards.
+
+    Each is deleted only from the app it was made in: a GET or DELETE under
+    another app's namespace also reaches an object shared from elsewhere.
+    """
+    made = []
+
+    def create(endpoint, args, name, app="search"):
+        sandbox_client.request("POST", "/servicesNS/nobody/%s/%s" % (app, endpoint), args)
+        made.append((app, endpoint, name))
+        return name
+
+    yield create
+    for app, endpoint, name in reversed(made):
+        for where in {app, "launcher"}:
+            path = "/servicesNS/nobody/%s/%s/%s" % (where, endpoint, q(name))
+            try:
+                found = sandbox_client.request("GET", path)["entry"][0]
+                if found["acl"]["app"] == where and "easyadmin_ui_" in name:
+                    sandbox_client.request("DELETE", path)
+            except SplunkError:
+                pass
+
+
+def test_a_field_extraction_is_copied_from_the_panel(open_view, knowledge, sandbox_client, shot):
+    """Copy to app works for a props-based object: a dashed copy is staged and Apply creates it."""
+    stamp = int(time.time() * 1000)
+    stanza = "easyadmin_ui_st_%d" % stamp
+    cls = "easyadmin_ui_%d" % stamp
+    name = "%s : EXTRACT-%s" % (stanza, cls)
+    knowledge("data/props/extractions", {"name": cls, "stanza": stanza, "type": "EXTRACT",
+                                        "value": r"pq=(?<pq>\d+)"}, name)
+    page = _open(open_view)
+    _filter(page, cls)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    select = panel.locator('select[data-fid="panel-copy"]')
+    assert not select.is_disabled()
+    select.select_option("launcher")
+    page.keyboard.press("Escape")
+    ghost = _object(page, "launcher", name)
+    assert ghost.count() == 1 and "copy from search" in ghost.inner_text()
+    shot(page, "app_management_extraction_copy_staged")
+    _apply(page)
+    assert "Copied field extraction" in page.locator(ROOT + " .ea-message.ea-success").inner_text()
+    copied = sandbox_client.request("GET", "/servicesNS/nobody/launcher/data/props/extractions/%s" % q(name))["entry"][0]
+    assert copied["acl"]["app"] == "launcher" and copied["content"]["value"] == r"pq=(?<pq>\d+)"
+
+
+def test_a_tag_shared_with_all_apps_says_why_it_cannot_be_copied(open_view, knowledge, sandbox_client):
+    field = "easyadmin_ui_f%d" % int(time.time() * 1000)
+    name = field + "=v"
+    knowledge("saved/fvtags", {"name": name, "tag.0": "easyadmin_ui_t"}, name)
+    sandbox_client.request("POST", "/servicesNS/nobody/search/saved/fvtags/%s/acl" % q(name),
+                           {"sharing": "global", "owner": "nobody", "perms.read": "*", "perms.write": "admin"})
+    page = _open(open_view)
+    _filter(page, field)
+    _object(page, "search", name).locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    assert panel.locator('select[data-fid="panel-copy"]').is_disabled()
+    assert "shared with all apps cannot be copied" in panel.inner_text()
+    assert panel.locator('button[data-fid="panel-clone"]').is_disabled()
+
+
+def test_a_navigation_menu_panel_says_a_menu_of_that_name_is_refused(open_view, knowledge):
+    name = "easyadmin_ui_nav_%d" % int(time.time() * 1000)
+    knowledge("data/ui/nav", {"name": name, "eai:data": '<nav><view name="search"/></nav>'}, name)
+    page = _open(open_view)
+    # A navigation menu is an administrator's type: not listed until it is ticked.
+    page.locator(ROOT + ' button[data-fid="types-button"]').click()
+    page.locator(ROOT + ' #ea-types-menu input[data-fid="type:nav"]').check()
+    page.locator(ROOT + ' button[data-fid="types-button"]').click()   # close the menu
+    page.locator(ROOT + " #ea-types-menu").wait_for(state="detached")
+    _filter(page, "easyadmin_ui_nav_")
+    _object(page, "search", name).locator(".ea-object-name").click()
+    panel = page.locator(ROOT + " .ea-panel")
+    assert not panel.locator('select[data-fid="panel-copy"]').is_disabled()
+    assert 'already has a menu of this name' in panel.inner_text()
+    assert "cannot be cloned in their own app" in panel.inner_text()
 
 
 def test_panel_shows_the_objects_own_settings_first(open_view, macro, shot):
@@ -1773,7 +1856,7 @@ def test_dropping_an_object_on_a_staged_app_stages_a_move(open_view, macro):
     assert page.locator(ROOT + " .ea-apply").inner_text() == "Apply changes to 1 app and 1 object"
 
 
-def test_clone_stages_a_copy_of_every_copyable_object_and_says_what_it_leaves_out(open_view, macro, shot):
+def test_clone_stages_a_copy_of_every_copyable_object_and_says_what_it_leaves_out(open_view, macro, sandbox_client, shot):
     name = macro()
     page = _open(open_view)
     source_label = page.locator(ROOT + ' .ea-app[data-app="search"] .ea-app-title').inner_text()
@@ -1803,9 +1886,13 @@ def test_clone_stages_a_copy_of_every_copyable_object_and_says_what_it_leaves_ou
     assert "copy from search" in ghosts.first.inner_text()
     message = page.locator(ROOT + " .ea-messages").inner_text()
     assert "Staged a copy of" in message and 'from "%s"' % source_label in message
-    # What splunkd cannot copy is listed by type, and the navigation is explained.
-    assert "Left out, because splunkd cannot copy them:" in message
-    assert "navigation menu" in message
+    # The template's own menu is kept; what splunkd still cannot copy (alert actions, global tags)
+    # is listed only when the search app has any.
+    model = sandbox_client.request("GET", "/services/easyadmin/apps")["objects"]
+    uncopyable = [o for o in model if o["app"] == "search" and not o["copyable"]]
+    assert ("Left out, because splunkd cannot copy them:" in message) == bool(uncopyable)
+    has_default_nav = any(o["type"] == "nav" and o["name"] == "default" and o["app"] == "search" for o in model)
+    assert ('keeps the template\'s own navigation menu "default"' in message) == has_default_nav
     shot(page, "app_management_clone_staged")
 
     # One copy can be dropped on its own; the rest stay.

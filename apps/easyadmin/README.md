@@ -463,9 +463,10 @@ source's description and author. Staging it adds the new app **and** a
 staged copy of every object in the source that can be copied: private
 objects too, each with its owner, sharing and read and write roles, as for
 [any copy](#copying-objects). It ignores the filters on the page. The message
-after staging lists what was left out, by type: props-based objects, tags,
-lookup table files and navigation menus cannot be copied, so a clone is
-partial, and the new app has the barebones template's own navigation menu.
+after staging lists what was left out, by type: alert actions and tags shared
+with all apps cannot be copied, so a clone can be partial. The source's navigation
+menu called `default` is not copied either: the new app has the barebones
+template's own, and a copy never overwrites a menu.
 Objects that already had a staged move, copy or deletion are not copied, and
 the message says so. Each copy shows as a dashed row in the new app's box and
 can be discarded on its own before **Apply**. A clone of more than 2000
@@ -645,24 +646,48 @@ read and write roles, in another app. The original is not changed. A copy is
 refused when the other app already has an object of that type and name (one
 that lives in that app, not one shared with it from elsewhere).
 
-A copy is made by creating the object again through splunkd with the
-original's settings. These types cannot be copied:
+Every type can be copied except two kinds, and nothing is written until
+**Apply**. Leaving the page with staged changes asks first. How each is made
+(all observed on Splunk Enterprise 10.6.1, copying from `search` to `launcher`):
 
-- field extractions, field aliases, calculated fields, automatic lookups,
-  source type renaming and tags: splunkd does not accept them back through
-  their own endpoints, and its configuration endpoints merge them across
-  apps, so a copy could not be written reliably;
-- lookup table files, which need Splunk's upload staging folder;
-- navigation menus, which belong to their app. Nothing is written until **Apply**. Leaving the page
-with staged changes asks first.
+- **Most types** (reports, dashboards, macros, event types, field
+  transformations, lookup definitions and so on) are created again through
+  splunkd with the original's settings.
+- **Field extractions, field aliases, calculated fields, automatic lookups and
+  source type renaming** are created through their own endpoints with the
+  arguments those endpoints take, and each lands as one line in the target
+  app's `local/props.conf`. An extraction copies as `EXTRACT` or `REPORT`,
+  as the original was. If splunkd does not report a part the create needs, that
+  one object is refused and nothing is written.
+- **Tags** copy their enabled tags only: splunkd does not report a disabled
+  tag. A copy is refused for a tag shared with all apps: it is visible from
+  every app, and splunkd then answers a create in another app with success
+  without writing anything. Share it with its app only first, or move it. The
+  panel says so, and the object is not offered as a copy.
+- **Lookup table files** are copied to splunkd's staging folder, and uploaded
+  from there as Splunk Web does, into the target app's `lookups` folder. The
+  file is read through its path as splunkd reports it, with your own account, and
+  only a file in an app's or a user's `lookups` folder is accepted. The copy
+  streams, with no size limit of its own, and holds a temporary full-size copy in the staging folder while it uploads.
+- **Navigation menus** copy as they are, under the usual rule: a copy is
+  refused when the target app already has a menu of that name, and nothing is
+  overwritten. Most apps have one called `default`, so most `default` menus
+  cannot be copied; a menu with another name can.
+- **Alert actions** cannot be copied. An alert action is a settings stanza plus
+  a script in its app's `bin` folder, which this app cannot copy, and splunkd
+  merges alert actions by name across apps. Move one instead.
 
 ### Cloning an object
 
 **Clone in this app** in an object's panel stages a second object in the same
 app, at once and without asking for a name. It has the original's settings,
-owner, sharing and read and write roles; the original is not changed. Any type
-that can be [copied](#copying-objects) can be cloned, and no other. The button
-is disabled, with the reason, for the others.
+owner, sharing and read and write roles; the original is not changed. Reports,
+dashboards, prebuilt panels, macros, event types, field transformations, lookup
+definitions, workflow actions, time ranges, data models and KV store collections
+can be cloned, and no other type. The button is disabled, with the reason, for the
+others, which can still be [copied](#copying-objects) to another app: a clone's
+name (`<name>_clone1`) would change a tag's value, a props object's name or a
+lookup file's extension.
 
 - **Name.** `<name>_clone1`; if the app already has an object of that type with
   that name, or one is staged, `_clone2`, then
@@ -958,7 +983,8 @@ objects can be moved into it), `objects`, `roles`, `users` and `warnings`
 (object types your account cannot list). Each object has `type`, `name`,
 `app`, `ns` (the namespace it lives in: its owner for a private object,
 `nobody` otherwise), `owner`, `sharing`, `read`, `write`, `movable`,
-`copyable`, `removable`, `can_change_perms` and `local_file` (the path of the local file that
+`copyable`, `copy_reason` (`null`, `alertaction` or `global_tag`: why it cannot be
+copied), `cloneable`, `removable`, `can_change_perms` and `local_file` (the path of the local file that
 holds a stanza of a locked object, or `null`; only filled in for callers with
 `admin_all_objects`, see [An object that also has local changes](#an-object-that-also-has-local-changes)). With `type`, `ns`, `app` and `name`, it
 returns that one object with its `settings` (all, as splunkd reports them) and,
@@ -990,7 +1016,7 @@ combined with `move_to` or `delete`. `clone_as` (a new name) creates a second
 object of that name in the same app and namespace, with the original's settings,
 owner, sharing and roles. It stands alone in its entry (no `move_to`, `copy_to`,
 `acl`, `settings` or `delete`), must differ from `name` and have no leading or
-trailing spaces, and is refused for the types that cannot be copied. An object
+trailing spaces, and is refused for the types that cannot be cloned (see [Cloning an object](#cloning-an-object)). An object
 can have several clone entries. The result's `key` is the new object's key, not
 the original's. Clones run before the other changes in the request, and one
 whose name already exists is reported as an error and not overwritten. `settings` is a list (at most 200) of
@@ -1071,9 +1097,11 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
 - Objects in an app's `default/` folder cannot be moved or deleted (see
   [Objects in an app's default folder](#objects-in-an-apps-default-folder));
   copy them instead.
-- Props-based objects (field extractions, aliases, calculated fields,
-  automatic lookups, source type renaming), tags, lookup table files and
-  navigation menus cannot be copied or cloned.
+- Alert actions, and tags shared with all apps, cannot be copied (see
+  [Copying objects](#copying-objects)). Tags, props-based objects, navigation
+  menus, lookup table files and alert actions cannot be cloned in their own app.
+- Copying props-based objects, tags, navigation menus and lookup table files was
+  tried on Splunk Enterprise 10.6.1 only, not on 9.3 or Splunk Cloud Platform.
 - A local setting cannot be deleted (see
   [Why local settings cannot be deleted](#why-local-settings-cannot-be-deleted)),
   and dashboards, navigation menus, prebuilt panels and lookup table files
@@ -1086,8 +1114,8 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   not been tried on Splunk Cloud Platform, nor on 9.3.
 - The configuration precedence tab shows Splunk's global order. It does not
   model the per-app order used at search time, or settings in `etc/users`.
-- A clone is partial: props-based objects, tags, lookup table files and
-  navigation menus are left out (see
+- A clone of an app is partial: alert actions, tags shared with all apps and the
+  source's `default` navigation menu are left out (see
   [Creating and cloning apps](#creating-and-cloning-apps)). Apps cannot be
   deleted here: splunkd needs a restart to finish a delete, and this page
   never restarts Splunk.

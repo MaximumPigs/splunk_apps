@@ -30,10 +30,12 @@ shared gateway is therefore imported as a module, never by class name.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
+import binascii
 import io
 import json
 import logging
 import os
+import shutil
 import sys
 
 try:  # Python 3
@@ -234,6 +236,39 @@ class AppsGateway(roles_rest.SplunkdGateway):
         # decides whether they may create apps. ``args`` is built by
         # easyadmin_apps_core.create_app_args from an allow-list of keys.
         self._request("/services/apps/local", method="POST", postargs=dict(args))
+
+    def copy_lookup_file(self, source_path, ns, target, name):
+        """Copy a lookup table file into ``target`` the way Splunk Web uploads one.
+
+        splunkd refuses a source outside its staging folder ("Source file is
+        outside of staging area", observed on 10.6.1), so the file is copied to
+        $SPLUNK_HOME/var/run/splunk/lookup_tmp first and that path is posted.
+        ``source_path`` is splunkd's own report for the object (read with the
+        caller's token), not request data; it is still resolved and checked, so
+        a link or an odd path cannot make the handler copy another file.
+        """
+        home = os.environ["SPLUNK_HOME"]
+        real = os.path.realpath(source_path)
+        if not (apps_core.lookup_source_ok(real, os.path.realpath(home)) and os.path.isfile(real)
+                and not os.path.islink(source_path)):
+            logger.warning("Lookup copy refused: %s is not a file in an app's lookups folder", source_path)
+            raise core.GatewayError("splunkd reported a lookup file outside an app's lookups folder.", status=400)
+        staging = os.path.join(home, "var", "run", "splunk", "lookup_tmp")
+        if not os.path.isdir(staging):
+            os.makedirs(staging)
+        # A random prefix keeps two copies of the same name apart; the file's
+        # own name keeps its extension, which splunkd checks.
+        staged = os.path.join(staging, "%s_%s" % (binascii.hexlify(os.urandom(8)).decode("ascii"),
+                                                   os.path.basename(real)))
+        try:
+            shutil.copyfile(real, staged)   # streamed, so a large file is not read into memory
+            self._request("/servicesNS/%s/%s/data/lookup-table-files" % (quote(ns, safe=""), quote(target, safe="")),
+                          method="POST", postargs={"name": name, "eai:data": staged})
+        finally:
+            try:
+                os.remove(staged)
+            except OSError:
+                pass
 
     def restart_required(self):
         # splunkd keeps a message of this name while a restart is pending and

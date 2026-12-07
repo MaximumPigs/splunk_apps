@@ -407,7 +407,20 @@ require([
 
     function cloneBlocked(obj) {
         var pending = state.pending[obj.key];
-        return !obj.copyable || !!(pending && pending.del);
+        return !obj.cloneable || !!(pending && pending.del);
+    }
+
+    // Why an object cannot be copied, in words for the panel (model: copy_reason).
+    function copyReason(obj) {
+        if (obj.copy_reason === 'alertaction') {
+            return 'An alert action cannot be copied: its script cannot be copied with it, and Splunk merges ' +
+                'alert actions by name across apps. Move it instead.';
+        }
+        if (obj.copy_reason === 'global_tag') {
+            return 'A tag shared with all apps cannot be copied: Splunk would not write the copy. Share it ' +
+                'with its app only first, or move it.';
+        }
+        return 'Objects of this type cannot be copied.';
     }
 
     // Stage a clone of ``obj``; false (and a message) when it is refused.
@@ -487,8 +500,8 @@ require([
         if (refused) {
             var them = refused === 1 ? 'it was left as it is.' : 'they were left as they are.';
             lines.push(mode === 'move' ? lockedText(refused, 'moved') : mode === 'copy' ?
-                plural(refused, 'object') + (refused === 1 ? ' is' : ' are') + ' of a type that cannot be copied ' +
-                '(props-based objects, tags, lookup table files and navigation menus), so ' + them :
+                plural(refused, 'object') + (refused === 1 ? ' is' : ' are') + ' of a kind that cannot be copied ' +
+                '(alert actions, and tags shared with all apps), so ' + them :
                 plural(refused, 'object') + ' cannot be moved (a default folder, or your account\'s permissions), ' +
                 'and ' + (refused === 1 ? 'its' : 'their') + ' type cannot be copied, so ' + them);
         }
@@ -615,6 +628,7 @@ require([
         var copy = [];
         var left = newMap();
         var skipped = 0;
+        var navDefault = false;
         $.each(state.data.objects, function (i, obj) {
             if (obj.app !== source) { return; }
             if (!obj.copyable) {
@@ -622,11 +636,14 @@ require([
                 left[label] = (left[label] || 0) + 1;
                 return;
             }
+            // A new app is made from a template that already has this menu, and a
+            // copy never overwrites: leave the source's out and say so.
+            if (obj.type === 'nav' && obj.name === 'default') { navDefault = true; return; }
             var before = state.pending[obj.key];
             if (before && (before.moveTo || before.copyTo || before.del)) { skipped += 1; return; }
             copy.push(obj);
         });
-        return { copy: copy, left: left, skipped: skipped };
+        return { copy: copy, left: left, skipped: skipped, navDefault: navDefault };
     }
 
     function stageNewApp(draft, cloneOf) {
@@ -656,7 +673,10 @@ require([
             if (leftTypes.length) {
                 lines.push('Left out, because splunkd cannot copy them: ' + $.map(leftTypes.sort(), function (label) {
                     return plural(plan.left[label], label.toLowerCase());
-                }).join(', ') + '. The new app gets the template\'s own navigation menu.');
+                }).join(', ') + '.');
+            }
+            if (plan.navDefault) {
+                lines.push('The new app keeps the template\'s own navigation menu "default"; the source\'s was not copied.');
             }
             if (plan.skipped) {
                 lines.push(plural(plan.skipped, 'object') + (plan.skipped === 1 ? ' was' : ' were') +
@@ -2337,12 +2357,16 @@ require([
         });
         var $copyField = el('div', 'ea-field').append(el('label', null, 'Copy to app').attr('for', 'ea-copy'), $copy);
         if (!obj.copyable) {
-            $copyField.append(el('div', 'ea-muted', 'Objects of this type cannot be copied: props-based ' +
-                'objects and tags are merged across apps by splunkd, lookup table files need an upload, and a ' +
-                'navigation menu belongs to its app.'));
+            $copyField.append(el('div', 'ea-muted', copyReason(obj)));
         } else {
             $copyField.append(el('div', 'ea-muted', 'Creates a second object with the same name, settings and ' +
                 'permissions in that app. The original stays where it is.'));
+            if (obj.type === 'nav') {
+                $copyField.append(el('div', 'ea-muted', 'Refused if that app already has a menu of this name; ' +
+                    'most apps have one called "default".'));
+            } else if (obj.type === 'tag') {
+                $copyField.append(el('div', 'ea-muted', 'Only enabled tags are copied.'));
+            }
         }
         $panel.append($copyField);
 
@@ -2356,9 +2380,10 @@ require([
             });
         var $cloneField = el('div', 'ea-field').append(el('label', null, 'Clone').attr('for', 'ea-clone-here'),
             $cloneButton);
-        if (!obj.copyable) {
-            $cloneField.append(el('div', 'ea-muted', 'Objects of this type cannot be cloned, for the reasons ' +
-                'they cannot be copied.'));
+        if (!obj.cloneable) {
+            $cloneField.append(el('div', 'ea-muted', obj.copyable ?
+                'Objects of this type cannot be cloned in their own app; copy them to another app instead.' :
+                'Objects of this kind cannot be cloned or copied.'));
         } else if (pending && pending.del) {
             $cloneField.append(el('div', 'ea-muted', 'This object is staged for deletion.'));
         } else {
