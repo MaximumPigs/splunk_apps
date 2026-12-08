@@ -174,6 +174,12 @@ class AppsGateway(roles_rest.SplunkdGateway):
         return self._full_entries(self._request(
             "/servicesNS/-/-/%s" % endpoint, getargs={"count": 0, "f": "disabled"}))
 
+    def list_objects_full(self, endpoint):
+        # As list_objects but with every field: a props-based object's stanza
+        # and line are in its content, which f=disabled drops. Only the export
+        # asks, for the five props types, whose content is small.
+        return self._full_entries(self._request("/servicesNS/-/-/%s" % endpoint, getargs={"count": 0}))
+
     def list_role_names(self):
         return [e["name"] for e in self._entries(self._request(
             "/services/authorization/roles", getargs={"count": 0, "f": "imported_roles"}))]
@@ -199,6 +205,24 @@ class AppsGateway(roles_rest.SplunkdGateway):
     def read_own_conf(self, conf, app, user):
         """The object's own layers of <conf>.conf: app default and local, owner's folder."""
         return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
+
+    def _export_reader(self):
+        # One reader per gateway (one per request): it keeps the byte budget of the files it served.
+        if getattr(self, "_object_reader", None) is None:
+            self._object_reader = conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"])
+        return self._object_reader
+
+    def read_object_file(self, app, user, kind, filename):
+        """{layer: bytes} of one dashboard, menu, panel or data model file (see ConfFileReader)."""
+        return self._export_reader().read_object_file(app, user, kind, filename)
+
+    def read_lookup_file(self, app, user, name):
+        """The bytes of one lookup table file, or None (see ConfFileReader)."""
+        return self._export_reader().read_lookup_file(app, user, name)
+
+    def read_own_meta(self, app, user):
+        """{layer: text} of the metadata files for an app (see ConfFileReader)."""
+        return self._export_reader().read_own_meta(app, user)
 
     def read_app_files(self, app, folders=None):
         """The files of one app's folder (see AppFolderReader)."""

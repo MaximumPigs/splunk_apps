@@ -47,9 +47,15 @@ from splunk.persistconn.application import PersistentServerConnectionApplication
 
 import easyadmin_conf_core as conf_core  # noqa: E402
 import easyadmin_core as core  # noqa: E402
+import easyadmin_export_core as export_core  # noqa: E402
 import easyadmin_rest as roles_rest  # noqa: E402  (a module, so its handler class stays out of this one)
 
 logger = logging.getLogger("easyadmin")
+
+# The folders below default/, local/ and a user's local/ that the knowledge
+# object export reads, by the kind the code asks for (never from the request).
+OBJECT_KINDS = {"views": ("data", "ui", "views"), "nav": ("data", "ui", "nav"),
+                "panels": ("data", "ui", "panels"), "models": ("data", "models")}
 
 
 class ConfFileReader(object):
@@ -59,6 +65,7 @@ class ConfFileReader(object):
         self._etc = os.path.join(splunk_home, "etc")
         self._etc_real = os.path.realpath(self._etc)
         self._app_names = None
+        self._served = 0   # bytes of object files read so far, against the export cap
 
     def _apps(self):
         """The directory names in etc/apps, listed once per reader.
@@ -173,6 +180,109 @@ class ConfFileReader(object):
         else:
             return None
         return self._read(os.path.join(folder, conf + ".conf"))
+
+    def _object_roots(self, app, user):
+        """[(layer, folder)] holding an object's own files: default, local and the owner's local.
+
+        ``app`` and ``user`` come from the request: each must equal a listing
+        entry (etc/apps, or "system"; etc/users and the user's own app folder),
+        so nothing from the caller reaches a path as given.
+        """
+        if app == conf_core.SYSTEM:
+            system = os.path.join(self._etc, "system")
+            return [("default", os.path.join(system, "default")), ("local", os.path.join(system, "local"))]
+        if app not in self._apps():
+            return []
+        roots = [("default", os.path.join(self._etc, "apps", app, "default")),
+                 ("local", os.path.join(self._etc, "apps", app, "local"))]
+        if user:
+            home = self._user_folder(app, user)
+            if home is None:
+                return []
+            roots.append(("user", os.path.join(home, "local")))
+        return roots
+
+    def _user_folder(self, app, user):
+        """etc/users/<user>/<app>, or None unless both names are listed there."""
+        try:
+            if user not in os.listdir(os.path.join(self._etc, "users")):
+                return None
+            if app not in os.listdir(os.path.join(self._etc, "users", user)):
+                return None
+        except OSError:
+            return None
+        return os.path.join(self._etc, "users", user, app)
+
+    def _read_listed(self, folder, filename):
+        """The bytes of ``filename`` in ``folder``, or None; a 413 when it is over the cap.
+
+        The name must equal an entry of the folder's listing, so ``../x``,
+        ``a/b`` and NUL can never reach a path. Links are skipped. One byte
+        past what is left of the budget is read, so a file that grew since it
+        was listed cannot slip through; and a file over the budget raises:
+        returning None would be reported as "not found".
+        """
+        try:
+            if filename not in os.listdir(folder):
+                return None
+            path = os.path.join(folder, filename)
+            if os.path.islink(path) or not os.path.isfile(path) or not self._inside_etc(path):
+                return None
+            left = export_core.MAX_EXPORT_BYTES - self._served
+            with io.open(path, "rb") as handle:
+                data = handle.read(max(left, 0) + 1)
+        except (IOError, OSError) as error:
+            logger.info("Could not read %s: %s", folder, error)
+            return None
+        self._served += len(data)
+        if self._served > export_core.MAX_EXPORT_BYTES:
+            raise core.GatewayError("The selected files are over the %s an export may hold."
+                                    % export_core._megabytes(export_core.MAX_EXPORT_BYTES), status=413)
+        return data
+
+    def read_object_file(self, app, user, kind, filename):
+        """{layer: bytes} of one object's file (a dashboard's XML, a data model's JSON)."""
+        parts = OBJECT_KINDS.get(kind)
+        if parts is None:
+            return {}
+        found = {}
+        for layer, root in self._object_roots(app, user):
+            data = self._read_listed(os.path.join(root, *parts), filename)
+            if data is not None:
+                found[layer] = data
+        return found
+
+    def read_lookup_file(self, app, user, name):
+        """The bytes of a lookup table file from the app's lookups folder (the owner's if private), or None."""
+        if app == conf_core.SYSTEM:
+            return None
+        if user:
+            home = self._user_folder(app, user)
+            folder = os.path.join(home, "lookups") if home else None
+        else:
+            folder = os.path.join(self._etc, "apps", app, "lookups") if app in self._apps() else None
+        return self._read_listed(folder, name) if folder else None
+
+    def read_own_meta(self, app, user):
+        """{layer: text} of the .meta files that can hold an object's permissions."""
+        if app == conf_core.SYSTEM:
+            folders = [("default", os.path.join(self._etc, "system", "metadata")),
+                       ("local", os.path.join(self._etc, "system", "metadata"))]
+        elif app in self._apps():
+            folders = [("default", os.path.join(self._etc, "apps", app, "metadata")),
+                       ("local", os.path.join(self._etc, "apps", app, "metadata"))]
+            if user:
+                home = self._user_folder(app, user)
+                if home:
+                    folders.append(("user", os.path.join(home, "metadata")))
+        else:
+            return {}
+        texts = {}
+        for layer, folder in folders:
+            text = self._read(os.path.join(folder, "default.meta" if layer == "default" else "local.meta"))
+            if text is not None:
+                texts[layer] = text
+        return texts
 
     def read_conf(self, conf):
         files = {}

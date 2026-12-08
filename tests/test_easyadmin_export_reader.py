@@ -213,3 +213,94 @@ def test_a_link_or_a_path_outside_the_lookups_folders_is_refused(apps_rest, monk
             gateway.copy_lookup_file(path, "nobody", "b", "y.csv")
         assert caught.value.status == 400
     assert posted == []
+
+
+# ------------------------------------------------- knowledge object exports
+
+@pytest.fixture
+def etc(home):
+    """``home`` with views, a model, lookups, metadata and a private folder."""
+    app = home / "etc" / "apps" / "demo"
+    for folder in ("default/data/ui/views", "local/data/ui/views", "local/data/models", "metadata"):
+        (app / folder).mkdir(parents=True, exist_ok=True)
+    (app / "default/data/ui/views/v.xml").write_bytes(b"<d/>")
+    (app / "local/data/ui/views/v.xml").write_bytes(b"<l/>")
+    (app / "local/data/models/m.json").write_bytes(b"{}")
+    (app / "metadata/local.meta").write_text(u"[views/v]\nowner = admin\n")
+    user = home / "etc" / "users" / "alice" / "demo"
+    for folder in ("local/data/ui/views", "lookups", "metadata"):
+        (user / folder).mkdir(parents=True)
+    (user / "local/data/ui/views/pv.xml").write_bytes(b"<u/>")
+    (user / "lookups/t.csv").write_bytes(b"a\n")
+    (user / "metadata/local.meta").write_text(u"[views/pv]\nowner = alice\n")
+    return home
+
+
+@pytest.fixture
+def conf_reader(apps_rest, etc):
+    import easyadmin_conf_rest as conf_rest
+    return conf_rest.ConfFileReader(str(etc))
+
+
+def test_read_object_file_returns_each_layer(conf_reader):
+    assert conf_reader.read_object_file("demo", None, "views", "v.xml") == {"default": b"<d/>", "local": b"<l/>"}
+    assert conf_reader.read_object_file("demo", "alice", "views", "pv.xml") == {"user": b"<u/>"}
+    assert conf_reader.read_object_file("demo", None, "models", "m.json") == {"local": b"{}"}
+
+
+@pytest.mark.parametrize("name", ["../v.xml", "a/b.xml", "nope.xml", "", "v.xml\x00", "..", "."])
+def test_a_file_name_that_is_not_in_the_folder_listing_gives_nothing(conf_reader, name):
+    assert conf_reader.read_object_file("demo", None, "views", name) == {}
+
+
+def test_an_unknown_app_user_or_kind_gives_nothing(conf_reader):
+    assert conf_reader.read_object_file("other", None, "views", "v.xml") == {}
+    assert conf_reader.read_object_file("../apps/demo", None, "views", "v.xml") == {}
+    assert conf_reader.read_object_file("demo", "mallory", "views", "pv.xml") == {}
+    assert conf_reader.read_object_file("demo", None, "../../bin", "run.sh") == {}
+    assert conf_reader.read_lookup_file("demo", "mallory", "t.csv") is None
+
+
+def test_a_symlinked_object_file_is_skipped(conf_reader, etc):
+    link = etc / "etc" / "apps" / "demo" / "local" / "data" / "ui" / "views" / "leak.xml"
+    try:
+        os.symlink(str(etc / "outside.txt"), str(link))
+    except (OSError, NotImplementedError):
+        pytest.skip("no symbolic links here")
+    assert conf_reader.read_object_file("demo", None, "views", "leak.xml") == {}
+
+
+def test_an_object_file_over_the_cap_is_a_413_not_a_missing_file(conf_reader, monkeypatch):
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 3)
+    with pytest.raises(GatewayError) as caught:
+        conf_reader.read_object_file("demo", None, "views", "v.xml")
+    assert caught.value.status == 413
+
+
+def test_the_reader_keeps_one_budget_across_files(conf_reader, monkeypatch):
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 8)
+    conf_reader.read_object_file("demo", None, "views", "v.xml")
+    with pytest.raises(GatewayError):
+        conf_reader.read_object_file("demo", None, "views", "v.xml")
+
+
+def test_read_lookup_file(conf_reader, etc):
+    assert conf_reader.read_lookup_file("demo", None, "x.csv") == b"a\n"
+    assert conf_reader.read_lookup_file("demo", "alice", "t.csv") == b"a\n"
+    assert conf_reader.read_lookup_file("demo", None, "../default/app.conf") is None
+    assert conf_reader.read_lookup_file("demo", None, "t.csv") is None
+
+
+def test_read_own_meta(conf_reader):
+    meta = conf_reader.read_own_meta("demo", None)
+    assert set(meta) == {"default", "local"} and "views/v" in meta["local"]
+    assert "views/pv" in conf_reader.read_own_meta("demo", "alice")["user"]
+    assert conf_reader.read_own_meta("nope", None) == {}
+
+
+def test_the_gateway_has_the_new_readers(apps_rest, etc, monkeypatch):
+    monkeypatch.setenv("SPLUNK_HOME", str(etc))
+    gateway = apps_rest.AppsGateway.__new__(apps_rest.AppsGateway)
+    assert gateway.read_object_file("demo", None, "views", "v.xml")["local"] == b"<l/>"
+    assert gateway.read_lookup_file("demo", None, "x.csv") == b"a\n"
+    assert "local" in gateway.read_own_meta("demo", None)

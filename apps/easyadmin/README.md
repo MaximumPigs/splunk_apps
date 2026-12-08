@@ -552,6 +552,81 @@ without Splunk's per-object permissions; an account without it gets HTTP 403
 and no button. A package is limited to 64 MB of files and 20,000 files; over
 that, the endpoint answers 413 and the panel says so.
 
+### Exporting knowledge objects
+
+Tick objects, then **Export...** in the selection bar opens a panel with two
+choices (**Settings** and **Files**), a **Include permissions (metadata)** tick
+box and **Download**. It saves the objects as one `.zip`, with a folder per app
+laid out as Splunk lays out an app, even when it holds one file:
+`search/local/savedsearches.conf`, `search/local/data/ui/views/<name>.xml`,
+`search/lookups/<file>.csv`. It is named `<app>-knowledge-objects.zip` when
+every object is in one app (`launcher-knowledge-objects.zip`), else
+`knowledge-objects.zip`. The layout is an app folder's, so the files can be
+unpacked into one. The button is shown only to accounts with `admin_all_objects`,
+because the files are read from disk without Splunk's per-object permissions
+(HTTP 403 otherwise). This is separate from exporting a whole app.
+
+**Settings** decides which layer is read:
+
+| Choice | What each object exports |
+| --- | --- |
+| **Local only**, the first choice | The object's own stanza from the layer the page writes edits to: the app's `local` folder, or the owner's `etc/users/<owner>/<app>/local` for a private object, and `etc/system/local` for an object of the system. It is written under `local/` (`launcher/local/macros.conf`). An object with nothing in that layer has its `default` settings exported instead, under `default/`, and the panel shows a warning naming it: "No local settings were found for 1 object, so their default settings were exported". |
+| **Merged with default** | The object's own stanza from `default` with `local` on top (and the owner's folder for a private object), the higher layer winning, written under `default/` (`launcher/default/macros.conf`). Nothing is inherited from a `[default]` stanza or Splunk's own defaults, so these are the settings the details panel lists without "Show all". |
+
+**Files** is **One .conf file per file**, the first choice (objects from the
+same `.conf` file together, such as two macros in `macros.conf`), or **One .conf
+file per object** (`macros_<name>.conf`, the name with any character outside
+letters, digits, `.`, `_` and `-` replaced by `_`, cut to 100 characters, and
+`_2`, `_3`... added when two names would clash, compared without regard to
+case). Dashboards, navigation menus, prebuilt panels, data model definitions
+and lookup files are one file per object either way.
+
+What each kind of object becomes:
+
+- A saved search, macro, event type, tag, field transformation, lookup
+  definition, workflow action, time range, KV store collection or alert action
+  is its `[stanza]` from its `.conf` file. A tag is found under the name
+  `tags.conf` stores (`eventtype=cim%3Aaudit_account` for the tag Splunk's REST
+  names `eventtype=cim:audit_account`) and written as stored. An alert action
+  is its `alert_actions.conf` stanza only: its script is not exported.
+- A field extraction, field alias, calculated field or automatic lookup is its
+  stanza header from `props.conf` and **that one line only**, because the stanza is shared with
+  other objects. Two extractions of one stanza go into one stanza holding both
+  lines when bundled, and into one file each otherwise. A source type
+  renaming is its `rename` line; none was on the test instance, so that one
+  is covered by a unit test only.
+- A dashboard or navigation menu is its XML file under
+  `<layer>/data/ui/views/` or `<layer>/data/ui/nav/` (a prebuilt panel
+  `data/ui/panels/`, covered by a unit test only: the test instance had none).
+  A dashboard created in `launcher` exported as the same text splunkd reports.
+- A data model is its `datamodels.conf` stanza and its definition
+  `<layer>/data/models/<name>.json`. A model that ships without a stanza in that
+  app's `datamodels.conf` (`internal_audit_logs` in `search`) comes as its JSON only.
+- A lookup table file is `<app>/lookups/<file>` as it is (`users/<owner>/<app>/lookups/` when private).
+  It does not follow **Settings**: there is one file.
+- A private object is always under `users/<owner>/<app>/local/`, whatever
+  **Settings** says: a user's folder has no default.
+
+**Include permissions (metadata)**, off by default, adds the object's entries
+from the app's `metadata` files: `metadata/local.meta` for **Local only** (else
+`default.meta`, when only that has an entry), and `metadata/default.meta` for **Merged
+with default** (`local.meta` over `default.meta`). A private object's entry comes
+from the owner's `metadata/local.meta` under `users/`. Each file holds only the
+entries of the exported objects, once per app, whatever **Files** says, and
+the app-wide `[]` entry is never exported. Splunk percent-encodes names in
+these files: a saved search `easyadmin live oexp 1` is the entry
+`[savedsearches/easyadmin%20live%20oexp%201]`, which is written back as found.
+An object with no entry adds nothing.
+
+Not exported: staged changes that are not applied yet (the files as saved are
+read), alert action scripts, KV store data and stored passwords (`passwords.conf` is not read). Values are exported
+as stored, passwords and keys in a stanza included, as in an app export:
+the file is meant to be usable elsewhere, so treat the download as sensitive.
+An object that Splunk does not list for you, or that is in none of the files, is
+named in the panel with the reason instead, and the rest is still downloaded; if
+nothing can be exported the request is refused (400). One export holds at
+most 2,000 objects and 64 MB.
+
 ### Settings in the panel
 
 The panel lists the settings set in the object itself: those in its
@@ -995,6 +1070,18 @@ that is not an installed app is 404, a malformed name or a `merge`, `contents` o
 and an app over the size limits is 413. The model has `can_export`, true for
 callers who may export.
 
+`POST` with `export_objects` instead of `changes` returns an export of the
+selected objects and changes nothing (see
+[Exporting knowledge objects](#exporting-knowledge-objects)):
+`{"export_objects": [{"type": "macro", "ns": "nobody", "app": "search", "name": "m"}],
+"mode": "local", "files": "bundle", "permissions": false}`. `mode` is `local` (the default) or
+`merged`, `files` is `bundle` (the default) or `each`, `permissions` is a boolean. The answer has
+`filename`, `bytes`, `files`, `objects`, `mode`, `file_mode`, `permissions`, `from_default` (the
+objects whose default settings were exported because nothing was local), `not_exported` (each
+with a `reason`) and `data`, the `.zip` as base64. It needs `admin_all_objects` (403 otherwise); a
+malformed selection or option, more than 2,000 objects, or nothing exportable is 400, and a
+selection over 64 MB is 413.
+
 `GET` returns `server_ms` (how long the app took to build the model, in
 milliseconds), `types`, `apps` (with `label`, `builtin` and `target`, whether
 objects can be moved into it), `objects`, `roles`, `users` and `warnings`
@@ -1152,6 +1239,10 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   20,000-file limits are covered by unit tests, and no real app was large
   enough to reach them. Whether Splunk's AppInspect API accepts an app that
   reads other apps' files has not been confirmed.
+- Exporting knowledge objects was tried on Splunk Enterprise 10.6.1 only, not on 9.3 or
+  Splunk Cloud Platform. Source type renamings and prebuilt panels were not on the test instance, so
+  they are covered by unit tests only, and the 2,000-object and 64 MB limits likewise. It reads
+  the files as saved: staged changes, alert action scripts and KV store data are not included.
 - JSON export and import are not in this version yet.
 
 ## Compatibility

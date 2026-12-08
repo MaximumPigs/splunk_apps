@@ -1625,7 +1625,8 @@ def handle_request(method, body, query, gateway, user="unknown"):
 
     GET without parameters returns the whole model; GET with type, ns, app
     and name returns one object's settings for the details panel. POST
-    applies a change list. Nothing changes state on GET.
+    applies a change list, or, with ``export_objects``, returns an export of
+    the selected objects (it changes nothing). Nothing changes state on GET.
     """
     method = (method or "").upper()
     query = query or {}
@@ -1641,6 +1642,10 @@ def handle_request(method, body, query, gateway, user="unknown"):
         if method == "POST":
             check_request_size(body, user)
             document = extract_document(body)
+            if "export_objects" in document:
+                # Imported here: that module imports this one for the types.
+                import easyadmin_objects_export_core as objects_export
+                return 200, objects_export.export_objects(gateway, document, user)
             return 200, submit_changes(gateway, document.get("changes"), user=user,
                                        raw_apps=document.get("apps"), raw_app_acls=document.get("app_acls"))
         return 405, error_payload("Method %s is not supported." % method)
