@@ -14,7 +14,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-"""Pure logic behind exporting an app as <app>-<version>.spl: no Splunk imports.
+"""Pure logic behind exporting an app as <app>-<version>.spl or .tgz: no Splunk imports.
 
 Why the app packs its own folder: splunkd's apps/local/<app>/package endpoint
 is deprecated. Observed on 10.6.1 it answers "The package action has been
@@ -31,6 +31,17 @@ Two forms, chosen by the person:
   (INSTALL_STATE_KEYS): they are not taken from ``local``, as in ``default``
   they fail AppInspect and would install the app already set up here;
 * unmerged: the folder as it is on disk, ``local`` kept as its own folder.
+
+Two more choices, independent of that one:
+
+* contents: everything in the app folder (the default), or configuration
+  only: the files under the top-level ``default``, ``local``, ``metadata`` and
+  ``lookups`` folders and nothing else (no scripts, ``appserver``, ``lib``,
+  README or ``app.manifest``). It exists so an app can still be downloaded
+  where a proxy blocks binary downloads. The filter runs before the merge, so
+  merging works the same in both;
+* format: ``.spl`` (the default) or ``.tgz``. A .spl is already a gzipped tar,
+  so the bytes are identical and only the file name's extension differs.
 
 Both leave out symbolic links (the reader skips them), compiled Python and
 ``passwords.conf``: stored credentials are encrypted with this instance's
@@ -64,6 +75,13 @@ MAX_EXPORT_FILES = 20000
 # \Z, not $: "$" also matches before a trailing newline.
 APP_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,99}\Z")
 VERSION_RE = re.compile(r"^[0-9A-Za-z._+\-]{1,64}\Z")
+
+# The top-level folders a configuration-only package holds (see the docstring).
+# The rest script prunes the folder walk to these, so a large bin/ or lib/ does
+# not count towards the caps of an export that will not hold it.
+CONFIG_FOLDERS = ("default", "local", "metadata", "lookups")
+CONTENTS = ("all", "config")
+FORMATS = ("spl", "tgz")
 
 # Never exported (see the module docstring), matched by file name in any folder.
 LEFT_OUT_NAMES = ("passwords.conf",)
@@ -168,16 +186,26 @@ def _left_out(path):
             or parts[-1] in LEFT_OUT_NAMES)
 
 
-def plan_files(entries, merge):
+def is_config_path(path):
+    """True for a file inside one of CONFIG_FOLDERS (a top-level file is not)."""
+    parts = path.split("/")
+    return len(parts) > 1 and parts[0] in CONFIG_FOLDERS
+
+
+def plan_files(entries, merge, config_only=False):
     """The files of the package and the paths left out.
 
     ``entries`` are (relative path, bytes, mode). Returns ``(files, excluded)``:
     ``files`` maps a path to (bytes, mode), sorted by path in the archive.
+    With ``config_only`` the files outside CONFIG_FOLDERS are dropped first and
+    are not in ``excluded``, which lists what was held back for safety.
     """
     kept = {}
     excluded = []
     for path, data, mode in entries:
         _clean_path(path)
+        if config_only and not is_config_path(path):
+            continue
         if _left_out(path):
             excluded.append(path)
             continue
@@ -211,12 +239,12 @@ def plan_files(entries, merge):
     return files, sorted(excluded)
 
 
-def package_name(app, files):
-    """<app>-<version>.spl, the version being the one in effect in app.conf.
+def package_name(app, files, fmt="spl"):
+    """<app>-<version>.<fmt>, the version being the one in effect in app.conf.
 
     ``files`` maps paths to bytes. Local settings win over default, as they do
     for splunkd. A missing version, or one with characters that would be
-    unsafe in a file name, gives <app>.spl.
+    unsafe in a file name, gives <app>.<fmt>.
     """
     settings = {}
     for layer in ("default", "local"):
@@ -228,10 +256,10 @@ def package_name(app, files):
     for stanza in ("launcher", "id"):
         version = (settings.get(stanza) or {}).get("version") or ""
         if VERSION_RE.match(version):
-            return "%s-%s.spl" % (app, version)
+            return "%s-%s.%s" % (app, version, fmt)
         if version:
             break
-    return "%s.spl" % app
+    return "%s.%s" % (app, fmt)
 
 
 def check_caps(entries):
@@ -258,16 +286,16 @@ def _info(path, mode, size=0, directory=False):
     return member
 
 
-def build_package(app, entries, merge):
+def build_package(app, entries, merge, config_only=False, fmt="spl"):
     """Pack ``entries`` into a gzipped tar. Returns ``(filename, bytes, info)``.
 
     Every member sits under ``<app>/``. ``info`` has the number of files, the
-    paths left out and whether local was merged.
+    paths left out, whether local was merged, the contents and the format.
     """
     entries = list(entries)
     check_caps(entries)
-    files, excluded = plan_files(entries, merge)
-    name = package_name(app, {path: data for path, (data, _mode) in files.items()})
+    files, excluded = plan_files(entries, merge, config_only)
+    name = package_name(app, {path: data for path, (data, _mode) in files.items()}, fmt)
     folders = set()
     for path in files:
         parts = path.split("/")[:-1]
@@ -283,20 +311,27 @@ def build_package(app, entries, merge):
             for path in sorted(files):
                 data, mode = files[path]
                 tar.addfile(_info("%s/%s" % (app, path), mode, size=len(data)), io.BytesIO(data))
-    return name, raw.getvalue(), {"files": len(files), "excluded": excluded, "merged": bool(merge)}
+    return name, raw.getvalue(), {"files": len(files), "excluded": excluded, "merged": bool(merge),
+                                         "config_only": bool(config_only), "format": fmt}
 
 
 # --------------------------------------------------------------------- request
 
 def parse_export_query(query):
-    """(app, merge) from the GET parameters, or a 400."""
+    """(app, merge, config_only, format) from the GET parameters, or a 400."""
     app = query.get("export")
     if not isinstance(app, str) or not APP_NAME_RE.match(app):
         raise EasyAdminError("Choose an app to export.", status=400)
     merge = query.get("merge", "1")
     if merge not in ("0", "1"):
         raise EasyAdminError("merge must be 0 or 1.", status=400)
-    return app, merge == "1"
+    contents = query.get("contents", "all")
+    if contents not in CONTENTS:
+        raise EasyAdminError("contents must be all or config.", status=400)
+    fmt = query.get("format", "spl")
+    if fmt not in FORMATS:
+        raise EasyAdminError("format must be spl or tgz.", status=400)
+    return app, merge == "1", contents == "config", fmt
 
 
 def export_app(gateway, query, user="unknown"):
@@ -309,10 +344,12 @@ def export_app(gateway, query, user="unknown"):
     if "admin_all_objects" not in gateway.caller_capabilities():
         raise EasyAdminError("Exporting an app needs the admin_all_objects capability, as it reads the app's files.",
                              status=403)
-    app, merge = parse_export_query(query)
-    entries = gateway.read_app_files(app)
-    name, package, info = build_package(app, entries, merge)
-    logger.info("User %s exported app %s: merged=%s files=%d bytes=%d left_out=%d",
-                user, app, info["merged"], info["files"], len(package), len(info["excluded"]))
+    app, merge, config_only, fmt = parse_export_query(query)
+    # Only the constant's folders are ever passed on, never a name from the request.
+    entries = gateway.read_app_files(app, folders=CONFIG_FOLDERS) if config_only else gateway.read_app_files(app)
+    name, package, info = build_package(app, entries, merge, config_only, fmt)
+    contents = "config" if config_only else "all"
+    logger.info("User %s exported app %s: merged=%s contents=%s format=%s files=%d bytes=%d left_out=%d",
+                user, app, info["merged"], contents, fmt, info["files"], len(package), len(info["excluded"]))
     return {"filename": name, "bytes": len(package), "files": info["files"], "merged": info["merged"],
-            "excluded": info["excluded"], "data": base64.b64encode(package).decode("ascii")}
+            "contents": contents, "format": fmt, "excluded": info["excluded"], "data": base64.b64encode(package).decode("ascii")}

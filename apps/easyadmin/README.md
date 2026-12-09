@@ -375,7 +375,7 @@ added from the **Types** menu.
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
 | **Delete** | Stages the ticked objects for deletion. |
-| **Export...** in an app's title | Opens a panel to download the app as `<app>-<version>.spl`: see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
+| **Export...** in an app's title | Opens a panel to download the app as a package (`<app>-<version>.spl` or `.tgz`): see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
 | **Permissions...** in an app's title | Opens a panel with the app's own permissions, as in **Apps > Manage Apps > Permissions**: **Sharing for config-file-only objects** (**This app only** or **All apps (system)**) and a table of read and write roles, **Everyone (\*)** first. A role the app lists that the Splunk instance does not have (for example `sc_admin`) stays in the table, so a change keeps it. Every tick is staged at once: the box gets a `permissions changed` badge with a × that undoes it, and **Undo staged changes** in the panel does the same. Shown only when splunkd says your account may change that app's permissions (`can_change_perms`), and not on the system box or a staged new app. A built-in app has the button once **Show Splunk's built-in apps** is ticked. See [Changing an app's permissions](#changing-an-apps-permissions). |
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
@@ -463,9 +463,10 @@ source's description and author. Staging it adds the new app **and** a
 staged copy of every object in the source that can be copied: private
 objects too, each with its owner, sharing and read and write roles, as for
 [any copy](#copying-objects). It ignores the filters on the page. The message
-after staging lists what was left out, by type: props-based objects, tags,
-lookup table files and navigation menus cannot be copied, so a clone is
-partial, and the new app has the barebones template's own navigation menu.
+after staging lists what was left out, by type: alert actions and tags shared
+with all apps cannot be copied, so a clone can be partial. The source's navigation
+menu called `default` is not copied either: the new app has the barebones
+template's own, and a copy never overwrites a menu.
 Objects that already had a staged move, copy or deletion are not copied, and
 the message says so. Each copy shows as a dashed row in the new app's box and
 can be discarded on its own before **Apply**. A clone of more than 2000
@@ -497,13 +498,30 @@ copies stay staged and can be applied again.
 
 ### Exporting an app
 
-**Export...** in an app's title opens a panel with one choice and a
-**Download** button. It saves the app's files as one package named
-`<app>-<version>.spl` (for example `easyadmin-1.9.2.spl`), a gzipped tar with
-the app's folder at its top. The version is the one in the app's `app.conf` (`[launcher] version`, else
+**Export...** in an app's title opens a panel with three choices (**Local
+settings**, **Contents** and **Format**) and a **Download** button. It saves the
+app's files as one package named `<app>-<version>.spl` (for example
+`easyadmin-1.9.2.spl`), a gzipped tar with the app's folder at its top. The
+version is the one in the app's `app.conf` (`[launcher] version`, else
 `[id] version`), local settings included; an app that sets neither, such as
-`launcher` on Splunk 10.6.1, is saved as `<app>.spl`. There is no `.tgz`
-choice: the two are the same format.
+`launcher` on Splunk 10.6.1, is saved as `<app>.spl`.
+
+**Format** is `.spl` (the first choice) or `.tgz`. A `.spl` is already a
+gzipped tar, so the `.tgz` is the same package byte for byte, with only the
+extension changed (`<app>-<version>.tgz`, or `<app>.tgz`). The name does not
+change with **Contents**.
+
+**Contents** is **Everything (the app folder)**, the first choice, or
+**Configuration only**. The second holds only the files inside the app's
+top-level `default`, `local`, `metadata` and `lookups` folders: the `.conf` and
+`.meta` files, dashboards and navigation XML, and lookup files (every file in
+`lookups`, so a `.kmz` or other non-CSV file comes too). It leaves out `bin`
+(scripts), `appserver`, `lib`, `static`, any other folder, and the files at the
+app's top level (`README`, `LICENSE`, `app.manifest`). It is for getting an app
+where a proxy blocks binary downloads. A dashboard that relies on the app's own
+scripts or stylesheets will not work until those are installed. **Local
+settings** works the same in both. The panel's message after a download says
+when it was configuration only.
 
 This is separate from moving knowledge objects: the package holds the app's
 files, to install it as an app somewhere else. To move objects into an
@@ -533,6 +551,81 @@ Exporting needs `admin_all_objects`, because the files are read from disk
 without Splunk's per-object permissions; an account without it gets HTTP 403
 and no button. A package is limited to 64 MB of files and 20,000 files; over
 that, the endpoint answers 413 and the panel says so.
+
+### Exporting knowledge objects
+
+Tick objects, then **Export...** in the selection bar opens a panel with two
+choices (**Settings** and **Files**), a **Include permissions (metadata)** tick
+box and **Download**. It saves the objects as one `.zip`, with a folder per app
+laid out as Splunk lays out an app, even when it holds one file:
+`search/local/savedsearches.conf`, `search/local/data/ui/views/<name>.xml`,
+`search/lookups/<file>.csv`. It is named `<app>-knowledge-objects.zip` when
+every object is in one app (`launcher-knowledge-objects.zip`), else
+`knowledge-objects.zip`. The layout is an app folder's, so the files can be
+unpacked into one. The button is shown only to accounts with `admin_all_objects`,
+because the files are read from disk without Splunk's per-object permissions
+(HTTP 403 otherwise). This is separate from exporting a whole app.
+
+**Settings** decides which layer is read:
+
+| Choice | What each object exports |
+| --- | --- |
+| **Local only**, the first choice | The object's own stanza from the layer the page writes edits to: the app's `local` folder, or the owner's `etc/users/<owner>/<app>/local` for a private object, and `etc/system/local` for an object of the system. It is written under `local/` (`launcher/local/macros.conf`). An object with nothing in that layer has its `default` settings exported instead, under `default/`, and the panel shows a warning naming it: "No local settings were found for 1 object, so their default settings were exported". |
+| **Merged with default** | The object's own stanza from `default` with `local` on top (and the owner's folder for a private object), the higher layer winning, written under `default/` (`launcher/default/macros.conf`). Nothing is inherited from a `[default]` stanza or Splunk's own defaults, so these are the settings the details panel lists without "Show all". |
+
+**Files** is **One .conf file per file**, the first choice (objects from the
+same `.conf` file together, such as two macros in `macros.conf`), or **One .conf
+file per object** (`macros_<name>.conf`, the name with any character outside
+letters, digits, `.`, `_` and `-` replaced by `_`, cut to 100 characters, and
+`_2`, `_3`... added when two names would clash, compared without regard to
+case). Dashboards, navigation menus, prebuilt panels, data model definitions
+and lookup files are one file per object either way.
+
+What each kind of object becomes:
+
+- A saved search, macro, event type, tag, field transformation, lookup
+  definition, workflow action, time range, KV store collection or alert action
+  is its `[stanza]` from its `.conf` file. A tag is found under the name
+  `tags.conf` stores (`eventtype=cim%3Aaudit_account` for the tag Splunk's REST
+  names `eventtype=cim:audit_account`) and written as stored. An alert action
+  is its `alert_actions.conf` stanza only: its script is not exported.
+- A field extraction, field alias, calculated field or automatic lookup is its
+  stanza header from `props.conf` and **that one line only**, because the stanza is shared with
+  other objects. Two extractions of one stanza go into one stanza holding both
+  lines when bundled, and into one file each otherwise. A source type
+  renaming is its `rename` line; none was on the test instance, so that one
+  is covered by a unit test only.
+- A dashboard or navigation menu is its XML file under
+  `<layer>/data/ui/views/` or `<layer>/data/ui/nav/` (a prebuilt panel
+  `data/ui/panels/`, covered by a unit test only: the test instance had none).
+  A dashboard created in `launcher` exported as the same text splunkd reports.
+- A data model is its `datamodels.conf` stanza and its definition
+  `<layer>/data/models/<name>.json`. A model that ships without a stanza in that
+  app's `datamodels.conf` (`internal_audit_logs` in `search`) comes as its JSON only.
+- A lookup table file is `<app>/lookups/<file>` as it is (`users/<owner>/<app>/lookups/` when private).
+  It does not follow **Settings**: there is one file.
+- A private object is always under `users/<owner>/<app>/local/`, whatever
+  **Settings** says: a user's folder has no default.
+
+**Include permissions (metadata)**, off by default, adds the object's entries
+from the app's `metadata` files: `metadata/local.meta` for **Local only** (else
+`default.meta`, when only that has an entry), and `metadata/default.meta` for **Merged
+with default** (`local.meta` over `default.meta`). A private object's entry comes
+from the owner's `metadata/local.meta` under `users/`. Each file holds only the
+entries of the exported objects, once per app, whatever **Files** says, and
+the app-wide `[]` entry is never exported. Splunk percent-encodes names in
+these files: a saved search `easyadmin live oexp 1` is the entry
+`[savedsearches/easyadmin%20live%20oexp%201]`, which is written back as found.
+An object with no entry adds nothing.
+
+Not exported: staged changes that are not applied yet (the files as saved are
+read), alert action scripts, KV store data and stored passwords (`passwords.conf` is not read). Values are exported
+as stored, passwords and keys in a stanza included, as in an app export:
+the file is meant to be usable elsewhere, so treat the download as sensitive.
+An object that Splunk does not list for you, or that is in none of the files, is
+named in the panel with the reason instead, and the rest is still downloaded; if
+nothing can be exported the request is refused (400). One export holds at
+most 2,000 objects and 64 MB.
 
 ### Settings in the panel
 
@@ -645,24 +738,48 @@ read and write roles, in another app. The original is not changed. A copy is
 refused when the other app already has an object of that type and name (one
 that lives in that app, not one shared with it from elsewhere).
 
-A copy is made by creating the object again through splunkd with the
-original's settings. These types cannot be copied:
+Every type can be copied except two kinds, and nothing is written until
+**Apply**. Leaving the page with staged changes asks first. How each is made
+(all observed on Splunk Enterprise 10.6.1, copying from `search` to `launcher`):
 
-- field extractions, field aliases, calculated fields, automatic lookups,
-  source type renaming and tags: splunkd does not accept them back through
-  their own endpoints, and its configuration endpoints merge them across
-  apps, so a copy could not be written reliably;
-- lookup table files, which need Splunk's upload staging folder;
-- navigation menus, which belong to their app. Nothing is written until **Apply**. Leaving the page
-with staged changes asks first.
+- **Most types** (reports, dashboards, macros, event types, field
+  transformations, lookup definitions and so on) are created again through
+  splunkd with the original's settings.
+- **Field extractions, field aliases, calculated fields, automatic lookups and
+  source type renaming** are created through their own endpoints with the
+  arguments those endpoints take, and each lands as one line in the target
+  app's `local/props.conf`. An extraction copies as `EXTRACT` or `REPORT`,
+  as the original was. If splunkd does not report a part the create needs, that
+  one object is refused and nothing is written.
+- **Tags** copy their enabled tags only: splunkd does not report a disabled
+  tag. A copy is refused for a tag shared with all apps: it is visible from
+  every app, and splunkd then answers a create in another app with success
+  without writing anything. Share it with its app only first, or move it. The
+  panel says so, and the object is not offered as a copy.
+- **Lookup table files** are copied to splunkd's staging folder, and uploaded
+  from there as Splunk Web does, into the target app's `lookups` folder. The
+  file is read through its path as splunkd reports it, with your own account, and
+  only a file in an app's or a user's `lookups` folder is accepted. The copy
+  streams, with no size limit of its own, and holds a temporary full-size copy in the staging folder while it uploads.
+- **Navigation menus** copy as they are, under the usual rule: a copy is
+  refused when the target app already has a menu of that name, and nothing is
+  overwritten. Most apps have one called `default`, so most `default` menus
+  cannot be copied; a menu with another name can.
+- **Alert actions** cannot be copied. An alert action is a settings stanza plus
+  a script in its app's `bin` folder, which this app cannot copy, and splunkd
+  merges alert actions by name across apps. Move one instead.
 
 ### Cloning an object
 
 **Clone in this app** in an object's panel stages a second object in the same
 app, at once and without asking for a name. It has the original's settings,
-owner, sharing and read and write roles; the original is not changed. Any type
-that can be [copied](#copying-objects) can be cloned, and no other. The button
-is disabled, with the reason, for the others.
+owner, sharing and read and write roles; the original is not changed. Reports,
+dashboards, prebuilt panels, macros, event types, field transformations, lookup
+definitions, workflow actions, time ranges, data models and KV store collections
+can be cloned, and no other type. The button is disabled, with the reason, for the
+others, which can still be [copied](#copying-objects) to another app: a clone's
+name (`<name>_clone1`) would change a tag's value, a props object's name or a
+lookup file's extension.
 
 - **Name.** `<name>_clone1`; if the app already has an object of that type with
   that name, or one is staged, `_clone2`, then
@@ -843,7 +960,7 @@ read from disk; a package never holds `passwords.conf`.
 Role edits, object moves, copies, permission changes, settings edits (the
 names of the settings, never their values) and deletions, app creations,
 changes to an app's own permissions and
-app exports (user, app, merged or not, file count and size, never content)
+app exports (user, app, merged or not, contents, format, file count and size, never content)
 are logged to
 `$SPLUNK_HOME/var/log/splunk/easyadmin.log`, with the user, the role or
 object, and what was written:
@@ -940,17 +1057,30 @@ are returned unless `all=1`.
 ```
 GET  /services/easyadmin/apps
 GET  /services/easyadmin/apps?type=macro&ns=nobody&app=search&name=my_macro
-GET  /services/easyadmin/apps?export=my_app&merge=1
+GET  /services/easyadmin/apps?export=my_app&merge=1&contents=config&format=tgz
 POST /services/easyadmin/apps
 ```
 
 `GET` with `export` returns one app's package instead of the model (see
 [Exporting an app](#exporting-an-app)): `filename`, `bytes`, `files`, `merged`,
-`excluded` (the paths left out) and `data`, the `.spl` as base64. `merge` is
-`1` (the default) or `0`. It needs `admin_all_objects` (403 otherwise); a name
-that is not an installed app is 404, a malformed name or `merge` value is 400,
+`contents`, `format`, `excluded` (the paths left out) and `data`, the package as
+base64. `merge` is `1` (the default) or `0`; `contents` is `all` (the default)
+or `config`; `format` is `spl` (the default) or `tgz`. It needs `admin_all_objects` (403 otherwise); a name
+that is not an installed app is 404, a malformed name or a `merge`, `contents` or `format` value is 400,
 and an app over the size limits is 413. The model has `can_export`, true for
 callers who may export.
+
+`POST` with `export_objects` instead of `changes` returns an export of the
+selected objects and changes nothing (see
+[Exporting knowledge objects](#exporting-knowledge-objects)):
+`{"export_objects": [{"type": "macro", "ns": "nobody", "app": "search", "name": "m"}],
+"mode": "local", "files": "bundle", "permissions": false}`. `mode` is `local` (the default) or
+`merged`, `files` is `bundle` (the default) or `each`, `permissions` is a boolean. The answer has
+`filename`, `bytes`, `files`, `objects`, `mode`, `file_mode`, `permissions`, `from_default` (the
+objects whose default settings were exported because nothing was local), `not_exported` (each
+with a `reason`) and `data`, the `.zip` as base64. It needs `admin_all_objects` (403 otherwise); a
+malformed selection or option, more than 2,000 objects, or nothing exportable is 400, and a
+selection over 64 MB is 413.
 
 `GET` returns `server_ms` (how long the app took to build the model, in
 milliseconds), `types`, `apps` (with `label`, `builtin` and `target`, whether
@@ -958,7 +1088,8 @@ objects can be moved into it), `objects`, `roles`, `users` and `warnings`
 (object types your account cannot list). Each object has `type`, `name`,
 `app`, `ns` (the namespace it lives in: its owner for a private object,
 `nobody` otherwise), `owner`, `sharing`, `read`, `write`, `movable`,
-`copyable`, `removable`, `can_change_perms` and `local_file` (the path of the local file that
+`copyable`, `copy_reason` (`null`, `alertaction` or `global_tag`: why it cannot be
+copied), `cloneable`, `removable`, `can_change_perms` and `local_file` (the path of the local file that
 holds a stanza of a locked object, or `null`; only filled in for callers with
 `admin_all_objects`, see [An object that also has local changes](#an-object-that-also-has-local-changes)). With `type`, `ns`, `app` and `name`, it
 returns that one object with its `settings` (all, as splunkd reports them) and,
@@ -990,7 +1121,7 @@ combined with `move_to` or `delete`. `clone_as` (a new name) creates a second
 object of that name in the same app and namespace, with the original's settings,
 owner, sharing and roles. It stands alone in its entry (no `move_to`, `copy_to`,
 `acl`, `settings` or `delete`), must differ from `name` and have no leading or
-trailing spaces, and is refused for the types that cannot be copied. An object
+trailing spaces, and is refused for the types that cannot be cloned (see [Cloning an object](#cloning-an-object)). An object
 can have several clone entries. The result's `key` is the new object's key, not
 the original's. Clones run before the other changes in the request, and one
 whose name already exists is reported as an error and not overwritten. `settings` is a list (at most 200) of
@@ -1071,9 +1202,11 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
 - Objects in an app's `default/` folder cannot be moved or deleted (see
   [Objects in an app's default folder](#objects-in-an-apps-default-folder));
   copy them instead.
-- Props-based objects (field extractions, aliases, calculated fields,
-  automatic lookups, source type renaming), tags, lookup table files and
-  navigation menus cannot be copied or cloned.
+- Alert actions, and tags shared with all apps, cannot be copied (see
+  [Copying objects](#copying-objects)). Tags, props-based objects, navigation
+  menus, lookup table files and alert actions cannot be cloned in their own app.
+- Copying props-based objects, tags, navigation menus and lookup table files was
+  tried on Splunk Enterprise 10.6.1 only, not on 9.3 or Splunk Cloud Platform.
 - A local setting cannot be deleted (see
   [Why local settings cannot be deleted](#why-local-settings-cannot-be-deleted)),
   and dashboards, navigation menus, prebuilt panels and lookup table files
@@ -1086,8 +1219,8 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   not been tried on Splunk Cloud Platform, nor on 9.3.
 - The configuration precedence tab shows Splunk's global order. It does not
   model the per-app order used at search time, or settings in `etc/users`.
-- A clone is partial: props-based objects, tags, lookup table files and
-  navigation menus are left out (see
+- A clone of an app is partial: alert actions, tags shared with all apps and the
+  source's `default` navigation menu are left out (see
   [Creating and cloning apps](#creating-and-cloning-apps)). Apps cannot be
   deleted here: splunkd needs a restart to finish a delete, and this page
   never restarts Splunk.
@@ -1106,6 +1239,10 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   20,000-file limits are covered by unit tests, and no real app was large
   enough to reach them. Whether Splunk's AppInspect API accepts an app that
   reads other apps' files has not been confirmed.
+- Exporting knowledge objects was tried on Splunk Enterprise 10.6.1 only, not on 9.3 or
+  Splunk Cloud Platform. Source type renamings and prebuilt panels were not on the test instance, so
+  they are covered by unit tests only, and the 2,000-object and 64 MB limits likewise. It reads
+  the files as saved: staged changes, alert action scripts and KV store data are not included.
 - JSON export and import are not in this version yet.
 
 ## Compatibility

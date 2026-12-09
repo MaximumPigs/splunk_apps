@@ -91,7 +91,8 @@ def test_the_package_is_named_for_the_version_splunkd_reports(splunk):
 
 def test_an_app_that_is_not_listed_or_a_bad_request_is_refused(splunk):
     for params, status in (({"export": "easyadmin_no_such_app"}, 404), ({"export": ".."}, 400),
-                           ({"export": "a/b"}, 400), ({"export": APP, "merge": "2"}, 400)):
+                           ({"export": "a/b"}, 400), ({"export": APP, "merge": "2"}, 400),
+                           ({"export": APP, "contents": "x"}, 400), ({"export": APP, "format": "zip"}, 400)):
         with pytest.raises(SplunkError) as caught:
             splunk.request("GET", ENDPOINT, params)
         assert caught.value.status == status, params
@@ -119,6 +120,48 @@ def test_the_search_app_exports_or_is_refused_cleanly_by_size(splunk):
     files = files_of(body)
     assert "search/default/app.conf" in files
     print("search export: %d files, %d bytes, %.1fs" % (body["files"], body["bytes"], time.time() - started))
+
+
+CONFIG_FOLDERS = ("default", "local", "metadata", "lookups")
+
+
+def test_config_only_export_holds_only_configuration_folders(splunk):
+    """The search app has lookups/ (CSV and .kmz): they come along, bin/ and appserver/ do not."""
+    params = {"export": "search", "merge": "0"}
+    try:
+        full = files_of(splunk.request("GET", ENDPOINT, dict(params, contents="all"), timeout=300))
+    except SplunkError as error:
+        assert error.status == 413
+        full = None
+    body = splunk.request("GET", ENDPOINT, dict(params, contents="config"), timeout=300)
+    assert body["contents"] == "config" and body["format"] == "spl"
+    config = files_of(body)
+    assert "search/lookups/geo_attr_us_states.csv" in config and "search/default/app.conf" in config
+    assert not [n for n in config if n.split("/")[1] not in CONFIG_FOLDERS]
+    assert not [n for n in config if n.startswith(("search/appserver/", "search/bin/"))]
+    if full is not None:
+        assert set(config) == {n for n in full if n.split("/")[1] in CONFIG_FOLDERS}
+        assert any(n.startswith("search/appserver/") for n in full), "precondition: the full export has appserver/"
+
+
+def test_config_only_export_of_easyadmin_has_no_scripts(splunk):
+    body = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "contents": "config"})
+    assert body["contents"] == "config"
+    files = files_of(body)
+    assert "easyadmin/default/app.conf" in files and "easyadmin/metadata/default.meta" in files
+    for gone in ("bin/", "appserver/", "README.md", "app.manifest"):
+        assert not [n for n in files if n.startswith("easyadmin/" + gone)], gone
+    assert not [n for n in files if n.startswith("easyadmin/local/")]
+
+
+def test_tgz_format_is_the_same_package_named_tgz(splunk):
+    version = splunk.request("GET", "/services/apps/local/easyadmin")["entry"][0]["content"]["version"]
+    tgz = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "format": "tgz"})
+    spl = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "format": "spl"})
+    assert tgz["filename"] == "easyadmin-%s.tgz" % version and tgz["format"] == "tgz"
+    assert spl["filename"] == "easyadmin-%s.spl" % version
+    assert tgz["data"] == spl["data"]
+    assert "easyadmin/default/app.conf" in files_of(tgz)
 
 
 INSTALL_STATE_KEYS = ("is_configured", "state", "install_source_checksum", "install_source_local_checksum")

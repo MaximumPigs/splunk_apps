@@ -572,10 +572,7 @@ def test_copy_and_a_permission_change_on_the_original():
 @pytest.mark.parametrize("raw, message", [
     ([change("macro", "m", "search", copy_to="other", move_to="myapp")], "either moved or copied"),
     ([change("macro", "m", "search", copy_to="other", delete=True)], "cannot also be moved, copied"),
-    ([change("lookupfile", "a.csv", "search", copy_to="other")], "cannot be copied"),
-    ([change("nav", "default", "search", copy_to="other")], "cannot be copied"),
-    ([change("extraction", "st : EXTRACT-x", "search", copy_to="other")], "cannot be copied"),
-    ([change("tag", "eventtype=web", "search", copy_to="other")], "cannot be copied"),
+    ([change("alertaction", "email", "search", copy_to="other")], "cannot be copied"),
     ([change("macro", "m", "search", copy_to="search")], 'already in "search"'),
     ([change("macro", "m", "search", copy_to="system")], "not an app that objects can be copied to"),
 ])
@@ -585,12 +582,21 @@ def test_copy_requests_are_validated(raw, message):
     assert message in str(caught.value)
 
 
+@pytest.mark.parametrize("type_id, name", [
+    ("lookupfile", "a.csv"), ("nav", "default"), ("extraction", "st : EXTRACT-x"), ("tag", "eventtype=web"),
+    ("fieldalias", "st : FIELDALIAS-x"), ("calcfield", "st : EVAL-x"), ("autolookup", "st : LOOKUP-x"),
+    ("sourcetyperename", "st")])
+def test_every_type_but_alert_actions_is_accepted_for_copying(type_id, name):
+    changes = apps.parse_changes([change(type_id, name, "search", copy_to="other")])
+    assert changes[0]["copy_to"] == "other"
+
+
 def test_model_says_which_objects_can_be_copied():
     gateway = FakeGateway([("macro", entry("macro", "m1", "search")),
                            ("lookupfile", entry("lookupfile", "a.csv", "search"))])
     by_type = {o["type"]: o for o in apps.read_model(gateway)["objects"]}
     assert by_type["macro"]["copyable"] is True
-    assert by_type["lookupfile"]["copyable"] is False
+    assert by_type["lookupfile"]["copyable"] is True
 
 
 class VisibleGateway(FakeGateway):
@@ -1051,7 +1057,7 @@ def test_model_says_whether_the_caller_can_export_apps():
 
 def test_a_get_with_export_returns_the_package_and_not_the_model():
     class ExportGateway(FakeGateway):
-        def read_app_files(self, app):
+        def read_app_files(self, app, folders=None):
             self.calls.append(("read_app_files", app))
             return [("default/app.conf", b"[launcher]\nversion = 2.0\n", 0o644)]
 
@@ -1059,6 +1065,20 @@ def test_a_get_with_export_returns_the_package_and_not_the_model():
     status, body = apps.handle_request("GET", None, {"export": "myapp", "merge": "0"}, gateway, user="alice")
     assert status == 200 and body["filename"] == "myapp-2.0.spl" and "apps" not in body
     assert ("read_app_files", "myapp") in gateway.calls
+
+
+def test_a_get_with_contents_and_format_names_the_package_tgz():
+    # New in item 148: before it, the name stayed .spl whatever the query said.
+    class ExportGateway(FakeGateway):
+        def read_app_files(self, app, folders=None):
+            self.calls.append(("read_app_files", app, folders))
+            return [("default/app.conf", b"[launcher]\nversion = 2.0\n", 0o644)]
+
+    gateway = ExportGateway(capabilities=("admin_all_objects",))
+    query = {"export": "myapp", "contents": "config", "format": "tgz"}
+    status, body = apps.handle_request("GET", None, query, gateway, user="alice")
+    assert status == 200 and body["filename"] == "myapp-2.0.tgz" and body["contents"] == "config"
+    assert ("read_app_files", "myapp", ("default", "local", "metadata", "lookups")) in gateway.calls
 
 
 def test_export_errors_come_back_as_their_status():
@@ -1398,3 +1418,230 @@ def test_post_passes_app_acls_through_handle_request():
     assert status == 200 and result["applied"] == 2 and len(result["app_acls"]) == 1
     status, result = apps.handle_request("POST", json.dumps({"app_acls": [app_acl("system")]}), {}, gateway)
     assert status == 400
+
+
+# ------------------------------------------------- copying every type (#147)
+# The entries below have the shapes splunkd reported on 10.6.1.
+
+EXTRACTION = {"attribute": "EXTRACT-cls", "type": "Inline", "stanza": "st", "value": "(?<f>\\d+)",
+              "eai:appName": "search"}
+ALIAS = {"attribute": "FIELDALIAS-cls", "stanza": "st", "overwrite": True,
+         "alias.0.pa": "pb", "alias.1.pc": "pd"}
+CALC = {"attribute": "EVAL-cls", "field.name": "cls", "stanza": "st", "value": "a + b"}
+AUTOLOOKUP = {"attribute": "LOOKUP-cls", "stanza": "st", "transform": "tr", "overwrite": False,
+              "lookup.field.input.pin": "pin2", "lookup.field.output.0.pout": "pout2"}
+
+
+def test_extraction_is_posted_with_its_create_fields_not_the_listings():
+    args = apps.props_copy_args("extraction", {"name": "st : EXTRACT-cls", "content": EXTRACTION})
+    assert args == {"name": "cls", "type": "EXTRACT", "stanza": "st", "value": "(?<f>\\d+)"}
+
+
+def test_a_report_extraction_keeps_its_kind():
+    content = dict(EXTRACTION, attribute="REPORT-cls", type="Uses transform", value="tr1,tr2")
+    args = apps.props_copy_args("extraction", {"name": "st : REPORT-cls", "content": content})
+    assert args["type"] == "REPORT" and args["name"] == "cls"
+
+
+def test_safe_encoding_is_kept_when_reported():
+    content = dict(EXTRACTION, safe_encoding=True)
+    assert apps.props_copy_args("extraction", {"content": content})["safe_encoding"] == "1"
+
+
+def test_alias_indexes_are_removed_and_overwrite_is_text():
+    args = apps.props_copy_args("fieldalias", {"content": ALIAS})
+    assert args == {"name": "cls", "stanza": "st", "overwrite": "1", "alias.pa": "pb", "alias.pc": "pd"}
+
+
+def test_calculated_field_uses_its_field_name():
+    assert apps.props_copy_args("calcfield", {"content": CALC}) == {"name": "cls", "stanza": "st", "value": "a + b"}
+
+
+def test_automatic_lookup_drops_the_output_index_only():
+    args = apps.props_copy_args("autolookup", {"content": AUTOLOOKUP})
+    assert args == {"name": "cls", "stanza": "st", "transform": "tr", "overwrite": "0",
+                    "lookup.field.input.pin": "pin2", "lookup.field.output.pout": "pout2"}
+
+
+def test_a_stanza_with_colons_and_spaces_is_taken_from_content_not_the_name():
+    content = dict(CALC, stanza="host::a b : c")
+    args = apps.props_copy_args("calcfield", {"name": "host::a b : c : EVAL-cls", "content": content})
+    assert args["stanza"] == "host::a b : c" and args["name"] == "cls"
+
+
+@pytest.mark.parametrize("type_id, content, part", [
+    ("extraction", {"stanza": "st", "value": "x"}, "attribute"),
+    ("extraction", {"attribute": "OTHER-x", "stanza": "st", "value": "x"}, "name"),
+    ("extraction", {"attribute": "EXTRACT-x", "value": "x"}, "stanza"),
+    ("fieldalias", {"attribute": "FIELDALIAS-x", "stanza": "st"}, "aliases"),
+    ("calcfield", {"attribute": "EVAL-x", "stanza": "st"}, "value"),
+    ("autolookup", {"attribute": "LOOKUP-x", "stanza": "st"}, "transform"),
+    ("sourcetyperename", {"value": "v"}, "stanza"),
+])
+def test_a_missing_part_is_refused_rather_than_guessed(type_id, content, part):
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.props_copy_args(type_id, {"name": "n", "content": content})
+    assert part in str(caught.value)
+
+
+def test_source_type_rename_posts_its_stanza_and_value():
+    args = apps.props_copy_args("sourcetyperename", {"content": {"stanza": "old_st", "value": "new_st"}})
+    assert args == {"name": "old_st", "value": "new_st"}
+
+
+def test_tag_posts_one_argument_per_enabled_tag():
+    args = apps.tag_copy_args({"name": "host=web1", "content": {"tags": ["a", "b"]}})
+    assert args == {"name": "host=web1", "tag.0": "a", "tag.1": "b"}
+    assert apps.tag_copy_args({"name": "host=web1", "content": {"tags": "solo"}})["tag.0"] == "solo"
+
+
+def test_a_tag_with_no_enabled_tag_is_refused():
+    with pytest.raises(apps.EasyAdminError):
+        apps.tag_copy_args({"name": "host=web1", "content": {"tags": []}})
+
+
+@pytest.mark.parametrize("type_id, sharing, copyable, reason", [
+    ("tag", "app", True, None), ("tag", "user", True, None), ("tag", "global", False, "global_tag"),
+    ("alertaction", "app", False, "alertaction"), ("nav", "app", True, None),
+    ("lookupfile", "global", True, None), ("extraction", "global", True, None)])
+def test_copyable_is_decided_per_object(type_id, sharing, copyable, reason):
+    obj = apps.build_object(type_id, entry(type_id, "x", "search", sharing=sharing))
+    assert (obj["copyable"], obj["copy_reason"]) == (copyable, reason)
+
+
+def test_only_some_types_can_be_cloned():
+    cloneable = {t for t in apps.TYPES if apps.build_object(t, entry(t, "x", "search"))["cloneable"]}
+    assert cloneable == {"savedsearch", "view", "panel", "macro", "eventtype", "transform", "lookupdef",
+                         "workflow", "timerange", "datamodel", "collection"}
+
+
+class CopyGateway(FakeGateway):
+    """Adds what the copy of the new types needs: reported content, and a lookup file route."""
+
+    def create_object(self, collection, args):
+        super(CopyGateway, self).create_object(collection, args)
+        self.created = (collection, dict(args))
+
+    def copy_lookup_file(self, source_path, ns, target, name):
+        self.calls.append(("copy_lookup_file", source_path, ns, target, name))
+        self.objects[apps.object_path("lookupfile", ns, target, name)] = (
+            "lookupfile", entry("lookupfile", name, target, ns=ns))
+
+
+def test_a_props_copy_posts_the_derived_arguments_and_sets_the_acl():
+    source = entry("extraction", "st : EXTRACT-cls", "search", sharing="global", content=dict(EXTRACTION))
+    gateway = CopyGateway([("extraction", source)])
+    result = apps.submit_changes(gateway, [change("extraction", "st : EXTRACT-cls", "search", copy_to="myapp")])
+    assert result["applied"] == 1, result
+    assert gateway.created == ("/servicesNS/nobody/myapp/data/props/extractions",
+                               {"name": "cls", "type": "EXTRACT", "stanza": "st", "value": "(?<f>\\d+)"})
+    assert [c for c in gateway.calls if c[0] == "acl"][0][2]["sharing"] == "global"
+
+
+def test_a_props_copy_with_a_missing_part_posts_nothing():
+    source = entry("extraction", "st : EXTRACT-cls", "search", content={"stanza": "st"})
+    gateway = CopyGateway([("extraction", source)])
+    outcome = apps.submit_changes(gateway, [change("extraction", "st : EXTRACT-cls", "search",
+                                                   copy_to="myapp")])["results"][0]
+    assert outcome["status"] == "error" and "could not be copied" in outcome["message"]
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_a_nav_is_copied_with_its_source_and_a_default_menu_is_refused_when_the_target_has_one():
+    nav = entry("nav", "mynav", "search", content={"eai:data": "<nav/>"},
+                fields={"required": ["eai:data"], "optional": [], "wildcard": []})
+    clash = entry("nav", "default", "search", content={"eai:data": "<nav a/>"},
+                  fields={"required": ["eai:data"], "optional": [], "wildcard": []})
+    theirs = entry("nav", "default", "myapp", content={"eai:data": "<nav b/>"})
+    gateway = CopyGateway([("nav", nav), ("nav", clash), ("nav", theirs)])
+    result = apps.submit_changes(gateway, [change("nav", "mynav", "search", copy_to="myapp"),
+                                           change("nav", "default", "search", copy_to="myapp")])
+    by_name = {r["key"].rsplit(u"\u0000", 1)[-1]: r for r in result["results"]}
+    assert by_name["mynav"]["status"] == "applied"
+    assert gateway.objects["/servicesNS/nobody/myapp/data/ui/nav/default"][1]["content"]["eai:data"] == "<nav b/>"
+    assert by_name["default"]["status"] == "error" and "already exists" in by_name["default"]["message"]
+    assert [c[2] for c in gateway.calls if c[0] == "create"] == [{"name": "mynav", "eai:data": "<nav/>"}]
+
+
+class TagGateway(VisibleGateway):
+    pass
+
+
+def test_a_tag_visible_from_the_target_is_refused_before_anything_is_written():
+    source = entry("tag", "host=web1", "search", sharing="global", content={"tags": ["a"]})
+    gateway = TagGateway([("tag", source)])
+    outcome = apps.submit_changes(gateway, [change("tag", "host=web1", "search", copy_to="myapp")])["results"][0]
+    assert outcome["status"] == "error" and "shared with all apps" in outcome["message"]
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_a_tag_visible_from_the_target_through_another_app_is_refused_with_that_app_named():
+    source = entry("tag", "host=web1", "search", content={"tags": ["a"]})
+    other = entry("tag", "host=web1", "other", content={"tags": ["z"]})
+    gateway = TagGateway([("tag", source)])
+    # visible from the target's namespace, but its own app is not the target
+    gateway.objects["/servicesNS/nobody/myapp/saved/fvtags/host%3Dweb1"] = ("tag", other)
+    outcome = apps.submit_changes(gateway, [change("tag", "host=web1", "search", copy_to="myapp")])["results"][0]
+    assert outcome["status"] == "error", outcome
+    assert 'already visible there (from "other")' in outcome["message"]
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_a_tag_shared_with_its_app_is_copied():
+    source = entry("tag", "host=web1", "search", content={"tags": ["a", "b"]})
+    gateway = TagGateway([("tag", source)])
+    result = apps.submit_changes(gateway, [change("tag", "host=web1", "search", copy_to="myapp")])
+    assert result["applied"] == 1, result
+    assert [c[2] for c in gateway.calls if c[0] == "create"] == [{"name": "host=web1", "tag.0": "a", "tag.1": "b"}]
+
+
+def test_a_lookup_file_copy_uses_the_path_splunkd_reported():
+    source = entry("lookupfile", "a.csv", "search", content={"eai:data": "/opt/splunk/etc/apps/search/lookups/a.csv"})
+    gateway = CopyGateway([("lookupfile", source)])
+    result = apps.submit_changes(gateway, [change("lookupfile", "a.csv", "search", copy_to="myapp")])
+    assert result["applied"] == 1, result
+    assert ("copy_lookup_file", "/opt/splunk/etc/apps/search/lookups/a.csv", "nobody", "myapp", "a.csv") in gateway.calls
+    assert not [c for c in gateway.calls if c[0] == "create"]
+
+
+def test_an_alert_action_is_still_refused():
+    with pytest.raises(apps.EasyAdminError):
+        apps.parse_changes([change("alertaction", "email", "search", copy_to="other")])
+
+
+def test_a_move_refused_for_a_global_tag_does_not_offer_a_copy():
+    source = entry("tag", "host=web1", "search", sharing="global", local=False, content={"tags": ["a"]})
+    gateway = CopyGateway([("tag", source)])
+    outcome = apps.submit_changes(gateway, [change("tag", "host=web1", "search", move_to="myapp")])["results"][0]
+    assert outcome["status"] == "error" and outcome["copy_instead"] is False
+    assert "Copy it instead" not in outcome["message"]
+
+
+@pytest.mark.parametrize("path", [
+    "/opt/splunk/etc/apps/search/lookups/a.csv",
+    "/opt/splunk/etc/users/admin/search/lookups/a.csv"])
+def test_lookup_sources_in_an_app_or_user_folder_are_accepted(path):
+    assert apps.lookup_source_ok(path, "/opt/splunk") is True
+
+
+@pytest.mark.parametrize("path", [
+    "", "a.csv", "/opt/splunk/etc/apps/search/lookups/../../../passwd",
+    "/opt/splunk/etc/system/lookups/a.csv", "/opt/splunk/etc/apps/search/local/a.csv",
+    "/opt/splunk/etc/apps/search/lookups/sub/a.csv", "/opt/splunk/etc/passwd", "/etc/passwd",
+    "/opt/splunk/etc/apps//lookups/a.csv", "/opt/splunk/var/run/splunk/lookup_tmp/a.csv",
+    "/opt/splunk/etc/apps/search/lookups/a.csv\x00.png", "/opt/splunk2/etc/apps/search/lookups/a.csv"])
+def test_lookup_sources_anywhere_else_are_refused(path):
+    assert apps.lookup_source_ok(path, "/opt/splunk") is False
+
+
+def test_automatic_lookup_shapes_seen_live_with_no_output_and_with_several():
+    # Read back from 10.6.1: an input-only lookup has no output keys, and outputs are indexed in order.
+    only_input = {"attribute": "LOOKUP-a", "stanza": "st", "transform": "tr", "overwrite": False,
+                  "lookup.field.input.a": "b"}
+    assert apps.props_copy_args("autolookup", {"content": only_input}) == {
+        "name": "a", "stanza": "st", "transform": "tr", "overwrite": "0", "lookup.field.input.a": "b"}
+    several = {"attribute": "LOOKUP-a", "stanza": "st", "transform": "tr", "overwrite": True,
+               "lookup.field.input.a": "b", "lookup.field.output.1.o2": "p2", "lookup.field.output.0.o": "p"}
+    assert apps.props_copy_args("autolookup", {"content": several}) == {
+        "name": "a", "stanza": "st", "transform": "tr", "overwrite": "1", "lookup.field.input.a": "b",
+        "lookup.field.output.o": "p", "lookup.field.output.o2": "p2"}

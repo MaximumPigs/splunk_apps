@@ -407,7 +407,20 @@ require([
 
     function cloneBlocked(obj) {
         var pending = state.pending[obj.key];
-        return !obj.copyable || !!(pending && pending.del);
+        return !obj.cloneable || !!(pending && pending.del);
+    }
+
+    // Why an object cannot be copied, in words for the panel (model: copy_reason).
+    function copyReason(obj) {
+        if (obj.copy_reason === 'alertaction') {
+            return 'An alert action cannot be copied: its script cannot be copied with it, and Splunk merges ' +
+                'alert actions by name across apps. Move it instead.';
+        }
+        if (obj.copy_reason === 'global_tag') {
+            return 'A tag shared with all apps cannot be copied: Splunk would not write the copy. Share it ' +
+                'with its app only first, or move it.';
+        }
+        return 'Objects of this type cannot be copied.';
     }
 
     // Stage a clone of ``obj``; false (and a message) when it is refused.
@@ -487,8 +500,8 @@ require([
         if (refused) {
             var them = refused === 1 ? 'it was left as it is.' : 'they were left as they are.';
             lines.push(mode === 'move' ? lockedText(refused, 'moved') : mode === 'copy' ?
-                plural(refused, 'object') + (refused === 1 ? ' is' : ' are') + ' of a type that cannot be copied ' +
-                '(props-based objects, tags, lookup table files and navigation menus), so ' + them :
+                plural(refused, 'object') + (refused === 1 ? ' is' : ' are') + ' of a kind that cannot be copied ' +
+                '(alert actions, and tags shared with all apps), so ' + them :
                 plural(refused, 'object') + ' cannot be moved (a default folder, or your account\'s permissions), ' +
                 'and ' + (refused === 1 ? 'its' : 'their') + ' type cannot be copied, so ' + them);
         }
@@ -615,6 +628,7 @@ require([
         var copy = [];
         var left = newMap();
         var skipped = 0;
+        var navDefault = false;
         $.each(state.data.objects, function (i, obj) {
             if (obj.app !== source) { return; }
             if (!obj.copyable) {
@@ -622,11 +636,14 @@ require([
                 left[label] = (left[label] || 0) + 1;
                 return;
             }
+            // A new app is made from a template that already has this menu, and a
+            // copy never overwrites: leave the source's out and say so.
+            if (obj.type === 'nav' && obj.name === 'default') { navDefault = true; return; }
             var before = state.pending[obj.key];
             if (before && (before.moveTo || before.copyTo || before.del)) { skipped += 1; return; }
             copy.push(obj);
         });
-        return { copy: copy, left: left, skipped: skipped };
+        return { copy: copy, left: left, skipped: skipped, navDefault: navDefault };
     }
 
     function stageNewApp(draft, cloneOf) {
@@ -656,7 +673,10 @@ require([
             if (leftTypes.length) {
                 lines.push('Left out, because splunkd cannot copy them: ' + $.map(leftTypes.sort(), function (label) {
                     return plural(plan.left[label], label.toLowerCase());
-                }).join(', ') + '. The new app gets the template\'s own navigation menu.');
+                }).join(', ') + '.');
+            }
+            if (plan.navDefault) {
+                lines.push('The new app keeps the template\'s own navigation menu "default"; the source\'s was not copied.');
             }
             if (plan.skipped) {
                 lines.push(plural(plan.skipped, 'object') + (plan.skipped === 1 ? ' was' : ' were') +
@@ -1772,6 +1792,15 @@ require([
         });
         $bar.append(el('button', 'btn', 'Edit permissions').attr({ type: 'button', 'data-fid': 'bulk-acl' })
             .on('click', function () { openPanel({ mode: 'bulk' }); }));
+        // Reads files, which needs admin_all_objects (the same gate as the app export).
+        if (state.data.can_export) {
+            $bar.append(el('button', 'btn', 'Export...').attr({ type: 'button', 'data-fid': 'export-selected' })
+                .on('click', function () {
+                    if (!leavePanel()) { return; }
+                    openPanel({ mode: 'objexport', layers: 'local', files: 'bundle', permissions: false,
+                        working: false, status: null, warning: null, errors: null });
+                }));
+        }
         $bar.append(el('button', 'btn', 'Delete').attr({ type: 'button', 'data-fid': 'delete-selected' }).on('click', function () {
             var staged = 0;
             var locked = 0;
@@ -2077,7 +2106,7 @@ require([
                 $titleRow.append(el('button', 'btn ea-export', 'Export...').prop('disabled', state.busy).attr({
                     type: 'button', 'data-app': app.name, 'data-fid': 'export:' + app.name,
                     'aria-label': 'Export app ' + app.label + ' (' + app.name + ')',
-                    title: 'Download this app as a .spl package'
+                    title: 'Download this app as a package'
                 }));
             }
             // Only where splunkd says the account may change this app's permissions.
@@ -2337,12 +2366,16 @@ require([
         });
         var $copyField = el('div', 'ea-field').append(el('label', null, 'Copy to app').attr('for', 'ea-copy'), $copy);
         if (!obj.copyable) {
-            $copyField.append(el('div', 'ea-muted', 'Objects of this type cannot be copied: props-based ' +
-                'objects and tags are merged across apps by splunkd, lookup table files need an upload, and a ' +
-                'navigation menu belongs to its app.'));
+            $copyField.append(el('div', 'ea-muted', copyReason(obj)));
         } else {
             $copyField.append(el('div', 'ea-muted', 'Creates a second object with the same name, settings and ' +
                 'permissions in that app. The original stays where it is.'));
+            if (obj.type === 'nav') {
+                $copyField.append(el('div', 'ea-muted', 'Refused if that app already has a menu of this name; ' +
+                    'most apps have one called "default".'));
+            } else if (obj.type === 'tag') {
+                $copyField.append(el('div', 'ea-muted', 'Only enabled tags are copied.'));
+            }
         }
         $panel.append($copyField);
 
@@ -2356,9 +2389,10 @@ require([
             });
         var $cloneField = el('div', 'ea-field').append(el('label', null, 'Clone').attr('for', 'ea-clone-here'),
             $cloneButton);
-        if (!obj.copyable) {
-            $cloneField.append(el('div', 'ea-muted', 'Objects of this type cannot be cloned, for the reasons ' +
-                'they cannot be copied.'));
+        if (!obj.cloneable) {
+            $cloneField.append(el('div', 'ea-muted', obj.copyable ?
+                'Objects of this type cannot be cloned in their own app; copy them to another app instead.' :
+                'Objects of this kind cannot be cloned or copied.'));
         } else if (pending && pending.del) {
             $cloneField.append(el('div', 'ea-muted', 'This object is staged for deletion.'));
         } else {
@@ -3042,11 +3076,11 @@ require([
 
     // Hands the package to the browser as a download: the endpoint returns it
     // as base64 inside JSON, as a persistent handler's payload is a string.
-    function saveBase64(filename, data) {
+    function saveBase64(filename, data, mime) {
         var binary = window.atob(data);
         var bytes = new Uint8Array(binary.length);
         for (var i = 0; i < binary.length; i += 1) { bytes[i] = binary.charCodeAt(i); }
-        var url = window.URL.createObjectURL(new window.Blob([bytes], { type: 'application/gzip' }));
+        var url = window.URL.createObjectURL(new window.Blob([bytes], { type: mime || 'application/gzip' }));
         var link = document.createElement('a');
         link.href = url;
         link.download = filename;
@@ -3061,7 +3095,8 @@ require([
         panel.status = null;
         renderPanel();
         $.ajax({ url: ENDPOINT, type: 'GET', dataType: 'json', cache: false,
-            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0' } })
+            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0',
+                contents: panel.contents, format: panel.format } })
             .done(function (body) {
                 try {
                     saveBase64(body.filename, body.data);
@@ -3071,6 +3106,9 @@ require([
                 }
                 var text = 'Downloaded ' + body.filename + ' (' + plural(body.files, 'file') + ', ' +
                     formatBytes(body.bytes) + ').';
+                if (body.contents === 'config') {
+                    text += ' Configuration only: the default, local, metadata and lookups folders.';
+                }
                 var left = leftOutText(body.excluded || []);
                 if (left) { text += ' Left out: ' + left + '.'; }
                 panel.status = { ok: true, text: text };
@@ -3085,13 +3123,28 @@ require([
             });
     }
 
-    // The export form: what to do with the app's local settings, then Download.
+    // One group of radio buttons of the export form: [value, fid suffix, label] options.
+    function exportChoice(panel, legend, name, key, options) {
+        var $set = el('fieldset', 'ea-export-choice');
+        $set.append(el('legend', null, legend));
+        $.each(options, function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: name, 'data-fid': 'export-' + option[1] })
+                .prop({ checked: panel[key] === option[0], disabled: !!panel.working })
+                .on('change', function () { panel[key] = option[0]; }));
+            $label.append(document.createTextNode(' ' + option[2]));
+            $set.append($label);
+        });
+        return $set;
+    }
+
+    // The export form: local settings, contents and format, then Download.
     function renderExportPanel($panel) {
         var panel = state.panel;
         var app = state.apps[panel.app];
         $panel.append(el('h2', 'ea-panel-title', 'Export ' + (app ? app.label : panel.app))
             .attr({ tabindex: '-1', id: 'ea-panel-title' }));
-        $panel.append(el('p', 'ea-muted', 'Downloads the app\'s files as one .spl package, to install as an app ' +
+        $panel.append(el('p', 'ea-muted', 'Downloads the app\'s files as one package (.spl or .tgz), to install as an app ' +
             'elsewhere. To move knowledge objects into an existing app, stage a copy instead.'));
         var $set = el('fieldset', 'ea-export-choice');
         $set.append(el('legend', null, 'Local settings'));
@@ -3105,6 +3158,11 @@ require([
             $set.append($label);
         });
         $panel.append($set);
+        $panel.append(exportChoice(panel, 'Contents', 'ea-export-contents', 'contents', [
+            ['all', 'all', 'Everything (the app folder)'],
+            ['config', 'config', 'Configuration only (default, local, metadata and lookups; no scripts or other files)']]));
+        $panel.append(exportChoice(panel, 'Format', 'ea-export-format', 'format', [
+            ['spl', 'spl', '.spl'], ['tgz', 'tgz', '.tgz (the same package, named .tgz)']]));
         $panel.append(el('p', 'ea-muted', 'Stored passwords (passwords.conf), compiled Python and symbolic links ' +
             'are left out. Private objects belong to a user, not the app, so they are never included.'));
         if (panel.status) {
@@ -3117,6 +3175,133 @@ require([
             .on('click', function () { downloadExport(panel); }));
         $actions.append(el('button', 'btn', 'Cancel').attr({ type: 'button', 'data-fid': 'export-cancel' })
             .on('click', closePanel));
+        $panel.append($actions);
+    }
+
+    // The selected objects as the export asks for them: only what the page still lists.
+    function exportRefs() {
+        var refs = [];
+        $.each(keys(state.selected), function (i, objKey) {
+            var obj = state.byKey[objKey];
+            if (obj) { refs.push({ type: obj.type, ns: obj.ns, app: obj.app, name: obj.name }); }
+        });
+        return refs;
+    }
+
+    function objectText(item) {
+        return (state.typeLabels[item.type] || item.type) + ' ' + quoted(item.name) + ' (' + item.app + ')';
+    }
+
+    function downloadObjectsExport(panel) {
+        var refs = exportRefs();
+        panel.working = true;
+        panel.status = panel.warning = panel.errors = null;
+        renderPanel();
+        $.ajax({
+            url: ENDPOINT + '?output_mode=json',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify({ export_objects: refs, mode: panel.layers, files: panel.files,
+                permissions: panel.permissions }),
+            dataType: 'json',
+            headers: {
+                'X-Splunk-Form-Key': splunkUtil.getFormKey(),
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        }).done(function (body) {
+            try {
+                saveBase64(body.filename, body.data, 'application/zip');
+            } catch (e) {
+                panel.status = { ok: false, text: 'The files arrived but the browser could not save them.' };
+                return;
+            }
+            panel.status = { ok: true, text: 'Downloaded ' + body.filename + ' (' + plural(body.objects, 'object') +
+                ', ' + plural(body.files, 'file') + ', ' + formatBytes(body.bytes) + ').' };
+            if (body.from_default && body.from_default.length) {
+                panel.warning = 'No local settings were found for ' + plural(body.from_default.length, 'object') +
+                    ', so their default settings were exported: ' +
+                    $.map(body.from_default, objectText).join(', ') + '.';
+            }
+            if (body.not_exported && body.not_exported.length) {
+                panel.errors = $.map(body.not_exported, function (item) {
+                    return objectText(item) + ' was not exported: ' + item.reason;
+                });
+            }
+        }).fail(function (xhr) {
+            panel.status = { ok: false, text: errorText(xhr) };
+        }).always(function () {
+            panel.working = false;
+            if (state.panel === panel) {
+                renderPanel();
+                focusFid('objexport-download');
+            } else if (panel.warning || panel.errors) {
+                // The panel was closed while it prepared: the download still happened, so say what it left out.
+                state.message = { kind: 'info', lines: [panel.warning].concat(panel.errors || []).filter(Boolean) };
+                render();
+            }
+        });
+    }
+
+    // One group of radio buttons: [value, fid suffix, label] options, kept in panel[key].
+    function objectsExportChoice(panel, legend, name, key, options) {
+        var $set = el('fieldset', 'ea-export-choice');
+        $set.append(el('legend', null, legend));
+        $.each(options, function (i, option) {
+            var $label = el('label', 'ea-check');
+            $label.append(el('input').attr({ type: 'radio', name: name, 'data-fid': 'objexport-' + option[1] })
+                .prop({ checked: panel[key] === option[0], disabled: !!panel.working })
+                .on('change', function () { panel[key] = option[0]; }));
+            $label.append(document.createTextNode(' ' + option[2]));
+            $set.append($label);
+        });
+        return $set;
+    }
+
+    // Export the ticked objects as .conf files in a .zip laid out like an app folder.
+    function renderObjectsExportPanel($panel) {
+        var panel = state.panel;
+        var count = exportRefs().length;
+        $panel.append(el('h2', 'ea-panel-title', 'Export ' + plural(count, 'selected object'))
+            .attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-muted', 'Downloads one .zip with a folder per app, laid out as Splunk lays out an app ' +
+            '(for example search/local/savedsearches.conf), to unpack into an app.'));
+        $panel.append(objectsExportChoice(panel, 'Settings', 'ea-objexport-layers', 'layers', [
+            ['local', 'local', 'Local only (what was changed on this instance; an object with no local settings ' +
+                'is exported from default, with a warning)'],
+            ['merged', 'merged', 'Merged with default (the object\'s own default settings with local on top, ' +
+                'written under default)']]));
+        $panel.append(objectsExportChoice(panel, 'Files', 'ea-objexport-files', 'files', [
+            ['bundle', 'bundle', 'One .conf file per file (objects from the same file together)'],
+            ['each', 'each', 'One .conf file per object']]));
+        var $perms = el('label', 'ea-check');
+        $perms.append(el('input').attr({ type: 'checkbox', 'data-fid': 'objexport-perms' })
+            .prop({ checked: !!panel.permissions, disabled: !!panel.working })
+            .on('change', function () { panel.permissions = this.checked; }));
+        $perms.append(document.createTextNode(' Include permissions (metadata)'));
+        $panel.append($perms);
+        $panel.append(el('p', 'ea-muted', 'Dashboards, navigation menus and prebuilt panels come as their XML files, ' +
+            'data models with their JSON definition and lookup table files as they are. A field extraction, alias, ' +
+            'calculated field or automatic lookup is its one line of the props.conf stanza. Changes that are staged ' +
+            'and not applied yet are not included. Values are exported as stored, passwords and keys included.'));
+        if (panel.status) {
+            $panel.append(el('div', 'ea-message ' + (panel.status.ok ? 'ea-success' : 'ea-error'), panel.status.text)
+                .attr({ role: panel.status.ok ? 'status' : 'alert', 'data-fid': 'objexport-status' }));
+        }
+        if (panel.warning) {
+            $panel.append(el('div', 'ea-message ea-warning', panel.warning)
+                .attr({ role: 'status', 'data-fid': 'objexport-warning' }));
+        }
+        if (panel.errors) {
+            var $errors = el('div', 'ea-message ea-error').attr({ role: 'alert', 'data-fid': 'objexport-errors' });
+            $.each(panel.errors, function (i, line) { $errors.append(el('div', null, line)); });
+            $panel.append($errors);
+        }
+        var $actions = el('div', 'ea-panel-actions');
+        $actions.append(el('button', 'btn btn-primary', panel.working ? 'Preparing...' : 'Download')
+            .prop('disabled', !!panel.working || !count).attr({ type: 'button', 'data-fid': 'objexport-download' })
+            .on('click', function () { downloadObjectsExport(panel); }));
+        $actions.append(el('button', 'btn', 'Cancel').prop('disabled', !!panel.working)
+            .attr({ type: 'button', 'data-fid': 'objexport-cancel' }).on('click', closePanel));
         $panel.append($actions);
     }
 
@@ -3143,6 +3328,8 @@ require([
             renderNewAppPanel($panel);
         } else if (state.panel.mode === 'export') {
             renderExportPanel($panel);
+        } else if (state.panel.mode === 'objexport') {
+            renderObjectsExportPanel($panel);
         } else if (state.panel.mode === 'appperms') {
             renderAppPermsPanel($panel);
         } else {
@@ -3654,7 +3841,8 @@ require([
 
     $root.on('click', '.ea-export', function () {
         if (!leavePanel()) { return; }
-        openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, working: false, status: null });
+        openPanel({ mode: 'export', app: this.getAttribute('data-app'), merge: true, contents: 'all', format: 'spl',
+            working: false, status: null });
     });
 
     $root.on('change', '.ea-select-app', function () {

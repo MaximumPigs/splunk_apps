@@ -341,12 +341,223 @@ def test_an_object_shipped_in_default_can_be_copied(splunk):
         _delete_quietly(splunk, path)
 
 
-def test_props_objects_and_tags_are_not_offered_for_copying(splunk):
-    # splunkd's REST API merges these across apps, so a copy could not be
-    # written reliably; the endpoint refuses rather than half-copying.
-    document = model(splunk)
-    source = next(o for o in document["objects"] if o["type"] == "extraction")
-    assert source["copyable"] is False
+def _exact(splunk, app, endpoint, name):
+    """The object called ``name`` that lives in ``app`` itself, or None.
+
+    A GET under an app also answers for objects shared from another app, and a
+    DELETE through that path removes the other app's object (observed on
+    10.6.1), so only an answer whose acl.app is ``app`` counts.
+    """
+    try:
+        found = splunk.request("GET", "/servicesNS/nobody/%s/%s/%s" % (app, endpoint, q(name)))["entry"][0]
+    except SplunkError:
+        return None
+    return found if found["acl"]["app"] == app else None
+
+
+def _conf_values(splunk, conf, stanza, attr):
+    """[(app, layer, value)] of one setting, read from the files (not from a REST GET)."""
+    body = splunk.request("GET", "/services/easyadmin/conf", {"conf": conf, "all": "1"})
+    for found in body["stanzas"]:
+        if found["name"] == stanza:
+            for setting in found["settings"]:
+                if setting["name"] == attr:
+                    return [(src["app"], src["layer"], src["value"]) for src in setting["sources"]]
+    return []
+
+
+@pytest.fixture
+def made(splunk):
+    """Objects a test creates, as (app, endpoint, exact name); deleted only from the app they were made in."""
+    items = []
+    yield items
+    for app, endpoint, name in reversed(items):
+        found = _exact(splunk, app, endpoint, name)
+        if found is not None:
+            _delete_quietly(splunk, "/servicesNS/nobody/%s/%s/%s" % (app, endpoint, q(name)))
+
+
+def _make(splunk, made, app, endpoint, args, name):
+    splunk.request("POST", "/servicesNS/nobody/%s/%s" % (app, endpoint), args)
+    made.append((app, endpoint, name))
+
+
+def test_props_objects_are_copied_into_the_targets_own_props_conf(splunk, made):
+    stamp = int(time.time() * 1000)
+    stanza = "easyadmin_live_st_%d" % stamp
+    cls = "easyadmin_live_%d" % stamp
+    lookup = "easyadmin_live_lk_%d" % stamp
+    _make(splunk, made, "search", "data/transforms/lookups",
+          {"name": lookup, "filename": "easyadmin_live_missing.csv"}, lookup)
+    cases = [
+        ("extraction", "data/props/extractions", "%s : EXTRACT-%s" % (stanza, cls), "EXTRACT-" + cls,
+         {"name": cls, "stanza": stanza, "type": "EXTRACT", "value": r"pq=(?<pq>\d+)"}, r"pq=(?<pq>\d+)"),
+        ("fieldalias", "data/props/fieldaliases", "%s : FIELDALIAS-%s" % (stanza, cls), "FIELDALIAS-" + cls,
+         {"name": cls, "stanza": stanza, "alias.pa": "pb", "alias.pc": "pd"}, "pa AS pb pc AS pd"),
+        ("calcfield", "data/props/calcfields", "%s : EVAL-%s" % (stanza, cls), "EVAL-" + cls,
+         {"name": cls, "stanza": stanza, "value": "1+1"}, "1+1"),
+        ("autolookup", "data/props/lookups", "%s : LOOKUP-%s" % (stanza, cls), "LOOKUP-" + cls,
+         {"name": cls, "stanza": stanza, "transform": lookup, "overwrite": "0",
+          "lookup.field.input.pin": "pin2", "lookup.field.output.pout": "pout2"}, None),
+    ]
+    for type_id, endpoint, entry_name, attr, args, _ in cases:
+        _make(splunk, made, "search", endpoint, args, entry_name)
+    for type_id, endpoint, entry_name, attr, args, _ in cases:
+        source = find(model(splunk), type_id, entry_name)
+        assert source["copyable"] is True and source["cloneable"] is False, type_id
+        result = apply(splunk, [ref(source, copy_to="launcher")])
+        made.append(("launcher", endpoint, entry_name))
+        assert result["applied"] == 1, (type_id, result)
+        landed = _conf_values(splunk, "props", stanza, attr)
+        values = {app: value for app, layer, value in landed}
+        assert set(values) == {"search", "launcher"}, (type_id, landed)
+        assert values["launcher"] == values["search"], (type_id, landed)
+        assert {layer for app, layer, value in landed} == {"local"}
+        # The original is where it was.
+        assert _exact(splunk, "search", endpoint, entry_name) is not None
+        # A second copy is refused rather than written over the first.
+        again = apply(splunk, [ref(source, copy_to="launcher")])
+        assert again["failed"] == 1 and "already exists" in again["results"][0]["message"], type_id
+
+
+def test_a_field_extraction_on_a_shipped_source_type_is_copied(splunk, made):
+    cls = "easyadmin_live_%d" % int(time.time() * 1000)
+    name = "access_combined : EXTRACT-" + cls
+    _make(splunk, made, "search", "data/props/extractions",
+          {"name": cls, "stanza": "access_combined", "type": "EXTRACT", "value": r"zq=(?<zq>\d+)"}, name)
+    source = find(model(splunk), "extraction", name)
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "data/props/extractions", name))
+    assert result["applied"] == 1, result
+    landed = _conf_values(splunk, "props", "access_combined", "EXTRACT-" + cls)
+    assert {(app, layer) for app, layer, value in landed} == {("search", "local"), ("launcher", "local")}, landed
+
+
+def test_a_report_extraction_is_copied_as_a_report(splunk, made):
+    stamp = int(time.time() * 1000)
+    stanza = "easyadmin_live_st_%d" % stamp
+    cls = "easyadmin_live_%d" % stamp
+    transform = "easyadmin_live_tr_%d" % stamp
+    _make(splunk, made, "search", "data/transforms/extractions",
+          {"name": transform, "REGEX": r"zq=(\d+)", "FORMAT": "zq::$1"}, transform)
+    name = "%s : REPORT-%s" % (stanza, cls)
+    _make(splunk, made, "search", "data/props/extractions",
+          {"name": cls, "stanza": stanza, "type": "REPORT", "value": transform}, name)
+    source = find(model(splunk), "extraction", name)
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "data/props/extractions", name))
+    assert result["applied"] == 1, result
+    landed = dict((app, value) for app, layer, value in _conf_values(splunk, "props", stanza, "REPORT-" + cls))
+    assert landed == {"search": transform, "launcher": transform}
+
+
+def test_a_source_type_rename_is_copied(splunk, made):
+    stanza = "easyadmin_live_st_%d" % int(time.time() * 1000)
+    _make(splunk, made, "search", "data/props/sourcetype-rename", {"name": stanza, "value": stanza + "_new"}, stanza)
+    source = find(model(splunk), "sourcetyperename", stanza)
+    assert source["copyable"] is True
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "data/props/sourcetype-rename", stanza))
+    assert result["applied"] == 1, result
+    landed = dict((app, value) for app, layer, value in _conf_values(splunk, "props", stanza, "rename"))
+    assert landed.get("launcher") == stanza + "_new", landed
+
+
+def _tag(splunk, made, sharing):
+    field = "easyadmin_live_f%d" % int(time.time() * 1000)
+    name = field + "=v"
+    _make(splunk, made, "search", "saved/fvtags", {"name": name, "tag.0": "easyadmin_live_a", "tag.1": "easyadmin_live_b"}, name)
+    splunk.request("POST", "/servicesNS/nobody/search/saved/fvtags/%s/acl" % q(name),
+                   {"sharing": sharing, "owner": "nobody", "perms.read": "*", "perms.write": "admin"})
+    return name
+
+
+def test_tag_shared_with_its_app_is_copied(splunk, made):
+    name = _tag(splunk, made, "app")
+    # The premise: nothing for this field=value is visible from launcher yet.
+    assert _exact(splunk, "launcher", "saved/fvtags", name) is None
+    try:
+        splunk.request("GET", "/servicesNS/nobody/launcher/saved/fvtags/%s" % q(name))
+        raise AssertionError("the tag is visible from launcher, so this test proves nothing")
+    except SplunkError as error:
+        assert error.status == 404
+    source = find(model(splunk), "tag", name)
+    assert source["copyable"] is True and source["copy_reason"] is None
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "saved/fvtags", name))
+    assert result["applied"] == 1, result
+    for tag in ("easyadmin_live_a", "easyadmin_live_b"):
+        landed = _conf_values(splunk, "tags", name, tag)
+        assert {app for app, layer, value in landed} == {"search", "launcher"}, (tag, landed)
+
+
+def test_tag_shared_with_all_apps_is_not_offered_and_is_refused(splunk, made):
+    name = _tag(splunk, made, "global")
+    # The premise: this tag is visible from launcher, which is why splunkd would not write a copy.
+    seen = splunk.request("GET", "/servicesNS/nobody/launcher/saved/fvtags/%s" % q(name))["entry"][0]
+    assert seen["acl"]["app"] == "search"
+    source = find(model(splunk), "tag", name)
+    assert source["copyable"] is False and source["copy_reason"] == "global_tag"
+    before = _conf_values(splunk, "tags", name, "easyadmin_live_a")
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    assert result["failed"] == 1 and "shared with all apps" in result["results"][0]["message"], result
+    assert _conf_values(splunk, "tags", name, "easyadmin_live_a") == before
+    assert {app for app, layer, value in before} == {"search"}
+
+
+def test_navigation_menu_is_copied_and_a_default_menu_is_refused(splunk, made):
+    name = "easyadmin_live_nav_%d" % int(time.time() * 1000)
+    data = '<nav><view name="search"/></nav>'
+    _make(splunk, made, "search", "data/ui/nav", {"name": name, "eai:data": data}, name)
+    source = find(model(splunk), "nav", name)
+    assert source["copyable"] is True and source["cloneable"] is False
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "data/ui/nav", name))
+    assert result["applied"] == 1, result
+    copied = _exact(splunk, "launcher", "data/ui/nav", name)
+    assert copied["content"]["eai:data"] == data
+    # search's own default menu cannot go into launcher, which has one: nothing is overwritten.
+    before = _exact(splunk, "launcher", "data/ui/nav", "default")["content"]["eai:data"]
+    clash = apply(splunk, [ref(next(o for o in model(splunk)["objects"] if o["type"] == "nav"
+                                    and o["name"] == "default" and o["app"] == "search"), copy_to="launcher")])
+    assert clash["failed"] == 1 and 'already exists in "launcher"' in clash["results"][0]["message"], clash
+    assert _exact(splunk, "launcher", "data/ui/nav", "default")["content"]["eai:data"] == before
+
+
+def test_lookup_file_is_copied_with_its_contents(splunk, made):
+    name = "easyadmin_live_%d.csv" % int(time.time() * 1000)
+    made.append(("search", "data/lookup-table-files", name))
+    splunk.request("POST", "/servicesNS/nobody/search/search/jobs", {
+        "search": '| makeresults count=3 | streamstats count as n | eval word="w".n | fields n, word '
+                  '| outputlookup %s' % name, "exec_mode": "oneshot", "count": 0})
+    # Shared with its app only: otherwise launcher sees it and the read-back below proves nothing.
+    splunk.request("POST", "/servicesNS/nobody/search/data/lookup-table-files/%s/acl" % q(name),
+                   {"sharing": "app", "owner": "nobody", "perms.read": "*", "perms.write": "admin"})
+    assert _exact(splunk, "launcher", "data/lookup-table-files", name) is None
+    source = find(model(splunk), "lookupfile", name)
+    assert source["copyable"] is True and source["cloneable"] is False
+    result = apply(splunk, [ref(source, copy_to="launcher")])
+    made.append(("launcher", "data/lookup-table-files", name))
+    assert result["applied"] == 1, result
+    copied = _exact(splunk, "launcher", "data/lookup-table-files", name)
+    assert copied is not None and "/apps/launcher/lookups/" in copied["content"]["eai:data"]
+    # Read in launcher's own namespace, where only the copy is visible.
+    rows = splunk.request("POST", "/servicesNS/nobody/launcher/search/jobs", {
+        "search": "| inputlookup %s | sort n | table n word" % name, "exec_mode": "oneshot", "count": 0}
+    )["results"]
+    assert [(r["n"], r["word"]) for r in rows] == [("1", "w1"), ("2", "w2"), ("3", "w3")]
+    # A second copy is refused as a clash (the staging cleanup is covered by the unit tests).
+    again = apply(splunk, [ref(source, copy_to="launcher")])
+    assert again["failed"] == 1 and "already exists" in again["results"][0]["message"]
+
+
+def test_alert_action_is_still_not_copyable(splunk):
+    # Unchanged behaviour (the owner's decision on #147), so this cannot fail first.
+    actions = [o for o in model(splunk)["objects"] if o["type"] == "alertaction"]
+    if not actions:
+        pytest.skip("this target lists no alert action")
+    source = actions[0]
+    assert source["copyable"] is False and source["copy_reason"] == "alertaction" and source["cloneable"] is False
     with pytest.raises(SplunkError) as caught:
         apply(splunk, [ref(source, copy_to="launcher")])
     assert caught.value.status == 400 and "cannot be copied" in str(caught.value)
@@ -450,6 +661,7 @@ def test_clone_requests_for_other_edits_or_types_are_refused(splunk, objects):
         apply(splunk, [ref(obj, clone_as=name + "_clone1", move_to="launcher")])
     assert caught.value.status == 400 and "staged on its own" in str(caught.value)
     source = next(o for o in model(splunk)["objects"] if o["type"] == "extraction")
+    assert source["cloneable"] is False
     with pytest.raises(SplunkError) as caught:
         apply(splunk, [ref(source, clone_as="x_clone1")])
     assert caught.value.status == 400 and "cannot be cloned" in str(caught.value)

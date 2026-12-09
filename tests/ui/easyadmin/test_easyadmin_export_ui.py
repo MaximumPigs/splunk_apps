@@ -20,10 +20,12 @@ def _open(open_view):
     return open_view(APP, VIEW, ready=READY)
 
 
-def _download(page, merge):
+def _download(page, merge, contents="all", fmt="spl"):
     page.locator(BOX + " .ea-export").click()
     panel = page.locator(PANEL)
     panel.locator('input[data-fid="export-%s"]' % ("merge" if merge else "keep")).check()
+    panel.locator('input[data-fid="export-%s"]' % contents).check()
+    panel.locator('input[data-fid="export-%s"]' % fmt).check()
     with page.expect_download() as info:
         panel.locator('button[data-fid="export-download"]').click()
     download = info.value
@@ -38,6 +40,8 @@ def test_merged_download_is_named_for_the_version_and_has_no_local_folder(open_v
     panel = page.locator(PANEL)
     assert panel.locator("#ea-panel-title").inner_text().startswith("Export ")
     assert panel.locator('input[data-fid="export-merge"]').is_checked()
+    assert panel.locator('input[data-fid="export-all"]').is_checked()
+    assert panel.locator('input[data-fid="export-spl"]').is_checked()
     shot(page, "app_management_export_panel")
     name, names = _download(page, merge=True)
     assert re.fullmatch(r"easyadmin-\d+\.\d+\.\d+\.spl", name)
@@ -58,6 +62,19 @@ def test_keeping_local_downloads_the_same_name_with_the_folder_as_it_is(open_vie
     assert re.fullmatch(r"easyadmin-\d+\.\d+\.\d+\.spl", name)
     assert "easyadmin/default/app.conf" in names
     assert not [n for n in names if "__pycache__" in n or n.endswith("passwords.conf")]
+
+
+def test_configuration_only_tgz_download(open_view, shot):
+    page = _open(open_view)
+    page.locator(BOX + " .ea-export").click()
+    shot(page, "app_management_export_panel_choices")
+    name, names = _download(page, merge=True, contents="config", fmt="tgz")
+    assert re.fullmatch(r"easyadmin-\d+\.\d+\.\d+\.tgz", name)
+    assert "easyadmin/default/app.conf" in names and "easyadmin/metadata/default.meta" in names
+    assert not [n for n in names if n.startswith(("easyadmin/bin", "easyadmin/appserver"))]
+    status = page.locator(PANEL + ' [data-fid="export-status"]')
+    status.wait_for()
+    assert "Configuration only" in status.inner_text()
 
 
 def test_no_export_button_on_a_staged_new_app_or_the_system_box(open_view):

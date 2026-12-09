@@ -30,10 +30,12 @@ shared gateway is therefore imported as a module, never by class name.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
+import binascii
 import io
 import json
 import logging
 import os
+import shutil
 import sys
 
 try:  # Python 3
@@ -69,8 +71,14 @@ class AppFolderReader(object):
     def __init__(self, splunk_home):
         self._apps_dir = os.path.join(splunk_home, "etc", "apps")
 
-    def read(self, app):
-        """[(path relative to the app, bytes, mode)] for every regular file."""
+    def read(self, app, folders=None):
+        """[(path relative to the app, bytes, mode)] for every regular file.
+
+        ``folders`` (a constant from easyadmin_export_core, never the request)
+        limits the read to those top-level folders. The walk is pruned rather
+        than the result filtered, so a big bin/ or lib/ that a configuration-only
+        export leaves out does not count towards the caps or get read.
+        """
         try:
             listed = os.listdir(self._apps_dir)
         except OSError:
@@ -84,6 +92,9 @@ class AppFolderReader(object):
         for folder, dirs, names in os.walk(root, followlinks=False):
             # os.walk lists a link to a folder among dirs without following it.
             dirs[:] = sorted(d for d in dirs if not os.path.islink(os.path.join(folder, d)))
+            if folders is not None and folder == root:
+                dirs[:] = [d for d in dirs if d in folders]
+                names = []
             for name in sorted(names):
                 path = os.path.join(folder, name)
                 real = os.path.realpath(path)
@@ -163,6 +174,12 @@ class AppsGateway(roles_rest.SplunkdGateway):
         return self._full_entries(self._request(
             "/servicesNS/-/-/%s" % endpoint, getargs={"count": 0, "f": "disabled"}))
 
+    def list_objects_full(self, endpoint):
+        # As list_objects but with every field: a props-based object's stanza
+        # and line are in its content, which f=disabled drops. Only the export
+        # asks, for the five props types, whose content is small.
+        return self._full_entries(self._request("/servicesNS/-/-/%s" % endpoint, getargs={"count": 0}))
+
     def list_role_names(self):
         return [e["name"] for e in self._entries(self._request(
             "/services/authorization/roles", getargs={"count": 0, "f": "imported_roles"}))]
@@ -189,9 +206,27 @@ class AppsGateway(roles_rest.SplunkdGateway):
         """The object's own layers of <conf>.conf: app default and local, owner's folder."""
         return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
 
-    def read_app_files(self, app):
+    def _export_reader(self):
+        # One reader per gateway (one per request): it keeps the byte budget of the files it served.
+        if getattr(self, "_object_reader", None) is None:
+            self._object_reader = conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"])
+        return self._object_reader
+
+    def read_object_file(self, app, user, kind, filename):
+        """{layer: bytes} of one dashboard, menu, panel or data model file (see ConfFileReader)."""
+        return self._export_reader().read_object_file(app, user, kind, filename)
+
+    def read_lookup_file(self, app, user, name):
+        """The bytes of one lookup table file, or None (see ConfFileReader)."""
+        return self._export_reader().read_lookup_file(app, user, name)
+
+    def read_own_meta(self, app, user):
+        """{layer: text} of the metadata files for an app (see ConfFileReader)."""
+        return self._export_reader().read_own_meta(app, user)
+
+    def read_app_files(self, app, folders=None):
         """The files of one app's folder (see AppFolderReader)."""
-        return AppFolderReader(os.environ["SPLUNK_HOME"]).read(app)
+        return AppFolderReader(os.environ["SPLUNK_HOME"]).read(app, folders)
 
     def get_object(self, path, full=False):
         # The path is built by easyadmin_apps_core.object_path from a known
@@ -234,6 +269,39 @@ class AppsGateway(roles_rest.SplunkdGateway):
         # decides whether they may create apps. ``args`` is built by
         # easyadmin_apps_core.create_app_args from an allow-list of keys.
         self._request("/services/apps/local", method="POST", postargs=dict(args))
+
+    def copy_lookup_file(self, source_path, ns, target, name):
+        """Copy a lookup table file into ``target`` the way Splunk Web uploads one.
+
+        splunkd refuses a source outside its staging folder ("Source file is
+        outside of staging area", observed on 10.6.1), so the file is copied to
+        $SPLUNK_HOME/var/run/splunk/lookup_tmp first and that path is posted.
+        ``source_path`` is splunkd's own report for the object (read with the
+        caller's token), not request data; it is still resolved and checked, so
+        a link or an odd path cannot make the handler copy another file.
+        """
+        home = os.environ["SPLUNK_HOME"]
+        real = os.path.realpath(source_path)
+        if not (apps_core.lookup_source_ok(real, os.path.realpath(home)) and os.path.isfile(real)
+                and not os.path.islink(source_path)):
+            logger.warning("Lookup copy refused: %s is not a file in an app's lookups folder", source_path)
+            raise core.GatewayError("splunkd reported a lookup file outside an app's lookups folder.", status=400)
+        staging = os.path.join(home, "var", "run", "splunk", "lookup_tmp")
+        if not os.path.isdir(staging):
+            os.makedirs(staging)
+        # A random prefix keeps two copies of the same name apart; the file's
+        # own name keeps its extension, which splunkd checks.
+        staged = os.path.join(staging, "%s_%s" % (binascii.hexlify(os.urandom(8)).decode("ascii"),
+                                                   os.path.basename(real)))
+        try:
+            shutil.copyfile(real, staged)   # streamed, so a large file is not read into memory
+            self._request("/servicesNS/%s/%s/data/lookup-table-files" % (quote(ns, safe=""), quote(target, safe="")),
+                          method="POST", postargs={"name": name, "eai:data": staged})
+        finally:
+            try:
+                os.remove(staged)
+            except OSError:
+                pass
 
     def restart_required(self):
         # splunkd keeps a message of this name while a restart is pending and

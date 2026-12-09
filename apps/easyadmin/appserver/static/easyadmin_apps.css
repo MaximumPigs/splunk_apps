@@ -206,6 +206,12 @@
     background: var(--ea-error-bg);
 }
 
+/* Something done, with a caveat the person should read (amber, as staged changes are). */
+#easyadmin-apps .ea-message.ea-warning {
+    border-left-color: var(--ea-changed);
+    background: var(--ea-changed-bg);
+}
+
 #easyadmin-apps .ea-message.ea-success {
     border-left-color: var(--ea-success-edge);
     background: var(--ea-success-bg);
