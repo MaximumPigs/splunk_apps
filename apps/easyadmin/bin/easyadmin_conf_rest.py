@@ -123,6 +123,8 @@ class ConfFileReader(object):
                 logger.warning("Skipped %s: it links outside etc/", path)
                 return None
             with io.open(path, encoding="utf-8", errors="replace") as handle:
+                # Read one character past the limit rather than trusting
+                # the size checked earlier: the file may have grown.
                 text = handle.read(conf_core.MAX_FILE_CHARS + 1)
         except (IOError, OSError) as error:
             logger.info("Could not read %s: %s", path, error)
@@ -288,22 +290,8 @@ class ConfFileReader(object):
         files = {}
         total = 0
         for app, layer, folder in self._layers():
-            path = os.path.join(folder, conf + ".conf")
-            try:
-                if not os.path.isfile(path):
-                    continue
-                if not self._inside_etc(path):
-                    logger.warning("Skipped %s: it links outside etc/", path)
-                    continue
-                with io.open(path, encoding="utf-8", errors="replace") as handle:
-                    # Read one character past the limit rather than trusting
-                    # the size checked earlier: the file may have grown.
-                    text = handle.read(conf_core.MAX_FILE_CHARS + 1)
-            except (IOError, OSError) as error:
-                logger.info("Could not read %s: %s", path, error)
-                continue
-            if len(text) > conf_core.MAX_FILE_CHARS:
-                logger.warning("Skipped %s: longer than %d characters", path, conf_core.MAX_FILE_CHARS)
+            text = self._read(os.path.join(folder, conf + ".conf"))
+            if text is None:
                 continue
             total += len(text)
             if total > conf_core.MAX_TOTAL_CHARS:

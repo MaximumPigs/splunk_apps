@@ -1,4 +1,4 @@
-"""ConfFileReader.read_local: the local file of one app, read-only and confined to etc/."""
+"""ConfFileReader.read_local and read_conf: .conf files read-only, confined to etc/ and size-capped."""
 
 import importlib
 import os
@@ -72,3 +72,33 @@ def test_the_app_listing_is_read_once(reader, conf_rest, monkeypatch):
     reader.read_local("savedsearches", "myapp")
     reader.read_local("savedsearches", "myapp")
     assert len(calls) == 1
+
+
+def test_read_conf_returns_each_layer_that_has_the_file(reader):
+    assert reader.read_conf("savedsearches") == {("myapp", "local"): u"[a]\nx = 1\n"}
+    assert reader.read_conf("macros") == {("system", "local"): u"[m]\ny = 2\n"}
+
+
+def test_read_conf_does_not_follow_a_link_out_of_etc(reader, tmp_path):
+    link = tmp_path / "etc" / "apps" / "other" / "local"
+    try:
+        os.symlink(str(tmp_path), str(link), target_is_directory=True)
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("symbolic links need a privilege here")
+    assert reader.read_conf("secret") == {}
+
+
+def test_a_file_over_the_per_file_limit_is_skipped_by_both_readers(reader, conf_rest, monkeypatch):
+    monkeypatch.setattr(conf_rest.conf_core, "MAX_FILE_CHARS", 5)
+    assert reader.read_conf("savedsearches") == {}
+    assert reader.read_local("savedsearches", "myapp") is None
+
+
+def test_read_conf_refuses_a_conf_over_the_total_limit_with_413(reader, conf_rest, tmp_path, monkeypatch):
+    other = tmp_path / "etc" / "apps" / "other" / "local"
+    other.mkdir()
+    (other / "savedsearches.conf").write_text(u"[b]\ny = 22\n", encoding="utf-8")
+    monkeypatch.setattr(conf_rest.conf_core, "MAX_TOTAL_CHARS", 15)
+    with pytest.raises(conf_rest.core.EasyAdminError) as caught:
+        reader.read_conf("savedsearches")
+    assert caught.value.status == 413

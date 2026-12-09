@@ -511,6 +511,12 @@ def test_copy_args_send_only_writable_fields_as_text():
                                     "max_concurrent": "1"}
 
 
+def test_copy_args_ignore_an_invalid_wildcard_pattern():
+    item = entry("savedsearch", "Report", "search", content={"dispatch.x": "1", "other": "2"},
+                 fields={"required": [], "optional": [], "wildcard": ["[", "dispatch\\..*"]})
+    assert apps.copy_args(item) == {"name": "Report", "dispatch.x": "1"}
+
+
 def test_copy_args_keep_a_dashboards_source():
     item = entry("view", "home", "search", content={"eai:data": "<dashboard/>", "isDashboard": True},
                  fields={"required": ["eai:data"], "optional": [], "wildcard": []})
