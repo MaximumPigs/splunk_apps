@@ -4,6 +4,7 @@ New code, so before it existed these tests failed with an AttributeError.
 """
 
 import importlib
+import io
 import os
 import sys
 import types
@@ -248,7 +249,8 @@ def test_read_object_file_returns_each_layer(conf_reader):
     assert conf_reader.read_object_file("demo", None, "models", "m.json") == {"local": b"{}"}
 
 
-@pytest.mark.parametrize("name", ["../v.xml", "a/b.xml", "nope.xml", "", "v.xml\x00", "..", "."])
+@pytest.mark.parametrize("name", ["../v.xml", "a/b.xml", "nope.xml", "", "v.xml\x00", "..", ".",
+                                  "../views/v.xml", "./v.xml"])
 def test_a_file_name_that_is_not_in_the_folder_listing_gives_nothing(conf_reader, name):
     assert conf_reader.read_object_file("demo", None, "views", name) == {}
 
@@ -259,6 +261,7 @@ def test_an_unknown_app_user_or_kind_gives_nothing(conf_reader):
     assert conf_reader.read_object_file("demo", "mallory", "views", "pv.xml") == {}
     assert conf_reader.read_object_file("demo", None, "../../bin", "run.sh") == {}
     assert conf_reader.read_lookup_file("demo", "mallory", "t.csv") is None
+    assert conf_reader.read_lookup_file("demo", "alice", "../lookups/t.csv") is None
 
 
 def test_a_symlinked_object_file_is_skipped(conf_reader, etc):
@@ -282,6 +285,77 @@ def test_the_reader_keeps_one_budget_across_files(conf_reader, monkeypatch):
     conf_reader.read_object_file("demo", None, "views", "v.xml")
     with pytest.raises(GatewayError):
         conf_reader.read_object_file("demo", None, "views", "v.xml")
+
+
+# _read_listed guards (item 151): existing code, so each test is shown failing
+# against a mutation of the guard instead of before a change.
+
+def _symlink(target, link):
+    try:
+        os.symlink(target, str(link))
+    except (OSError, NotImplementedError):
+        pytest.skip("no symbolic links here")
+
+
+def test_a_link_to_a_file_in_the_same_folder_is_skipped(conf_reader, etc):
+    views = etc / "etc" / "apps" / "demo" / "local" / "data" / "ui" / "views"
+    _symlink("v.xml", views / "alias.xml")
+    assert os.path.islink(str(views / "alias.xml"))
+    assert conf_reader.read_object_file("demo", None, "views", "alias.xml") == {}
+
+
+def test_a_folder_that_is_a_link_out_of_etc_is_not_read(conf_reader, etc):
+    elsewhere = etc / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "o.xml").write_bytes(b"<o/>")
+    views = etc / "etc" / "apps" / "demo" / "local" / "data" / "ui" / "views"
+    (views / "v.xml").unlink()
+    views.rmdir()
+    _symlink(str(elsewhere), views)
+    assert os.path.islink(str(views)) and (views / "o.xml").is_file()
+    assert conf_reader.read_object_file("demo", None, "views", "o.xml") == {}
+
+
+def test_a_file_that_exactly_fills_the_budget_is_returned(conf_reader, monkeypatch):
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 2)
+    assert conf_reader.read_lookup_file("demo", None, "x.csv") == b"a\n"
+
+
+def test_one_byte_over_the_budget_is_a_413_on_the_lookup_path_too(conf_reader, monkeypatch):
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 1)
+    with pytest.raises(GatewayError) as caught:
+        conf_reader.read_lookup_file("demo", None, "x.csv")
+    assert caught.value.status == 413
+
+
+def test_each_read_is_bounded_by_what_is_left_of_the_budget(conf_reader, etc, monkeypatch):
+    conf_rest = sys.modules["easyadmin_conf_rest"]
+    sizes = []
+    real_open = io.open
+
+    class Spy(object):
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._handle.close()
+
+        def read(self, size=-1):
+            sizes.append(size)
+            return self._handle.read(size)
+
+    # Only the module's own name is replaced, so pytest's file handling is untouched.
+    monkeypatch.setattr(conf_rest, "io", types.SimpleNamespace(open=lambda *a, **k: Spy(real_open(*a, **k))))
+    (etc / "etc" / "apps" / "demo" / "lookups" / "big.csv").write_bytes(b"z" * 500)
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 30)
+    assert conf_reader.read_lookup_file("demo", None, "x.csv") == b"a\n"
+    with pytest.raises(GatewayError) as caught:
+        conf_reader.read_lookup_file("demo", None, "big.csv")
+    assert caught.value.status == 413
+    assert sizes == [31, 29]
 
 
 def test_read_lookup_file(conf_reader, etc):
