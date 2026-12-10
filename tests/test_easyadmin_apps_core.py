@@ -14,7 +14,7 @@ import time
 import pytest
 
 import easyadmin_apps_core as apps
-from easyadmin_core import GatewayError
+from easyadmin_core import GatewayError, megabytes
 
 HOST = "https://127.0.0.1:8089"
 
@@ -1155,7 +1155,7 @@ def test_request_size_counts_utf8_bytes():
     (1536 * 1024, "1.5 MB"),
 ])
 def test_megabytes_text(count, text):
-    assert apps.megabytes(count) == text
+    assert megabytes(count) == text
 
 
 def test_cap_is_16_mb():
@@ -1178,6 +1178,20 @@ def test_refusal_names_both_sizes():
     status, result = apps.handle_request("POST", body, {}, FakeGateway())
     assert status == 413
     assert "17.2 MB" in json.dumps(result) and "16 MB" in json.dumps(result)
+
+
+def test_the_apply_refusal_message_and_log_line_are_exact(caplog):
+    # Pins the wording byte for byte: this check is shared with the role page,
+    # which says "save"; the Apply wording and the lower-case log word must survive.
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    assert apps.request_size(body) == 18035507
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        status, result = apps.handle_request("POST", body, {}, FakeGateway(), user="alice")
+    assert status == 413
+    assert result["messages"][0]["text"] == (
+        "This Apply is 17.2 MB, and one Apply can send at most 16 MB. Apply the changes in smaller batches.")
+    assert [record.getMessage() for record in caplog.records] == [
+        "user=alice action=apply refused: request is 18035507 bytes, over the 16777216 byte limit"]
 
 
 def test_post_over_the_cap_is_refused_for_bytes_and_form_bodies_too():
