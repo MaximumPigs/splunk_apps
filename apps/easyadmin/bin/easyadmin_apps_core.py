@@ -1060,12 +1060,7 @@ def copy_args(entry):
     """
     fields = entry.get("fields") or {}
     allowed = set(fields.get("required") or []) | set(fields.get("optional") or [])
-    wildcards = []
-    for pattern in fields.get("wildcard") or []:
-        try:
-            wildcards.append(re.compile("^(?:%s)$" % pattern))
-        except re.error:
-            continue
+    wildcards = _wildcards(fields)
     args = {}
     for attr, value in (entry.get("content") or {}).items():
         if value is None or (attr.startswith("eai:") and attr != "eai:data"):
