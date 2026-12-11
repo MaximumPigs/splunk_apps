@@ -309,14 +309,47 @@ def test_the_toolbar_reserves_room_only_where_the_window_holds_both():
     assert floor >= padding + 200
 
 
-@pytest.mark.parametrize("css,js", [("easyadmin_roles.css", "easyadmin_roles.js"),
-                                    ("easyadmin_users.css", "easyadmin_users.js")])
-def test_the_name_offset_in_css_equals_label_below_in_the_page_script(css, js):
-    """Item 140: the page script sizes the header from LABEL_BELOW; the name and the slanted
+@pytest.mark.parametrize("css", ["easyadmin_roles.css", "easyadmin_users.css"])
+def test_the_name_offset_in_css_equals_label_below_in_the_shared_script(css):
+    """Item 140: the shared script sizes the header from LABEL_BELOW; the name and the slanted
     strip sit that far above the tick box in the CSS. If one changes alone, names are clipped
     or float away from their lines."""
-    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+    with open(os.path.join(STATIC, "easyadmin_common.js"), encoding="utf-8") as handle:
         below = int(re.search(r"var LABEL_BELOW = (\d+);", handle.read()).group(1))
     with open(os.path.join(STATIC, css), encoding="utf-8") as handle:
         offsets = {int(v) for v in re.findall(r"\bbottom:\s*(\d+)px", _strip_comments(handle.read()))}
     assert below in offsets
+
+
+@pytest.mark.parametrize("page,view", [("roles", "role_management"), ("users", "user_management")])
+def test_role_and_user_pages_load_the_shared_script_first(page, view):
+    """Item 155: the helpers both pages used to copy live in easyadmin_common.js. The page
+    script asks for it by module id, so the dashboard must list it first or the page stays on
+    "Loading..."."""
+    path = os.path.join(os.path.dirname(STATIC), "..", "default", "data", "ui", "views", view + ".xml")
+    with open(path, encoding="utf-8") as handle:
+        scripts = re.search(r'<dashboard[^>]*\bscript="([^"]*)"', handle.read()).group(1)
+    assert [name.strip() for name in scripts.split(",")] == ["easyadmin_common.js", "easyadmin_%s.js" % page]
+
+
+def _top_level_functions(source):
+    """name -> text of each function declared at four spaces of indentation (the module body)."""
+    found = {}
+    for match in re.finditer(r"^    function (\w+)\(", source, re.M):
+        end = re.compile(r"^    \}$", re.M).search(source, match.start())
+        found[match.group(1)] = source[match.start():end.end()]
+    return found
+
+
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+def test_shared_helpers_are_not_copied_back(js):
+    """Item 155: a helper in easyadmin_common.js must not be defined again, byte for byte, in a
+    page script, or a fix made in one place misses the other. A thin wrapper that calls
+    common.<name> is fine: its body differs."""
+    with open(os.path.join(STATIC, "easyadmin_common.js"), encoding="utf-8") as handle:
+        shared = _top_level_functions(handle.read())
+    assert len(shared) >= 15, "easyadmin_common.js should hold the shared helpers"
+    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+        page = _top_level_functions(handle.read())
+    copied = sorted(name for name, body in shared.items() if page.get(name) == body)
+    assert not copied
