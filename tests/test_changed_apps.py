@@ -38,6 +38,21 @@ def test_shared_file_selects_every_app(shared):
     assert changed_apps.select_apps(["apps/alpha/x", shared], APPS) == APPS
 
 
+@pytest.mark.parametrize("path", [".gitattributes", "apps/.gitattributes"])
+def test_gitattributes_change_selects_every_app(path):
+    # .gitattributes decides the line endings of every file git checks out, and
+    # the packager tars those bytes, so it changes every package. One directly
+    # in apps/ applies to every app, though as a path it belongs to none.
+    assert changed_apps.select_apps([path], APPS) == APPS
+
+
+@pytest.mark.parametrize("path", [".gitignore", "docs/.gitattributes"])
+def test_lookalike_paths_are_not_shared(path):
+    # .gitignore decides nothing about tracked bytes, and the match is on the
+    # exact repo-root path, not on a basename.
+    assert changed_apps.select_apps([path], APPS) == []
+
+
 def test_release_workflow_is_not_shared():
     # release.yml does not run on PRs, so editing it must not vet every app.
     assert changed_apps.select_apps([".github/workflows/release.yml"], APPS) == []
