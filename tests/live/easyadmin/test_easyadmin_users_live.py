@@ -274,3 +274,36 @@ def test_a_user_without_edit_user_cannot_write_anything_through_the_endpoint(spl
     assert _content(splunk, name).get("realname") in (None, "")
     # And force_password_change did not take: the target still signs in.
     splunk.as_user(name, _password)
+
+
+# One save may carry at most 16 MB; the unit suite proves the check, these prove the deployed
+# handler enforces it for the caller's own session, before it reads or writes anything.
+CAP = 16 * 1024 * 1024
+
+
+def _oversized(change):
+    return {"changes": [change], "pad": "x" * (CAP + 1024)}
+
+
+def test_a_plain_user_cannot_make_the_handler_take_an_oversized_body(splunk, sandbox, target_user, role_a):
+    """The endpoint has no capability line, so any signed-in user reaches it: the size is refused for them too."""
+    name, _password = target_user
+    plain, plain_password = sandbox.create_user(roles=["user"], label="easyadmin_pl")
+    client = splunk.as_user(plain, plain_password)
+    with pytest.raises(SplunkError) as error:
+        client.request("POST", ENDPOINT, json_body=_oversized(_grant(name, role_a)))
+    assert error.value.status == 413
+    assert "one save can send at most 16 MB" in str(error.value)
+    assert _roles(splunk, name) == {"user"}
+
+
+def test_an_oversized_save_is_refused_and_changes_nothing(splunk, target_user, role_a):
+    name, _password = target_user
+    with pytest.raises(SplunkError) as error:
+        splunk.request("POST", ENDPOINT, json_body=_oversized(_grant(name, role_a)))
+    assert error.value.status == 413
+    assert "smaller batches" in str(error.value)
+    assert _roles(splunk, name) == {"user"}
+    # The same change in a body that fits is applied: the refusal was about size only.
+    assert _submit(splunk, [_grant(name, role_a)])["updated"] == 1
+    assert _roles(splunk, name) == {"user", role_a}

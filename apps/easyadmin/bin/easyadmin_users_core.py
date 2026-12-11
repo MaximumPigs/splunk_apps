@@ -54,8 +54,8 @@ from collections import OrderedDict
 
 import easyadmin_core as core
 from easyadmin_core import (  # noqa: F401  (re-exported: the REST script and tests use them)
-    EasyAdminError, GatewayError, MAX_VALUE_LENGTH, as_list, as_text, error_payload,
-    extract_changes)
+    EasyAdminError, GatewayError, MAX_REQUEST_BYTES, MAX_VALUE_LENGTH, as_list, as_text,
+    error_payload, extract_changes)
 
 logger = logging.getLogger("easyadmin")
 
@@ -413,6 +413,8 @@ def handle_request(method, body, gateway, user="unknown"):
         if method == "GET":
             return 200, read_model(gateway)
         if method == "POST":
+            # Before anything is read or parsed: any signed-in user can reach this endpoint.
+            core.check_request_size(body, user=user)
             return 200, submit_changes(gateway, extract_changes(body), user=user)
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:

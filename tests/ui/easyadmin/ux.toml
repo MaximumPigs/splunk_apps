@@ -18,6 +18,17 @@ ready = "#easyadmin-users table.ea-table"
 scope = "#easyadmin-users"
 settle_ms = 1500
 
+# The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
+# cap so one ticked role cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+[[views.user_management.states]]
+name = "cap-refusal"
+query = "ea_max_request_bytes=30"
+click = [
+    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-users .ea-save',
+]
+ready = "#easyadmin-users .ea-message.ea-error"
+
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
 ready = "#easyadmin-apps .ea-grid"

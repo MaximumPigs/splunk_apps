@@ -257,6 +257,19 @@ require([
         var changes = collectChanges();
         if (!changes.length) { return; }
 
+        // The body is built once and the measured string is the one sent, so the size the page
+        // checks is the size the server counts. Over the cap, nothing is asked or sent and every
+        // staged edit stays staged; the server enforces the same cap as the backstop.
+        var body = JSON.stringify({ changes: changes });
+        var limit = common.requestLimit();
+        var bytes = common.requestBytes(body);
+        if (bytes > limit) {
+            state.message = { kind: 'error', cap: true,
+                lines: ['Nothing was saved. ' + common.sizeRefusal(bytes, limit, 'save')] };
+            $root.find('.ea-messages').replaceWith(renderMessage());
+            return;
+        }
+
         var users = newMap();
         $.each(changes, function (i, change) { users[change.user] = true; });
 
@@ -282,7 +295,7 @@ require([
             url: ENDPOINT + '?output_mode=json',
             type: 'POST',
             contentType: 'application/json',
-            data: JSON.stringify({ changes: changes }),
+            data: body,
             dataType: 'json',
             // Splunk Web rejects a state-changing request without its CSRF token.
             headers: {
@@ -1029,6 +1042,11 @@ require([
     }
 
     function refreshTabCounts() {
+        // A size refusal described the staged set as it was: any change to it ends it.
+        if (state.message && state.message.cap) {
+            state.message = null;
+            $root.find('.ea-messages').replaceWith(renderMessage());
+        }
         $root.find('.ea-tabs').replaceWith(renderTabs());
         updateSaveButtons();
     }

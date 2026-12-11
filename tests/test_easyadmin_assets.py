@@ -353,3 +353,13 @@ def test_shared_helpers_are_not_copied_back(js):
         page = _top_level_functions(handle.read())
     copied = sorted(name for name, body in shared.items() if page.get(name) == body)
     assert not copied
+
+
+def test_the_shared_script_holds_the_request_cap_and_its_test_hook():
+    """Item 153: the User management page refuses an oversized save before sending it, using the
+    cap kept in easyadmin_common.js. It must equal the server's 16 MiB and keep the hook name the
+    UI tests use."""
+    with open(os.path.join(STATIC, "easyadmin_common.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "var MAX_REQUEST_BYTES = 16 * 1024 * 1024;" in source
+    assert "ea_max_request_bytes" in source

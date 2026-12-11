@@ -500,3 +500,70 @@ def test_handle_request_maps_errors_to_status_and_splunk_style_messages():
     status, payload = users_core.handle_request("GET", None, Forbidden())
     assert status == 403
     assert payload["messages"][0]["text"] == "insufficient permission"
+
+
+# ----------------------------------------------------------- request-size cap (item 153)
+
+class TouchNothing(FakeGateway):
+    """Any splunkd call fails the test: an oversized body is refused before anything is read."""
+
+    def _no(self, *args, **kwargs):
+        raise AssertionError("the gateway was used for a refused request")
+
+    list_users = list_roles = list_apps = current_context = get_user = update_user = _no
+
+
+def _padded_body(total, change=None):
+    """A valid change plus padding, so code with no cap would apply it."""
+    head = json.dumps({"changes": [change or role_change("u", "power")], "pad": ""})[:-2]
+    return head + "x" * (total - len(head) - 2) + '"}'
+
+
+USER_REFUSAL = "This save is 17.2 MB, and one save can send at most 16 MB. Save the changes in smaller batches."
+USER_REFUSAL_LOG = "user=alice action=save refused: request is 18035507 bytes, over the 16777216 byte limit"
+
+
+def test_post_over_the_cap_is_refused_before_anything_is_read_or_written():
+    body = _padded_body(users_core.MAX_REQUEST_BYTES + 1)
+    status, payload = users_core.handle_request("POST", body, TouchNothing({"u": user_content()}))
+    assert status == 413
+    text = payload["messages"][0]["text"]
+    assert "one save can send at most 16 MB" in text and "smaller batches" in text
+
+
+def test_a_refused_post_writes_nothing():
+    gateway = FakeGateway({"u": user_content()})
+    status, _payload = users_core.handle_request(
+        "POST", _padded_body(users_core.MAX_REQUEST_BYTES + 1), gateway)
+    assert status == 413 and gateway.writes == []
+
+
+def test_the_user_refusal_message_and_log_line_are_exact(caplog):
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        status, payload = users_core.handle_request("POST", body, TouchNothing(), user="alice")
+    assert status == 413
+    assert payload["messages"][0]["text"] == USER_REFUSAL
+    assert [record.getMessage() for record in caplog.records] == [USER_REFUSAL_LOG]
+
+
+def test_post_exactly_at_the_cap_is_not_refused_for_size():
+    head = '{"changes": [], "pad": "'
+    body = head + "x" * (users_core.MAX_REQUEST_BYTES - len(head) - 2) + '"}'
+    assert core.request_size(body) == users_core.MAX_REQUEST_BYTES
+    status, payload = users_core.handle_request("POST", body, FakeGateway())
+    assert status == 400 and payload["messages"][0]["text"] == "No changes were submitted."
+    assert users_core.handle_request(
+        "POST", _padded_body(users_core.MAX_REQUEST_BYTES + 1, role_change("u", "power")),
+        FakeGateway())[0] == 413
+
+
+def test_the_user_cap_is_in_bytes_and_covers_form_bodies():
+    over = _padded_body(users_core.MAX_REQUEST_BYTES + 1)
+    assert users_core.handle_request("POST", over.encode("utf-8"), TouchNothing())[0] == 413
+    form = "changes=" + "x" * users_core.MAX_REQUEST_BYTES
+    assert users_core.handle_request("POST", form, TouchNothing())[0] == 413
+
+
+def test_the_user_page_shares_the_one_request_cap():
+    assert users_core.MAX_REQUEST_BYTES == core.MAX_REQUEST_BYTES == 16 * 1024 * 1024

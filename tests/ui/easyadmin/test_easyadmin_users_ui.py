@@ -1013,3 +1013,116 @@ def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(open_vi
     assert '"easyadmin_common"' in text
     assert "Reload the page" in text
     assert "Loading users" not in page.locator(ROOT).inner_text()
+
+
+# ------------------------------------------------- the 16 MB cap on one save (item 153)
+#
+# The server refuses a body over 16 MB (see the live test). The page refuses first, at the click
+# on Save. Reaching 16 MB through the page would take a pasted multi-MB value, so these tests open
+# the page with ?ea_max_request_bytes=<n>, a hook that can only lower the cap. One staged role
+# change is about 70 bytes of JSON, so a cap of 30 bytes is always exceeded by a staged change.
+
+MESSAGES = ROOT + " .ea-messages"
+
+
+def _open_capped(web, page, cap):
+    web.open(page, "/app/%s/%s?ea_max_request_bytes=%s" % (APP, VIEW, cap), READY)
+    return page
+
+
+def _click_save_recording_dialogs(page):
+    dialogs = []
+
+    def refuse(dialog):
+        dialogs.append(dialog.message)
+        dialog.dismiss()
+    page.on("dialog", refuse)
+    page.locator(ROOT + " .ea-save").click()
+    page.remove_listener("dialog", refuse)
+    return dialogs
+
+
+def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
+        splunk, sandbox, web, page, user, role, shot):
+    _open_capped(web, page, 30)
+    box = _box(page, user, role)
+    box.check()
+    dialogs = _click_save_recording_dialogs(page)
+    assert dialogs == []  # nothing was asked: the page refused before the confirmation
+    message = page.locator(ROOT + " .ea-message.ea-error")
+    assert message.get_attribute("role") == "alert"
+    text = message.inner_text()
+    assert text.startswith("Nothing was saved. This save is ")
+    assert text.endswith(" bytes, and one save can send at most 30 bytes. Save the changes in smaller batches.")
+    shot(page, "user_management-over-cap")
+    # Every staged change is still staged and counted.
+    assert "ea-changed" in _classes(_cell(box))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    assert _roles(splunk, user) == {"user"}
+    # Unticking the cell ends the refusal: it described a set that no longer exists.
+    box.uncheck()
+    assert page.locator(ROOT + " .ea-message.ea-error").count() == 0
+
+
+def test_a_setting_over_the_cap_stays_typed_and_the_x_clears_the_refusal(web, page, user, role):
+    _open_capped(web, page, 300)
+    _open_tab(page, "Settings")
+    long_value = "A" * 400
+    _input(page, user, "realname").fill(long_value)
+    _input(page, user, "realname").blur()
+    assert _click_save_recording_dialogs(page) == []
+    assert "at most 300 bytes" in page.locator(ROOT + " .ea-message.ea-error").inner_text()
+    assert _input(page, user, "realname").input_value() == long_value
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    page.locator('%s .ea-discard-one[data-user="%s"]' % (ROOT, user)).click()
+    assert page.locator(ROOT + " .ea-message.ea-error").count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def _limit_in_force(page):
+    """The cap the page enforces, read from the loaded shared module: a save of a few bytes
+    cannot tell a raised cap from 16 MB, this can."""
+    return page.evaluate("require('easyadmin_common').requestLimit()")
+
+
+def test_the_test_hook_lowers_the_cap_the_page_enforces(web, page):
+    _open_capped(web, page, 30)
+    assert _limit_in_force(page) == 30
+
+
+@pytest.mark.parametrize("cap", ["99999999999", "16777217", "0", "-5", "abc", ""])
+def test_the_test_hook_cannot_raise_the_cap_or_turn_it_off(sandbox, web, page, user, role, cap):
+    _open_capped(web, page, cap)
+    assert _limit_in_force(page) == 16 * 1024 * 1024
+    _box(page, user, role).check()
+    seen = {}
+
+    def answer(dialog):
+        seen["message"] = dialog.message
+        dialog.dismiss()
+    page.once("dialog", answer)
+    page.locator(ROOT + " .ea-save").click()
+    assert seen["message"] == "Apply 1 change(s) to 1 user(s)?"  # it fits: the confirmation is asked
+    assert page.locator(ROOT + " .ea-message.ea-error").count() == 0
+
+
+def test_a_bulk_box_an_action_box_and_discard_each_end_the_refusal(web, page, user, role):
+    """Every control that changes what is staged clears a refusal that described the old set."""
+    error = page.locator(ROOT + " .ea-message.ea-error")
+    _open_capped(web, page, 30)
+    _box(page, user, role).check()
+    assert _click_save_recording_dialogs(page) == []
+    assert error.count() == 1
+    _row_box(page, user).click()
+    assert error.count() == 0
+    assert _click_save_recording_dialogs(page) == []
+    assert error.count() == 1
+    _open_tab(page, "Settings")
+    assert error.count() == 1  # a tab change alone does not change what is staged
+    _action(page, user, "force_password_change").check()
+    assert error.count() == 0
+    assert _click_save_recording_dialogs(page) == []
+    assert error.count() == 1
+    page.locator(ROOT + " .ea-discard").click()
+    assert error.count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()

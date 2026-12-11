@@ -262,6 +262,45 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             columnCells(table, td.cellIndex - 1), cellEligible);
     }
 
+    // ---------------------------------------------------------------- request cap
+
+    // The whole request body in UTF-8 bytes; mirrors easyadmin_core.MAX_REQUEST_BYTES, which
+    // refuses a larger save with HTTP 413 (a unit test keeps the two equal). The server is the
+    // backstop; the page refuses first so the person keeps their edits and gets the reason.
+    var MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+
+    function requestBytes(text) {
+        return new TextEncoder().encode(text).length;
+    }
+
+    // The cap in force. A positive integer in ?ea_max_request_bytes can only lower it: a
+    // test hook, so a UI test need not stage 16 MB. The server enforces its own 16 MB
+    // whatever the page does.
+    function requestLimit() {
+        var text = urlParam('ea_max_request_bytes');
+        var asked = text !== null && /^[0-9]{1,15}$/.test(text) ? parseInt(text, 10) : 0;
+        return asked > 0 && asked < MAX_REQUEST_BYTES ? asked : MAX_REQUEST_BYTES;
+    }
+
+    // "16 MB", "17.2 MB": as easyadmin_core.megabytes.
+    function megabytes(count) {
+        var value = Math.round(count / (1024 * 1024) * 10) / 10;
+        return (value === Math.floor(value) ? String(value) : value.toFixed(1)) + ' MB';
+    }
+
+    // A size for a message: in MB under the real cap, in bytes under one lowered by the hook
+    // (which may be under 0.1 MB).
+    function sizeText(count, limit) {
+        return limit === MAX_REQUEST_BYTES ? megabytes(count) : count + ' bytes';
+    }
+
+    // The sentence the server's 413 gives, for a body of ``bytes`` over ``limit``.
+    function sizeRefusal(bytes, limit, action) {
+        return 'This ' + action + ' is ' + sizeText(bytes, limit) + ', and one ' + action +
+            ' can send at most ' + sizeText(limit, limit) + '. ' +
+            action.charAt(0).toUpperCase() + action.slice(1) + ' the changes in smaller batches.';
+    }
+
     // ---------------------------------------------------------------- export
 
     // Spreadsheet programs run a cell that starts with one of these as a
@@ -318,6 +357,12 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         lineChanged: lineChanged,
         csvCell: csvCell,
         csvText: csvText,
-        pad: pad
+        pad: pad,
+        MAX_REQUEST_BYTES: MAX_REQUEST_BYTES,
+        requestBytes: requestBytes,
+        requestLimit: requestLimit,
+        megabytes: megabytes,
+        sizeText: sizeText,
+        sizeRefusal: sizeRefusal
     };
 });
