@@ -314,10 +314,7 @@ class ConfHandler(PersistentServerConnectionApplication):
                 in_string = in_string.decode("utf-8", "replace")
             request = json.loads(in_string)
             session = request.get("session") or {}
-            query = {}
-            for pair in request.get("query") or []:
-                if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                    query[pair[0]] = pair[1]
+            query = core.query_dict(request.get("query"))
             gateway = roles_rest.SplunkdGateway(session.get("authtoken"))
             # Only the capabilities are needed.
             context = {"capabilities": gateway.caller_capabilities()}

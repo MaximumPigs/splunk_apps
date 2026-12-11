@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
 import easyadmin_conf_core as conf_core
 import easyadmin_export_core as export_core
 from easyadmin_core import (MAX_REQUEST_BYTES, EasyAdminError, GatewayError, as_list, as_text,
-                            error_payload, megabytes, request_size)
+                            check_request_size, error_payload, request_size)
 
 logger = logging.getLogger("easyadmin")
 
@@ -1578,18 +1578,6 @@ def _restart_required(gateway):
         return False
 
 
-def check_request_size(body, user="unknown"):
-    """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413)."""
-    size = request_size(body)
-    if size > MAX_REQUEST_BYTES:
-        logger.warning("user=%s action=apply refused: request is %d bytes, over the %d byte limit",
-                       user, size, MAX_REQUEST_BYTES)
-        raise EasyAdminError(
-            "This Apply is %s, and one Apply can send at most %s. Apply the changes in smaller batches."
-            % (megabytes(size), megabytes(MAX_REQUEST_BYTES)), status=413)
-    return size
-
-
 def extract_document(body):
     """The JSON document a POST carries (the page sends ``{"changes": [...]}``).
 
@@ -1635,7 +1623,7 @@ def handle_request(method, body, query, gateway, user="unknown"):
                 return 200, add_explicit(build_details(type_id, found), gateway, type_id, ns, app, name, found)
             return 200, read_model(gateway)
         if method == "POST":
-            check_request_size(body, user)
+            check_request_size(body, user, action="Apply")
             document = extract_document(body)
             if "export_objects" in document:
                 # Imported here: that module imports this one for the types.

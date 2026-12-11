@@ -640,16 +640,37 @@ def megabytes(count):
     return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
 
 
-def check_request_size(body, user="unknown"):
-    """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413)."""
+def check_request_size(body, user="unknown", action="save"):
+    """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413).
+
+    ``action`` is the word the page's button uses ("save" on the role page,
+    "Apply" on the app page); the message uses it as written, capitalised at
+    the start of a sentence, and the log line lower-cases it. Pass a literal,
+    never text from the request: it goes into the log line unescaped. Every endpoint
+    shares this one check so a fix cannot reach only one of them.
+    """
     size = request_size(body)
     if size > MAX_REQUEST_BYTES:
-        logger.warning("user=%s action=save refused: request is %d bytes, over the %d byte limit",
-                       user, size, MAX_REQUEST_BYTES)
+        logger.warning("user=%s action=%s refused: request is %d bytes, over the %d byte limit",
+                       user, action.lower(), size, MAX_REQUEST_BYTES)
         raise EasyAdminError(
-            "This save is %s, and one save can send at most %s. Save the changes in smaller batches."
-            % (megabytes(size), megabytes(MAX_REQUEST_BYTES)), status=413)
+            "This %s is %s, and one %s can send at most %s. %s the changes in smaller batches."
+            % (action, megabytes(size), action, megabytes(MAX_REQUEST_BYTES),
+               action[:1].upper() + action[1:]), status=413)
     return size
+
+
+def query_dict(pairs):
+    """A persistent-handler query (a list of [name, value] pairs) as {name: value}.
+
+    splunkd passes the query string this way; the last value wins and an
+    entry that is not a two-item list or tuple is skipped.
+    """
+    query = {}
+    for pair in pairs or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            query[pair[0]] = pair[1]
+    return query
 
 
 def extract_changes(body):

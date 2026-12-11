@@ -319,18 +319,6 @@ class AppsGateway(roles_rest.SplunkdGateway):
         self._request(collection, method="POST", postargs=dict(args))
 
 
-def _query_dict(request):
-    """The query string of a persistent-handler request as {name: value}.
-
-    splunkd passes it as a list of [name, value] pairs; the last value wins.
-    """
-    query = {}
-    for pair in request.get("query") or []:
-        if isinstance(pair, (list, tuple)) and len(pair) == 2:
-            query[pair[0]] = pair[1]
-    return query
-
-
 class AppsHandler(PersistentServerConnectionApplication):
     """GET returns the app model (or one object's settings); POST applies changes."""
 
@@ -347,7 +335,7 @@ class AppsHandler(PersistentServerConnectionApplication):
             status, payload = apps_core.handle_request(
                 request.get("method"),
                 request.get("payload"),
-                _query_dict(request),
+                core.query_dict(request.get("query")),
                 AppsGateway(session.get("authtoken")),
                 user=session.get("user") or "unknown",
             )
