@@ -1167,8 +1167,8 @@ def test_post_over_the_cap_is_refused_before_parsing_and_touches_nothing():
     body = _padded_body(apps.MAX_REQUEST_BYTES + 1)
     status, result = apps.handle_request("POST", body, {}, gateway)
     assert status == 413
-    message = result["error"] if "error" in result else json.dumps(result)
-    assert "16 MB" in message and "smaller batches" in message
+    text = result["messages"][0]["text"]
+    assert "16 MB" in text and "smaller batches" in text
     assert gateway.calls == [] and gateway.context_reads == []
     assert len(gateway.objects) == 1
 
@@ -1177,7 +1177,8 @@ def test_refusal_names_both_sizes():
     body = _padded_body(int(17.2 * 1024 * 1024))
     status, result = apps.handle_request("POST", body, {}, FakeGateway())
     assert status == 413
-    assert "17.2 MB" in json.dumps(result) and "16 MB" in json.dumps(result)
+    text = result["messages"][0]["text"]
+    assert "17.2 MB" in text and "16 MB" in text
 
 
 def test_the_apply_refusal_message_and_log_line_are_exact(caplog):
@@ -1203,7 +1204,7 @@ def test_post_over_the_cap_is_refused_for_bytes_and_form_bodies_too():
 def test_post_exactly_at_the_cap_is_not_refused_for_size():
     status, result = apps.handle_request("POST", _padded_body(apps.MAX_REQUEST_BYTES), {}, FakeGateway())
     assert status == 400
-    assert "no changes" in json.dumps(result).lower()
+    assert "no changes" in result["messages"][0]["text"].lower()
 
 
 def test_the_cap_is_in_bytes_not_characters():
