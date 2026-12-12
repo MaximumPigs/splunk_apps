@@ -1,0 +1,244 @@
+"""The shared page helpers in easyadmin_common.js, called directly and held to their Python twins.
+
+The script's comments say its helpers mirror server code ("a unit test keeps the two equal"), but
+``tests/test_easyadmin_assets.py`` only compares the constants, by regex over the source. These tests
+run the functions themselves in Node (``tests/js/easyadmin_helpers_runner.js``) and compare what
+they return with what ``easyadmin_core`` answers for the same input: how long a value is, how a
+size reads, what the 413 sentence says. Where the server has no twin (the CSV file is written by
+the page alone) the helper is held to the rules the README gives, and to Python's own ``csv``
+module reading the file back.
+
+Node is found, and a machine without it skips (CI fails), as in ``test_easyadmin_page_scripts``.
+"""
+
+import csv
+import io
+import json
+import os
+
+import pytest
+
+import easyadmin_core as core
+from test_easyadmin_page_scripts import node, run_node  # noqa: F401  (``node`` is a fixture)
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMMON = os.path.join(REPO_ROOT, "apps", "easyadmin", "appserver", "static", "easyadmin_common.js")
+RUNNER = os.path.join(REPO_ROOT, "tests", "js", "easyadmin_helpers_runner.js")
+MIB = 1024 * 1024
+
+
+def call(node, tmp_path, cases, common=COMMON):
+    """Run each ``(fn, args[, search])`` in the page script; returns the values, in order."""
+    config = tmp_path / "helpers.config.json"
+    result = tmp_path / "helpers.result.json"
+    # ensure_ascii (the default) writes a lone surrogate as an escape, so the file stays valid.
+    config.write_text(json.dumps({"cases": [
+        {"fn": c[0], "args": c[1], "search": c[2] if len(c) > 2 else ""} for c in cases]}))
+    done = run_node(node, [RUNNER, common, str(config), str(result)])
+    assert done.returncode == 0, "the runner itself failed:\n%s%s" % (done.stdout, done.stderr)
+    results = json.loads(result.read_text())["results"]
+    errors = [r["error"] for r in results if "error" in r]
+    assert not errors, "\n".join(errors)
+    return [r["value"] for r in results]
+
+
+def one(node, tmp_path, fn, *args, **kwargs):
+    return call(node, tmp_path, [(fn, list(args), kwargs.get("search", ""))])[0]
+
+
+def server_length(text):
+    """What the endpoint's ``len(value)`` sees: the text as ``json.loads`` builds it.
+
+    The page sends JSON, in which a lone surrogate is an escape and an astral character a pair
+    of them; json.loads joins a pair into one character and keeps a lone one as it is.
+    """
+    return len(json.loads(json.dumps(text)))
+
+
+# One entry per way a string's UTF-16 length and its character count can differ.
+EMOJI = "\U0001F600"
+HIGH, LOW = "\ud83d", "\ude00"
+LENGTH_CASES = [
+    "", "a", "plain ascii text", "café", "日本語", EMOJI, EMOJI * 3, "a" + EMOJI + "b",
+    HIGH, LOW, HIGH * 3, LOW * 3, LOW + HIGH, HIGH + HIGH + LOW, "x" + HIGH, LOW + "x",
+    HIGH + "x" + LOW, EMOJI + HIGH, LOW + EMOJI, EMOJI * 2 + HIGH + LOW + "z", "\u0000", "�",
+]
+
+
+def test_the_server_counts_a_surrogate_pair_as_one_character_and_a_lone_one_as_one():
+    # The premise of everything below, so a change in how Python reads JSON fails here.
+    assert server_length(EMOJI) == 1
+    assert server_length(HIGH) == 1 and server_length(LOW) == 1
+    assert server_length(HIGH + LOW) == 1
+    assert server_length(LOW + HIGH) == 2
+    assert len(EMOJI.encode("utf-16-le")) // 2 == 2   # what the page's .length says
+
+
+def test_valueLength_equals_python_len_on_the_value_the_server_reads(node, tmp_path):
+    got = call(node, tmp_path, [("valueLength", [text]) for text in LENGTH_CASES])
+    assert got == [server_length(text) for text in LENGTH_CASES]
+
+
+def test_valueLength_differs_from_the_utf16_length_where_it_must(node, tmp_path):
+    # Without this the test above would pass for a valueLength that returned text.length.
+    assert one(node, tmp_path, "valueLength", EMOJI * 10) == 10
+    assert len(json.loads(json.dumps(EMOJI * 10)).encode("utf-16-le")) // 2 == 20
+
+
+@pytest.mark.parametrize("limit", [None, 1, 5, 64, core.MAX_VALUE_LENGTH])
+def test_tooLong_agrees_with_python_len_at_the_limit(node, tmp_path, limit):
+    most = limit or core.MAX_VALUE_LENGTH
+    texts = []
+    for unit in ("a", EMOJI, HIGH, LOW, "é"):
+        for count in (most - 1, most, most + 1, 2 * most - 1, 2 * most, 2 * most + 1):
+            if count >= 0:
+                texts.append(unit * count)
+    # A pair near the end of a string that is just over the limit in units but not in characters.
+    texts.append("a" * (most - 1) + EMOJI)
+    texts.append("a" * (most - 1) + HIGH + LOW)
+    texts.append("a" * most + EMOJI)
+    got = call(node, tmp_path, [("tooLong", [text] + ([limit] if limit else [])) for text in texts])
+    assert got == [server_length(text) > most for text in texts]
+
+
+def test_tooLong_uses_the_servers_default_limit_when_none_is_given(node, tmp_path):
+    over = "a" * (core.MAX_VALUE_LENGTH + 1)
+    at = "a" * core.MAX_VALUE_LENGTH
+    assert call(node, tmp_path, [("tooLong", [over]), ("tooLong", [at]), ("tooLong", [over, 0])]) == \
+        [True, False, True]
+
+
+def test_the_shared_script_holds_the_servers_limits(node, tmp_path):
+    # The value the script really carries, not the text of its source.
+    assert one(node, tmp_path, "MAX_VALUE_LENGTH") == core.MAX_VALUE_LENGTH
+    assert one(node, tmp_path, "MAX_REQUEST_BYTES") == core.MAX_REQUEST_BYTES
+
+
+# ---------------------------------------------------------------- sizes
+
+SIZES = sorted(set([
+    0, 1, 1023, 1024, 52428, 52429, 104857, 104858, MIB // 2, MIB - 1, MIB, MIB + 1,
+    5 * MIB, 10 * MIB + 524288, 16 * MIB - 1, core.MAX_REQUEST_BYTES, core.MAX_REQUEST_BYTES + 1,
+    17 * MIB, 17 * MIB + 262144, 17 * MIB + 786432, 17 * MIB + 3 * 262144 // 2, 20 * MIB, 64 * MIB,
+    # Every size that sits exactly half-way between two tenths of a MB (x.25 and x.75), where a
+    # rounding rule shows: Python's round() takes the even tenth, Math.round the upper one.
+] + [k * 262144 for k in range(0, 80)]))
+
+
+def test_megabytes_equals_the_servers_wording(node, tmp_path):
+    got = call(node, tmp_path, [("megabytes", [count]) for count in SIZES])
+    assert got == [core.megabytes(count) for count in SIZES]
+
+
+def test_megabytes_breaks_a_tie_between_two_tenths_as_the_server_does(node, tmp_path):
+    # 0.25 MB is exactly half-way between 0.2 and 0.3: the server says 0.2, and so must the page.
+    quarter = MIB // 4
+    assert core.megabytes(quarter) == "0.2 MB"
+    assert one(node, tmp_path, "megabytes", quarter) == "0.2 MB"
+    assert core.megabytes(17 * MIB + quarter) == "17.2 MB"
+    assert one(node, tmp_path, "megabytes", 17 * MIB + quarter) == "17.2 MB"
+
+
+ACTIONS = ["save", "Apply", "export", "request"]
+
+
+@pytest.mark.parametrize("action", ACTIONS)
+def test_sizeRefusal_is_the_sentence_the_server_answers_413_with(node, tmp_path, action):
+    sizes = [core.MAX_REQUEST_BYTES + 1, 17 * MIB, 17 * MIB + MIB // 4, 20 * MIB, 64 * MIB + 5]
+    got = call(node, tmp_path, [("sizeRefusal", [n, core.MAX_REQUEST_BYTES, action]) for n in sizes])
+    for size, text in zip(sizes, got):
+        with pytest.raises(core.EasyAdminError) as caught:
+            core.check_request_size("x" * size, action=action)
+        assert caught.value.status == 413
+        assert text == str(caught.value), size
+
+
+def test_sizeRefusal_names_bytes_under_a_lowered_limit(node, tmp_path):
+    # The test hook lowers the cap under 0.1 MB, where a megabyte figure would read "0 MB".
+    text = one(node, tmp_path, "sizeRefusal", 120, 100, "save")
+    assert text == ("This save is 120 bytes, and one save can send at most 100 bytes. "
+                    "Save the changes in smaller batches.")
+
+
+def test_requestBytes_equals_the_servers_count_of_the_body_it_would_receive(node, tmp_path):
+    # The page measures the JSON text it is about to send, in which a lone surrogate is an escape.
+    bodies = [json.dumps({"changes": [{"value": text}]}) for text in
+              LENGTH_CASES + ["é" * 10, "日" * 10, EMOJI * 10, "tab\there"]]
+    bodies += ["", "a" * 1000, json.dumps(["é"], ensure_ascii=False),
+               json.dumps([EMOJI], ensure_ascii=False)]
+    got = call(node, tmp_path, [("requestBytes", [body]) for body in bodies])
+    assert got == [core.request_size(body) for body in bodies]
+
+
+def test_requestLimit_can_only_lower_the_cap(node, tmp_path):
+    cap = core.MAX_REQUEST_BYTES
+    cases = [
+        ("", cap), ("?x=1", cap), ("?ea_max_request_bytes=1000", 1000),
+        ("?a=1&ea_max_request_bytes=5", 5), ("?ea_max_request_bytes=%d" % (cap - 1), cap - 1),
+        ("?ea_max_request_bytes=%d" % cap, cap), ("?ea_max_request_bytes=%d" % (cap + 1), cap),
+        ("?ea_max_request_bytes=999999999999999", cap), ("?ea_max_request_bytes=0", cap),
+        ("?ea_max_request_bytes=-5", cap), ("?ea_max_request_bytes=1.5", cap),
+        ("?ea_max_request_bytes=abc", cap), ("?ea_max_request_bytes=", cap),
+        ("?ea_max_request_bytes=1e3", cap), ("?ea_max_request_bytes=%2B5", cap),
+        ("?ea_max_request_bytes=9999999999999999", cap),
+    ]
+    got = call(node, tmp_path, [("requestLimit", [], search) for search, _ in cases])
+    assert got == [want for _, want in cases]
+
+
+# ---------------------------------------------------------------- the CSV export
+
+GUARDED_START = ["=", "+", "-", "@", "\t", "\r"]
+CSV_VALUES = (
+    ["", "plain", "two words", "a,b", 'say "hi"', "line\nbreak", "cr\rhere", "-1", "-0", "42", "-",
+     "--1", "-1.5", "-1a", "+1", "=1+1", '=HYPERLINK("http://x")', "@SUM(A1)", "\tindented",
+     "'already", "x=y", "a-b", "a+b", "100%", "é日", EMOJI, " =lead space"]
+    + [c + "x" for c in GUARDED_START] + [c * 2 for c in GUARDED_START])
+
+
+def python_reads(cell_text):
+    """One cell, as Python's csv module reads it back."""
+    if cell_text == "":
+        return ""   # csv.reader gives no row for no text; the cell is still one empty field
+    rows = list(csv.reader(io.StringIO(cell_text, newline="")))
+    assert len(rows) == 1 and len(rows[0]) == 1, cell_text
+    return rows[0][0]
+
+
+def formula_guarded(value):
+    """What the README promises: a cell a spreadsheet would run as a formula gets an apostrophe,
+    but a plain whole number (-1 is a real value here) does not."""
+    whole_number = value[:1] == "-" and value[1:].isdigit() or value.isdigit()
+    return "'" + value if value[:1] in GUARDED_START and not whole_number else value
+
+
+def test_csvCell_guards_what_a_spreadsheet_would_run_and_leaves_the_rest(node, tmp_path):
+    got = call(node, tmp_path, [("csvCell", [value]) for value in CSV_VALUES])
+    for value, cell in zip(CSV_VALUES, got):
+        assert python_reads(cell) == formula_guarded(value), (value, cell)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("=1+1", "'=1+1"), ("+1", "'+1"), ("-x", "'-x"), ("@a", "'@a"), ("\tx", "'\tx"),
+    ("-1", "-1"), ("-250", "-250"), ("-", "'-"), ("-1.5", "'-1.5"), ("--1", "'--1"),
+    ("plain", "plain"), ("", ""), ("a,b", '"a,b"'), ('a"b', '"a""b"'), ("a\nb", '"a\nb"'),
+    ("=a,b", '"\'=a,b"'), ('="x"', '"\'=""x"""'), ("\rx", "\"'\rx\""),
+])
+def test_csvCell_matches_the_documented_examples(node, tmp_path, value, expected):
+    assert one(node, tmp_path, "csvCell", value) == expected
+
+
+def test_csvCell_writes_nothing_for_a_missing_value_and_text_for_a_number(node, tmp_path):
+    got = call(node, tmp_path, [("csvCell", [None]), ("csvCell", [0]), ("csvCell", [-1]),
+                                ("csvCell", [12]), ("csvCell", [True])])
+    assert got == ["", "0", "-1", "12", "true"]
+
+
+def test_csvText_is_a_byte_order_mark_then_crlf_rows_python_reads_back(node, tmp_path):
+    rows = [["role", "filter"], ["admin", "=cmd|' /C calc'!A0"], ["a,b", 'q"uote'], ["", "-1"],
+            ["multi\nline", EMOJI]]
+    text = one(node, tmp_path, "csvText", rows)
+    assert text.startswith("﻿")
+    assert text.endswith("\r\n")
+    back = list(csv.reader(io.StringIO(text[1:], newline="")))
+    assert back == [[formula_guarded(cell) for cell in row] for row in rows]

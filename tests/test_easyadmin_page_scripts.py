@@ -1,0 +1,418 @@
+"""Smoke tests for the Easy Admin page scripts, run in a JavaScript engine.
+
+None of the page JavaScript used to run outside a live Splunk. In #155 a one-argument slip in
+``applyTheme`` kept both pages on "Loading..." and was found only by the UI tests, about 50
+minutes into the ``live`` stage. These tests load each page's real scripts, in the order its
+view lists them, into Node's ``vm`` with a stand-in for the browser, jQuery, RequireJS and
+Splunk Web (``tests/js/easyadmin_page_harness.js``), and check that the page asks for its data
+and draws. They take a second or two.
+
+The data each page is given is built by the real Python cores, so it cannot drift from what the
+endpoints send. This is a smoke test: how a page looks and behaves stays with the UI tests.
+
+Node comes from PATH, or from the one bundled in the ``playwright`` package. With neither the
+module skips, so a machine without Node can still run the suite; under CI (``CI`` set) it fails
+instead, so the check can never silently skip there.
+"""
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+import easyadmin_apps_core as apps_core
+import easyadmin_core as core
+import easyadmin_users_core as users_core
+from easyadmin_core import GatewayError
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.join(REPO_ROOT, "apps", "easyadmin")
+STATIC_DIR = os.path.join(APP_DIR, "appserver", "static")
+VIEWS_DIR = os.path.join(APP_DIR, "default", "data", "ui", "views")
+HARNESS = os.path.join(REPO_ROOT, "tests", "js", "easyadmin_page_harness.js")
+
+NO_NODE = ("No Node.js runtime: install Node.js or the playwright package "
+           "(PLAYWRIGHT_NODEJS_PATH also works)")
+
+
+# ---------------------------------------------------------------- finding Node
+
+def _bundled_node():
+    """The Node binary inside the playwright package, or None. Any failure counts as none."""
+    try:
+        from playwright._impl._driver import compute_driver_executable
+        path = compute_driver_executable()[0]
+    except Exception:
+        return None
+    return path if path and os.path.isfile(path) else None
+
+
+def node_runtime():
+    return shutil.which("node") or _bundled_node()
+
+
+def runtime_gate(environ=None):
+    """``("path", node)``, ``("skip", reason)`` or ``("fail", reason)``.
+
+    Without a runtime, CI fails and everything else skips (see the module docstring).
+    """
+    environ = os.environ if environ is None else environ
+    node = node_runtime()
+    if node:
+        return "path", node
+    return ("fail" if environ.get("CI") else "skip"), NO_NODE
+
+
+@pytest.fixture(scope="module")
+def node():
+    kind, value = runtime_gate()
+    if kind == "fail":
+        pytest.fail(value, pytrace=False)
+    if kind == "skip":
+        pytest.skip(value)
+    return value
+
+
+def run_node(node, args, timeout=60):
+    # A copy of the environment without the variables that make Node load other code, the same
+    # lesson as git inheriting its environment (tests-git-subprocess-inherits-git-config-env).
+    env = {k: v for k, v in os.environ.items() if k not in ("NODE_OPTIONS", "NODE_PATH")}
+    return subprocess.run([node] + list(args), capture_output=True, text=True, env=env,
+                          timeout=timeout)
+
+
+# ---------------------------------------------------------------- the models
+
+class GatewayBase(object):
+    """The calls the three cores make, answered from memory."""
+
+    def current_context(self):
+        return {"username": "admin", "capabilities": ["edit_roles", "edit_user", "edit_local_apps"],
+                "roles": ["admin"]}
+
+
+class RolesGateway(GatewayBase):
+    def list_roles(self):
+        return [
+            {"name": "admin", "content": {"srchIndexesAllowed": ["main", "web"], "srchIndexesDefault": ["main"],
+                                          "imported_roles": ["power"], "capabilities": ["admin_all_objects"]}},
+            {"name": "power", "content": {"srchIndexesAllowed": ["main"], "srchIndexesDefault": [],
+                                          "imported_roles": ["user"], "capabilities": ["schedule_search"]}},
+            {"name": "user", "content": {"srchIndexesAllowed": ["main"], "capabilities": ["search"]}},
+        ]
+
+    def list_indexes(self):
+        return [{"name": name, "content": {"datatype": "event", "disabled": False}}
+                for name in ("main", "web", "_internal")]
+
+    def list_capabilities(self):
+        return ["admin_all_objects", "schedule_search", "search"]
+
+
+class UsersGateway(GatewayBase):
+    def list_users(self):
+        return [
+            {"name": "alice", "content": {"type": "Splunk", "roles": ["user"], "realname": "Alice Example",
+                                          "email": "alice@example.com", "tz": "", "defaultApp": "launcher",
+                                          "defaultAppIsUserOverride": False, "defaultAppSourceRole": "system",
+                                          "locked-out": False}},
+            {"name": "bob", "content": {"type": "Splunk", "roles": ["power", "user"], "realname": "",
+                                        "email": "", "tz": "Europe/London", "defaultApp": "search",
+                                        "defaultAppIsUserOverride": True, "defaultAppSourceRole": "user",
+                                        "locked-out": True}},
+        ]
+
+    def list_roles(self):
+        return [{"name": name, "content": {}} for name in ("user", "power", "admin")]
+
+    def list_apps(self):
+        return [{"name": name, "content": {}} for name in ("search", "launcher")]
+
+
+HOST = "https://127.0.0.1:8089"
+
+
+def knowledge_object(type_id, name, app):
+    ns = "nobody"
+    return {
+        "name": name,
+        "id": HOST + apps_core.object_path(type_id, ns, app, name),
+        "acl": {"app": app, "owner": "nobody", "sharing": "app", "perms": {"read": ["*"], "write": ["admin"]},
+                "can_change_perms": True, "can_share_app": True, "can_share_global": True,
+                "removable": True, "can_write": True},
+        "links": {"edit": "x", "list": "x", "move": "x", "remove": "x"},
+        "fields": {},
+        "content": {"disabled": False},
+    }
+
+
+class AppsGateway(GatewayBase):
+    DEFAULT_ACL = {"app": "system", "owner": "nobody", "sharing": "app",
+                   "perms": {"read": "*", "write": ["admin", "power"]},
+                   "can_change_perms": True, "can_share_app": True, "can_share_global": True}
+
+    def __init__(self):
+        self.objects = {
+            "saved/searches": [knowledge_object("savedsearch", "Errors per hour", "search"),
+                               knowledge_object("savedsearch", "Slow requests", "myapp")],
+            "data/macros": [knowledge_object("macro", "errors_only", "search")],
+        }
+
+    def list_apps(self):
+        return [{"name": name, "acl": dict(self.DEFAULT_ACL),
+                 "content": {"label": name.title(), "core": name == "launcher", "visible": True,
+                             "disabled": False, "version": "1.0"}}
+                for name in ("search", "myapp", "launcher")]
+
+    def list_objects(self, endpoint):
+        if endpoint == "datamodel/model":
+            # The page's "could not be listed" message.
+            raise GatewayError("You do not have permission.", status=403)
+        return self.objects.get(endpoint, [])
+
+    def list_role_names(self):
+        return ["admin", "power", "user"]
+
+    def list_user_names(self):
+        return ["admin", "alice"]
+
+    def caller_capabilities(self):
+        return ["edit_local_apps"]
+
+    def read_local_conf(self, conf, app):
+        return None
+
+    def restart_required(self):
+        return False
+
+
+def _ok(result):
+    # tests-setup-must-assert-its-premise: a model that is not a 200 would make every page test
+    # below pass or fail for the wrong reason.
+    status, payload = result
+    assert status == 200, payload
+    return payload
+
+
+def roles_model():
+    return _ok(core.handle_request("GET", None, RolesGateway()))
+
+
+def users_model():
+    return _ok(users_core.handle_request("GET", None, UsersGateway()))
+
+
+def apps_model():
+    return _ok(apps_core.handle_request("GET", None, None, AppsGateway()))
+
+
+# view name -> (endpoint, the model it answers with)
+PAGES = {
+    "role_management": ("/en-US/splunkd/__raw/services/easyadmin/roles", roles_model),
+    "user_management": ("/en-US/splunkd/__raw/services/easyadmin/users", users_model),
+    "app_management": ("/en-US/splunkd/__raw/services/easyadmin/apps", apps_model),
+}
+# view -> a name in its model that the page draws once the data is in (and never before).
+SHOWN = {"role_management": "power", "user_management": "alice", "app_management": "Errors per hour"}
+PREFS = "/en-US/splunkd/__raw/servicesNS/admin/user-prefs/data/user-prefs/general"
+VIEWS = sorted(PAGES)
+LIGHT = "rgb(255, 255, 255)"
+DARK = "rgb(0, 0, 0)"
+
+
+# ---------------------------------------------------------------- running a page
+
+def read_view(view):
+    """The scripts a view lists (in order, as paths) and the id and text of its root div."""
+    tree = ET.parse(os.path.join(VIEWS_DIR, view + ".xml")).getroot()
+    scripts = [os.path.join(STATIC_DIR, name.strip()) for name in tree.get("script").split(",")]
+    div = tree.find(".//div[@id]")
+    return scripts, div.get("id"), div.text
+
+
+def run_page(node, tmp_path, view, scripts=None, **overrides):
+    """Load a page in the harness; returns what it did. Overrides replace config entries."""
+    listed, root_id, loading = read_view(view)
+    endpoint, build_model = PAGES[view]
+    config = {"scripts": scripts if scripts is not None else listed, "root_id": root_id,
+              "loading_text": loading, "model": build_model(), "endpoint": endpoint,
+              "endpoint_status": 200, "prefs": {"theme": "default"}, "background": LIGHT}
+    config.update(overrides)
+    config_path = tmp_path / (view + ".config.json")
+    result_path = tmp_path / (view + ".result.json")
+    config_path.write_text(json.dumps(config))
+    done = run_node(node, [HARNESS, str(config_path), str(result_path)])
+    assert done.returncode == 0, "the harness itself failed:\n%s%s" % (done.stdout, done.stderr)
+    return json.loads(result_path.read_text())
+
+
+def failures(page):
+    return "\n\n".join(page["errors"])
+
+
+# ---------------------------------------------------------------- tests
+
+PAGE_SCRIPTS = sorted(glob.glob(os.path.join(STATIC_DIR, "easyadmin_*.js")))
+
+
+@pytest.mark.parametrize("path", PAGE_SCRIPTS, ids=os.path.basename)
+def test_page_script_parses(node, path):
+    done = run_node(node, ["--check", path])
+    assert done.returncode == 0, done.stderr
+
+
+def test_there_are_page_scripts_to_check():
+    assert len(PAGE_SCRIPTS) >= 4
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_loads_and_draws(node, tmp_path, view):
+    page = run_page(node, tmp_path, view)
+    endpoint = PAGES[view][0]
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]] == [PREFS, endpoint]
+    assert all(r["method"] == "GET" for r in page["requests"])
+    assert "Loading" not in page["root_text"]
+    assert "could not start" not in page["root_text"]
+    assert any(r["role"] == "tablist" for r in page["roles"]), page["root_text"]
+    # The data reached the page, not only its frame.
+    assert SHOWN[view] in page["root_text"], page["root_text"]
+    # App management keeps an empty live region with role=alert; only one with text is a message.
+    assert not any(r["role"] == "alert" and r["text"] for r in page["roles"]), page["roles"]
+    assert page["reloads"] == []
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_reports_an_endpoint_it_cannot_reach(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, endpoint_status=404)
+    assert page["errors"] == [], failures(page)
+    assert "The Easy Admin endpoint was not found." in page["root_text"]
+    assert "Loading" not in page["root_text"]
+    # The premise of the SHOWN check in the load test: without data the name is not drawn.
+    assert SHOWN[view] not in page["root_text"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_loads_when_the_theme_preference_cannot_be_read(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs=None)
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]] == [PREFS, PAGES[view][0]]
+    assert any(r["role"] == "tablist" for r in page["roles"])
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_says_which_script_did_not_load(node, tmp_path, view):
+    listed = read_view(view)[0]
+    without_common = [p for p in listed if not p.endswith("easyadmin_common.js")]
+    assert without_common != listed   # the premise: the view does list the shared script
+    page = run_page(node, tmp_path, view, scripts=without_common)
+    assert page["errors"] == [], failures(page)
+    assert [r["role"] for r in page["roles"]] == ["alert"]
+    assert 'could not start: the script "easyadmin_common" did not load.' in page["root_text"]
+    assert "Reload the page." in page["root_text"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_draws_dark_on_a_dark_background(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=DARK)
+    assert page["errors"] == [], failures(page)
+    assert "ea-dark" in page["root_classes"]
+    assert page["reloads"] == []
+    assert PAGES[view][0] in [r["url"] for r in page["requests"]]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_draws_light_on_a_light_background(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, background=LIGHT)
+    # A page that failed before applying a theme would have no ea-dark either.
+    assert page["errors"] == [], failures(page)
+    assert any(r["role"] == "tablist" for r in page["roles"])
+    assert "ea-dark" not in page["root_classes"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_page_reloads_once_into_the_preferred_theme(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=LIGHT)
+    assert page["errors"] == [], failures(page)
+    assert len(page["reloads"]) == 1
+    assert "theme=dark" in page["reloads"][0]
+    # The reload comes before any data is fetched, so the data is loaded once, not twice.
+    assert [r["url"] for r in page["requests"]] == [PREFS]
+
+
+def test_the_harness_catches_a_page_root_left_out_of_splunkIsDark(node, tmp_path):
+    # The #155 slip: applyTheme called splunkIsDark without the page root.
+    source = open(os.path.join(STATIC_DIR, "easyadmin_common.js"), encoding="utf-8").read()
+    # The premise, so a refactor of applyTheme fails here instead of passing vacuously.
+    assert "splunkIsDark($root))" in source
+    broken = tmp_path / "easyadmin_common.js"
+    broken.write_text(source.replace("splunkIsDark($root))", "splunkIsDark())"), encoding="utf-8")
+    for view in VIEWS:
+        scripts = [str(broken) if p.endswith("easyadmin_common.js") else p for p in read_view(view)[0]]
+        page = run_page(node, tmp_path, view, scripts=scripts)
+        assert any("splunkIsDark" in e for e in page["errors"]), "%s: %r" % (view, page["errors"])
+
+
+def test_the_harness_names_a_jquery_method_it_lacks(node, tmp_path):
+    # A gap in the stub must fail loudly, not let the page pass by accident.
+    script = tmp_path / "uses_a_missing_method.js"
+    script.write_text("require(['jquery'], function ($) { $('body').noSuchMethod(); });", encoding="utf-8")
+    page = run_page(node, tmp_path, "role_management", scripts=[str(script)])
+    assert any("jQuery stub has no .noSuchMethod()" in e for e in page["errors"]), page["errors"]
+
+
+@pytest.mark.parametrize("body", [
+    "Promise.resolve().then(function () { notDefinedAnywhere(); });",
+    "Promise.resolve().then(function () { setTimeout(function () { notDefinedAnywhere(); }, 10); });",
+], ids=["in-a-promise-callback", "in-a-timer-a-promise-queued"])
+def test_the_harness_reports_an_error_after_the_first_drain(node, tmp_path, body):
+    # Promise callbacks run after the harness's synchronous run; their errors must not be lost.
+    script = tmp_path / "late_error.js"
+    script.write_text("require(['jquery'], function ($) { %s });" % body, encoding="utf-8")
+    page = run_page(node, tmp_path, "role_management", scripts=[str(script)])
+    assert any("notDefinedAnywhere is not defined" in e for e in page["errors"]), page["errors"]
+
+
+def test_the_harness_stops_timers_that_never_settle(node, tmp_path):
+    script = tmp_path / "endless.js"
+    script.write_text("require(['jquery'], function ($) { (function again() {"
+                      " Promise.resolve().then(function () { setTimeout(again, 1); }); }()); });",
+                      encoding="utf-8")
+    page = run_page(node, tmp_path, "role_management", scripts=[str(script)])
+    assert any("timers never settled" in e for e in page["errors"]), page["errors"]
+
+
+def test_every_view_with_a_script_is_smoke_tested():
+    missing = []
+    for path in sorted(glob.glob(os.path.join(VIEWS_DIR, "*.xml"))):
+        view = os.path.splitext(os.path.basename(path))[0]
+        if ET.parse(path).getroot().get("script") and view not in PAGES:
+            missing.append(view)
+    assert missing == [], "add these views to PAGES in tests/test_easyadmin_page_scripts.py: %s" % missing
+
+
+# ---------------------------------------------------------------- the runtime gate
+
+def _no_runtime(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(sys.modules[__name__], "_bundled_node", lambda: None)
+
+
+def test_without_node_the_gate_skips_locally(monkeypatch):
+    _no_runtime(monkeypatch)
+    assert runtime_gate({}) == ("skip", NO_NODE)
+
+
+def test_without_node_the_gate_fails_in_ci(monkeypatch):
+    _no_runtime(monkeypatch)
+    assert runtime_gate({"CI": "true"}) == ("fail", NO_NODE)
+
+
+def test_with_node_the_gate_gives_its_path(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node")
+    assert runtime_gate({"CI": "true"}) == ("path", "/usr/bin/node")

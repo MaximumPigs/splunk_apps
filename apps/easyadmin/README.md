@@ -182,8 +182,11 @@ appears then, not on each keystroke.
   changed; reload and decide again.
 - **One write per role**, however many tabs the changes were on.
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
-  Providers tab) takes at most 1000 values. A larger request is refused whole
-  and nothing is written; the page keeps your edits as unsaved.
+  Providers tab) takes at most 1000 values. The page refuses a larger save at
+  the click on **Save changes**, before it asks you to confirm: it says "Nothing
+  was saved" with the size, keeps your edits as unsaved, and the refusal goes as
+  soon as you change what is staged. The endpoint refuses a larger body with HTTP
+  413 and writes nothing.
 - **Not atomic across roles.** Splunk has no transaction spanning roles. Every
   role is attempted; any that Splunk refuses are listed with Splunk's reason
   and stay marked as unsaved, while the others are applied.
@@ -316,6 +319,17 @@ the server, and read-only users can use it too.
   saved" with the size, and keeps your edits as unsaved; the refusal goes as
   soon as you change what is staged. The endpoint refuses a larger body with HTTP
   413 and writes nothing.
+- **Value length.** Splunk stores at most 1,023 characters in **Full name**,
+  **Email** or **Time zone** (counted as characters, so 1,023 emoji fit; on
+  Splunk 10.6.1 it refuses 1,024 although its message calls 1,024 the maximum).
+  On the Settings tab the page marks a longer value as you type or paste it,
+  and says how long it is and what the limit is. The text stays in the field,
+  including across a tab change, **Reload** and a save of other changes, but it
+  is not counted in **Save**; the confirmation names each value left out. The
+  **x** beside it puts the saved value back, as does **Discard changes**;
+  shortening the text to 1,023 characters or fewer stages it like any other
+  edit. The endpoint refuses a longer value with HTTP 400, for the whole save,
+  before anything is written.
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
 
@@ -1038,9 +1052,10 @@ caller), `roles` (every role the caller may see, with its `imported_roles`),
 `tz` and `defaultApp` (with `value` and the `previous` value the change was
 based on); an `action` is `unlock` or `force_password_change`. The response has
 one result per user with `status` of `updated`, `unchanged` or `error`, plus
-`updated`, `unchanged` and `failed` counts. At most 5000 changes per request and
-at most 16 MB of request body; a larger body is refused with HTTP 413 before it
-is read, and nothing is written.
+`updated`, `unchanged` and `failed` counts. At most 5000 changes per request, at most
+1023 characters in a `realname`, `email` or `tz` value (HTTP 400 otherwise; the
+model's `fields` give it as `max_length`) and at most 16 MB of request body; a
+larger body is refused with HTTP 413 before it is read, and nothing is written.
 
 ### Configuration precedence
 

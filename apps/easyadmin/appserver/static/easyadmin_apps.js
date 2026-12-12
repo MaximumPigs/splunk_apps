@@ -22,16 +22,13 @@
 require([
     'jquery',
     'splunk.util',
+    'easyadmin_common',
     'splunkjs/mvc/simplexml/ready!'
-], function ($, splunkUtil) {
+], function ($, splunkUtil, common) {
     'use strict';
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/apps');
-    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
-    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
-        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
-        + '/user-prefs/data/user-prefs/general');
     var CONF_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/conf');
     // A long list of <details> is slow to draw; past this the view asks for a filter.
     var MAX_STANZAS = 300;
@@ -39,49 +36,19 @@ require([
 
     var $root = $('#easyadmin-apps');
 
-    // ---------------------------------------------------------------- theme
+    // ---------------------------------------------------------------- shared helpers
     //
-    // Same approach as the role management page (playbook follow-user-theme):
-    // read the preference first (start), reload once with ?theme=<preference>
-    // when Splunk drew the other theme, before any data is fetched, then style
-    // the panel from the background Splunk actually drew.
-
-    function luminance(css) {
-        var parts = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/.exec(css || '');
-        if (!parts) { return null; }
-        if (parts[4] !== undefined && parseFloat(parts[4]) === 0) { return null; }
-        var channel = function (value) {
-            var c = parseFloat(value) / 255;
-            return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * channel(parts[1]) + 0.7152 * channel(parts[2]) + 0.0722 * channel(parts[3]);
-    }
-
-    function splunkIsDark() {
-        var node = $root[0] && $root[0].parentNode;
-        while (node && node.nodeType === 1) {
-            var lum = luminance(window.getComputedStyle(node).backgroundColor);
-            if (lum !== null) { return lum < 0.2; }
-            node = node.parentNode;
-        }
-        return false;
-    }
-
-    function urlParam(name) {
-        var match = new RegExp('[?&]' + name + '=([^&#]*)').exec(window.location.search);
-        return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : null;
-    }
-
-    // Loop guard: never reload when the URL already names the preferred theme.
-    function matchSplunkTheme(preference) {
-        if (preference !== 'light' && preference !== 'dark') { return false; }
-        if (urlParam('theme') === preference) { return false; }
-        if (splunkIsDark() === (preference === 'dark')) { return false; }
-        var search = window.location.search.replace(/([?&])theme=[^&#]*&?/, '$1').replace(/[?&]$/, '');
-        search += (search ? '&' : '?') + 'theme=' + encodeURIComponent(preference);
-        window.location.replace(window.location.pathname + search + window.location.hash);
-        return true;
-    }
+    // The helpers the management pages share (theme, sizes, the request cap, the start-up
+    // sequence) live in easyadmin_common.js. The dashboard's script= attribute loads that file
+    // first, which defines the module this page asks for above. They are aliased here, before
+    // anything below runs at load, because a var alias (unlike a function declaration) is not
+    // hoisted.
+    var newMap = common.newMap;
+    var size = common.size;
+    var el = common.el;
+    var requestLimit = common.requestLimit;
+    var megabytes = common.megabytes;
+    var sizeText = common.sizeText;
 
     // ---------------------------------------------------------------- icons
     //
@@ -216,29 +183,11 @@ require([
         dragKeys: null
     };
 
-    function newMap() {
-        return Object.create(null);
-    }
-
-    function size(map) {
-        var count = 0;
-        var name;
-        for (name in map) { count += 1; }
-        return count;
-    }
-
     function keys(map) {
         var list = [];
         var name;
         for (name in map) { list.push(name); }
         return list;
-    }
-
-    function el(tag, className, text) {
-        var $node = $(document.createElement(tag));
-        if (className) { $node.addClass(className); }
-        if (text !== undefined && text !== null) { $node.text(text); }
-        return $node;
     }
 
     function plural(count, one, many) {
@@ -524,9 +473,9 @@ require([
     var VERSION_MAX = 64;
     var DEFAULT_VERSION = '1.0.0';
     var MAX_CHANGES = 2000;
-    // The whole request body in UTF-8 bytes; mirrors easyadmin_apps_core.MAX_REQUEST_BYTES,
-    // which refuses a larger Apply with HTTP 413 (a unit test keeps the two equal).
-    var MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+    // The whole request body in UTF-8 bytes; mirrors easyadmin_apps_core.MAX_REQUEST_BYTES (through
+    // easyadmin_common), which refuses a larger Apply with HTTP 413 (a unit test keeps the two equal).
+    var MAX_REQUEST_BYTES = common.MAX_REQUEST_BYTES;
     var MAX_NEW_APPS = 20;
     var RESTART_NOTICE = 'Splunk asks for a restart to finish some of these changes. Restart it from ' +
         'Settings > Server controls when it suits your users; this page does not restart Splunk.';
@@ -784,31 +733,13 @@ require([
     }
 
     function requestBytes() {
-        return new TextEncoder().encode(requestBody()).length;
+        return common.requestBytes(requestBody());
     }
 
-    // The cap in force. A positive integer in ?ea_max_request_bytes can only
-    // lower it: a test hook, so a UI test need not stage 16 MB. The server
-    // enforces its own 16 MB whatever the page does.
-    function requestLimit() {
-        var text = urlParam('ea_max_request_bytes');
-        var asked = text !== null && /^[0-9]{1,15}$/.test(text) ? parseInt(text, 10) : 0;
-        return asked > 0 && asked < MAX_REQUEST_BYTES ? asked : MAX_REQUEST_BYTES;
-    }
-
-    // "16 MB", "17.2 MB": as easyadmin_apps_core.megabytes.
-    function megabytes(count) {
-        var value = Math.round(count / (1024 * 1024) * 10) / 10;
-        return (value === Math.floor(value) ? String(value) : value.toFixed(1)) + ' MB';
-    }
-
-    // Likewise for a cap lowered by the test hook, which may be under 0.1 MB.
+    // The cap in words: in MB under the real cap, in bytes under one lowered by the test hook
+    // (which may be under 0.1 MB).
     function limitText(limit) {
         return limit === MAX_REQUEST_BYTES ? megabytes(limit) : limit + ' bytes';
-    }
-
-    function sizeText(count, limit) {
-        return limit === MAX_REQUEST_BYTES ? megabytes(count) : count + ' bytes';
     }
 
     // Run a staging ``action``; if it takes the whole request over the cap,
@@ -858,31 +789,13 @@ require([
         syncApps();
     }
 
-    // Reads the theme preference from the user's own user-prefs through Splunk
-    // Web's proxy (the model endpoint does not report it), and reloads in that
-    // theme *before* the model is fetched, so the data is loaded once, not once
-    // per theme. A preference
-    // that cannot be read is not an error: the page stays in the theme Splunk
-    // drew and loads its data.
+    // Reads the saved theme preference, reloads in that theme if Splunk drew the other one,
+    // and only then loads the data.
     function start() {
-        state.busy = true;
-        render();
-        $.ajax({
-            url: PREFS_ENDPOINT,
-            type: 'GET',
-            dataType: 'json',
-            data: { output_mode: 'json' },
-            cache: false,
-            timeout: 5000
-        }).done(function (prefs) {
-            var entry = prefs && prefs.entry && prefs.entry[0];
-            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
-                return;  // reloading in the right theme; no data is loaded yet
-            }
-            load();
-        }).fail(function () {
-            load();
-        });
+        common.start($root, function () {
+            state.busy = true;
+            render();
+        }, load);
     }
 
     function load() {
@@ -3692,7 +3605,7 @@ require([
     }
 
     function render() {
-        $root.toggleClass('ea-dark', splunkIsDark());
+        common.applyTheme($root);
         if (!$body[0].parentNode) {
             // First render: replace the view's "Loading..." text with the
             // persistent live regions and the body that renders rebuild.
@@ -3996,4 +3909,24 @@ require([
     });
 
     start();
+}, function (err) {
+    // A script this page needs did not load: most often easyadmin_common.js, the helpers it
+    // shares with Role and User management (an interrupted download, or a Splunk Web that ran
+    // this script before that one). Without this the panel would say "Loading..." for ever.
+    // Plain DOM, because the shared helpers may be what is missing; the module names come from
+    // RequireJS, not from data, and go in as text.
+    require(['splunkjs/mvc/simplexml/ready!'], function () {
+        var root = document.getElementById('easyadmin-apps');
+        if (!root) { return; }
+        var missing = (err && err.requireModules) || [];
+        var message = document.createElement('div');
+        message.className = 'ea-message ea-error';
+        message.setAttribute('role', 'alert');
+        message.textContent = 'App management could not start: '
+            + (missing.length ? 'the script "' + missing.join('", "') + '" did not load. '
+                : 'a script it needs did not load. ')
+            + 'Reload the page. If this keeps happening, reinstall the Easy Admin app.';
+        root.textContent = '';
+        root.appendChild(message);
+    });
 });

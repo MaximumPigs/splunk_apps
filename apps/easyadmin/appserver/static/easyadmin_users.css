@@ -37,6 +37,7 @@
     --ea-info-edge: #6b7785;
     --ea-error-bg: #fdecea;
     --ea-error-edge: #c0392b;
+    --ea-danger: #b0281b;
     --ea-success-bg: #e8f5e9;
     --ea-success-edge: #2e7d32;
     /* Lets the browser draw checkboxes and scrollbars to match the palette. */
@@ -65,6 +66,7 @@
     --ea-info-edge: #7b8794;
     --ea-error-bg: #4a1f1c;
     --ea-error-edge: #e5534b;
+    --ea-danger: #ff8a80;
     --ea-success-bg: #1e3a24;
     --ea-success-edge: #4caf50;
     color-scheme: dark;
@@ -407,6 +409,20 @@
     width: 100%;
     min-width: 120px;
     box-sizing: border-box;
+}
+
+/* A value over the length limit: a thicker border (not colour alone) and a note in words. The
+   note takes the page's text size and wraps inside the cell however long a word is. */
+#easyadmin-users .ea-setting-cell input[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-users .ea-setting-problem {
+    margin-top: 2px;
+    color: var(--ea-danger);
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
 
 /* The x beside a staged change: discards that one change. 24 x 24 px is the

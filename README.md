@@ -63,6 +63,21 @@ keep the `splunklib` wrapper thin.
 Because module names share one namespace across apps, prefix helper modules with
 the app name.
 
+### Page-script tests
+
+[`tests/test_easyadmin_page_scripts.py`](tests/test_easyadmin_page_scripts.py) syntax-checks
+every Easy Admin page script and loads each page (Role, User and App management) in a
+JavaScript engine, against a small stand-in for the browser, jQuery, RequireJS and Splunk Web
+([`tests/js/easyadmin_page_harness.js`](tests/js/easyadmin_page_harness.js)). It fails when a
+page throws while loading or is still on "Loading..." (the #155 slip, a call missing its
+argument, shows up in under a second instead of in the UI tests). It does not judge how a page
+looks or behaves: the UI tests do that. The data comes from the real Python cores.
+
+It needs Node.js 18 or later on `PATH`, or the `playwright` Python package, whose bundled Node
+is used when there is none. Without either the tests skip locally with a message saying so,
+and fail when `CI` is set. If a page starts using a jQuery method, selector or DOM property the
+stand-in lacks, the test fails naming it; add it to the harness.
+
 ### Python version policy
 
 Apps must run on **both** Python 3.9 and 3.13, and CI tests both:
@@ -140,6 +155,10 @@ It also refuses to build when `[launcher] version` and `[id] version` in
 1. **discover** — picks the apps this PR or push changed, using
    [`scripts/changed_apps.py`](scripts/changed_apps.py)
 2. **test** — pytest on Python 3.9 and 3.13, plus a 3.9 byte-compile of all scripts
+   (this includes the Easy Admin page-script tests, which use the Node.js that the
+   `ubuntu-24.04` runner image ships; there is no `setup-node` step yet, and the tests fail
+   rather than skip under CI if Node is ever missing. Pinning one by SHA is a workflow change
+   the owner makes, because the loop's push token cannot push workflow files)
 3. **package** — builds each selected `.spl`
 4. **appinspect** — runs the AppInspect CLI against the built package, with **no
    tag filter**, so all 252 checks run

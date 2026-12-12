@@ -168,6 +168,24 @@ def test_a_bad_time_zone_and_email_are_refused(splunk, target_user):
         assert error.value.status == 400, field
 
 
+def test_a_value_splunk_cannot_store_is_refused_before_anything_is_written(splunk, target_user, role_a):
+    """splunkd stores at most 1023 characters in realname, email and tz, counted as characters
+    (item 163). The endpoint refuses a longer one for the whole save, with the length in the
+    message, so a role granted in the same save is not written either; 1023 emoji are stored."""
+    name, _password = target_user
+    with pytest.raises(SplunkError) as error:
+        _submit(splunk, [_grant(name, role_a), _setting(name, "realname", "A" * 1024, "")])
+    assert error.value.status == 400
+    assert "is 1024 characters; Splunk stores at most 1023" in str(error.value)
+    assert _roles(splunk, name) == {"user"}
+    assert _content(splunk, name).get("realname") in (None, "")
+    # The most Splunk stores, counted as characters: 1023 emoji are 2046 UTF-16 units.
+    longest = "\U0001f600" * 1023
+    assert _submit(splunk, [_setting(name, "realname", longest, "")])["updated"] == 1
+    assert _content(splunk, name)["realname"] == longest
+    assert _row(_model(splunk), name)["realname"] == longest
+
+
 def _lock_out(splunk, name):
     for _attempt in range(LOCKOUT_ATTEMPTS):
         try:
