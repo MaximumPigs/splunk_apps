@@ -282,9 +282,18 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return asked > 0 && asked < MAX_REQUEST_BYTES ? asked : MAX_REQUEST_BYTES;
     }
 
-    // "16 MB", "17.2 MB": as easyadmin_core.megabytes.
+    // "16 MB", "17.2 MB": as easyadmin_core.megabytes, which is Python's round(): a size exactly
+    // half-way between two tenths (0.25 MB) goes to the even one ("0.2 MB"), where Math.round
+    // goes up ("0.3 MB"). A size is a whole number of bytes, so dividing by 2^20 and multiplying
+    // by ten is exact and a tie is seen as one.
+    function roundedTenths(tenths) {
+        var floor = Math.floor(tenths);
+        if (tenths - floor === 0.5) { return floor % 2 === 0 ? floor : floor + 1; }
+        return Math.round(tenths);
+    }
+
     function megabytes(count) {
-        var value = Math.round(count / (1024 * 1024) * 10) / 10;
+        var value = roundedTenths(count / (1024 * 1024) * 10) / 10;
         return (value === Math.floor(value) ? String(value) : value.toFixed(1)) + ' MB';
     }
 
