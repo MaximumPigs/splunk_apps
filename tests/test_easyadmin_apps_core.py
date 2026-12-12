@@ -1219,13 +1219,17 @@ def test_the_cap_is_in_bytes_not_characters():
 
 
 def test_the_page_caps_at_the_same_size():
-    """easyadmin_apps.js refuses at staging with the server's number; they must not drift."""
+    """easyadmin_apps.js refuses at staging with the server's number (kept in easyadmin_common.js,
+    which it takes the cap from); they must not drift."""
     import os
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "apps", "easyadmin", "appserver", "static", "easyadmin_apps.js")
-    with open(path, encoding="utf-8") as handle:
+    static = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "apps", "easyadmin", "appserver", "static")
+    with open(os.path.join(static, "easyadmin_common.js"), encoding="utf-8") as handle:
+        shared = handle.read()
+    with open(os.path.join(static, "easyadmin_apps.js"), encoding="utf-8") as handle:
         source = handle.read()
-    assert "var MAX_REQUEST_BYTES = 16 * 1024 * 1024;" in source
+    assert "var MAX_REQUEST_BYTES = 16 * 1024 * 1024;" in shared
+    assert "var MAX_REQUEST_BYTES = common.MAX_REQUEST_BYTES;" in source
     assert apps.MAX_REQUEST_BYTES == 16 * 1024 * 1024
 
 

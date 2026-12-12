@@ -1126,3 +1126,135 @@ def test_a_bulk_box_an_action_box_and_discard_each_end_the_refusal(web, page, us
     page.locator(ROOT + " .ea-discard").click()
     assert error.count() == 0
     assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+# ------------------- a value over the 1023 characters Splunk stores, refused as it is typed (item 163)
+
+def _limit_note(count):
+    return "Too long to save: {:,} characters. Splunk stores at most 1,023.".format(count)
+
+
+def _note(page, user, field):
+    return _cell(_input(page, user, field)).locator(".ea-setting-problem")
+
+
+def _marked(page, user, field):
+    return _input(page, user, field).get_attribute("aria-invalid") == "true"
+
+
+def _save_label(page):
+    return page.locator(ROOT + " .ea-save").inner_text().strip()
+
+
+def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
+        web, open_view, page, user, shot):
+    page = open_view(APP, VIEW, theme="light", ready=READY)
+    _open_tab(page, "Settings")
+    field = _input(page, user, "realname")
+    field.fill("A" * 5000)                       # no blur: the mark comes while typing
+    assert _marked(page, user, "realname")
+    assert _note(page, user, "realname").inner_text() == _limit_note(5000)
+    assert _note(page, user, "realname").get_attribute("role") == "alert"
+    assert field.get_attribute("aria-describedby") == _note(page, user, "realname").get_attribute("id")
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert "ea-changed" not in _classes(_cell(field))
+    assert field.input_value() == "A" * 5000
+    shot(page, "user_management-setting-too-long-light")
+    # A redraw (tab switch) keeps what was typed and the mark.
+    _open_tab(page, "Roles")
+    _open_tab(page, "Settings")
+    assert _input(page, user, "realname").input_value() == "A" * 5000
+    assert _note(page, user, "realname").inner_text() == _limit_note(5000)
+    # So does Reload, which draws the grid again from the server.
+    page.locator(ROOT + " .ea-toolbar button:text-is('Reload')").click()
+    page.wait_for_selector(READY)
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    assert _input(page, user, "realname").input_value() == "A" * 5000
+    assert _note(page, user, "realname").inner_text() == _limit_note(5000)
+    # The same in the dark theme.
+    page = open_view(APP, VIEW, theme="dark", ready=READY)
+    _open_tab(page, "Settings")
+    _input(page, user, "email").fill("B" * 1100)
+    assert _note(page, user, "email").inner_text() == _limit_note(1100)
+    shot(page, "user_management-setting-too-long-dark")
+
+
+def test_1023_characters_are_accepted_and_counted_as_characters(users_page, user):
+    page = users_page
+    _open_tab(page, "Settings")
+    field = _input(page, user, "realname")
+    field.fill("A" * 1024)
+    assert _note(page, user, "realname").inner_text() == _limit_note(1024)
+    field.fill("A" * 1023)
+    field.blur()
+    assert not _marked(page, user, "realname")
+    assert _save_label(page) == "Save 1 change(s)"
+    # 1023 emoji are 2046 UTF-16 units but 1023 characters, as Splunk counts them.
+    field.fill("\U0001f600" * 1023)
+    field.blur()
+    assert not _marked(page, user, "realname") and _note(page, user, "realname").count() == 0
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill("\U0001f600" * 1024)
+    assert _note(page, user, "realname").inner_text() == _limit_note(1024)
+    # Spaces around the text do not count: the page saves it trimmed.
+    field.fill("  " + "A" * 1023 + "  ")
+    assert not _marked(page, user, "realname")
+
+
+def test_the_x_and_a_shorter_value_each_end_the_refusal(users_page, user):
+    page = users_page
+    _open_tab(page, "Settings")
+    field = _input(page, user, "realname")
+    before = field.input_value()
+    field.fill("Bob")
+    field.blur()
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill("A" * 5000)
+    field.blur()
+    # The staged "Bob" is gone with the text that replaced it; the x stays to put the value back.
+    assert _save_label(page) == "Save changes"
+    assert _discard(page, user, "realname").count() == 1
+    _discard(page, user, "realname").click()
+    assert field.input_value() == before
+    assert not _marked(page, user, "realname") and _note(page, user, "realname").count() == 0
+    assert _is_focused(field)
+    assert _discard(page, user, "realname").count() == 0
+    # Not only the screen: a redraw must not bring the refused text back.
+    _open_tab(page, "Roles")
+    _open_tab(page, "Settings")
+    assert _input(page, user, "realname").input_value() == before
+    assert not _marked(page, user, "realname")
+
+    field = _input(page, user, "realname")
+    field.fill("A" * 5000)
+    field.blur()
+    field.fill("Bob")
+    field.blur()
+    assert not _marked(page, user, "realname")
+    assert _save_label(page) == "Save 1 change(s)"
+
+    field.fill("A" * 5000)
+    field.blur()
+    assert page.locator(ROOT + " .ea-discard").is_enabled()   # only a refused field exists
+    page.locator(ROOT + " .ea-discard").click()
+    assert not _marked(page, user, "realname")
+    assert _input(page, user, "realname").input_value() == before
+
+
+def test_saving_other_changes_says_the_long_value_is_left_out(splunk, users_page, user, role):
+    page = users_page
+    _box(page, user, role).check()
+    _open_tab(page, "Settings")
+    before = _content(splunk, user).get("realname")
+    _input(page, user, "realname").fill("A" * 5000)
+    _input(page, user, "realname").blur()
+    message = _save(page)
+    assert message.startswith("Apply 1 change(s) to 1 user(s)?")
+    assert message.endswith("1 setting is too long to save and not included: %s / Full name." % user)
+    assert role in _roles(splunk, user)
+    assert _content(splunk, user).get("realname") == before
+    assert _input(page, user, "realname").input_value() == "A" * 5000
+    assert _marked(page, user, "realname")
+    assert _note(page, user, "realname").inner_text() == _limit_note(5000)

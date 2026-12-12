@@ -41,7 +41,9 @@ What splunkd does with each field was observed on 10.6.1 (see the README):
 * ``force-change-pass=1`` is accepted but cannot be read back, so the page can
   offer it as an action and cannot show whether one is pending.
 * ``tz``, ``email`` and ``realname`` are not validated by splunkd, so the first
-  two are checked here.
+  two are checked here. Its one check on them is length: each takes at most
+  1023 characters, counted as characters (1023 emoji are stored), and 1024 is
+  refused with HTTP 400 "exceeds maximum length of 1024 characters".
 
 Must remain valid on Python 3.9 as well as 3.13: no match statements, no
 "X | Y" annotations.
@@ -75,6 +77,12 @@ SETTINGS_FIELDS = (
 SETTING_KINDS = OrderedDict((name, kind) for name, _label, kind in SETTINGS_FIELDS)
 SETTING_LABELS = dict((name, label.lower() if name != "defaultApp" else "default app")
                       for name, label, _kind in SETTINGS_FIELDS)
+
+# The most characters splunkd stores in a text setting (see the module docstring: it refuses
+# 1024 although its message names 1024 as the maximum). Checked here so the whole save is refused
+# before anything is written, and sent to the page with each field so it can refuse first. Under
+# easyadmin_core.MAX_VALUE_LENGTH, which still bounds every string the endpoint reads.
+SETTING_MAX_LENGTH = 1023
 
 ROLE_FIELD = "roles"
 ACTIONS = ("unlock", "force_password_change")
@@ -153,6 +161,13 @@ def _user_row(entry, imports):
     }
 
 
+def _field_record(name, label, kind):
+    record = {"name": name, "label": label, "kind": kind}
+    if kind == "text":
+        record["max_length"] = SETTING_MAX_LENGTH
+    return record
+
+
 def build_model(user_entries, role_entries, app_names, context):
     """Shape users, roles and apps into the payload the page renders."""
     roles = sorted((e for e in role_entries if e.get("name")), key=lambda e: e["name"].lower())
@@ -167,7 +182,7 @@ def build_model(user_entries, role_entries, app_names, context):
         "roles": [{"name": e["name"], "imported_roles": imports[e["name"]]} for e in roles],
         "apps": sorted(set(n for n in app_names if n), key=lambda n: n.lower()),
         "users": [_user_row(e, imports) for e in users],
-        "fields": [{"name": n, "label": label, "kind": kind} for n, label, kind in SETTINGS_FIELDS],
+        "fields": [_field_record(n, label, kind) for n, label, kind in SETTINGS_FIELDS],
     }
 
 
@@ -188,6 +203,10 @@ def _clean_value(field, value, position, user):
     text = core._clean_string(value, label, position, allow_empty=True)
     if CONTROL_RE.search(text):
         raise EasyAdminError("Change %d: %s contains a control character." % (position, label))
+    # Before the format checks, so an over-long value is told its length, not that it is no email.
+    if SETTING_KINDS[field] == "text" and len(text) > SETTING_MAX_LENGTH:
+        raise EasyAdminError("Change %d: %s is %d characters; Splunk stores at most %d."
+                             % (position, label, len(text), SETTING_MAX_LENGTH))
     if field == "tz" and text:
         known = _known_time_zones()
         if not TZ_RE.match(text) or (known and text not in known):

@@ -3,9 +3,11 @@
   interactive editor (drag and drop between app boxes, a details panel, one
   bulk apply), which Dashboard Studio cannot express. version="1.1" selects
   the current jQuery, which AppInspect requires of a dashboard with custom
-  JavaScript. ASCII only, and no XML declaration (both break dark mode).
+  JavaScript. easyadmin_common.js (helpers the management pages share) must
+  come first in script=: the page script asks for its module by id. ASCII
+  only, and no XML declaration (both break dark mode).
 -->
-<dashboard version="1.1" script="easyadmin_apps.js" stylesheet="easyadmin_apps.css" hideEdit="true">
+<dashboard version="1.1" script="easyadmin_common.js, easyadmin_apps.js" stylesheet="easyadmin_apps.css" hideEdit="true">
   <label>App management</label>
   <description>Every app and the knowledge objects in it. Move or copy objects between apps, change their permissions or delete them, then apply all the changes at once.</description>
   <row>

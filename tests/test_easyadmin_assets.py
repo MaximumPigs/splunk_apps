@@ -42,6 +42,14 @@ ROLES_ONLY_CONTRAST_PAIRS = [
     ("--ea-changed", "--ea-added-bg", 3.0),
 ]
 
+# The users page marks a setting value that is too long in --ea-danger (text on the page and on
+# a hovered row; the field's border against the field's own background).
+USERS_CONTRAST_PAIRS = CONTRAST_PAIRS + [
+    ("--ea-danger", "--ea-bg", 4.5),
+    ("--ea-danger", "--ea-hover", 4.5),
+    ("--ea-danger", "--ea-input-bg", 3.0),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -76,7 +84,7 @@ APPS_CONTRAST_PAIRS = [
 SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
-    ("easyadmin_users.css", "#easyadmin-users", CONTRAST_PAIRS),
+    ("easyadmin_users.css", "#easyadmin-users", USERS_CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 
@@ -321,9 +329,10 @@ def test_the_name_offset_in_css_equals_label_below_in_the_shared_script(css):
     assert below in offsets
 
 
-@pytest.mark.parametrize("page,view", [("roles", "role_management"), ("users", "user_management")])
-def test_role_and_user_pages_load_the_shared_script_first(page, view):
-    """Item 155: the helpers both pages used to copy live in easyadmin_common.js. The page
+@pytest.mark.parametrize("page,view", [("roles", "role_management"), ("users", "user_management"),
+                                       ("apps", "app_management")])
+def test_management_pages_load_the_shared_script_first(page, view):
+    """Items 155 and 159: the helpers the pages used to copy live in easyadmin_common.js. The page
     script asks for it by module id, so the dashboard must list it first or the page stays on
     "Loading..."."""
     path = os.path.join(os.path.dirname(STATIC), "..", "default", "data", "ui", "views", view + ".xml")
@@ -341,7 +350,7 @@ def _top_level_functions(source):
     return found
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js"])
 def test_shared_helpers_are_not_copied_back(js):
     """Item 155: a helper in easyadmin_common.js must not be defined again, byte for byte, in a
     page script, or a fix made in one place misses the other. A thin wrapper that calls
@@ -363,3 +372,27 @@ def test_the_shared_script_holds_the_request_cap_and_its_test_hook():
         source = handle.read()
     assert "var MAX_REQUEST_BYTES = 16 * 1024 * 1024;" in source
     assert "ea_max_request_bytes" in source
+
+
+def test_the_shared_script_mirrors_the_value_length_limit():
+    """Item 163: the User management page refuses a setting value over the server's limit as it
+    is typed. The page keeps its own copy of the number; this keeps it equal to the server's."""
+    import easyadmin_core
+    with open(os.path.join(STATIC, "easyadmin_common.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert easyadmin_core.MAX_VALUE_LENGTH == 4096
+    assert "var MAX_VALUE_LENGTH = 4096;" in source
+
+
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
+    """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
+    shared sentence, and send the string they measured (a second JSON.stringify could differ in
+    size from the one checked)."""
+    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "common.requestBytes(body)" in source
+    assert "common.requestLimit()" in source
+    assert "common.sizeRefusal(" in source
+    assert "data: body," in source
+    assert "data: JSON.stringify" not in source

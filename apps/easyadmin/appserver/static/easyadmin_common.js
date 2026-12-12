@@ -1,7 +1,7 @@
 /*
- * Easy Admin - helpers shared by the role and user management pages.
+ * Easy Admin - helpers shared by the role, user and app management pages.
  *
- * Both pages used to carry their own copy of these functions, so a fix made on one
+ * The pages used to carry their own copy of these functions, so a fix made on one
  * could silently miss the other. They live here once, as the named module
  * 'easyadmin_common'. The dashboards list this file first in their script= attribute and
  * the page script then asks for the module by id. It is not loaded through a RequireJS
@@ -10,7 +10,7 @@
  *
  * Anything that differs between the pages is passed in (the page root, the rule for
  * which cells a select-all box covers, what to do before loading), never read from a
- * closure, so the two pages cannot pick up each other's behaviour.
+ * closure, so the pages cannot pick up each other's behaviour.
  *
  * Every value inserted into the page goes in with text(), val() or attr(), never as HTML.
  *
@@ -282,9 +282,18 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return asked > 0 && asked < MAX_REQUEST_BYTES ? asked : MAX_REQUEST_BYTES;
     }
 
-    // "16 MB", "17.2 MB": as easyadmin_core.megabytes.
+    // "16 MB", "17.2 MB": as easyadmin_core.megabytes, which is Python's round(): a size exactly
+    // half-way between two tenths (0.25 MB) goes to the even one ("0.2 MB"), where Math.round
+    // goes up ("0.3 MB"). A size is a whole number of bytes, so dividing by 2^20 and multiplying
+    // by ten is exact and a tie is seen as one.
+    function roundedTenths(tenths) {
+        var floor = Math.floor(tenths);
+        if (tenths - floor === 0.5) { return floor % 2 === 0 ? floor : floor + 1; }
+        return Math.round(tenths);
+    }
+
     function megabytes(count) {
-        var value = Math.round(count / (1024 * 1024) * 10) / 10;
+        var value = roundedTenths(count / (1024 * 1024) * 10) / 10;
         return (value === Math.floor(value) ? String(value) : value.toFixed(1)) + ' MB';
     }
 
@@ -299,6 +308,48 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return 'This ' + action + ' is ' + sizeText(bytes, limit) + ', and one ' + action +
             ' can send at most ' + sizeText(limit, limit) + '. ' +
             action.charAt(0).toUpperCase() + action.slice(1) + ' the changes in smaller batches.';
+    }
+
+    // ---------------------------------------------------------------- value length
+
+    // The most characters the endpoints read in one value; mirrors easyadmin_core.MAX_VALUE_LENGTH,
+    // which refuses a longer one with HTTP 400 for the whole save (a unit test keeps the two
+    // equal). A field Splunk stores less of brings its own, smaller limit (the users endpoint
+    // sends max_length with each text field); this is the default for one that does not.
+    var MAX_VALUE_LENGTH = 4096;
+
+    // Characters as the server counts them: Python's len() counts code points, while a string's
+    // .length (and the maxlength attribute) count UTF-16 units, so an emoji is 1 here and 2 there.
+    // A lone surrogate counts as one, as Python sees it after json.loads.
+    function valueLength(text) {
+        // A loop, not a regex match: a multi-megabyte paste must not build a match array.
+        var count = text.length;
+        var i;
+        for (i = 0; i + 1 < text.length; i += 1) {
+            var high = text.charCodeAt(i);
+            var low = text.charCodeAt(i + 1);
+            if (high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF) {
+                count -= 1;
+                i += 1;
+            }
+        }
+        return count;
+    }
+
+    // True when the text is over ``limit`` characters (MAX_VALUE_LENGTH when none is given).
+    // Typed on every keystroke, so the answer is cheap unless the length is in the one band where
+    // units and characters can disagree: at most N units is at most N characters, and over 2N
+    // units is over N characters.
+    function tooLong(text, limit) {
+        var most = limit || MAX_VALUE_LENGTH;
+        if (text.length <= most) { return false; }
+        if (text.length > 2 * most) { return true; }
+        return valueLength(text) > most;
+    }
+
+    // A count for a message, with thousands separators: "5,242,880", not "5242880".
+    function grouped(count) {
+        return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     }
 
     // ---------------------------------------------------------------- export
@@ -363,6 +414,10 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         requestLimit: requestLimit,
         megabytes: megabytes,
         sizeText: sizeText,
-        sizeRefusal: sizeRefusal
+        sizeRefusal: sizeRefusal,
+        MAX_VALUE_LENGTH: MAX_VALUE_LENGTH,
+        valueLength: valueLength,
+        tooLong: tooLong,
+        grouped: grouped
     };
 });

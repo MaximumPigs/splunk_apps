@@ -100,6 +100,13 @@ def test_role_management_page_is_installed(splunk):
     assert '<view name="role_management" default="true"' in nav["entry"][0]["content"]["eai:data"]
 
 
+def test_app_management_page_loads_the_shared_script_first(splunk):
+    """Item 159: App management takes its helpers from easyadmin_common.js, as the other two pages do."""
+    data = splunk.request("GET", "/servicesNS/nobody/%s/data/ui/views/app_management" % APP)
+    content = data["entry"][0]["content"]
+    assert 'script="easyadmin_common.js, easyadmin_apps.js"' in content["eai:data"]
+
+
 def test_app_declares_light_and_dark_themes(splunk):
     """Splunk Web applies a user's dark theme only to apps that declare it."""
     data = splunk.request("GET", "/servicesNS/nobody/%s/configs/conf-app/ui" % APP)

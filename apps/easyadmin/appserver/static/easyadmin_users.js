@@ -89,6 +89,7 @@ require([
         grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
         rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
         settingPending: newMap(), // user+field -> {value, previous}
+        settingRefused: newMap(), // user+field -> the text typed, held back for being too long
         actionPending: newMap(),  // user+action -> true
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
         exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
@@ -170,6 +171,11 @@ require([
                 dropped.push(parts[0] + ' / ' + parts[1]);
                 delete state.settingPending[name];
             }
+        }
+        // A refused value is the person's own text, so it stays whatever the reload shows; only a
+        // user who is gone takes theirs with them.
+        for (name in state.settingRefused) {
+            if (!state.byName[name.split(SEP)[0]]) { delete state.settingRefused[name]; }
         }
         for (name in state.actionPending) {
             parts = name.split(SEP);
@@ -253,6 +259,34 @@ require([
         return list;
     }
 
+    // The most characters a setting field holds: the server sends it with each text field (Splunk
+    // stores 1023), so the page and the endpoint refuse at the same length.
+    function fieldLimit(fieldName) {
+        var found = null;
+        $.each(state.data.fields, function (i, field) {
+            if (field.name === fieldName) { found = field.max_length; }
+        });
+        return found || common.MAX_VALUE_LENGTH;
+    }
+
+    // The line the confirmation adds when a value was held back for being too long: what is not
+    // in this save, so nobody finds out afterwards that it was left out.
+    function refusedNote() {
+        var labels = newMap();
+        var names = [];
+        var name;
+        $.each(state.data.fields, function (i, field) { labels[field.name] = field.label; });
+        for (name in state.settingRefused) {
+            var parts = name.split(SEP);
+            names.push(parts[0] + ' / ' + (labels[parts[1]] || parts[1]));
+        }
+        if (!names.length) { return ''; }
+        var shown = names.slice(0, 5).join(', ');
+        if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
+        return '\n\n' + names.length + (names.length === 1 ? ' setting is' : ' settings are') +
+            ' too long to save and not included: ' + shown + '.';
+    }
+
     function save() {
         var changes = collectChanges();
         if (!changes.length) { return; }
@@ -281,6 +315,7 @@ require([
             prompt += '\n\nThis changes the roles of your own account (' + state.data.user_name +
                 '). Removing roles can lock you out of this page and of Splunk administration.';
         }
+        prompt += refusedNote();
         if (!window.confirm(prompt)) {
             return;
         }
@@ -343,7 +378,7 @@ require([
         var count = pendingCount();
         $root.find('.ea-save').prop('disabled', state.busy || !count)
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
-        $root.find('.ea-discard').prop('disabled', state.busy || !count);
+        $root.find('.ea-discard').prop('disabled', state.busy || !(count || size(state.settingRefused)));
     }
 
     function tabCount(tabId) {
@@ -418,6 +453,7 @@ require([
             $actions.append(el('button', 'btn ea-discard', 'Discard changes').on('click', function () {
                 state.rolePending = newMap();
                 state.settingPending = newMap();
+                state.settingRefused = newMap();
                 state.actionPending = newMap();
                 state.message = null;
                 render();
@@ -700,7 +736,45 @@ require([
 
     function settingValue(user, field) {
         var cellKey = key(user.name, field);
+        if (cellKey in state.settingRefused) { return state.settingRefused[cellKey]; }
         return cellKey in state.settingPending ? state.settingPending[cellKey].value : user[field];
+    }
+
+    // Native trim, not $.trim: jQuery's regex backtracks badly on a long run of spaces, and this
+    // runs on whatever was pasted.
+    function trimmed(text) {
+        return String(text).trim();
+    }
+
+    var problemSeq = 0;
+
+    // Marks a field whose text is over the limit, or clears the mark: aria-invalid, the cell's
+    // ea-too-long class and a note under the field. The note is created once and its text
+    // updated in place while the person keeps typing. Its id comes from a counter, never from
+    // a user name. Returns whether the text is too long.
+    function markLength(input) {
+        var $input = $(input);
+        var $cell = $input.closest('td');
+        var text = trimmed($input.val());
+        var limit = fieldLimit($input.attr('data-field'));
+        var long = common.tooLong(text, limit);
+        var $note = $cell.find('.ea-setting-problem');
+        $cell.toggleClass('ea-too-long', long);
+        if (!long) {
+            $input.removeAttr('aria-invalid aria-describedby');
+            $note.remove();
+            return false;
+        }
+        var message = 'Too long to save: ' + common.grouped(common.valueLength(text)) +
+            ' characters. Splunk stores at most ' + common.grouped(limit) + '.';
+        if (!$note.length) {
+            problemSeq += 1;
+            $note = el('div', 'ea-setting-problem').attr({ role: 'alert', id: 'ea-setting-problem-' + problemSeq });
+            $cell.append($note);
+        }
+        $note.text(message);
+        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+        return true;
     }
 
     function appSelect(user, canEdit) {
@@ -780,11 +854,14 @@ require([
                     $row.append(textInput(user, field.name, field.label, canEdit,
                         field.name === 'tz' ? 'e.g. Europe/London' : null));
                 }
-                if (key(user.name, field.name) in state.settingPending) {
-                    $td.addClass('ea-changed');
+                var cellKey = key(user.name, field.name);
+                if (cellKey in state.settingPending) { $td.addClass('ea-changed'); }
+                if (cellKey in state.settingPending || cellKey in state.settingRefused) {
                     $row.append(discardButton(user.name, field));
                 }
                 $td.append($row);
+                // A redraw keeps a refused value, so it keeps the mark and the note too.
+                if (cellKey in state.settingRefused) { markLength($row.find('.ea-setting-input')); }
                 $tr.append($td);
             });
             var $locked = el('td', 'ea-cell ea-setting-cell');
@@ -1009,6 +1086,7 @@ require([
         return 'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
+            'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
     }
@@ -1147,25 +1225,35 @@ require([
     });
 
     // And one for every settings field. "change" fires once editing is done,
-    // not on each keystroke.
+    // not on each keystroke. A value over the limit is not staged (a save would be refused whole
+    // by the server): it is held in state.settingRefused so a redraw keeps what was typed, and any
+    // value staged earlier in this cell is dropped because the field no longer shows it.
     $root.on('change', '.ea-setting-input', function () {
         var userName = this.getAttribute('data-user');
         var field = this.getAttribute('data-field');
         var cellKey = key(userName, field);
         var loaded = loadedSetting(userName, field);
-        var value = $.trim($(this).val());
-        if (value === loaded) {
+        var raw = $(this).val();
+        var value = trimmed(raw);
+        if (common.tooLong(value, fieldLimit(field))) {
+            state.settingRefused[cellKey] = raw;
             delete state.settingPending[cellKey];
         } else {
-            state.settingPending[cellKey] = { value: value, previous: loaded };
+            delete state.settingRefused[cellKey];
+            if (value === loaded) {
+                delete state.settingPending[cellKey];
+            } else {
+                state.settingPending[cellKey] = { value: value, previous: loaded };
+            }
         }
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', cellKey in state.settingPending);
+        markLength(this);
         // Add the x only if there is none: a recreated button would swallow the click that
         // caused this blur (change fires on mousedown, click on mouseup).
         var $row = $cell.find('.ea-setting-row');
         var $button = $row.find('.ea-discard-one');
-        if (cellKey in state.settingPending) {
+        if (cellKey in state.settingPending || cellKey in state.settingRefused) {
             if (!$button.length) {
                 $row.append(discardButton(userName, { name: field, label: this.getAttribute('data-label') }));
             }
@@ -1173,6 +1261,12 @@ require([
             $button.remove();
         }
         refreshTabCounts();
+    });
+
+    // While typing: only the mark and the note, so a long paste is told at once. Nothing is
+    // staged here and no tab is redrawn; that waits for "change".
+    $root.on('input', 'input.ea-setting-input', function () {
+        markLength(this);
     });
 
     // The x beside a staged setting. Updated in place, not with render(), so the grid keeps its
@@ -1186,7 +1280,9 @@ require([
         var $input = $cell.find('.ea-setting-input');
         var loaded = loadedSetting(userName, field);
         delete state.settingPending[key(userName, field)];
+        delete state.settingRefused[key(userName, field)];
         $input.val(loaded === null || loaded === undefined ? '' : loaded);
+        markLength($input);
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
@@ -1206,7 +1302,7 @@ require([
 
     // Leaving with unsaved changes silently discards them; let the browser ask.
     $(window).on('beforeunload', function () {
-        if (pendingCount()) {
+        if (pendingCount() || size(state.settingRefused)) {
             return 'There are unsaved user changes.';
         }
         return undefined;

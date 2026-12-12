@@ -140,6 +140,12 @@ def test_model_lists_apps_fields_and_the_caller():
     assert [f["name"] for f in m["fields"]] == ["realname", "email", "tz", "defaultApp"]
 
 
+def test_each_text_field_tells_the_page_how_long_it_may_be():
+    """Item 163: the page refuses an over-long value as it is typed, at the length sent here."""
+    limits = dict((f["name"], f.get("max_length")) for f in model({})["fields"])
+    assert limits == {"realname": 1023, "email": 1023, "tz": 1023, "defaultApp": None}
+
+
 def test_can_edit_needs_the_edit_user_capability():
     assert model({}, user_capabilities=("edit_user",))["can_edit"] is True
     assert model({}, user_capabilities=("list_all_users",))["can_edit"] is False
@@ -567,3 +573,32 @@ def test_the_user_cap_is_in_bytes_and_covers_form_bodies():
 
 def test_the_user_page_shares_the_one_request_cap():
     assert users_core.MAX_REQUEST_BYTES == core.MAX_REQUEST_BYTES == 16 * 1024 * 1024
+
+
+# ------------------------------------------- value length counted as the page counts it (item 163)
+
+def test_a_setting_holds_1023_characters_counted_as_splunk_does():
+    """splunkd stores at most 1023 characters in realname, email and tz, counted as characters
+    (1023 emoji are stored; 1024 is refused with HTTP 400, observed on 10.6.1). The endpoint
+    refuses a longer value for the whole save, before anything is written, and says the length;
+    the page counts the same way. Failed before the endpoint had its own 1023 limit."""
+    for text in ("\U0001f600" * 1023, "A" * 1023):
+        plan = users_core.parse_changes([setting("u", "realname", text, "")], KNOWN)
+        assert plan["u"]["settings"]["realname"][0] == text
+    for text in ("\U0001f600" * 1024, "A" * 1024):
+        refused([setting("u", "realname", text, "")], "is 1024 characters; Splunk stores at most 1023")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("email", "a" * 1012 + "@example.com"),   # 1024: told its length, not that it is no address
+    ("tz", "Europe/" + "A" * 1017),           # 1024: likewise, not that it is no zone name
+], ids=["email", "tz"])
+def test_an_email_or_time_zone_over_1023_characters_is_refused_for_its_length(field, value):
+    assert len(value) == 1024
+    refused([setting("u", field, value, "")], "is 1024 characters; Splunk stores at most 1023")
+    # One character shorter is judged on its format, as before.
+    shorter = value[:-1] if field == "tz" else value[1:]
+    try:
+        users_core.parse_changes([setting("u", field, shorter, "")], KNOWN)
+    except core.EasyAdminError as error:
+        assert "characters" not in str(error)
