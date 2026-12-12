@@ -1,7 +1,7 @@
 /*
- * Easy Admin - helpers shared by the role and user management pages.
+ * Easy Admin - helpers shared by the role, user and app management pages.
  *
- * Both pages used to carry their own copy of these functions, so a fix made on one
+ * The pages used to carry their own copy of these functions, so a fix made on one
  * could silently miss the other. They live here once, as the named module
  * 'easyadmin_common'. The dashboards list this file first in their script= attribute and
  * the page script then asks for the module by id. It is not loaded through a RequireJS
@@ -10,7 +10,7 @@
  *
  * Anything that differs between the pages is passed in (the page root, the rule for
  * which cells a select-all box covers, what to do before loading), never read from a
- * closure, so the two pages cannot pick up each other's behaviour.
+ * closure, so the pages cannot pick up each other's behaviour.
  *
  * Every value inserted into the page goes in with text(), val() or attr(), never as HTML.
  *

@@ -329,9 +329,10 @@ def test_the_name_offset_in_css_equals_label_below_in_the_shared_script(css):
     assert below in offsets
 
 
-@pytest.mark.parametrize("page,view", [("roles", "role_management"), ("users", "user_management")])
-def test_role_and_user_pages_load_the_shared_script_first(page, view):
-    """Item 155: the helpers both pages used to copy live in easyadmin_common.js. The page
+@pytest.mark.parametrize("page,view", [("roles", "role_management"), ("users", "user_management"),
+                                       ("apps", "app_management")])
+def test_management_pages_load_the_shared_script_first(page, view):
+    """Items 155 and 159: the helpers the pages used to copy live in easyadmin_common.js. The page
     script asks for it by module id, so the dashboard must list it first or the page stays on
     "Loading..."."""
     path = os.path.join(os.path.dirname(STATIC), "..", "default", "data", "ui", "views", view + ".xml")
@@ -349,7 +350,7 @@ def _top_level_functions(source):
     return found
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js"])
 def test_shared_helpers_are_not_copied_back(js):
     """Item 155: a helper in easyadmin_common.js must not be defined again, byte for byte, in a
     page script, or a fix made in one place misses the other. A thin wrapper that calls
