@@ -12,6 +12,17 @@ ready = "#easyadmin-roles table.ea-table"
 scope = "#easyadmin-roles"
 settle_ms = 1500
 
+# The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
+# cap so one ticked cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+[[views.role_management.states]]
+name = "cap-refusal"
+query = "ea_max_request_bytes=30"
+click = [
+    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-roles .ea-save',
+]
+ready = "#easyadmin-roles .ea-message.ea-error"
+
 [views.user_management]
 # The grid exists only once the user model has loaded and rendered.
 ready = "#easyadmin-users table.ea-table"

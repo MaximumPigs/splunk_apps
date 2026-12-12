@@ -382,3 +382,17 @@ def test_the_shared_script_mirrors_the_value_length_limit():
         source = handle.read()
     assert easyadmin_core.MAX_VALUE_LENGTH == 4096
     assert "var MAX_VALUE_LENGTH = 4096;" in source
+
+
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
+    """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
+    shared sentence, and send the string they measured (a second JSON.stringify could differ in
+    size from the one checked)."""
+    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "common.requestBytes(body)" in source
+    assert "common.requestLimit()" in source
+    assert "common.sizeRefusal(" in source
+    assert "data: body," in source
+    assert "data: JSON.stringify" not in source

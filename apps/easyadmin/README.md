@@ -182,8 +182,11 @@ appears then, not on each keystroke.
   changed; reload and decide again.
 - **One write per role**, however many tabs the changes were on.
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
-  Providers tab) takes at most 1000 values. A larger request is refused whole
-  and nothing is written; the page keeps your edits as unsaved.
+  Providers tab) takes at most 1000 values. The page refuses a larger save at
+  the click on **Save changes**, before it asks you to confirm: it says "Nothing
+  was saved" with the size, keeps your edits as unsaved, and the refusal goes as
+  soon as you change what is staged. The endpoint refuses a larger body with HTTP
+  413 and writes nothing.
 - **Not atomic across roles.** Splunk has no transaction spanning roles. Every
   role is attempted; any that Splunk refuses are listed with Splunk's reason
   and stay marked as unsaved, while the others are applied.

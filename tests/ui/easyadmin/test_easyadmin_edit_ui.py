@@ -1156,3 +1156,142 @@ def test_discarding_an_added_column_drops_its_ticks_on_every_attribute(roles_pag
     page.locator(ROOT + " select.ea-field").select_option("srchIndexesAllowed")
     page.wait_for_selector(READY)
     assert _column_header(page, "splktest_added_c").count() == 0
+
+
+# ------------------------------------------- the 16 MB cap on one save (item 162)
+#
+# The endpoint refuses a body over 16 MB with HTTP 413. The page refuses first, at the click on
+# Save, before the confirmation, so the browser never uploads a body only to have it refused.
+# Reaching 16 MB through the page would take a pasted multi-MB value, so these tests open the page
+# with ?ea_max_request_bytes=<n>, a hook that can only lower the cap (as on the other two pages).
+# One staged role change is about 70 bytes of JSON, so a cap of 30 bytes is always exceeded.
+
+ERROR = ROOT + " .ea-message.ea-error"
+
+
+def _open_capped(web, page, cap):
+    web.open(page, "/app/%s/%s?ea_max_request_bytes=%s" % (APP, VIEW, cap), READY)
+    return _show_internal(page)
+
+
+def _click_save_recording(page):
+    """Click Save and return every dialog and every request to the endpoint it caused."""
+    dialogs = []
+    posts = []
+
+    def refuse(dialog):
+        dialogs.append(dialog.message)
+        dialog.dismiss()
+
+    def seen(request):
+        if request.method == "POST" and "/services/easyadmin/roles" in request.url:
+            posts.append(request.url)
+    page.on("dialog", refuse)
+    page.on("request", seen)
+    page.locator(ROOT + " .ea-save").click()
+    page.wait_for_timeout(300)  # a request that was going to be sent has been by now
+    page.remove_listener("dialog", refuse)
+    page.remove_listener("request", seen)
+    return dialogs, posts
+
+
+def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
+        web, page, role, sandbox_client, shot):
+    _open_capped(web, page, 30)
+    box = _box(page, role, "_internal")
+    box.check()
+    dialogs, posts = _click_save_recording(page)
+    assert dialogs == []   # nothing was asked: the page refused before the confirmation
+    assert posts == []     # and nothing was sent
+    message = page.locator(ERROR)
+    assert message.get_attribute("role") == "alert"
+    text = message.inner_text()
+    assert text.startswith("Nothing was saved. This save is ")
+    assert text.endswith(" bytes, and one save can send at most 30 bytes. Save the changes in smaller batches.")
+    shot(page, "role_management-over-cap")
+    # Every staged change is still staged and counted, and nothing reached splunkd.
+    assert "ea-changed" in _classes(_cell(box))
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    assert _as_set(_role(sandbox_client, role)["srchIndexesAllowed"]) == {"main"}
+    # Unticking the cell ends the refusal: it described a set that no longer exists.
+    box.uncheck()
+    assert page.locator(ERROR).count() == 0
+
+
+def test_a_setting_over_the_cap_stays_typed_and_the_x_clears_the_refusal(web, page, role):
+    _open_capped(web, page, 300)
+    _open_tab(page, "Restrictions")
+    long_value = "sourcetype=" + "a" * 400
+    _setting(page, role, "srchFilter").fill(long_value)
+    _setting(page, role, "srchFilter").press("Tab")
+    assert _click_save_recording(page) == ([], [])
+    assert "at most 300 bytes" in page.locator(ERROR).inner_text()
+    assert _setting(page, role, "srchFilter").input_value() == long_value
+    assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
+    _discard(page, role, "srchFilter").click()
+    assert page.locator(ERROR).count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def _limit_in_force(page):
+    """The cap the page enforces, read from the loaded shared module."""
+    return page.evaluate("require('easyadmin_common').requestLimit()")
+
+
+@pytest.mark.parametrize("cap", ["99999999999", "16777217", "0", "-5", "abc", ""])
+def test_the_test_hook_cannot_raise_the_cap_or_turn_it_off(web, page, role, cap):
+    _open_capped(web, page, cap)
+    assert _limit_in_force(page) == 16 * 1024 * 1024
+    _box(page, role, "_internal").check()
+    assert _click_save_recording(page) == (["Apply 1 change(s) to 1 role(s)?"], [])
+    assert page.locator(ERROR).count() == 0
+
+
+def test_a_shorter_change_set_saves_under_the_same_cap(web, page, role, sandbox_client):
+    """Not a blanket refusal: a cap that fits the body lets the save through to the confirmation."""
+    _open_capped(web, page, 4000)
+    _box(page, role, "_internal").check()
+    assert _save(page) == "Apply 1 change(s) to 1 role(s)?"
+    assert page.locator(ERROR).count() == 0
+    assert _as_set(_role(sandbox_client, role)["srchIndexesAllowed"]) == {"main", "_internal"}
+
+
+def test_a_row_box_and_discard_each_end_the_refusal(web, page, role):
+    """Every control that changes what is staged clears a refusal that described the old set."""
+    _open_capped(web, page, 30)
+    _box(page, role, "_internal").check()
+    assert _click_save_recording(page) == ([], [])
+    assert page.locator(ERROR).count() == 1
+    _open_tab(page, "Capabilities")
+    assert page.locator(ERROR).count() == 1  # a tab change alone does not change what is staged
+    page.locator('%s tr:has(.ea-role-name:text-is("%s")) .ea-select-row' % (ROOT, role)).click()
+    assert page.locator(ERROR).count() == 0
+    assert _click_save_recording(page) == ([], [])
+    assert page.locator(ERROR).count() == 1
+    page.locator(ROOT + " .ea-discard").click()
+    assert page.locator(ERROR).count() == 0
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+
+
+def test_a_column_box_reload_and_an_added_columns_x_each_end_the_refusal(web, page, role):
+    """The other paths that change or reload what is staged clear the refusal too."""
+    _open_capped(web, page, 30)
+    _box(page, role, "_internal").check()
+    assert _click_save_recording(page) == ([], [])
+    assert page.locator(ERROR).count() == 1
+    _column_box(page, "_internal").click()
+    assert page.locator(ERROR).count() == 0
+    assert _click_save_recording(page) == ([], [])
+    assert page.locator(ERROR).count() == 1
+    page.locator(ROOT + " .ea-actions button", has_text="Reload").click()
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    assert page.locator(ERROR).count() == 0
+    _add_column(page, "splktest_added_cap")
+    _box(page, role, "splktest_added_cap").check()
+    assert _click_save_recording(page) == ([], [])
+    assert page.locator(ERROR).count() == 1
+    _column_x(page, "splktest_added_cap").click()
+    assert page.locator(ERROR).count() == 0
+    assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip().startswith(
+        'Discarded the added column "splktest_added_cap"')
