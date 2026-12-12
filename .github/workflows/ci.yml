@@ -39,7 +39,8 @@ jobs:
           set -euo pipefail
           # Only packaging and AppInspect are scoped; tests always run in full.
           # The script falls back to every app whenever the range is unusable
-          # and when a shared file (packager, this workflow, waivers) changed.
+          # and when a shared file (packager, this workflow, waivers,
+          # .gitattributes) changed.
           if [ "${EVENT}" = "workflow_dispatch" ]; then
             apps="$(python3 scripts/changed_apps.py --all)"
           else

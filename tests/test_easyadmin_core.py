@@ -455,7 +455,7 @@ def test_post_exactly_at_the_cap_is_not_refused_for_size():
     assert core.request_size(body) == core.MAX_REQUEST_BYTES
     status, result = core.handle_request("POST", body, FakeGateway())
     assert status == 400
-    assert "no changes" in json.dumps(result).lower()
+    assert "no changes" in result["messages"][0]["text"].lower()
 
 
 def test_the_role_cap_is_in_bytes_and_covers_form_bodies():

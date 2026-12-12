@@ -13,7 +13,8 @@ Every app is selected when:
     push of a new branch reports an all-zero "before" SHA);
   * git cannot diff the range (a force push can orphan the old SHA);
   * a shared file changed that alters how every package is built or judged:
-    the packager, this script, the CI workflow, or an AppInspect waiver file.
+    the packager, this script, the CI workflow, .gitattributes or
+    apps/.gitattributes (line endings), or an AppInspect waiver file.
 
 Otherwise an app is selected when any file under apps/<app>/ changed. An app
 deleted in the range is dropped, since there is nothing left to package.
@@ -33,10 +34,15 @@ LOGGER = logging.getLogger("changed_apps")
 
 # Files outside apps/ whose change can alter every app's package or verdict.
 # A packager bug or a new waiver affects apps nobody edited, so all are re-run.
+# .gitattributes decides the line endings git checks out and the packager tars
+# those bytes, so it changes every package. apps/.gitattributes applies to every
+# app below it in the same way, yet as a file directly in apps/ it belongs to no app.
 SHARED_PATHS = frozenset([
     "scripts/package_app.py",
     "scripts/changed_apps.py",
     ".github/workflows/ci.yml",
+    ".gitattributes",
+    "apps/.gitattributes",
     ".appinspect.expect.yaml",
     ".appinspect.manualcheck.yaml",
     ".appinspect_api.expect.yaml",

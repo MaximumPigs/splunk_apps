@@ -93,7 +93,7 @@ def test_role_management_page_is_installed(splunk):
     data = splunk.request("GET", "/servicesNS/nobody/%s/data/ui/views/role_management" % APP)
     content = data["entry"][0]["content"]
     assert content["label"] == "Role management"
-    assert 'script="easyadmin_roles.js"' in content["eai:data"]
+    assert 'script="easyadmin_common.js, easyadmin_roles.js"' in content["eai:data"]
     assert 'id="easyadmin-roles"' in content["eai:data"]
 
     nav = splunk.request("GET", "/servicesNS/nobody/%s/data/ui/nav/default" % APP)

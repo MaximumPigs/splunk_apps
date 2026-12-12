@@ -311,6 +311,11 @@ the server, and read-only users can use it too.
   write and reports any role Splunk did not apply.
 - **Not atomic across users.** Every user is attempted; any that Splunk refuses
   are listed with Splunk's reason and stay marked as unsaved.
+- **Size limit.** One save can send at most 16 MB. The page refuses a larger
+  save before asking you to confirm or sending anything, says "Nothing was
+  saved" with the size, and keeps your edits as unsaved; the refusal goes as
+  soon as you change what is staged. The endpoint refuses a larger body with HTTP
+  413 and writes nothing.
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
 
@@ -1033,7 +1038,9 @@ caller), `roles` (every role the caller may see, with its `imported_roles`),
 `tz` and `defaultApp` (with `value` and the `previous` value the change was
 based on); an `action` is `unlock` or `force_password_change`. The response has
 one result per user with `status` of `updated`, `unchanged` or `error`, plus
-`updated`, `unchanged` and `failed` counts. At most 5000 changes per request.
+`updated`, `unchanged` and `failed` counts. At most 5000 changes per request and
+at most 16 MB of request body; a larger body is refused with HTTP 413 before it
+is read, and nothing is written.
 
 ### Configuration precedence
 

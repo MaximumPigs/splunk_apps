@@ -22,81 +22,53 @@
 require([
     'jquery',
     'splunk.util',
+    'easyadmin_common',
     'splunkjs/mvc/simplexml/ready!'
-], function ($, splunkUtil) {
+], function ($, splunkUtil, common) {
     'use strict';
 
     // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/roles');
-    // The signed-in user's saved preferences (theme), through Splunk Web's proxy.
-    var PREFS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/servicesNS/'
-        + encodeURIComponent(splunkUtil.getConfigValue('USERNAME'))
-        + '/user-prefs/data/user-prefs/general');
-    // Joins role, field and item into one key. NUL cannot occur in any of them.
-    var SEP = '\u0000';
 
     var $root = $('#easyadmin-roles');
 
-    // ---------------------------------------------------------------- theme
+    // ---------------------------------------------------------------- shared helpers
     //
-    // The page follows the user's theme preference. Classic dashboards do
-    // not pick it up on their own, so the page reads the preference first
-    // (start) and reloads with ?theme= when Splunk drew the other theme
-    // (matchSplunkTheme), before any data is fetched. The panel's palette
-    // then matches whatever Splunk drew, by measuring the background behind
-    // it rather than depending on how a given Splunk version marks its dark
-    // theme in the DOM.
-
-    // Relative luminance of an "rgb(...)"/"rgba(...)" colour, or null when it
-    // is transparent or unreadable.
-    function luminance(css) {
-        var parts = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/.exec(css || '');
-        if (!parts) { return null; }
-        if (parts[4] !== undefined && parseFloat(parts[4]) === 0) { return null; }
-        var channel = function (value) {
-            var c = parseFloat(value) / 255;
-            return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-        };
-        return 0.2126 * channel(parts[1]) + 0.7152 * channel(parts[2]) + 0.0722 * channel(parts[3]);
-    }
-
-    // True when the first opaque background behind the panel is dark.
-    function splunkIsDark() {
-        var node = $root[0] && $root[0].parentNode;
-        while (node && node.nodeType === 1) {
-            var lum = luminance(window.getComputedStyle(node).backgroundColor);
-            if (lum !== null) { return lum < 0.2; }
-            node = node.parentNode;
-        }
-        return false;
-    }
-
-    // Value of a query-string parameter in the page URL, or null.
-    function urlParam(name) {
-        var match = new RegExp('[?&]' + name + '=([^&#]*)').exec(window.location.search);
-        return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : null;
-    }
-
-    // Classic dashboards take their theme from the dashboard itself or the
-    // ?theme= URL parameter, not from the user's theme preference. When the
-    // preference (from user-prefs) is light or dark and Splunk drew
-    // the other one, reload once with ?theme=<preference>. Returns true when
-    // a reload is under way.
-    //
-    // Loop guard: if the URL already asks for the preferred theme, never
-    // reload again, even if the page still looks wrong.
-    function matchSplunkTheme(preference) {
-        if (preference !== 'light' && preference !== 'dark') { return false; }
-        if (urlParam('theme') === preference) { return false; }
-        if (splunkIsDark() === (preference === 'dark')) { return false; }
-        var search = window.location.search.replace(/([?&])theme=[^&#]*&?/, '$1').replace(/[?&]$/, '');
-        search += (search ? '&' : '?') + 'theme=' + encodeURIComponent(preference);
-        window.location.replace(window.location.pathname + search + window.location.hash);
-        return true;
-    }
+    // The helpers both management pages use (theme, CSV, select-all boxes, ...) live in
+    // easyadmin_common.js. The dashboard's script= attribute loads that file first, which
+    // defines the module this page asks for above. What differs per page (the root element,
+    // which cells a select-all box covers, what to do before loading) is passed in here.
+    var SEP = common.SEP;
+    var newMap = common.newMap;
+    var key = common.key;
+    var size = common.size;
+    var el = common.el;
+    var errorText = common.errorText;
+    var fitColumnHeads = common.fitColumnHeads;
+    var rowCells = common.rowCells;
+    var columnCells = common.columnCells;
+    var csvText = common.csvText;
+    var pad = common.pad;
 
     function applyTheme() {
-        $root.toggleClass('ea-dark', splunkIsDark());
+        common.applyTheme($root);
+    }
+
+    function lineChanged(input) {
+        common.lineChanged(input, cellEligible);
+    }
+
+    function refreshSelectBoxes(table) {
+        common.refreshSelectBoxes(table, cellEligible);
+    }
+
+    // Reads the saved theme preference, reloads in that theme if Splunk drew the other one,
+    // and only then loads the data.
+    function start() {
+        common.start($root, function () {
+            state.busy = true;
+            render();
+        }, load);
     }
 
     var state = {
@@ -119,22 +91,6 @@ require([
         busy: false,
         message: null        // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
-
-    // A prototype-less object, so an item called "constructor" is just a key.
-    function newMap() {
-        return Object.create(null);
-    }
-
-    function key() {
-        return Array.prototype.join.call(arguments, SEP);
-    }
-
-    function size(map) {
-        var count = 0;
-        var name;
-        for (name in map) { count += 1; }
-        return count;
-    }
 
     function pendingCount() {
         return size(state.matrixPending) + size(state.settingsPending);
@@ -160,28 +116,6 @@ require([
             });
         });
         return count;
-    }
-
-    function el(tag, className, text) {
-        var $node = $(document.createElement(tag));
-        if (className) { $node.addClass(className); }
-        if (text !== undefined && text !== null) { $node.text(text); }
-        return $node;
-    }
-
-    function errorText(xhr) {
-        var body = xhr && xhr.responseJSON;
-        if (body && body.messages && body.messages.length && body.messages[0].text) {
-            return body.messages[0].text;
-        }
-        if (xhr && xhr.status === 404) {
-            return 'The Easy Admin endpoint was not found. Splunk must be restarted once after ' +
-                'the app is installed or upgraded before the endpoint is registered.';
-        }
-        if (xhr && xhr.status) {
-            return 'Request failed with HTTP ' + xhr.status + '.';
-        }
-        return 'Could not reach Splunk.';
     }
 
     function currentTab() {
@@ -237,33 +171,6 @@ require([
             }
         });
         return found;
-    }
-
-    // Reads the theme preference from the user's own user-prefs through Splunk
-    // Web's proxy (the model endpoint does not report it), and reloads in that
-    // theme *before* the model is fetched, so the data is loaded once, not once
-    // per theme. A preference
-    // that cannot be read is not an error: the page stays in the theme Splunk
-    // drew and loads its data.
-    function start() {
-        state.busy = true;
-        render();
-        $.ajax({
-            url: PREFS_ENDPOINT,
-            type: 'GET',
-            dataType: 'json',
-            data: { output_mode: 'json' },
-            cache: false,
-            timeout: 5000
-        }).done(function (prefs) {
-            var entry = prefs && prefs.entry && prefs.entry[0];
-            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null)) {
-                return;  // reloading in the right theme; no data is loaded yet
-            }
-            load();
-        }).fail(function () {
-            load();
-        });
     }
 
     function load() {
@@ -744,37 +651,6 @@ require([
         return $row;
     }
 
-    // Column names are drawn out of the flow at LABEL_ANGLE degrees, so they take no room
-    // in the header row: size the row for the longest one (its width times sin(angle), plus
-    // a line's height times cos(angle), the tick box below and some slack for a late web
-    // font). Every width is read before the one write, so a big grid is measured once.
-    var LABEL_ANGLE = 40;
-    var LABEL_MAX_WIDTH = 220;
-    // LABEL_BELOW must equal the CSS `bottom: 28px` of the name and of the slanted grid-line strip.
-    var LABEL_BELOW = 28;
-    // The name starts this far along the column's right-hand line (the CSS translate).
-    var LABEL_INSET = 4;
-    var LABEL_SLACK = 4;
-
-    function fitColumnHeads(table) {
-        var labels = table.tHead.querySelectorAll('.ea-column-label');
-        if (!labels.length) { return; }
-        var radians = LABEL_ANGLE * Math.PI / 180;
-        var widest = 0;
-        var tallest = 0;
-        var i;
-        for (i = 0; i < labels.length; i += 1) {
-            widest = Math.max(widest, labels[i].offsetWidth);
-            // A label holding an x is taller than a line of text.
-            tallest = Math.max(tallest, labels[i].offsetHeight);
-        }
-        // A grid in a hidden container measures 0: assume the longest allowed name.
-        if (!widest) { widest = LABEL_MAX_WIDTH; }
-        var line = tallest || 18;
-        table.tHead.rows[0].style.height = Math.ceil(
-            (widest + LABEL_INSET) * Math.sin(radians) + (line + 1) * Math.cos(radians)) + LABEL_BELOW + LABEL_SLACK + 'px';
-    }
-
     function renderMatrix(tab, $wrap) {
         var grid = shownGrid(tab);
         state.grid = { tab: tab.id, grid: grid };
@@ -886,80 +762,6 @@ require([
         if (!state.data.can_edit) { return false; }
         return !(input.getAttribute('data-field') === 'imported_roles' &&
             input.getAttribute('data-item') === input.getAttribute('data-role'));
-    }
-
-    // Checked when every cell it covers is ticked, half-ticked when some are,
-    // disabled when it covers nothing the person may change.
-    function setSelectBox(box, ticked, eligible) {
-        box.disabled = !eligible;
-        box.checked = eligible > 0 && ticked === eligible;
-        box.indeterminate = ticked > 0 && ticked < eligible;
-    }
-
-    function rowCells(tr) {
-        var inputs = [];
-        var i;
-        for (i = 1; i < tr.cells.length; i += 1) { inputs.push(tr.cells[i].firstChild); }
-        return inputs;
-    }
-
-    function columnCells(table, index) {
-        var rows = table.tBodies[0].rows;
-        var inputs = [];
-        var i;
-        for (i = 0; i < rows.length; i += 1) { inputs.push(rows[i].cells[index + 1].firstChild); }
-        return inputs;
-    }
-
-    function updateLineBox(box, inputs) {
-        var ticked = 0;
-        var eligible = 0;
-        var i;
-        for (i = 0; i < inputs.length; i += 1) {
-            if (cellEligible(inputs[i])) {
-                eligible += 1;
-                if (inputs[i].checked) { ticked += 1; }
-            }
-        }
-        setSelectBox(box, ticked, eligible);
-    }
-
-    // Every header box, in one pass over the cells.
-    function refreshSelectBoxes(table) {
-        var rows = table.tBodies[0].rows;
-        var heads = table.tHead.rows[0].cells;
-        var columns = heads.length - 1;
-        var ticked = [];
-        var eligible = [];
-        var i;
-        var j;
-        for (j = 0; j < columns; j += 1) { ticked.push(0); eligible.push(0); }
-        for (i = 0; i < rows.length; i += 1) {
-            var rowTicked = 0;
-            var rowEligible = 0;
-            for (j = 0; j < columns; j += 1) {
-                var input = rows[i].cells[j + 1].firstChild;
-                if (cellEligible(input)) {
-                    rowEligible += 1;
-                    eligible[j] += 1;
-                    if (input.checked) { rowTicked += 1; ticked[j] += 1; }
-                }
-            }
-            setSelectBox(rows[i].cells[0].querySelector('.ea-select-row'), rowTicked, rowEligible);
-        }
-        for (j = 0; j < columns; j += 1) {
-            setSelectBox(heads[j + 1].querySelector('.ea-select-column'), ticked[j], eligible[j]);
-        }
-    }
-
-    // After one cell moved: its row's box and its column's box.
-    function lineChanged(input) {
-        var td = input.parentNode;
-        var tr = td.parentNode;
-        var table = tr.parentNode.parentNode;
-        updateLineBox(tr.cells[0].querySelector('.ea-select-row'), rowCells(tr));
-        updateLineBox(table.tHead.rows[0].cells[td.cellIndex].querySelector('.ea-select-column'),
-            columnCells(table, td.cellIndex - 1));
     }
 
     function displayValue(field, value) {
@@ -1105,29 +907,6 @@ require([
             .prop('disabled', state.busy || exportIsEmpty(tab));
     }
 
-    // Spreadsheet programs run a cell that starts with one of these as a
-    // formula, so a role's own text (a search filter, a default app) could
-    // act on whoever opens the file. A leading apostrophe makes it text. A
-    // plain whole number stays as it is: -1 is a real value here.
-    function csvCell(value) {
-        var text = value === null || value === undefined ? '' : String(value);
-        if (/^[=+\-@\t\r]/.test(text) && !/^-?\d+$/.test(text)) {
-            text = "'" + text;
-        }
-        if (/[",\r\n]/.test(text)) {
-            text = '"' + text.replace(/"/g, '""') + '"';
-        }
-        return text;
-    }
-
-    function csvText(rows) {
-        // The byte order mark makes spreadsheet programs read the file as
-        // UTF-8; written as an escape to keep this source ASCII.
-        return '\uFEFF' + $.map(rows, function (row) {
-            return $.map(row, csvCell).join(',') + '\r\n';
-        }).join('');
-    }
-
     function matrixRows(tab) {
         var field = state.fieldByTab[tab.id];
         var columns = exportColumns(tab);
@@ -1169,10 +948,6 @@ require([
             rows.push(row);
         });
         return rows;
-    }
-
-    function pad(number) {
-        return (number < 10 ? '0' : '') + number;
     }
 
     function exportFileName(tab) {
@@ -1473,4 +1248,24 @@ require([
     });
 
     start();
+}, function (err) {
+    // A script this page needs did not load: most often easyadmin_common.js, the helpers it
+    // shares with User management (an interrupted download, or a Splunk Web that ran this
+    // script before that one). Without this the panel would say "Loading..." for ever. Plain
+    // DOM, because the shared helpers may be what is missing; the module names come from
+    // RequireJS, not from data, and go in as text.
+    require(['splunkjs/mvc/simplexml/ready!'], function () {
+        var root = document.getElementById('easyadmin-roles');
+        if (!root) { return; }
+        var missing = (err && err.requireModules) || [];
+        var message = document.createElement('div');
+        message.className = 'ea-message ea-error';
+        message.setAttribute('role', 'alert');
+        message.textContent = 'Role management could not start: '
+            + (missing.length ? 'the script "' + missing.join('", "') + '" did not load. '
+                : 'a script it needs did not load. ')
+            + 'Reload the page. If this keeps happening, reinstall the Easy Admin app.';
+        root.textContent = '';
+        root.appendChild(message);
+    });
 });

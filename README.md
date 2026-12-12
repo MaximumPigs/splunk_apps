@@ -155,7 +155,9 @@ instead when:
 
 - the run was started by hand (**Run workflow**, `workflow_dispatch`);
 - a shared file changed: `scripts/package_app.py`, `scripts/changed_apps.py`,
-  `.github/workflows/ci.yml` or any `.appinspect*.yaml` waiver file;
+  `.github/workflows/ci.yml`, `.gitattributes` or `apps/.gitattributes` (they
+  set the line endings of every packaged file) or any `.appinspect*.yaml`
+  waiver file;
 - there is no usable commit to compare against, such as the first push of a new
   branch or a force push that orphaned the old tip.
 
