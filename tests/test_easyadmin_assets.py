@@ -42,6 +42,14 @@ ROLES_ONLY_CONTRAST_PAIRS = [
     ("--ea-changed", "--ea-added-bg", 3.0),
 ]
 
+# The users page marks a setting value that is too long in --ea-danger (text on the page and on
+# a hovered row; the field's border against the field's own background).
+USERS_CONTRAST_PAIRS = CONTRAST_PAIRS + [
+    ("--ea-danger", "--ea-bg", 4.5),
+    ("--ea-danger", "--ea-hover", 4.5),
+    ("--ea-danger", "--ea-input-bg", 3.0),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -76,7 +84,7 @@ APPS_CONTRAST_PAIRS = [
 SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
-    ("easyadmin_users.css", "#easyadmin-users", CONTRAST_PAIRS),
+    ("easyadmin_users.css", "#easyadmin-users", USERS_CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 
@@ -363,3 +371,13 @@ def test_the_shared_script_holds_the_request_cap_and_its_test_hook():
         source = handle.read()
     assert "var MAX_REQUEST_BYTES = 16 * 1024 * 1024;" in source
     assert "ea_max_request_bytes" in source
+
+
+def test_the_shared_script_mirrors_the_value_length_limit():
+    """Item 163: the User management page refuses a setting value over the server's limit as it
+    is typed. The page keeps its own copy of the number; this keeps it equal to the server's."""
+    import easyadmin_core
+    with open(os.path.join(STATIC, "easyadmin_common.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert easyadmin_core.MAX_VALUE_LENGTH == 4096
+    assert "var MAX_VALUE_LENGTH = 4096;" in source

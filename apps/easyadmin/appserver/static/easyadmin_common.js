@@ -301,6 +301,48 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             action.charAt(0).toUpperCase() + action.slice(1) + ' the changes in smaller batches.';
     }
 
+    // ---------------------------------------------------------------- value length
+
+    // The most characters the endpoints read in one value; mirrors easyadmin_core.MAX_VALUE_LENGTH,
+    // which refuses a longer one with HTTP 400 for the whole save (a unit test keeps the two
+    // equal). A field Splunk stores less of brings its own, smaller limit (the users endpoint
+    // sends max_length with each text field); this is the default for one that does not.
+    var MAX_VALUE_LENGTH = 4096;
+
+    // Characters as the server counts them: Python's len() counts code points, while a string's
+    // .length (and the maxlength attribute) count UTF-16 units, so an emoji is 1 here and 2 there.
+    // A lone surrogate counts as one, as Python sees it after json.loads.
+    function valueLength(text) {
+        // A loop, not a regex match: a multi-megabyte paste must not build a match array.
+        var count = text.length;
+        var i;
+        for (i = 0; i + 1 < text.length; i += 1) {
+            var high = text.charCodeAt(i);
+            var low = text.charCodeAt(i + 1);
+            if (high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF) {
+                count -= 1;
+                i += 1;
+            }
+        }
+        return count;
+    }
+
+    // True when the text is over ``limit`` characters (MAX_VALUE_LENGTH when none is given).
+    // Typed on every keystroke, so the answer is cheap unless the length is in the one band where
+    // units and characters can disagree: at most N units is at most N characters, and over 2N
+    // units is over N characters.
+    function tooLong(text, limit) {
+        var most = limit || MAX_VALUE_LENGTH;
+        if (text.length <= most) { return false; }
+        if (text.length > 2 * most) { return true; }
+        return valueLength(text) > most;
+    }
+
+    // A count for a message, with thousands separators: "5,242,880", not "5242880".
+    function grouped(count) {
+        return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    }
+
     // ---------------------------------------------------------------- export
 
     // Spreadsheet programs run a cell that starts with one of these as a
@@ -363,6 +405,10 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         requestLimit: requestLimit,
         megabytes: megabytes,
         sizeText: sizeText,
-        sizeRefusal: sizeRefusal
+        sizeRefusal: sizeRefusal,
+        MAX_VALUE_LENGTH: MAX_VALUE_LENGTH,
+        valueLength: valueLength,
+        tooLong: tooLong,
+        grouped: grouped
     };
 });
