@@ -352,6 +352,60 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     }
 
+    // The most values a list setting may hold; mirrors easyadmin_core.MAX_LIST_VALUES, which
+    // counts the list as sent (a unit test keeps the two equal).
+    var MAX_LIST_VALUES = 1000;
+
+    // A comma-separated list as the page sends it: trimmed, empty entries dropped, repeats
+    // dropped, first-seen order kept. De-duplicated with a map, not a search of the list so
+    // far: that was quadratic (40,000 values took 1.5 s, against 17 ms) and this runs on every
+    // keystroke of a paste.
+    function parseList(text) {
+        var seen = newMap();
+        var items = [];
+        var parts = String(text).split(',');
+        var i;
+        for (i = 0; i < parts.length; i += 1) {
+            var part = parts[i].trim();
+            if (part && !seen[part]) {
+                seen[part] = true;
+                items.push(part);
+            }
+        }
+        return items;
+    }
+
+    // Why the server would refuse what the person typed into a setting field, as a sentence, or
+    // '' when it would not. ``kind`` is 'list' or anything else (text, whole number). The server
+    // is the authority; this only says so before the save. A list is judged as the page sends
+    // it (see parseList): the count first, as the server checks it first, then each value.
+    function settingProblem(text, kind) {
+        var limit = grouped(MAX_VALUE_LENGTH);
+        var value;
+        if (kind !== 'list') {
+            value = String(text).trim();
+            if (!tooLong(value)) { return ''; }
+            return 'Too long to save: ' + grouped(valueLength(value)) +
+                ' characters. Easy Admin saves at most ' + limit + '.';
+        }
+        // Under 2 * MAX_LIST_VALUES characters there cannot be more than MAX_LIST_VALUES values
+        // (each needs a comma), and no value can be over the limit: the common case costs nothing.
+        if (String(text).length <= 2 * MAX_LIST_VALUES - 1) { return ''; }
+        var values = parseList(text);
+        if (values.length > MAX_LIST_VALUES) {
+            return 'Too many values to save: ' + grouped(values.length) +
+                '. Easy Admin saves at most ' + grouped(MAX_LIST_VALUES) + '.';
+        }
+        var longest = 0;
+        var i;
+        for (i = 0; i < values.length; i += 1) {
+            if (tooLong(values[i])) { longest = Math.max(longest, valueLength(values[i])); }
+        }
+        if (!longest) { return ''; }
+        return 'Too long to save: one value is ' + grouped(longest) +
+            ' characters. Easy Admin saves at most ' + limit + ' per value.';
+    }
+
     // ---------------------------------------------------------------- export
 
     // Spreadsheet programs run a cell that starts with one of these as a
@@ -418,6 +472,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         MAX_VALUE_LENGTH: MAX_VALUE_LENGTH,
         valueLength: valueLength,
         tooLong: tooLong,
-        grouped: grouped
+        grouped: grouped,
+        MAX_LIST_VALUES: MAX_LIST_VALUES,
+        parseList: parseList,
+        settingProblem: settingProblem
     };
 });

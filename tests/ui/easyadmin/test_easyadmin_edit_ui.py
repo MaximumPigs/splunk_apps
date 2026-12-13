@@ -1295,3 +1295,236 @@ def test_a_column_box_reload_and_an_added_columns_x_each_end_the_refusal(web, pa
     assert page.locator(ERROR).count() == 0
     assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip().startswith(
         'Discarded the added column "splktest_added_cap"')
+
+
+# ------------- a setting value the server would refuse, marked as it is typed (item 165)
+
+SEARCH_FILTER = "srchFilter"
+PROVIDERS = "srchFederatedProvidersAllowed"
+QUOTA = "srchJobsQuota"
+EMOJI = "\U0001f600"
+
+
+def _long_note(count):
+    return "Too long to save: {:,} characters. Easy Admin saves at most 4,096.".format(count)
+
+
+def _problem(page, role, field):
+    return _cell(_setting(page, role, field)).locator(".ea-setting-problem")
+
+
+def _marked(page, role, field):
+    return _setting(page, role, field).get_attribute("aria-invalid") == "true"
+
+
+def _save_label(page):
+    return page.locator(ROOT + " .ea-save").inner_text().strip()
+
+
+def _distinct(count):
+    return ",".join("v%d" % n for n in range(count))
+
+
+# The note's colour in each palette (--ea-danger in easyadmin_roles.css).
+DANGER = {"light": "rgb(176, 40, 27)", "dark": "rgb(255, 138, 128)"}
+
+
+def _draw_palette(page, theme):
+    """Draw the page's own content in ``theme`` by setting the class the page sets itself.
+
+    ?theme= alone does not do it: the page follows the signed-in user's saved theme, so on a box
+    whose user prefers dark a "light" screenshot came out dark. Splunk's chrome around the panel
+    keeps its theme; any render() puts the page's own theme back."""
+    page.evaluate("([root, dark]) => root.classList.toggle('ea-dark', dark)",
+                  [page.locator(ROOT).element_handle(), theme == "dark"])
+
+
+def _colour(locator):
+    return locator.evaluate("node => getComputedStyle(node).color")
+
+
+def test_a_setting_over_4096_characters_is_marked_as_typed_and_not_staged(open_view, role, shot):
+    page = open_view(APP, VIEW, theme="light", ready=READY)
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)                       # no blur: the mark comes while typing
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    assert _problem(page, role, SEARCH_FILTER).get_attribute("role") == "alert"
+    assert field.get_attribute("aria-describedby") == \
+        _problem(page, role, SEARCH_FILTER).get_attribute("id")
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert "ea-changed" not in _classes(_cell(field))
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+    assert field.input_value() == "A" * 5000
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    _draw_palette(page, "light")
+    assert _colour(_problem(page, role, SEARCH_FILTER)) == DANGER["light"]
+    shot(page, "role_management-setting-too-long-light")
+    # A redraw (tab switch) keeps what was typed and the mark.
+    _open_tab(page, "Resources")
+    _open_tab(page, "Restrictions")
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    # So does Reload, which draws the grid again from the server.
+    page.locator(ROOT + " .ea-actions button:text-is('Reload')").click()
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    # The same in the dark theme.
+    page = open_view(APP, VIEW, theme="dark", ready=READY)
+    _open_tab(page, "Restrictions")
+    _setting(page, role, SEARCH_FILTER).fill("B" * 4100)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4100)
+    _draw_palette(page, "dark")
+    assert _colour(_problem(page, role, SEARCH_FILTER)) == DANGER["dark"]
+    shot(page, "role_management-setting-too-long-dark")
+
+
+def test_4096_characters_are_accepted_and_counted_as_characters(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 4097)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4097)
+    field.fill("A" * 4096)
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _save_label(page) == "Save 1 change(s)"
+    # 4,096 emoji are 8,192 UTF-16 units but 4,096 characters, as the server counts them.
+    field.fill(EMOJI * 4096)
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill(EMOJI * 4097)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4097)
+    # Spaces around the text do not count: the page saves it trimmed.
+    field.fill("  " + "A" * 4096 + "  ")
+    assert not _marked(page, role, SEARCH_FILTER)
+
+
+def test_a_whole_number_field_is_marked_the_same_way(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    field.fill("1" * 5000)
+    assert _problem(page, role, QUOTA).inner_text() == _long_note(5000)
+    field.blur()
+    assert _save_label(page) == "Save changes"
+
+
+def test_a_list_is_refused_for_too_many_values_or_one_long_value(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Providers")
+    field = _setting(page, role, PROVIDERS)
+    many = "Too many values to save: 1,001. Easy Admin saves at most 1,000."
+    field.fill(_distinct(1001))
+    assert _problem(page, role, PROVIDERS).inner_text() == many
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    # 1,001 entries of which two are the same are 1,000 values: the page sends them de-duplicated.
+    field.fill(_distinct(1000) + ",v0")
+    field.blur()
+    assert not _marked(page, role, PROVIDERS)
+    assert _save_label(page) == "Save 1 change(s)"
+    # Empty entries are not values.
+    field.fill("a,,b, ,")
+    assert not _marked(page, role, PROVIDERS)
+    # One value over the limit is named by its own length, not the list's.
+    field.fill("ok, " + "A" * 5000)
+    assert _problem(page, role, PROVIDERS).inner_text() == (
+        "Too long to save: one value is 5,000 characters. Easy Admin saves at most 4,096 per value.")
+    field.fill("A" * 4100 + "," + "B" * 6000)
+    assert "one value is 6,000 characters" in _problem(page, role, PROVIDERS).inner_text()
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    # Both rules fail: the count wins, as the server checks it first.
+    field.fill(_distinct(1001) + "," + "A" * 5000)
+    assert _problem(page, role, PROVIDERS).inner_text().startswith("Too many values to save: 1,002.")
+
+
+def test_the_x_a_shorter_value_and_discard_changes_each_end_the_refusal(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    before = field.input_value()
+    field.fill("sourcetype=splktest")
+    field.blur()
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill("A" * 5000)
+    field.blur()
+    # The staged edit is gone with the text that replaced it; the x stays to put the value back.
+    assert _save_label(page) == "Save changes"
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    _discard(page, role, SEARCH_FILTER).click()
+    assert field.input_value() == before
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _is_focused(field)
+    assert _discard(page, role, SEARCH_FILTER).count() == 0
+    # Not only the screen: a redraw must not bring the refused text back.
+    _open_tab(page, "Resources")
+    _open_tab(page, "Restrictions")
+    assert _setting(page, role, SEARCH_FILTER).input_value() == before
+    assert not _marked(page, role, SEARCH_FILTER)
+
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)
+    field.blur()
+    field.fill("sourcetype=splktest")
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _save_label(page) == "Save 1 change(s)"
+
+    field.fill("A" * 5000)
+    field.blur()
+    page.locator(ROOT + " .ea-discard").click()       # discard what is staged, then the refusal
+    page.locator(ROOT + " .ea-discard").wait_for(state="visible")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)
+    field.blur()
+    assert page.locator(ROOT + " .ea-discard").is_enabled()   # only a refused value exists
+    page.locator(ROOT + " .ea-discard").click()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == before
+
+
+def test_saving_other_changes_says_the_long_value_is_left_out(
+        roles_page, role, sandbox_client):
+    page = roles_page
+    _box(page, role, "_internal").check()
+    _open_tab(page, "Restrictions")
+    before = _role(sandbox_client, role).get(SEARCH_FILTER)
+    _setting(page, role, SEARCH_FILTER).fill("A" * 5000)
+    _setting(page, role, SEARCH_FILTER).blur()
+    message = _save(page)
+    assert message.startswith("Apply 1 change(s) to 1 role(s)?")
+    assert message.endswith("\n\n1 setting is too long to save and not included: %s / Search filter."
+                            % role)
+    content = _role(sandbox_client, role)
+    assert "_internal" in _as_set(content["srchIndexesAllowed"])
+    assert content.get(SEARCH_FILTER) == before
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+
+
+def test_leaving_with_only_a_refused_value_asks_first(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    _setting(page, role, SEARCH_FILTER).fill("A" * 5000)
+    _setting(page, role, SEARCH_FILTER).blur()
+    seen = []
+
+    def answer(dialog):
+        seen.append(dialog.type)
+        dialog.accept()
+    page.on("dialog", answer)
+    page.close(run_before_unload=True)
+    page.wait_for_event("close")
+    assert seen == ["beforeunload"]

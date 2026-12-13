@@ -171,6 +171,22 @@ checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
 
+**Value length.** Easy Admin saves at most 4,096 characters in one setting
+value, and at most 1,000 values in a list. A text or whole-number value over
+4,096 characters (counted as characters, so 4,096 emoji fit; spaces around the
+text do not count) is marked as you type or paste it, with a note under the
+field that says how long it is and what the limit is. A list is checked as it
+would be saved: repeats and empty entries are dropped first, then it is marked
+when it has more than 1,000 values, or when one value is over 4,096 characters
+(the note then gives that value's length). The text stays in the field,
+including across a tab change, **Reload** and a save of other changes, but it
+is not counted in **Save** or the tab counts, and the confirmation names each
+value left out. The **x** beside it puts the saved value back, as does
+**Discard changes**; shortening the text stages it like any other edit. This is
+Easy Admin's limit, not Splunk's: in a test, splunkd stored a 4,097-character
+search filter. The endpoint refuses a longer value with HTTP 400, for the whole
+save, before anything is written.
+
 ## How a save is applied
 
 - **Checkbox changes are deltas.** Each role is re-read immediately before it
@@ -1018,7 +1034,8 @@ settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `previous` is the value the change was based on. The response has one result
 per role with `status` of `updated`, `unchanged` or `error`, plus `updated`,
 `unchanged` and `failed` counts. At most 5000 changes per request, at most
-1000 values in one list setting (HTTP 400 otherwise) and at most 16 MB of
+1000 values in one list setting and at most 4096 characters in one value
+(HTTP 400 otherwise) and at most 16 MB of
 request body; a larger body is refused with HTTP 413 before it is read, and
 nothing is written.
 

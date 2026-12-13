@@ -114,6 +114,128 @@ def test_the_shared_script_holds_the_servers_limits(node, tmp_path):
     assert one(node, tmp_path, "MAX_REQUEST_BYTES") == core.MAX_REQUEST_BYTES
 
 
+# ---------------------------------------------------------------- setting length (item 165)
+
+def sent(text, kind):
+    """The value the role page would send for what was typed: a list is split, trimmed and
+    de-duplicated (the page's own parseList, in Python), anything else is trimmed."""
+    if kind != "list":
+        return text.strip()
+    items = []
+    for part in text.split(","):
+        part = part.strip()
+        if part and part not in items:
+            items.append(part)
+    return items
+
+
+def server_refuses(text, kind):
+    try:
+        core._clean_setting(sent(text, kind), kind, "field", 1)
+    except core.EasyAdminError as err:
+        assert "longer than" in str(err) or "at most" in str(err), str(err)
+        return True
+    return False
+
+
+def distinct(count):
+    return ",".join("v%d" % n for n in range(count))
+
+
+LIST_PARSE_CASES = [
+    "", " , ,", "a, b, a", " a ,b,,c ", EMOJI + "," + EMOJI + ", x", "a", ",,,", "b,a,b,a,c",
+    distinct(40000),
+]
+
+
+def test_the_shared_script_holds_the_servers_list_limit(node, tmp_path):
+    assert one(node, tmp_path, "MAX_LIST_VALUES") == core.MAX_LIST_VALUES
+
+
+def test_parseList_keeps_first_seen_order_trimmed_without_repeats_or_empties(node, tmp_path):
+    got = call(node, tmp_path, [("parseList", [text]) for text in LIST_PARSE_CASES])
+    assert got == [sent(text, "list") for text in LIST_PARSE_CASES]
+
+
+def test_parseList_treats_a_key_called_constructor_as_a_value(node, tmp_path):
+    assert one(node, tmp_path, "parseList", "constructor, __proto__, constructor") == \
+        ["constructor", "__proto__"]
+
+
+def test_parseList_gives_what_the_server_accepts_unchanged(node, tmp_path):
+    text = " a ,b,,c , a"
+    (got,) = call(node, tmp_path, [("parseList", [text])])
+    assert core._clean_setting(got, "list", "field", 1) == got == ["a", "b", "c"]
+
+
+SETTING_CASES = [
+    ("text", "a" * (core.MAX_VALUE_LENGTH - 1)),
+    ("text", "a" * core.MAX_VALUE_LENGTH),
+    ("text", "a" * (core.MAX_VALUE_LENGTH + 1)),
+    ("text", EMOJI * core.MAX_VALUE_LENGTH),
+    ("text", EMOJI * (core.MAX_VALUE_LENGTH + 1)),
+    ("text", "  " + "a" * core.MAX_VALUE_LENGTH + "  "),
+    ("text", ""),
+    ("int", "1" * 5000),
+    ("int", "1" * core.MAX_VALUE_LENGTH),
+    ("list", distinct(core.MAX_LIST_VALUES)),
+    ("list", distinct(core.MAX_LIST_VALUES + 1)),
+    ("list", distinct(core.MAX_LIST_VALUES) + ",v0"),
+    ("list", distinct(core.MAX_LIST_VALUES) + ",v0,v1,v2"),
+    ("list", ",".join(["", "a"] * 1000)),
+    ("list", ",".join(["", "a"] * 3000)),
+    ("list", "a" * core.MAX_VALUE_LENGTH),
+    ("list", "ok, " + "a" * (core.MAX_VALUE_LENGTH + 1)),
+    ("list", EMOJI * core.MAX_VALUE_LENGTH),
+    ("list", EMOJI * (core.MAX_VALUE_LENGTH + 1)),
+    # The edge of the fast path: at most 1,999 characters cannot hold 1,001 values.
+    ("list", ",".join(["a"] * 1000)),
+    ("list", ",".join(["a"] * 1001)),
+    ("list", "a," * 999 + "a"),
+    ("list", "a," * 1000 + "a"),
+    ("list", ""),
+]
+
+
+@pytest.mark.parametrize("kind", ["text", "int", "list"])
+def test_settingProblem_is_set_exactly_when_the_server_refuses_what_would_be_sent(node, tmp_path, kind):
+    cases = [text for k, text in SETTING_CASES if k == kind]
+    got = call(node, tmp_path, [("settingProblem", [text, kind]) for text in cases])
+    assert [bool(problem) for problem in got] == [server_refuses(text, kind) for text in cases]
+
+
+def test_settingProblem_says_how_long_the_value_is_and_what_the_limit_is(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", "a" * 5000, "text") == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+    # Characters, not UTF-16 units: 4,097 emoji are 8,194 units.
+    assert one(node, tmp_path, "settingProblem", EMOJI * 4097, "text") == \
+        "Too long to save: 4,097 characters. Easy Admin saves at most 4,096."
+    assert one(node, tmp_path, "settingProblem", "1" * 5000, "int") == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+
+
+def test_settingProblem_names_the_count_of_a_long_list_and_the_longest_value_of_a_wide_one(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", distinct(1001), "list") == \
+        "Too many values to save: 1,001. Easy Admin saves at most 1,000."
+    assert one(node, tmp_path, "settingProblem", "ok, " + "a" * 5000, "list") == \
+        "Too long to save: one value is 5,000 characters. Easy Admin saves at most 4,096 per value."
+    # The longest of several is named.
+    assert one(node, tmp_path, "settingProblem",
+               "a" * 4100 + "," + "b" * 6000 + "," + "c" * 4200, "list") == \
+        "Too long to save: one value is 6,000 characters. Easy Admin saves at most 4,096 per value."
+    # Both rules fail: the count wins, as the server checks it first.
+    both = distinct(1001) + "," + "z" * 5000
+    assert one(node, tmp_path, "settingProblem", both, "list") == \
+        "Too many values to save: 1,002. Easy Admin saves at most 1,000."
+
+
+def test_settingProblem_is_fast_on_a_huge_paste(node, tmp_path):
+    import time
+    start = time.time()
+    assert one(node, tmp_path, "settingProblem", distinct(200000), "list").startswith("Too many")
+    assert time.time() - start < 5
+
+
 # ---------------------------------------------------------------- sizes
 
 SIZES = sorted(set([

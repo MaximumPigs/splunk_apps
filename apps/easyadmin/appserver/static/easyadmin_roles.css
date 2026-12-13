@@ -41,6 +41,7 @@
     --ea-error-edge: #c0392b;
     --ea-success-bg: #e8f5e9;
     --ea-success-edge: #2e7d32;
+    --ea-danger: #b0281b;
     /* Lets the browser draw checkboxes and scrollbars to match the palette. */
     color-scheme: light;
 }
@@ -71,6 +72,7 @@
     --ea-error-edge: #e5534b;
     --ea-success-bg: #1e3a24;
     --ea-success-edge: #4caf50;
+    --ea-danger: #ff8a80;
     color-scheme: dark;
 }
 
@@ -478,6 +480,22 @@
 #easyadmin-roles .ea-discard-one:disabled {
     cursor: not-allowed;
     opacity: 0.6;
+}
+
+/* A value over the length limit: a thicker border (not colour alone) and a note in words. The
+   note wraps inside the cell however long a word is, and is capped so it does not widen the
+   column. */
+#easyadmin-roles .ea-setting-cell input[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-roles .ea-setting-problem {
+    margin-top: 2px;
+    color: var(--ea-danger);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 260px;
 }
 
 #easyadmin-roles .ea-imported {

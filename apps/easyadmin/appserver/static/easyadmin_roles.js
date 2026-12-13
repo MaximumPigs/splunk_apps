@@ -49,6 +49,7 @@ require([
     var columnCells = common.columnCells;
     var csvText = common.csvText;
     var pad = common.pad;
+    var parseList = common.parseList;
 
     function applyTheme() {
         common.applyTheme($root);
@@ -86,6 +87,7 @@ require([
         extraColumns: {},    // matrix tab id -> names typed in by the user
         matrixPending: newMap(),   // role+field+item -> true (grant) / false (revoke)
         settingsPending: newMap(), // role+field -> {value, previous}
+        settingsRefused: newMap(), // role+field -> the text typed, held back for being too long
         explicit: newMap(),  // role+field+item -> true for entries listed on the role
         exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
         busy: false,
@@ -135,15 +137,6 @@ require([
             if (!seen[b[i]]) { return false; }
         }
         return true;
-    }
-
-    function parseList(text) {
-        var items = [];
-        $.each(String(text).split(','), function (i, part) {
-            part = $.trim(part);
-            if (part && $.inArray(part, items) === -1) { items.push(part); }
-        });
-        return items;
     }
 
     // ---------------------------------------------------------------- data
@@ -210,6 +203,13 @@ require([
                     delete state.matrixPending[name];
                 }
             }
+            // A value held back for being too long stays whatever the server shows, as a pending
+            // one does, unless its role is gone.
+            var known = newMap();
+            $.each(data.roles, function (i, role) { known[role.name] = true; });
+            for (name in state.settingsRefused) {
+                if (!known[name.split(SEP)[0]]) { delete state.settingsRefused[name]; }
+            }
             for (name in state.settingsPending) {
                 var parts = name.split(SEP);
                 var now = settingValue(parts[0], parts[1]);
@@ -244,6 +244,27 @@ require([
         return changes;
     }
 
+    // The line the confirmation adds when a value was held back for being too long: what is not
+    // in this save, so nobody finds out afterwards that it was left out.
+    function refusedNote() {
+        var labels = newMap();
+        var names = [];
+        var name;
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type !== 'settings') { return; }
+            $.each(tab.fields, function (j, field) { labels[field.name] = field.label; });
+        });
+        for (name in state.settingsRefused) {
+            var parts = name.split(SEP);
+            names.push(parts[0] + ' / ' + (labels[parts[1]] || parts[1]));
+        }
+        if (!names.length) { return ''; }
+        var shown = names.slice(0, 5).join(', ');
+        if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
+        return '\n\n' + names.length + (names.length === 1 ? ' setting is' : ' settings are') +
+            ' too long to save and not included: ' + shown + '.';
+    }
+
     function save() {
         var changes = collectChanges();
         if (!changes.length) { return; }
@@ -273,6 +294,7 @@ require([
             prompt += '\n\nThis changes role(s) you hold yourself (' + own.join(', ') +
                 '). Removing capabilities from them can lock you out of this page.';
         }
+        prompt += refusedNote();
         if (!window.confirm(prompt)) {
             return;
         }
@@ -337,7 +359,9 @@ require([
         var count = pendingCount();
         $root.find('.ea-save').prop('disabled', state.busy || !count)
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
-        $root.find('.ea-discard').prop('disabled', state.busy || !(count || addedColumnCount()));
+        // A refused value is not counted in Save (nothing of it is sent), but Discard clears it.
+        $root.find('.ea-discard').prop('disabled',
+            state.busy || !(count || addedColumnCount() || size(state.settingsRefused)));
     }
 
     function renderTabs() {
@@ -450,6 +474,7 @@ require([
             $actions.append(el('button', 'btn ea-discard', 'Discard changes').on('click', function () {
                 state.matrixPending = newMap();
                 state.settingsPending = newMap();
+                state.settingsRefused = newMap();
                 state.extraColumns = {};
                 state.message = null;
                 render();
@@ -793,6 +818,33 @@ require([
         });
     }
 
+    var problemSeq = 0;
+
+    // Marks a field whose text the server would refuse, or clears the mark: aria-invalid, the
+    // cell's ea-too-long class and a note under the field. The note is created once and its
+    // text updated in place while the person keeps typing. Its id comes from a counter, never
+    // from a role name. Returns whether the text is refused.
+    function markLength(input) {
+        var $input = $(input);
+        var $cell = $input.closest('td');
+        var message = common.settingProblem($input.val(), $input.attr('data-kind'));
+        var $note = $cell.find('.ea-setting-problem');
+        $cell.toggleClass('ea-too-long', !!message);
+        if (!message) {
+            $input.removeAttr('aria-invalid aria-describedby');
+            $note.remove();
+            return false;
+        }
+        if (!$note.length) {
+            problemSeq += 1;
+            $note = el('div', 'ea-setting-problem').attr({ role: 'alert', id: 'ea-setting-problem-' + problemSeq });
+            $cell.find('.ea-setting-row').after($note);
+        }
+        $note.text(message);
+        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+        return true;
+    }
+
     function renderSettings(tab, $wrap) {
         var canEdit = state.data.can_edit;
         var roles = visibleRoles();
@@ -820,9 +872,11 @@ require([
                 var cellKey = key(role.name, field.name);
                 var pending = state.settingsPending[cellKey];
                 var value = pending ? pending.value : loaded.value;
+                var refused = cellKey in state.settingsRefused;
                 var $td = el('td', 'ea-cell ea-setting-cell');
+                // What was typed and held back is shown as typed, not the saved value.
                 var $input = el('input').attr({ type: 'text', spellcheck: 'false' })
-                    .val(displayValue(field, value));
+                    .val(refused ? state.settingsRefused[cellKey] : displayValue(field, value));
                 if (field.kind === 'list') {
                     $input.attr('placeholder', 'comma-separated');
                 }
@@ -834,8 +888,9 @@ require([
                     'aria-label': role.name + ' / ' + field.label
                 }).addClass('ea-setting-input').prop('disabled', !canEdit);
                 var $row = el('div', 'ea-setting-row').append($input);
-                if (pending) { $row.append(discardButton(role.name, field)); }
+                if (pending || refused) { $row.append(discardButton(role.name, field)); }
                 $td.append($row);
+                if (refused) { markLength($input); }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
                 if (loaded.imported !== null && loaded.imported !== undefined &&
@@ -1055,7 +1110,8 @@ require([
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. ' + (hasList ? 'Lists are comma-separated. ' : '') +
             (tab.note ? tab.note + ' ' : '') + 'An outlined cell is an unsaved change. ' +
-            'The \u00d7 beside it discards that change.';
+            'The \u00d7 beside it discards that change. ' +
+            'A value too long to save is marked, with the limit, and not saved.';
     }
 
     // The filters wait for a pause in typing, as the filters on the apps
@@ -1172,7 +1228,9 @@ require([
     });
 
     // And one for every settings field. "change" fires once editing is done,
-    // not on each keystroke.
+    // not on each keystroke. A value the server would refuse is not staged (it would fail the
+    // whole save): it is held in state.settingsRefused so a redraw keeps what was typed, and any
+    // value staged earlier in this cell is dropped because the field no longer shows it.
     $root.on('change', '.ea-setting-input', function () {
         var role = this.getAttribute('data-role');
         var fieldName = this.getAttribute('data-field');
@@ -1181,30 +1239,46 @@ require([
         var loaded = settingValue(role, fieldName);
         var value;
         var same;
-        if (kind === 'list') {
-            value = parseList(this.value);
-            same = sameList(value, loaded);
-        } else {
-            value = $.trim(this.value);
-            same = value === loaded;
-        }
-        if (same) {
+        var refused = !!common.settingProblem(this.value, kind);
+        if (refused) {
+            state.settingsRefused[cellKey] = this.value;
             delete state.settingsPending[cellKey];
+            same = true;
         } else {
-            state.settingsPending[cellKey] = { value: value, previous: loaded };
+            delete state.settingsRefused[cellKey];
+            if (kind === 'list') {
+                value = parseList(this.value);
+                same = sameList(value, loaded);
+            } else {
+                // Native trim, not $.trim: jQuery's regex backtracks badly on a long run of spaces.
+                value = String(this.value).trim();
+                same = value === loaded;
+            }
+            if (same) {
+                delete state.settingsPending[cellKey];
+            } else {
+                state.settingsPending[cellKey] = { value: value, previous: loaded };
+            }
         }
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', !same);
+        markLength(this);
         // Add the x only if there is none: a recreated button would swallow the
         // click that caused this blur (change fires on mousedown, click on mouseup).
         var $row = $cell.find('.ea-setting-row');
         var $button = $row.find('.ea-discard-one');
-        if (same) {
+        if (same && !refused) {
             $button.remove();
         } else if (!$button.length) {
             $row.append(discardButton(role, { name: fieldName, label: this.getAttribute('data-label') }));
         }
         refreshTabCounts();
+    });
+
+    // While typing: only the mark and the note, so a long paste is told at once. Nothing is
+    // staged here and no tab is redrawn; that waits for "change".
+    $root.on('input', 'input.ea-setting-input', function () {
+        markLength(this);
     });
 
     // The x beside a staged setting. Updated in place, not with render(), so the
@@ -1217,7 +1291,9 @@ require([
         var $input = $cell.find('.ea-setting-input');
         var loaded = settingValue(role, fieldName);
         delete state.settingsPending[key(role, fieldName)];
+        delete state.settingsRefused[key(role, fieldName)];
         $input.val($input.attr('data-kind') === 'list' ? loaded.join(', ') : loaded);
+        markLength($input);
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
@@ -1259,7 +1335,7 @@ require([
 
     // Leaving with unsaved changes silently discards them; let the browser ask.
     $(window).on('beforeunload', function () {
-        if (pendingCount()) {
+        if (pendingCount() || size(state.settingsRefused)) {
             return 'There are unsaved role changes.';
         }
         return undefined;

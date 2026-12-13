@@ -272,3 +272,31 @@ def test_malformed_submit_is_rejected_with_400(splunk, scratch_role):
     assert caught.value.status == 400
     assert "not a role attribute this app edits" in str(caught.value)
     assert _values(splunk, scratch_role) == {"main"}
+
+
+def test_a_setting_over_4096_characters_is_refused_whole_and_4096_emoji_are_stored(splunk, scratch_role):
+    """Item 165: the endpoint counts characters, not UTF-16 units, and refuses the whole save
+    for one value over the limit. The role page marks such a value before it is sent."""
+    before = _text(splunk, scratch_role, "srchFilter")
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchFilter", "A" * 4097, before),
+                         _grant(scratch_role, "_internal")])
+    assert caught.value.status == 400
+    assert "longer than 4096" in str(caught.value)
+    assert _text(splunk, scratch_role, "srchFilter") == before
+    assert _values(splunk, scratch_role) == {"main"}
+
+    emoji = "\U0001F600" * 4096
+    summary = _submit(splunk, [_setting(scratch_role, "srchFilter", emoji, before)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "srchFilter") == emoji
+
+
+def test_a_list_of_1001_provider_values_is_refused(splunk, scratch_role):
+    before = _values(splunk, scratch_role, "srchFederatedProvidersAllowed")
+    values = ["splktest_%d" % n for n in range(1001)]
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchFederatedProvidersAllowed", values, sorted(before))])
+    assert caught.value.status == 400
+    assert "at most 1000" in str(caught.value)
+    assert _values(splunk, scratch_role, "srchFederatedProvidersAllowed") == before

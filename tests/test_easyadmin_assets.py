@@ -50,6 +50,13 @@ USERS_CONTRAST_PAIRS = CONTRAST_PAIRS + [
     ("--ea-danger", "--ea-input-bg", 3.0),
 ]
 
+# The roles page marks a too-long setting the same way as the users page.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-danger", "--ea-bg", 4.5),
+    ("--ea-danger", "--ea-hover", 4.5),
+    ("--ea-danger", "--ea-input-bg", 3.0),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -382,6 +389,18 @@ def test_the_shared_script_mirrors_the_value_length_limit():
         source = handle.read()
     assert easyadmin_core.MAX_VALUE_LENGTH == 4096
     assert "var MAX_VALUE_LENGTH = 4096;" in source
+    assert easyadmin_core.MAX_LIST_VALUES == 1000
+    assert "var MAX_LIST_VALUES = 1000;" in source
+
+
+def test_the_role_page_checks_a_setting_with_the_shared_helpers():
+    """Item 165: the role page uses the shared length check and list parser, and keeps no
+    private (slower, quadratic) copy of parseList."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "common.settingProblem(" in source
+    assert "common.parseList" in source
+    assert "function parseList" not in source
 
 
 @pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])

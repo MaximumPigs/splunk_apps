@@ -1146,6 +1146,24 @@ def _save_label(page):
     return page.locator(ROOT + " .ea-save").inner_text().strip()
 
 
+# The note's colour in each palette (--ea-danger in easyadmin_users.css).
+DANGER = {"light": "rgb(176, 40, 27)", "dark": "rgb(255, 138, 128)"}
+
+
+def _draw_palette(page, theme):
+    """Draw the page's own content in ``theme`` by setting the class the page sets itself.
+
+    ?theme= alone does not do it: the page follows the signed-in user's saved theme, so on a box
+    whose user prefers dark a "light" screenshot came out dark. Splunk's chrome around the panel
+    keeps its theme; any render() puts the page's own theme back."""
+    page.evaluate("([root, dark]) => root.classList.toggle('ea-dark', dark)",
+                  [page.locator(ROOT).element_handle(), theme == "dark"])
+
+
+def _colour(locator):
+    return locator.evaluate("node => getComputedStyle(node).color")
+
+
 def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
         web, open_view, page, user, shot):
     page = open_view(APP, VIEW, theme="light", ready=READY)
@@ -1161,6 +1179,8 @@ def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
     assert page.locator(ROOT + " .ea-save").is_disabled()
     assert "ea-changed" not in _classes(_cell(field))
     assert field.input_value() == "A" * 5000
+    _draw_palette(page, "light")
+    assert _colour(_note(page, user, "realname")) == DANGER["light"]
     shot(page, "user_management-setting-too-long-light")
     # A redraw (tab switch) keeps what was typed and the mark.
     _open_tab(page, "Roles")
@@ -1178,6 +1198,8 @@ def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
     _open_tab(page, "Settings")
     _input(page, user, "email").fill("B" * 1100)
     assert _note(page, user, "email").inner_text() == _limit_note(1100)
+    _draw_palette(page, "dark")
+    assert _colour(_note(page, user, "email")) == DANGER["dark"]
     shot(page, "user_management-setting-too-long-dark")
 
 
