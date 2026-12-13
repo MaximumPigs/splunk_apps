@@ -73,10 +73,13 @@ Open **Easy Admin > Role management**.
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
 | **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the three boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
-| **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
+| **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
+| **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
+| **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. A staged new role counts as one change. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or one of the hide boxes has hidden something (so at first, on the Indexes tab). See "Exporting a tab to CSV". |
-| **Discard changes** | Drops all pending changes, on every tab, and any added columns. |
+| **Discard changes** | Drops all pending changes, on every tab, any added columns and every staged new role. |
+| **x** on a staged new role's name | Drops that role, every change staged for it and every staged tick that makes another role import it (after a confirmation when there are any). |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
@@ -213,6 +216,51 @@ the other changes in the request. Before this, a negative limit reached
 splunkd, which refused that role's whole update after other roles were already
 written.
 
+### Creating and cloning roles
+
+**New role...** and **Clone...** stage a role like every other change: nothing reaches Splunk
+until **Save**. A staged role is a row in the grid on every tab, with a dashed outline and a
+`new` badge (`new, copy of analyst` for a clone), so it is not told by colour alone.
+
+- **The name** is checked as you type, and **Stage role** stays disabled until it is
+  usable. A name is lower-case letters, digits, `_`, `-` and `.`, starting with a letter or
+  digit, at most 100 characters. The page says which rule a name breaks, and refuses a name
+  that already exists (ignoring case) or is already staged. Splunk itself accepts more
+  (observed on 10.6.1: spaces, commas, slashes, accents and names of thousands of
+  characters, and it quietly saves capitals as lower case), but such names break lists and
+  paths, and `Analyst` turning into `analyst` is a surprise, so this page takes the plain
+  subset. Splunk still refuses `:` and `;` itself.
+- **A new role** gets what Splunk gives every new role: on 10.6.1 the capabilities
+  `edit_own_objects`, `list_all_objects`, `run_collect`, `run_mcollect` and
+  `schedule_rtsearch`, and its usual limits. What you tick and type before saving is added
+  to those. Splunk gives the page no defaults before the role exists, so the setting
+  fields of a new role start empty with the hint `Splunk default`; an empty field is not
+  sent.
+- **A clone** starts with the ticks and settings set on the source role itself, on every
+  tab, shown as unsaved changes you can edit before saving. Inherited values are not
+  copied: the clone imports the same roles. Unsaved changes to the source are not copied
+  either, and the form says how many there are. Every setting the clone shows is written, so
+  an emptied list means none. The five capabilities Splunk adds to every new role are
+  removed again when the source does not hold them (the stock `power` and `admin` roles do
+  not), so a clone is not more permissive than its source. If that second step fails the role exists
+  with the five defaults still on it, and the result says so (`Created, but not everything was
+  saved: ...`): check it on **Settings > Roles**.
+- **Attributes the page does not show** are copied unchanged where the source sets them:
+  `srchIndexesDisallowed`, `deleteIndexesAllowed`, `grantable_roles`, `queuedSearchQuota`,
+  `srchMinScheduleInterval`, `srchAllowAdvancedCron`, the three KV store
+  `kvstore_*.deny_list` lists, `federatedProviders` and `fieldFilterExemption`. The server
+  reads them from the source at the moment you save; the browser never sends them. If
+  Splunk refuses one for your account, the whole clone is refused rather than made more
+  permissive: a user who holds only `edit_roles_grantable` was refused the clone of a role
+  with `srchIndexesDisallowed=_audit` with Splunk's `[HTTP 403] Client is not authorized to
+  perform requested action`, and no role was created.
+- **A staged role can be imported** by an existing role, or import another staged role, in
+  the same save: it appears as a column on the Inheritance tab, marked `new role`.
+- **Export CSV** never contains a staged role, and its message says how many unsaved
+  changes were left out. **Hide rows with no ticks** never hides a staged role.
+- Create and clone use your own session, so Splunk's own checks decide: a user with
+  `edit_roles_grantable` can create what its grantable roles allow and no more.
+
 ## How a save is applied
 
 - **Checkbox changes are deltas.** Each role is re-read immediately before it
@@ -222,6 +270,17 @@ written.
   role still has the value the page loaded. If someone changed it in the
   meantime, nothing on that role is written and the page says which setting
   changed; reload and decide again.
+- **New roles are created first**, one request each, then finished, then the existing
+  roles are changed. A role created with `capabilities` set still gets Splunk's five defaults,
+  so a clone's capability list is then set to exactly what was staged. Existing roles can
+  import a new role, and a new role can import another, in the same save.
+- **A role that cannot be created gets none of its staged changes.** If Splunk refuses the
+  create (for example HTTP 409 `Role 'x' already exists. Keeping original role`, when a
+  role you cannot see holds the name), nothing staged for that name is written to the role that
+  has it, and an existing role that would import it is not written either. The result lists
+  `x: Not created: <Splunk's reason>`; the other roles are still attempted. A refused
+  create leaves no role behind. A role that was created but not fully saved is listed as
+  `Created, but not everything was saved: ...`.
 - **One write per role**, however many tabs the changes were on.
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
   Providers tab) takes at most 1000 values. The page refuses a larger save at
@@ -1075,6 +1134,9 @@ settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 endpoint accepts: 0 for the five limits, -9007199254740991 for the two time
 fields, 9007199254740991 for all) and, per role and attribute, `value` and `imported`.
 
+`GET` also returns `clone_copies`, the attributes a clone copies from its source besides the
+fields the tabs show.
+
 `POST` takes a JSON body (or a form field `changes` holding the same list):
 
 ```json
@@ -1086,8 +1148,18 @@ fields, 9007199254740991 for all) and, per role and attribute, `value` and `impo
 ```
 
 `previous` is the value the change was based on. The response has one result
-per role with `status` of `updated`, `unchanged` or `error`, plus `updated`,
-`unchanged` and `failed` counts. At most 5000 changes per request, at most
+per role with `status` of `created`, `updated`, `unchanged` or `error`, plus `created`,
+`updated`, `unchanged` and `failed` counts.
+
+To create roles, add `new_roles` (a JSON body, or a form field holding the list): each is
+`{"name": "analyst_web", "clone_of": "analyst"}`, where `clone_of` is an existing role or
+`null`. A change may name a new role, to grant it something or to set a setting; `changes` may
+then be empty or absent. A new role is not revoked from (HTTP 400), and `clone_of` cannot name
+another new role of the same request. The result of a role that was created has `status`
+`created`; one created but not fully saved has `status` `error` and `"created": true`. A name
+must be lower-case letters, digits, `_`, `-` and `.`, starting with a letter or digit, at most
+100 characters, each named once; at most 100 new roles per request. A malformed `new_roles`, or
+a hidden attribute in `changes`, is refused with HTTP 400 and nothing is written. At most 5000 changes per request, at most
 1000 values in one list setting, at most 4096 characters in one value and a
 whole number within its `minimum` and `maximum` (HTTP 400 otherwise) and at most 16 MB of
 request body; a larger body is refused with HTTP 413 before it is read, and
@@ -1279,7 +1351,7 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   transparent-mode provider, as the editor does.
 - The index list is what the search head knows. In a distributed deployment
   whose indexes are defined only on indexers, add columns by name.
-- Roles cannot be created or deleted here; use **Settings > Roles**.
+- Roles cannot be deleted here; use **Settings > Roles**.
 - Users cannot be created or deleted on User management, and passwords cannot
   be set; use **Settings > Users**. Locking an account is not offered (Splunk
   ignores it), and whether a new password has been required cannot be shown

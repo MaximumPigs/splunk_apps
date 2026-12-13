@@ -23,6 +23,22 @@ click = [
 ]
 ready = "#easyadmin-roles .ea-message.ea-error"
 
+# The inline form that stages a new role, open and empty.
+[[views.role_management.states]]
+name = "new-role-form"
+click = ['#easyadmin-roles .ea-new-role-open']
+ready = "#easyadmin-roles .ea-new-role input"
+
+# A role cloned from the first role listed, staged: its row, marked new, with the source's ticks.
+# Nothing is saved.
+[[views.role_management.states]]
+name = "staged-clone"
+click = [
+    '#easyadmin-roles .ea-clone',
+    '#easyadmin-roles .ea-new-role-stage',
+]
+ready = "#easyadmin-roles th.ea-role-new"
+
 [views.user_management]
 # The grid exists only once the user model has loaded and rendered.
 ready = "#easyadmin-users table.ea-table"

@@ -537,7 +537,7 @@ def _column_filter(page, text):
 
 def _rows(page):
     """The role names drawn, exactly (never has_text: names share prefixes)."""
-    return [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
+    return [n.strip() for n in page.locator(ROOT + " th.ea-role .ea-role-name").all_inner_texts()]
 
 
 def _empty(page):

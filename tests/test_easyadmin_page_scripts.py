@@ -639,3 +639,105 @@ def test_an_object_export_that_fails_says_why_and_saves_nothing(node, tmp_path):
     assert page["downloads"] == [] and export_alerts(page) == ["Too much."]
     page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch={"status": 200, "network_error": True})
     assert export_alerts(page) == ["Could not reach Splunk."]
+
+
+# ---------------------------------------------------- new and cloned roles (item 181)
+
+def posted(page):
+    """The JSON bodies the page POSTed."""
+    return [json.loads(r["data"]) for r in page["requests"] if r["method"] == "POST"]
+
+
+NEW_ROLE_STEPS = [
+    {"click": ".ea-new-role-open"},
+    {"fill": ".ea-new-role-name", "value": "splktest_x"},
+    {"click": ".ea-new-role-stage"},
+]
+SAVE = [{"click": ".ea-save"}]
+
+
+def test_a_new_role_is_staged_and_saved_as_a_create(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS + SAVE)
+    assert page["errors"] == [], failures(page)
+    bodies = posted(page)
+    assert len(bodies) == 1
+    assert bodies[0]["new_roles"] == [{"name": "splktest_x", "clone_of": None}]
+    assert bodies[0]["changes"] == []
+
+
+def test_a_new_role_row_is_drawn_marked_new_with_the_count_in_save(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS)
+    assert page["errors"] == [], failures(page)
+    assert "splktest_x" in page["root_text"]
+    assert "Staged a new role \"splktest_x\". Save to create it." in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    assert posted(page) == []   # staged, nothing sent
+
+
+def test_a_bad_name_is_refused_as_typed_and_nothing_is_staged(node, tmp_path):
+    steps = [{"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "Power Users"},
+             {"click": ".ea-new-role-stage"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Use lower case: Splunk saves role names in lower case." in page["root_text"]
+    assert "Staged a new role" not in page["root_text"]
+    # A name that exists is refused too.
+    steps[1]["value"] = "power"
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert 'A role named "power" already exists.' in page["root_text"]
+
+
+def test_a_clone_stages_the_sources_own_ticks_and_every_setting(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}] + SAVE
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    assert body["new_roles"] == [{"name": "power_copy", "clone_of": "power"}]
+    grants = sorted((c["field"], c["item"]) for c in body["changes"] if "grant" in c)
+    assert grants == [("capabilities", "schedule_search"), ("imported_roles", "user"),
+                      ("srchIndexesAllowed", "main")]
+    assert all(c["grant"] is True and c["role"] == "power_copy" for c in body["changes"] if "grant" in c)
+    values = dict((c["field"], c["value"]) for c in body["changes"] if "value" in c)
+    # An emptied list means none for a clone; nothing is sent for an empty text or number.
+    assert values == {"srchFederatedProvidersAllowed": [], "srchFederatedProvidersDefault": []}
+
+
+def test_the_row_cross_discards_a_staged_role(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [{"click": ".ea-discard-role"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert 'Discarded the new role "splktest_x".' in page["root_text"]
+    assert "Save changes" in page["root_text"]
+
+
+def test_the_clone_form_says_the_sources_unsaved_changes_are_not_copied(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-role="power"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=clone)
+    assert page["errors"] == [], failures(page)
+    assert "unsaved change(s) to power" not in page["root_text"]
+    tick = [{"check": '.ea-cell input[data-role="power"][data-item="web"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=tick + clone + [{"click": ".ea-new-role-stage"}] + SAVE)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    clone_grants = [c for c in body["changes"] if c["role"] == "power_copy" and "grant" in c]
+    assert ("srchIndexesAllowed", "web") not in [(c["field"], c["item"]) for c in clone_grants]
+    page = run_page(node, tmp_path, "role_management", steps=tick + clone)
+    assert page["errors"] == [], failures(page)
+    assert "The 1 unsaved change(s) to power are not copied: the clone starts from what is saved." \
+        in page["root_text"]
+
+
+def test_a_disabled_stage_button_says_why(node, tmp_path):
+    """UX S5: Stage role is disabled until the name is usable, and its title says why."""
+    def stage(page):
+        return [b for b in page["buttons"] if b["text"] == "Stage role"]
+    page = run_page(node, tmp_path, "role_management", steps=[{"click": ".ea-new-role-open"}])
+    assert page["errors"] == [], failures(page)
+    assert stage(page) == [{"text": "Stage role", "title": "Enter a role name first.", "disabled": True}]
+    page = run_page(node, tmp_path, "role_management", steps=[
+        {"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "power"}])
+    assert stage(page) == [{"text": "Stage role", "title": 'A role named "power" already exists.',
+                            "disabled": True}]
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS[:2])
+    assert stage(page) == [{"text": "Stage role", "title": "Stage the role; it is created when you save.",
+                            "disabled": False}]

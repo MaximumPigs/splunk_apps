@@ -29,6 +29,7 @@ A gateway provides:
     caller_capabilities()   -> [str, ...]   the caller's capabilities alone (one request)
     get_role(name)          -> content dict of one role
     update_role(name, {field: [value, ...] or "value"})
+    create_role(name, {field: [value, ...] or "value"})
 
 and raises GatewayError when splunkd refuses a call.
 
@@ -166,6 +167,30 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 # logged and forwarded; splunkd applies its own, tighter limits.
 MAX_VALUE_LENGTH = 4096
 
+# A new role's name. Splunk itself accepts spaces, commas, slashes, accents and names of
+# thousands of characters, and quietly lower-cases capitals (observed on 10.6.1). Such names
+# break lists and paths and a typed "Analyst" turning into "analyst" is a surprise, so this
+# app takes the plain subset. The page checks the same rule as it is typed (an asset test
+# keeps the two equal). Names are still quoted wherever they go into a path.
+ROLE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*\Z")
+MAX_ROLE_NAME = 100
+
+# New roles in one save. Creating a role is cheap, and a clone per team can pass 20.
+MAX_NEW_ROLES = 100
+
+# The attributes a clone takes from its source that the page does not show. An allow-list, not
+# "every key splunkd returns": that would include the derived imported_* and *.implicit_deny_list
+# values. The browser never sends these; the server reads them from the source at save time with
+# the caller's own session, so splunkd decides whether the caller may set them. Observed on
+# 10.6.1: an empty federatedProviders is refused even for admin, so only non-empty values are
+# copied.
+CLONE_COPIES = (
+    "srchIndexesDisallowed", "deleteIndexesAllowed", "grantable_roles", "queuedSearchQuota",
+    "srchMinScheduleInterval", "srchAllowAdvancedCron", "kvstore_create.deny_list",
+    "kvstore_update.deny_list", "kvstore_delete.deny_list", "federatedProviders",
+    "fieldFilterExemption",
+)
+
 INT_RE = re.compile(r"^-?[0-9]+$")
 
 # The largest whole number the app saves, either way. Observed on the dev
@@ -201,6 +226,23 @@ class GatewayError(Exception):
     def __init__(self, message, status=502):
         super(GatewayError, self).__init__(message)
         self.status = status
+
+
+def plain_refusal(text):
+    """splunkd's refusal without the internal URL its client library appends.
+
+    splunk.rest raises "[HTTP 403] Client is not authorized to perform requested action;
+    https://127.0.0.1:8089/services/authorization/roles?output_mode=json" (observed on 10.6.1):
+    the reason is for the person, the address of the management port is not.
+    """
+    text = str(text)
+    # Not a regex: a crafted run of "; http://" pieces must not make this slow.
+    cut = text.rfind("; http")
+    tail = text[cut + 2:].strip() if cut != -1 else ""
+    if cut != -1 and (tail.startswith("http://") or tail.startswith("https://")) \
+            and not any(char.isspace() for char in tail):
+        return text[:cut]
+    return text
 
 
 def as_list(value):
@@ -437,6 +479,8 @@ def build_model(role_entries, index_entries, capability_names, context):
     context = context or {}
     return {
         "can_edit": any(cap in EDIT_CAPABILITIES for cap in as_list(context.get("capabilities"))),
+        # From here, so the page's wording about what a clone copies cannot drift from the server.
+        "clone_copies": list(CLONE_COPIES),
         "user_roles": as_list(context.get("roles")),
         "roles": [{"name": role["name"],
                    "imported_roles": as_list(role["content"].get("imported_roles"))}
@@ -500,7 +544,71 @@ def _clean_setting(value, kind, field, position):
     return text
 
 
-def parse_changes(raw):
+def _check_role_in_path(name, what):
+    """Refuse a role name that would not stay one segment of a splunkd path, or that would split
+    a log line. quote(safe="") encodes "/", but leaves a bare "." or ".." as is, which would make
+    it a relative segment of /services/authorization/roles/<name>. The users and apps pages
+    refuse the same."""
+    if name in (".", "..") or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise EasyAdminError("%s %r is not a role name." % (what, name))
+
+
+def parse_new_roles(raw):
+    """Validate the roles to create: ``[{"name", "clone_of"}]`` (``clone_of`` a role or null).
+
+    Returns the same shape, cleaned. Raises EasyAdminError (400) on anything malformed, so a bad
+    payload creates nothing. ``clone_of`` may not name another new role of the same request:
+    a clone copies a role that exists.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise EasyAdminError("'new_roles' must be a list.")
+    if len(raw) > MAX_NEW_ROLES:
+        raise EasyAdminError("Too many new roles in one save (%d, at most %d new roles)."
+                             % (len(raw), MAX_NEW_ROLES))
+    roles = []
+    names = set()
+    for position, entry in enumerate(raw, 1):
+        if not isinstance(entry, dict):
+            raise EasyAdminError("New role %d is not an object." % position)
+        for field in entry:
+            if field not in ("name", "clone_of"):
+                raise EasyAdminError("New role %d: %r is not a new role field." % (position, field))
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            raise EasyAdminError("New role %d: name must be a non-empty string." % position)
+        if len(name) > MAX_ROLE_NAME:
+            raise EasyAdminError("New role %d: a role name can be at most %d characters."
+                                 % (position, MAX_ROLE_NAME))
+        if name != name.lower():
+            raise EasyAdminError("New role %d: use lower case; Splunk saves role names in lower case."
+                                 % position)
+        if not ROLE_NAME_RE.match(name):
+            raise EasyAdminError("New role %d: use lower-case letters, digits, \"_\", \"-\" and \".\", "
+                                 "starting with a letter or digit." % position)
+        if name in names:
+            raise EasyAdminError("New role %d: %s is named twice." % (position, name))
+        names.add(name)
+        clone_of = entry.get("clone_of")
+        if clone_of is not None:
+            # Existing role names can hold more than a new one may (Splunk allows spaces and
+            # accents), so only what is unsafe to log or send is refused: control characters.
+            if (not isinstance(clone_of, str) or not clone_of or clone_of != clone_of.strip()
+                    or len(clone_of) > MAX_VALUE_LENGTH
+                    or any(ord(char) < 32 or ord(char) == 127 for char in clone_of)):
+                raise EasyAdminError("New role %d: clone_of must be the name of a role, without "
+                                     "surrounding spaces or control characters, or null." % position)
+            _check_role_in_path(clone_of, "New role %d: clone_of" % position)
+        roles.append({"name": name, "clone_of": clone_of})
+    for position, entry in enumerate(roles, 1):
+        if entry["clone_of"] in names:
+            raise EasyAdminError("New role %d: clone_of cannot be another new role of this save."
+                                 % position)
+    return roles
+
+
+def parse_changes(raw, new_names=(), allow_empty=False):
     """Validate a submitted change list and group it by role.
 
     Two shapes, by field:
@@ -513,10 +621,13 @@ def parse_changes(raw):
     "revoke": [...]}}, "settings": {field -> (value, previous)}})`` in
     first-seen order. Raises EasyAdminError on anything malformed, so a bad
     payload changes nothing at all.
+
+    ``new_names`` are the roles this save creates: a change may name one, but only to grant (it
+    has nothing to revoke). ``allow_empty`` lets a save of new roles alone carry no changes.
     """
     if not isinstance(raw, list):
         raise EasyAdminError("'changes' must be a list.")
-    if not raw:
+    if not raw and not allow_empty:
         raise EasyAdminError("No changes were submitted.")
     if len(raw) > MAX_CHANGES:
         raise EasyAdminError("Too many changes in one submit (%d, limit %d)."
@@ -528,6 +639,7 @@ def parse_changes(raw):
         if not isinstance(change, dict):
             raise EasyAdminError("Change %d is not an object." % position)
         role = _clean_string(change.get("role"), "role", position)
+        _check_role_in_path(role, "Change %d: role" % position)
         field = change.get("field")
         per_role = plan.setdefault(role, {"matrix": OrderedDict(), "settings": OrderedDict()})
 
@@ -542,6 +654,9 @@ def parse_changes(raw):
                     raise EasyAdminError("Change %d both grants and revokes %s on role %s."
                                          % (position, item, role))
                 continue  # An exact repeat is harmless; apply it once.
+            if not grant and role in new_names:
+                raise EasyAdminError("Change %d: role %s is new, so there is nothing to revoke."
+                                     % (position, role))
             seen[key] = grant
             delta = per_role["matrix"].setdefault(field, {"grant": [], "revoke": []})
             delta["grant" if grant else "revoke"].append(item)
@@ -617,21 +732,171 @@ def _plan_role_update(content, entry):
     return update, conflicts
 
 
-def submit_changes(gateway, raw_changes, user="unknown"):
-    """Apply a validated change list, one write per role.
+def _clone_fields(source):
+    """What a clone takes from its source role besides the page's own fields (CLONE_COPIES).
 
-    Checkbox changes are deltas: each role is re-read just before its write
-    and only the submitted items are altered, so an edit made elsewhere since
-    the page loaded is not overwritten. A settings change replaces the value,
-    so it is refused for that role if the value is no longer what the page
-    loaded; the person reloads and decides again.
-
-    splunkd has no transaction across roles, so this is not atomic. Every role
-    is attempted and reported individually; one refusal does not stop the rest.
+    A list is copied when it has values, anything else when it is set. Booleans go as "1"/"0".
     """
-    plan = parse_changes(raw_changes)
+    fields = OrderedDict()
+    for name in CLONE_COPIES:
+        value = source.get(name)
+        if isinstance(value, (list, tuple)):
+            values = as_list(value)
+            if values:
+                fields[name] = values
+        else:
+            text = as_text(value)
+            if text != "":
+                fields[name] = text
+    return fields
+
+
+def _staged_matrix(plan, name, new_names, blocked=()):
+    """A new role's staged grants per field, with imports of roles in ``new_names`` left out.
+
+    Those are added once every new role exists. Returns (now, later): ``now`` is what the create
+    sends, ``later`` the imports to add afterwards. ``blocked`` items are dropped from both.
+    """
+    now = OrderedDict()
+    later = []
+    entry = plan.get(name)
+    if entry is None:
+        return now, later
+    for field, delta in entry["matrix"].items():
+        items = [item for item in delta["grant"] if item not in blocked]
+        if field == "imported_roles":
+            later = [item for item in items if item in new_names]
+            items = [item for item in items if item not in new_names]
+        if items:
+            now[field] = items
+    return now, later
+
+
+def _staged_settings(plan, name):
+    entry = plan.get(name)
+    return OrderedDict((field, value) for field, (value, _previous) in entry["settings"].items()) \
+        if entry else OrderedDict()
+
+
+def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
+    """Step 1: create each new role with one POST. Returns (created, failed_names).
+
+    ``created`` maps a name to ``{"clone": bool, "later": [...]}`` for the finish step.
+    """
+    created = OrderedDict()
+    failed = set()
+    for entry in new_roles:
+        name, source_name = entry["name"], entry["clone_of"]
+        try:
+            fields = OrderedDict()
+            if source_name is not None:
+                try:
+                    fields.update(_clone_fields(gateway.get_role(source_name)))
+                except GatewayError as error:
+                    if error.status != 404:
+                        raise
+                    raise GatewayError("the role it copies, %s, was not found." % source_name,
+                                       status=404)
+            now, later = _staged_matrix(plan, name, new_names)
+            fields.update(now)
+            fields.update(_staged_settings(plan, name))
+            gateway.create_role(name, fields)
+        except GatewayError as error:
+            logger.warning("user=%s role=%s create refused: status=%s %s",
+                           user, name, error.status, error)
+            failed.add(name)
+            results.append({"role": name, "status": "error", "message": "Not created: %s" % error})
+            continue
+        logger.info("user=%s role=%s created%s %s", user, name,
+                    " (clone of %s)" % source_name if source_name is not None else "",
+                    json.dumps(fields, sort_keys=True))
+        created[name] = {"clone": source_name is not None, "later": later}
+    return created, failed
+
+
+# Said when a clone was created but making it exact failed: splunkd's defaults may still be on it.
+_FINISH_NOTE = (" The new role may hold the five capabilities Splunk gives every new role "
+                "(edit_own_objects, list_all_objects, run_collect, run_mcollect, schedule_rtsearch): "
+                "check it on Settings > Roles.")
+
+
+def _finish_new_role(gateway, name, info, plan, failed_new):
+    """Step 2: make a created role match what was staged. Returns the result for it.
+
+    A clone's matrix lists are set to exactly its staged grants, which removes the five
+    capabilities splunkd adds to every new role when the source does not hold them (a clone must
+    not be more permissive than its source). A plain new role keeps splunkd's defaults and only
+    gains what is still to add. Imports of roles that could not be created are dropped and said.
+    """
+    skipped = [item for item in info["later"] if item in failed_new]
+    try:
+        content = gateway.get_role(name)
+        staged = _staged_matrix(plan, name, set(info["later"]) | set(failed_new))[0]
+        update = OrderedDict()
+        matrix = plan.get(name, {"matrix": {}})["matrix"]
+        fields = list(MATRIX_FIELDS) if info["clone"] else list(matrix)
+        for field in fields:
+            current = as_list(content.get(field))
+            wanted = list(staged.get(field, []))
+            if field == "imported_roles":
+                wanted += [item for item in info["later"] if item not in failed_new]
+            if not info["clone"]:
+                wanted = apply_delta(current, wanted, [])
+            if set(wanted) != set(current):
+                update[field] = wanted
+        if update:
+            gateway.update_role(name, update)
+    except GatewayError as error:
+        return {"role": name, "status": "error", "created": True,
+                "message": "Created, but not everything was saved: %s%s" % (error, _FINISH_NOTE
+                                                                           if info["clone"] else "")}
+    if skipped:
+        return {"role": name, "status": "error", "created": True,
+                "message": "Created, but not everything was saved: it would import %s, "
+                           "which could not be created." % ", ".join(skipped)}
+    return {"role": name, "status": "created", "message": ""}
+
+
+def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None):
+    """Apply a validated save: create the new roles, then change roles, one write per role.
+
+    Order: every new role is created (one POST each); each is then finished (matrix lists made
+    exact, imports of other new roles added); then the existing roles are changed. A new role can
+    therefore be imported by an existing one, or import another new one, in the same save.
+
+    Checkbox changes are deltas: each existing role is re-read just before its write and only the
+    submitted items are altered, so an edit made elsewhere since the page loaded is not
+    overwritten. A settings change replaces the value, so it is refused for that role if the
+    value is no longer what the page loaded; the person reloads and decides again.
+
+    splunkd has no transaction across roles, so this is not atomic. Every role is attempted and
+    reported individually; one refusal does not stop the rest. A role that could not be created
+    gets none of its staged changes (the name may belong to a role the caller cannot see), and an
+    existing role that would import it is not written either.
+    """
+    new_roles = parse_new_roles(raw_new_roles)
+    new_names = set(entry["name"] for entry in new_roles)
+    plan = parse_changes(raw_changes, new_names, allow_empty=bool(new_roles))
     results = []
+
+    created, failed_new = _create_new_roles(gateway, new_roles, plan, new_names, user, results)
+    finished = dict((name, _finish_new_role(gateway, name, info, plan, failed_new))
+                    for name, info in created.items())
+    # Results follow the request's order of new roles, errors from step 1 included.
+    by_name = dict((r["role"], r) for r in results)
+    by_name.update(finished)
+    results = [by_name[entry["name"]] for entry in new_roles]
+
     for role, entry in plan.items():
+        if role in new_names:
+            continue
+        blocked = [item for item in entry["matrix"].get("imported_roles", {}).get("grant", [])
+                   if item in failed_new]
+        if blocked:
+            results.append({"role": role, "status": "error", "message":
+                            "Not saved: it would import %s, which could not be created."
+                            % ", ".join(blocked)})
+            continue
         try:
             content = gateway.get_role(role)
             update, conflicts = _plan_role_update(content, entry)
@@ -656,6 +921,7 @@ def submit_changes(gateway, raw_changes, user="unknown"):
 
     return {
         "results": results,
+        "created": sum(1 for r in results if r["status"] == "created"),
         "updated": sum(1 for r in results if r["status"] == "updated"),
         "unchanged": sum(1 for r in results if r["status"] == "unchanged"),
         "failed": sum(1 for r in results if r["status"] == "error"),
@@ -714,12 +980,13 @@ def query_dict(pairs):
     return query
 
 
-def extract_changes(body):
-    """Pull the change list out of a POST body.
+def extract_request(body):
+    """Pull ``(new_roles, changes)`` out of a POST body.
 
-    The page sends JSON (``{"changes": [...]}``). A form-encoded body with a
-    ``changes`` field holding that JSON list is accepted too, because that is
-    what generic REST clients (and this repo's live tests) send.
+    The page sends JSON (``{"new_roles": [...], "changes": [...]}``). A form-encoded body with
+    ``new_roles`` and ``changes`` fields holding those JSON lists is accepted too, because that
+    is what generic REST clients (and this repo's live tests) send. ``new_roles`` is None when
+    absent; ``changes`` is [] when absent but roles are being created, else None (refused later).
     """
     if isinstance(body, bytes):
         body = body.decode("utf-8", "replace")
@@ -729,13 +996,26 @@ def extract_changes(body):
     try:
         if text.startswith("{"):
             document = json.loads(text)
-            return document.get("changes")
-        fields = parse_qs(text, keep_blank_values=True)
-        if "changes" not in fields:
-            raise EasyAdminError("Request has no 'changes' field.")
-        return json.loads(fields["changes"][0])
+            if not isinstance(document, dict):
+                raise EasyAdminError("Request body is not valid JSON.")
+            new_roles = document.get("new_roles")
+            changes = document.get("changes")
+        else:
+            fields = parse_qs(text, keep_blank_values=True)
+            if "changes" not in fields and "new_roles" not in fields:
+                raise EasyAdminError("Request has no 'changes' field.")
+            new_roles = json.loads(fields["new_roles"][0]) if "new_roles" in fields else None
+            changes = json.loads(fields["changes"][0]) if "changes" in fields else None
     except ValueError:
         raise EasyAdminError("Request body is not valid JSON.")
+    if changes is None and new_roles:
+        changes = []
+    return new_roles, changes
+
+
+def extract_changes(body):
+    """The change list of a POST body (see extract_request)."""
+    return extract_request(body)[1]
 
 
 # A download is sent as the file itself (see file_response). Names are made by
@@ -809,7 +1089,8 @@ def handle_request(method, body, gateway, user="unknown"):
             return 200, read_model(gateway)
         if method == "POST":
             check_request_size(body, user=user)
-            return 200, submit_changes(gateway, extract_changes(body), user=user)
+            new_roles, changes = extract_request(body)
+            return 200, submit_changes(gateway, changes, user=user, raw_new_roles=new_roles)
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:
         return error.status, error_payload(str(error))

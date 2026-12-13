@@ -32,6 +32,12 @@ require([
 
     var $root = $('#easyadmin-roles');
 
+    // What a new role may be called. Mirrors easyadmin_core (ROLE_NAME_RE, MAX_ROLE_NAME,
+    // MAX_NEW_ROLES); an asset test keeps them equal. The server checks again.
+    var ROLE_NAME_RE = /^[a-z0-9][a-z0-9_.-]*$/;
+    var ROLE_NAME_MAX = 100;
+    var MAX_NEW_ROLES = 100;
+
     // ---------------------------------------------------------------- shared helpers
     //
     // The helpers both management pages use (theme, CSV, select-all boxes, ...) live in
@@ -89,13 +95,16 @@ require([
         settingsPending: newMap(), // role+field -> {value, previous}
         settingsRefused: newMap(), // role+field -> the text typed, held back because it cannot be saved
         explicit: newMap(),  // role+field+item -> true for entries listed on the role
+        newRoles: newMap(),  // name -> {name, cloneOf, initial}: roles staged with New role or Clone
+        form: null,          // the open New role / Clone form: {cloneOf, name, touched}
         exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
         busy: false,
         message: null        // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
 
+    // A staged new role is one change of its own, besides the ticks and values staged for it.
     function pendingCount() {
-        return size(state.matrixPending) + size(state.settingsPending);
+        return size(state.matrixPending) + size(state.settingsPending) + size(state.newRoles);
     }
 
     function listsColumn(tab, name) {
@@ -106,6 +115,15 @@ require([
         return found;
     }
 
+    // The Inheritance tab lists roles as columns; a staged new role is one too.
+    function isRoleTab(tab) {
+        return tab.type === 'matrix' && tab.fields.length === 1 && tab.fields[0].name === 'imported_roles';
+    }
+
+    function columnExists(tab, name) {
+        return listsColumn(tab, name) || (isRoleTab(tab) && !!state.newRoles[name]);
+    }
+
     // Columns typed in by the user that no role has on the server yet: staged
     // changes of their own, counted from the model so the count cannot drift.
     function addedColumnCount() {
@@ -114,7 +132,7 @@ require([
         $.each(state.data.tabs, function (i, tab) {
             if (tab.type !== 'matrix') { return; }
             $.each(state.extraColumns[tab.id] || [], function (j, name) {
-                if (!listsColumn(tab, name)) { count += 1; }
+                if (!columnExists(tab, name)) { count += 1; }
             });
         });
         return count;
@@ -156,6 +174,7 @@ require([
         return map;
     }
 
+    // The value the server holds, or null when the role is not saved (a staged new role).
     function settingValue(role, field) {
         var found = null;
         $.each(state.data.tabs, function (i, tab) {
@@ -164,6 +183,15 @@ require([
             }
         });
         return found;
+    }
+
+    // What a setting field starts from: the saved value, or for a staged new role its starting
+    // value (a clone's copy of the source, nothing for New role). Staging compares with this.
+    function settingBase(role, field, kind) {
+        var fresh = state.newRoles[role];
+        if (!fresh) { return settingValue(role, field); }
+        if (fresh.initial && fresh.initial[field] !== undefined) { return fresh.initial[field]; }
+        return kind === 'list' ? [] : '';
     }
 
     function load() {
@@ -195,9 +223,24 @@ require([
                     return !listsColumn(tab, name);
                 });
             });
+            // A staged role whose name now exists was created elsewhere: keep the saved one.
+            var saved = newMap();
+            $.each(data.roles, function (i, role) { saved[role.name] = true; });
+            var lines = [];
+            var name;
+            for (name in state.newRoles) {
+                if (saved[name]) {
+                    var dropped = dropNewRole(name);
+                    lines.push('A role named "' + name + '" was created elsewhere since you staged it. ' +
+                        'The staged role and its ' + dropped + ' unsaved change(s) were discarded.');
+                }
+            }
+            if (state.form && state.form.cloneOf && !saved[state.form.cloneOf]) { state.form = null; }
+            if (lines.length) {
+                state.message = { kind: 'info', lines: lines.concat(state.message ? state.message.lines : []) };
+            }
             // A pending change the server state now already satisfies is no
             // longer a change (someone else made it, or the save applied it).
-            var name;
             for (name in state.matrixPending) {
                 if (state.matrixPending[name] === (state.explicit[name] === true)) {
                     delete state.matrixPending[name];
@@ -248,7 +291,31 @@ require([
                 value: state.settingsPending[name].value,
                 previous: state.settingsPending[name].previous });
         }
+        // A clone starts from every value its source shows, so each one it has not been edited
+        // away from is sent too (an emptied list means none). An empty text or number is what
+        // Splunk gives a new role anyway, so it is not sent.
+        $.each(state.newRoles, function (roleName, fresh) {
+            if (fresh.cloneOf === null) { return; }
+            $.each(state.data.tabs, function (i, tab) {
+                if (tab.type !== 'settings') { return; }
+                $.each(tab.fields, function (j, field) {
+                    if (key(roleName, field.name) in state.settingsPending) { return; }
+                    var value = fresh.initial[field.name];
+                    if (value === undefined || (field.kind !== 'list' && value === '')) { return; }
+                    changes.push({ role: roleName, field: field.name, value: value,
+                        previous: field.kind === 'list' ? [] : '' });
+                });
+            });
+        });
         return changes;
+    }
+
+    function collectNewRoles() {
+        var list = [];
+        $.each(state.newRoles, function (name, fresh) {
+            list.push({ name: name, clone_of: fresh.cloneOf });
+        });
+        return list;
     }
 
     // The line the confirmation adds when a value was held back (too long, or not a whole number
@@ -275,12 +342,15 @@ require([
 
     function save() {
         var changes = collectChanges();
-        if (!changes.length) { return; }
+        var newRoles = collectNewRoles();
+        if (!changes.length && !newRoles.length) { return; }
 
         // The body is built once and the measured string is the one sent, so the size the page
         // checks is the size the server counts. Over the cap, nothing is asked or sent and every
         // staged edit stays staged; the server enforces the same cap as the backstop.
-        var body = JSON.stringify({ changes: changes });
+        var payload = { changes: changes };
+        if (newRoles.length) { payload.new_roles = newRoles; }
+        var body = JSON.stringify(payload);
         var limit = common.requestLimit();
         var bytes = common.requestBytes(body);
         if (bytes > limit) {
@@ -290,19 +360,33 @@ require([
             return;
         }
 
+        // The changes to roles that exist; those naming a new role are part of creating it.
         var roles = newMap();
-        $.each(changes, function (i, change) { roles[change.role] = true; });
+        var existing = 0;
+        $.each(changes, function (i, change) {
+            if (state.newRoles[change.role]) { return; }
+            roles[change.role] = true;
+            existing += 1;
+        });
         var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
 
         // Role edits take effect immediately for every user holding the role,
         // so make the size of the submit explicit before it happens. Editing a
         // role you hold yourself can remove your own access, so say so.
-        var prompt = 'Apply ' + changes.length + ' change(s) to ' + size(roles) + ' role(s)?';
+        var prompt = newRoles.length ? 'Create ' + newRoles.length + ' new role(s)' : '';
+        if (existing) {
+            prompt += (prompt ? ' and apply ' : 'Apply ') + existing + ' change(s) to ' + size(roles) + ' role(s)';
+        }
+        prompt += '?';
         if (own.length) {
             prompt += '\n\nThis changes role(s) you hold yourself (' + own.join(', ') +
                 '). Removing capabilities from them can lock you out of this page.';
         }
         prompt += refusedNote();
+        if (state.form && state.form.name) {
+            // Typed but not staged: Save would leave it out, so say so before anyone finds out later.
+            prompt += '\n\nThe form for "' + state.form.name + '" is still open: it is not staged, so it is not created.';
+        }
         if (!window.confirm(prompt)) {
             return;
         }
@@ -329,9 +413,15 @@ require([
                     failed[result.role] = true;
                     lines.push(result.role + ': ' + result.message);
                 }
+                // Made on the server, even when something after that failed: no longer staged.
+                if (state.newRoles[result.role] &&
+                        (result.status === 'created' || (result.status === 'error' && result.created))) {
+                    delete state.newRoles[result.role];
+                }
             });
             // Keep the edits for roles that failed, so they can be retried or
-            // corrected; everything else has been applied.
+            // corrected; everything else has been applied. A role that was made but not fully
+            // saved is an ordinary role now: load() drops what the server already holds.
             $.each([state.matrixPending, state.settingsPending], function (i, map) {
                 var pendingName;
                 for (pendingName in map) {
@@ -340,12 +430,16 @@ require([
                     }
                 }
             });
+            var made = body.created || 0;
+            var said = [];
+            if (made) { said.push('Created ' + made + ' role(s)'); }
+            if (body.updated || !made) { said.push((made ? 'updated ' : 'Updated ') + (body.updated || 0) + ' role(s)'); }
             if (body.failed) {
-                lines.unshift('Updated ' + body.updated + ' role(s); ' + body.failed +
-                    ' could not be updated and still show as unsaved:');
+                lines.unshift(said.join('; ') + '; ' + body.failed + ' could not be ' +
+                    (newRoles.length ? 'saved' : 'updated') + ' and still show as unsaved:');
                 state.message = { kind: 'error', lines: lines };
             } else {
-                state.message = { kind: 'success', lines: ['Updated ' + body.updated + ' role(s).'] };
+                state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
             }
             load();
         }).fail(function (xhr) {
@@ -360,7 +454,8 @@ require([
     var KIND_LABELS = {
         wildcard: 'wildcard',
         unknown: 'not known here',
-        added: 'added here'
+        added: 'added here',
+        'new': 'new role'
     };
 
     function updateSaveButtons() {
@@ -369,7 +464,7 @@ require([
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
         // A refused value is not counted in Save (nothing of it is sent), but Discard clears it.
         $root.find('.ea-discard').prop('disabled',
-            state.busy || !(count || addedColumnCount() || size(state.settingsRefused)));
+            state.busy || !(count || addedColumnCount() || size(state.settingsRefused) || state.form));
     }
 
     function renderTabs() {
@@ -479,11 +574,17 @@ require([
             load();
         }));
         if (canEdit) {
+            $actions.append(el('button', 'btn ea-new-role-open', 'New role...').attr({
+                type: 'button',
+                title: 'Stage a new role. It is created when you save.'
+            }).prop('disabled', state.busy).on('click', function () { openForm(null); }));
             $actions.append(el('button', 'btn ea-discard', 'Discard changes').on('click', function () {
                 state.matrixPending = newMap();
                 state.settingsPending = newMap();
                 state.settingsRefused = newMap();
                 state.extraColumns = {};
+                state.newRoles = newMap();
+                state.form = null;
                 state.message = null;
                 render();
             }));
@@ -531,6 +632,28 @@ require([
         if (role.imported_roles.length) {
             $name.attr('title', role.name + ' inherits from: ' + role.imported_roles.join(', '));
         }
+        if (role.isNew) {
+            // Staged, not saved: dashed outline and a text badge, so it is not told by colour alone.
+            $name.addClass('ea-role-new');
+            $name.append(el('span', 'ea-badge ea-badge-new',
+                role.cloneOf ? 'new, copy of ' + role.cloneOf : 'new'));
+            if (state.data.can_edit) {
+                $name.append(el('button', 'ea-discard-one ea-discard-role', '\u00d7')
+                    .prop('disabled', state.busy).attr({
+                        type: 'button',
+                        'data-role': role.name,
+                        'aria-label': 'Discard the new role ' + role.name,
+                        title: 'Discard this new role and its unsaved changes'
+                    }));
+            }
+        } else if (state.data.can_edit) {
+            $name.append(el('button', 'btn ea-clone', 'Clone...').prop('disabled', state.busy).attr({
+                type: 'button',
+                'data-role': role.name,
+                'aria-label': 'Clone ' + role.name,
+                title: 'Stage a new role that starts from ' + role.name + '\'s own settings'
+            }));
+        }
         return $name;
     }
 
@@ -538,6 +661,15 @@ require([
         var columns = tab.columns.slice();
         var known = newMap();
         $.each(columns, function (i, column) { known[column.name] = true; });
+        if (isRoleTab(tab)) {
+            // A staged new role can be imported by, or import, others in the same save.
+            $.each(state.newRoles, function (name) {
+                if (!known[name]) {
+                    known[name] = true;
+                    columns.push({ name: name, kind: 'new', internal: false, disabled: false });
+                }
+            });
+        }
         $.each(state.extraColumns[tab.id] || [], function (i, name) {
             if (!known[name]) {
                 columns.push({ name: name, kind: 'added', internal: false, disabled: false });
@@ -550,10 +682,25 @@ require([
         });
     }
 
+    // Every role the page draws: the saved ones and the staged new ones, by name.
+    function allRoles() {
+        if (!size(state.newRoles)) { return state.data.roles; }
+        var list = state.data.roles.slice();
+        $.each(state.newRoles, function (name, fresh) {
+            list.push({ name: name, imported_roles: [], isNew: true, cloneOf: fresh.cloneOf });
+        });
+        list.sort(function (a, b) {
+            var x = a.name.toLowerCase();
+            var y = b.name.toLowerCase();
+            return x < y ? -1 : (x > y ? 1 : 0);
+        });
+        return list;
+    }
+
     // The roles the grid shows: every role whose name contains the role filter.
     function visibleRoles() {
         var needle = state.roleFilter.toLowerCase();
-        return $.grep(state.data.roles, function (role) {
+        return $.grep(allRoles(), function (role) {
             return !needle || role.name.toLowerCase().indexOf(needle) !== -1;
         });
     }
@@ -606,6 +753,7 @@ require([
         if (state.hideEmptyRows) {
             roles = $.grep(namedRoles, function (role) {
                 var i;
+                if (role.isNew) { return true; }   // staged: the row is the change
                 for (i = 0; i < columns.length; i += 1) {
                     if (cellTicked(role.name, field, columns[i].name)) { return true; }
                 }
@@ -849,7 +997,7 @@ require([
         var text = String($input.val());
         if (kind !== 'list') {
             var trimmed = text.trim();
-            if (trimmed === settingValue($input.attr('data-role'), $input.attr('data-field'))) { return ''; }
+            if (trimmed === settingBase($input.attr('data-role'), $input.attr('data-field'), kind)) { return ''; }
             if (typing && kind === 'int' && (trimmed === '' || trimmed === '-')) { return ''; }
         }
         return common.settingProblem(text, kind, inputRange($input));
@@ -903,7 +1051,9 @@ require([
         $.each(roles, function (j, role) {
             var $tr = el('tr').append(roleHeader(role, false));
             $.each(tab.fields, function (i, field) {
-                var loaded = tab.values[role.name][field.name];
+                var loaded = role.isNew
+                    ? { value: settingBase(role.name, field.name, field.kind), imported: null }
+                    : tab.values[role.name][field.name];
                 var cellKey = key(role.name, field.name);
                 var pending = state.settingsPending[cellKey];
                 var value = pending ? pending.value : loaded.value;
@@ -912,7 +1062,10 @@ require([
                 // What was typed and held back is shown as typed, not the saved value.
                 var $input = el('input').attr({ type: 'text', spellcheck: 'false' })
                     .val(refused ? state.settingsRefused[cellKey] : displayValue(field, value));
-                if (field.kind === 'list') {
+                if (role.isNew && !role.cloneOf) {
+                    // Splunk's _new endpoint gives no defaults, so they are not known before the role exists.
+                    $input.attr('placeholder', 'Splunk default');
+                } else if (field.kind === 'list') {
                     $input.attr('placeholder', 'comma-separated');
                 }
                 $input.attr({
@@ -987,8 +1140,13 @@ require([
 
     // The role filter is one for the whole page, so it narrows the rows of
     // every tab; the column filter narrows a checkbox tab's columns.
-    function exportRoles(tab) {
+    function drawnRoles(tab) {
         return tab.type === 'matrix' ? drawnGrid(tab).roles : visibleRoles();
+    }
+
+    // A staged new role is not saved, so it has no row in the file.
+    function exportRoles(tab) {
+        return $.grep(drawnRoles(tab), function (role) { return !role.isNew; });
     }
 
     function columnFilterText(tab) {
@@ -1073,7 +1231,7 @@ require([
             var shown = newMap();
             var rows = newMap();
             $.each(exportColumns(tab), function (i, column) { shown[column.name] = true; });
-            $.each(exportRoles(tab), function (i, role) { rows[role.name] = true; });
+            $.each(drawnRoles(tab), function (i, role) { rows[role.name] = true; });
             for (name in state.matrixPending) {
                 var parts = name.split(SEP);
                 if (rows[parts[0]] && parts[1] === field && shown[parts[2]]) { count += 1; }
@@ -1082,12 +1240,14 @@ require([
             var fields = newMap();
             var roles = newMap();
             $.each(tab.fields, function (i, f) { fields[f.name] = true; });
-            $.each(exportRoles(tab), function (i, role) { roles[role.name] = true; });
+            $.each(drawnRoles(tab), function (i, role) { roles[role.name] = true; });
             for (name in state.settingsPending) {
                 var bits = name.split(SEP);
                 if (roles[bits[0]] && fields[bits[1]]) { count += 1; }
             }
         }
+        // The staged roles drawn are changes the file does not hold either.
+        $.each(drawnRoles(tab), function (i, role) { if (role.isNew) { count += 1; } });
         return count;
     }
 
@@ -1142,14 +1302,19 @@ require([
                 'Click an outlined cell again to undo that change. The box in a column ' +
                 'or row header ticks or unticks every cell shown in it. The boxes above the grid ' +
                 'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
-                'an unsaved change stays.';
+                'an unsaved change stays.' + newRoleLegend();
         }
         var hasList = $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. ' + (hasList ? 'Lists are comma-separated. ' : '') +
             (tab.note ? tab.note + ' ' : '') + 'An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
-            'A value that cannot be saved is marked, with the reason, and not saved.';
+            'A value that cannot be saved is marked, with the reason, and not saved.' + newRoleLegend();
+    }
+
+    function newRoleLegend() {
+        return state.data.can_edit ? ' A row marked "new" is a role staged with New role or Clone; ' +
+            'it is created when you save.' : '';
     }
 
     // The filters wait for a pause in typing, as the filters on the apps
@@ -1206,6 +1371,11 @@ require([
         var tab = currentTab();
         $root.append(renderTabs());
         $root.append(renderToolbar(tab));
+        var $form = renderForm();
+        if ($form) {
+            $root.append($form);
+            renderFormNote(roleNameProblem(state.form.name, state.form.touched));
+        }
         if (tab.type === 'matrix') { $root.append(renderViewOptions(tab)); }
         $root.append(renderMessage());
         $root.append(el('p', 'ea-legend', legend(tab)));
@@ -1274,7 +1444,7 @@ require([
         var fieldName = this.getAttribute('data-field');
         var kind = this.getAttribute('data-kind');
         var cellKey = key(role, fieldName);
-        var loaded = settingValue(role, fieldName);
+        var loaded = settingBase(role, fieldName, kind);
         var value;
         var same;
         var refused = !!problemWith(this);
@@ -1327,7 +1497,7 @@ require([
         var fieldName = this.getAttribute('data-field');
         var $cell = $(this).closest('td');
         var $input = $cell.find('.ea-setting-input');
-        var loaded = settingValue(role, fieldName);
+        var loaded = settingBase(role, fieldName, $input.attr('data-kind'));
         delete state.settingsPending[key(role, fieldName)];
         delete state.settingsRefused[key(role, fieldName)];
         $input.val($input.attr('data-kind') === 'list' ? loaded.join(', ') : loaded);
@@ -1369,6 +1539,255 @@ require([
         wrap.scrollLeft = left;
         refreshTabCounts();
         $root.find('input.ea-add').trigger('focus');
+    });
+
+    // ------------------------------------------------- New role and Clone
+    //
+    // One inline form at a time. Its draft lives in state.form, so a redraw (a tab change, a
+    // message) keeps what was typed. Staging puts the role in state.newRoles; nothing reaches
+    // Splunk until Save, which creates new roles before it writes any edit.
+
+    var formSeq = 0;
+
+    function roleNameTaken(name) {
+        var wanted = name.toLowerCase();
+        var found = false;
+        $.each(state.data.roles, function (i, role) {
+            if (role.name.toLowerCase() === wanted) { found = true; }
+        });
+        return found;
+    }
+
+    // Why the name cannot be used, as a sentence, or '' when it can. ``touched`` is false for
+    // an empty field nobody has typed in yet: it is not valid, but it is not an error either.
+    function roleNameProblem(name, touched) {
+        if (!name) { return { valid: false, message: touched ? 'Enter a role name.' : '' }; }
+        var message = '';
+        if (name.length > ROLE_NAME_MAX) {
+            message = 'A role name can be at most ' + ROLE_NAME_MAX + ' characters.';
+        } else if (/[A-Z]/.test(name)) {
+            message = 'Use lower case: Splunk saves role names in lower case.';
+        } else if (!ROLE_NAME_RE.test(name)) {
+            message = 'Use lower-case letters, digits, "_", "-" and ".", starting with a letter or digit.';
+        } else if (roleNameTaken(name)) {
+            message = 'A role named "' + name + '" already exists.';
+        } else if (state.newRoles[name]) {
+            message = 'A new role named "' + name + '" is already staged.';
+        } else if (size(state.newRoles) >= MAX_NEW_ROLES) {
+            message = 'At most ' + MAX_NEW_ROLES + ' new roles can be staged at once. Save or discard some first.';
+        }
+        return { valid: !message, message: message };
+    }
+
+    // The first free "<source>_copy", "<source>_copy_2", ...; the source is cut so it fits.
+    function copyName(source) {
+        var n = 1;
+        for (;;) {
+            var suffix = n === 1 ? '_copy' : '_copy_' + n;
+            var name = source.slice(0, ROLE_NAME_MAX - suffix.length) + suffix;
+            if (!roleNameTaken(name) && !state.newRoles[name]) { return name; }
+            n += 1;
+        }
+    }
+
+    function openForm(cloneOf) {
+        if (state.busy) { return; }
+        state.form = { cloneOf: cloneOf, name: cloneOf ? copyName(cloneOf) : '', touched: !!cloneOf };
+        render();
+        $root.find('.ea-new-role-name').trigger('focus');
+    }
+
+    function closeForm() {
+        var opener = state.form ? state.form.cloneOf : null;
+        state.form = null;
+        render();
+        var $back = $root.find('.ea-new-role-open');
+        if (opener) {
+            $back = $root.find('.ea-clone').filter(function () {
+                return this.getAttribute('data-role') === opener;
+            });
+        }
+        $back.first().trigger('focus');
+    }
+
+    // The staged ticks and values of a clone: the source's own, on every tab.
+    function stageCloneOf(fresh) {
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type === 'matrix') {
+                $.each(tab.cells[fresh.cloneOf] || {}, function (field, cell) {
+                    $.each(cell.explicit, function (j, item) {
+                        state.matrixPending[key(fresh.name, field, item)] = true;
+                    });
+                });
+            } else {
+                $.each(tab.values[fresh.cloneOf] || {}, function (field, loaded) {
+                    fresh.initial[field] = $.isArray(loaded.value) ? loaded.value.slice() : loaded.value;
+                });
+            }
+        });
+    }
+
+    function stageForm() {
+        var form = state.form;
+        var check = roleNameProblem(form.name, true);
+        if (!check.valid) {
+            form.touched = true;
+            renderFormNote(check);
+            return;
+        }
+        var fresh = { name: form.name, cloneOf: form.cloneOf, initial: {} };
+        if (fresh.cloneOf) { stageCloneOf(fresh); }
+        state.newRoles[fresh.name] = fresh;
+        state.form = null;
+        var lines = ['Staged a new role "' + fresh.name + '". Save to create it.'];
+        if (fresh.cloneOf) {
+            lines[0] += ' It starts with the ticks and settings set on "' + fresh.cloneOf +
+                '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
+        }
+        if (state.roleFilter && fresh.name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) === -1) {
+            lines.push('The role filter "' + state.roleFilter + '" hides it. Clear the filter to see it.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
+        $root.find('.ea-save').trigger('focus');
+    }
+
+    // Drops a staged role, every change staged for it and every staged import of it. Returns
+    // how many staged changes went with it.
+    function dropNewRole(name) {
+        var dropped = 0;
+        delete state.newRoles[name];
+        var pendingName;
+        for (pendingName in state.matrixPending) {
+            var parts = pendingName.split(SEP);
+            if (parts[0] === name || (parts[1] === 'imported_roles' && parts[2] === name)) {
+                delete state.matrixPending[pendingName];
+                dropped += 1;
+            }
+        }
+        for (pendingName in state.settingsPending) {
+            if (pendingName.split(SEP)[0] === name) {
+                delete state.settingsPending[pendingName];
+                dropped += 1;
+            }
+        }
+        for (pendingName in state.settingsRefused) {
+            if (pendingName.split(SEP)[0] === name) { delete state.settingsRefused[pendingName]; }
+        }
+        return dropped;
+    }
+
+    function importsOf(name) {
+        var count = 0;
+        var pendingName;
+        for (pendingName in state.matrixPending) {
+            var parts = pendingName.split(SEP);
+            if (parts[1] === 'imported_roles' && parts[2] === name && parts[0] !== name) { count += 1; }
+        }
+        return count;
+    }
+
+    function formHelp(form) {
+        if (!form.cloneOf) {
+            return 'Splunk gives a new role its default capabilities and limits. What you tick and ' +
+                'type before saving is added to them.';
+        }
+        // A clone copies what is saved; say so when the source has edits that are not, or the
+        // person finds out only after saving that their unsaved ticks did not come along.
+        var unsaved = 0;
+        $.each([state.matrixPending, state.settingsPending], function (i, map) {
+            var pendingName;
+            for (pendingName in map) {
+                if (pendingName.split(SEP)[0] === form.cloneOf) { unsaved += 1; }
+            }
+        });
+        return 'The new role starts with the ticks and settings set on ' + form.cloneOf + ' itself, ' +
+            'shown as unsaved changes you can edit first. These attributes, which this page does ' +
+            'not show, are copied unchanged where ' + form.cloneOf + ' sets them: ' +
+            (state.data.clone_copies || []).join(', ') + '.' +
+            (unsaved ? ' The ' + unsaved + ' unsaved change(s) to ' + form.cloneOf +
+                ' are not copied: the clone starts from what is saved.' : '');
+    }
+
+    // The note under the name field, created when there is something to say and updated in place
+    // while the person keeps typing; the field is marked invalid and points at it.
+    function renderFormNote(check) {
+        var $box = $root.find('.ea-new-role');
+        var $input = $box.find('.ea-new-role-name');
+        var $note = $box.find('.ea-new-role-note');
+        // A disabled button says why (UX S5), even before anything is typed.
+        $box.find('.ea-new-role-stage').prop('disabled', state.busy || !check.valid)
+            .attr('title', check.valid ? 'Stage the role; it is created when you save.'
+                : (check.message || 'Enter a role name first.'));
+        if (!check.message) {
+            $input.removeAttr('aria-invalid aria-describedby');
+            $note.remove();
+            return;
+        }
+        if (!$note.length) {
+            $note = el('div', 'ea-new-role-note').attr({ role: 'alert', id: 'ea-new-role-note-' + formSeq });
+            $box.find('.ea-new-role-row').after($note);
+        }
+        $note.text(check.message);
+        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+    }
+
+    function renderForm() {
+        var form = state.form;
+        if (!form || !state.data.can_edit) { return null; }
+        formSeq += 1;
+        var heading = form.cloneOf ? 'Clone ' + form.cloneOf : 'New role';
+        var $box = el('div', 'ea-new-role').attr({ role: 'group', 'aria-label': heading });
+        $box.append(el('h3', 'ea-new-role-title', heading));
+        $box.append(el('p', 'ea-new-role-help', formHelp(form)));
+        var inputId = 'ea-new-role-name-' + formSeq;
+        var $input = el('input', 'ea-new-role-name').attr({
+            type: 'text', id: inputId, spellcheck: 'false', autocomplete: 'off'
+        }).val(form.name).on('input', function () {
+            form.name = $(this).val();
+            form.touched = true;
+            renderFormNote(roleNameProblem(form.name, true));
+        }).on('keydown', function (event) {
+            if (event.which === 13) {
+                event.preventDefault();
+                stageForm();
+            } else if (event.which === 27) {
+                closeForm();
+            }
+        });
+        $box.append(el('div', 'ea-new-role-row')
+            .append(el('label', 'ea-label', 'Role name').attr('for', inputId))
+            .append($input)
+            .append(el('button', 'btn btn-primary ea-new-role-stage', form.cloneOf ? 'Stage clone' : 'Stage role')
+                .attr('type', 'button').on('click', stageForm))
+            .append(el('button', 'btn ea-new-role-cancel', 'Cancel').attr('type', 'button').on('click', closeForm)));
+        // Drawn into the page before the note is judged, so renderFormNote can find the box.
+        return $box;
+    }
+
+    $root.on('click', '.ea-clone', function () {
+        openForm(this.getAttribute('data-role'));
+    });
+
+    // The x on a staged role's row header.
+    $root.on('click', '.ea-discard-role', function () {
+        if (state.busy) { return; }
+        var name = this.getAttribute('data-role');
+        var imports = importsOf(name);
+        if (imports && !window.confirm('Discard the new role ' + name + ' and ' + imports +
+                ' staged change(s) that import it?')) {
+            return;
+        }
+        var dropped = dropNewRole(name);
+        state.message = { kind: 'info', lines: ['Discarded the new role "' + name + '"' +
+            (dropped ? ' and its ' + dropped + ' unsaved change(s)' : '') + '.'] };
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        render();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        $root.find('.ea-new-role-open').first().trigger('focus');
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

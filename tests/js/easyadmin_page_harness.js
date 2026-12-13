@@ -16,11 +16,11 @@
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
- *            person does once the page has drawn: a list of {click: selector} or {check:
- *            selector}, each acting on the first match and followed by a drain; a selector with
+ *            person does once the page has drawn: a list of {click: selector}, {check:
+ *            selector} or {fill: selector, value: text} (sets the value, fires input), each acting on the first match and followed by a drain; a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
- *            root_classes, roles. It goes to a file, not
+ *            root_classes, roles, buttons ({text, title, disabled}). It goes to a file, not
  *            stdout, because page code may log.
  *
  * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
@@ -500,6 +500,17 @@ class JQ {
     }
     empty() { this.each(function () { this.textContent = ''; }); return this; }
     remove() { this.each(function () { this.parentNode && this.parentNode.removeChild(this); }); return this; }
+    after() {
+        // jQuery's .after(node): inserts after the first match, as a following sibling.
+        var nodes = this.nodesOf(arguments);
+        var target = this[0];
+        if (target && target.parentNode) {
+            var parent = target.parentNode;
+            var next = parent.childNodes[parent.childNodes.indexOf(target) + 1] || null;
+            nodes.forEach(function (n) { parent.insertBefore(n, next); });
+        }
+        return this;
+    }
     replaceWith() {
         var nodes = this.nodesOf(arguments);
         this.each(function () {
@@ -854,6 +865,12 @@ function writeResult() {
     descendants(root, []).forEach(function (el) {
         if (el.hasAttribute('role')) { roles.push({ role: el.getAttribute('role'), text: el.textContent }); }
     });
+    // Each button's text, title and disabled state: a disabled control must say why (UX S5).
+    var buttons = descendants(root, []).filter(function (el) {
+        return el.tagName.toLowerCase() === 'button';
+    }).map(function (el) {
+        return { text: el.textContent, title: el.getAttribute('title'), disabled: !!el.disabled };
+    });
     fs.writeFileSync(resultPath, JSON.stringify({
         errors: errors,
         requests: requests,
@@ -861,7 +878,8 @@ function writeResult() {
         reloads: reloads,
         root_text: root.textContent,
         root_classes: root.classList.names(),
-        roles: roles
+        roles: roles,
+        buttons: buttons
     }));
 }
 
@@ -878,10 +896,11 @@ drain();
 // failure is noted, never thrown, so the result still says what happened.
 (config.steps || []).forEach(function (step) {
     try {
-        var selector = step.click || step.check;
+        var selector = step.click || step.check || step.fill;
         var target = document.querySelector(selector);
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
         if (step.check) { target.checked = true; dispatch(target, 'change'); }
+        else if (step.fill) { target.value = step.value; dispatch(target, 'input'); }
         else { dispatch(target, 'click'); }
     } catch (err) {
         note(err);

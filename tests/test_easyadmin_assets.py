@@ -57,6 +57,12 @@ ROLES_ONLY_CONTRAST_PAIRS += [
     ("--ea-danger", "--ea-input-bg", 3.0),
 ]
 
+# The New role / Clone form is drawn on the info background: its help text and its note.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-muted", "--ea-info-bg", 4.5),
+    ("--ea-danger", "--ea-info-bg", 4.5),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -437,3 +443,25 @@ def test_the_apps_page_mirrors_the_object_export_limit():
     assert objects_export_core.MAX_EXPORT_OBJECTS == 2000
     assert "var MAX_CHANGES = %d;" % objects_export_core.MAX_EXPORT_OBJECTS in source
     assert "var MAX_EXPORT_OBJECTS = MAX_CHANGES;" in source
+
+
+def test_the_role_page_mirrors_the_new_role_rules():
+    """Item 181: the page checks a new role's name as it is typed, with its own copy of the
+    server's rule. This keeps the copies equal."""
+    import easyadmin_core
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    # Python's \Z and JavaScript's $ both mean "end of text" here: the page tests one line.
+    assert easyadmin_core.ROLE_NAME_RE.pattern.replace("\\Z", "$") == \
+        re.search(r"var ROLE_NAME_RE = /(.*)/;", source).group(1)
+    assert easyadmin_core.MAX_ROLE_NAME == 100
+    assert "var ROLE_NAME_MAX = 100;" in source
+    assert easyadmin_core.MAX_NEW_ROLES == 100
+    assert "var MAX_NEW_ROLES = 100;" in source
+
+
+def test_the_role_page_puts_names_in_the_page_as_text_only():
+    """Item 181: the form and the new row take a typed name; none of it goes in as markup."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert ".html(" not in source and "innerHTML" not in source

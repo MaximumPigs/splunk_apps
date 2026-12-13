@@ -548,3 +548,82 @@
     font-size: 12px;
     color: var(--ea-muted);
 }
+
+/* New role and Clone (item 181). Palette variables only, so both themes follow. */
+
+/* Clone... beside a saved role's name: small, so a header stays one line. */
+#easyadmin-roles .ea-table th.ea-role .ea-clone {
+    margin: 0 0 0 8px;
+    padding: 0 6px;
+    min-height: 24px;
+    font-size: 11px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+
+/* A staged role is drawn with a dashed outline, the same amber as every other unsaved change,
+   and a text badge: not colour alone. The inset keeps it inside the sticky header's box. */
+#easyadmin-roles .ea-table th.ea-role-new {
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+    outline: 2px dashed var(--ea-changed);
+    outline-offset: -4px;
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-badge-new {
+    border: 1px dashed var(--ea-changed);
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-discard-role {
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* The inline form. */
+#easyadmin-roles .ea-new-role {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px dashed var(--ea-changed);
+    background: var(--ea-info-bg);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-help {
+    margin: 0 0 8px;
+    color: var(--ea-muted);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+#easyadmin-roles .ea-new-role input.ea-new-role-name {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+    width: 320px;
+    max-width: 100%;
+    background: var(--ea-input-bg);
+    color: var(--ea-input-fg);
+    border: 1px solid var(--ea-input-border);
+}
+
+#easyadmin-roles .ea-new-role input.ea-new-role-name[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-note {
+    margin-top: 6px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}

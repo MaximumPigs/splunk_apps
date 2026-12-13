@@ -105,7 +105,8 @@ class SplunkdGateway(object):
             # simpleRequest raises its own exception types for 401/403/404 and
             # others; they carry statusCode. Anything else is a transport fault.
             status = getattr(error, "statusCode", None) or 502
-            raise core.GatewayError(str(error) or error.__class__.__name__, status=int(status))
+            raise core.GatewayError(
+                core.plain_refusal(error) or error.__class__.__name__, status=int(status))
 
         status = int(getattr(response, "status", 502))
         if status >= 400:
@@ -170,7 +171,8 @@ class SplunkdGateway(object):
             raise core.GatewayError("Role %s was not found." % name, status=404)
         return entries[0]["content"]
 
-    def update_role(self, name, fields):
+    @staticmethod
+    def _postargs(fields):
         # simpleRequest only accepts a dict (it calls .items() on it) and sends
         # a list value as one form value per item. An empty list is sent as a
         # single empty value, which is how splunkd clears the attribute. A
@@ -181,12 +183,23 @@ class SplunkdGateway(object):
                 postargs[field] = list(value) if value else ""
             else:
                 postargs[field] = value
+        return postargs
+
+    def update_role(self, name, fields):
         self._request("/services/authorization/roles/%s" % quote(name, safe=""),
-                      method="POST", postargs=postargs)
+                      method="POST", postargs=self._postargs(fields))
+
+    def create_role(self, name, fields):
+        # One POST to the collection with the caller's own token, so splunkd's own checks
+        # (edit_roles, or edit_roles_grantable and its limits) decide, and a refused create
+        # leaves no role behind (observed). The name is in the body, never in a path.
+        postargs = self._postargs(fields)
+        postargs["name"] = name
+        self._request("/services/authorization/roles", method="POST", postargs=postargs)
 
 
 class RolesHandler(PersistentServerConnectionApplication):
-    """GET returns every tab of the role model; POST applies a list of changes."""
+    """GET returns every tab of the role model; POST creates new roles and applies a list of changes."""
 
     def __init__(self, command_line, command_arg):
         PersistentServerConnectionApplication.__init__(self)
