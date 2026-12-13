@@ -1264,3 +1264,170 @@
     display: block;
     padding: 4px 8px;
 }
+
+/*
+ * The Boxes | Table switch. The current choice is bold, edged and filled (and says
+ * aria-pressed), so it is not shown by colour alone.
+ */
+#easyadmin-apps .ea-view {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+#easyadmin-apps .ea-view .ea-view-button {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+}
+
+#easyadmin-apps .ea-view .ea-view-button.ea-view-current {
+    font-weight: 700;
+    color: var(--ea-fg);
+    background: var(--ea-drop-bg);
+    border: 2px solid var(--ea-focus);
+}
+
+/*
+ * The table view: the same objects, one per row. Plain borders and the page's own
+ * palette. The name column wraps a long name; the others stay on one line, and the
+ * badges of the State column wrap under each other rather than widening the table.
+ */
+/*
+ * Up to 1000 rows scroll inside this box, under a header row that stays in view, as the
+ * roles and users grids do. Separate borders: a collapsed border does not travel with a
+ * sticky header.
+ */
+#easyadmin-apps .ea-table-scroll {
+    max-height: 70vh;
+    overflow: auto;
+    border: 1px solid var(--ea-border);
+}
+
+#easyadmin-apps .ea-objtable thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
+#easyadmin-apps .ea-objtable {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 13px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-objtable th,
+#easyadmin-apps .ea-objtable td {
+    text-align: left;
+    vertical-align: middle;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--ea-grid);
+    color: var(--ea-fg);
+    font-weight: normal;
+}
+
+#easyadmin-apps .ea-objtable thead th {
+    background: var(--ea-head);
+    border-bottom: 1px solid var(--ea-border);
+    padding: 0;
+}
+
+#easyadmin-apps .ea-objtable .ea-sort {
+    display: block;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    background: none;
+    color: var(--ea-fg);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+}
+
+#easyadmin-apps .ea-objtable .ea-sort:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-apps .ea-objtable .ea-sort-arrow {
+    margin-left: 4px;
+    font-size: 10px;
+}
+
+#easyadmin-apps .ea-objtable tbody tr:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-apps .ea-objtable .ea-col-name {
+    min-width: 160px;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-type,
+#easyadmin-apps .ea-objtable .ea-col-app,
+#easyadmin-apps .ea-objtable .ea-col-owner,
+#easyadmin-apps .ea-objtable .ea-col-sharing {
+    white-space: nowrap;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-type .ea-icon {
+    vertical-align: text-bottom;
+}
+
+#easyadmin-apps .ea-objtable .ea-app-dir {
+    display: block;
+    font-size: 11px;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-state .ea-badge {
+    margin: 1px 4px 1px 0;
+}
+
+/* The name is a text button here, not a flex item of a box's row. */
+#easyadmin-apps .ea-objtable .ea-object-name {
+    display: inline;
+    padding: 0;
+    text-align: left;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-apps .ea-objtable .ea-locked {
+    margin-left: 6px;
+    color: var(--ea-muted);
+    vertical-align: text-bottom;
+}
+
+/* A staged row: an edge and a tint, plus its badge in words, never colour alone. */
+#easyadmin-apps .ea-objtable tr.ea-row.ea-changed {
+    background: var(--ea-changed-bg);
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-changed .ea-col-name {
+    box-shadow: inset 3px 0 0 var(--ea-changed);
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-deleted .ea-object-name {
+    text-decoration: line-through;
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-ghost .ea-object-name {
+    font-style: italic;
+}
+
+#easyadmin-apps .ea-hidden-staged-line {
+    margin: 6px 0 0 0;
+    font-style: italic;
+}
+
+#easyadmin-apps .ea-objtable .ea-selected-mark {
+    margin-left: 6px;
+    vertical-align: middle;
+}
+
+/* The scroll box draws the bottom edge; the last row's own border would double it. */
+#easyadmin-apps .ea-objtable tbody tr:last-child > * {
+    border-bottom: none;
+}

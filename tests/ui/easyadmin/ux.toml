@@ -100,6 +100,16 @@ click = [
 ]
 ready = "#easyadmin-apps .ea-panel .ea-export-choice"
 
+# The Table view of the same objects (built-in apps shown, so it is long enough to judge the
+# columns, the sort arrow and the sharing badges in both themes).
+[[views.app_management.states]]
+name = "table"
+click = [
+    '#easyadmin-apps input[data-fid="builtin"]',
+    '#easyadmin-apps button[data-fid="view:table"]',
+]
+ready = "#easyadmin-apps table.ea-objtable"
+
 # There is no state for a staged move (the struck "moving to" row): a state can only click, which
 # cannot choose a destination app, and the dev Splunk has no object that can be moved. The UI test
 # test_a_staged_move_stays_in_its_old_app_struck_through draws and checks that row in both themes.

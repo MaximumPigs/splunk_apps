@@ -19,8 +19,11 @@
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector} or {fill: selector, value: text} (sets the value, fires input), each acting on the first match and followed by a drain; a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
+ *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
- *            root_classes, roles, buttons ({text, title, disabled}). It goes to a file, not
+ *            root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs}]}
+ *            for every element the selector matches, in document order, so a test can read aria-sort,
+ *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
  *
  * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
@@ -871,6 +874,14 @@ function writeResult() {
     }).map(function (el) {
         return { text: el.textContent, title: el.getAttribute('title'), disabled: !!el.disabled };
     });
+    var probes = {};
+    (config.probe || []).forEach(function (selector) {
+        probes[selector] = document.querySelectorAll(selector).map(function (el) {
+            var attrs = {};
+            el.attrs.forEach(function (value, name) { attrs[name] = value; });
+            return { text: el.textContent, attrs: attrs };
+        });
+    });
     fs.writeFileSync(resultPath, JSON.stringify({
         errors: errors,
         requests: requests,
@@ -879,7 +890,8 @@ function writeResult() {
         root_text: root.textContent,
         root_classes: root.classList.names(),
         roles: roles,
-        buttons: buttons
+        buttons: buttons,
+        probes: probes
     }));
 }
 

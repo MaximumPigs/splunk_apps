@@ -545,6 +545,7 @@ added from the **Types** menu.
 | --- | --- |
 | **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
+| **View: Boxes \| Table** | Boxes (the default) draws one box per app, for moving objects between apps. **Table** draws the same filtered objects as one sortable table. Not remembered between visits: the page always opens in Boxes. Every filter, and the staged changes, apply to both. See [The table view](#the-table-view). |
 | **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
 | The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. |
 | Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Filter apps by name** or **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, including those the name filter hides, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
@@ -584,6 +585,49 @@ of a box are counted in a line at its foot ("1 staged copy and 1 staged move
 are hidden by the filters."): a copy or move in the box it is going to, a move
 away ("1 staged move away") and a deletion in the box the object is in. A box
 that has such changes stays on show whatever the app filter says.
+
+### The table view
+
+**Table** answers questions that cut across apps ("everything owned by bob", "every
+private object", "all disabled reports") without scrolling through the boxes. It lists
+the objects the boxes would list under the same filters (the name filter, **Types**,
+**Filter apps by name**, the built-in apps box and **Hide apps with no matching
+objects**), one row each, with the same summary line above it.
+
+| Column | Shows |
+| --- | --- |
+| **Name** | The object's name, a button that opens the same details panel as in Boxes. |
+| **Type** | The type's icon and name. |
+| **App** | The app's label, and its folder name under it when that differs. |
+| **Owner** | The owner, as it will be after **Apply**. |
+| **Sharing** | `Private`, `This app`, `All apps` or `System`, in the same colours as the boxes. |
+| **State** | `default` when nothing applies; otherwise `disabled` and a badge for each staged change (`will be deleted`, `moving from search`, `copying to launcher`, `permissions changed`, `settings changed (n)`), each with the same **x** that discards it. |
+
+Click a column's name to sort by it, ascending; click it again for descending. The
+sorted column shows an arrow, and a screen reader is told ("Sorted by Owner,
+descending."). Names, types, apps and owners sort character by character, ignoring case (so `a10` sorts before `a2`);
+**Sharing** sorts Private, This app, All apps, System; **State** puts rows with a staged
+change first, then disabled ones, then the rest. A staged clone's owner and sharing are not known yet, so it
+sorts after every known owner and sharing. Rows that tie sort by name, then app.
+The table starts sorted by name. The sort is kept while you filter or switch between
+Boxes and Table, and not between visits. The rows scroll inside the table's own box, at most
+70% of the window's height, under a header row that stays in view; a new sort starts
+at the first row, and opening or closing an object's details keeps the place.
+
+A staged move shows as one row, in the app the object is going to, with its `moving from`
+badge (the struck-through row of the box is not repeated). A staged clone is a row of its
+own, in italics, with `clone of <name>`; its owner and sharing show a dash, because
+Splunk sets them when the clone is made. A staged deletion's name is struck through. Staged
+changes that the filters hide are counted in a line under the table.
+
+The table draws at most 1000 rows. Beyond that it says `Showing the first 1000 of N
+objects; narrow them with the filters.` above the table and draws the first 1000 in the
+chosen order; when some of the rows it leaves out have a staged change, the message says how many and to sort by State. When nothing matches, the page says so instead of drawing an empty table.
+
+The table has no tick boxes and nothing can be dragged from it. To move, copy,
+re-permission or delete several objects, switch to Boxes and tick them there; a selection
+made in Boxes stays while you look at the table, its rows are marked `selected`, and the selection bar's buttons still act
+on it. Selecting from the table is planned as a later stage.
 
 ### Large installations
 

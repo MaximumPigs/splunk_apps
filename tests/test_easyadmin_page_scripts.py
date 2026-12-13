@@ -803,3 +803,209 @@ def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_p
         "effective access cannot be shown. Restart Splunk (needed once after the app is " \
         "upgraded), then click Reload." in text
     assert "No capabilities." not in text and "Searchable indexes" not in text
+
+
+# ------------------------------------------- the Table view of App management (item 187)
+
+TO_TABLE = {"click": 'button[data-fid="view:table"]'}
+TABLE_ROWS = "tr.ea-row"
+ROW_NAMES = "tr.ea-row .ea-object-name"
+
+
+def names(page, selector=ROW_NAMES):
+    return [probe["text"] for probe in page["probes"][selector]]
+
+
+def attr_of(page, selector, attribute):
+    return [probe["attrs"].get(attribute) for probe in page["probes"][selector]]
+
+
+def test_the_harness_probe_reports_every_match_and_nothing_for_a_missing_selector(node, tmp_path):
+    # Not a failing-first test: the probe did not exist before this item.
+    page = run_page(node, tmp_path, "app_management", probe=[".ea-object-name", ".no-such-class"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".no-such-class"] == []
+    found = page["probes"][".ea-object-name"]
+    assert [p["text"] for p in found] == ["Slow requests", "Errors per hour"]   # Myapp's box, then Search's
+    assert found[0]["attrs"]["type"] == "button" and found[0]["attrs"]["data-fid"].startswith("open:")
+
+
+def test_the_page_opens_in_boxes_with_the_view_buttons(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management",
+                    probe=['button[data-fid="view:boxes"]', 'button[data-fid="view:table"]', ".ea-grid", "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, 'button[data-fid="view:boxes"]', "aria-pressed") == ["true"]
+    assert attr_of(page, 'button[data-fid="view:table"]', "aria-pressed") == ["false"]
+    assert len(page["probes"][".ea-grid"]) == 1 and page["probes"]["table.ea-objtable"] == []
+
+
+def test_the_table_view_lists_each_object_with_its_columns(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE],
+                    probe=['button[data-fid="view:boxes"]', 'button[data-fid="view:table"]', ".ea-grid",
+                           "table.ea-objtable", TABLE_ROWS, "th[scope=\"col\"]"])
+    assert page["errors"] == [], failures(page)
+    probes = page["probes"]
+    assert attr_of(page, 'button[data-fid="view:table"]', "aria-pressed") == ["true"]
+    assert attr_of(page, 'button[data-fid="view:boxes"]', "aria-pressed") == ["false"]
+    assert probes[".ea-grid"] == [] and len(probes["table.ea-objtable"]) == 1
+    # The sorted column's arrow (aria-hidden) follows its name.
+    assert [p["text"].rstrip("▲▼") for p in probes['th[scope="col"]']] == \
+        ["Name", "Type", "App", "Owner", "Sharing", "State"]
+    rows = [p["text"] for p in probes[TABLE_ROWS]]
+    assert len(rows) == 2
+    first = rows[0]
+    for text in ("Errors per hour", "Report or alert", "Search", "nobody", "This app", "default"):
+        assert text in first, (text, first)
+    assert "Slow requests" in rows[1] and "Myapp" in rows[1]
+
+
+def test_the_table_sorts_by_name_and_reverses_on_a_second_click(node, tmp_path):
+    sort_name = {"click": 'button[data-sort="name"]'}
+    probe = [ROW_NAMES, "table.ea-objtable", 'th[aria-sort]']
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=probe)
+    assert names(page) == ["Errors per hour", "Slow requests"], "Name ascending is the default"
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:asc"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, sort_name], probe=probe)
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:desc"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["descending"]
+    assert "Sorted by Name, descending." in page["root_text"]
+
+
+def test_the_table_sorts_by_app_label_and_a_new_column_starts_ascending(node, tmp_path):
+    # Slow requests is in "myapp" (label Myapp), Errors per hour in "search" (label Search).
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}], probe=[ROW_NAMES, "th[aria-sort]"])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
+    assert "Sorted by App, ascending." in page["root_text"]
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}, {"click": 'button[data-sort="app"]'}],
+                    probe=[ROW_NAMES])
+    assert names(page) == ["Errors per hour", "Slow requests"]
+
+
+def test_the_table_puts_staged_rows_first_when_sorted_by_state(node, tmp_path):
+    # Slow requests is staged for deletion through the boxes; it sorts after Errors per hour by
+    # name, so only a State sort can bring it first.
+    keys = run_page(node, tmp_path, "app_management", probe=['.ea-select'])["probes"][".ea-select"]
+    slow = [k["attrs"]["data-fid"] for k in keys if "Slow requests" in k["attrs"]["aria-label"]]
+    assert len(slow) == 1, keys
+    steps = [{"check": '.ea-select[data-fid="%s"]' % slow[0]}, {"click": 'button[data-fid="delete-selected"]'},
+             TO_TABLE, {"click": 'button[data-sort="state"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[ROW_NAMES, TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert "will be deleted" in page["probes"][TABLE_ROWS][0]["text"]
+    assert "default" in page["probes"][TABLE_ROWS][1]["text"]
+
+
+def test_the_table_draws_at_most_1000_rows_and_says_so(node, tmp_path):
+    model = big_model(1200)
+    total = len([o for o in model["objects"] if o["type"] in ("macro", "savedsearch")])
+    assert total == len(model["objects"]) and total > 1000, "the premise: every object is on show"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE], probe=[TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][TABLE_ROWS]) == 1000
+    assert "Showing the first 1000 of %d objects; narrow them with the filters." % total in page["root_text"]
+
+
+def test_a_table_of_fewer_than_1000_rows_has_no_cap_message(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][TABLE_ROWS]) == 2
+    assert "Showing the first" not in page["root_text"]
+
+
+def test_the_selection_hint_in_the_table_says_to_switch_to_boxes(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE])
+    assert page["errors"] == [], failures(page)
+    assert "switch to Boxes and tick them" in page["root_text"]
+    assert "drag an object" not in page["root_text"]
+    boxes = run_page(node, tmp_path, "app_management")
+    assert "drag an object" in boxes["root_text"] and "switch to Boxes" not in boxes["root_text"]
+
+
+def test_switching_back_to_boxes_restores_the_grid_and_keeps_the_sort(node, tmp_path):
+    steps = [TO_TABLE, {"click": 'button[data-sort="name"]'}, {"click": 'button[data-fid="view:boxes"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[".ea-grid", "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-grid"]) == 1 and page["probes"]["table.ea-objtable"] == []
+    page = run_page(node, tmp_path, "app_management", steps=steps + [TO_TABLE],
+                    probe=["table.ea-objtable"])
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:desc"]
+
+
+def test_a_table_with_no_matching_object_says_so_and_draws_no_empty_table(node, tmp_path):
+    steps = [TO_TABLE, {"fill": ".ea-filter", "value": "zzz-no-such-object"}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=["table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["table.ea-objtable"] == []
+    assert "zzz-no-such-object" in page["root_text"]
+
+
+def test_a_name_with_markup_is_text_in_the_table(node, tmp_path):
+    model = apps_model()
+    model["objects"][0]["name"] = "<img src=x onerror=alert(1)>"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE],
+                    probe=["img", "tr.ea-row .ea-object-name"])
+    assert page["errors"] == [], failures(page)
+    assert "<img src=x onerror=alert(1)>" in names(page)
+    assert page["probes"]["img"] == []
+
+
+def select_fid(node, tmp_path, name, **overrides):
+    """The data-fid of the tick box of the object called ``name`` (read from the Boxes view)."""
+    boxes = run_page(node, tmp_path, "app_management", probe=[".ea-select"], **overrides)["probes"][".ea-select"]
+    found = [b["attrs"]["data-fid"] for b in boxes if b["attrs"]["aria-label"].endswith(" " + name)]
+    assert len(found) == 1, (name, found)
+    return found[0]
+
+
+def test_names_sort_character_by_character_ignoring_case(node, tmp_path):
+    model = apps_model()
+    searches = [o for o in model["objects"] if o["type"] == "savedsearch"]
+    assert len(searches) == 2, "the premise: the model's two saved searches"
+    searches[0]["name"], searches[1]["name"] = "A2", "a10"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE], probe=[ROW_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["a10", "A2"]
+
+
+def test_a_selection_made_in_boxes_is_marked_in_the_table(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[{"check": ".ea-object .ea-select"}, TO_TABLE],
+                    probe=[".ea-selected-mark", TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert [p["text"] for p in page["probes"][".ea-selected-mark"]] == ["selected"]
+    assert "1 object selected" in page["root_text"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[".ea-selected-mark"])
+    assert page["probes"][".ea-selected-mark"] == []
+
+
+def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):
+    model = big_model(1200)
+    slow = select_fid(node, tmp_path, "Slow requests", model=model)
+    stage = [{"check": '.ea-select[data-fid="%s"]' % slow}, {"click": 'button[data-fid="delete-selected"]'}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=stage, probe=[ROW_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert "Slow requests" not in names(page), "it sorts after m1199, past the cap"
+    assert "1 row with a staged change is not shown; sort by State to see them." in page["root_text"]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=stage + [{"click": 'button[data-sort="state"]'}], probe=[ROW_NAMES])
+    assert names(page)[0] == "Slow requests"
+    assert "not shown; sort by State" not in page["root_text"]
+
+
+def test_the_table_scrolls_in_its_own_box_under_the_cap_message(node, tmp_path):
+    # The header row stays in view only while the rows scroll inside a box (the stylesheet makes
+    # its thead sticky); the cap message stays above that box, seen without scrolling.
+    page = run_page(node, tmp_path, "app_management", model=big_model(1200), steps=[TO_TABLE],
+                    probe=[".ea-table-scroll table.ea-objtable", ".ea-table-wrap .ea-message", ".ea-table-scroll .ea-message"])
+    assert page["errors"] == [], failures(page)
+    probes = page["probes"]
+    assert len(probes[".ea-table-scroll table.ea-objtable"]) == 1
+    assert [p["text"][:26] for p in probes[".ea-table-wrap .ea-message"]] == ["Showing the first 1000 of "]
+    assert probes[".ea-table-scroll .ea-message"] == []

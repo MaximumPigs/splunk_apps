@@ -32,6 +32,9 @@ require([
     var CONF_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/conf');
     // A long list of <details> is slow to draw; past this the view asks for a filter.
     var MAX_STANZAS = 300;
+    // The table draws at most this many rows. Every redraw (a filter pause, a sort) rebuilds
+    // them, and a few thousand rows of buttons and badges made that visibly slow.
+    var MAX_TABLE_ROWS = 1000;
     var SVG_NS = 'http://www.w3.org/2000/svg';
 
     var $root = $('#easyadmin-apps');
@@ -175,6 +178,10 @@ require([
             single: Object.create(null)    // stanza -> true to show settings set once
         },
         showBuiltin: false,
+        // The Apps tab as boxes or as one sortable table. Not remembered between page loads, like
+        // showBuiltin (owner's decision): Boxes is where every visit starts.
+        view: 'boxes',
+        tableSort: { column: 'name', dir: 'asc' },
         // Not remembered between page loads, like showBuiltin (owner's decision).
         hideEmpty: true,       // hide apps that list no object, with or without a filter applied
         panel: null,          // {mode: 'object', key}, {mode: 'bulk'}, {mode: 'appperms', app} or {mode: 'newapp', cloneOf, draft}
@@ -1270,7 +1277,10 @@ require([
         $root.find('.ea-objects').each(function () {
             scroll[this.getAttribute('data-app')] = this.scrollTop;
         });
+        var tableTop = 0;
+        $root.find('.ea-table-scroll').each(function () { tableTop = this.scrollTop; });
         return {
+            tableTop: tableTop,
             fid: active && $root[0].contains(active) ? active.getAttribute('data-fid') : null,
             caret: active && typeof active.selectionStart === 'number' ? active.selectionStart : null,
             scroll: scroll
@@ -1282,6 +1292,7 @@ require([
             var top = snap.scroll[this.getAttribute('data-app')];
             if (top) { this.scrollTop = top; }
         });
+        if (snap.tableTop) { $root.find('.ea-table-scroll').each(function () { this.scrollTop = snap.tableTop; }); }
         if (!snap.fid) { return; }
         var found = $root.find('[data-fid]').filter(function () {
             return this.getAttribute('data-fid') === snap.fid;
@@ -1545,6 +1556,24 @@ require([
         return $select;
     }
 
+    // Boxes or Table: two ways to see the same filtered objects. Buttons with aria-pressed, not
+    // tabs: nothing here is a separate page, and both views keep every filter.
+    function renderViewSwitch() {
+        var $group = el('span', 'ea-view').attr({ role: 'group', 'aria-label': 'View' });
+        $group.append(el('span', 'ea-muted', 'View:'));
+        $.each([['boxes', 'Boxes'], ['table', 'Table']], function (i, choice) {
+            var current = state.view === choice[0];
+            $group.append(el('button', 'btn ea-view-button' + (current ? ' ea-view-current' : ''), choice[1]).attr({
+                type: 'button', 'data-fid': 'view:' + choice[0], 'aria-pressed': current ? 'true' : 'false'
+            }).on('click', function () {
+                if (state.view === choice[0]) { return; }
+                state.view = choice[0];
+                render();
+            }));
+        });
+        return $group;
+    }
+
     function renderToolbar() {
         var $bar = el('div', 'ea-toolbar');
         $bar.append(el('input', 'ea-filter').attr({
@@ -1585,6 +1614,7 @@ require([
         $hideEmpty.attr('title', 'Hides apps whose box would list no object. Hidden apps can still take a drop: drag objects over the "Hidden apps" area.');
         $hideEmpty.append(document.createTextNode(' ' + HIDE_EMPTY_LABEL));
         $bar.append($hideEmpty);
+        $bar.append(renderViewSwitch());
 
         var count = size(state.pending) + size(state.clones) + size(state.newApps) + size(state.appAcls);
         var staged = stagedText();
@@ -1678,6 +1708,13 @@ require([
     function renderSelectionBar() {
         var count = size(state.selected);
         var $bar = el('div', 'ea-selection').attr('aria-label', 'Selected objects');
+        if (!count && state.view === 'table') {
+            // The table has no tick boxes (a later stage adds them); a selection made in Boxes stays.
+            $bar.append(el('span', 'ea-muted',
+                'Click an object\'s name to see and change it. To move, copy, re-permission or delete ' +
+                'several at once, switch to Boxes and tick them.'));
+            return $bar;
+        }
         if (!count) {
             $bar.append(el('span', 'ea-muted',
                 'Tick objects to move, copy, re-permission or delete several at once, or drag an object to ' +
@@ -2084,6 +2121,214 @@ require([
         return $box;
     }
 
+    // ------------------------------------------------------------ the table view
+
+    // The columns, in order. ``rank`` names the sort key a row carries for it (see tableRows).
+    var TABLE_COLUMNS = [
+        ['name', 'Name'], ['type', 'Type'], ['app', 'App'], ['owner', 'Owner'], ['sharing', 'Sharing'],
+        ['state', 'State']
+    ];
+    var TABLE_COLUMN_LABELS = newMap();
+    $.each(TABLE_COLUMNS, function (i, column) { TABLE_COLUMN_LABELS[column[0]] = column[1]; });
+    // Private first, as the Sharing badges read from narrowest to widest.
+    var SHARING_RANK = newMap();
+    SHARING_RANK.user = 0;
+    SHARING_RANK.app = 1;
+    SHARING_RANK.global = 2;
+    SHARING_RANK.system = 3;
+    // Compares after any owner name (a user name never holds this character).
+    var UNKNOWN_LAST = '\uffff';
+
+    // One row per object on show (a staged copy or move is a badge on the object's own row, not a
+    // row of its own) and one per staged clone, with the keys the sort compares worked out once:
+    // a comparator that lower-cased or localeCompared would do that n log n times per redraw.
+    function tableRows(apps, byApp) {
+        var rows = [];
+        $.each(apps, function (i, app) {
+            $.each(byApp[app.name] || [], function (j, item) {
+                if (item.ghostOf) { return; }
+                var row;
+                if (item.clone) {
+                    // Its owner and sharing are not known until Splunk makes it: both sort after every
+                    // known value (an empty owner would put the dashes first in Owner but last in Sharing).
+                    row = { clone: item.clone, key: item.clone.key, name: item.clone.name, type: item.clone.type,
+                        app: app, owner: UNKNOWN_LAST, sharing: 4, state: 0 };
+                } else {
+                    var acl = aclOf(item);
+                    var staged = changeParts(item).length > 0;
+                    row = { obj: item, key: item.key, name: item.name, type: item.type, app: app,
+                        owner: acl.owner.toLowerCase(),
+                        sharing: acl.sharing in SHARING_RANK ? SHARING_RANK[acl.sharing] : 4,
+                        // Staged rows first, then disabled ones, then the rest.
+                        state: staged ? 0 : item.disabled ? 1 : 2 };
+                }
+                row.nameKey = row.name.toLowerCase();
+                row.typeKey = (state.typeLabels[row.type] || row.type).toLowerCase();
+                row.appKey = app.label.toLowerCase();
+                rows.push(row);
+            });
+        });
+        return rows;
+    }
+
+    function sortTableRows(rows) {
+        var column = state.tableSort.column;
+        var sign = state.tableSort.dir === 'desc' ? -1 : 1;
+        var field = { name: 'nameKey', type: 'typeKey', app: 'appKey', owner: 'owner', sharing: 'sharing',
+            state: 'state' }[column] || 'nameKey';
+        function order(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+        return rows.sort(function (a, b) {
+            // Ties always break the same way, ascending, so the order is stable whichever way it runs.
+            return sign * order(a[field], b[field]) || order(a.nameKey, b.nameKey) ||
+                order(a.appKey, b.appKey) || order(a.key, b.key);
+        });
+    }
+
+    function tableHead() {
+        var head = node('thead');
+        var tr = node('tr');
+        $.each(TABLE_COLUMNS, function (i, column) {
+            var current = state.tableSort.column === column[0];
+            var th = setAttrs(node('th'), { scope: 'col' });
+            if (current) { th.setAttribute('aria-sort', state.tableSort.dir === 'desc' ? 'descending' : 'ascending'); }
+            var button = setAttrs(node('button', 'ea-sort', column[1]), {
+                type: 'button', 'data-fid': 'sort:' + column[0], 'data-sort': column[0]
+            });
+            if (current) {
+                button.appendChild(setAttrs(node('span', 'ea-sort-arrow', state.tableSort.dir === 'desc' ? '▼' : '▲'),
+                    { 'aria-hidden': 'true' }));
+            }
+            th.appendChild(button);
+            tr.appendChild(th);
+        });
+        head.appendChild(tr);
+        return head;
+    }
+
+    function appCell(app) {
+        var td = node('td', 'ea-col-app');
+        td.appendChild(node('span', null, app.label));
+        // The folder name too, when the label is not it: two apps can share a label.
+        if (app.label !== app.name) { td.appendChild(node('span', 'ea-muted ea-app-dir', app.name)); }
+        return td;
+    }
+
+    function tableRow(row) {
+        var obj = row.obj;
+        var clone = row.clone;
+        var typeLabel = state.typeLabels[row.type] || row.type;
+        var pending = obj && state.pending[obj.key];
+        var tr = node('tr', 'ea-row' + (clone ? ' ea-changed ea-ghost' : '') +
+            (obj && changeParts(obj).length ? ' ea-changed' : '') + (pending && pending.del ? ' ea-deleted' : ''));
+        // A clone's row opens its source's panel (the clone does not exist yet), as in the box.
+        tr.setAttribute('data-key', clone ? clone.source : obj.key);
+
+        var name = setAttrs(node('th', 'ea-col-name'), { scope: 'row' });
+        name.appendChild(setAttrs(node('button', 'ea-object-name', row.name), clone ? {
+            type: 'button', title: 'Staged clone of ' + typeLabel.toLowerCase() + ' ' + clone.sourceName,
+            'data-fid': 'cloned:' + clone.key
+        } : {
+            type: 'button', title: typeLabel + ': ' + obj.name + ' (owner ' + aclOf(obj).owner + ')',
+            'data-fid': 'open:' + obj.key
+        }));
+        if (obj && state.selected[obj.key]) {
+            // The table has no tick boxes: a selection made in Boxes (which the selection bar still acts
+            // on) is marked in words, so it is never an invisible set.
+            name.appendChild(node('span', 'ea-badge ea-selected-mark', 'selected'));
+        }
+        if (obj && !obj.movable && !obj.removable) {
+            // Icon only: the State column already says "default" for nothing staged.
+            var lock = setAttrs(node('span', 'ea-locked'), { title: lockedTitle(obj) });
+            lock.appendChild(icon('lock', 'Ships in the app\'s default folder'));
+            name.appendChild(lock);
+        }
+        tr.appendChild(name);
+
+        var type = node('td', 'ea-col-type');
+        type.appendChild(icon(row.type));
+        type.appendChild(document.createTextNode(' ' + typeLabel));
+        tr.appendChild(type);
+
+        tr.appendChild(appCell(row.app));
+
+        if (clone) {
+            // Splunk decides the clone's owner and sharing when it is made: do not guess.
+            var unknown = 'Set by Splunk when the clone is made';
+            tr.appendChild(setAttrs(node('td', 'ea-muted', '—'), { title: unknown }));
+            tr.appendChild(setAttrs(node('td', 'ea-muted', '—'), { title: unknown }));
+            var cloneState = node('td', 'ea-col-state');
+            var text = 'clone of ' + clone.sourceName;
+            var cloneBadge = node('span', 'ea-badge ea-badge-changed', text);
+            cloneBadge.appendChild(discardButton(clone, { kind: 'clone', text: text })[0]);
+            cloneState.appendChild(cloneBadge);
+            tr.appendChild(cloneState);
+            return tr;
+        }
+
+        var acl = aclOf(obj);
+        tr.appendChild(node('td', 'ea-col-owner', acl.owner));
+        var sharing = node('td', 'ea-col-sharing');
+        // Colour-coded and always labelled, as in the box.
+        sharing.appendChild(node('span', 'ea-badge ea-share ea-share-' + acl.sharing,
+            SHARING_LABELS[acl.sharing] || acl.sharing));
+        tr.appendChild(sharing);
+
+        var stateCell = node('td', 'ea-col-state');
+        var parts = changeParts(obj);
+        if (obj.disabled) { stateCell.appendChild(node('span', 'ea-badge', 'disabled')); }
+        $.each(parts, function (i, part) {
+            var badge = node('span', 'ea-badge ea-badge-changed', part.text);
+            badge.appendChild(discardButton(obj, part)[0]);
+            stateCell.appendChild(badge);
+        });
+        if (!obj.disabled && !parts.length) { stateCell.appendChild(node('span', 'ea-muted', 'default')); }
+        tr.appendChild(stateCell);
+        return tr;
+    }
+
+    // The staged changes the filters keep out of every box, summed into one line under the table. A
+    // move is counted where it goes only: the boxes also count "move away" at the source, and
+    // adding that here would say one move twice.
+    function hiddenStagedTotal(hidden) {
+        var total = { copy: 0, move: 0, out: 0, del: 0, clone: 0 };
+        $.each(keys(hidden), function (i, app) {
+            $.each(['copy', 'move', 'del', 'clone'], function (j, kind) { total[kind] += hidden[app][kind]; });
+        });
+        return total.copy + total.move + total.del + total.clone ? total : null;
+    }
+
+    function renderTable(apps, byApp, hidden, allTypes) {
+        var rows = sortTableRows(tableRows(apps, byApp));
+        var $wrap = el('div', 'ea-table-wrap');
+        if (!rows.length) {
+            // Apps on show with nothing to list (a staged new app): never a table of headers only.
+            $wrap.append(el('p', 'ea-empty', state.filter ? 'No matching objects.' :
+                !allTypes ? 'No objects of the selected types.' : 'No knowledge objects visible to your account.'));
+        } else {
+            if (rows.length > MAX_TABLE_ROWS) {
+                // Above the table, so it is seen without scrolling past a thousand rows.
+                // A staged change past the cap is not drawn, and the toolbar still counts it: say so.
+                var staged = $.grep(rows.slice(MAX_TABLE_ROWS), function (row) { return row.state === 0; }).length;
+                $wrap.append(el('p', 'ea-message ea-info', 'Showing the first ' + MAX_TABLE_ROWS + ' of ' +
+                    rows.length + ' objects; narrow them with the filters.' + (staged ? ' ' +
+                    plural(staged, 'row with a staged change is', 'rows with staged changes are') +
+                    ' not shown; sort by State to see them.' : '')));
+            }
+            var table = setAttrs(node('table', 'ea-objtable'), {
+                'data-sort': state.tableSort.column + ':' + state.tableSort.dir
+            });
+            table.appendChild(node('caption', 'ea-sr-only', 'Knowledge objects'));
+            table.appendChild(tableHead());
+            var body = node('tbody');
+            $.each(rows.slice(0, MAX_TABLE_ROWS), function (i, row) { body.appendChild(tableRow(row)); });
+            table.appendChild(body);
+            $wrap.append($(node('div', 'ea-table-scroll')).append(table));
+        }
+        var left = hiddenStagedTotal(hidden);
+        if (left) { $wrap.append(el('p', 'ea-muted ea-hidden-staged-line', hiddenStagedText(left))); }
+        return $wrap;
+    }
+
     function renderGrid() {
         var byApp = objectsByApp();
         var hidden = hiddenStagedByApp();
@@ -2139,6 +2384,7 @@ require([
             $wrap.append(el('p', 'ea-empty', none));
             return $wrap;
         }
+        if (state.view === 'table') { return $wrap.append(renderTable(apps, byApp, hidden, allTypes)); }
         var $grid = el('div', shown >= LARGE_GRID_ROWS ? 'ea-grid ea-grid-large' : 'ea-grid');
         $.each(apps, function (i, app) { $grid.append(renderApp(app, byApp[app.name] || [], hidden[app.name])); });
         return $wrap.append($grid);
@@ -3755,6 +4001,8 @@ require([
         }
         var scroll = newMap();
         $(old).find('.ea-objects').each(function () { scroll[this.getAttribute('data-app')] = this.scrollTop; });
+        var tableTop = 0;
+        $(old).find('.ea-table-scroll').each(function () { tableTop = this.scrollTop; });
         var active = document.activeElement;
         var fid = active && old.contains(active) ? active.getAttribute('data-fid') : null;
         var next = renderGrid()[0];
@@ -3763,6 +4011,7 @@ require([
             var top = scroll[this.getAttribute('data-app')];
             if (top) { this.scrollTop = top; }
         });
+        if (tableTop) { $(next).find('.ea-table-scroll').each(function () { this.scrollTop = tableTop; }); }
         if (fid) {
             // Focus was on a row control (reached by Tab) and the swap dropped it.
             var found = $(next).find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
@@ -3886,8 +4135,23 @@ require([
     });
 
     $root.on('click', '.ea-object-name', function () {
-        var objKey = $(this).closest('.ea-object').attr('data-key');
+        // A box's row and a table's row both carry the object's key (the table's row is not an .ea-object).
+        var objKey = $(this).closest('[data-key]').attr('data-key');
         openPanel({ mode: 'object', key: objKey });
+    });
+
+    // A column header of the table: the same column again reverses the order, another starts
+    // ascending. The column comes from the page's own button; one that names no column is ignored.
+    $root.on('click', '.ea-sort', function () {
+        var column = this.getAttribute('data-sort');
+        if (!TABLE_COLUMN_LABELS[column]) { return; }
+        var dir = state.tableSort.column === column && state.tableSort.dir === 'asc' ? 'desc' : 'asc';
+        state.tableSort = { column: column, dir: dir };
+        renderFilterResults();
+        // A new order is read from its first row: the header stays in view, the rows go back to the top.
+        $root.find('.ea-table-scroll').each(function () { this.scrollTop = 0; });
+        // After the redraw, which announces the count itself: the order is what changed.
+        announceCount('Sorted by ' + TABLE_COLUMN_LABELS[column] + ', ' + (dir === 'desc' ? 'descending' : 'ascending') + '.');
     });
 
     // Drag and drop. Dragging a selected object carries every selected one;
