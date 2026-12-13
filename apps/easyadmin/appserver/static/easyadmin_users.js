@@ -8,6 +8,9 @@
  *             two actions (unlock a locked-out account, require a new password
  *             at the next sign-in)
  *
+ * Clicking a user's name opens a read-only panel with what the user ends up with through all
+ * their roles (see "effective access panel" below); it follows the unsaved role ticks.
+ *
  * It tracks every cell the user has changed, on both tabs, and submits all of
  * them in one request. Either tab can also be exported to CSV, built in the
  * page from the saved state.
@@ -94,7 +97,9 @@ require([
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
         exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
         busy: false,
-        message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
+        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
+        rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
+        panelUser: null        // the user whose effective access the open panel shows
     };
     var filterTimer = null;
 
@@ -133,6 +138,8 @@ require([
     function indexUsers(data) {
         state.byName = newMap();
         state.explicit = newMap();
+        state.rolesByName = newMap();
+        $.each(data.roles, function (i, role) { state.rolesByName[role.name] = role; });
         $.each(data.users, function (i, user) {
             state.byName[user.name] = user;
             $.each(user.roles, function (j, role) {
@@ -195,6 +202,18 @@ require([
         }
     }
 
+    // A reload that no longer lists the user whose panel is open closes it, and says why.
+    function closeGonePanel() {
+        if (!state.panelUser || state.byName[state.panelUser]) { return; }
+        var line = state.panelUser + ' is no longer listed, so their access panel was closed.';
+        state.panelUser = null;
+        if (state.message) {
+            state.message.lines.push(line);
+        } else {
+            state.message = { kind: 'info', lines: [line] };
+        }
+    }
+
     function load() {
         state.busy = true;
         render();
@@ -208,6 +227,7 @@ require([
             state.data = data;
             indexUsers(data);
             pruneSatisfied();
+            closeGonePanel();
         }).fail(function (xhr) {
             state.message = { kind: 'error', lines: [errorText(xhr)] };
         }).always(function () {
@@ -512,7 +532,11 @@ require([
                 title: 'Tick or untick every role shown for ' + user.name
             }));
         }
-        $label.append(el('span', 'ea-user-name', user.name));
+        // A real button: the name opens the effective-access panel (keyboard and screen reader too).
+        $label.append(el('button', 'ea-user-name ea-user-open btn-link', user.name).attr({
+            type: 'button', 'data-user': user.name, 'aria-haspopup': 'dialog',
+            title: 'Show the effective access of ' + user.name
+        }));
         if (user.name === state.data.user_name) {
             $tags.append(el('span', 'ea-badge ea-you', 'you'));
         }
@@ -1071,9 +1095,335 @@ require([
         render();
     }
 
+    // ------------------------------------------------ effective access panel
+    //
+    // Click a user's name: a read-only side panel with what the user ends up with through all
+    // their roles (indexes, capabilities, search filter, limits, default app), each value with the
+    // role it comes from. It is computed in the page, from the roles' own values the endpoint
+    // sends (common.effectiveAccess, held to its Python twin by a unit test), so it follows the
+    // role ticks that are staged and not yet saved. Only the panel is redrawn on a tick, and only
+    // one user's roles are merged. Same shape as App management's panel: non-modal, Close and
+    // Escape, focus to the title and back.
+
+    var ACCESS_DEFAULT_APP = 'launcher';
+    var ACCESS_HINT = 'Click a user\'s name to see what they can search and do through all their ' +
+        'roles, including unsaved role changes.';
+
+    // The roles the user holds with the staged ticks applied: the rule of roleChecked, over every
+    // role (also the columns Filter roles hides).
+    function heldRoles(user) {
+        var held = newMap();
+        var name;
+        var names = [];
+        $.each(user.roles, function (i, role) { held[role] = true; });
+        for (name in state.rolePending) {
+            var parts = name.split(SEP);
+            if (parts[0] === user.name) { held[parts[2]] = state.rolePending[name]; }
+        }
+        for (name in held) {
+            if (held[name]) { names.push(name); }
+        }
+        return names.sort();
+    }
+
+    // A space between two parts of a line, as a text node: jQuery parses a string given to
+    // append() as markup, so the page never passes it one (the page-script harness refuses it).
+    function gap() {
+        return document.createTextNode(' ');
+    }
+
+    function sourceText(sources) {
+        return 'from ' + $.map(sources, function (s) {
+            return s.via ? s.role + ' (through ' + s.via + ')' : s.role;
+        }).join(', ');
+    }
+
+    function oneSource(role, via) {
+        return sourceText([{ role: role, via: via }]);
+    }
+
+    // Rows for a list, marked against the saved state when the staged ticks change the roles:
+    // {item, status: 'same' | 'added' | 'removed'}.
+    function diffRows(now, saved, keyOf, sorted, changed) {
+        var rows = [];
+        var nowKeys = newMap();
+        var savedKeys = newMap();
+        $.each(saved, function (i, item) { savedKeys[keyOf(item)] = true; });
+        $.each(now, function (i, item) {
+            nowKeys[keyOf(item)] = true;
+            rows.push({ item: item, status: changed && !savedKeys[keyOf(item)] ? 'added' : 'same' });
+        });
+        if (changed) {
+            $.each(saved, function (i, item) {
+                if (!nowKeys[keyOf(item)]) { rows.push({ item: item, status: 'removed' }); }
+            });
+        }
+        if (sorted) {
+            rows.sort(function (a, b) {
+                var x = keyOf(a.item);
+                var y = keyOf(b.item);
+                return x < y ? -1 : (x > y ? 1 : 0);
+            });
+        }
+        return rows;
+    }
+
+    function byNameKey(item) { return item.name; }
+
+    // The limit as one line: the combined value and where it comes from.
+    function limitText(limit) {
+        if (limit.no_limit) { return 'No limit (0 on ' + limit.source.role + ')'; }
+        if (limit.value === null) { return 'Unset'; }
+        return limit.value + ', ' + oneSource(limit.source.role, limit.source.via);
+    }
+
+    function defaultAppInfo(user, access, changed) {
+        if (changed) { return access.default_app; }
+        // What Splunk reports for the roles as saved, not the page's own reading of them.
+        if (user.defaultApp) { return { kind: 'user', value: user.defaultApp, source: null }; }
+        if (user.defaultAppSource && user.defaultAppSource !== 'system') {
+            return { kind: 'role', value: user.defaultAppEffective, source: user.defaultAppSource };
+        }
+        return { kind: 'system', value: user.defaultAppEffective || ACCESS_DEFAULT_APP, source: null };
+    }
+
+    function defaultAppText(info) {
+        if (info.kind === 'user') { return info.value + ', set on the user (overrides the roles)'; }
+        if (info.kind === 'role') { return info.value + ', from ' + info.source; }
+        return 'Splunk\'s default (' + info.value + ')';
+    }
+
+    function accessItem(row, parts) {
+        var $li = el('li', 'ea-access-item');
+        $.each(parts, function (i, part) {
+            $li.append(part);
+        });
+        if (row.status === 'added') {
+            $li.append(gap()).append(el('span', 'ea-unsaved', '(unsaved)'));
+        } else if (row.status === 'removed') {
+            $li.addClass('ea-blocked').append(gap())
+                .append(el('span', 'ea-unsaved', '(removed by an unsaved change)'));
+        }
+        return $li;
+    }
+
+    function accessList(rows, emptyText, describe) {
+        if (!rows.length) { return el('p', 'ea-access-empty', emptyText); }
+        var $ul = el('ul', 'ea-access-list');
+        $.each(rows, function (i, row) { $ul.append(accessItem(row, describe(row.item))); });
+        return $ul;
+    }
+
+    function sourced(name, sources) {
+        return [el('span', 'ea-access-name', name), gap(), el('span', 'ea-source', sourceText(sources))];
+    }
+
+    function accessSection($panel, title, note) {
+        $panel.append(el('h3', null, title));
+        if (note) { $panel.append(el('p', 'ea-source', note)); }
+    }
+
+    function renderIndexes($panel, title, note, rows, blockedBy, emptyText) {
+        accessSection($panel, title, note);
+        $panel.append(accessList(rows, emptyText, function (entry) {
+            var parts = sourced(entry.name, entry.sources);
+            if (blockedBy[entry.name]) {
+                parts.push(gap());
+                parts.push(el('span', 'ea-blocked-note', 'not searchable: disallowed by ' +
+                    blockedBy[entry.name].join(', ')));
+            }
+            return parts;
+        }));
+    }
+
+    function buildPanel() {
+        var $old = $root.find('.ea-panel');
+        var scroll = $old.length ? $old[0].scrollTop : 0;
+        $old.remove();
+        var user = state.panelUser && state.data ? state.byName[state.panelUser] : null;
+        $root.toggleClass('ea-panel-open', !!user);
+        if (!user) { return; }
+
+        var held = heldRoles(user);
+        var changed = held.join(SEP) !== user.roles.slice().sort().join(SEP);
+        var now = common.effectiveAccess(held, state.rolesByName, user.defaultApp);
+        var saved = changed ? common.effectiveAccess(user.roles, state.rolesByName, user.defaultApp) : now;
+
+        var $panel = el('aside', 'ea-panel').attr({ role: 'dialog', 'aria-labelledby': 'ea-panel-title' });
+        $panel.append(el('button', 'btn btn-link ea-panel-close', 'Close').attr('type', 'button')
+            .on('click', closePanel));
+        $panel.append(el('h2', 'ea-panel-title', 'Effective access of ' + user.name)
+            .attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-source', 'Read-only. What ' + user.name + ' gets through all of ' +
+            'their roles, with the role each value comes from.'));
+        if (!state.data.limits) {
+            // The endpoint answered without the roles' access values: splunkd is still running
+            // the previous version of the app's handler (a persistent handler outlives an
+            // upgrade). Merging nothing would show "No capabilities", which is false, so say why.
+            $panel.append(el('p', 'ea-message ea-error ea-panel-warning',
+                'Splunk is still running the previous version of this app\'s endpoint, so ' +
+                user.name + '\'s effective access cannot be shown. Restart Splunk (needed once ' +
+                'after the app is upgraded), then click Reload.').attr('role', 'alert'));
+            $root.append($panel);
+            return;
+        }
+        if (now.unknown_roles.length) {
+            $panel.append(el('p', 'ea-message ea-info ea-panel-warning',
+                'Some of this user\'s roles are not visible to your account, so this view may be ' +
+                'incomplete.').attr('role', 'status'));
+        }
+        if (changed) {
+            var savedSet = newMap();
+            var heldSet = newMap();
+            var added = [];
+            var removed = [];
+            $.each(user.roles, function (i, role) { savedSet[role] = true; });
+            $.each(held, function (i, role) {
+                heldSet[role] = true;
+                if (!savedSet[role]) { added.push(role); }
+            });
+            $.each(user.roles.slice().sort(), function (i, role) {
+                if (!heldSet[role]) { removed.push(role); }
+            });
+            var parts = [];
+            if (added.length) { parts.push('adds ' + added.join(', ')); }
+            if (removed.length) { parts.push('removes ' + removed.join(', ')); }
+            $panel.append(el('p', 'ea-unsaved-note',
+                'Includes unsaved role changes: ' + parts.join('; ') + '.'));
+        }
+
+        // Roles: held first, then reached through imports; a role the account cannot see is named.
+        accessSection($panel, 'Roles');
+        var roleRows = diffRows(now.roles, saved.roles, byNameKey, false, changed);
+        $.each(now.unknown_roles, function (i, role) {
+            roleRows.push({ item: { name: role, via: null, unknown: true }, status: 'same' });
+        });
+        $panel.append(accessList(roleRows, 'No roles.', function (role) {
+            if (role.unknown) {
+                return [el('span', 'ea-access-name', role.name), gap(),
+                    el('span', 'ea-source', '(not visible to your account: its access is not included)')];
+            }
+            return [el('span', 'ea-access-name', role.name), gap(),
+                el('span', 'ea-source', role.via ? 'through ' + role.via : 'held directly')];
+        }));
+
+        var blockedNow = newMap();
+        $.each(now.blocked, function (i, b) { blockedNow[b.name] = b.by; });
+        renderIndexes($panel, 'Searchable indexes',
+            'Entries are shown as written on the roles. * does not cover indexes that start with ' +
+            'an underscore; _* does.',
+            diffRows(now.indexes_allowed, saved.indexes_allowed, byNameKey, true, changed),
+            blockedNow, 'No indexes are searchable.');
+        renderIndexes($panel, 'Default indexes', 'Searched when a search names no index.',
+            diffRows(now.indexes_default, saved.indexes_default, byNameKey, true, changed),
+            blockedNow, 'No default indexes.');
+        accessSection($panel, 'Not searchable', 'Indexes the user\'s roles disallow, whatever ' +
+            'another role allows.');
+        $panel.append(accessList(
+            diffRows(now.indexes_disallowed, saved.indexes_disallowed, byNameKey, true, changed),
+            'No role disallows an index.', function (entry) { return sourced(entry.name, entry.sources); }));
+
+        accessSection($panel, 'Capabilities (' + now.capabilities.length + ')');
+        $panel.append(accessList(
+            diffRows(now.capabilities, saved.capabilities, byNameKey, true, changed),
+            'No capabilities.', function (entry) { return sourced(entry.name, entry.sources); }));
+
+        accessSection($panel, 'Search filter');
+        if (now.filters.length) {
+            $panel.append(el('p', 'ea-source', 'Events matching any of these filters (Splunk ' +
+                'combines them with OR). A role with no filter does not lift them.'));
+        }
+        $panel.append(accessList(
+            diffRows(now.filters, saved.filters, function (f) {
+                return f.filter + SEP + f.source.role;
+            }, false, changed),
+            'No search filter: the user\'s searches are not restricted by one.', function (entry) {
+                return [el('code', 'ea-filter-text', entry.filter), gap(),
+                    el('span', 'ea-source', oneSource(entry.source.role, entry.source.via))];
+            }));
+
+        accessSection($panel, 'Limits', 'Where roles disagree, Splunk applies the highest value; ' +
+            '0 means no limit. Unset (-1) is ignored.');
+        var $limits = el('ul', 'ea-access-list');
+        $.each(state.data.limits || [], function (i, limit) {
+            if (!limit.combined) { return; }
+            var text = limitText(now.limits[limit.name]);
+            var $li = el('li', 'ea-access-item')
+                .append(el('span', 'ea-access-name', limit.label))
+                .append(gap()).append(el('span', 'ea-attr', limit.name))
+                .append(el('div', null, text));
+            if (changed && text !== limitText(saved.limits[limit.name])) {
+                $li.append(el('span', 'ea-unsaved', '(unsaved; was ' +
+                    limitText(saved.limits[limit.name]) + ')'));
+            }
+            $limits.append($li);
+        });
+        $panel.append($limits);
+        var perRole = $.grep(state.data.limits || [], function (limit) { return !limit.combined; });
+        if (perRole.length) {
+            $panel.append(el('h4', null, 'Per role'));
+            $panel.append(el('p', 'ea-source', 'How Splunk combines these across roles has not been ' +
+                'checked, so each role\'s value is shown.'));
+            $.each(perRole, function (i, limit) {
+                var $li = el('div', 'ea-access-item')
+                    .append(el('span', 'ea-access-name', limit.label))
+                    .append(gap()).append(el('span', 'ea-attr', limit.name));
+                var rows = diffRows(now.per_role[limit.name], saved.per_role[limit.name],
+                    function (v) { return v.role + SEP + v.value; }, false, changed);
+                $panel.append($li).append(accessList(rows, 'No role sets it.', function (v) {
+                    return [el('span', 'ea-access-name', String(v.value)), gap(),
+                        el('span', 'ea-source', oneSource(v.role, v.via))];
+                }));
+            });
+        }
+
+        accessSection($panel, 'Default app');
+        var info = defaultAppInfo(user, now, changed);
+        var $app = el('p', 'ea-access-item', defaultAppText(info));
+        if (changed && defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {
+            $app.append(gap()).append(el('span', 'ea-unsaved', '(unsaved; was ' +
+                defaultAppText(defaultAppInfo(user, saved, false)) + ')'));
+        }
+        $panel.append($app);
+
+        $root.append($panel);
+        $panel[0].scrollTop = scroll;
+    }
+
+    function openPanel(userName) {
+        state.panelUser = userName;
+        buildPanel();
+        $root.find('#ea-panel-title').trigger('focus');
+    }
+
+    function closePanel() {
+        var userName = state.panelUser;
+        state.panelUser = null;
+        buildPanel();
+        // The name may no longer be drawn (a filter hides the row): the filter field is next best.
+        var $name = $root.find('.ea-user-open').filter(function () {
+            return this.getAttribute('data-user') === userName;
+        });
+        ($name.length ? $name : $root.find('.ea-filter')).first().trigger('focus');
+    }
+
+    // Redraws the panel after a role tick, when it is the open user's (or a column box ticked
+    // several users).
+    function refreshPanel(userName) {
+        if (state.panelUser && (!userName || userName === state.panelUser)) { buildPanel(); }
+    }
+
+    $root.on('click', '.ea-user-open', function () {
+        openPanel(this.getAttribute('data-user'));
+    });
+
+    $(document).on('keydown.easyadmin-users', function (event) {
+        if (event.key === 'Escape' && state.panelUser) { closePanel(); }
+    });
+
     function legend() {
         if (state.tabId === 'roles') {
-            return 'A tick means the user holds the role directly. A shaded cell is already ' +
+            return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
@@ -1083,7 +1433,7 @@ require([
                 'an unsaved change stays. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
-        return 'Each field is the value set on the user itself. An empty default app means the ' +
+        return ACCESS_HINT + ' Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
@@ -1117,6 +1467,7 @@ require([
         $root.append(el('div', 'ea-table-wrap'));
         renderBody();
         updateSaveButtons();
+        buildPanel();
     }
 
     function refreshTabCounts() {
@@ -1148,6 +1499,7 @@ require([
         guardRow($(this).closest('tr'), state.byName[this.getAttribute('data-user')]);
         lineChanged(this);
         refreshTabCounts();
+        refreshPanel(this.getAttribute('data-user'));
     });
 
     function unticked(input) { return !input.checked; }
@@ -1215,6 +1567,7 @@ require([
         });
         refreshSelectBoxes(table);
         refreshTabCounts();
+        refreshPanel();
         // Only the message box is replaced: a full render would redraw a grid
         // of thousands of rows. A bulk tick that kept nothing also clears the
         // last "kept" note, which no longer describes the grid.

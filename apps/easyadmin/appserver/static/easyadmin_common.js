@@ -461,6 +461,253 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         }).join('');
     }
 
+    // ------------------------------------------------------ effective access
+    //
+    // What a user ends up with across all their roles, for the panel on User management. The
+    // twin of easyadmin_users_core.effective_access: same keys, same order, same values (a shared
+    // test runs both over the same cases). The rules are the ones observed on Splunk 10.6.1,
+    // listed above that function; the merge runs here because staged role ticks exist only in the
+    // browser, and it costs only the one user's roles, so it can run on every tick.
+
+    var COMBINED_LIMITS = ['srchJobsQuota', 'rtSrchJobsQuota', 'srchTimeWin', 'srchTimeEarliest'];
+    var PER_ROLE_LIMITS = ['srchDiskQuota', 'cumulativeSrchJobsQuota', 'cumulativeRTSrchJobsQuota'];
+    var SYSTEM_DEFAULT_APP = 'launcher';
+
+    function hasOwn(map, name) {
+        return Object.prototype.hasOwnProperty.call(map, name);
+    }
+
+    // Code-unit order, as Python's sorted() on the ASCII names splunkd stores.
+    function byText(a, b) {
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+
+    function sortedUnique(names) {
+        var seen = newMap();
+        var out = [];
+        var i;
+        for (i = 0; i < names.length; i += 1) {
+            if (names[i] !== '' && !seen[names[i]]) {
+                seen[names[i]] = true;
+                out.push(names[i]);
+            }
+        }
+        return out.sort(byText);
+    }
+
+    // Does an index entry cover a name? '*' is the only wildcard, and an entry that does not start
+    // with an underscore never matches an internal index (easyadmin_core.pattern_matches). A
+    // linear walk with one backtrack point, not a RegExp: a role's entry is admin-typed text and a
+    // pattern of many '*' must not make the page hang.
+    function globMatch(pattern, name) {
+        if (pattern.indexOf('*') < 0) { return pattern === name; }
+        if (name.charAt(0) === '_' && pattern.charAt(0) !== '_') { return false; }
+        var p = 0;
+        var n = 0;
+        var star = -1;
+        var resume = 0;
+        while (n < name.length) {
+            if (p < pattern.length && pattern.charAt(p) === '*') {
+                star = p;
+                resume = n;
+                p += 1;
+            } else if (p < pattern.length && pattern.charAt(p) === name.charAt(n)) {
+                p += 1;
+                n += 1;
+            } else if (star >= 0) {
+                resume += 1;
+                n = resume;
+                p = star + 1;
+            } else {
+                return false;
+            }
+        }
+        while (p < pattern.length && pattern.charAt(p) === '*') { p += 1; }
+        return p === pattern.length;
+    }
+
+    function globCovers(pattern, name) {
+        return pattern === name || (name.indexOf('*') < 0 && globMatch(pattern, name));
+    }
+
+    function listOf(value) {
+        var out = [];
+        var i;
+        if (typeof value === 'string') { return value === '' ? [] : [value]; }
+        if (!value || typeof value.length !== 'number') { return out; }
+        for (i = 0; i < value.length; i += 1) {
+            if (value[i] !== null && value[i] !== undefined && String(value[i]) !== '') {
+                out.push(String(value[i]));
+            }
+        }
+        return out;
+    }
+
+    function textOf(value) {
+        return value === null || value === undefined ? '' : String(value);
+    }
+
+    // The held roles, the roles reached through their imports (each with the held role it comes
+    // through) and the names the model does not hold. A cycle cannot loop.
+    function reachedRoles(roleNames, rolesByName) {
+        var held = sortedUnique(roleNames);
+        var direct = [];
+        var unknown = [];
+        var seen = newMap();
+        var imported = newMap();
+        var importedNames = [];
+        var i;
+        for (i = 0; i < held.length; i += 1) {
+            seen[held[i]] = true;
+            (hasOwn(rolesByName, held[i]) ? direct : unknown).push(held[i]);
+        }
+        for (i = 0; i < direct.length; i += 1) {
+            var stack = listOf(rolesByName[direct[i]].imported_roles);
+            while (stack.length) {
+                var current = stack.pop();
+                if (seen[current]) { continue; }
+                seen[current] = true;
+                if (!hasOwn(rolesByName, current)) {
+                    unknown.push(current);
+                    continue;
+                }
+                imported[current] = direct[i];
+                importedNames.push(current);
+                stack = stack.concat(listOf(rolesByName[current].imported_roles));
+            }
+        }
+        return {direct: direct, imported: imported, importedNames: importedNames.sort(byText),
+                unknown: unknown.sort(byText)};
+    }
+
+    function combineLimit(reached, field) {
+        var best = null;
+        var zero = null;
+        var i;
+        for (i = 0; i < reached.length; i += 1) {
+            var value = reached[i].access[field];
+            if (typeof value !== 'number' || value < 0) { continue; }
+            if (value === 0) {
+                if (!zero) { zero = reached[i]; }
+            } else if (!best || value > best.access[field]) {
+                best = reached[i];   // strictly greater: a tie goes to the role first by name
+            }
+        }
+        var winner = zero || best;
+        if (!winner) { return {value: null, source: null, no_limit: false}; }
+        return {value: zero ? 0 : winner.access[field],
+                source: {role: winner.role, via: winner.via}, no_limit: !!zero};
+    }
+
+    function effectiveAccess(roleNames, rolesByName, userDefaultApp) {
+        var found = reachedRoles(listOf(roleNames), rolesByName);
+        var roles = [];
+        var reached = [];
+        var i;
+        for (i = 0; i < found.direct.length; i += 1) {
+            roles.push({name: found.direct[i], via: null});
+        }
+        for (i = 0; i < found.importedNames.length; i += 1) {
+            roles.push({name: found.importedNames[i], via: found.imported[found.importedNames[i]]});
+        }
+        for (i = 0; i < roles.length; i += 1) {
+            reached.push({role: roles[i].name, via: roles[i].via,
+                          access: rolesByName[roles[i].name].access || {}});
+        }
+        reached.sort(function (a, b) { return byText(a.role, b.role); });
+
+        function collect(field) {
+            var sources = newMap();
+            var names = [];
+            var r;
+            var j;
+            for (r = 0; r < reached.length; r += 1) {
+                var list = listOf(reached[r].access[field]);
+                for (j = 0; j < list.length; j += 1) {
+                    if (!sources[list[j]]) {
+                        sources[list[j]] = [];
+                        names.push(list[j]);
+                    }
+                    sources[list[j]].push({role: reached[r].role, via: reached[r].via});
+                }
+            }
+            return $.map(names.sort(byText), function (name) {
+                return {name: name, sources: sources[name]};
+            });
+        }
+
+        var allowed = collect('srchIndexesAllowed');
+        var dflt = collect('srchIndexesDefault');
+        var disallowed = collect('srchIndexesDisallowed');
+        var blocked = [];
+        var entries = sortedUnique($.map(allowed.concat(dflt), function (e) { return e.name; }));
+        for (i = 0; i < entries.length; i += 1) {
+            var by = [];
+            var d;
+            for (d = 0; d < disallowed.length; d += 1) {
+                if (globCovers(disallowed[d].name, entries[i])) {
+                    var s;
+                    for (s = 0; s < disallowed[d].sources.length; s += 1) {
+                        by.push(disallowed[d].sources[s].role);
+                    }
+                }
+            }
+            if (by.length) { blocked.push({name: entries[i], by: sortedUnique(by)}); }
+        }
+
+        var filters = [];
+        for (i = 0; i < reached.length; i += 1) {
+            var filter = textOf(reached[i].access.srchFilter);
+            if (filter.trim() !== '') {
+                filters.push({filter: filter, source: {role: reached[i].role, via: reached[i].via}});
+            }
+        }
+
+        var defaultApp = {value: SYSTEM_DEFAULT_APP, source: null, kind: 'system'};
+        if (textOf(userDefaultApp) !== '') {
+            defaultApp = {value: textOf(userDefaultApp), source: null, kind: 'user'};
+        } else {
+            for (i = 0; i < found.direct.length; i += 1) {
+                var app = textOf((rolesByName[found.direct[i]].access || {}).defaultApp);
+                if (app !== '') {
+                    defaultApp = {value: app, source: found.direct[i], kind: 'role'};
+                    break;
+                }
+            }
+        }
+
+        var limits = {};
+        var perRole = {};
+        for (i = 0; i < COMBINED_LIMITS.length; i += 1) {
+            limits[COMBINED_LIMITS[i]] = combineLimit(reached, COMBINED_LIMITS[i]);
+        }
+        for (i = 0; i < PER_ROLE_LIMITS.length; i += 1) {
+            var field = PER_ROLE_LIMITS[i];
+            perRole[field] = [];
+            var k;
+            for (k = 0; k < reached.length; k += 1) {
+                var value = reached[k].access[field];
+                if (typeof value === 'number') {
+                    perRole[field].push({role: reached[k].role, via: reached[k].via, value: value});
+                }
+            }
+        }
+
+        return {
+            roles: roles,
+            unknown_roles: found.unknown,
+            indexes_allowed: allowed,
+            indexes_default: dflt,
+            indexes_disallowed: disallowed,
+            blocked: blocked,
+            capabilities: collect('capabilities'),
+            filters: filters,
+            limits: limits,
+            per_role: perRole,
+            default_app: defaultApp
+        };
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -505,6 +752,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         grouped: grouped,
         MAX_LIST_VALUES: MAX_LIST_VALUES,
         parseList: parseList,
-        settingProblem: settingProblem
+        settingProblem: settingProblem,
+        globMatch: globMatch,
+        effectiveAccess: effectiveAccess
     };
 });

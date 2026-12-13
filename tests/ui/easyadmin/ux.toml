@@ -56,6 +56,12 @@ click = [
 ]
 ready = "#easyadmin-users .ea-message.ea-error"
 
+# The effective-access panel for the first user listed, open on the saved state.
+[[views.user_management.states]]
+name = "effective-access"
+click = ['#easyadmin-users .ea-user-open']
+ready = "#easyadmin-users .ea-panel"
+
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
 ready = "#easyadmin-apps .ea-grid"

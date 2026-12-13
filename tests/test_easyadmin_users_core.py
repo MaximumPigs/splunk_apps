@@ -602,3 +602,238 @@ def test_an_email_or_time_zone_over_1023_characters_is_refused_for_its_length(fi
         users_core.parse_changes([setting("u", field, shorter, "")], KNOWN)
     except core.EasyAdminError as error:
         assert "characters" not in str(error)
+
+
+# ---------------------------------------------------------------- effective access (item 184)
+
+import time  # noqa: E402
+
+from easyadmin_access_cases import CASES, roles_by_name  # noqa: E402
+
+
+def merged(case):
+    names, contents, own_default = CASES[case]
+    return users_core.effective_access(names, roles_by_name(contents), own_default)
+
+
+def names_of(items):
+    return [item["name"] for item in items]
+
+
+def source(role, via=None):
+    return {"role": role, "via": via}
+
+
+def test_role_access_keeps_own_values_and_ignores_every_imported_field():
+    access = users_core.role_access({
+        "srchTimeEarliest": 3600, "imported_srchTimeEarliest": -1, "imported_capabilities": ["x"],
+        "imported_srchIndexesAllowed": ["main"], "srchFilter": "f", "imported_srchFilter": "g"})
+    assert access["srchTimeEarliest"] == 3600
+    assert access["capabilities"] == [] and access["srchIndexesAllowed"] == []
+    assert access["srchFilter"] == "f"
+
+
+def test_role_access_normalises_lists_numbers_and_text():
+    access = users_core.role_access({
+        "capabilities": "search", "srchIndexesAllowed": ["b", "a", "a"], "srchIndexesDefault": None,
+        "srchJobsQuota": "3", "rtSrchJobsQuota": 6, "srchTimeWin": "-1", "srchTimeEarliest": None,
+        "srchDiskQuota": "lots", "cumulativeSrchJobsQuota": True, "cumulativeRTSrchJobsQuota": 2.0,
+        "defaultApp": None})
+    assert access["capabilities"] == ["search"]
+    assert access["srchIndexesAllowed"] == ["a", "b"] and access["srchIndexesDefault"] == []
+    assert (access["srchJobsQuota"], access["rtSrchJobsQuota"], access["srchTimeWin"]) == (3, 6, -1)
+    assert access["srchTimeEarliest"] is None and access["srchDiskQuota"] is None
+    assert access["cumulativeSrchJobsQuota"] is None and access["cumulativeRTSrchJobsQuota"] == 2
+    assert access["defaultApp"] == "" and access["srchFilter"] == ""
+
+
+def test_role_access_bounds_a_huge_number():
+    assert users_core.role_access({"srchJobsQuota": "9" * 40})["srchJobsQuota"] is None
+    assert users_core.role_access({"srchJobsQuota": 10 ** 20})["srchJobsQuota"] is None
+
+
+def test_the_model_sends_each_roles_access_and_the_limit_labels():
+    model = users_core.build_model(
+        [], [{"name": "analyst", "content": {"capabilities": ["search"], "srchJobsQuota": "3",
+                                             "imported_roles": "user"}}], [], {})
+    (role,) = model["roles"]
+    assert role["imported_roles"] == ["user"]
+    assert role["access"]["capabilities"] == ["search"] and role["access"]["srchJobsQuota"] == 3
+    labels = dict((name, label) for tab in core.SETTINGS_TABS for name, label, _kind in tab["fields"])
+    assert [(l["name"], l["label"]) for l in model["limits"]] == [
+        (l["name"], labels[l["name"]]) for l in model["limits"]]
+    assert [l["name"] for l in model["limits"] if l["combined"]] == [
+        "srchJobsQuota", "rtSrchJobsQuota", "srchTimeWin", "srchTimeEarliest"]
+    assert [l["name"] for l in model["limits"] if not l["combined"]] == [
+        "srchDiskQuota", "cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota"]
+
+
+def test_filters_are_or_ed_and_a_role_without_one_adds_nothing():
+    both = merged("filters-are-or-ed")["filters"]
+    assert [(f["filter"], f["source"]) for f in both] == [
+        ("sourcetype=x", source("a")), ("sourcetype=y", source("b"))]
+    only = merged("a-role-without-a-filter-adds-nothing")["filters"]
+    assert [f["filter"] for f in only] == ["sourcetype=x"]
+    assert merged("no-filter-anywhere")["filters"] == []
+    assert merged("a-blank-filter-is-none")["filters"] == []
+
+
+def test_an_imported_filter_is_included_with_the_role_it_comes_through():
+    filters = merged("an-imported-filter-counts")["filters"]
+    assert [(f["filter"], f["source"]) for f in filters] == [
+        ("sourcetype=x", source("a", "b")), ("sourcetype=y", source("b"))]
+
+
+def test_lists_are_unioned_and_every_source_is_named():
+    got = merged("lists-are-unioned-with-every-source")
+    allowed = dict((e["name"], e["sources"]) for e in got["indexes_allowed"])
+    assert names_of(got["indexes_allowed"]) == ["*", "_internal", "main"]
+    assert allowed["main"] == [source("a"), source("b")]
+    assert allowed["*"] == [source("c", "b")]
+    assert got["indexes_default"] == [{"name": "main", "sources": [source("a")]}]
+    caps = dict((e["name"], e["sources"]) for e in got["capabilities"])
+    assert list(caps) == ["edit_user", "rest_properties_get", "search"]
+    assert caps["search"] == [source("a"), source("b")]
+    assert caps["edit_user"] == [source("c", "b")]
+
+
+def test_roles_are_listed_held_first_then_reached_through_imports():
+    got = merged("an-imported-list-names-the-role-it-comes-through")
+    assert got["roles"] == [{"name": "a", "via": None}, {"name": "b", "via": "a"},
+                            {"name": "c", "via": "a"}]
+    caps = dict((e["name"], e["sources"]) for e in got["capabilities"])
+    assert caps == {"x": [source("b", "a")], "y": [source("c", "a")]}
+
+
+def test_a_role_that_is_held_and_imported_counts_as_held():
+    got = merged("a-role-held-and-imported-is-held")
+    assert got["roles"] == [{"name": "a", "via": None}, {"name": "b", "via": None}]
+
+
+def test_repeats_and_empty_entries_appear_once():
+    got = merged("a-lone-string-and-duplicates")
+    assert got["capabilities"] == [{"name": "x", "sources": [source("a")]}]
+    assert names_of(got["indexes_allowed"]) == ["main"]
+
+
+def test_disallowed_removes_an_exact_name_even_when_another_role_allows_it():
+    got = merged("disallowed-removes-an-exact-name")
+    assert got["blocked"] == [{"name": "_audit", "by": ["b"]}]
+    assert names_of(got["indexes_disallowed"]) == ["_audit"]
+
+
+def test_an_underscore_wildcard_blocks_internal_indexes_and_a_star_does_not():
+    got = merged("an-underscore-wildcard-blocks-internal-indexes")
+    assert got["blocked"] == [{"name": "_audit", "by": ["b"]}, {"name": "_internal", "by": ["b"]}]
+    assert merged("a-star-does-not-block-internal-indexes")["blocked"] == [
+        {"name": "main", "by": ["b"]}]
+
+
+def test_a_wildcard_entry_is_blocked_only_by_the_same_entry():
+    # "ma*" is only partly covered by "*": the page cannot list concrete indexes, so it says nothing.
+    got = merged("a-wildcard-is-blocked-only-by-itself")
+    assert got["blocked"] == [{"name": "*", "by": ["b"]}]
+
+
+def test_quotas_take_the_highest_and_name_the_role():
+    limits = merged("quotas-take-the-highest")["limits"]
+    assert limits["srchJobsQuota"] == {"value": 3, "source": source("b"), "no_limit": False}
+    assert limits["rtSrchJobsQuota"] == {"value": 2, "source": source("b"), "no_limit": False}
+
+
+def test_a_tie_goes_to_the_role_first_by_name():
+    assert merged("a-tie-goes-to-the-role-first-by-name")["limits"]["srchJobsQuota"]["source"] == \
+        source("a")
+
+
+def test_zero_is_no_limit_and_wins_even_on_an_imported_role():
+    limits = merged("zero-is-no-limit-and-wins")["limits"]
+    assert limits["srchJobsQuota"] == {"value": 0, "source": source("b"), "no_limit": True}
+    assert limits["srchTimeWin"]["no_limit"] is True
+    assert merged("zero-on-an-imported-role-wins")["limits"]["srchTimeEarliest"] == {
+        "value": 0, "source": source("b", "a"), "no_limit": True}
+
+
+def test_minus_one_is_ignored_and_all_minus_one_is_unset():
+    limits = merged("minus-one-is-ignored")["limits"]
+    assert limits["srchTimeWin"] == {"value": 60, "source": source("a"), "no_limit": False}
+    assert limits["srchTimeEarliest"] == {"value": None, "source": None, "no_limit": False}
+    assert merged("all-minus-one-is-unset")["limits"]["srchTimeWin"]["value"] is None
+
+
+def test_an_imported_limit_counts_though_the_imported_field_says_otherwise():
+    # splunkd reported imported_srchTimeEarliest = -1 for a role whose user was held to 3600.
+    limit = merged("imported-limits-count-and-imported-fields-are-ignored")["limits"]["srchTimeEarliest"]
+    assert limit == {"value": 3600, "source": source("b", "a"), "no_limit": False}
+
+
+def test_a_non_numeric_limit_counts_as_unset():
+    got = merged("a-non-numeric-limit-is-unset")
+    assert got["limits"]["srchJobsQuota"]["value"] is None
+    assert got["limits"]["srchTimeWin"]["value"] is None
+    assert got["per_role"]["srchDiskQuota"] == []
+
+
+def test_the_limits_nobody_observed_are_listed_per_role_and_not_combined():
+    got = merged("per-role-limits-are-listed-not-combined")
+    assert got["per_role"]["srchDiskQuota"] == [
+        {"role": "a", "via": None, "value": 100}, {"role": "b", "via": None, "value": 500},
+        {"role": "c", "via": "a", "value": 20}]
+    assert got["per_role"]["cumulativeSrchJobsQuota"] == [{"role": "a", "via": None, "value": 5}]
+    assert got["per_role"]["cumulativeRTSrchJobsQuota"] == [{"role": "b", "via": None, "value": 0}]
+    assert "srchDiskQuota" not in got["limits"]
+
+
+def test_default_app_follows_the_observed_rule():
+    assert merged("default-app-is-the-users-own-first")["default_app"] == {
+        "value": "mine", "source": None, "kind": "user"}
+    assert merged("default-app-is-the-first-held-role-by-name")["default_app"] == {
+        "value": "search", "source": "fa", "kind": "role"}
+    assert merged("default-app-skips-an-empty-role")["default_app"]["source"] == "fa"
+    assert merged("default-app-is-not-inherited")["default_app"] == {
+        "value": "launcher", "source": None, "kind": "system"}
+    assert merged("default-app-falls-back-to-the-system")["default_app"]["kind"] == "system"
+
+
+def test_a_role_the_model_does_not_hold_is_listed_and_adds_nothing():
+    got = merged("an-unknown-role-is-listed-not-fatal")
+    assert got["unknown_roles"] == ["gone", "hidden"]
+    assert got["roles"] == [{"name": "a", "via": None}]
+    assert names_of(got["capabilities"]) == ["x"]
+
+
+def test_an_import_cycle_ends():
+    got = merged("a-cycle-ends")
+    assert got["roles"] == [{"name": "a", "via": None}, {"name": "b", "via": "a"}]
+    assert names_of(got["capabilities"]) == ["x", "y"]
+
+
+def test_a_user_with_no_roles_gets_empty_sections():
+    got = merged("no-roles")
+    assert got["roles"] == [] and got["capabilities"] == [] and got["filters"] == []
+    assert got["limits"]["srchJobsQuota"]["value"] is None
+    assert got["default_app"]["kind"] == "system"
+
+
+def test_markup_and_object_key_names_are_just_text():
+    assert merged("markup-is-just-text")["filters"][0]["filter"] == "<b>x</b>"
+    got = merged("names-that-are-object-keys")
+    assert names_of(got["capabilities"]) == ["__proto__", "constructor", "valueOf"]
+    assert [r["name"] for r in got["roles"]] == ["__proto__", "constructor", "toString"]
+
+
+def test_the_result_is_plain_json():
+    for name in CASES:
+        assert json.loads(json.dumps(merged(name))) == json.loads(json.dumps(merged(name)))
+
+
+def test_fifty_roles_of_two_hundred_capabilities_merge_quickly():
+    contents = dict(("role%03d" % i, {"capabilities": ["cap%d" % n for n in range(200)],
+                                      "srchIndexesAllowed": ["idx%d" % n for n in range(50)],
+                                      "srchJobsQuota": i, "imported_roles": ["role%03d" % (i + 1)]})
+                    for i in range(500))
+    lookup = roles_by_name(contents)
+    began = time.time()
+    got = users_core.effective_access(["role%03d" % i for i in range(0, 500, 10)], lookup)
+    assert time.time() - began < 1.0
+    assert len(got["capabilities"]) == 200 and len(got["roles"]) == 500

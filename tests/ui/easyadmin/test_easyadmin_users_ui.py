@@ -1286,3 +1286,191 @@ def test_saving_other_changes_says_the_long_value_is_left_out(splunk, users_page
     assert _input(page, user, "realname").input_value() == "A" * 5000
     assert _marked(page, user, "realname")
     assert _note(page, user, "realname").inner_text() == _limit_note(5000)
+
+
+# ------------------------------------------------- effective access (item 184)
+#
+# Clicking a user's name opens a read-only panel with what the user ends up with through all
+# their roles. The merge itself is held to its Python twin by the unit tests and its rules to
+# Splunk's behaviour by the live tests; these show what a browser draws and does with it.
+
+PANEL = ROOT + " .ea-panel"
+# A filter splunkd accepts that holds markup: it must reach the page as text.
+MARKUP_FILTER = 'source="<b>x</b>"'
+
+
+def _name_button(page, user):
+    return page.locator('%s button.ea-user-open[data-user="%s"]' % (ROOT, user))
+
+
+def _panel_text(page):
+    return page.locator(PANEL).inner_text()
+
+
+def _panel_item(page, text):
+    """The list item of the panel that names ``text`` (exact name element, never a substring)."""
+    return page.locator(PANEL + ' .ea-access-item:has(.ea-access-name:text-is("%s"))' % text)
+
+
+def _focused_id(page):
+    return page.evaluate("document.activeElement && document.activeElement.id")
+
+
+@pytest.fixture
+def access_roles(sandbox):
+    """Two roles with different indexes, capabilities and filters, the second with markup in it."""
+    first = sandbox.create_role(label="easyadmin_uia", capabilities=["search"],
+                                srchIndexesAllowed="_internal", srchFilter="sourcetype=splunkd",
+                                srchJobsQuota=2, defaultApp="search")
+    second = sandbox.create_role(label="easyadmin_uia", capabilities=["search", "list_inputs"],
+                                 srchIndexesAllowed="_audit", srchFilter=MARKUP_FILTER,
+                                 srchJobsQuota=5)
+    name, _password = sandbox.create_user(roles=[first], label="easyadmin_uia")
+    return {"first": first, "second": second, "user": name}
+
+
+@pytest.fixture
+def access_page(open_view, access_roles):
+    return open_view(APP, VIEW, ready=READY)
+
+
+def test_a_name_opens_the_panel_with_each_value_and_the_role_it_comes_from(
+        access_page, access_roles, page_log, shot):
+    page = access_page
+    user, first = access_roles["user"], access_roles["first"]
+    assert page.locator(PANEL).count() == 0
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    shot(page, "user_management-access")
+    assert page.locator(PANEL + " .ea-panel-title").inner_text() == "Effective access of " + user
+    headings = [h.strip() for h in page.locator(PANEL + " h3").all_inner_texts()]
+    assert headings[:3] == ["Roles", "Searchable indexes", "Default indexes"]
+    assert "Search filter" in headings and "Limits" in headings and "Default app" in headings
+    assert any(h.startswith("Capabilities (") for h in headings)
+    assert _focused_id(page) == "ea-panel-title"
+    assert first in _panel_item(page, first).inner_text()
+    assert "from " + first in _panel_item(page, "_internal").inner_text()
+    assert "from " + first in _panel_item(page, "search").inner_text()
+    assert page.locator(PANEL + " .ea-filter-text").all_inner_texts() == ["sourcetype=splunkd"]
+    text = _panel_text(page)
+    assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
+    assert "2, from " + first in text                          # the user job limit, from its role
+    assert "search, from " + first in text                     # the default app
+    assert page_log(page).page_errors == []
+
+
+def test_the_panel_opens_from_the_keyboard_and_gives_focus_back(access_page, access_roles):
+    page = access_page
+    user = access_roles["user"]
+    _name_button(page, user).focus()
+    page.keyboard.press("Enter")
+    page.locator(PANEL).wait_for()
+    assert _focused_id(page) == "ea-panel-title"
+    page.keyboard.press("Escape")
+    page.locator(PANEL).wait_for(state="detached")
+    assert page.evaluate("document.activeElement.getAttribute('data-user')") == user
+    assert "ea-panel-open" not in (page.locator(ROOT).get_attribute("class") or "")
+    # Close does the same.
+    _name_button(page, user).click()
+    page.locator(PANEL + " .ea-panel-close").click()
+    page.locator(PANEL).wait_for(state="detached")
+    assert page.evaluate("document.activeElement.getAttribute('data-user')") == user
+
+
+def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
+        access_page, access_roles, splunk, shot):
+    page = access_page
+    user, first, second = access_roles["user"], access_roles["first"], access_roles["second"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    assert _panel_item(page, "_audit").count() == 0
+
+    _box(page, user, second).check()
+    note = page.locator(PANEL + " .ea-unsaved-note")
+    assert note.inner_text() == "Includes unsaved role changes: adds %s." % second
+    shot(page, "user_management-access-unsaved")
+    assert "(unsaved)" in _panel_item(page, "_audit").inner_text()
+    assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
+    # The higher job limit now comes from the added role, and the panel says what it was.
+    text = _panel_text(page)
+    assert "5, from %s" % second in text and "was 2, from %s" % first in text
+    # Markup in a filter is text.
+    assert MARKUP_FILTER in page.locator(PANEL + " .ea-filter-text").all_inner_texts()
+    assert page.locator(PANEL + " b").count() == 0
+    assert _roles(splunk, user) == {first}                      # nothing was saved
+
+    _box(page, user, second).uncheck()
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert _panel_item(page, "_audit").count() == 0
+    assert "(unsaved)" not in _panel_text(page)
+
+    # Removing the role the user holds shows what goes, struck through and in words.
+    _box(page, user, "user").check()
+    _box(page, user, first).uncheck()
+    assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
+        "Includes unsaved role changes: adds user; removes %s." % first
+    removed = _panel_item(page, "_internal")
+    assert "removed by an unsaved change" in removed.inner_text()
+    assert "ea-blocked" in _classes(removed)
+
+
+def test_a_column_box_updates_the_open_panel_and_discard_returns_it_to_the_saved_state(
+        access_page, access_roles):
+    page = access_page
+    user, second = access_roles["user"], access_roles["second"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    page.locator('%s .ea-select-column[aria-label="Tick or untick %s for every user shown"]'
+                 % (ROOT, second)).check()
+    assert second in page.locator(PANEL + " .ea-unsaved-note").inner_text()
+    page.locator(ROOT + " .ea-discard").click()
+    page.locator(PANEL).wait_for()
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert _panel_item(page, "_audit").count() == 0
+    # A reload keeps the panel too, on the saved state.
+    page.locator(ROOT + " button:text-is('Reload')").click()
+    page.wait_for_selector(READY)
+    page.locator(PANEL).wait_for()
+    assert page.locator(PANEL + " .ea-panel-title").inner_text() == "Effective access of " + user
+
+
+def test_the_panel_does_not_cover_the_toolbar_and_matches_the_page_background(
+        access_page, access_roles):
+    page = access_page
+    page.set_viewport_size({"width": 1280, "height": 800})
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    panel = page.locator(PANEL).bounding_box()
+    for label in ("Reload", "Export CSV"):
+        box = page.locator("%s .ea-toolbar button:text-is('%s')" % (ROOT, label)).bounding_box()
+        assert box["x"] + box["width"] <= panel["x"], "%s is under the panel" % label
+    save = page.locator(ROOT + " .ea-save").bounding_box()
+    assert save["x"] + save["width"] <= panel["x"]
+    colours = page.evaluate("""() => [
+        getComputedStyle(document.querySelector('%s')).backgroundColor,
+        getComputedStyle(document.querySelector('%s')).backgroundColor]""" % (PANEL, ROOT))
+    assert colours[0] == colours[1] and colours[0] != "rgba(0, 0, 0, 0)"
+
+
+def test_a_user_who_is_gone_after_a_reload_closes_the_panel_and_says_so(
+        access_page, access_roles, splunk, sandbox):
+    page = access_page
+    user = access_roles["user"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    splunk.request("DELETE", "/services/authentication/users/%s" % user)
+    # Already gone: the sandbox's own cleanup would be refused (splunkd answers 400, not 404).
+    sandbox.created.remove(("user", user))
+    page.locator(ROOT + " button:text-is('Reload')").click()
+    page.locator(PANEL).wait_for(state="detached")
+    assert (user + " is no longer listed, so their access panel was closed.") in \
+        page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def test_the_settings_tab_opens_the_panel_too(access_page, access_roles):
+    page = access_page
+    _open_tab(page, "Settings")
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    assert access_roles["first"] in _panel_text(page)
+    assert "Click a user's name" in page.locator(ROOT + " .ea-legend").inner_text()

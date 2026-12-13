@@ -179,6 +179,9 @@ time zone and default app, an **Unlock** box on locked-out users and a
 cannot create or delete users or set passwords, and lists any user that is not a
 native Splunk user read-only.
 
+Click a user's name to see what they can search and do through all their roles, including
+unsaved role changes.
+
 **Export CSV** on either tab saves it as `easyadmin-users-` followed by the tab
 name and the date, with one row per user. It is built in the page, holds the
 saved state only (unsaved changes are left out and counted), follows **Filter

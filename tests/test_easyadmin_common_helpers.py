@@ -418,3 +418,50 @@ def test_csvText_is_a_byte_order_mark_then_crlf_rows_python_reads_back(node, tmp
     assert text.endswith("\r\n")
     back = list(csv.reader(io.StringIO(text[1:], newline="")))
     assert back == [[formula_guarded(cell) for cell in row] for row in rows]
+
+
+# ---------------------------------------------------------------- effective access (item 184)
+
+import time  # noqa: E402
+
+import easyadmin_users_core as users_core  # noqa: E402
+from easyadmin_access_cases import CASES, roles_by_name  # noqa: E402
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_effectiveAccess_gives_what_the_python_merge_gives(node, tmp_path, case):
+    names, contents, own_default = CASES[case]
+    lookup = roles_by_name(contents)
+    expected = json.loads(json.dumps(users_core.effective_access(names, lookup, own_default)))
+    assert one(node, tmp_path, "effectiveAccess", names, lookup, own_default) == expected
+
+
+GLOB_PATTERNS = ["*", "_*", "main", "ma*", "*n", "m*n", "*a*i*", "**", "a**b", "*_audit", "_a*t", "",
+                 "ma*in", "*main*", "_", "_*_", "x*y*z", "*x"]
+GLOB_NAMES = ["main", "_audit", "_internal", "", "mmain", "ain", "xyz", "xaybz", "_", "__", "a b",
+              "audit_", "mainn", "Main"]
+
+
+def test_globMatch_equals_pattern_matches(node, tmp_path):
+    pairs = [(p, n) for p in GLOB_PATTERNS for n in GLOB_NAMES]
+    got = call(node, tmp_path, [("globMatch", [p, n]) for p, n in pairs])
+    assert got == [core.pattern_matches(p, n) for p, n in pairs]
+    assert any(got) and not all(got)
+
+
+def test_globMatch_of_a_hostile_pattern_returns_at_once(node, tmp_path):
+    began = time.time()
+    got = call(node, tmp_path, [("globMatch", ["*a" * 2000, "a" * 3999 + "b"]),
+                                ("globMatch", ["_" + "*a" * 2000, "_" + "a" * 4000])])
+    assert got == [False, True]
+    assert time.time() - began < 5   # includes starting node; a backtracking RegExp takes minutes
+
+
+def test_effectiveAccess_of_many_roles_is_quick(node, tmp_path):
+    contents = dict(("role%03d" % i, {"capabilities": ["cap%d" % n for n in range(200)],
+                                      "srchJobsQuota": i, "imported_roles": ["role%03d" % (i + 1)]})
+                    for i in range(500))
+    lookup = roles_by_name(contents)
+    names = ["role%03d" % i for i in range(0, 500, 10)]
+    got = one(node, tmp_path, "effectiveAccess", names, lookup, "")
+    assert len(got["roles"]) == 500 and len(got["capabilities"]) == 200

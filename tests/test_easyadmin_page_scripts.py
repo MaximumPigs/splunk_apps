@@ -741,3 +741,65 @@ def test_a_disabled_stage_button_says_why(node, tmp_path):
     page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS[:2])
     assert stage(page) == [{"text": "Stage role", "title": "Stage the role; it is created when you save.",
                             "disabled": False}]
+
+
+# ---------------------------------------------------- effective access panel (item 184)
+
+class AccessGateway(UsersGateway):
+    """Roles with access values, one of them a filter holding markup."""
+    def list_roles(self):
+        return [
+            {"name": "user", "content": {"capabilities": ["search"], "srchIndexesAllowed": ["main"],
+                                         "srchFilter": "<b>x</b>", "srchJobsQuota": 3}},
+            {"name": "power", "content": {"capabilities": ["schedule_search"], "srchJobsQuota": 10,
+                                          "imported_roles": ["user"]}},
+            {"name": "admin", "content": {}},
+        ]
+
+
+def access_model():
+    return _ok(users_core.handle_request("GET", None, AccessGateway()))
+
+
+OPEN_ALICE = [{"click": '.ea-user-open[data-user="alice"]'}]
+
+
+def panel_text(page):
+    start = page["root_text"].find("Effective access of alice")
+    assert start >= 0, page["root_text"][-500:]
+    return page["root_text"][start:]
+
+
+def test_a_users_name_opens_their_effective_access(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=access_model())
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "search from user" in text and "main from user" in text
+    assert "<b>x</b>" in text                      # the filter's markup is text (the stub parses none)
+    assert "3, from user" in text and "Includes unsaved role changes" not in text
+
+
+def test_a_staged_tick_shows_in_the_open_panel(node, tmp_path):
+    tick = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'}]
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE + tick, model=access_model())
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "Includes unsaved role changes: adds power." in text
+    assert "schedule_search from power (unsaved)" in text
+    assert "10, from power(unsaved; was 3, from user)" in text
+
+
+def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_path):
+    """A persistent handler can outlive an upgrade: roles without access values must not be
+    shown as a user with no capabilities."""
+    model = access_model()
+    del model["limits"]
+    for role in model["roles"]:
+        del role["access"]
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=model)
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "Splunk is still running the previous version of this app's endpoint, so alice's " \
+        "effective access cannot be shown. Restart Splunk (needed once after the app is " \
+        "upgraded), then click Reload." in text
+    assert "No capabilities." not in text and "Searchable indexes" not in text

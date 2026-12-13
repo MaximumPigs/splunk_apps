@@ -379,6 +379,59 @@ read-only rather than recognising them by name.
 The badges (these two, and "you" on your own account) sit on a line under the
 user's name, so a long name does not push them out of the column.
 
+### A user's effective access
+
+Click a user's name, on either tab, to open a read-only panel, **Effective access of
+<user>**, with what the user ends up with through all their roles and the role each value comes
+from (`from analyst`, or `from user (through analyst)` for a role reached through an import). It is
+the question behind most role edits, "what can this user actually search?", answered for the user
+instead of one role at a time. **Close** or Escape closes it and puts the focus back on the name;
+the name is a button, so Enter or Space opens it from the keyboard. The toolbar makes room for the
+panel (seen in a window 1280 pixels wide).
+
+The sections are:
+
+- **Roles**: the roles the user holds, then the ones reached through imports.
+- **Searchable indexes** and **Default indexes**: the entries as the roles write them (`*`, `_*`,
+  `main`), not expanded into every index that exists. `*` does not cover indexes that start with an
+  underscore; `_*` does. **Not searchable** lists the disallowed entries, and an allowed or
+  default entry a disallowed one covers is marked `not searchable: disallowed by <role>`.
+- **Capabilities**, with a count in the heading.
+- **Search filter**: with none on any role, the user's searches are not restricted by one.
+  Otherwise the filters are listed with their role.
+- **Limits**: **Standard user search limit**, **Real-time user search limit**, **Role search time
+  window limit (seconds)** and **Earliest searchable event time (seconds)**, each as one value
+  with the role it comes from, `No limit (0 on <role>)` or `Unset`. Under **Per role**, **Disk
+  space limit (MB)**, **Standard role search limit** and **Real-time role search limit** are
+  listed one line per role, because how Splunk combines them across roles was not checked.
+- **Default app**.
+
+The panel follows the roles you have ticked but not saved. With the panel open, tick or untick a
+role for that user (a cell or a header box) and it updates at once: it says `Includes unsaved role
+changes: adds <roles>; removes <roles>.`, marks each value that only the change brings in
+`(unsaved)`, strikes through what it takes away and says so in words, and shows `was` beside a
+limit that changes. Undoing the tick, **Discard changes** or a save returns it
+to the saved state. If a reload no longer lists the user, the panel closes and the page says so.
+Nothing is saved from the panel.
+
+How Splunk combines a user's roles was observed on Splunk 10.6.1 with throwaway users who really
+searched (the live tests repeat it), and the panel applies only these rules:
+
+| What | How the roles combine |
+| --- | --- |
+| Search filter | Every filter on the user's roles and the roles they import is OR-ed. A role with no filter adds nothing: it does not lift the other roles' filters. With none anywhere the user is unfiltered. |
+| Allowed and default indexes, capabilities | The union over the roles and the roles they import. |
+| Disallowed indexes | An index a role disallows is removed even when another role allows it, wildcards included. |
+| User and real-time search limits | The highest value; 0 means no limit and wins. A 0 on an imported role counted too (seen for the user search limit). |
+| Time window and earliest event time | The highest set value; -1 (unset) is ignored, 0 means no limit and wins. Imported roles count. |
+| Default app | Not inherited through imports. The user's own value wins, otherwise the first of the user's own roles, in name order, that sets one, otherwise `launcher`. |
+
+The time limits are worked out from each role's own values over the whole import chain, not from
+the `imported_` fields Splunk reports: for a role that imports one role at 3600 and one at -1,
+Splunk reported `imported_srchTimeEarliest` as -1 on one run (and 3600 on another), yet a user holding
+it was held to 3600 seconds either way.
+With no unsaved role change the default app shown is the one Splunk reports for the user.
+
 ### Exporting a users tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per user, named
@@ -450,6 +503,9 @@ What differs, on purpose:
 - **Hide internal indexes** and **Show** appear only where a Role management tab has them.
 - The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
   User management, because roles have no such things.
+- The per-user view is on User management: click a user's name for what they get through all their
+  roles (see [A user's effective access](#a-users-effective-access)). Role management shows the
+  same question one role at a time, with the shaded cells and their reasons.
 
 ## App management
 
@@ -1179,6 +1235,13 @@ caller), `roles` (every role the caller may see, with its `imported_roles`),
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
 `defaultAppEffective`, `defaultAppSource` and `locked_out`.
+
+Each entry of `roles` also carries `access`, the role's own values (never Splunk's `imported_`
+ones) that the page merges for the panel: the lists `srchIndexesAllowed`, `srchIndexesDefault`,
+`srchIndexesDisallowed` and `capabilities`, the text `srchFilter` and `defaultApp`, and the whole
+numbers `srchJobsQuota`, `rtSrchJobsQuota`, `srchTimeWin`, `srchTimeEarliest`, `srchDiskQuota`,
+`cumulativeSrchJobsQuota` and `cumulativeRTSrchJobsQuota` (null when absent). `limits` lists those
+seven with their label and whether the page combines them across roles (`combined`).
 
 `POST` takes a JSON body (or a form field `changes` holding the same list):
 
