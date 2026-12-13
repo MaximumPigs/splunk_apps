@@ -129,7 +129,9 @@ DETAILS  (Markdown)
 
 **Easy Admin** is an administration page for Splunk. Its **Role management**
 page shows every role's configuration in one place, split into tabs, and lets
-you change any number of settings in one save.
+you change any number of settings in one save. A **Recent changes** page lists
+what was changed through the app, newest first, with who made each change and
+whether Splunk applied it.
 
 ### The tabs
 

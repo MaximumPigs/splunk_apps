@@ -468,11 +468,18 @@ def test_the_object_export_refusal_goes_when_the_selection_changes(node, tmp_pat
     assert "Nothing was exported" not in page["root_text"]
 
 
+# Views whose script cannot run in this harness, which loads one root <div> and one model
+# endpoint. recent_changes holds only Splunk's own dashboard controls; its script just hands the
+# theme to common.start (checked in test_easyadmin_recent_changes.py), and the UI test
+# test_the_page_follows_the_users_theme proves it in a browser.
+NOT_SMOKE_TESTED = {"recent_changes"}
+
+
 def test_every_view_with_a_script_is_smoke_tested():
     missing = []
     for path in sorted(glob.glob(os.path.join(VIEWS_DIR, "*.xml"))):
         view = os.path.splitext(os.path.basename(path))[0]
-        if ET.parse(path).getroot().get("script") and view not in PAGES:
+        if ET.parse(path).getroot().get("script") and view not in PAGES and view not in NOT_SMOKE_TESTED:
             missing.append(view)
     assert missing == [], "add these views to PAGES in tests/test_easyadmin_page_scripts.py: %s" % missing
 

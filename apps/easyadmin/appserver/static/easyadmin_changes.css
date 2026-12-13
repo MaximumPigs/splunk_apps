@@ -1,0 +1,21 @@
+/*
+ * Recent changes: the Time column keeps a timestamp on one line. Without this the narrow
+ * column (the Details column takes the room) broke "2026-12-13 17:48:30" across three lines.
+ * No colours here: the table is Splunk's own and follows the theme by itself.
+ */
+#ea_changes td:first-child {
+    white-space: nowrap;
+}
+
+/*
+ * User, Changed and Details may break inside a long word. A user or role name, an object
+ * name or a JSON key has no space to wrap at, so without this the table grew past its panel
+ * (1,465 px in a 1,260 px panel at a 1280 px window) and Details sat behind a horizontal
+ * scrollbar at the foot of 50 rows. Page, Action and Result keep whole words: their longest
+ * word ("management", "Applied") is short, and breaking it read as "Applie d".
+ */
+#ea_changes td:nth-child(2),
+#ea_changes td:nth-child(5),
+#ea_changes td:nth-child(7) {
+    overflow-wrap: anywhere;
+}

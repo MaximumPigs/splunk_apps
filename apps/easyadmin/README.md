@@ -3,7 +3,7 @@
 App ID `easyadmin`. An administration page for Splunk Enterprise and Splunk
 Cloud Platform that makes bulk changes to settings quick and visible.
 
-It has three pages:
+It has four pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
@@ -21,6 +21,9 @@ It has three pages:
   comes from and where apps set the same setting differently. See
   [App management](#app-management) and
   [Configuration precedence](#configuration-precedence).
+- **Recent changes** lists what was changed through the other pages, newest
+  first: who made each change, on which page, what it was and whether Splunk
+  applied it. See [Recent changes](#recent-changes).
 
 ## The problem
 
@@ -1167,6 +1170,71 @@ The tab is read-only. It needs the `admin_all_objects` capability (which
 `admin` and `sc_admin` hold), because reading the files bypasses Splunk's
 per-object permissions.
 
+## Recent changes
+
+**Recent changes** is a read-only list of the changes made through Easy Admin,
+newest first. It reads `easyadmin.log` (see
+[Permissions and security](#permissions-and-security)) from the `_internal`
+index, with the search permissions of the person who opened it. It does not
+elevate: a user sees only what their own roles may search.
+
+Each row is one change:
+
+| Column | Holds |
+| --- | --- |
+| **Time** | When the change was logged, to the second. |
+| **User** | Who made it. |
+| **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** is logged the same way by Role management and User management, so its page reads **Role or User management**. |
+| **Action** | What was done: Edit role, Create role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
+| **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
+| **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |
+| **Details** | What was written, as the log records it: the attributes of a role edit, the names (never the values) of the settings changed, the permissions set, or Splunk's reason for a refusal. Cut at 300 characters, with `...`. |
+
+Three filters sit above the list: **Time range** (last 7 days to start), **User**
+(everyone who made a change in that range) and **Action**. The list shows 50 rows a
+page and says how many changes the range holds. When no change matches, the page
+says so and what to do (widen the range, or choose All users and All actions)
+instead of showing only an empty table.
+
+What it leaves out: a read of the **Configuration precedence** tab, which changes
+nothing, and the log's diagnostic lines.
+
+**Who sees it.** The page uses the same access as the rest of the app (`admin` and
+`sc_admin`). A user who can open it but whose roles cannot search `_internal`
+sees an explanation of what is missing and who can grant it (an administrator adds
+`_internal` to the searchable indexes of one of their roles) in place of the list,
+never an empty table. While that check runs the page says so, and if Splunk refuses to
+run it the page says that it could not check and what to do, instead of staying blank.
+
+**How far back it goes** is as far as `_internal` keeps its events. On the
+test instance, 10.6.1, that is 30 days (`frozenTimePeriodInSecs = 2592000`); yours
+depends on the index's retention. On that instance the list for the last 7 days
+(about 10,800 rows) came back in about a second and 30 days (about 30,000 rows) in
+about two.
+
+**For your own searches.** `default/props.conf` gives every `easyadmin.log` event
+four fields at search time: `user`, `action`, `object` and `result` (`Applied` or
+`Not applied`), the same ones the page shows. They are exported to every app, so
+they appear in the Search app too:
+
+```
+index=_internal source=*easyadmin.log action=move result="Not applied"
+```
+
+They are calculated from the start of each line, not read from `key=value` pairs
+in it, because a role edit logs the values that were written: with automatic
+extraction a search filter of `user=x action=delete` made a role edit read
+`action=delete` (observed on 10.6.1). The fields change nothing that is indexed,
+so they apply to events already in `_internal` and need no restart. The stanza is
+for the file (`source`), not a source type, because Splunk learns a source type
+for a file in `var/log/splunk` itself and it varies (observed on 10.6.1:
+`easyadmin-2`, `easyadmin-133`, `easyadmin-too_small`).
+
+The page searches through two macros, which are private to the app:
+`` `easyadmin_audit_index` `` (`index=_internal`) and `` `easyadmin_audit` ``
+(that index and `source=*easyadmin.log`). If your administrator sends the log
+to another index, change the first.
+
 ## Permissions and security
 
 The app never elevates. Every read and write is made to splunkd with the
@@ -1209,7 +1277,8 @@ changes to an app's own permissions and
 app exports (user, app, merged or not, contents, format, file count and size, never content)
 are logged to
 `$SPLUNK_HOME/var/log/splunk/easyadmin.log`, with the user, the role or
-object, and what was written:
+object, and what was written. The [Recent changes](#recent-changes) page reads
+this log; to search it yourself:
 
 ```
 index=_internal source=*easyadmin.log

@@ -13,3 +13,9 @@
 
 []
 access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+# The calculated fields in default/props.conf (user, action, object, result) read
+# only easyadmin.log events. They are exported so a search of the log in the Search
+# app shows the same fields as the Recent changes view. Nothing else is exported.
+[props]
+export = system
