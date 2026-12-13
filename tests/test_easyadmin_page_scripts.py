@@ -497,3 +497,58 @@ def test_without_node_the_gate_fails_in_ci(monkeypatch):
 def test_with_node_the_gate_gives_its_path(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node")
     assert runtime_gate({"CI": "true"}) == ("path", "/usr/bin/node")
+
+
+# ---------------------------------------------------------------- the object export's count check
+
+class BigAppsGateway(AppsGateway):
+    """``search`` holds ``extra`` more macros than the base gateway, under the endpoint the
+    object lister really reads (``admin/macros``; the base fixture's ``data/macros`` is never listed)."""
+    extra = 2000
+
+    def __init__(self):
+        super().__init__()
+        self.objects["admin/macros"] = [knowledge_object("macro", "m%04d" % i, "search")
+                                        for i in range(self.extra)]
+
+
+def big_model(extra):
+    gateway = type("Gateway", (BigAppsGateway,), {"extra": extra})()
+    return _ok(apps_core.handle_request("GET", None, None, gateway))
+
+
+SELECT_SEARCH = {"check": '.ea-select-app[data-app="search"]'}
+OPEN_EXPORT = {"click": 'button[data-fid="export-selected"]'}
+LIMIT_TEXT = ("One export can hold at most 2000 objects: %d are selected. "
+              "Export fewer objects at a time.")
+
+
+def test_the_object_export_over_2000_objects_is_refused_before_it_is_sent(node, tmp_path):
+    # 2000 macros and the saved search in `search`: 2001 references.
+    page = run_page(node, tmp_path, "app_management", model=big_model(2000),
+                    steps=[SELECT_SEARCH, OPEN_EXPORT, {"click": 'button[data-fid="objexport-download"]'}])
+    assert page["errors"] == [], failures(page)
+    assert "Export 2001 selected objects" in page["root_text"], page["root_text"]
+    assert export_posts(page) == [], "nothing is uploaded when too many objects are selected"
+    assert export_alerts(page) == [LIMIT_TEXT % 2001], export_alerts(page)
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_of_exactly_2000_objects_is_sent(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=big_model(1999),
+                    steps=[SELECT_SEARCH, OPEN_EXPORT, {"click": 'button[data-fid="objexport-download"]'}])
+    assert page["errors"] == [], failures(page)
+    posts = export_posts(page)
+    assert len(posts) == 1, page["requests"]
+    assert len(json.loads(posts[0]["data"])["export_objects"]) == 2000
+    assert not any("One export can hold" in text for text in export_alerts(page)), export_alerts(page)
+
+
+def test_the_object_export_panel_follows_the_selection(node, tmp_path):
+    # One object (in myapp) is ticked and the panel opened; then the `search` app (2001 objects) is ticked beside the open panel.
+    page = run_page(node, tmp_path, "app_management", model=big_model(2000),
+                    steps=[{"check": '.ea-object .ea-select'}, OPEN_EXPORT, SELECT_SEARCH])
+    assert page["errors"] == [], failures(page)
+    assert "Export 2002 selected objects" in page["root_text"], page["root_text"]
+    assert export_alerts(page) == [LIMIT_TEXT % 2002], export_alerts(page)
+    assert export_posts(page) == []

@@ -677,6 +677,12 @@ named in the panel with the reason instead, and the rest is still downloaded; if
 nothing can be exported the request is refused (400). One export holds at
 most 2,000 objects and 64 MB.
 
+The page checks the 2,000 before it sends anything. With more than 2,000 objects ticked, the
+panel says "One export can hold at most 2000 objects: 2001 are selected. Export fewer objects at
+a time." and **Download** is off until the selection is down to 2,000. The panel follows the
+ticks as you make them, so unticking one object brings the selection back under the limit and
+**Download** works again without reopening the panel.
+
 ### Settings in the panel
 
 The panel lists the settings set in the object itself: those in its
@@ -1295,7 +1301,9 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   reads other apps' files has not been confirmed.
 - Exporting knowledge objects was tried on Splunk Enterprise 10.6.1 only, not on 9.3 or
   Splunk Cloud Platform. Source type renamings and prebuilt panels were not on the test instance, so
-  they are covered by unit tests only, and the 2,000-object and 64 MB limits likewise. It reads
+  they are covered by unit tests only, and so is the server's refusal of the 2,000-object and
+  64 MB limits (the page's own check of the 2,000 was seen in a UI test whose app list was
+  stubbed with 2,001 objects, so nothing on the instance was exported). It reads
   the files as saved: staged changes, alert action scripts and KV store data are not included.
 - JSON export and import are not in this version yet.
 

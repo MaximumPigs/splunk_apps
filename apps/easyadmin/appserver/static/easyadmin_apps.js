@@ -473,6 +473,9 @@ require([
     var VERSION_MAX = 64;
     var DEFAULT_VERSION = '1.0.0';
     var MAX_CHANGES = 2000;
+    // Objects in one export; mirrors easyadmin_objects_export_core.MAX_EXPORT_OBJECTS, which refuses a
+    // larger export with HTTP 400 (a unit test keeps the two equal).
+    var MAX_EXPORT_OBJECTS = MAX_CHANGES;
     // The whole request body in UTF-8 bytes; mirrors easyadmin_apps_core.MAX_REQUEST_BYTES (through
     // easyadmin_common), which refuses a larger Apply with HTTP 413 (a unit test keeps the two equal).
     var MAX_REQUEST_BYTES = common.MAX_REQUEST_BYTES;
@@ -3112,10 +3115,30 @@ require([
             sizeText(limit, limit) + '. Export fewer objects at a time.';
     }
 
+    // The sentence for a selection of more objects than one export holds, or null when it fits. The
+    // server's own wording in the present tense, plus the next step.
+    function exportCountRefusal(count) {
+        if (count <= MAX_EXPORT_OBJECTS) { return null; }
+        return 'One export can hold at most ' + MAX_EXPORT_OBJECTS + ' objects: ' + count + ' are selected. ' +
+            'Export fewer objects at a time.';
+    }
+
     function downloadObjectsExport(panel) {
+        var refs = exportRefs();
+        // Counted first, as the object limit is the one a large selection hits (2,000 references are
+        // about 300 KB). Download is disabled above it, so this is the backstop: the panel shows the
+        // same message and nothing is sent.
+        if (exportCountRefusal(refs.length)) {
+            panel.warning = panel.errors = panel.status = null;
+            renderPanel();
+            // Download is disabled, so it cannot take focus; the title can.
+            var title = document.getElementById('ea-panel-title');
+            if (title) { title.focus(); }
+            return;
+        }
         // Built once and measured before it is sent: the server refuses a body over the cap with
         // 413, but only after the whole of it has been uploaded.
-        var body = JSON.stringify({ export_objects: exportRefs(), mode: panel.layers, files: panel.files,
+        var body = JSON.stringify({ export_objects: refs, mode: panel.layers, files: panel.files,
             permissions: panel.permissions });
         var limit = requestLimit();
         var bytes = common.requestBytes(body);
@@ -3236,10 +3259,18 @@ require([
             $.each(panel.errors, function (i, line) { $errors.append(el('div', null, line)); });
             $panel.append($errors);
         }
+        var over = exportCountRefusal(count);
+        if (over) {
+            $panel.append(el('div', 'ea-message ea-error', over)
+                .attr({ role: 'alert', id: 'ea-objexport-limit', 'data-fid': 'objexport-limit' }));
+        }
         var $actions = el('div', 'ea-panel-actions');
-        $actions.append(el('button', 'btn btn-primary', panel.working ? 'Preparing...' : 'Download')
-            .prop('disabled', !!panel.working || !count).attr({ type: 'button', 'data-fid': 'objexport-download' })
-            .on('click', function () { downloadObjectsExport(panel); }));
+        var $download = el('button', 'btn btn-primary', panel.working ? 'Preparing...' : 'Download')
+            .prop('disabled', !!panel.working || !count || !!over)
+            .attr({ type: 'button', 'data-fid': 'objexport-download' })
+            .on('click', function () { downloadObjectsExport(panel); });
+        if (over) { $download.attr('aria-describedby', 'ea-objexport-limit'); }
+        $actions.append($download);
         $actions.append(el('button', 'btn', 'Cancel').prop('disabled', !!panel.working)
             .attr({ type: 'button', 'data-fid': 'objexport-cancel' }).on('click', closePanel));
         $panel.append($actions);
@@ -3715,7 +3746,9 @@ require([
         // jQuery's replaceWith, not replaceChild: the bar's buttons have directly
         // bound handlers whose data jQuery must clean up.
         $root.find('.ea-selection').first().replaceWith(renderSelectionBar());
-        if (state.panel && state.panel.mode === 'bulk') {
+        if (state.panel && (state.panel.mode === 'bulk' || state.panel.mode === 'objexport')) {
+            // The export panel shows the selection's count and whether it fits one export. Its
+            // own controls are kept in the panel, so a rebuild loses nothing.
             // buildPanel, not renderPanel: its snapshot and restore scan every
             // [data-fid] on the page, and focus is on the tick, which is untouched.
             buildPanel();

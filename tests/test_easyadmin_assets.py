@@ -415,3 +415,14 @@ def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     assert "common.sizeRefusal(" in source
     assert "data: body," in source
     assert "data: JSON.stringify" not in source
+
+
+def test_the_apps_page_mirrors_the_object_export_limit():
+    """Item 171: App management refuses an export of more objects than one holds before sending it.
+    The page keeps its own copy of the number; this keeps it equal to the server's."""
+    import easyadmin_objects_export_core as objects_export_core
+    with open(os.path.join(STATIC, "easyadmin_apps.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert objects_export_core.MAX_EXPORT_OBJECTS == 2000
+    assert "var MAX_CHANGES = %d;" % objects_export_core.MAX_EXPORT_OBJECTS in source
+    assert "var MAX_EXPORT_OBJECTS = MAX_CHANGES;" in source
