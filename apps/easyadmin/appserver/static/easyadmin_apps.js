@@ -2979,24 +2979,25 @@ require([
     }
 
     // The files an export left out, for the message: compiled Python is only
-    // counted (an installed app has dozens), anything else is named.
-    function leftOutText(paths) {
+    // counted (an installed app has dozens), anything else is named. The server
+    // counts compiled files itself (``compiled``) and cuts a very long list at
+    // the response header's cap, saying how many it cut (``more``).
+    function leftOutText(paths, compiled, more) {
         var named = [];
-        var compiled = 0;
+        compiled = compiled || 0;
         $.each(paths, function (i, path) {
             if (/(^|\/)__pycache__\//.test(path) || /\.py[co]$/.test(path)) { compiled += 1; } else { named.push(path); }
         });
         if (compiled) { named.push(plural(compiled, 'compiled Python file')); }
+        // A list cut to nothing still says how many files it held.
+        if (more) { named.push(named.length ? 'and ' + more + ' more' : plural(more, 'file')); }
         return named.join(', ');
     }
 
-    // Hands the package to the browser as a download: the endpoint returns it
-    // as base64 inside JSON, as a persistent handler's payload is a string.
-    function saveBase64(filename, data, mime) {
-        var binary = window.atob(data);
-        var bytes = new Uint8Array(binary.length);
-        for (var i = 0; i < binary.length; i += 1) { bytes[i] = binary.charCodeAt(i); }
-        var url = window.URL.createObjectURL(new window.Blob([bytes], { type: mime || 'application/gzip' }));
+    // Hands the file to the browser as a download, as it was received: the
+    // endpoint sends the archive itself with Content-Disposition: attachment.
+    function saveFile(filename, blob) {
+        var url = window.URL.createObjectURL(blob);
         var link = document.createElement('a');
         link.href = url;
         link.download = filename;
@@ -3006,37 +3007,77 @@ require([
         window.setTimeout(function () { window.URL.revokeObjectURL(url); }, 10000);
     }
 
+    // Asks the endpoint for an export. Resolves with {summary, blob}: the summary
+    // the server put in the X-EasyAdmin-Export header, and the file. Rejects with
+    // what errorText reads (status, responseJSON), or {unreadable: true} when the
+    // file came but its summary did not. fetch is used rather than $.ajax, which
+    // cannot hand back a Blob.
+    function fetchExport(url, method, body) {
+        var headers = { 'X-Requested-With': 'XMLHttpRequest' };
+        if (method === 'POST') {
+            headers['X-Splunk-Form-Key'] = splunkUtil.getFormKey();
+            headers['Content-Type'] = 'application/json';
+        }
+        var init = { method: method, credentials: 'same-origin', cache: 'no-store', headers: headers };
+        if (body !== undefined) { init.body = body; }
+        return window.fetch(url, init).then(function (response) {
+            if (!response.ok) {
+                // The error bodies are JSON, as splunkd's own are.
+                return response.json().then(function (json) { return json; }, function () { return undefined; })
+                    .then(function (json) { throw { status: response.status, responseJSON: json }; });
+            }
+            var summary;
+            try {
+                summary = JSON.parse(response.headers.get('X-EasyAdmin-Export'));
+            } catch (e) {
+                summary = null;
+            }
+            return response.blob().then(function (blob) {
+                if (!summary || typeof summary.filename !== 'string') { throw { unreadable: true }; }
+                return { summary: summary, blob: blob };
+            }, function () { throw { status: 0 }; });
+        }, function () { throw { status: 0 }; });
+    }
+
+    function moreText(count) {
+        return count ? ['and ' + count + ' more'] : [];
+    }
+
     function downloadExport(panel) {
         panel.working = true;
         panel.status = null;
         renderPanel();
-        $.ajax({ url: ENDPOINT, type: 'GET', dataType: 'json', cache: false,
-            data: { output_mode: 'json', export: panel.app, merge: panel.merge ? '1' : '0',
-                contents: panel.contents, format: panel.format } })
-            .done(function (body) {
-                try {
-                    saveBase64(body.filename, body.data);
-                } catch (e) {
-                    panel.status = { ok: false, text: 'The package arrived but the browser could not save it.' };
-                    return;
-                }
-                var text = 'Downloaded ' + body.filename + ' (' + plural(body.files, 'file') + ', ' +
-                    formatBytes(body.bytes) + ').';
-                if (body.contents === 'config') {
-                    text += ' Configuration only: the default, local, metadata and lookups folders.';
-                }
-                var left = leftOutText(body.excluded || []);
-                if (left) { text += ' Left out: ' + left + '.'; }
-                panel.status = { ok: true, text: text };
-            })
-            .fail(function (xhr) { panel.status = { ok: false, text: errorText(xhr) }; })
-            .always(function () {
-                panel.working = false;
-                if (state.panel === panel) {
-                    renderPanel();
-                    focusFid('export-download');
-                }
-            });
+        var url = ENDPOINT + '?output_mode=json&export=' + encodeURIComponent(panel.app) +
+            '&merge=' + (panel.merge ? '1' : '0') + '&contents=' + encodeURIComponent(panel.contents) +
+            '&format=' + encodeURIComponent(panel.format);
+        fetchExport(url, 'GET').then(function (result) {
+            var body = result.summary;
+            try {
+                saveFile(body.filename, result.blob);
+            } catch (e) {
+                panel.status = { ok: false, text: 'The package arrived but the browser could not save it.' };
+                return;
+            }
+            var text = 'Downloaded ' + body.filename + ' (' + plural(body.files, 'file') + ', ' +
+                formatBytes(body.bytes) + ').';
+            if (body.contents === 'config') {
+                text += ' Configuration only: the default, local, metadata and lookups folders.';
+            }
+            var left = leftOutText(body.excluded || [], body.excluded_compiled, body.excluded_more);
+            if (left) { text += ' Left out: ' + left + '.'; }
+            panel.status = { ok: true, text: text };
+        }, function (failure) {
+            panel.status = { ok: false, text: failure && failure.unreadable ?
+                'The package arrived but the browser could not save it.' : errorText(failure) };
+        }).then(finish, finish);
+
+        function finish() {
+            panel.working = false;
+            if (state.panel === panel) {
+                renderPanel();
+                focusFid('export-download');
+            }
+        }
     }
 
     // One group of radio buttons of the export form: [value, fid suffix, label] options.
@@ -3155,38 +3196,41 @@ require([
         panel.working = true;
         panel.status = null;
         renderPanel();
-        $.ajax({
-            url: ENDPOINT + '?output_mode=json',
-            type: 'POST',
-            contentType: 'application/json',
-            data: body,
-            dataType: 'json',
-            headers: {
-                'X-Splunk-Form-Key': splunkUtil.getFormKey(),
-                'X-Requested-With': 'XMLHttpRequest'
-            }
-        }).done(function (body) {
+        fetchExport(ENDPOINT + '?output_mode=json', 'POST', body).then(function (result) {
+            var body = result.summary;
             try {
-                saveBase64(body.filename, body.data, 'application/zip');
+                saveFile(body.filename, result.blob);
             } catch (e) {
                 panel.status = { ok: false, text: 'The files arrived but the browser could not save them.' };
                 return;
             }
             panel.status = { ok: true, text: 'Downloaded ' + body.filename + ' (' + plural(body.objects, 'object') +
                 ', ' + plural(body.files, 'file') + ', ' + formatBytes(body.bytes) + ').' };
-            if (body.from_default && body.from_default.length) {
-                panel.warning = 'No local settings were found for ' + plural(body.from_default.length, 'object') +
-                    ', so their default settings were exported: ' +
-                    $.map(body.from_default, objectText).join(', ') + '.';
+            // A very long list reaches the page cut (the summary is a response header): say how many are not shown.
+            // A list can even be cut to nothing (one entry longer than the cap): the count still warns.
+            var fromDefault = body.from_default || [];
+            var fromDefaultCount = fromDefault.length + (body.from_default_more || 0);
+            if (fromDefaultCount) {
+                panel.warning = 'No local settings were found for ' + plural(fromDefaultCount, 'object') +
+                    ', so their default settings were exported' + (fromDefault.length ? ': ' +
+                    $.map(fromDefault, objectText).concat(moreText(body.from_default_more)).join(', ') : '') + '.';
             }
-            if (body.not_exported && body.not_exported.length) {
-                panel.errors = $.map(body.not_exported, function (item) {
+            var notExported = body.not_exported || [];
+            if (notExported.length) {
+                panel.errors = $.map(notExported, function (item) {
                     return objectText(item) + ' was not exported: ' + item.reason;
                 });
+                if (body.not_exported_more) { panel.errors.push(moreText(body.not_exported_more)[0]); }
+            } else if (body.not_exported_more) {
+                panel.errors = [plural(body.not_exported_more, 'object') +
+                    (body.not_exported_more === 1 ? ' was' : ' were') + ' not exported; the list is too long to show here.'];
             }
-        }).fail(function (xhr) {
-            panel.status = { ok: false, text: errorText(xhr) };
-        }).always(function () {
+        }, function (failure) {
+            panel.status = { ok: false, text: failure && failure.unreadable ?
+                'The files arrived but the browser could not save them.' : errorText(failure) };
+        }).then(finish, finish);
+
+        function finish() {
             panel.working = false;
             if (state.panel === panel) {
                 renderPanel();
@@ -3196,7 +3240,7 @@ require([
                 state.message = { kind: 'info', lines: [panel.warning].concat(panel.errors || []).filter(Boolean) };
                 render();
             }
-        });
+        }
     }
 
     // One group of radio buttons: [value, fid suffix, label] options, kept in panel[key].

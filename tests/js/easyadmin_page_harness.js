@@ -12,14 +12,14 @@
  *
  * Usage: node easyadmin_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
- *            model (the endpoint's GET answer), endpoint (its URL path), endpoint_status (200 or
+ *            model (the endpoint's GET answer), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector} or {check:
  *            selector}, each acting on the first match and followed by a drain; a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
- *   result:  errors, requests (method, url and the body a POST sent), reloads, root_text,
+ *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
  *            root_classes, roles. It goes to a file, not
  *            stdout, because page code may log.
  *
@@ -45,6 +45,7 @@ var resultPath = process.argv[3];
 
 var errors = [];
 var requests = [];
+var downloads = [];
 var reloads = [];
 
 function note(err) {
@@ -234,6 +235,8 @@ class Element {
         this.clientWidth = 0;
         this.clientHeight = 0;
     }
+    // A native click is only used to start a download: note the file name the page asked for.
+    click() { downloads.push({ filename: this.download, href: String(this.href) }); }
     get children() { return this.childNodes.filter(function (n) { return n.nodeType === 1; }); }
     get firstChild() { return this.childNodes[0] || null; }
     get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
@@ -665,6 +668,27 @@ function ajax(options) {
     return deferred;
 }
 
+// The two exports use fetch (a Blob cannot come out of $.ajax). Like ajax, it records the request and
+// refuses by default (HTTP 500); config.fetch is {status, headers, json, body}: the answer to give.
+function fetchStub(url, init) {
+    init = init || {};
+    var method = String(init.method || 'GET').toUpperCase();
+    requests.push({ method: method, url: String(url), data: typeof init.body === 'string' ? init.body : null,
+        headers: init.headers || {} });
+    var answer = config.fetch || { status: 500 };
+    if (answer.network_error) { return Promise.reject(new TypeError('Failed to fetch')); }
+    var headers = answer.headers || {};
+    return Promise.resolve({
+        ok: answer.status >= 200 && answer.status < 300,
+        status: answer.status,
+        headers: { get: function (name) { return Object.prototype.hasOwnProperty.call(headers, name) ? headers[name] : null; } },
+        json: function () {
+            return answer.json === undefined ? Promise.reject(new SyntaxError('no JSON')) : Promise.resolve(answer.json);
+        },
+        blob: function () { return Promise.resolve(new Blob([Buffer.from(answer.body || '', 'binary')])); }
+    });
+}
+
 function $(arg) {
     if (typeof arg === 'function') { later(arg, 0); return undefined; }
     if (arg instanceof JQ) { return arg; }
@@ -799,8 +823,7 @@ var windowObject = {
     // draws at load depends on one.
     setInterval: function () { seq += 1; return seq; },
     clearInterval: function (id) { cancelled.add(id); },
-    atob: function (text) { return Buffer.from(String(text), 'base64').toString('binary'); },
-    btoa: function (text) { return Buffer.from(String(text), 'binary').toString('base64'); },
+    fetch: fetchStub,
     URL: URL,
     Blob: Blob,
     TextEncoder: TextEncoder,
@@ -834,6 +857,7 @@ function writeResult() {
     fs.writeFileSync(resultPath, JSON.stringify({
         errors: errors,
         requests: requests,
+        downloads: downloads,
         reloads: reloads,
         root_text: root.textContent,
         root_classes: root.classList.names(),

@@ -738,6 +738,64 @@ def extract_changes(body):
         raise EasyAdminError("Request body is not valid JSON.")
 
 
+# A download is sent as the file itself (see file_response). Names are made by
+# the server, so this is a bug check: nothing in it can end a header line. It
+# admits every name the exports make: a 100-character app name, "-", a version
+# of up to 64 of [0-9A-Za-z._+-] (export_core.VERSION_RE) and ".spl".
+FILENAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+\-]{0,179}\Z")
+
+# The summary rides in one response header. 8 KB is the header buffer many
+# proxies start from, so a longer list is cut and counted ("and N more").
+MAX_SUMMARY_HEADER = 8192
+SUMMARY_LISTS = ("excluded", "from_default", "not_exported")
+
+
+class FileResult(object):
+    """A file to download plus the summary the page shows about it."""
+
+    def __init__(self, filename, data, content_type, summary):
+        self.filename = filename
+        self.data = data
+        self.content_type = content_type
+        self.summary = summary
+
+
+def _summary_header(summary):
+    """The summary as ASCII JSON of at most MAX_SUMMARY_HEADER bytes (lists cut from the end)."""
+    def encode(value):
+        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+    sent = dict(summary)
+    cut = {}
+    text = encode(sent)
+    while len(text) > MAX_SUMMARY_HEADER:
+        # Halve the longest list until it fits; a count says how many went.
+        name = max((n for n in SUMMARY_LISTS if sent.get(n)), key=lambda n: len(encode(sent[n])), default=None)
+        if name is None:
+            raise EasyAdminError("The export summary is too long to send.", status=500)
+        keep = len(sent[name]) // 2
+        cut[name] = cut.get(name, 0) + len(sent[name]) - keep
+        sent[name] = sent[name][:keep]
+        sent[name + "_more"] = cut[name]
+        text = encode(sent)
+    return text
+
+
+def file_response(result):
+    """(headers, body bytes) that make splunkd send ``result`` as an attachment."""
+    if not FILENAME_RE.match(result.filename or ""):
+        logger.error("Refused a download name that is not a plain file name")
+        raise EasyAdminError("Easy Admin could not name the download.", status=500)
+    return ({
+        "Content-Type": result.content_type,
+        "Content-Disposition": 'attachment; filename="%s"' % result.filename,
+        # The files can hold keys and passwords: nothing may keep a copy.
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "X-EasyAdmin-Export": _summary_header(result.summary),
+    }, result.data)
+
+
 def error_payload(message):
     # Same shape as splunkd's own errors, so clients need one parser.
     return {"messages": [{"type": "ERROR", "text": message}]}

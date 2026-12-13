@@ -1619,7 +1619,10 @@ def looks_like_export(body):
 
 
 def handle_request(method, body, query, gateway, user="unknown"):
-    """Route one REST call. Returns ``(http_status, json_serialisable_payload)``.
+    """Route one REST call. Returns ``(http_status, payload)``.
+
+    The payload is JSON-serialisable, except for the two exports, which return a
+    core.FileResult: the REST wrapper sends that as the file itself.
 
     GET without parameters returns the whole model; GET with type, ns, app
     and name returns one object's settings for the details panel. POST

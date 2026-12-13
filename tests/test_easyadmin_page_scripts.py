@@ -552,3 +552,90 @@ def test_the_object_export_panel_follows_the_selection(node, tmp_path):
     assert "Export 2002 selected objects" in page["root_text"], page["root_text"]
     assert export_alerts(page) == [LIMIT_TEXT % 2002], export_alerts(page)
     assert export_posts(page) == []
+
+
+# ---------------------------------------------------------------- the exports arrive as files (item 174)
+
+APP_EXPORT_STEPS = [{"click": 'button.ea-export'}, {"click": 'button[data-fid="export-download"]'}]
+OBJECT_EXPORT_SUMMARY = {"filename": "search-knowledge-objects.zip", "bytes": 2048, "files": 1, "objects": 1,
+                         "from_default": [], "not_exported": []}
+
+
+def export_fetch(summary, status=200, **extra):
+    answer = {"status": status, "headers": {"X-EasyAdmin-Export": json.dumps(summary)}, "body": "PK\x03\x04\xff"}
+    answer.update(extra)
+    return answer
+
+
+def test_the_app_export_is_fetched_and_saved_as_the_file_received(node, tmp_path):
+    summary = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+               "format": "spl", "excluded": ["local/passwords.conf"], "excluded_compiled": 3}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    gets = [r for r in page["requests"] if r["method"] == "GET" and "export=" in r["url"]]
+    assert len(gets) == 1 and "merge=1" in gets[0]["url"] and "format=spl" in gets[0]["url"], page["requests"]
+    assert [d["filename"] for d in page["downloads"]] == ["myapp-1.0.spl"]
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: local/passwords.conf, "
+                      "3 compiled Python files."], status
+
+
+def test_a_cut_list_of_left_out_files_says_how_many_more(node, tmp_path):
+    summary = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+               "format": "spl", "excluded": ["a"], "excluded_more": 120}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(summary))
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: a, and 120 more."], status
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ({"status": 403, "json": {"messages": [{"type": "ERROR", "text": "Exporting an app needs the admin_all_objects capability."}]}},
+     "Exporting an app needs the admin_all_objects capability."),
+    ({"status": 502}, "Request failed with HTTP 502. Reload to try again; if it keeps failing, see easyadmin.log on the search head."),
+    ({"status": 200, "network_error": True}, "Could not reach Splunk."),
+    ({"status": 200, "headers": {}, "body": "x"}, "The package arrived but the browser could not save it."),
+])
+def test_an_app_export_that_fails_says_why_and_saves_nothing(node, tmp_path, answer, expected):
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=answer)
+    assert page["errors"] == [], failures(page)
+    assert page["downloads"] == []
+    assert export_alerts(page) == [expected], export_alerts(page)
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_is_posted_with_the_form_key_and_saved_as_received(node, tmp_path):
+    summary = dict(OBJECT_EXPORT_SUMMARY, from_default=[{"type": "macro", "name": "m1", "app": "search"}],
+                   from_default_more=2, not_exported=[{"type": "macro", "name": "m2", "app": "search", "reason": "Gone."}])
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    posts = export_posts(page)
+    assert len(posts) == 1 and posts[0]["headers"]["X-Splunk-Form-Key"] == "form-key"
+    assert [d["filename"] for d in page["downloads"]] == ["search-knowledge-objects.zip"]
+    assert "Downloaded search-knowledge-objects.zip (1 object, 1 file, 2 KB)." in page["root_text"]
+    assert "No local settings were found for 3 objects" in page["root_text"] and "and 2 more" in page["root_text"]
+    assert "was not exported: Gone." in page["root_text"]
+
+
+def test_a_summary_cut_to_nothing_still_says_what_was_left_out(node, tmp_path):
+    # Review of item 174: the server can cut a list to empty (one entry longer than the header cap); the page
+    # must still warn rather than report a clean export.
+    summary = dict(OBJECT_EXPORT_SUMMARY, from_default=[], from_default_more=2, not_exported=[], not_exported_more=1)
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "No local settings were found for 2 objects, so their default settings were exported." in text, text
+    assert "1 object was not exported; the list is too long to show here." in text, text
+    app = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+           "format": "spl", "excluded": [], "excluded_more": 3}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(app))
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: 3 files."], status
+
+
+def test_an_object_export_that_fails_says_why_and_saves_nothing(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS,
+                    fetch={"status": 413, "json": {"messages": [{"type": "ERROR", "text": "Too much."}]}})
+    assert page["errors"] == [], failures(page)
+    assert page["downloads"] == [] and export_alerts(page) == ["Too much."]
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch={"status": 200, "network_error": True})
+    assert export_alerts(page) == ["Could not reach Splunk."]

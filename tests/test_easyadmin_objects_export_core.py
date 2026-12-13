@@ -4,7 +4,6 @@ splunkd and the file reader are replaced by FakeGateway, which lists the
 objects it is given and returns the file layers set per (conf, app, user).
 """
 
-import base64
 import io
 import json
 import re
@@ -78,8 +77,10 @@ def refs(*objects):
 def run(gateway, objects, mode="local", files="bundle", permissions=False, user="admin"):
     document = {"export_objects": refs(*objects), "mode": mode, "files": files, "permissions": permissions}
     result = oexp.export_objects(gateway, document, user)
-    archive = zipfile.ZipFile(io.BytesIO(base64.b64decode(result["data"])))
-    return result, {name: archive.read(name) for name in archive.namelist()}
+    assert isinstance(result, core.FileResult) and result.content_type == "application/zip"
+    assert "data" not in result.summary and result.filename == result.summary["filename"]
+    archive = zipfile.ZipFile(io.BytesIO(result.data))
+    return result.summary, {name: archive.read(name) for name in archive.namelist()}
 
 
 def conf_of(files, path):
@@ -93,8 +94,8 @@ def test_post_with_export_objects_returns_a_zip_not_an_apply():
     gateway = FakeGateway(objects, confs={("macros", "search", None): {"local": "[m1]\ndefinition = x\n"}})
     body = json.dumps({"export_objects": refs(*objects), "mode": "local", "files": "bundle", "permissions": False})
     status, payload = apps.handle_request("POST", body, {}, gateway, "admin")
-    assert status == 200 and payload["filename"] == "search-knowledge-objects.zip"
-    names = zipfile.ZipFile(io.BytesIO(base64.b64decode(payload["data"]))).namelist()
+    assert status == 200 and payload.filename == "search-knowledge-objects.zip"
+    names = zipfile.ZipFile(io.BytesIO(payload.data)).namelist()
     assert names == ["search/local/macros.conf"]
 
 
@@ -206,6 +207,20 @@ def test_one_file_per_object_names_never_clash():
     _result, files = run(gateway, [macro(n) for n in names], files="each")
     assert len(files) == 4 and len({n.lower() for n in files}) == 4
     assert all(n.startswith("search/local/macros_") and n.endswith(".conf") for n in files)
+
+
+@pytest.mark.parametrize("app,expected", [
+    ("search", "search-knowledge-objects.zip"),
+    ("my app", "knowledge-objects.zip"),
+    ("-x", "knowledge-objects.zip"),
+    ("a" * 200, "knowledge-objects.zip"),
+])
+def test_the_download_name_is_always_one_the_file_response_accepts(app, expected):
+    # Review of item 174: the app name comes from splunkd's listing, not from a check of ours, so a name
+    # the Content-Disposition check would refuse falls back to the plain name instead of failing the export.
+    name = oexp._filename([("macro", "nobody", app, "m")])
+    assert name == expected
+    core.file_response(core.FileResult(name, b"PK", "application/zip", {"filename": name}))
 
 
 def test_a_long_or_odd_name_is_made_safe_in_the_file_name():
@@ -422,8 +437,8 @@ def test_the_zip_is_repeatable_sorted_and_named_by_app():
     gateway = FakeGateway(objs, confs={("macros", "search", None): {"local": "[a]\ndefinition = 1\n"},
                                        ("macros", "other", None): {"local": "[b]\ndefinition = 2\n"}})
     first, files = run(gateway, objs)
-    second, _ = run(gateway, list(reversed(objs)))
-    assert first["data"] == second["data"] and first["filename"] == "knowledge-objects.zip"
+    second, second_files = run(gateway, list(reversed(objs)))
+    assert files == second_files and first["filename"] == "knowledge-objects.zip"
     assert list(files) == sorted(files) and all(".." not in n.split("/") and not n.startswith("/") for n in files)
     assert first["files"] == 2 and first["objects"] == 2 and first["mode"] == "local"
 

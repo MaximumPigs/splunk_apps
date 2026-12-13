@@ -700,3 +700,54 @@ def test_handle_request_maps_errors_to_status_and_splunk_style_messages():
     status, payload = core.handle_request("GET", None, Forbidden())
     assert status == 403
     assert payload["messages"][0]["text"] == "insufficient permission"
+
+
+# ------------------------------------------------------------ file responses
+# A download is sent as the file itself, not as base64 inside JSON (item 174).
+
+def _result(**kw):
+    values = {"filename": "demo-1.0.spl", "data": b"\x1f\x8b\x00\xff", "content_type": "application/gzip",
+              "summary": {"filename": "demo-1.0.spl", "bytes": 4, "excluded": []}}
+    values.update(kw)
+    return core.FileResult(values["filename"], values["data"], values["content_type"], values["summary"])
+
+
+def test_file_response_sends_the_bytes_with_download_headers():
+    headers, body = core.file_response(_result())
+    assert body == b"\x1f\x8b\x00\xff"
+    assert headers["Content-Type"] == "application/gzip"
+    assert headers["Content-Disposition"] == 'attachment; filename="demo-1.0.spl"'
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert json.loads(headers["X-EasyAdmin-Export"])["filename"] == "demo-1.0.spl"
+
+
+@pytest.mark.parametrize("name", ['a\r\nX: y', 'a"b', "", "../x", "a b", "a;b", ".hidden", "x" * 200])
+def test_file_response_refuses_a_filename_that_could_alter_a_header(name):
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.file_response(_result(filename=name))
+    assert caught.value.status == 500
+
+
+def test_the_summary_header_is_ascii_json():
+    headers, _ = core.file_response(_result(summary={"filename": "a.spl", "not_exported": [{"name": u"café ☃"}]}))
+    headers["X-EasyAdmin-Export"].encode("ascii")
+    assert json.loads(headers["X-EasyAdmin-Export"])["not_exported"][0]["name"] == u"café ☃"
+
+
+def test_a_long_summary_list_is_cut_to_the_header_cap_and_counted():
+    summary = {"filename": "a.spl", "excluded": ["local/file-%05d.conf" % n for n in range(2000)],
+               "from_default": [{"name": "n%d" % n} for n in range(10)]}
+    headers, _ = core.file_response(_result(summary=summary))
+    text = headers["X-EasyAdmin-Export"]
+    assert len(text.encode("ascii")) <= core.MAX_SUMMARY_HEADER
+    sent = json.loads(text)
+    assert sent["excluded_more"] + len(sent["excluded"]) == 2000
+    assert sent["excluded_more"] > 0 and sent["excluded"][0] == "local/file-00000.conf"
+    assert "from_default_more" not in sent and len(sent["from_default"]) == 10
+    assert len(summary["excluded"]) == 2000   # the caller's summary is not changed
+
+
+def test_a_short_summary_is_sent_whole():
+    sent = json.loads(core.file_response(_result(summary={"filename": "a.spl", "excluded": ["x"]}))[0]["X-EasyAdmin-Export"])
+    assert sent == {"filename": "a.spl", "excluded": ["x"]}

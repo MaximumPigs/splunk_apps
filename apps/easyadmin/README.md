@@ -579,6 +579,14 @@ version is the one in the app's `app.conf` (`[launcher] version`, else
 `[id] version`), local settings included; an app that sets neither, such as
 `launcher` on Splunk 10.6.1, is saved as `<app>.spl`.
 
+The download is the archive itself, sent by the endpoint with
+`Content-Disposition: attachment`, a `Content-Type` of `application/gzip` and
+`Cache-Control: no-store`, and the page saves it as it arrives. Nothing is
+decoded in the page, so a browser or proxy that inspects downloads sees an
+ordinary archive. The export of selected objects below is sent the same way,
+as a `.zip`. A refusal (HTTP 403, 404, 413 and so on) is still a JSON message,
+shown in the panel.
+
 **Format** is `.spl` (the first choice) or `.tgz`. A `.spl` is already a
 gzipped tar, so the `.tgz` is the same package byte for byte, with only the
 extension changed (`<app>-<version>.tgz`, or `<app>.tgz`). The name does not

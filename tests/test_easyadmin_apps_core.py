@@ -1069,7 +1069,7 @@ def test_a_get_with_export_returns_the_package_and_not_the_model():
 
     gateway = ExportGateway(capabilities=("admin_all_objects",))
     status, body = apps.handle_request("GET", None, {"export": "myapp", "merge": "0"}, gateway, user="alice")
-    assert status == 200 and body["filename"] == "myapp-2.0.spl" and "apps" not in body
+    assert status == 200 and body.filename == "myapp-2.0.spl" and body.summary["filename"] == "myapp-2.0.spl"
     assert ("read_app_files", "myapp") in gateway.calls
 
 
@@ -1083,7 +1083,7 @@ def test_a_get_with_contents_and_format_names_the_package_tgz():
     gateway = ExportGateway(capabilities=("admin_all_objects",))
     query = {"export": "myapp", "contents": "config", "format": "tgz"}
     status, body = apps.handle_request("GET", None, query, gateway, user="alice")
-    assert status == 200 and body["filename"] == "myapp-2.0.tgz" and body["contents"] == "config"
+    assert status == 200 and body.filename == "myapp-2.0.tgz" and body.summary["contents"] == "config"
     assert ("read_app_files", "myapp", ("default", "local", "metadata", "lookups")) in gateway.calls
 
 

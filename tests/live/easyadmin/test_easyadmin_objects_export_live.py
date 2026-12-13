@@ -7,7 +7,6 @@ deleted. The shipped view ``easyadmin:app_management`` (default folder only,
 nothing local) stands in for "an object with no local settings".
 """
 
-import base64
 import io
 import time
 import urllib.parse
@@ -16,6 +15,7 @@ import zipfile
 import pytest
 
 import easyadmin_conf_core as conf_core
+import easyadmin_live_support as support
 from splk.rest import SplunkError
 
 ENDPOINT = "/services/easyadmin/apps"
@@ -34,10 +34,11 @@ def ref(client, type_id, name, app=APP):
 
 
 def export(client, refs, mode="local", files="bundle", permissions=False):
-    body = client.request("POST", ENDPOINT, json_body={
+    # The zip is the response itself (item 174): support checks its download headers.
+    body = support.export_file(client, "POST", ENDPOINT, json_body={
         "export_objects": refs, "mode": mode, "files": files, "permissions": permissions})
-    archive = zipfile.ZipFile(io.BytesIO(base64.b64decode(body["data"])))
-    assert body["bytes"] == len(base64.b64decode(body["data"]))
+    archive = zipfile.ZipFile(io.BytesIO(body.data))
+    assert archive.testzip() is None
     return body, {name: archive.read(name) for name in archive.namelist()}
 
 

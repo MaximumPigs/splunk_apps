@@ -166,3 +166,55 @@ def wait_for_access_rows(search, user, uri, timeout=90):
         if rows or time.time() >= deadline:
             return rows
         time.sleep(3)
+
+
+def request_file(client, method, path, params=None, json_body=None, timeout=300):
+    """One request whose answer is a file: ``(status, headers, body bytes)``.
+
+    SplunkClient.request decodes JSON only, and an export is the archive itself
+    (item 174), so this makes the same request with the client's own opener and
+    credentials and returns the bytes untouched. ``headers`` is a dict keyed by
+    lower-case name. An error status comes back as a value, not an exception.
+    """
+    import urllib.error
+    import urllib.request
+    query = dict(params or {})
+    query.setdefault("output_mode", "json")
+    url = "%s%s?%s" % (client.target.base_url, path, urllib.parse.urlencode(query, doseq=True))
+    data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", client._authorization())
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with client._opener.open(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+
+class ExportedFile(dict):
+    """The summary of an export (the X-EasyAdmin-Export header) with the archive as ``data``."""
+
+    data = b""
+
+
+def export_file(client, method, path, params=None, json_body=None, timeout=300):
+    """An ExportedFile for an export that succeeded, with its download headers checked.
+
+    The archive arrives as the file itself: attachment, not cached, not sniffed, and the same
+    size as the summary says. A refusal raises SplunkError, as SplunkClient.request does (the
+    error bodies are still JSON).
+    """
+    status, headers, body = request_file(client, method, path, params, json_body, timeout)
+    if status != 200:
+        raise SplunkError("%s %s failed: HTTP %s %s" % (method, path, status, body[:300]), status=status,
+                          body=body.decode("utf-8", "replace"))
+    result = ExportedFile(json.loads(headers["x-easyadmin-export"]))
+    result.data = body
+    assert headers["content-disposition"] == 'attachment; filename="%s"' % result["filename"], headers
+    # splunkd adds ", private" to the handler's no-store (observed on 10.6.1).
+    assert "no-store" in headers["cache-control"].split(", ") and headers["x-content-type-options"] == "nosniff"
+    assert headers["content-type"].split(";")[0] in ("application/gzip", "application/zip")
+    assert result["bytes"] == len(body)
+    return result

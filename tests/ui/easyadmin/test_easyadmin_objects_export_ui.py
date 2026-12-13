@@ -65,8 +65,13 @@ def test_download_is_a_zip_of_the_view_and_the_default_fallback_is_a_warning(ope
     page = _open(open_view)
     _select(page)
     panel = _open_panel(page)
+    # Item 174: the endpoint sends the zip itself as an attachment (no base64 decoded in the page).
+    answers = []
+    page.on("response", lambda r: answers.append(r) if r.request.method == "POST" and "/easyadmin/apps" in r.url else None)
     name, names = _download(page, panel)
     assert name == "easyadmin-knowledge-objects.zip"
+    assert len(answers) == 1, [a.url for a in answers]
+    assert answers[0].headers["content-disposition"] == 'attachment; filename="%s"' % name
     assert names == [PATH]
     status = panel.locator('[data-fid="objexport-status"]')
     status.wait_for()

@@ -5,7 +5,6 @@ ImportError. Files are passed in as (relative path, bytes, mode) entries, as
 the rest script's folder reader returns them.
 """
 
-import base64
 import io
 import json
 import tarfile
@@ -224,6 +223,18 @@ def test_an_unsafe_version_gives_the_plain_name(version):
     assert export.package_name("demo", files) == "demo.spl"
 
 
+@pytest.mark.parametrize("version", ["1.0.0+build.5", "9" * 64])
+def test_every_name_package_name_gives_can_be_sent_as_the_download(version):
+    # Review of item 174: VERSION_RE allows "+" and 64 characters with a 100-character app name; the
+    # download's Content-Disposition check refused them, so a valid app could not be exported.
+    app = "a" * 100
+    files = {"default/app.conf": ("[launcher]\nversion = %s\n" % version).encode()}
+    name = export.package_name(app, files, "tgz")
+    assert name == "%s-%s.tgz" % (app, version)
+    headers, _body = core.file_response(core.FileResult(name, b"x", "application/gzip", {"filename": name}))
+    assert headers["Content-Disposition"] == 'attachment; filename="%s"' % name
+
+
 def test_the_package_is_named_for_the_version_in_both_modes():
     for merge in (True, False):
         name, _gz, _info = export.build_package("demo", entries(), merge=merge)
@@ -305,15 +316,28 @@ def test_an_app_that_is_not_listed_is_a_404():
     assert caught.value.status == 404
 
 
-def test_the_payload_is_a_base64_gzip_tar_with_a_summary():
+def test_the_result_is_a_gzip_tar_file_with_a_summary():
     gateway = Gateway()
-    payload = export.export_app(gateway, {"export": "demo", "merge": "1"}, "alice")
+    result = export.export_app(gateway, {"export": "demo", "merge": "1"}, "alice")
+    assert isinstance(result, core.FileResult) and result.content_type == "application/gzip"
+    payload = result.summary
+    assert "data" not in payload and result.filename == payload["filename"]
     assert payload["filename"] == "demo-1.0.0.spl" and payload["merged"] is True
-    raw = base64.b64decode(payload["data"])
+    raw = result.data
     assert payload["bytes"] == len(raw) and payload["files"] == len(members(raw))
     assert "demo/default/macros.conf" in members(raw)
     assert payload["excluded"] == []
     json.dumps(payload)
+
+
+def test_compiled_python_is_counted_not_listed_in_the_summary():
+    class Compiled(Gateway):
+        def read_app_files(self, app, folders=None):
+            return super(Compiled, self).read_app_files(app, folders) + [
+                ("bin/__pycache__/x.cpython-39.pyc", b"\0", 0o644), ("bin/y.pyc", b"\0", 0o644),
+                ("local/passwords.conf", b"[x]\n", 0o644)]
+    summary = export.export_app(Compiled(), {"export": "demo"}, "alice").summary
+    assert summary["excluded_compiled"] == 2 and summary["excluded"] == ["local/passwords.conf"]
 
 
 def test_the_audit_line_names_the_user_and_the_app_but_no_file_content(caplog):
@@ -410,11 +434,12 @@ def test_export_reads_everything_by_default_and_only_the_config_folders_when_ask
 
 def test_the_payload_and_audit_line_carry_contents_and_format(caplog):
     caplog.set_level("INFO", logger="easyadmin")
-    payload = export.export_app(Gateway(), {"export": "demo", "contents": "config", "format": "tgz"}, "alice")
+    result = export.export_app(Gateway(), {"export": "demo", "contents": "config", "format": "tgz"}, "alice")
+    payload = result.summary
     assert payload["contents"] == "config" and payload["format"] == "tgz"
     assert payload["filename"] == "demo-1.0.0.tgz"
-    assert not [n for n in members(base64.b64decode(payload["data"])) if "/bin/" in n]
+    assert not [n for n in members(result.data) if "/bin/" in n]
     text = " ".join(r.getMessage() for r in caplog.records)
     assert "contents=config" in text and "format=tgz" in text
-    default = export.export_app(Gateway(), {"export": "demo"}, "alice")
+    default = export.export_app(Gateway(), {"export": "demo"}, "alice").summary
     assert default["contents"] == "all" and default["format"] == "spl"
