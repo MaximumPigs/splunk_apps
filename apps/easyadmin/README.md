@@ -528,6 +528,10 @@ open with your choices and your selection as they were, and says, for example,
 for a large request to be refused by the server. The message goes as soon as you
 change the selection, since the size it gives is then out of date.
 
+The server checks the same limit before it reads the request, so a client that
+skips the page gets the same message, and `easyadmin.log` records it as
+`action=export`.
+
 Nothing is created until **Apply**. The new app's own permissions are
 splunkd's defaults for a new app (everyone may read it; `admin` and `power`
 may write). It needs the `admin_all_objects` or `edit_local_apps` capability;
@@ -1140,7 +1144,9 @@ selected objects and changes nothing (see
 objects whose default settings were exported because nothing was local), `not_exported` (each
 with a `reason`) and `data`, the `.zip` as base64. It needs `admin_all_objects` (403 otherwise); a
 malformed selection or option, more than 2,000 objects, or nothing exportable is 400, and a
-selection over 64 MB is 413.
+selection over 64 MB is 413. A request body over 16 MB is 413 too, refused before it is read with
+"Nothing was exported. This export is 17.2 MB, and one export can send at most 16 MB. Export fewer
+objects at a time."
 
 `GET` returns `server_ms` (how long the app took to build the model, in
 milliseconds), `types`, `apps` (with `label`, `builtin` and `target`, whether

@@ -1195,6 +1195,74 @@ def test_the_apply_refusal_message_and_log_line_are_exact(caplog):
         "user=alice action=apply refused: request is 18035507 bytes, over the 16777216 byte limit"]
 
 
+EXPORT_REFUSAL = ("Nothing was exported. This export is 17.2 MB, and one export can send at most 16 MB. "
+                  "Export fewer objects at a time.")
+EXPORT_REFUSAL_LOG = "user=alice action=export refused: request is 18035507 bytes, over the 16777216 byte limit"
+
+
+def _padded_export(total_bytes, head='{"export_objects": [], "pad": "', tail='"}', as_bytes=False):
+    body = head + "x" * (total_bytes - len(head) - len(tail)) + tail
+    return body.encode("utf-8") if as_bytes else body
+
+
+def test_the_export_refusal_message_and_log_line_are_exact(caplog):
+    # The person was exporting, so the message must not tell them to Apply.
+    body = _padded_export(int(17.2 * 1024 * 1024))
+    assert apps.request_size(body) == 18035507
+    gateway = FakeGateway()
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        status, result = apps.handle_request("POST", body, {}, gateway, user="alice")
+    assert status == 413
+    assert result["messages"][0]["text"] == EXPORT_REFUSAL
+    assert [record.getMessage() for record in caplog.records] == [EXPORT_REFUSAL_LOG]
+    assert gateway.calls == [] and gateway.context_reads == []
+
+
+@pytest.mark.parametrize("head, as_bytes", [
+    ('{"mode": "local", "files": "bundle", "export_objects": [], "pad": "', False),
+    ('{"export_objects":[],"pad":"', False),
+    ('{"export_objects" :   [], "pad": "', False),
+    ('{"export_objects"\n:\n[], "pad": "', False),
+    ('{"export_objects": [], "pad": "', True),
+])
+def test_an_export_body_is_recognised_by_its_key_wherever_it_sits(head, as_bytes):
+    body = _padded_export(int(17.2 * 1024 * 1024), head=head, as_bytes=as_bytes)
+    assert apps.request_size(body) == 18035507
+    status, result = apps.handle_request("POST", body, {}, FakeGateway(), user="alice")
+    assert status == 413
+    assert result["messages"][0]["text"] == EXPORT_REFUSAL
+
+
+def test_text_that_only_mentions_export_objects_keeps_the_apply_wording():
+    # json.dumps escapes the quotes inside a string value, so the key pattern cannot match it.
+    body = json.dumps({"changes": [], "note": '"export_objects": 1', "pad": "x" * apps.MAX_REQUEST_BYTES})
+    status, result = apps.handle_request("POST", body, {}, FakeGateway(), user="alice")
+    assert status == 413
+    assert result["messages"][0]["text"].startswith("This Apply is ")
+    assert "export" not in result["messages"][0]["text"].lower()
+
+
+def test_an_export_body_at_the_cap_is_not_refused_for_size():
+    body = _padded_export(apps.MAX_REQUEST_BYTES)
+    status, result = apps.handle_request("POST", body, {}, FakeGateway(), user="alice")
+    assert status != 413
+
+
+def test_the_server_export_refusal_matches_the_page():
+    """easyadmin_apps.js says the same sentence before sending (exportRefusal); they must not drift."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "apps", "easyadmin", "appserver", "static", "easyadmin_apps.js")
+    with open(path, encoding="utf-8") as handle:
+        source = handle.read()
+    for piece in ("'Nothing was exported. This export is '", "', and one export can send at most '",
+                  "'. Export fewer objects at a time.'"):
+        assert piece in source
+    assert EXPORT_REFUSAL == ("Nothing was exported. This export is " + "17.2 MB"
+                              + ", and one export can send at most " + "16 MB"
+                              + ". Export fewer objects at a time.")
+
+
 def test_post_over_the_cap_is_refused_for_bytes_and_form_bodies_too():
     over = _padded_body(apps.MAX_REQUEST_BYTES + 1)
     assert apps.handle_request("POST", over.encode("utf-8"), {}, FakeGateway())[0] == 413

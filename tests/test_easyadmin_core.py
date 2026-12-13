@@ -442,6 +442,19 @@ def test_check_request_size_takes_the_action_word_as_written(caplog):
         ROLE_REFUSAL_LOG.replace("action=save", "action=apply")]
 
 
+def test_check_request_size_takes_a_lead_and_closing_advice(caplog):
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        with pytest.raises(core.EasyAdminError) as caught:
+            core.check_request_size(body, user="alice", action="export", lead="Nothing was exported. ",
+                                    advice="Export fewer objects at a time.")
+    assert str(caught.value) == ("Nothing was exported. This export is 17.2 MB, and one export can send at "
+                                 "most 16 MB. Export fewer objects at a time.")
+    assert caught.value.status == 413
+    assert [record.getMessage() for record in caplog.records] == [
+        ROLE_REFUSAL_LOG.replace("action=save", "action=export")]
+
+
 def test_query_dict_keeps_the_last_value_and_skips_malformed_pairs():
     pairs = [["a", "1"], ["a", "2"], ("b", "3"), ["bad"], ["x", "y", "z"], "xx", None]
     assert core.query_dict(pairs) == {"a": "2", "b": "3"}

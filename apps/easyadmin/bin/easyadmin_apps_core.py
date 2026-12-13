@@ -1603,6 +1603,21 @@ def extract_document(body):
         raise EasyAdminError("Request body is not valid JSON.")
 
 
+# A JSON key named export_objects. A string value that merely contains that text has its quotes
+# escaped (\"), so it does not match. Linear, literal-prefixed; ~3 ms over 17 MB.
+EXPORT_KEY_TEXT = re.compile(r'"export_objects"\s*:')
+EXPORT_KEY_BYTES = re.compile(br'"export_objects"\s*:')
+
+
+def looks_like_export(body):
+    """True when a raw POST body (text or bytes, never parsed) has an export_objects key."""
+    if isinstance(body, bytes):
+        return EXPORT_KEY_BYTES.search(body) is not None
+    if isinstance(body, str):
+        return EXPORT_KEY_TEXT.search(body) is not None
+    return False
+
+
 def handle_request(method, body, query, gateway, user="unknown"):
     """Route one REST call. Returns ``(http_status, json_serialisable_payload)``.
 
@@ -1623,7 +1638,15 @@ def handle_request(method, body, query, gateway, user="unknown"):
                 return 200, add_explicit(build_details(type_id, found), gateway, type_id, ns, app, name, found)
             return 200, read_model(gateway)
         if method == "POST":
-            check_request_size(body, user, action="Apply")
+            # The body is not parsed before this check, so the wording follows a cheap look at the
+            # raw text for the export key: the person must be told what they did ("Apply" to a
+            # person who exported sends them the wrong way). It only picks words, never whether the
+            # request is refused; an Apply with a setting named export_objects gets the export words.
+            if looks_like_export(body):
+                check_request_size(body, user, action="export", lead="Nothing was exported. ",
+                                   advice="Export fewer objects at a time.")
+            else:
+                check_request_size(body, user, action="Apply")
             document = extract_document(body)
             if "export_objects" in document:
                 # Imported here: that module imports this one for the types.

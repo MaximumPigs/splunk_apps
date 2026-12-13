@@ -640,23 +640,27 @@ def megabytes(count):
     return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
 
 
-def check_request_size(body, user="unknown", action="save"):
+def check_request_size(body, user="unknown", action="save", lead="", advice=None):
     """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413).
 
     ``action`` is the word the page's button uses ("save" on the role page,
     "Apply" on the app page); the message uses it as written, capitalised at
-    the start of a sentence, and the log line lower-cases it. Pass a literal,
-    never text from the request: it goes into the log line unescaped. Every endpoint
-    shares this one check so a fix cannot reach only one of them.
+    the start of a sentence, and the log line lower-cases it. ``lead`` is an
+    optional sentence put before the message ("Nothing was exported. ") and
+    ``advice`` replaces the closing "<Action> the changes in smaller batches."
+    for a request that sends no changes. Pass literals, never text from the
+    request: they go into the message and the log line unescaped. Every
+    endpoint shares this one check so a fix cannot reach only one of them.
     """
     size = request_size(body)
     if size > MAX_REQUEST_BYTES:
         logger.warning("user=%s action=%s refused: request is %d bytes, over the %d byte limit",
                        user, action.lower(), size, MAX_REQUEST_BYTES)
+        if advice is None:
+            advice = "%s the changes in smaller batches." % (action[:1].upper() + action[1:])
         raise EasyAdminError(
-            "This %s is %s, and one %s can send at most %s. %s the changes in smaller batches."
-            % (action, megabytes(size), action, megabytes(MAX_REQUEST_BYTES),
-               action[:1].upper() + action[1:]), status=413)
+            "%sThis %s is %s, and one %s can send at most %s. %s"
+            % (lead, action, megabytes(size), action, megabytes(MAX_REQUEST_BYTES), advice), status=413)
     return size
 
 
