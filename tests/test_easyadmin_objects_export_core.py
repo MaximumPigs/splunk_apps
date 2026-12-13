@@ -7,12 +7,14 @@ objects it is given and returns the file layers set per (conf, app, user).
 import base64
 import io
 import json
+import re
 import zipfile
 
 import pytest
 
 import easyadmin_apps_core as apps
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 import easyadmin_export_core as export_core
 import easyadmin_objects_export_core as oexp
 from easyadmin_core import EasyAdminError, GatewayError
@@ -402,6 +404,15 @@ def test_over_the_byte_cap_is_413(monkeypatch):
     with pytest.raises(EasyAdminError) as caught:
         run(gateway, [macro("m1")])
     assert caught.value.status == 413
+
+
+def test_the_413_wording_is_the_shared_megabytes(monkeypatch):
+    monkeypatch.setattr(core, "megabytes", lambda count: "<%d bytes>" % count)
+    monkeypatch.setattr(export_core, "MAX_EXPORT_BYTES", 100)
+    gateway = FakeGateway([macro("m1")], confs={("macros", "search", None): {"local": "[m1]\ndefinition = %s\n" % ("x" * 500)}})
+    with pytest.raises(EasyAdminError) as caught:
+        run(gateway, [macro("m1")])
+    assert re.match(r"The selection is <\d{3,} bytes>, over the <100 bytes> an export may hold\.$", str(caught.value))
 
 
 # ----------------------------------------------------------------------- zip

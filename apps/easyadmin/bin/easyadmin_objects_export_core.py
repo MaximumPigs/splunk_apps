@@ -65,6 +65,7 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
 
 import easyadmin_apps_core as apps_core
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 import easyadmin_export_core as export_core
 from easyadmin_core import EasyAdminError, GatewayError, as_text
 
@@ -506,7 +507,7 @@ def export_objects(gateway, document, user="unknown"):
     total = sum(len(data) for data in files.values())
     if total > export_core.MAX_EXPORT_BYTES:
         raise EasyAdminError("The selection is %s, over the %s an export may hold."
-                             % (export_core._megabytes(total), export_core._megabytes(export_core.MAX_EXPORT_BYTES)),
+                             % (core.megabytes(total), core.megabytes(export_core.MAX_EXPORT_BYTES)),
                              status=413)
     archive = build_zip(files)
     logger.info("User %s exported knowledge objects: objects=%d mode=%s files=%s permissions=%s bytes=%d "

@@ -13,6 +13,7 @@ import tarfile
 import pytest
 
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 import easyadmin_export_core as export
 from easyadmin_core import EasyAdminError, GatewayError
 
@@ -330,6 +331,16 @@ def test_a_package_over_the_byte_cap_is_a_413(monkeypatch):
     with pytest.raises(EasyAdminError) as caught:
         export.build_package("demo", [("default/a.bin", b"x" * 101, 0o644)], merge=False)
     assert caught.value.status == 413 and "MB" in str(caught.value)
+
+
+def test_the_413_wording_is_the_shared_megabytes(monkeypatch):
+    """One wording for every size message: the export has no copy of megabytes."""
+    monkeypatch.setattr(core, "megabytes", lambda count: "<%d bytes>" % count)
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 100)
+    with pytest.raises(EasyAdminError) as caught:
+        export.build_package("demo", [("default/a.bin", b"x" * 101, 0o644)], merge=False)
+    assert "<100 bytes>" in str(caught.value) and "<101 bytes>" in str(caught.value)
+    assert not hasattr(export, "_megabytes")
 
 
 def test_a_package_over_the_file_cap_is_a_413(monkeypatch):

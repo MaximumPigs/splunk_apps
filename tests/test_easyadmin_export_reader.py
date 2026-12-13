@@ -280,6 +280,16 @@ def test_an_object_file_over_the_cap_is_a_413_not_a_missing_file(conf_reader, mo
     assert caught.value.status == 413
 
 
+def test_the_readers_413_wording_is_the_shared_megabytes(conf_reader, monkeypatch):
+    """The conf reader's 413 names the cap through easyadmin_core.megabytes, not a copy of it."""
+    import easyadmin_core as core
+    monkeypatch.setattr(core, "megabytes", lambda count: "<%d bytes>" % count)
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 3)
+    with pytest.raises(GatewayError) as caught:
+        conf_reader.read_object_file("demo", None, "views", "v.xml")
+    assert str(caught.value) == "The selected files are over the <3 bytes> an export may hold."
+
+
 def test_the_reader_keeps_one_budget_across_files(conf_reader, monkeypatch):
     monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 8)
     conf_reader.read_object_file("demo", None, "views", "v.xml")

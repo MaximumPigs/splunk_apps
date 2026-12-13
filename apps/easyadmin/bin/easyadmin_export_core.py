@@ -60,6 +60,7 @@ import re
 import tarfile
 
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 from easyadmin_core import EasyAdminError
 
 logger = logging.getLogger("easyadmin")
@@ -98,11 +99,6 @@ FIXED_MTIME = 1577836800
 # What a .meta file calls its app-wide stanza. parse_conf reads "[]" as the
 # default stanza, which would write back as "[default]": a different thing.
 _META_ROOT = "__easyadmin_meta_root__"
-
-
-def _megabytes(count):
-    value = round(count / (1024.0 * 1024.0), 1)
-    return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
 
 
 # ------------------------------------------------------------------ conf text
@@ -269,7 +265,7 @@ def check_caps(entries):
     total = sum(len(data) for _path, data, _mode in entries)
     if total > MAX_EXPORT_BYTES:
         raise EasyAdminError("The app is %s, over the %s an export may hold."
-                             % (_megabytes(total), _megabytes(MAX_EXPORT_BYTES)), status=413)
+                             % (core.megabytes(total), core.megabytes(MAX_EXPORT_BYTES)), status=413)
 
 
 def _info(path, mode, size=0, directory=False):

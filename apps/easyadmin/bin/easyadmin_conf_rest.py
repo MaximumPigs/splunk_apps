@@ -239,7 +239,7 @@ class ConfFileReader(object):
         self._served += len(data)
         if self._served > export_core.MAX_EXPORT_BYTES:
             raise core.GatewayError("The selected files are over the %s an export may hold."
-                                    % export_core._megabytes(export_core.MAX_EXPORT_BYTES), status=413)
+                                    % core.megabytes(export_core.MAX_EXPORT_BYTES), status=413)
         return data
 
     def read_object_file(self, app, user, kind, filename):
