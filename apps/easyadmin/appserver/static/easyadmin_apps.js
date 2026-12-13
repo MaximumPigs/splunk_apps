@@ -3918,6 +3918,22 @@ require([
     require(['splunkjs/mvc/simplexml/ready!'], function () {
         var root = document.getElementById('easyadmin-apps');
         if (!root) { return; }
+        // The shared splunkIsDark lives in the file that failed, so this repeats its rule: the
+        // first opaque background behind the panel, dark when its luminance is below 0.2. It
+        // runs before the alert is drawn so the message is never a pale box on a dark page.
+        var dark = false;
+        for (var node = root.parentNode; node && node.nodeType === 1; node = node.parentNode) {
+            var rgb = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/
+                .exec(window.getComputedStyle(node).backgroundColor || '');
+            if (!rgb || (rgb[4] !== undefined && parseFloat(rgb[4]) === 0)) { continue; }
+            var lin = function (v) {
+                var c = parseFloat(v) / 255;
+                return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+            };
+            dark = 0.2126 * lin(rgb[1]) + 0.7152 * lin(rgb[2]) + 0.0722 * lin(rgb[3]) < 0.2;
+            break;
+        }
+        root.classList.toggle('ea-dark', dark);
         var missing = (err && err.requireModules) || [];
         var message = document.createElement('div');
         message.className = 'ea-message ea-error';

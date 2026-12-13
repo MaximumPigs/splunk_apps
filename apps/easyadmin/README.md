@@ -89,6 +89,13 @@ once with `?theme=light` or `?theme=dark` in the address. It checks your
 preference first and reloads *before* it loads any data, so the roles are
 fetched once, in the theme you chose.
 
+If a script the page needs does not load (an interrupted download, say), the
+page does not stay on "Loading...". Role, User and App management each show a
+red alert, "... management could not start", naming the script and asking you
+to reload. The alert is drawn in the dark colours under the dark theme and the
+light ones under the light theme, even though the script that normally decides
+that is the one that failed.
+
 The confirmation warns you when the save changes a role you hold yourself,
 since removing capabilities from your own roles can lock you out of the page.
 

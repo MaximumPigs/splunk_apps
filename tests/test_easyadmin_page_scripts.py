@@ -318,6 +318,19 @@ def test_page_says_which_script_did_not_load(node, tmp_path, view):
 
 
 @pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("background,dark", [(DARK, True), (LIGHT, False)], ids=["dark", "light"])
+def test_could_not_start_alert_follows_the_theme(node, tmp_path, view, background, dark):
+    """Item 166: the alert is drawn when the shared script is missing, so it cannot use the
+    shared theme check; it carries its own. Dark under a dark page, never dark on a light one."""
+    listed = read_view(view)[0]
+    without_common = [p for p in listed if not p.endswith("easyadmin_common.js")]
+    page = run_page(node, tmp_path, view, scripts=without_common, background=background)
+    assert page["errors"] == [], failures(page)
+    assert [r["role"] for r in page["roles"]] == ["alert"]
+    assert ("ea-dark" in page["root_classes"]) is dark, page["root_classes"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_page_draws_dark_on_a_dark_background(node, tmp_path, view):
     page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=DARK)
     assert page["errors"] == [], failures(page)

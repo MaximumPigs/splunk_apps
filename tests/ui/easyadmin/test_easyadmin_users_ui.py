@@ -1001,17 +1001,23 @@ def test_typing_more_then_discarding_a_user_setting_drops_it(users_page, user):
     assert page.locator(ROOT + " .ea-save").is_disabled()
 
 
-def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot):
+# Item 166: with easyadmin_common.js missing nothing reloads the page into the saved theme,
+# so ?theme= decides what Splunk draws and both palettes are checked in a real browser.
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(
+        open_view, page, shot, alert_follows_theme, theme):
     """Item 155: the page needs easyadmin_common.js. If it does not arrive, the panel says so
     and what to do, instead of "Loading users..." for ever."""
     page.route("**/easyadmin_common.js*", lambda route: route.abort())
-    page = open_view(APP, VIEW, ready=ROOT + " .ea-message.ea-error")
-    shot(page, "user_management-shared-script-missing")
+    page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .ea-message.ea-error")
+    shot(page, "user_management-shared-script-missing-%s" % theme)
     alert = page.locator(ROOT + ' .ea-message.ea-error[role="alert"]')
     assert alert.count() == 1
     text = alert.inner_text()
     assert '"easyadmin_common"' in text
     assert "Reload the page" in text
+    # Item 166: the alert is in the palette of the theme Splunk drew (dark under dark).
+    assert alert_follows_theme(page, ROOT, ROOT + " .ea-message.ea-error") == theme
     assert "Loading users" not in page.locator(ROOT).inner_text()
 
 
