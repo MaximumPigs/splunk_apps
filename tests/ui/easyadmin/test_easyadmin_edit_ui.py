@@ -1417,6 +1417,187 @@ def test_a_whole_number_field_is_marked_the_same_way(roles_page, role):
     assert _save_label(page) == "Save changes"
 
 
+# ------------- a whole number the server would refuse, marked as it is typed (item 173)
+
+TIME_WIN = "srchTimeWin"
+STANDARD_USER_LIMIT = "Standard user search limit"
+NEGATIVE = "Cannot be negative. Enter 0 or more."
+NOT_WHOLE_LIMIT = "Not a whole number. Enter digits only, such as 10."
+NOT_WHOLE_TIME = ("Not a whole number. Enter digits, with a minus sign if negative, "
+                  "such as 3600 or -1.")
+TOO_LARGE = "Too large to save. Easy Admin saves at most 9,007,199,254,740,991."
+TOO_SMALL = "Too small to save. Easy Admin saves at least -9,007,199,254,740,991."
+LIMIT_FIELDS = ("cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+                "rtSrchJobsQuota", "srchDiskQuota")
+
+
+@pytest.fixture
+def time_role(sandbox):
+    """A role whose search time window is 0, so -1 is a change."""
+    return sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", srchTimeWin="0")
+
+
+def test_a_negative_limit_is_marked_as_typed_and_not_staged(roles_page, role, shot):
+    page = roles_page
+    _open_tab(page, "Resources")
+    for field_name in LIMIT_FIELDS:
+        field = _setting(page, role, field_name)
+        field.fill("-1")                          # no blur: the mark comes while typing
+        assert _marked(page, role, field_name), field_name
+        assert _problem(page, role, field_name).inner_text() == NEGATIVE
+        assert _problem(page, role, field_name).get_attribute("role") == "alert"
+        assert field.get_attribute("aria-describedby") == \
+            _problem(page, role, field_name).get_attribute("id")
+        field.fill("-0")
+        assert _problem(page, role, field_name).inner_text() == NEGATIVE
+        field.blur()
+        assert _save_label(page) == "Save changes"
+        assert page.locator(ROOT + " .ea-save").is_disabled()
+        assert "ea-changed" not in _classes(_cell(field))
+        assert page.locator(ROOT + " .ea-tab-count").count() == 0
+        assert field.input_value() == "-0"
+        assert _discard(page, role, field_name).count() == 1
+    field = _setting(page, role, QUOTA)
+    field.fill("-1")
+    _draw_palette(page, "light")
+    assert _colour(_problem(page, role, QUOTA)) == DANGER["light"]
+    shot(page, "role_management-setting-negative-light")
+    _draw_palette(page, "dark")
+    assert _colour(_problem(page, role, QUOTA)) == DANGER["dark"]
+    shot(page, "role_management-setting-negative-dark")
+
+
+def test_text_that_is_not_a_whole_number_is_marked_and_an_emptied_field_is_judged_on_leaving(
+        roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    for text in ("abc", "1.5", "1e3", "+5", "10 20"):
+        field.fill(text)
+        assert _problem(page, role, QUOTA).inner_text() == NOT_WHOLE_LIMIT, text
+    time = _setting(page, role, TIME_WIN)
+    time.fill("abc")
+    assert _problem(page, role, TIME_WIN).inner_text() == NOT_WHOLE_TIME
+    # Emptied: not judged while typing, judged on leaving.
+    field.fill("")
+    assert _problem(page, role, QUOTA).count() == 0 and not _marked(page, role, QUOTA)
+    field.blur()
+    assert _problem(page, role, QUOTA).inner_text() == NOT_WHOLE_LIMIT
+    assert _save_label(page) == "Save changes"
+    assert _discard(page, role, QUOTA).count() == 1
+
+
+def test_an_unfinished_minus_sign_is_not_marked_and_a_time_field_takes_a_negative_number(
+        open_view, time_role, sandbox_client):
+    # Opened here, not through roles_page: the role must exist before the page lists the roles.
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    role = time_role
+    _open_tab(page, "Resources")
+    field = _setting(page, role, TIME_WIN)
+    assert field.input_value() == "0"
+    field.fill("")
+    field.press_sequentially("-")
+    assert _problem(page, role, TIME_WIN).count() == 0 and not _marked(page, role, TIME_WIN)
+    field.press_sequentially("1")
+    assert _problem(page, role, TIME_WIN).count() == 0 and not _marked(page, role, TIME_WIN)
+    field.blur()
+    assert not _marked(page, role, TIME_WIN)
+    assert _save_label(page) == "Save 1 change(s)"
+    assert "ea-changed" in _classes(_cell(field))
+    _save(page)
+    assert str(_role(sandbox_client, role)[TIME_WIN]) == "-1"   # splunkd gives a number
+
+
+def test_the_largest_whole_number_is_accepted_and_one_more_is_marked(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    field.fill("9007199254740992")
+    assert _problem(page, role, QUOTA).inner_text() == TOO_LARGE
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    field.fill("9007199254740991")
+    field.blur()
+    assert not _marked(page, role, QUOTA)
+    assert _save_label(page) == "Save 1 change(s)"
+    time = _setting(page, role, TIME_WIN)
+    time.fill("-9007199254740992")
+    assert _problem(page, role, TIME_WIN).inner_text() == TOO_SMALL
+    time.fill("-9007199254740991")
+    assert not _marked(page, role, TIME_WIN)
+    # Leading zeros and spaces are accepted; the page saves the text trimmed.
+    field.fill("  007 ")
+    assert not _marked(page, role, QUOTA)
+
+
+def test_returning_a_whole_number_to_the_loaded_value_leaves_it_unmarked_and_unstaged(
+        roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    loaded = field.input_value()
+    field.fill("-1")
+    field.blur()
+    assert _discard(page, role, QUOTA).count() == 1
+    field.fill(" " + loaded + " ")
+    field.blur()
+    assert not _marked(page, role, QUOTA)
+    assert _problem(page, role, QUOTA).count() == 0
+    assert _save_label(page) == "Save changes"
+    assert "ea-changed" not in _classes(_cell(field))
+    assert _discard(page, role, QUOTA).count() == 0
+
+
+def test_a_refused_whole_number_survives_a_tab_change_and_is_named_when_other_changes_are_saved(
+        roles_page, role, sandbox_client):
+    page = roles_page
+    _box(page, role, "_internal").check()
+    _open_tab(page, "Resources")
+    before = _role(sandbox_client, role).get(QUOTA)
+    field = _setting(page, role, QUOTA)
+    field.fill("-1")
+    field.blur()
+    _open_tab(page, "Restrictions")
+    _open_tab(page, "Resources")
+    assert _setting(page, role, QUOTA).input_value() == "-1"
+    assert _problem(page, role, QUOTA).inner_text() == NEGATIVE
+    message = _save(page)
+    assert message.startswith("Apply 1 change(s) to 1 role(s)?")
+    assert message.endswith(
+        "\n\n1 setting cannot be saved as typed and is not included: %s / %s."
+        % (role, STANDARD_USER_LIMIT))
+    content = _role(sandbox_client, role)
+    assert "_internal" in _as_set(content["srchIndexesAllowed"])
+    assert content.get(QUOTA) == before
+    assert _setting(page, role, QUOTA).input_value() == "-1"
+    assert _problem(page, role, QUOTA).inner_text() == NEGATIVE
+
+
+def test_a_held_back_value_the_server_now_holds_is_dropped_on_reload(roles_page, role, sandbox):
+    """Review of item 173: text equal to the loaded value is neither marked nor held back, and
+    Reload applies the same rule when someone else saved that very text (splunkd stores a
+    4,097-character search filter). Before, the field lost its mark but kept its x, Discard
+    changes stayed on, and a save named it as left out."""
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    text = "A" * 4097
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill(text)
+    field.blur()
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    sandbox.update("role", role, srchFilter=text)        # "someone else", after load
+    page.locator(ROOT + " .ea-actions button:text-is('Reload')").click()
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == text
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _discard(page, role, SEARCH_FILTER).count() == 0
+    assert page.locator(ROOT + " .ea-discard").is_disabled()
+    assert _save_label(page) == "Save changes"
+
+
 def test_a_list_is_refused_for_too_many_values_or_one_long_value(roles_page, role):
     page = roles_page
     _open_tab(page, "Providers")
@@ -1504,8 +1685,8 @@ def test_saving_other_changes_says_the_long_value_is_left_out(
     _setting(page, role, SEARCH_FILTER).blur()
     message = _save(page)
     assert message.startswith("Apply 1 change(s) to 1 role(s)?")
-    assert message.endswith("\n\n1 setting is too long to save and not included: %s / Search filter."
-                            % role)
+    assert message.endswith(
+        "\n\n1 setting cannot be saved as typed and is not included: %s / Search filter." % role)
     content = _role(sandbox_client, role)
     assert "_internal" in _as_set(content["srchIndexesAllowed"])
     assert content.get(SEARCH_FILTER) == before

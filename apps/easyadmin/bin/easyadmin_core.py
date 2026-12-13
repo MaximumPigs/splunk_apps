@@ -94,8 +94,9 @@ MATRIX_TABS = (
     },
 )
 
-# kind: "int" (whole number, may be negative), "text" (any string, may be
-# empty) or "list" (several values, edited comma-separated).
+# kind: "int" (whole number; the range is per field, see whole_number_range),
+# "text" (any string, may be empty) or "list" (several values, edited
+# comma-separated).
 SETTINGS_TABS = (
     {
         "id": "providers",
@@ -166,6 +167,24 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 MAX_VALUE_LENGTH = 4096
 
 INT_RE = re.compile(r"^-?[0-9]+$")
+
+# The largest whole number the app saves, either way. Observed on the dev
+# Splunk: a value above 2**53 does not read back as written (9007199254740993
+# came back as ...992), while 2**53 - 1 reads back exactly. It is also the
+# largest number a browser holds exactly, so the page can check it too.
+MAX_WHOLE_NUMBER = 2 ** 53 - 1
+
+# splunkd refuses a negative value for these, "-0" included ("... must be a
+# non-negative integer", observed), and refuses that role's whole update. The
+# two time fields are signed: -1 means unset.
+NON_NEGATIVE_FIELDS = frozenset((
+    "cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+    "rtSrchJobsQuota", "srchDiskQuota"))
+
+
+def whole_number_range(field):
+    """The (minimum, maximum) a whole-number setting may be saved with."""
+    return (0 if field in NON_NEGATIVE_FIELDS else -MAX_WHOLE_NUMBER, MAX_WHOLE_NUMBER)
 
 
 class EasyAdminError(Exception):
@@ -369,14 +388,20 @@ def _settings_tab(tab, roles):
                     "imported_" + field) in content else None
             per_field[field] = {"value": value, "imported": imported}
         values[role["name"]] = per_field
+    fields = []
+    for name, label, kind in tab["fields"]:
+        record = {"name": name, "label": label, "kind": kind}
+        if kind == "int":
+            # From the model, so the page cannot drift from what the endpoint accepts.
+            record["minimum"], record["maximum"] = whole_number_range(name)
+        fields.append(record)
     return {
         "id": tab["id"],
         "label": tab["label"],
         "type": "settings",
         # Optional: how to read the tab's values, shown in its legend.
         "note": tab.get("note"),
-        "fields": [{"name": name, "label": label, "kind": kind}
-                   for name, label, kind in tab["fields"]],
+        "fields": fields,
         "values": values,
     }
 
@@ -460,6 +485,18 @@ def _clean_setting(value, kind, field, position):
     text = _clean_string(value, field, position, allow_empty=(kind == "text"))
     if kind == "int" and not INT_RE.match(text):
         raise EasyAdminError("Change %d: %s must be a whole number." % (position, field))
+    if kind == "int":
+        # The sign is read from the text: int("-0") is 0, yet splunkd refuses "-0".
+        # Neither message carries the value, which can be 4,096 characters.
+        minimum, maximum = whole_number_range(field)
+        if text.startswith("-") and minimum == 0:
+            raise EasyAdminError("Change %d: %s must be 0 or more." % (position, field))
+        # int() on at most MAX_VALUE_LENGTH digits is far under Python's digit limit.
+        number = int(text)
+        if number > maximum:
+            raise EasyAdminError("Change %d: %s must be at most %d." % (position, field, maximum))
+        if number < minimum:
+            raise EasyAdminError("Change %d: %s must be at least %d." % (position, field, minimum))
     return text
 
 

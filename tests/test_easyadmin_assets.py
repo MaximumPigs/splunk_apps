@@ -403,6 +403,17 @@ def test_the_role_page_checks_a_setting_with_the_shared_helpers():
     assert "function parseList" not in source
 
 
+def test_the_role_page_gives_a_whole_number_field_its_range_from_the_model():
+    """Item 173: the page keeps no copy of the whole-number limits: each field is drawn with the
+    minimum and maximum the endpoint's model sends, and the check is the shared one."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "'data-minimum': field.minimum" in source
+    assert "'data-maximum': field.maximum" in source
+    assert "markLength" not in source and "function markProblem(" in source
+    assert "9007199254740991" not in source
+
+
 @pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
 def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the

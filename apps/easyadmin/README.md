@@ -164,9 +164,11 @@ be seen and removed:
 
 Each field holds the value set on the role itself. Beneath it, **imported**
 shows the value the role's imported roles provide, where there is one. List
-settings are edited comma-separated. Whole-number settings accept negative
+settings are edited comma-separated. The two time fields accept negative
 numbers, since Splunk uses `-1` for "unset" (a stock `user` role has
-`srchTimeWin = -1`). The editor shows the time window and earliest event
+`srchTimeWin = -1`). The four search job limits and the disk space limit take
+`0` or more: splunkd refuses a negative one, `-0` included, and refuses that
+role's whole update with it. The editor shows the time window and earliest event
 time as drop-down lists; here they are typed as a number of seconds. As the
 editor says, a search job limit of `0` means no limit.
 
@@ -178,8 +180,18 @@ checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
 
-**Value length.** Easy Admin saves at most 4,096 characters in one setting
-value, and at most 1,000 values in a list. A text or whole-number value over
+**Values that cannot be saved.** Easy Admin saves at most 4,096 characters in one setting
+value, and at most 1,000 values in a list. A whole number must also be digits
+(with a leading minus sign where the field may be negative; spaces around it
+and leading zeros are fine), must not be negative in a limit field, and must
+lie between -9,007,199,254,740,991 and 9,007,199,254,740,991: above 9,007,199,254,740,992
+splunkd did not read a value back as written (9,007,199,254,740,993 came back
+as 9,007,199,254,740,992), and that is also the largest number a browser holds
+exactly. Each is marked as you type, with a note that says what is wrong
+(`Cannot be negative. Enter 0 or more.`, `Not a whole number. ...`, `Too large
+to save. ...`). An empty field, or a lone minus sign, is not marked while you
+type, since `-1` starts that way; it is judged when you leave the field. Text
+put back to the value the page loaded is neither marked nor held back. A text or whole-number value over
 4,096 characters (counted as characters, so 4,096 emoji fit; spaces around the
 text do not count) is marked as you type or paste it, with a note under the
 field that says how long it is and what the limit is. A list is checked as it
@@ -187,12 +199,19 @@ would be saved: repeats and empty entries are dropped first, then it is marked
 when it has more than 1,000 values, or when one value is over 4,096 characters
 (the note then gives that value's length). The text stays in the field,
 including across a tab change, **Reload** and a save of other changes, but it
-is not counted in **Save** or the tab counts, and the confirmation names each
+is not counted in **Save** or the tab counts, and the confirmation says
+`1 setting cannot be saved as typed and is not included:` and names each
 value left out. The **x** beside it puts the saved value back, as does
 **Discard changes**; shortening the text stages it like any other edit. This is
 Easy Admin's limit, not Splunk's: in a test, splunkd stored a 4,097-character
 search filter. The endpoint refuses a longer value with HTTP 400, for the whole
-save, before anything is written.
+save, before anything is written. The same goes for a whole number that is not
+digits, a negative limit and a number outside the range above (`Change 2:
+srchJobsQuota must be 0 or more.`, `... must be at most 9007199254740991.`,
+`... must be at least -9007199254740991.`): HTTP 400, nothing written, also not
+the other changes in the request. Before this, a negative limit reached
+splunkd, which refused that role's whole update after other roles were already
+written.
 
 ## How a save is applied
 
@@ -1044,7 +1063,9 @@ POST /services/easyadmin/roles
 (`"type": "matrix"`) has `fields`, `columns` and, per role and attribute,
 `explicit` entries and an `effective` map of other items to the reason. A
 settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
-`text` or `list`) and, per role and attribute, `value` and `imported`.
+`text` or `list`; an `int` field also has the `minimum` and `maximum` the
+endpoint accepts: 0 for the five limits, -9007199254740991 for the two time
+fields, 9007199254740991 for all) and, per role and attribute, `value` and `imported`.
 
 `POST` takes a JSON body (or a form field `changes` holding the same list):
 
@@ -1059,8 +1080,8 @@ settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `previous` is the value the change was based on. The response has one result
 per role with `status` of `updated`, `unchanged` or `error`, plus `updated`,
 `unchanged` and `failed` counts. At most 5000 changes per request, at most
-1000 values in one list setting and at most 4096 characters in one value
-(HTTP 400 otherwise) and at most 16 MB of
+1000 values in one list setting, at most 4096 characters in one value and a
+whole number within its `minimum` and `maximum` (HTTP 400 otherwise) and at most 16 MB of
 request body; a larger body is refused with HTTP 413 before it is read, and
 nothing is written.
 

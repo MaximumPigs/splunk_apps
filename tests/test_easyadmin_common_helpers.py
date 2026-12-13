@@ -129,13 +129,20 @@ def sent(text, kind):
     return items
 
 
-def server_refuses(text, kind):
+def server_refuses(text, kind, field="field"):
     try:
-        core._clean_setting(sent(text, kind), kind, "field", 1)
+        core._clean_setting(sent(text, kind), kind, field, 1)
     except core.EasyAdminError as err:
-        assert "longer than" in str(err) or "at most" in str(err), str(err)
+        assert any(words in str(err) for words in (
+            "longer than", "at most", "at least", "0 or more", "whole number", "non-empty")), str(err)
         return True
     return False
+
+
+def range_of(field):
+    """The range the page is given for a whole-number field: what the model sends."""
+    minimum, maximum = core.whole_number_range(field)
+    return {"minimum": minimum, "maximum": maximum}
 
 
 def distinct(count):
@@ -177,7 +184,6 @@ SETTING_CASES = [
     ("text", "  " + "a" * core.MAX_VALUE_LENGTH + "  "),
     ("text", ""),
     ("int", "1" * 5000),
-    ("int", "1" * core.MAX_VALUE_LENGTH),
     ("list", distinct(core.MAX_LIST_VALUES)),
     ("list", distinct(core.MAX_LIST_VALUES + 1)),
     ("list", distinct(core.MAX_LIST_VALUES) + ",v0"),
@@ -197,11 +203,59 @@ SETTING_CASES = [
 ]
 
 
-@pytest.mark.parametrize("kind", ["text", "int", "list"])
+@pytest.mark.parametrize("kind", ["text", "list"])
 def test_settingProblem_is_set_exactly_when_the_server_refuses_what_would_be_sent(node, tmp_path, kind):
     cases = [text for k, text in SETTING_CASES if k == kind]
     got = call(node, tmp_path, [("settingProblem", [text, kind]) for text in cases])
     assert [bool(problem) for problem in got] == [server_refuses(text, kind) for text in cases]
+
+
+INT_CASES = [
+    "", " ", "-", "-0", "-1", "0", "007", " 5 ", "+5", "1.5", "1e3", "abc", "10 20", "- 1",
+    "9007199254740991", "9007199254740992", "-9007199254740991", "-9007199254740992",
+    "9" * 400, "0" * 4000 + "7", "1" * core.MAX_VALUE_LENGTH, "1" * (core.MAX_VALUE_LENGTH + 1),
+    "\u0663",   # an Arabic-Indic digit: Python's int() would read it, the server's regex does not
+]
+
+
+@pytest.mark.parametrize("field", ["srchJobsQuota", "srchTimeWin"])
+def test_settingProblem_for_a_whole_number_is_set_exactly_when_the_server_refuses(
+        node, tmp_path, field):
+    # The range is the one the endpoint's model sends for the field, not a copy.
+    call_args = [[text, "int", range_of(field)] for text in INT_CASES]
+    got = call(node, tmp_path, [("settingProblem", args) for args in call_args])
+    assert [bool(problem) for problem in got] == \
+        [server_refuses(text, "int", field) for text in INT_CASES]
+
+
+def test_settingProblem_says_which_whole_number_rule_is_broken(node, tmp_path):
+    limit = range_of("srchJobsQuota")
+    time = range_of("srchTimeWin")
+
+    def say(text, rng):
+        return one(node, tmp_path, "settingProblem", text, "int", rng)
+
+    assert say("-1", limit) == "Cannot be negative. Enter 0 or more."
+    assert say("-0", limit) == "Cannot be negative. Enter 0 or more."
+    for text in ("abc", "1.5", "1e3", "+5", "10 20", ""):
+        assert say(text, limit) == "Not a whole number. Enter digits only, such as 10."
+        assert say(text, time) == ("Not a whole number. Enter digits, with a minus sign if "
+                                   "negative, such as 3600 or -1.")
+    assert say("9007199254740992", limit) == \
+        "Too large to save. Easy Admin saves at most 9,007,199,254,740,991."
+    assert say("-9007199254740992", time) == \
+        "Too small to save. Easy Admin saves at least -9,007,199,254,740,991."
+    assert say("9007199254740991", limit) == ""
+    assert say("-1", time) == "" and say(" -3600 ", time) == "" and say("007", limit) == ""
+    # Length is checked first, as the server does.
+    assert say("1" * 5000, limit) == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+
+
+def test_settingProblem_for_a_whole_number_without_a_range_checks_the_format_only(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", "-1", "int") == ""
+    assert one(node, tmp_path, "settingProblem", "9" * 400, "int") == ""
+    assert one(node, tmp_path, "settingProblem", "abc", "int").startswith("Not a whole number")
 
 
 def test_settingProblem_says_how_long_the_value_is_and_what_the_limit_is(node, tmp_path):
@@ -210,7 +264,7 @@ def test_settingProblem_says_how_long_the_value_is_and_what_the_limit_is(node, t
     # Characters, not UTF-16 units: 4,097 emoji are 8,194 units.
     assert one(node, tmp_path, "settingProblem", EMOJI * 4097, "text") == \
         "Too long to save: 4,097 characters. Easy Admin saves at most 4,096."
-    assert one(node, tmp_path, "settingProblem", "1" * 5000, "int") == \
+    assert one(node, tmp_path, "settingProblem", "1" * 5000, "int", range_of("srchJobsQuota")) == \
         "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
 
 

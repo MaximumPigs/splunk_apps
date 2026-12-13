@@ -375,18 +375,48 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return items;
     }
 
+    // Why a whole number would be refused, as a sentence, or ''. ``value`` is the trimmed text,
+    // already known to fit the length limit; ``range`` is the field's {minimum, maximum}, as the
+    // endpoint's model sends them. The sign is read from the text: Number('-0') < 0 is false, yet
+    // splunkd refuses '-0' for a field that may not be negative.
+    function wholeNumberProblem(value, range) {
+        var signed = !!range && range.minimum < 0;
+        if (range && range.minimum >= 0 && value.charAt(0) === '-') {
+            return 'Cannot be negative. Enter 0 or more.';
+        }
+        if (!/^-?[0-9]+$/.test(value)) {
+            return signed ?
+                'Not a whole number. Enter digits, with a minus sign if negative, such as 3600 or -1.' :
+                'Not a whole number. Enter digits only, such as 10.';
+        }
+        if (!range) { return ''; }
+        // Number() rounds, but rounding is monotonic and the limits are exact in a double
+        // (2^53 - 1), so a rounded value is over the maximum exactly when the integer is.
+        var number = Number(value);
+        if (number > range.maximum) {
+            return 'Too large to save. Easy Admin saves at most ' + grouped(range.maximum) + '.';
+        }
+        if (number < range.minimum) {
+            return 'Too small to save. Easy Admin saves at least ' + grouped(range.minimum) + '.';
+        }
+        return '';
+    }
+
     // Why the server would refuse what the person typed into a setting field, as a sentence, or
-    // '' when it would not. ``kind`` is 'list' or anything else (text, whole number). The server
-    // is the authority; this only says so before the save. A list is judged as the page sends
-    // it (see parseList): the count first, as the server checks it first, then each value.
-    function settingProblem(text, kind) {
+    // '' when it would not. ``kind`` is 'list', 'int' or anything else (text); ``range`` is the
+    // {minimum, maximum} of a whole-number field (without it only the format is checked). The
+    // server is the authority; this only says so before the save. A list is judged as the page
+    // sends it (see parseList): the count first, as the server checks it first, then each value.
+    function settingProblem(text, kind, range) {
         var limit = grouped(MAX_VALUE_LENGTH);
         var value;
         if (kind !== 'list') {
             value = String(text).trim();
-            if (!tooLong(value)) { return ''; }
-            return 'Too long to save: ' + grouped(valueLength(value)) +
-                ' characters. Easy Admin saves at most ' + limit + '.';
+            if (tooLong(value)) {
+                return 'Too long to save: ' + grouped(valueLength(value)) +
+                    ' characters. Easy Admin saves at most ' + limit + '.';
+            }
+            return kind === 'int' ? wholeNumberProblem(value, range) : '';
         }
         // Under 2 * MAX_LIST_VALUES characters there cannot be more than MAX_LIST_VALUES values
         // (each needs a comma), and no value can be over the limit: the common case costs nothing.

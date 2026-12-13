@@ -569,6 +569,82 @@ def test_submit_with_invalid_payload_writes_nothing():
     assert gateway.writes == []
 
 
+# ------------------------------------------------------- whole numbers (item 173)
+
+NON_NEGATIVE = ("cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+                "rtSrchJobsQuota", "srchDiskQuota")
+SIGNED = ("srchTimeWin", "srchTimeEarliest")
+BIGGEST = 9007199254740991
+
+
+@pytest.mark.parametrize("field", NON_NEGATIVE)
+@pytest.mark.parametrize("text", ["-1", "-0", "-100"])
+def test_a_negative_whole_number_is_refused_for_a_limit_field(field, text):
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, text, "5")])
+    assert "%s must be 0 or more." % field in str(caught.value)
+    assert text not in str(caught.value).replace(field, "")  # never echoes the value
+    assert caught.value.status == 400
+
+
+@pytest.mark.parametrize("field", SIGNED)
+@pytest.mark.parametrize("text", ["-1", "-0", "-3600"])
+def test_a_time_field_still_takes_a_negative_number(field, text):
+    assert core.parse_changes([setting("r", field, text, "0")])["r"]["settings"] == {
+        field: (text, "0")}
+
+
+@pytest.mark.parametrize("field", NON_NEGATIVE + SIGNED)
+def test_a_whole_number_is_capped_at_what_splunkd_reads_back_exactly(field):
+    ok = core.parse_changes([setting("r", field, str(BIGGEST), "0")])
+    assert ok["r"]["settings"][field][0] == str(BIGGEST)
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, str(BIGGEST + 1), "0")])
+    assert "%s must be at most %d." % (field, BIGGEST) in str(caught.value)
+
+
+@pytest.mark.parametrize("field", SIGNED)
+def test_a_time_field_is_floored_at_minus_the_cap(field):
+    core.parse_changes([setting("r", field, str(-BIGGEST), "0")])
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, str(-BIGGEST - 1), "0")])
+    assert "%s must be at least %d." % (field, -BIGGEST) in str(caught.value)
+
+
+def test_leading_zeros_and_a_plus_sign():
+    assert core.parse_changes([setting("r", "srchJobsQuota", "0" * 20 + "7", "5")])[
+        "r"]["settings"]["srchJobsQuota"][0] == "0" * 20 + "7"
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", "srchJobsQuota", "+5", "5")])
+    assert "must be a whole number." in str(caught.value)
+
+
+def test_the_non_negative_fields_are_whole_number_fields():
+    assert set(NON_NEGATIVE) == set(core.NON_NEGATIVE_FIELDS)
+    assert all(core.SETTING_KINDS[name] == "int" for name in core.NON_NEGATIVE_FIELDS)
+    assert core.whole_number_range("srchJobsQuota") == (0, BIGGEST)
+    assert core.whole_number_range("srchTimeWin") == (-BIGGEST, BIGGEST)
+
+
+def test_a_negative_limit_writes_nothing_not_even_the_other_changes():
+    gateway = FakeGateway({"a": {"srchIndexesAllowed": []}, "b": {"srchJobsQuota": "3"}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [grant("a", "main"), setting("b", "srchJobsQuota", "-1", "3")])
+    assert "Change 2: srchJobsQuota must be 0 or more." in str(caught.value)
+    assert gateway.writes == []
+
+
+def test_the_resources_tab_tells_the_page_each_whole_number_range():
+    fields = {f["name"]: f for f in tab(model({"user": {}}), "resources")["fields"]}
+    for name in NON_NEGATIVE:
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (0, BIGGEST)
+    for name in SIGNED:
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (-BIGGEST, BIGGEST)
+    assert "minimum" not in fields["defaultApp"] and "maximum" not in fields["defaultApp"]
+    lists = tab(model({"user": {}}), "providers")["fields"]
+    assert all("minimum" not in f and "maximum" not in f for f in lists)
+
+
 # ------------------------------------------------------------------ routing
 
 def test_extract_changes_from_json_and_form_bodies():
