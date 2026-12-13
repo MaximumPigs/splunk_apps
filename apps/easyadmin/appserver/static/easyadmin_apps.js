@@ -3105,17 +3105,38 @@ require([
         return (state.typeLabels[item.type] || item.type) + ' ' + quoted(item.name) + ' (' + item.app + ')';
     }
 
+    // The sentence for an export body over the cap. Not common.sizeRefusal, whose tail tells the
+    // person to send "the changes" in smaller batches: an export sends no changes.
+    function exportRefusal(bytes, limit) {
+        return 'Nothing was exported. This export is ' + sizeText(bytes, limit) + ', and one export can send at most ' +
+            sizeText(limit, limit) + '. Export fewer objects at a time.';
+    }
+
     function downloadObjectsExport(panel) {
-        var refs = exportRefs();
+        // Built once and measured before it is sent: the server refuses a body over the cap with
+        // 413, but only after the whole of it has been uploaded.
+        var body = JSON.stringify({ export_objects: exportRefs(), mode: panel.layers, files: panel.files,
+            permissions: panel.permissions });
+        var limit = requestLimit();
+        var bytes = common.requestBytes(body);
+        panel.warning = panel.errors = null;
+        if (bytes > limit) {
+            // The panel stays open with the person's choices and selection, as Apply keeps its
+            // staged work when it refuses; nothing is sent and nothing is marked as working.
+            // It keeps the selection it measured: once the selection changes, it no longer holds.
+            panel.status = { ok: false, text: exportRefusal(bytes, limit), refs: JSON.stringify(exportRefs()) };
+            renderPanel();
+            focusFid('objexport-download');
+            return;
+        }
         panel.working = true;
-        panel.status = panel.warning = panel.errors = null;
+        panel.status = null;
         renderPanel();
         $.ajax({
             url: ENDPOINT + '?output_mode=json',
             type: 'POST',
             contentType: 'application/json',
-            data: JSON.stringify({ export_objects: refs, mode: panel.layers, files: panel.files,
-                permissions: panel.permissions }),
+            data: body,
             dataType: 'json',
             headers: {
                 'X-Splunk-Form-Key': splunkUtil.getFormKey(),
@@ -3173,7 +3194,13 @@ require([
     // Export the ticked objects as .conf files in a .zip laid out like an app folder.
     function renderObjectsExportPanel($panel) {
         var panel = state.panel;
-        var count = exportRefs().length;
+        var refs = exportRefs();
+        var count = refs.length;
+        // A size refusal is about the selection it measured. Ticking or clearing objects beside the
+        // open panel changes that, so the refusal goes rather than state a size that is now wrong.
+        if (panel.status && panel.status.refs !== undefined && panel.status.refs !== JSON.stringify(refs)) {
+            panel.status = null;
+        }
         $panel.append(el('h2', 'ea-panel-title', 'Export ' + plural(count, 'selected object'))
             .attr({ tabindex: '-1', id: 'ea-panel-title' }));
         $panel.append(el('p', 'ea-muted', 'Downloads one .zip with a folder per app, laid out as Splunk lays out an app ' +

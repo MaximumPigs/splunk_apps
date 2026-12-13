@@ -520,6 +520,14 @@ page says why (the setting editor, the new setting form and the permissions
 and new app panels stay open with what you typed). Apply what is staged
 first, then stage the rest.
 
+An export of the selected objects has the same limit, and the page checks it
+before it sends anything. When the export would be over it, the panel stays
+open with your choices and your selection as they were, and says, for example,
+"Nothing was exported. This export is 17.2 MB, and one export can send at most
+16 MB. Export fewer objects at a time." Nothing is uploaded, so you do not wait
+for a large request to be refused by the server. The message goes as soon as you
+change the selection, since the size it gives is then out of date.
+
 Nothing is created until **Apply**. The new app's own permissions are
 splunkd's defaults for a new app (everyone may read it; `admin` and `power`
 may write). It needs the `admin_all_objects` or `edit_local_apps` capability;

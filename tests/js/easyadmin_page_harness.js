@@ -14,8 +14,13 @@
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
  *            model (the endpoint's GET answer), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
- *            background (the colour the root's parent reports, an "rgb(...)" string).
- *   result:  errors, requests, reloads, root_text, root_classes, roles. It goes to a file, not
+ *            background (the colour the root's parent reports, an "rgb(...)" string),
+ *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
+ *            person does once the page has drawn: a list of {click: selector} or {check:
+ *            selector}, each acting on the first match and followed by a drain; a selector with
+ *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
+ *   result:  errors, requests (method, url and the body a POST sent), reloads, root_text,
+ *            root_classes, roles. It goes to a file, not
  *            stdout, because page code may log.
  *
  * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
@@ -631,7 +636,8 @@ function newContextValue(json) {
 function ajax(options) {
     var method = String(options.type || options.method || 'GET').toUpperCase();
     var url = String(options.url).split('?')[0];
-    requests.push({ method: method, url: String(options.url) });
+    requests.push({ method: method, url: String(options.url),
+        data: typeof options.data === 'string' ? options.data : null });
     var deferred = Deferred();
     var xhr = { status: 0, responseJSON: undefined, responseText: '' };
     later(function () {
@@ -779,7 +785,7 @@ var prefsUrl = '/en-US/splunkd/__raw/servicesNS/admin/user-prefs/data/user-prefs
 
 var windowObject = {
     document: document,
-    location: { search: '', pathname: '/en-US/app/easyadmin/view', hash: '', href: '',
+    location: { search: config.search || '', pathname: '/en-US/app/easyadmin/view', hash: '', href: '',
         replace: function (url) { reloads.push(String(url)); } },
     history: { replaceState: function () {} },
     navigator: { userAgent: 'easyadmin-page-harness' },
@@ -843,6 +849,21 @@ config.scripts.forEach(function (file) {
     }
 });
 drain();
+
+// What the person does once the page has drawn. An action runs the page's own handlers; a
+// failure is noted, never thrown, so the result still says what happened.
+(config.steps || []).forEach(function (step) {
+    try {
+        var selector = step.click || step.check;
+        var target = document.querySelector(selector);
+        if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
+        if (step.check) { target.checked = true; dispatch(target, 'change'); }
+        else { dispatch(target, 'click'); }
+    } catch (err) {
+        note(err);
+    }
+    drain();
+});
 
 // The result is written only once nothing is left to run. Microtasks (promise callbacks) run
 // after each synchronous drain, so an error in one, or a timer one queued, would otherwise be

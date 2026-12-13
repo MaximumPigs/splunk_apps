@@ -163,6 +163,11 @@ class AppsGateway(GatewayBase):
             "data/macros": [knowledge_object("macro", "errors_only", "search")],
         }
 
+    def current_context(self):
+        # admin_all_objects is what shows the Export button on the page.
+        context = super().current_context()
+        return dict(context, capabilities=context["capabilities"] + ["admin_all_objects"])
+
     def list_apps(self):
         return [{"name": name, "acl": dict(self.DEFAULT_ACL),
                  "content": {"label": name.title(), "core": name == "launcher", "visible": True,
@@ -398,6 +403,69 @@ def test_the_harness_stops_timers_that_never_settle(node, tmp_path):
                       encoding="utf-8")
     page = run_page(node, tmp_path, "role_management", scripts=[str(script)])
     assert any("timers never settled" in e for e in page["errors"]), page["errors"]
+
+
+# ---------------------------------------------------------------- the object export's size check
+
+EXPORT_STEPS = [{"check": '.ea-object .ea-select'},
+                {"click": 'button[data-fid="export-selected"]'},
+                {"click": 'button[data-fid="objexport-download"]'}]
+
+
+def export_posts(page):
+    return [r for r in page["requests"] if r["method"] == "POST"]
+
+
+def export_alerts(page):
+    return [r["text"] for r in page["roles"] if r["role"] == "alert" and r["text"]]
+
+
+def run_export(node, tmp_path, limit):
+    """Tick an object on App management, open Export and press Download under a request cap of
+    ``limit`` bytes (the page's ?ea_max_request_bytes test hook, which can only lower it)."""
+    return run_page(node, tmp_path, "app_management", search="?ea_max_request_bytes=%d" % limit,
+                    steps=EXPORT_STEPS)
+
+
+def test_the_object_export_is_sent_when_its_body_is_exactly_the_cap(node, tmp_path):
+    # The premise: the body's size, read from a request the cap did not touch.
+    probe = run_export(node, tmp_path, 1000000)
+    assert probe["errors"] == [], failures(probe)
+    assert len(export_posts(probe)) == 1, probe["requests"]
+    size = len(export_posts(probe)[0]["data"].encode("utf-8"))
+    assert 0 < size < 1000000
+
+    page = run_export(node, tmp_path, size)
+    assert page["errors"] == [], failures(page)
+    assert len(export_posts(page)) == 1, "a body exactly at the cap is sent"
+    assert not any("Nothing was exported" in text for text in export_alerts(page))
+
+
+def test_the_object_export_over_the_cap_is_refused_before_it_is_sent(node, tmp_path):
+    probe = run_export(node, tmp_path, 1000000)
+    size = len(export_posts(probe)[0]["data"].encode("utf-8"))
+
+    page = run_export(node, tmp_path, size - 1)
+    assert page["errors"] == [], failures(page)
+    assert export_posts(page) == [], "nothing is uploaded when the body is over the cap"
+    assert export_alerts(page) == [
+        "Nothing was exported. This export is %d bytes, and one export can send at most %d bytes. "
+        "Export fewer objects at a time." % (size, size - 1)], export_alerts(page)
+    # The panel stays open with the person's choices, and Download works again.
+    assert "Export 1 selected object" in page["root_text"]
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_refusal_goes_when_the_selection_changes(node, tmp_path):
+    # The refusal states the size of the selection it measured; once the selection is cleared
+    # beside the open panel, that size is wrong, so the refusal must not stay.
+    steps = EXPORT_STEPS + [{"click": 'button[data-fid="clear-selection"]'}]
+    page = run_page(node, tmp_path, "app_management", search="?ea_max_request_bytes=100", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert export_posts(page) == []
+    assert "Export 0 selected objects" in page["root_text"]
+    assert not any("Nothing was exported" in text for text in export_alerts(page)), export_alerts(page)
+    assert "Nothing was exported" not in page["root_text"]
 
 
 def test_every_view_with_a_script_is_smoke_tested():
