@@ -568,3 +568,50 @@ def test_a_default_app_on_an_imported_role_is_not_inherited(splunk, sandbox):
     assert _merged(splunk, [outer])["default_app"] == {
         "value": "launcher", "source": None, "kind": "system"}
     assert reported["defaultApp"] == "launcher" and reported["defaultAppSourceRole"] == "system"
+
+
+# ------------------------------------------------ last sign-in (item 183)
+#
+# Observed on 10.6.1.1: a native user who never signed in has no last_successful_login key; after one
+# bad sign-in the key holds 0; after a good sign-in (a REST sign-in counts) it holds epoch seconds. Only
+# these are asserted: admin's own value changes whenever a UI test signs in, and SAML, LDAP and 9.3
+# could not be observed here.
+
+def test_a_user_who_never_signed_in_is_never_in_the_model(splunk, target_user):
+    name, _password = target_user
+    document = _model(splunk)
+    row = _row(document, name)
+    assert row["last_login_status"] == "never"
+    assert row["last_login"] is None and row["last_login_days"] is None
+    # The target's own admin has signed in, so Splunk does report the field here.
+    assert document["last_login_reported"] is True
+    assert isinstance(document["server_time"], int)
+
+
+def test_a_failed_sign_in_does_not_count_as_a_sign_in(splunk, target_user):
+    name, _password = target_user
+    with pytest.raises(SplunkError):
+        splunk.as_user(name, "not-the-password")  # one attempt; the account locks after about 8
+    assert _row(_model(splunk), name)["last_login_status"] == "never"
+
+
+def test_a_sign_in_is_shown_with_its_time_and_age(splunk, target_user):
+    name, password = target_user
+    splunk.as_user(name, password)
+    document = _model(splunk)
+    row = _row(document, name)
+    assert row["last_login_status"] == "signed_in"
+    # Against the server's own clock (the handler's), not this host's.
+    assert document["server_time"] - 120 <= row["last_login"] <= document["server_time"] + 5
+    assert row["last_login_days"] == 0
+
+
+def test_a_save_leaves_the_sign_in_time_alone(splunk, target_user):
+    name, password = target_user
+    splunk.as_user(name, password)
+    before = _content(splunk, name).get("last_successful_login")
+    assert before, "the sign-in left no time to compare"
+    summary = _submit(splunk, [_setting(name, "email", "last-login@example.com", "")])
+    assert summary["updated"] == 1, summary
+    assert _content(splunk, name).get("last_successful_login") == before
+    assert _row(_model(splunk), name)["last_login"] == int(before)

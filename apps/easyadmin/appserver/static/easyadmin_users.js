@@ -4,9 +4,13 @@
  * Renders the user model returned by the app's REST endpoint as two tabs:
  *
  *   Roles     a grid of checkboxes, users down the side and roles across
- *   Settings  one row per user: full name, email, time zone, default app, and
- *             two actions (unlock a locked-out account, require a new password
+ *   Settings  one row per user: full name, email, time zone, default app, the date of the
+ *             last sign-in (read-only), and two actions (unlock a locked-out account, require a new password
  *             at the next sign-in)
+ *
+ * "Not signed in for N days" beside Filter users keeps only users who have gone that long without
+ * signing in (those who never have included); the Settings tab's Last sign-in column and its CSV
+ * column come from the same model. All of it is read-only: nothing about it is ever sent back.
  *
  * Clicking a user's name opens a read-only panel with what the user ends up with through all
  * their roles (see "effective access panel" below); it follows the unsaved role ticks.
@@ -87,6 +91,8 @@ require([
         helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         filter: '',            // user filter text the grid shows
         filterDraft: '',       // what the Filter users field holds
+        inactiveDays: '',      // "Not signed in for N days" text the grid shows
+        inactiveDaysDraft: '', // what that field holds
         roleFilter: '',        // role filter text the grid shows (Roles tab only)
         roleFilterDraft: '',   // what the Filter roles field holds
         hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
@@ -149,6 +155,7 @@ require([
             filterTimer = null;
         }
         state.filter = state.filterDraft;
+        state.inactiveDays = state.inactiveDaysDraft;
         state.roleFilter = state.roleFilterDraft;
     }
 
@@ -157,8 +164,10 @@ require([
         filterTimer = window.setTimeout(function () {
             filterTimer = null;
             if (!state.data || (state.filter === state.filterDraft &&
+                    state.inactiveDays === state.inactiveDaysDraft &&
                     state.roleFilter === state.roleFilterDraft)) { return; }
             state.filter = state.filterDraft;
+            state.inactiveDays = state.inactiveDaysDraft;
             state.roleFilter = state.roleFilterDraft;
             renderBody();
         }, FILTER_DELAY_MS);
@@ -414,12 +423,12 @@ require([
             labels[field.name] = field.label;
             order[field.name] = i;
         });
-        var userNeedle = state.filter.toLowerCase();
+        var inactive = inactiveFilter();
+        // The same rule as the grid and the export (userShown), so they cannot disagree.
         var userHidden = function (name) {
-            if (!userNeedle) { return false; }
             var row = state.byName[name];
-            return name.toLowerCase().indexOf(userNeedle) === -1 &&
-                (!row || row.realname.toLowerCase().indexOf(userNeedle) === -1);
+            if (row) { return !userShown(row, inactive); }
+            return !!state.filter && name.toLowerCase().indexOf(state.filter.toLowerCase()) === -1;
         };
         // A user must keep one role (the grid disables the last ticked box; splunkd refuses none). Discarding
         // the tick of the only role a user would hold leaves them none, so that line's x is locked, and the
@@ -634,6 +643,41 @@ require([
         return $tabs;
     }
 
+    // "Not signed in for [ ] days" and the note beside it. The label wraps the box, so its visible
+    // words are the box's name. Typing updates the note and aria-invalid in place (the toolbar is
+    // not rebuilt, so the caret stays) and the grid after the usual pause.
+    function inactiveControl() {
+        var reported = state.data.last_login_reported;
+        var $note = el('span', 'ea-inactive-note').attr({ id: 'ea-inactive-note', 'aria-live': 'polite' });
+        var $input = el('input', 'ea-inactive-days').attr({
+            type: 'text', inputmode: 'numeric', autocomplete: 'off',
+            title: 'Shows only users who have not signed in for at least this many days, ' +
+                'including users who never have. Leave blank to show everyone.'
+        }).val(state.inactiveDaysDraft);
+        if (!reported) { $input.attr('disabled', 'disabled'); }
+        var showNote = function () {
+            var problem = reported ? inactiveFilterFor($input.val()).problem : DAYS_OFF_NOTE;
+            $note.text(problem);
+            if (problem) {
+                $input.attr('aria-describedby', 'ea-inactive-note');
+            } else {
+                $input.removeAttr('aria-describedby');
+            }
+            if (reported && problem) { $input.attr('aria-invalid', 'true'); } else { $input.removeAttr('aria-invalid'); }
+        };
+        $input.on('input', function () {
+            state.inactiveDaysDraft = $(this).val();
+            showNote();
+            filterSoon();
+        });
+        showNote();
+        return $([
+            el('label', 'ea-inactive').append(el('span', null, 'Not signed in for')).append($input)
+                .append(el('span', null, 'days'))[0],
+            $note[0]
+        ]);
+    }
+
     function renderToolbar() {
         var $bar = el('div', 'ea-toolbar');
         var canEdit = state.data.can_edit;
@@ -651,6 +695,7 @@ require([
             filterSoon();
         });
         $bar.append($filter);
+        $bar.append(inactiveControl());
         // Not class ea-filter: the tests (and the page) find "Filter users" by it.
         if (state.tabId === 'roles') {
             $bar.append(el('input', 'ea-role-filter')
@@ -719,14 +764,113 @@ require([
         return $box;
     }
 
-    function visibleUsers() {
-        var needle = state.filter.toLowerCase();
-        if (!needle) { return state.data.users; }
-        return $.grep(state.data.users, function (user) {
-            return user.name.toLowerCase().indexOf(needle) !== -1 ||
-                user.realname.toLowerCase().indexOf(needle) !== -1;
-        });
+    // ------------------------------------------------ last sign-in and the inactivity filter
+    //
+    // The model says per user when they last signed in (last_login, an epoch), what that means
+    // (last_login_status: signed_in, never, not_reported) and how many whole days ago it was on the
+    // server's clock (last_login_days). Here it is only shown, filtered on and exported; nothing
+    // about it is ever sent back.
+    var DAYS_MAX = 36500;
+    var DAYS_PROBLEM = 'Not applied: enter a whole number of days from 1 to 36,500, such as 90.';
+    var DAYS_OFF_NOTE = 'Splunk does not report when users last signed in, so this filter is off.';
+
+    // What a "Not signed in for" text asks for: {on, days, problem}. Blank is off, not a problem.
+    // Only digits are accepted (no sign, point or exponent) and the number is bounded, so nothing
+    // typed is used as anything but a count.
+    function inactiveFilterFor(text) {
+        var trimmed = String(text).replace(/^\s+|\s+$/g, '');
+        var off = { on: false, days: 0, problem: '' };
+        if (!trimmed || !state.data || !state.data.last_login_reported) { return off; }
+        if (/^[0-9]{1,6}$/.test(trimmed)) {
+            var days = parseInt(trimmed, 10);
+            if (days >= 1 && days <= DAYS_MAX) { return { on: true, days: days, problem: '' }; }
+        }
+        off.problem = DAYS_PROBLEM;
+        return off;
     }
+
+    function inactiveFilter() { return inactiveFilterFor(state.inactiveDays); }
+
+    function textMatches(user) {
+        var needle = state.filter.toLowerCase();
+        if (!needle) { return true; }
+        return user.name.toLowerCase().indexOf(needle) !== -1 ||
+            user.realname.toLowerCase().indexOf(needle) !== -1;
+    }
+
+    // Never signed in counts as inactive; a user whose sign-in Splunk does not report is neither
+    // (they are left out and counted in the Hidden: line).
+    function userInactive(user, days) {
+        return user.last_login_status === 'never' ||
+            (user.last_login_status === 'signed_in' && user.last_login_days >= days);
+    }
+
+    // The one rule for whether a user is shown: the grid, the review list and the export all use it.
+    function userShown(user, inactive) {
+        return textMatches(user) && (!inactive.on || userInactive(user, inactive.days));
+    }
+
+    function visibleUsers() {
+        var inactive = inactiveFilter();
+        if (!state.filter && !inactive.on) { return state.data.users; }
+        return $.grep(state.data.users, function (user) { return userShown(user, inactive); });
+    }
+
+    // Users the inactivity filter leaves out only because Splunk does not say when they signed in.
+    function unreportedLeftOut(inactive) {
+        if (!inactive.on) { return 0; }
+        return $.grep(state.data.users, function (user) {
+            return textMatches(user) && user.last_login_status === 'not_reported';
+        }).length;
+    }
+
+    function localDate(epoch) {
+        var d = new Date(epoch * 1000);
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+
+    function localDateTime(epoch) {
+        var d = new Date(epoch * 1000);
+        return localDate(epoch) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    function isoUtc(epoch) {
+        return new Date(epoch * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    // days counts whole 24-hour periods on the server's clock, not calendar days: a sign-in 20 hours
+    // ago can carry yesterday's date, so 0 is "less than a day ago", never "today".
+    function daysAgoText(days) {
+        if (days === 0) { return 'less than a day ago'; }
+        return days + (days === 1 ? ' day ago' : ' days ago');
+    }
+
+    // The Settings tab's Last sign-in cell. The date is the browser's local one; the hover text
+    // has the time and how long ago it was.
+    function lastLoginCell(user) {
+        var $td = el('td', 'ea-cell ea-setting-cell');
+        if (user.last_login_status === 'signed_in') {
+            return $td.append(el('time', 'ea-last-login', localDate(user.last_login)).attr({
+                datetime: isoUtc(user.last_login),
+                title: 'Last signed in ' + localDateTime(user.last_login) + ' (your time zone), ' +
+                    daysAgoText(user.last_login_days)
+            }));
+        }
+        if (user.last_login_status === 'never') {
+            return $td.append(el('span', 'ea-none', 'never').attr('title',
+                'This user has not signed in successfully.'));
+        }
+        return $td.append(el('span', 'ea-none', 'not reported').attr('title',
+            'Splunk does not report when this user last signed in.'));
+    }
+
+    // The words for the CSV: an ISO 8601 UTC time, never, or not reported.
+    function lastLoginCsv(user) {
+        if (user.last_login_status === 'signed_in') { return isoUtc(user.last_login); }
+        return user.last_login_status === 'never' ? 'never' : 'not reported';
+    }
+
+    function daysPhrase(days) { return days + ' days or more'; }
 
     // The first column: the user's name, and on a line under it the marks: "you"
     // on the signed-in account and, for an account that cannot be edited here, a
@@ -875,10 +1019,12 @@ require([
         return (state.grid && state.grid.outside[userName]) || 0;
     }
 
-    function hiddenNote(grid) {
+    // grid is null on the Settings tab, which has only the not-reported part.
+    function hiddenNote(grid, unreported) {
         var parts = [];
-        if (grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
-        if (grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        if (grid && grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
+        if (grid && grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        if (unreported) { parts.push(unreported + ' user(s) whose last sign-in Splunk does not report'); }
         return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
     }
 
@@ -890,8 +1036,10 @@ require([
     }
 
     function renderViewOptions() {
-        var $row = el('div', 'ea-view-options');
-        var options = [
+        // On the Settings tab the row holds only the note, and renderBody hides it while that is empty.
+        var onRoles = state.tabId === 'roles';
+        var $row = el('div', 'ea-view-options' + (onRoles ? '' : ' ea-note-only'));
+        var options = !onRoles ? [] : [
             { cls: 'ea-hide-empty-rows', prop: 'hideEmptyRows', label: 'Hide rows with no ticks',
                 title: 'Hides users with no tick in the roles shown. A user with an unsaved change stays.' },
             { cls: 'ea-hide-empty-columns', prop: 'hideEmptyColumns', label: 'Hide columns with no ticks',
@@ -1080,6 +1228,8 @@ require([
             $th.append(el('div', 'ea-attr', field.name));
             $head.append($th);
         });
+        $head.append(el('th', 'ea-setting').append(el('div', null, 'Last sign-in'))
+            .append(el('div', 'ea-attr', 'last_successful_login')));
         $head.append(el('th', 'ea-setting', 'Locked out'));
         $head.append(el('th', 'ea-setting', 'Next sign-in'));
         $table.append(el('thead').append($head));
@@ -1107,6 +1257,7 @@ require([
                 if (cellKey in state.settingRefused) { markLength($row.find('.ea-setting-input')); }
                 $tr.append($td);
             });
+            $tr.append(lastLoginCell(user));
             var $locked = el('td', 'ea-cell ea-setting-cell');
             // Splunk can only be told to unlock: locking an account does nothing.
             if (user.locked_out) {
@@ -1128,12 +1279,26 @@ require([
         $wrap.append($table.append($body));
     }
 
+    // Why the grid is empty, in the words of the filters that are on.
+    function noUsersText(inactive) {
+        if (!inactive.on) { return 'No users match "' + state.filter + '".'; }
+        if (!state.filter) { return 'No user has gone ' + daysPhrase(inactive.days) + ' without signing in.'; }
+        return 'No users match "' + state.filter + '" and have gone ' + daysPhrase(inactive.days) +
+            ' without signing in.';
+    }
+
     // Redraws the grid only. Stamps the filter it was drawn with so a test
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter });
+        var inactive = inactiveFilter();
+        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter,
+            'data-inactive': inactive.on ? String(inactive.days) : '' });
         state.grid = null;
+        var unreported = unreportedLeftOut(inactive);
+        var note = hiddenNote(null, unreported);
+        $root.find('.ea-hidden-note').text(note);
+        $root.find('.ea-note-only').toggleClass('ea-note-empty', !note);
         if (!state.data.users.length) {
             updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
@@ -1141,7 +1306,7 @@ require([
         }
         var users = visibleUsers();
         if (!users.length) {
-            $wrap.append(el('p', 'ea-empty', 'No users match "' + state.filter + '".'));
+            $wrap.append(el('p', 'ea-empty', noUsersText(inactive)));
             updateExportButton();
             return;
         }
@@ -1149,7 +1314,7 @@ require([
             var grid = shownGrid(users);
             state.grid = grid;
             $wrap.attr('data-hide', hideStamp());
-            $root.find('.ea-hidden-note').text(hiddenNote(grid));
+            $root.find('.ea-hidden-note').text(hiddenNote(grid, unreported));
             if (!grid.namedRoles && state.roleFilter) {
                 $wrap.append(el('p', 'ea-empty', exactRoleFilter() !== null ?
                     'No role is called "' + state.roleFilter.slice(1, -1) + '".' :
@@ -1195,7 +1360,7 @@ require([
     }
 
     function isFiltered() {
-        if (state.filter) { return true; }
+        if (state.filter || inactiveFilter().on) { return true; }
         if (state.tabId === 'roles' && state.roleFilter) { return true; }
         var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
         return !!(hidden && (hidden.rows || hidden.columns));
@@ -1236,7 +1401,7 @@ require([
                 head.push('defaultApp (from roles)');
             }
         });
-        head.push('locked_out');
+        head.push('last_successful_login', 'locked_out');
         var rows = [head];
         $.each(users, function (i, user) {
             var row = [user.name];
@@ -1246,7 +1411,7 @@ require([
                     row.push(user.defaultAppEffective);
                 }
             });
-            row.push(user.locked_out ? 'Yes' : 'No');
+            row.push(lastLoginCsv(user), user.locked_out ? 'Yes' : 'No');
             rows.push(row);
         });
         return rows;
@@ -1298,6 +1463,15 @@ require([
             (rows[0].length - 1) + ' column(s).'];
         if (state.filter) {
             lines.push('Only the users matching "' + state.filter + '" were exported.');
+        }
+        var inactive = inactiveFilter();
+        if (inactive.on) {
+            lines.push('Only users who have gone ' + daysPhrase(inactive.days) +
+                ' without signing in were exported.');
+            if (unreportedLeftOut(inactive)) {
+                lines.push(unreportedLeftOut(inactive) +
+                    ' user(s) whose last sign-in Splunk does not report were left out.');
+            }
         }
         if (grid && state.roleFilter) {
             lines.push(exactRoleFilter() !== null ?
@@ -1658,12 +1832,18 @@ require([
                 'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
                 'Space ticks, and Tab moves on past the grid. ' +
+                'Not signed in for N days shows only users who have gone that long without signing in, ' +
+                'users who never have included (leave it blank to show everyone); it works on both tabs. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
-        return ACCESS_HINT + ' Each field is the value set on the user itself. An empty default app means the ' +
+        return ACCESS_HINT + ' Not signed in for N days shows only users who have gone that long without ' +
+            'signing in, users who never have included; leave it blank to show everyone. ' +
+            'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
+            'Last sign-in is the date Splunk last saw the user sign in successfully, in your time zone ' +
+            '(hover for the time); it is read-only and "never" means no successful sign-in. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
     }
@@ -1721,7 +1901,7 @@ require([
         }
         $root.append(renderTabs());
         $root.append(renderToolbar());
-        if (state.tabId === 'roles') { $root.append(renderViewOptions()); }
+        $root.append(renderViewOptions());
         $root.append(renderMessage());
         $root.append(renderLegend());
         $root.append(el('div', 'ea-table-wrap'));

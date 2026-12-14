@@ -457,8 +457,28 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   at least one role".
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
-  default", leaves the choice to the user's roles), **Locked out** and **Next
-  sign-in**.
+  default", leaves the choice to the user's roles), **Last sign-in**, **Locked
+  out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
+  last signed in successfully, in your browser's time zone (`2026-12-14`), with the
+  time and how long ago it was in its hover text. A native Splunk user who has
+  not signed in successfully says `never`. `not reported` means Splunk gave no
+  time for that user: it is shown for a user who does not sign in natively (SAML,
+  LDAP) and has none, for a value that is not a time, and for every user when
+  Splunk reports no sign-in time for anyone. Splunk's attribute is
+  `last_successful_login`; the page never writes it.
+
+**Not signed in for [ ] days**, next to **Filter users** on both tabs, keeps only the users
+who have gone at least that many days without signing in; users who never have are
+included. Leave it blank to show everyone. Type a whole number from 1 to 36,500; anything
+else (`abc`, `0`, `1.5`) is not applied, and a note under the box says so
+(`Not applied: enter a whole number of days from 1 to 36,500, such as 90.`). It applies after
+the same short pause as **Filter users**, both must match, and its text is kept when you move
+between tabs. The days are counted on the Splunk server's clock. Users whose last sign-in
+Splunk does not report are left out and counted in the `Hidden:` line
+(`Hidden: 1 user(s) whose last sign-in Splunk does not report.`), which is also shown on the
+Settings tab. When Splunk reports no sign-in time for anyone, the box is disabled with a note
+saying so. An unsaved change on a user the filter hides is kept, still counted in **Save**
+and tagged `hidden by filter` in the review, as with **Filter users**.
 
 Every staged change can be undone on its own where it is shown. A changed
 settings field is outlined and has an **x** beside it, which puts the loaded
@@ -562,13 +582,17 @@ the server, and read-only users can use it too.
   page is open), a shaded cell says `I` (inherited). Anything else is blank.
 - **Settings**: one column each for `realname`, `email`, `tz` and `defaultApp`
   (the value set on the user itself, blank when the user takes their roles'
-  default) and `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
+  default), `last_successful_login` (the time of the last successful sign-in as ISO 8601
+  UTC to the second, such as `2026-12-14T10:26:21Z`, or `never`, or `not reported`) and
+  `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
   on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user
   gets in the end. **Next sign-in** is not exported: Splunk does not report it.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
-- The export follows **Filter users**: only the users matching it are exported,
-  and the button then reads **Export filtered CSV**. On the Roles tab it also
+- The export follows **Filter users** and **Not signed in for N days**: only the users
+  matching them are exported, and the button then reads **Export filtered CSV**. With
+  the days filter on, the page adds `Only users who have gone 30 days or more without signing
+  in were exported.` and how many users with no reported sign-in were left out. On the Roles tab it also
   follows **Filter roles** (only the role columns matching it are exported, and
   the page says so), **Hide rows with no ticks** and **Hide columns with no ticks**, and
   the page says how many users or role columns they left out. It is disabled
@@ -1485,7 +1509,11 @@ caller), `roles` (every role the caller may see, with its `imported_roles`),
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
-`defaultAppEffective`, `defaultAppSource` and `locked_out`.
+`defaultAppEffective`, `defaultAppSource`, `locked_out`, `last_login` (epoch seconds of the
+last successful sign-in, or null), `last_login_status` (`signed_in`, `never` or
+`not_reported`) and `last_login_days` (whole days before `server_time`, or null). The top
+level also has `last_login_reported` (whether Splunk gave a sign-in time for any listed
+user) and `server_time` (the server's clock, epoch seconds).
 
 Each entry of `roles` also carries `access`, the role's own values (never Splunk's `imported_`
 ones) that the page merges for the panel: the lists `srchIndexesAllowed`, `srchIndexesDefault`,
@@ -1670,6 +1698,11 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   be set; use **Settings > Users**. Locking an account is not offered (Splunk
   ignores it), and whether a new password has been required cannot be shown
   (Splunk does not report it).
+- **Last sign-in** was observed on Splunk Enterprise 10.6.1 for native users only: the
+  value is missing for a user who has never signed in, `0` after only a failed sign-in (both
+  read `never`), and the time after a successful one, a sign-in through the REST API
+  included. It was not observed for SAML or LDAP users, on Splunk 9.3 or on Splunk Cloud
+  Platform; there the page says `not reported` wherever Splunk gives no time.
 - Users whose type is not `Splunk` are read-only. The `type` values Splunk
   reports for LDAP and SAML users were not observed, so that is a guess made
   safe by refusing everything else.

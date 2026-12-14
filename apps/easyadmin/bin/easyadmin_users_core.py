@@ -45,6 +45,11 @@ What splunkd does with each field was observed on 10.6.1 (see the README):
   1023 characters, counted as characters (1023 emoji are stored), and 1024 is
   refused with HTTP 400 "exceeds maximum length of 1024 characters".
 
+* ``last_successful_login`` (a read-only attribute of a user) was observed on 10.6.1.1 as: the key
+  absent for a native user who never signed in, ``0`` after only a failed sign-in, and epoch
+  seconds (an int in JSON, a string through ``| rest``) after a sign-in, REST ones included. A SAML
+  or LDAP user and Splunk 9.3 could not be observed, so nothing is inferred for them.
+
 Must remain valid on Python 3.9 as well as 3.13: no match statements, no
 "X | Y" annotations.
 """
@@ -52,6 +57,7 @@ Must remain valid on Python 3.9 as well as 3.13: no match statements, no
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 
 import easyadmin_core as core
@@ -190,6 +196,30 @@ def _whole_number(value):
     return int(text) if _WHOLE_NUMBER_RE.match(text) else None
 
 
+LAST_LOGIN_FIELD = "last_successful_login"
+# 31 Dec 9999: the latest time a JavaScript Date can show, so the page never draws "Invalid Date".
+LAST_LOGIN_MAX = 253402300799
+DAY_SECONDS = 86400
+
+
+def last_login(content, native, reported, now):
+    """(epoch, status, days) of a user's last successful sign-in.
+
+    status is "signed_in" (a positive epoch), "never" (a native user with the key absent or 0:
+    observed on 10.6.1.1) or "not_reported". A user who is not native Splunk (SAML, LDAP) with no
+    usable time is "not_reported", never "never": whether Splunk tracks it for them could not be
+    observed. So is any malformed value, and every user when no listed user carries the key.
+    days counts whole days up to ``now`` (the server's clock) and is 0 for a time in the future.
+    """
+    raw = content.get(LAST_LOGIN_FIELD)
+    epoch = _whole_number(raw)
+    if epoch is not None and 0 < epoch <= LAST_LOGIN_MAX:
+        return epoch, "signed_in", max(0, (now - epoch) // DAY_SECONDS)
+    if reported and native and (raw is None or epoch == 0):
+        return None, "never", None
+    return None, "not_reported", None
+
+
 def role_access(content):
     """One role's own access values, as the page merges them.
 
@@ -313,10 +343,11 @@ def effective_access(role_names, roles_by_name, user_default_app=""):
     ])
 
 
-def _user_row(entry, imports):
+def _user_row(entry, imports, reported=True, now=0):
     content = entry.get("content") or {}
     roles = as_list(content.get("roles"))
     reason = read_only_reason(content.get("type"))
+    login, login_status, login_days = last_login(content, reason is None, reported, now)
     # The roles reached through the user's own roles' imports. The "" key is a
     # stand-in for the user: no role has an empty name.
     with_user = dict(imports)
@@ -339,6 +370,9 @@ def _user_row(entry, imports):
         "defaultAppEffective": as_text(content.get("defaultApp")),
         "defaultAppSource": as_text(content.get("defaultAppSourceRole")),
         "locked_out": core._is_true(content.get("locked-out")),
+        "last_login": login,
+        "last_login_status": login_status,
+        "last_login_days": login_days,
     }
 
 
@@ -349,13 +383,21 @@ def _field_record(name, label, kind):
     return record
 
 
-def build_model(user_entries, role_entries, app_names, context):
-    """Shape users, roles and apps into the payload the page renders."""
+def build_model(user_entries, role_entries, app_names, context, now=None):
+    """Shape users, roles and apps into the payload the page renders.
+
+    ``now`` is the server's clock in epoch seconds (tests pass a fixed one): how long ago a user
+    signed in is worked out here, so it agrees with splunkd's own times whatever the browser says.
+    """
+    now = int(time.time() if now is None else now)
     roles = sorted((e for e in role_entries if e.get("name")), key=lambda e: e["name"].lower())
     imports = dict((e["name"], as_list((e.get("content") or {}).get("imported_roles")))
                    for e in roles)
     users = sorted((e for e in user_entries if e.get("name")), key=lambda e: e["name"].lower())
     context = context or {}
+    # Splunk "reports" the field when any listed user carries the key; when none does (perhaps 9.3)
+    # an absent key says nothing, so no row claims "never".
+    reported = any(LAST_LOGIN_FIELD in (e.get("content") or {}) for e in users)
     return {
         "can_edit": EDIT_CAPABILITY in as_list(context.get("capabilities")),
         "user_name": as_text(context.get("username")),
@@ -364,7 +406,9 @@ def build_model(user_entries, role_entries, app_names, context):
                    "access": role_access(e.get("content") or {})} for e in roles],
         "limits": [dict(l) for l in LIMIT_FIELDS],
         "apps": sorted(set(n for n in app_names if n), key=lambda n: n.lower()),
-        "users": [_user_row(e, imports) for e in users],
+        "users": [_user_row(e, imports, reported, now) for e in users],
+        "last_login_reported": reported,
+        "server_time": now,
         "fields": [_field_record(n, label, kind) for n, label, kind in SETTINGS_FIELDS],
     }
 

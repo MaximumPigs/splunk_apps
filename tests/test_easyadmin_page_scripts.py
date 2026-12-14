@@ -16,6 +16,7 @@ instead, so the check can never silently skip there.
 """
 
 import csv
+import datetime
 import glob
 import io
 import json
@@ -1972,3 +1973,176 @@ def test_a_malformed_theme_in_the_address_no_longer_stops_the_page(node, tmp_pat
     page = run_page(node, tmp_path, view, search="?theme=%E0%A4%A", prefs={"theme": "dark"})
     assert page["errors"] == [], failures(page)
     assert len(page["reloads"]) == 1, page["reloads"]   # it reloads into the preferred theme
+
+
+# ------------------------------------- last sign-in and the inactivity filter (item 183)
+
+LOGIN_NOW = 1797260000
+LOGIN_DAY = 86400
+ALICE_AT = LOGIN_NOW - 5 * LOGIN_DAY
+BOB_AT = LOGIN_NOW - 40 * LOGIN_DAY
+INACTIVE = ".ea-inactive-days"
+INACTIVE_NOTE = ".ea-inactive-note"
+USER_NAMES = ".ea-table th.ea-user .ea-user-name"
+HIDDEN_NOTE = ".ea-hidden-note"
+LOGIN_PROBES = [USER_NAMES, INACTIVE, INACTIVE_NOTE, HIDDEN_NOTE, ".ea-table-wrap", ".ea-table thead th.ea-setting",
+                ".ea-last-login", ".ea-setting-cell .ea-none", ".ea-empty", ".ea-view-options", ".ea-review-line"]
+
+
+def login_users(reported=True):
+    """alice 5 days ago, bob 40, carol (native) never, dave (SAML) not reported."""
+    def user(name, **extra):
+        content = {"type": "Splunk", "roles": ["user"], "realname": "", "email": "", "tz": "",
+                   "defaultApp": "launcher", "defaultAppIsUserOverride": False,
+                   "defaultAppSourceRole": "system", "locked-out": False}
+        content.update(extra)
+        return {"name": name, "content": content}
+    users = [user("alice", last_successful_login=ALICE_AT, realname="Alice Example"),
+             user("bob", last_successful_login=str(BOB_AT)), user("carol"), user("dave", type="SAML")]
+    if not reported:
+        for entry in users:
+            entry["content"].pop("last_successful_login", None)
+    return users
+
+
+def login_model(reported=True):
+    entries = login_users(reported)
+    return users_core.build_model(entries, [{"name": n, "content": {}} for n in ("user", "power", "admin")],
+                                  ["search"], {"username": "admin", "capabilities": ["edit_user"],
+                                               "roles": ["admin"]}, now=LOGIN_NOW)
+
+
+def login_page(node, tmp_path, steps=(), reported=True, tab=None):
+    steps = ([{"click": ".ea-tab", "nth": 1}] if tab != "roles" else []) + list(steps)
+    page = run_page(node, tmp_path, "user_management", model=login_model(reported), steps=steps,
+                    probe=LOGIN_PROBES)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def local_date(epoch):
+    return datetime.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d")
+
+
+def test_settings_draws_a_last_sign_in_column_with_a_date_never_and_not_reported(node, tmp_path):
+    page = login_page(node, tmp_path)
+    heads = names(page, ".ea-table thead th.ea-setting")
+    # Between Default app and Locked out.
+    assert heads[-4].startswith("Default app") and heads[-3].startswith("Last sign-in"), heads
+    assert heads[-2] == "Locked out", heads
+    assert names(page, ".ea-last-login") == [local_date(ALICE_AT), local_date(BOB_AT)]
+    assert attr_of(page, ".ea-last-login", "datetime") == [
+        datetime.datetime.fromtimestamp(ALICE_AT, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        datetime.datetime.fromtimestamp(BOB_AT, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
+    title = attr_of(page, ".ea-last-login", "title")[0]
+    assert title.startswith("Last signed in %s " % local_date(ALICE_AT)) and title.endswith("5 days ago"), title
+    assert "never" in names(page, ".ea-setting-cell .ea-none")
+    assert "not reported" in names(page, ".ea-setting-cell .ea-none")
+
+
+def test_a_sign_in_under_a_day_ago_is_less_than_a_day_ago_not_today(node, tmp_path):
+    # Days are whole 24-hour periods on the server's clock: 23 hours ago is 0 days, yet usually
+    # another calendar date, so the hover text must not say "today" beside yesterday's date.
+    entries = login_users()
+    entries[0]["content"]["last_successful_login"] = LOGIN_NOW - 23 * 3600
+    model = users_core.build_model(entries, [{"name": "user", "content": {}}], ["search"],
+                                   {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]},
+                                   now=LOGIN_NOW)
+    page = run_page(node, tmp_path, "user_management", model=model, steps=[{"click": ".ea-tab", "nth": 1}],
+                    probe=LOGIN_PROBES)
+    assert page["errors"] == [], failures(page)
+    title = attr_of(page, ".ea-last-login", "title")[0]
+    assert title.endswith(", less than a day ago"), title
+    assert "today" not in title, title
+
+
+def test_a_30_day_filter_keeps_the_stale_and_never_users_on_both_tabs_and_counts_the_rest(node, tmp_path):
+    for tab in ("settings", "roles"):
+        page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}], tab=tab)
+        assert sorted(names(page, USER_NAMES)) == ["bob", "carol"], (tab, names(page, USER_NAMES))
+        assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-inactive"] == "30"
+        assert names(page, HIDDEN_NOTE) == ["Hidden: 1 user(s) whose last sign-in Splunk does not report."]
+        assert not attr_of(page, INACTIVE, "aria-invalid")[0]
+
+
+def test_the_inactivity_filter_and_filter_users_must_both_match(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "1"}, {"fill": ".ea-filter", "value": "alice"}])
+    assert names(page, USER_NAMES) == ["alice"]
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "alice"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "alice" and have gone 30 days or more without signing in.'
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "9000"}])
+    assert names(page, USER_NAMES) == ["carol"]
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "dave"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "dave" and have gone 30 days or more without signing in.'
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "zzz"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "zzz" and have gone 30 days or more without signing in.'
+
+
+@pytest.mark.parametrize("text", ["abc", "0", "-3", "1.5", "36501", "1e3", "1234567", " 3x"])
+def test_an_invalid_number_of_days_is_not_applied_and_says_why(node, tmp_path, text):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": text}])
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol", "dave"]
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-inactive"] == ""
+    assert attr_of(page, INACTIVE, "aria-invalid") == ["true"]
+    assert names(page, INACTIVE_NOTE) == [
+        "Not applied: enter a whole number of days from 1 to 36,500, such as 90."]
+    assert names(page, HIDDEN_NOTE) in ([], [""])
+
+
+def test_clearing_the_days_box_removes_the_filter_and_the_note(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "abc"}, {"fill": INACTIVE, "value": ""}])
+    assert len(names(page, USER_NAMES)) == 4
+    assert not attr_of(page, INACTIVE, "aria-invalid")[0]
+    assert names(page, INACTIVE_NOTE) == [""]
+
+
+def test_the_days_text_is_kept_across_tabs(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"click": ".ea-tab", "nth": 0}])
+    assert sorted(names(page, USER_NAMES)) == ["bob", "carol"]
+
+
+def test_when_splunk_reports_no_sign_in_times_the_filter_is_off_and_every_cell_says_so(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}], reported=False)
+    assert len(names(page, USER_NAMES)) == 4
+    assert names(page, ".ea-setting-cell .ea-none").count("not reported") == 4
+    assert "disabled" in page["probes"][INACTIVE][0]["attrs"]
+    assert names(page, INACTIVE_NOTE) == ["Splunk does not report when users last signed in, so this filter is off."]
+
+
+def test_the_settings_csv_has_the_sign_in_column(node, tmp_path):
+    page = login_page(node, tmp_path, [{"click": "button.ea-export"}])
+    rows = csv_rows(page["downloads"][0])
+    head = rows[0]
+    assert head.index("last_successful_login") == head.index("locked_out") - 1
+    got = dict((row[0], row[head.index("last_successful_login")]) for row in rows[1:])
+    utc = lambda epoch: datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert got == {"alice": utc(ALICE_AT), "bob": utc(BOB_AT), "carol": "never", "dave": "not reported"}
+
+
+@pytest.mark.parametrize("tab", ["settings", "roles"])
+def test_the_export_follows_the_inactivity_filter_and_says_so(node, tmp_path, tab):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"click": "button.ea-export"}], tab=tab)
+    rows = csv_rows(page["downloads"][0])
+    assert sorted(row[0] for row in rows[1:]) == ["bob", "carol"]
+    assert "Only users who have gone 30 days or more without signing in were exported." in page["root_text"]
+    assert "1 user(s) whose last sign-in Splunk does not report were left out." in page["root_text"]
+
+
+def test_a_change_the_inactivity_filter_hides_is_still_staged_and_tagged_in_the_review(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'},
+             {"fill": INACTIVE, "value": "30"}, {"click": ".ea-save"}]
+    page = login_page(node, tmp_path, steps, tab="roles")
+    assert [("hidden by filter" in line["text"]) for line in page["probes"][".ea-review-line"]] == [True]
+
+
+def test_a_save_never_names_the_sign_in_time(node, tmp_path):
+    # Characterisation: the page sends only what was edited.
+    steps = [{"fill": 'input.ea-setting-input[data-user="alice"][data-field="email"]', "value": "a@example.com",
+              "change": True}] + SAVE
+    page = login_page(node, tmp_path, steps)
+    posts = [r for r in page["requests"] if r["method"] == "POST"]
+    assert len(posts) == 1 and "a@example.com" in posts[0]["data"], page["requests"]
+    assert "last_successful_login" not in posts[0]["data"]

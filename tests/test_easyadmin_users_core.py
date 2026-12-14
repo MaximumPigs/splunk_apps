@@ -837,3 +837,100 @@ def test_fifty_roles_of_two_hundred_capabilities_merge_quickly():
     got = users_core.effective_access(["role%03d" % i for i in range(0, 500, 10)], lookup)
     assert time.time() - began < 1.0
     assert len(got["capabilities"]) == 200 and len(got["roles"]) == 500
+
+
+# ------------------------------------------------------------ last sign-in
+#
+# What splunkd reports for last_successful_login was observed on 10.6.1.1 (item 183): the key is
+# absent for a native user who never signed in, 0 after only a failed sign-in, epoch seconds after a
+# sign-in (an int in JSON, a string through "| rest"). SAML, LDAP and 9.3 were not observable.
+
+NOW = 1797260000
+DAY = 86400
+
+
+def login_model(users, now=NOW):
+    return users_core.build_model(
+        [{"name": n, "content": c} for n, c in users.items()], [], [], {}, now=now)
+
+
+def test_a_sign_in_time_gives_the_epoch_status_and_whole_days_on_the_servers_clock():
+    m = login_model({"a": user_content(last_successful_login=NOW - 40 * DAY - 1),
+                     "b": user_content(last_successful_login=NOW - 40 * DAY + 1)})
+    assert row(m, "a")["last_login"] == NOW - 40 * DAY - 1
+    assert row(m, "a")["last_login_status"] == "signed_in"
+    assert row(m, "a")["last_login_days"] == 40
+    assert row(m, "b")["last_login_days"] == 39
+    assert m["server_time"] == NOW
+
+
+def test_a_sign_in_time_sent_as_text_by_rest_reads_the_same():
+    m = login_model({"a": user_content(last_successful_login=str(NOW - 5 * DAY))})
+    assert row(m, "a")["last_login"] == NOW - 5 * DAY
+    assert row(m, "a")["last_login_status"] == "signed_in"
+    assert row(m, "a")["last_login_days"] == 5
+
+
+def test_a_native_user_with_no_key_or_zero_has_never_signed_in():
+    m = login_model({"seen": user_content(last_successful_login=NOW),
+                     "absent": user_content(), "zero": user_content(last_successful_login=0),
+                     "zero_text": user_content(last_successful_login="0")})
+    for name in ("absent", "zero", "zero_text"):
+        assert row(m, name)["last_login"] is None
+        assert row(m, name)["last_login_status"] == "never"
+        assert row(m, name)["last_login_days"] is None
+
+
+def test_a_user_who_does_not_sign_in_natively_is_never_called_never():
+    m = login_model({"seen": user_content(last_successful_login=NOW),
+                     "saml_absent": user_content(type="SAML"),
+                     "ldap_zero": user_content(type="LDAP", last_successful_login=0),
+                     "saml_seen": user_content(type="SAML", last_successful_login=NOW - DAY)})
+    assert row(m, "saml_absent")["last_login_status"] == "not_reported"
+    assert row(m, "ldap_zero")["last_login_status"] == "not_reported"
+    assert row(m, "saml_seen")["last_login_status"] == "signed_in"
+    assert row(m, "saml_seen")["last_login_days"] == 1
+
+
+@pytest.mark.parametrize("value", ["abc", -5, True, 1.5, 253402300800, "", "1e3", [1], {"a": 1}])
+def test_a_malformed_sign_in_time_is_not_reported_and_never_raises(value):
+    m = login_model({"seen": user_content(last_successful_login=NOW),
+                     "u": user_content(last_successful_login=value)})
+    assert row(m, "u")["last_login"] is None
+    assert row(m, "u")["last_login_status"] == "not_reported"
+    assert row(m, "u")["last_login_days"] is None
+
+
+def test_the_latest_time_a_page_can_draw_is_still_a_sign_in():
+    m = login_model({"u": user_content(last_successful_login=253402300799)})
+    assert row(m, "u")["last_login_status"] == "signed_in"
+
+
+def test_when_no_user_carries_the_key_nobody_is_called_never():
+    m = login_model({"a": user_content(), "b": user_content()})
+    assert m["last_login_reported"] is False
+    assert [u["last_login_status"] for u in m["users"]] == ["not_reported", "not_reported"]
+    # One user with a 0 is enough to say Splunk reports the field.
+    m = login_model({"a": user_content(), "b": user_content(last_successful_login=0)})
+    assert m["last_login_reported"] is True
+    assert row(m, "a")["last_login_status"] == "never"
+
+
+def test_a_sign_in_in_the_future_is_zero_days_ago():
+    m = login_model({"u": user_content(last_successful_login=NOW + 3 * DAY)})
+    assert row(m, "u")["last_login_days"] == 0
+
+
+def test_the_model_uses_the_clock_when_no_time_is_given():
+    m = users_core.build_model([], [], [], {})
+    assert abs(m["server_time"] - __import__("time").time()) < 5
+
+
+def test_the_sign_in_time_is_never_written_back(monkeypatch):
+    # Characterisation: passes before and after the feature.
+    gateway = FakeGateway({"u": user_content(last_successful_login=NOW)})
+    result = users_core.submit_changes(gateway, [setting("u", "email", "u@example.com", "")])
+    assert gateway.writes == [("u", {"email": "u@example.com"})]
+    assert result["updated"] == 1
+    with pytest.raises(core.EasyAdminError, match="is not a user attribute this app edits"):
+        users_core.parse_changes([setting("u", "last_successful_login", "1", "")], {"user"})

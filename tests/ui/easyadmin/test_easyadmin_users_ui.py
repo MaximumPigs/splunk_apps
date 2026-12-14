@@ -170,8 +170,8 @@ def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_pa
     _open_tab(page, "Settings")
     shot(page, "user_management-settings")
     heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
-    assert heads == ["User", "Full name", "Email", "Time zone", "Default app", "Locked out",
-                     "Next sign-in"]
+    assert heads == ["User", "Full name", "Email", "Time zone", "Default app",
+                     "Last sign-in", "Locked out", "Next sign-in"]
     assert _input(page, user, "realname").count() == 1
     assert _input(page, user, "defaultApp").evaluate("e => e.tagName") == "SELECT"
     # Nobody is locked out, so there is no Unlock box on this row.
@@ -701,9 +701,13 @@ def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
     _hide(page, "rows", True)
     assert _user_rows(page) == [name]
     _open_tab(page, "Settings")
-    assert page.locator(ROOT + " .ea-view-options").count() == 0
+    # The Settings tab has no hide boxes. Its row under the toolbar holds only the Hidden: note
+    # (item 183) and is not shown while that is empty, so there is no blank strip.
+    assert page.locator(ROOT + " .ea-view-options input").count() == 0
+    assert not page.locator(ROOT + " .ea-view-options").is_visible()
     _open_tab(page, "Roles")
-    assert page.locator(ROOT + " .ea-view-options").count() == 1
+    assert page.locator(ROOT + " .ea-view-options input").count() == 2
+    assert page.locator(ROOT + " .ea-view-options").is_visible()
 
 
 def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
@@ -1529,3 +1533,81 @@ def test_the_open_help_keeps_clear_of_the_access_panel(access_page, access_roles
     for inner in (" .ea-key", " .ea-help p"):
         box = page.locator(ROOT + inner).bounding_box()
         assert box["x"] + box["width"] <= panel["x"] + 1, (inner, box, panel)
+
+
+# ------------------------------------------------------------- last sign-in (item 183)
+
+DAYS = ROOT + " .ea-inactive-days"
+
+
+def _settle_days(page, days):
+    """Type into the days box and wait for the redraw that names it."""
+    page.locator(DAYS).fill(days)
+    page.wait_for_selector('%s .ea-table-wrap[data-inactive="%s"]' % (ROOT, days if days.isdigit() else ""))
+
+
+def _two_users(sandbox):
+    """One user who signed in just now (a REST sign-in sets the time) and one who never has."""
+    seen, password = sandbox.create_user(roles=["user"], label="easyadmin_uls")
+    never, _p = sandbox.create_user(roles=["user"], label="easyadmin_uln")
+    sandbox.client.as_user(seen, password)
+    return seen, never
+
+
+def _login_cell(page, user):
+    row = page.locator('%s tr:has(th.ea-user .ea-user-name:text-is("%s"))' % (ROOT, user))
+    return row.locator("td").nth(4)  # full name, email, time zone, default app, then Last sign-in
+
+
+def test_the_settings_tab_shows_the_browsers_date_of_the_last_sign_in_and_never(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    expected = page.evaluate(
+        "() => { const d = new Date(); const p = n => (n < 10 ? '0' : '') + n;"
+        " return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }")
+    shown = _login_cell(page, seen).locator("time.ea-last-login")
+    # A test that runs across midnight could see the next day's date; allow for it.
+    assert shown.inner_text().strip() in (expected, page.evaluate(
+        "() => { const d = new Date(Date.now() + 120000); const p = n => (n < 10 ? '0' : '') + n;"
+        " return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }"))
+    assert shown.get_attribute("title").endswith("less than a day ago")
+    assert _login_cell(page, never).inner_text().strip() == "never"
+    shot(page, "user_management-last-sign-in")
+
+
+def test_not_signed_in_for_days_keeps_users_who_never_signed_in_and_drops_recent_ones(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, "splktest")  # only this suite's throwaway users
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+    _settle_days(page, "1")
+    assert _name_cell(page, seen).count() == 0
+    assert _name_cell(page, never).count() == 1
+    shot(page, "user_management-not-signed-in-for")
+    _open_tab(page, "Roles")  # the filter works on both tabs and is kept
+    assert page.locator(DAYS).input_value() == "1"
+    assert _name_cell(page, seen).count() == 0 and _name_cell(page, never).count() == 1
+    _open_tab(page, "Settings")
+    page.locator(DAYS).fill("")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive=""]')
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+
+
+def test_a_days_value_that_is_not_a_number_is_not_applied_and_says_why(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, "splktest")
+    page.locator(DAYS).fill("abc")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive=""]')
+    assert page.locator(DAYS).get_attribute("aria-invalid") == "true"
+    assert page.locator(ROOT + " .ea-inactive-note").inner_text() == \
+        "Not applied: enter a whole number of days from 1 to 36,500, such as 90."
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+    shot(page, "user_management-not-signed-in-for-invalid")
+    page.locator(DAYS).fill("30")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive="30"]')
+    assert page.locator(DAYS).get_attribute("aria-invalid") is None
+    assert page.locator(ROOT + " .ea-inactive-note").inner_text() == ""

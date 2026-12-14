@@ -101,7 +101,8 @@ the settings written.
 User management does the same for users. It has one grid of users against
 roles, and a table of each user's full name, email, time zone and default app,
 with an action to unlock a locked-out account and one to require a new password
-at the next sign-in. Everything staged is saved at once. Users whose roles come
+at the next sign-in. It shows each user's last sign-in, and a filter keeps the users who have
+not signed in for a number of days. Everything staged is saved at once. Users whose roles come
 from LDAP or SAML are listed read-only. Passwords are never typed into the page.
 
 It runs on the search head only, collects no data, and needs no configuration.
