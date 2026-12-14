@@ -130,6 +130,13 @@ class SplunkdGateway(object):
         # count=0 lifts the default page size of 30; the page shows every role.
         return self._entries(self._request("/services/authorization/roles", getargs={"count": 0}))
 
+    def list_users(self):
+        # Role management counts holders from this. count=0 lifts the page size of 30, and f=roles
+        # drops each user's ~250 capabilities, which the counts do not need (observed with
+        # | rest). UsersGateway overrides this without f: User management needs every field.
+        return self._entries(self._request("/services/authentication/users",
+                                           getargs={"count": 0, "f": "roles"}))
+
     def list_indexes(self):
         # datatype=all includes metrics indexes, which the default omits.
         return self._entries(self._request(

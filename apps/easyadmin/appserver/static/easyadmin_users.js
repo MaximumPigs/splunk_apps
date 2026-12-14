@@ -107,6 +107,37 @@ require([
     };
     var filterTimer = null;
 
+    // Role management links here with ?role=<name>: show the users who hold that role. The
+    // value only ever goes into the Filter roles field and is compared as text; it never reaches
+    // a request or the page's markup. Quotes make the filter an exact name (a plain "admin"
+    // would also match sc_admin, and the rows would not match the count that sent the person).
+    // The field and the box stay editable, and the address is left as it is, so a reload shows
+    // the same list. An empty or malformed value (urlParam gives null) is ignored.
+    (function applyRoleFromAddress() {
+        var wanted = (common.urlParam('role') || '').replace(/^\s+|\s+$/g, '');
+        if (!wanted) { return; }
+        state.tabId = 'roles';
+        state.roleFilter = state.roleFilterDraft = '"' + wanted + '"';
+        state.hideEmptyRows = true;
+    }());
+
+    // The name a quoted Filter roles asks for, else null (the text is a substring then).
+    function exactRoleFilter() {
+        var text = state.roleFilter;
+        if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+            return text.slice(1, -1).toLowerCase();
+        }
+        return null;
+    }
+
+    // Whether the role filter keeps this role's column. One rule for the grid, the review list
+    // and the export, so they cannot disagree.
+    function roleFilterMatches(name) {
+        var exact = exactRoleFilter();
+        if (exact !== null) { return name.toLowerCase() === exact; }
+        return name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) !== -1;
+    }
+
     // state.filter / state.roleFilter are what the grid shows; the drafts are
     // what the fields hold. Only the timer (or a full render, which rebuilds
     // the fields from the drafts) copies draft to shown, so a click during the
@@ -384,7 +415,6 @@ require([
             order[field.name] = i;
         });
         var userNeedle = state.filter.toLowerCase();
-        var roleNeedle = state.roleFilter.toLowerCase();
         var userHidden = function (name) {
             if (!userNeedle) { return false; }
             var row = state.byName[name];
@@ -431,7 +461,7 @@ require([
                 to: state.rolePending[name] ? 'ticked' : 'unticked',
                 note: keep, locked: keep ? 'A user must keep at least one role.' : '',
                 hidden: userHidden(parts[0]) ||
-                    (!!roleNeedle && parts[2].toLowerCase().indexOf(roleNeedle) === -1) });
+                    (!!state.roleFilter && !roleFilterMatches(parts[2])) });
         }
         for (name in state.settingPending) {
             parts = name.split(SEP);
@@ -626,7 +656,8 @@ require([
             $bar.append(el('input', 'ea-role-filter')
                 .attr({
                     type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
-                    title: 'Shows only the role columns whose name contains the text'
+                    title: 'Shows only the role columns whose name contains the text. ' +
+                        'Put a name in double quotes to show only that role.'
                 })
                 .val(state.roleFilterDraft)
                 .on('input', function () {
@@ -782,11 +813,8 @@ require([
     }
 
     function visibleRoles() {
-        var needle = state.roleFilter.toLowerCase();
-        if (!needle) { return state.data.roles; }
-        return $.grep(state.data.roles, function (role) {
-            return role.name.toLowerCase().indexOf(needle) !== -1;
-        });
+        if (!state.roleFilter) { return state.data.roles; }
+        return $.grep(state.data.roles, function (role) { return roleFilterMatches(role.name); });
     }
 
     // For each user, how many roles they hold (saved or staged) in columns that
@@ -1123,7 +1151,9 @@ require([
             $wrap.attr('data-hide', hideStamp());
             $root.find('.ea-hidden-note').text(hiddenNote(grid));
             if (!grid.namedRoles && state.roleFilter) {
-                $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
+                $wrap.append(el('p', 'ea-empty', exactRoleFilter() !== null ?
+                    'No role is called "' + state.roleFilter.slice(1, -1) + '".' :
+                    'No roles match "' + state.roleFilter + '".'));
             } else if (!grid.roles.length) {
                 // No role column left means no user has a tick either: name both boxes.
                 $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
@@ -1270,7 +1300,9 @@ require([
             lines.push('Only the users matching "' + state.filter + '" were exported.');
         }
         if (grid && state.roleFilter) {
-            lines.push('Only the role columns matching "' + state.roleFilter + '" were exported.');
+            lines.push(exactRoleFilter() !== null ?
+                'Only the role column ' + state.roleFilter + ' was exported.' :
+                'Only the role columns matching "' + state.roleFilter + '" were exported.');
         }
         if (grid && grid.hidden.rows) {
             lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
@@ -1619,7 +1651,8 @@ require([
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
-                'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
+                'Filter roles shows only the role columns whose name contains the text (put a name in ' +
+                'double quotes to show only that role); an unsaved ' +
                 'change on a role it hides is kept and still counted in Save. ' +
                 'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
                 'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +

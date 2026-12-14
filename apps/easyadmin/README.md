@@ -69,6 +69,7 @@ Open **Easy Admin > Role management**.
 
 | Control | What it does |
 | --- | --- |
+| **The user count after a role's name** | How many users hold the role **directly**, as `0 users`, `1 user` or `12 users`; a user who has it only through an imported role is not counted. Hover a count to see who: the first 50 names, then `and N more`. A count above 0 is a link that opens **User management** on those users (see "User management"). `0 users` is plain text, because there would be nothing to open. It is on every tab. A role you have staged with **New role** or **Clone** has none until it is saved. The count needs `edit_user` (see "Permissions and security"): without it every row reads `users not shown`, with the reason on hover. If Splunk refuses to list the users, the page still loads, the rows read `users not shown` and one line says why. |
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. Like **Filter roles** it applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. When a filter leaves nothing, the page names the text: `No roles match "abc".`, `No columns match "abc".`, or both in one line. |
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
@@ -169,6 +170,8 @@ is exported.
   `<attribute> (imported)` column holding what the imported roles provide.
   A list, such as several providers, is written as one cell with the values
   separated by commas.
+- Every tab has a `user count` column after `role`: how many users hold the role
+  directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
 - The export follows the filters: only the roles matching **Filter roles**, on
@@ -391,7 +394,7 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   role is attempted; any that Splunk refuses are listed with Splunk's reason
   and stay marked as unsaved, while the others are applied.
 - **Effective immediately**, as with any role edit, for every user holding the
-  role.
+  role. The count after the role's name says how many that is.
 - A malformed request, or one naming an attribute the app does not edit, is
   rejected whole and changes nothing.
 
@@ -437,7 +440,13 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   many were hidden. The boxes are not drawn on the Settings tab.
   **Filter roles** (next to **Filter users**, on this tab only) shows only the
   role columns whose name contains the text, ignoring case, as on Role
-  management; the users listed do not change. It applies after a short pause
+  management; the users listed do not change. Put a name in double quotes
+  (`"power"`) to show only the role with exactly that name, ignoring case.
+  Opening the page with `?role=<name>` in the address (the link from the count
+  on Role management) fills **Filter roles** with the name in double quotes, ticks
+  **Hide rows with no ticks** and opens the Roles tab, so the rows are the users
+  the count counted; both stay editable, and an empty or malformed `role` is
+  ignored. A name no role has says `No role is called "<name>".` It applies after a short pause
   in typing, its text is kept when you move to Settings and back, and with no
   match the grid says `No roles match "<text>".` The header tick boxes and the
   two hide boxes work on the columns it leaves, so filtering to one role and
@@ -1371,6 +1380,11 @@ capabilities:
   `edit_user` and no more sees only the roles and users it may grant, and
   asking to grant a role it may not is refused. A user without `edit_user` sees
   only their own row. (Both observed on Splunk Enterprise 10.6.1.)
+- The user count on Role management needs `edit_user` too, because without it
+  Splunk lists only your own user and a count made from that would be wrong. The
+  page makes no request for users then, and shows `users not shown`. An editor
+  whose list Splunk narrows sees counts of the users that account can see, which
+  is the list the link opens.
 - The app is visible to `admin` and `sc_admin` by default. To open it to
   another role, change the app's read permission with **Permissions...** on the
   App management page, or in **Apps > Manage Apps**.
@@ -1416,7 +1430,10 @@ GET  /services/easyadmin/roles
 POST /services/easyadmin/roles
 ```
 
-`GET` returns `roles`, `can_edit`, `user_roles` and `tabs`. A checkbox tab
+`GET` returns `roles`, `can_edit`, `user_roles`, `users_shown`, `users_note` and `tabs`. Each
+entry of `roles` has `users`: `{"count": n, "names": [...]}` with the exact count and at most
+50 names, or `null` when the counts are not shown (`users_shown` is then false, and
+`users_note` holds the reason when Splunk refused to list the users). A checkbox tab
 (`"type": "matrix"`) has `fields`, `columns` and, per role and attribute,
 `explicit` entries and an `effective` map of other items to the reason. A
 settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,

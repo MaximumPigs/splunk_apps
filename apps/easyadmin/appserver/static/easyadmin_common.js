@@ -63,7 +63,14 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Value of a query-string parameter in the page URL, or null.
     function urlParam(name) {
         var match = new RegExp('[?&]' + name + '=([^&#]*)').exec(window.location.search);
-        return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : null;
+        if (!match) { return null; }
+        try {
+            return decodeURIComponent(match[1].replace(/\+/g, ' '));
+        } catch (error) {
+            // A malformed escape (?role=%E0%A4%A) is a value nobody meant: treat it as absent
+            // rather than let a URIError stop the page from starting.
+            return null;
+        }
     }
 
     // Classic dashboards take their theme from the dashboard itself or the
@@ -1222,8 +1229,13 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Whether focus was in a grid and on what; pointer: a mouse button went down in this turn.
     var gridFocus = { inside: false, last: null, pointer: false };
 
+    // A link is a control too: Role management's row header holds a user-count link, and an
+    // extra Tab stop on every row would undo the grid's single one.
+    var CONTROLS = 'input, button, a[href]';
+    var STOPPED = 'input[tabindex="0"], button[tabindex="0"], a[tabindex="0"]';
+
     function gridStops(cell) {
-        return Array.prototype.slice.call(cell.querySelectorAll('input, button'));
+        return Array.prototype.slice.call(cell.querySelectorAll(CONTROLS));
     }
 
     function rowNumber(table, tr) {
@@ -1248,7 +1260,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     }
 
     function isControl(node) {
-        return !!node && node.nodeType === 1 && (tagIs(node, 'input') || tagIs(node, 'button'));
+        return !!node && node.nodeType === 1 && (tagIs(node, 'input') || tagIs(node, 'button') ||
+        (tagIs(node, 'a') && node.hasAttribute('href')));
     }
 
     function positionOf(table, node) {
@@ -1267,7 +1280,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
 
     // Makes this control the grid's one tab stop.
     function setStop(table, node) {
-        var current = table.querySelectorAll('input[tabindex="0"], button[tabindex="0"]');
+        var current = table.querySelectorAll(STOPPED);
         var i;
         for (i = 0; i < current.length; i += 1) {
             if (current[i] !== node) { current[i].setAttribute('tabindex', '-1'); }
@@ -1314,7 +1327,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Keeps the tab stop on an enabled control: when its box became disabled (a user's last
     // role), it moves to the nearest enabled one in its row, else the grid's first.
     function ensureStop(table) {
-        var current = table.querySelector('input[tabindex="0"], button[tabindex="0"]');
+        var current = table.querySelector(STOPPED);
         if (current && !current.disabled) { return; }
         var grid = gridAccessor(table);
         var pos = current ? positionOf(table, current) : null;
@@ -1365,7 +1378,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     }
 
     function anyEnabled(table) {
-        var controls = table.querySelectorAll('input, button');
+        var controls = table.querySelectorAll(CONTROLS);
         var i;
         for (i = 0; i < controls.length; i += 1) {
             if (!controls[i].disabled) { return true; }
@@ -1393,7 +1406,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         var lost = gridFocus.inside && gridFocus.last && !doc.documentElement.contains(gridFocus.last) &&
             (!doc.activeElement || doc.activeElement === doc.body);
         if (lost) {
-            var stop = table.querySelector('input[tabindex="0"], button[tabindex="0"]');
+            var stop = table.querySelector(STOPPED);
             if (stop) { focusControl(stop); gridFocus.last = stop; }
         }
     }

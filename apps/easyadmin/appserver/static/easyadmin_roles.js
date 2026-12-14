@@ -766,7 +766,43 @@ require([
             $box.append(el('div', 'ea-message ea-info',
                 'Read-only: your account does not hold the edit_roles or edit_roles_grantable capability.'));
         }
+        if (state.data && state.data.users_note) {
+            // Standing, like the read-only notice: the counts stay missing until the page is loaded again.
+            $box.append(el('div', 'ea-message ea-info', state.data.users_note));
+        }
         return $box;
+    }
+
+    var USERS_NOT_SHOWN = 'Your account cannot list other users (it needs the edit_user ' +
+        'capability), so this count is not shown.';
+
+    // How many users hold the role directly, after its name. Text and attributes only: a role
+    // name or a user name is data. A count is a link to User management filtered to the role;
+    // 0 is not, because it would open an empty list. A staged role has no count until saved.
+    function holdersElement(role, withBox) {
+        if (role.isNew) { return null; }
+        var users = role.users;
+        if (!state.data.users_shown || !users) {
+            return el('span', 'ea-role-users ea-role-users-none', 'users not shown')
+                .attr('title', state.data.users_note || USERS_NOT_SHOWN);
+        }
+        var count = users.count;
+        var label = count + (count === 1 ? ' user' : ' users');
+        if (!count) {
+            return el('span', 'ea-role-users ea-role-users-zero', label)
+                .attr('title', 'No user holds ' + role.name + ' directly.');
+        }
+        var shown = users.names.join(', ');
+        if (count > users.names.length) { shown += ', and ' + (count - users.names.length) + ' more'; }
+        var $link = el('a', 'ea-role-users', label).attr({
+            href: 'user_management?role=' + encodeURIComponent(role.name),
+            title: 'Users holding ' + role.name + ' directly: ' + shown,
+            'aria-label': label + ' hold' + (count === 1 ? 's ' : ' ') + role.name +
+                ' directly. Open ' + (count === 1 ? 'it' : 'them') + ' in User management.'
+        });
+        // The arrow keys reach it (gridKeys); only one control of the grid is a tab stop.
+        if (withBox) { $link.attr('tabindex', '-1'); }
+        return $link;
     }
 
     // withBox: a checkbox tab's row header gets the tick-all box; the settings
@@ -784,6 +820,8 @@ require([
             }));
         }
         $name.append(el('span', 'ea-role-name', role.name));
+        var $holders = holdersElement(role, withBox);
+        if ($holders) { $name.append($holders); }
         if (role.imported_roles.length) {
             $name.attr('title', role.name + ' inherits from: ' + role.imported_roles.join(', '));
         }
@@ -1336,13 +1374,20 @@ require([
             .prop('disabled', state.busy || exportIsEmpty(tab));
     }
 
+    // "user count", not "users": a role (so an Inheritance column) can be called "users".
+    var USER_COUNT_HEADING = 'user count';
+
+    function userCountText(role) {
+        return state.data.users_shown && role.users ? String(role.users.count) : 'not shown';
+    }
+
     function matrixRows(tab) {
         var field = state.fieldByTab[tab.id];
         var columns = exportColumns(tab);
-        var rows = [['role'].concat($.map(columns, function (column) { return column.name; }))];
+        var rows = [['role', USER_COUNT_HEADING].concat($.map(columns, function (column) { return column.name; }))];
         $.each(exportRoles(tab), function (i, role) {
             var cell = (tab.cells[role.name] || {})[field] || { explicit: [], effective: {} };
-            var row = [role.name];
+            var row = [role.name, userCountText(role)];
             $.each(columns, function (j, column) {
                 if ($.inArray(column.name, cell.explicit) !== -1) {
                     row.push('X');
@@ -1358,14 +1403,14 @@ require([
     }
 
     function settingsRows(tab) {
-        var head = ['role'];
+        var head = ['role', USER_COUNT_HEADING];
         $.each(tab.fields, function (i, field) {
             head.push(field.name);
             if (state.exportInheritance) { head.push(field.name + ' (imported)'); }
         });
         var rows = [head];
         $.each(exportRoles(tab), function (i, role) {
-            var row = [role.name];
+            var row = [role.name, userCountText(role)];
             $.each(tab.fields, function (j, field) {
                 var loaded = tab.values[role.name][field.name];
                 row.push(displayValue(field, loaded.value));
@@ -1460,6 +1505,10 @@ require([
 
     // The wording behind "How this page works". What a person must get right when typing a value
     // (the list format, the tab's value note) is not in it: renderLegend keeps that in view.
+    var USERS_LEGEND = ' The number after a role\'s name is how many users hold it directly, not ' +
+        'through another role; it opens those users in User management. It reads "users not ' +
+        'shown" when your account cannot list other users.';
+
     function legend(tab) {
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
@@ -1471,12 +1520,13 @@ require([
                 'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
                 'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
-                'Space ticks, and Tab moves on past the grid.' + newRoleLegend();
+                'Space ticks, and Tab moves on past the grid.' + USERS_LEGEND + newRoleLegend();
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
-            'A value that cannot be saved is marked, with the reason, and not saved.' + newRoleLegend();
+            'A value that cannot be saved is marked, with the reason, and not saved.' +
+            USERS_LEGEND + newRoleLegend();
     }
 
     // The key above the grid: a sample of each cell look this tab can show, with a label that

@@ -20,6 +20,7 @@
     --ea-muted: #55606e;
     --ea-bg: #ffffff;
     --ea-head: #f2f4f5;
+    --ea-link: #0b5cad;
     --ea-hover: #f7f9fa;
     --ea-border: #c3cbd4;
     --ea-grid: #e1e6eb;
@@ -53,6 +54,7 @@
     --ea-muted: #a7b0bb;
     --ea-bg: #1e2228;
     --ea-head: #2a2f37;
+    --ea-link: #8cc4ff;
     --ea-hover: #262b33;
     --ea-border: #4b5360;
     --ea-grid: #333944;
@@ -940,6 +942,31 @@
 }
 
 #easyadmin-roles .ea-help summary:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
+}
+
+/* How many users hold a role (item 182), after the name. Small and muted like the Clone button's
+   text, so a header stays one line. The count is a link: the colour is not the only cue, it is
+   underlined on hover and focus, and a 0 or "not shown" is plain text, never a link. */
+#easyadmin-roles .ea-table th.ea-role .ea-role-users {
+    margin: 0 0 0 8px;
+    font-size: 11px;
+    color: var(--ea-muted);
+    vertical-align: middle;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users {
+    color: var(--ea-link);
+    text-decoration: none;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:hover,
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:focus-visible {
+    text-decoration: underline;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:focus-visible {
     outline: 2px solid var(--ea-fg);
     outline-offset: 2px;
 }

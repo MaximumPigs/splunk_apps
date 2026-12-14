@@ -15,7 +15,9 @@ module skips, so a machine without Node can still run the suite; under CI (``CI`
 instead, so the check can never silently skip there.
 """
 
+import csv
 import glob
+import io
 import json
 import os
 import shutil
@@ -112,6 +114,11 @@ class RolesGateway(GatewayBase):
 
     def list_capabilities(self):
         return ["admin_all_objects", "schedule_search", "search"]
+
+    def list_users(self):
+        # alice holds user; bob holds power and user directly; admin is held by nobody.
+        return [{"name": "alice", "content": {"roles": ["user"]}},
+                {"name": "bob", "content": {"roles": ["power", "user"]}}]
 
 
 class UsersGateway(GatewayBase):
@@ -1743,3 +1750,225 @@ def test_the_help_names_the_keys(node, tmp_path, view):
     page = run_page(node, tmp_path, view)
     for words in ("arrow keys move between boxes", "Ctrl+Home and Ctrl+End", "Tab moves on past the grid"):
         assert words in page["root_text"], words
+
+
+# ------------------------------------- how many users hold each role (item 182)
+
+ROLE_USERS = ".ea-role-users"
+ROLE_NAMES = "th.ea-role .ea-role-name"
+
+
+class OddNamesGateway(RolesGateway):
+    """A role whose name is markup and URL syntax, held by two users, and one held by sixty."""
+
+    def list_roles(self):
+        return super(OddNamesGateway, self).list_roles() + [
+            {"name": "a&b c/<i>", "content": {}}, {"name": "crowd", "content": {}}]
+
+    def list_users(self):
+        users = super(OddNamesGateway, self).list_users()
+        users += [{"name": "odd%d" % n, "content": {"roles": ["a&b c/<i>"]}} for n in range(2)]
+        users += [{"name": "u%02d" % n, "content": {"roles": ["crowd"]}} for n in range(60)]
+        return users
+
+
+class NoListGateway(RolesGateway):
+    """A caller without edit_user: splunkd would list only themselves, so the page must not ask."""
+
+    def current_context(self):
+        return {"username": "carol", "capabilities": ["edit_roles"], "roles": ["admin"]}
+
+    def list_users(self):
+        raise AssertionError("the users must not be listed without edit_user")
+
+
+def counts_page(node, tmp_path, gateway=None, steps=(), view="role_management", **overrides):
+    model = _ok(core.handle_request("GET", None, gateway or RolesGateway()))
+    page = run_page(node, tmp_path, view, model=model, steps=list(steps),
+                    probe=[ROLE_USERS, ROLE_NAMES, ".ea-message"], **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def by_role(page):
+    """role name -> the element after it (one tab is drawn, so one per role)."""
+    return dict(zip([p["text"] for p in page["probes"][ROLE_NAMES]], page["probes"][ROLE_USERS]))
+
+
+def test_a_count_follows_each_role_name_and_a_nonzero_one_is_a_link(node, tmp_path):
+    page = counts_page(node, tmp_path)
+    shown = by_role(page)
+    assert shown["user"]["text"] == "2 users" and shown["power"]["text"] == "1 user"
+    assert shown["admin"]["text"] == "0 users"
+    link = shown["user"]["attrs"]
+    assert link["href"] == "user_management?role=user"
+    assert link["title"] == "Users holding user directly: alice, bob"
+    assert link["aria-label"] == "2 users hold user directly. Open them in User management."
+    assert link["tabindex"] == "-1"   # a grid stop: reached by the arrow keys, not Tab
+    assert shown["power"]["attrs"]["aria-label"] == "1 user holds power directly. Open it in User management."
+    # 0 is plain text, with its reason.
+    assert "href" not in shown["admin"]["attrs"]
+    assert shown["admin"]["attrs"]["title"] == "No user holds admin directly."
+
+
+def test_a_role_name_with_markup_and_url_syntax_round_trips_as_text(node, tmp_path):
+    page = counts_page(node, tmp_path, OddNamesGateway())
+    shown = by_role(page)
+    assert shown["a&b c/<i>"]["attrs"]["href"] == "user_management?role=a%26b%20c%2F%3Ci%3E"
+    assert shown["a&b c/<i>"]["attrs"]["title"] == "Users holding a&b c/<i> directly: odd0, odd1"
+    assert "a&b c/<i>" in page["root_text"]
+
+
+def test_a_role_held_by_sixty_users_says_so_and_lists_fifty(node, tmp_path):
+    shown = by_role(counts_page(node, tmp_path, OddNamesGateway()))
+    assert shown["crowd"]["text"] == "60 users"
+    title = shown["crowd"]["attrs"]["title"]
+    assert title.endswith("u49, and 10 more") and "u50" not in title
+
+
+def test_without_edit_user_the_count_is_not_shown_and_says_why(node, tmp_path):
+    page = counts_page(node, tmp_path, NoListGateway())
+    shown = by_role(page)
+    assert set(p["text"] for p in shown.values()) == {"users not shown"}
+    assert "href" not in shown["user"]["attrs"]
+    assert "needs the edit_user capability" in shown["user"]["attrs"]["title"]
+
+
+def test_a_failed_users_request_still_draws_the_page_with_one_info_line(node, tmp_path):
+    class Refused(RolesGateway):
+        def list_users(self):
+            raise core.GatewayError("Client is not authorized to perform requested action", status=403)
+    page = counts_page(node, tmp_path, Refused())
+    shown = by_role(page)
+    assert set(p["text"] for p in shown.values()) == {"users not shown"}
+    assert page["root_text"].count("User counts are not shown: Splunk did not list the users") == 1
+    assert "(Client is not authorized to perform requested action)" in shown["user"]["attrs"]["title"]
+
+
+def test_a_staged_clone_has_no_count_until_it_is_saved(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
+    page = counts_page(node, tmp_path, steps=steps)
+    names = [p["text"] for p in page["probes"][ROLE_NAMES]]
+    assert "power_copy" in names
+    assert len(page["probes"][ROLE_USERS]) == len(names) - 1
+
+
+def test_the_arrow_keys_reach_the_count_link_and_it_is_not_a_tab_stop(node, tmp_path):
+    # Rows are admin (0 users: no link), power, user. power's tick-all box, then one Arrow Right.
+    steps = [{"focus": ".ea-select-row", "nth": 1}, {"key": "ArrowRight"}]
+    page = counts_page(node, tmp_path, steps=steps)
+    assert page["active"]["tag"] == "a" and "ea-role-users" in page["active"]["classes"]
+    assert page["active"]["attrs"]["href"] == "user_management?role=power"
+    # Roving tab stop: the link now holds the grid's one stop, so Tab will not visit every row's.
+    stops = [p["attrs"]["href"] for p in page["probes"][ROLE_USERS] if p["attrs"].get("tabindex") == "0"]
+    assert stops == ["user_management?role=power"]
+
+
+def test_on_a_settings_tab_the_link_is_an_ordinary_tab_stop(node, tmp_path):
+    steps = [{"click": 'button[role="tab"]', "nth": 3}]
+    page = counts_page(node, tmp_path, steps=steps)
+    links = [p for p in page["probes"][ROLE_USERS] if p["attrs"].get("href")]
+    assert links and all("tabindex" not in p["attrs"] for p in links)
+
+
+def csv_rows(download):
+    """The rows of a CSV the page built (the harness keeps its text), without the byte order mark."""
+    text = download["text"]
+    assert text.startswith("\ufeff"), text[:20]
+    return list(csv.reader(io.StringIO(text[1:], newline="")))
+
+
+def test_the_csv_has_a_user_count_column_after_the_role_on_every_kind_of_tab(node, tmp_path):
+    for steps in ([], [{"click": 'button[role="tab"]', "nth": 3}]):
+        page = counts_page(node, tmp_path, steps=steps + [{"click": "button.ea-export"}])
+        assert len(page["downloads"]) == 1, page["downloads"]
+        rows = csv_rows(page["downloads"][0])
+        assert rows[0][:2] == ["role", "user count"], rows[0]
+        assert dict((row[0], row[1]) for row in rows[1:]) == {"admin": "0", "power": "1", "user": "2"}
+
+
+def test_without_edit_user_the_csv_says_not_shown_instead_of_a_count(node, tmp_path):
+    page = counts_page(node, tmp_path, NoListGateway(), steps=[{"click": "button.ea-export"}])
+    rows = csv_rows(page["downloads"][0])
+    assert rows[0][:2] == ["role", "user count"]
+    assert set(row[1] for row in rows[1:]) == {"not shown"}, rows
+
+
+# ---- User management opened from the link
+
+def users_page(node, tmp_path, search):
+    model = users_model()
+    page = run_page(node, tmp_path, "user_management", model=model, search=search,
+                    probe=[".ea-table th.ea-user .ea-user-name", ".ea-table thead th.ea-column",
+                           ".ea-role-filter", ".ea-hide-empty-rows input", ".ea-table-wrap"])
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def drawn_users(page):
+    return [p["text"] for p in page["probes"][".ea-table th.ea-user .ea-user-name"]]
+
+
+def test_user_management_opens_on_one_role_with_rows_without_it_hidden(node, tmp_path):
+    page = users_page(node, tmp_path, "?role=power")
+    wrap = page["probes"][".ea-table-wrap"][0]["attrs"]
+    assert wrap["data-role-filter"] == '"power"'
+    assert drawn_users(page) == ["bob"]
+    assert "power" in page["root_text"] and "No role" not in page["root_text"]
+
+
+def test_an_exact_role_filter_does_not_match_a_longer_role_name(node, tmp_path):
+    # "user" is also the start of nothing here, so give the page a role that contains it.
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    page = run_page(node, tmp_path, "user_management", model=model, search="?role=power",
+                    probe=[".ea-table thead th.ea-column"])
+    assert page["errors"] == [], failures(page)
+    heads = [p["text"] for p in page["probes"][".ea-table thead th.ea-column"]]
+    assert not [h for h in heads if "power_user" in h], heads
+
+
+def test_a_role_that_does_not_exist_says_so(node, tmp_path):
+    page = users_page(node, tmp_path, "?role=nosuch")
+    assert 'No role is called "nosuch".' in page["root_text"]
+
+
+def test_a_quoted_role_filter_tags_only_the_other_roles_changes_as_hidden_in_the_review(node, tmp_path):
+    # A plain "power" filter would keep power_user too, and the quoted text as a substring would
+    # match no role at all: only the exact match keeps power's change in view and hides the other.
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'},
+             {"check": '.ea-cell input[data-user="alice"][data-item="power_user"]'},
+             {"fill": ".ea-role-filter", "value": '"power"'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=[".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    hidden = dict((line["attrs"]["data-item"], "hidden by filter" in line["text"]) for line in lines(page))
+    assert hidden == {"power": False, "power_user": True}, lines(page)
+
+
+def test_the_user_csv_from_the_link_holds_the_one_role_and_says_so(node, tmp_path):
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    page = run_page(node, tmp_path, "user_management", model=model, search="?role=power",
+                    steps=[{"click": "button.ea-export"}])
+    assert page["errors"] == [], failures(page)
+    rows = csv_rows(page["downloads"][0])
+    assert "power" in rows[0] and not [c for c in rows[0] if c.startswith("power_user")], rows[0]
+    assert [row[0] for row in rows[1:]] == ["bob"], rows
+    assert 'Only the role column "power" was exported.' in page["root_text"]
+
+
+@pytest.mark.parametrize("search", ["", "?role=", "?role=%20%20", "?role=%E0%A4%A", "?theme=%"])
+def test_an_empty_or_malformed_role_in_the_address_is_ignored(node, tmp_path, search):
+    page = users_page(node, tmp_path, search)
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-role-filter"] == ""
+    assert sorted(drawn_users(page)) == ["alice", "bob"]
+
+
+@pytest.mark.parametrize("view", ["role_management", "user_management"])
+def test_a_malformed_theme_in_the_address_no_longer_stops_the_page(node, tmp_path, view):
+    # The theme is read only when the preference asks for one the page is not drawn in.
+    page = run_page(node, tmp_path, view, search="?theme=%E0%A4%A", prefs={"theme": "dark"})
+    assert page["errors"] == [], failures(page)
+    assert len(page["reloads"]) == 1, page["reloads"]   # it reloads into the preferred theme

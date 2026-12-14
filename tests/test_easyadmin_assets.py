@@ -63,6 +63,11 @@ ROLES_ONLY_CONTRAST_PAIRS += [
     ("--ea-danger", "--ea-info-bg", 4.5),
 ]
 
+# The user count after a role's name is a link on the sticky row header.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-link", "--ea-head", 4.5),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),

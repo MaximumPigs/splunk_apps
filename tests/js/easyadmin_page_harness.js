@@ -20,7 +20,8 @@
  *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            probe (optional): a list of selectors to report on once the steps have run.
- *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
+ *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved, and the
+ *            text of a file it built from strings), reloads, root_text,
  *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs}]}
  *            for every element the selector matches, in document order, so a test can read aria-sort,
  *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
@@ -49,6 +50,26 @@ var resultPath = process.argv[3];
 var errors = [];
 var requests = [];
 var downloads = [];
+
+// The text of each Blob a page builds from strings, by the object URL it got for it. A download
+// made from a fetched Blob (the app exports) has none: only its file name is noted.
+var blobText = new WeakMap();
+var objectText = {};
+class PageBlob extends Blob {
+    constructor(parts, options) {
+        super(parts, options);
+        if (Array.isArray(parts) && parts.every(function (part) { return typeof part === 'string'; })) {
+            blobText.set(this, parts.join(''));
+        }
+    }
+}
+class PageURL extends URL {
+    static createObjectURL(blob) {
+        var url = URL.createObjectURL(blob);
+        if (blobText.has(blob)) { objectText[url] = blobText.get(blob); }
+        return url;
+    }
+}
 var reloads = [];
 
 function note(err) {
@@ -238,8 +259,13 @@ class Element {
         this.clientWidth = 0;
         this.clientHeight = 0;
     }
-    // A native click is only used to start a download: note the file name the page asked for.
-    click() { downloads.push({ filename: this.download, href: String(this.href) }); }
+    // A native click is only used to start a download: note the file name the page asked for,
+    // and the text of a file the page built itself (a CSV export), so its content can be checked.
+    click() {
+        var download = { filename: this.download, href: String(this.href) };
+        if (Object.prototype.hasOwnProperty.call(objectText, download.href)) { download.text = objectText[download.href]; }
+        downloads.push(download);
+    }
     get children() { return this.childNodes.filter(function (n) { return n.nodeType === 1; }); }
     get firstChild() { return this.childNodes[0] || null; }
     get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
@@ -843,8 +869,8 @@ var windowObject = {
     setInterval: function () { seq += 1; return seq; },
     clearInterval: function (id) { cancelled.add(id); },
     fetch: fetchStub,
-    URL: URL,
-    Blob: Blob,
+    URL: PageURL,
+    Blob: PageBlob,
     TextEncoder: TextEncoder,
     console: { log: function () {}, warn: function () {}, error: function () {}, info: function () {}, debug: function () {} },
     require: requireModules,

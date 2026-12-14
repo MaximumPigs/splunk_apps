@@ -111,7 +111,8 @@ def test_export_follows_the_filter_and_says_so(open_view, sandbox):
     page.locator(ROOT + " input.ea-add").fill("main_typed_here")
     page.locator(ROOT + " input.ea-add").press("Enter")
     _, rows = _export(page)
-    assert len(rows[0]) > 1 and all("main" in c for c in rows[0][1:])
+    assert rows[0][:2] == ["role", "user count"]
+    assert len(rows[0]) > 2 and all("main" in c for c in rows[0][2:])
     assert "main_typed_here" not in rows[0]
     assert 'matching "main"' in _message(page)
 
@@ -245,7 +246,7 @@ def test_export_follows_the_rows_and_columns_boxes(sandbox, open_view):
     _hide(page, "rows", True)
     _hide(page, "columns", True)
     _, rows = _export(page)
-    assert rows[0] == ["role", "main"]
+    assert rows[0] == ["role", "user count", "main"]
     assert [r[0] for r in rows[1:]] == [ticked]
     message = _message(page)
     assert "1 role(s) with no ticks were left out." in message

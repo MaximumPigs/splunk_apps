@@ -27,6 +27,8 @@ A gateway provides:
     list_capabilities()     -> [str, ...]   every capability splunkd defines
     current_context()       -> {"capabilities": [...], "roles": [...]}
     caller_capabilities()   -> [str, ...]   the caller's capabilities alone (one request)
+    list_users()            -> [{"name": str, "content": {"roles": [...]}}, ...]
+                               (asked only when the caller holds edit_user)
     get_role(name)          -> content dict of one role
     update_role(name, {field: [value, ...] or "value"})
     create_role(name, {field: [value, ...] or "value"})
@@ -146,6 +148,15 @@ SETTING_KINDS = OrderedDict(
 # Holding either capability lets a user edit roles. Splunk Cloud administrators
 # (sc_admin) have edit_roles_grantable rather than edit_roles.
 EDIT_CAPABILITIES = ("edit_roles", "edit_roles_grantable")
+
+# Without edit_user splunkd lists only the caller's own user (README, observed on 10.6.1), so a
+# count made from that list would be wrong. The page asks for the users only when the caller holds
+# the capability, and says "not shown" otherwise.
+LIST_USERS_CAPABILITY = "edit_user"
+
+# The hover list of who holds a role. The count is always exact; the names are cut so a role held
+# by thousands of users cannot make a huge payload or tooltip. User management has the full list.
+MAX_HOLDER_NAMES = 50
 
 # One submit carries the whole page's pending edits. The cap only stops a
 # runaway or hostile payload from making the handler issue unbounded writes.
@@ -448,8 +459,34 @@ def _settings_tab(tab, roles):
     }
 
 
-def build_model(role_entries, index_entries, capability_names, context):
-    """Shape roles, indexes and capabilities into the payload the page renders."""
+def role_holders(user_entries, role_names):
+    """How many users hold each role directly, and the first names (sorted, ignoring case).
+
+    Only roles a user lists themselves count, not roles reached through imported_roles. Every
+    name in ``role_names`` is in the result, 0 included; roles that are not in it are ignored.
+    """
+    wanted = set(role_names)
+    holders = dict((name, set()) for name in wanted)
+    for entry in user_entries or []:
+        name = entry.get("name")
+        if not name:
+            continue
+        for role in set(as_list((entry.get("content") or {}).get("roles"))):
+            if role in holders:
+                holders[role].add(name)
+    result = {}
+    for role, names in holders.items():
+        ordered = sorted(names, key=lambda item: (item.lower(), item))
+        result[role] = {"count": len(ordered), "names": ordered[:MAX_HOLDER_NAMES]}
+    return result
+
+
+def build_model(role_entries, index_entries, capability_names, context,
+                holders=None, holders_note=None):
+    """Shape roles, indexes and capabilities into the payload the page renders.
+
+    ``holders`` is ``role_holders`` output, or None when the caller's account cannot list users.
+    """
     roles = []
     for entry in role_entries:
         if entry.get("name"):
@@ -483,15 +520,37 @@ def build_model(role_entries, index_entries, capability_names, context):
         "clone_copies": list(CLONE_COPIES),
         "user_roles": as_list(context.get("roles")),
         "roles": [{"name": role["name"],
-                   "imported_roles": as_list(role["content"].get("imported_roles"))}
+                   "imported_roles": as_list(role["content"].get("imported_roles")),
+                   # None = not shown (the caller cannot list users, or splunkd refused).
+                   "users": None if holders is None else holders.get(role["name"])}
                   for role in roles],
+        "users_shown": holders is not None,
+        "users_note": holders_note,
         "tabs": tabs,
     }
 
 
 def read_model(gateway):
-    return build_model(gateway.list_roles(), gateway.list_indexes(),
-                       gateway.list_capabilities(), gateway.current_context())
+    role_entries = gateway.list_roles()
+    index_entries = gateway.list_indexes()
+    capability_names = gateway.list_capabilities()
+    context = gateway.current_context()
+
+    holders, note = None, None
+    if LIST_USERS_CAPABILITY in as_list((context or {}).get("capabilities")):
+        try:
+            users = gateway.list_users()
+        except GatewayError as error:
+            # The page is useful without the counts, so it loads and says why. The text is
+            # splunkd's own reason; no user name is in it or in the log line.
+            logger.warning("Role management: users not listed for counts: %s", error)
+            note = ("User counts are not shown: Splunk did not list the users (%s)."
+                    % str(error).rstrip(". "))
+        else:
+            holders = role_holders(users, [entry["name"] for entry in role_entries
+                                           if entry.get("name")])
+    return build_model(role_entries, index_entries, capability_names, context,
+                       holders=holders, holders_note=note)
 
 
 # ------------------------------------------------------------------ changes
