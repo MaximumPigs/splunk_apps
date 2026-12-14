@@ -1699,6 +1699,24 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   the files as saved: staged changes, alert action scripts and KV store data are not included.
 - JSON export and import are not in this version yet.
 
+## App icon
+
+The app ships its own icon in `static/`: a ticked checkbox with the MaximumPigs pig,
+from the MaximumPigs brand set, instead of Splunk's grey "App" placeholder. The
+four files carry Splunk's required names and sizes: `appIcon.png` and
+`appIconAlt.png` at 36x36, `appIcon_2x.png` and `appIconAlt_2x.png` at 72x72.
+
+- `appIcon` (the dark mark) is drawn in the sidebar of every easyadmin page and
+  beside the app in the home page's app list, in both themes.
+- `appIconAlt` (the light mark) is drawn in the Apps menu of the Splunk bar, in
+  both themes. In the light theme that menu is white, so the mark is faint there,
+  as is the icon of Splunk's own Upgrade Readiness App.
+
+They are copied unchanged from the brand set, so to change the icon, replace
+them with the brand set's files of the same names. The app has no
+`appLogo.png`: the square mark does not fit its 160x40 banner, so Splunk shows
+the app's name as text.
+
 ## Compatibility
 
 - Splunk Enterprise 9.3 or later, including 10.x, and Splunk Cloud Platform.
