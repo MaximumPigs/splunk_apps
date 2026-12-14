@@ -69,7 +69,7 @@ Open **Easy Admin > Role management**.
 
 | Control | What it does |
 | --- | --- |
-| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
+| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. Like **Filter roles** it applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. When a filter leaves nothing, the page names the text: `No roles match "abc".`, `No columns match "abc".`, or both in one line. |
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
@@ -78,7 +78,7 @@ Open **Easy Admin > Role management**.
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
 | **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
-| **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. A staged new role counts as one change. |
+| **Save N change(s)** | Opens **Review changes**, a list of every pending change on every tab. Nothing is sent until you press **Apply** there, which submits them all in one request. A staged new role counts as one change. See "Reviewing changes before saving". |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or one of the hide boxes has hidden something (so at first, on the Indexes tab). See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes, on every tab, any added columns and every staged new role. |
@@ -102,8 +102,54 @@ to reload. The alert is drawn in the dark colours under the dark theme and the
 light ones under the light theme, even though the script that normally decides
 that is the one that failed.
 
-The confirmation warns you when the save changes a role you hold yourself,
+The review warns you when the save changes a role you hold yourself,
 since removing capabilities from your own roles can lock you out of the page.
+
+### Reviewing changes before saving
+
+**Save N change(s)** on Role management and User management opens a **Review
+changes** panel over the right of the page, on a dimmed backdrop, instead of a
+browser confirmation box. Nothing is sent until you press **Apply N change(s)**
+in it.
+
+- The panel opens with the question the old confirmation asked, such as `Apply 14
+  change(s) to 6 role(s)?`, then its notes: the warning when you change a role
+  (or, on User management, your own account) you hold yourself, in the error
+  colours; a setting that cannot be saved as typed and is left out; and, on Role
+  management, a New role or Clone form that is still open and so is not staged.
+- Below that is one line for every pending change, grouped under the role (or
+  user) it belongs to, roles in name order and each role's lines in tab order. A
+  line says where (`Indexes / Included`), the item, and old then new: `unticked ->
+  ticked` for a box, the saved value then the new one for a setting (`(empty)` for
+  no value; on User management an empty **Default app** reads `(role default)`). A
+  staged new role reads `Create role`, or `Create role, copy of power`. On User
+  management **Unlock** and **Require a new password** are lines with no old and
+  new value. No password is ever shown: the page never handles one.
+- A change on a role, user or column that **Filter roles**, **Filter columns** or
+  **Filter users** hides carries a `hidden by filter` tag. Its hover text says it is
+  still saved. This is how you see what a filter is keeping out of sight.
+- A value over 60 characters is cut with an ellipsis. Hovering it, or tabbing to
+  it, shows all of it, wrapped, in a box that scrolls, so a 4,096-character value
+  cannot push the rest of the list away.
+- The **x** at the end of a line undoes that one change as unticking the box or
+  the **x** in the grid would: the cell loses its outline, a setting shows its
+  saved value again, and the tab counts, **Save** and **Apply** drop at once.
+  Focus moves to the next line's **x**. Discarding the last line closes the panel,
+  sends nothing and says `Nothing left to save: every change was discarded.`
+  The **x** on a new role's line acts like the **x** on its row, including the
+  question when other staged ticks make another role import it. On User
+  management a user must keep one role, as in the grid: when you tick one role
+  and untick the others, the **x** on the ticked role is disabled (its hover text
+  says `A user must keep at least one role.`) and the line names the untick to
+  discard first.
+- **Keep editing**, **Escape**, or a click on the backdrop closes the panel and
+  keeps everything staged; focus returns to **Save**. While it is open **Tab**
+  and **Shift+Tab** stay inside it.
+- **Apply** sends what is staged at that moment, so a line you discarded is not
+  in it. A save over the 16 MB size limit is still refused when you press **Save**,
+  before the panel opens.
+- On User management, opening the review closes an open effective-access panel:
+  both use the same place on the right.
 
 ### Exporting a tab to CSV
 
@@ -205,7 +251,7 @@ would be saved: repeats and empty entries are dropped first, then it is marked
 when it has more than 1,000 values, or when one value is over 4,096 characters
 (the note then gives that value's length). The text stays in the field,
 including across a tab change, **Reload** and a save of other changes, but it
-is not counted in **Save** or the tab counts, and the confirmation says
+is not counted in **Save** or the tab counts, and the review says
 `1 setting cannot be saved as typed and is not included:` and names each
 value left out. The **x** beside it puts the saved value back, as does
 **Discard changes**; shortening the text stages it like any other edit. This is
@@ -287,7 +333,7 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
 - **One write per role**, however many tabs the changes were on.
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
   Providers tab) takes at most 1000 values. The page refuses a larger save at
-  the click on **Save changes**, before it asks you to confirm: it says "Nothing
+  the click on **Save changes**, before the review opens: it says "Nothing
   was saved" with the size, keeps your edits as unsaved, and the refusal goes as
   soon as you change what is staged. The endpoint refuses a larger body with HTTP
   413 and writes nothing.
@@ -337,8 +383,9 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   two hide boxes work on the columns it leaves, so filtering to one role and
   ticking **Hide rows with no ticks** lists the users who hold that role
   directly. An unsaved change on a role it hides is kept and still counted in
-  **Save**, and a role it hides still counts towards "a user keeps at least one
-  role".
+  **Save**, and listed in the review tagged `hidden by filter` (see "Reviewing
+  changes before saving"), and a role it hides still counts towards "a user keeps
+  at least one role".
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
   default", leaves the choice to the user's roles), **Locked out** and **Next
@@ -364,7 +411,7 @@ What the page can change, and what it deliberately cannot:
 Creating and deleting users, and setting passwords, are not on the page: no
 password is ever typed into it. Use **Settings > Users** for those.
 
-**Your own account.** You may change your own roles. The confirmation before
+**Your own account.** You may change your own roles. The review before
 a save then says "This changes the roles of your own account (name). Removing
 roles can lock you out of this page and of Splunk administration." It is a
 warning, not a block, as on Role management.
@@ -472,7 +519,7 @@ the server, and read-only users can use it too.
 - **Not atomic across users.** Every user is attempted; any that Splunk refuses
   are listed with Splunk's reason and stay marked as unsaved.
 - **Size limit.** One save can send at most 16 MB. The page refuses a larger
-  save before asking you to confirm or sending anything, says "Nothing was
+  save before the review opens or anything is sent, says "Nothing was
   saved" with the size, and keeps your edits as unsaved; the refusal goes as
   soon as you change what is staged. The endpoint refuses a larger body with HTTP
   413 and writes nothing.
@@ -482,7 +529,7 @@ the server, and read-only users can use it too.
   On the Settings tab the page marks a longer value as you type or paste it,
   and says how long it is and what the limit is. The text stays in the field,
   including across a tab change, **Reload** and a save of other changes, but it
-  is not counted in **Save**; the confirmation names each value left out. The
+  is not counted in **Save**; the review names each value left out. The
   **x** beside it puts the saved value back, as does **Discard changes**;
   shortening the text to 1,023 characters or fewer stages it like any other
   edit. The endpoint refuses a longer value with HTTP 400, for the whole save,

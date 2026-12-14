@@ -708,6 +708,247 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         };
     }
 
+    // ------------------------------------------------------ review before saving
+    //
+    // Save on the two management pages opens this panel instead of a browser confirm box: every
+    // staged change as a line, grouped by role or user, each with its own x. The pages work out the
+    // lines from their staged state (what a line means differs per page); the drawing, the order and
+    // the keyboard handling live here once. Everything drawn goes in with textContent and
+    // setAttribute: names and values come from the server and from what an admin typed.
+
+    // A value longer than this is cut with an ellipsis; the full text shows on hover and on focus.
+    var REVIEW_CUT = 60;
+    var REVIEW_ARROW = ' → ';
+    var REVIEW_ELLIPSIS = '…';
+
+    function reviewIsLong(text) {
+        return String(text).length > REVIEW_CUT;
+    }
+
+    // A staged value as one line of text: a list joined with ", ", nothing as ``emptyText``.
+    function reviewValueText(value, emptyText) {
+        var text;
+        if (value === null || value === undefined) {
+            text = '';
+        } else if (typeof value === 'object' && typeof value.length === 'number') {
+            text = Array.prototype.join.call(value, ', ');
+        } else {
+            text = String(value);
+        }
+        return text === '' ? (emptyText === undefined ? '(empty)' : emptyText) : text;
+    }
+
+    // [{owner, ...}] -> [{owner, lines}]: owners by name regardless of case, each one's lines by tab,
+    // then attribute, then item. A stable order, so the list does not jump about as lines are discarded.
+    function reviewGroups(lines) {
+        var order = [];
+        var i;
+        for (i = 0; i < lines.length; i += 1) { order.push({ line: lines[i], at: i }); }
+        var low = function (text) { return String(text).toLowerCase(); };
+        order.sort(function (a, b) {
+            var x = a.line;
+            var y = b.line;
+            return byText(low(x.owner), low(y.owner)) || byText(x.owner, y.owner) ||
+                (x.tabIndex - y.tabIndex) || (x.fieldIndex - y.fieldIndex) ||
+                byText(String(x.item || ''), String(y.item || '')) || (a.at - b.at);
+        });
+        var groups = [];
+        for (i = 0; i < order.length; i += 1) {
+            var last = groups[groups.length - 1];
+            if (!last || last.owner !== order[i].line.owner) {
+                last = { owner: order[i].line.owner, lines: [] };
+                groups.push(last);
+            }
+            last.lines.push(order[i].line);
+        }
+        return groups;
+    }
+
+    function reviewNode(tag, className, text) {
+        var node = document.createElement(tag);
+        if (className) { node.className = className; }
+        if (text !== undefined && text !== null) { node.textContent = text; }
+        return node;
+    }
+
+    // A value in a line: cut when long, and then a stop in the tab order carrying the whole text.
+    function reviewValueNode(text) {
+        var node = reviewNode('span', 'ea-review-value');
+        if (reviewIsLong(text)) {
+            node.className += ' ea-review-cut';
+            node.setAttribute('tabindex', '0');
+            node.setAttribute('title', text);
+            node.textContent = text.slice(0, REVIEW_CUT) + REVIEW_ELLIPSIS;
+        } else {
+            node.textContent = text;
+        }
+        return node;
+    }
+
+    // The words of a line, for the x's label.
+    function reviewLineText(line) {
+        var parts = [];
+        if (line.where) { parts.push(line.where); }
+        if (line.item) { parts.push(line.item); }
+        var what = line.change || (line.to !== undefined ? line.from + REVIEW_ARROW + line.to : '');
+        return line.owner + ': ' + parts.concat(what ? [what] : []).join(', ');
+    }
+
+    function reviewLineNode(line, onDiscard) {
+        var li = reviewNode('li', 'ea-review-line');
+        li.setAttribute('data-owner', line.owner);
+        li.setAttribute('data-kind', line.kind);
+        if (line.tab) { li.setAttribute('data-tab', line.tab); }
+        if (line.field) { li.setAttribute('data-field', line.field); }
+        if (line.item) { li.setAttribute('data-item', line.item); }
+        var text = reviewNode('span', 'ea-review-text');
+        if (line.where) { text.appendChild(reviewNode('span', 'ea-review-where', line.where)); }
+        if (line.item) { text.appendChild(reviewNode('span', 'ea-review-item', line.item)); }
+        if (line.change || line.to !== undefined) {
+            var change = reviewNode('span', 'ea-review-change');
+            if (line.change) {
+                change.textContent = line.change;
+            } else {
+                change.appendChild(reviewValueNode(line.from));
+                change.appendChild(document.createTextNode(REVIEW_ARROW));
+                change.appendChild(reviewValueNode(line.to));
+            }
+            text.appendChild(change);
+        }
+        if (line.note) { text.appendChild(reviewNode('span', 'ea-review-line-note', line.note)); }
+        if (line.hidden) {
+            var badge = reviewNode('span', 'ea-badge ea-review-hidden', 'hidden by filter');
+            badge.setAttribute('title', 'A filter hides this on the page. It is still saved.');
+            text.appendChild(badge);
+        }
+        li.appendChild(text);
+        var x = reviewNode('button', 'ea-discard-one ea-review-discard', '×');
+        x.setAttribute('type', 'button');
+        x.setAttribute('aria-label', 'Discard: ' + reviewLineText(line));
+        // A line the page cannot discard (it would undo into a state the grid refuses) keeps a disabled
+        // x that says why, as the grid's own locked box does; the line's note says what to do instead.
+        if (line.locked) {
+            x.disabled = true;
+            x.setAttribute('title', line.locked);
+        } else {
+            x.setAttribute('title', 'Discard this change');
+        }
+        $(x).on('click', function () {
+            if (!x.disabled) { onDiscard(line); }
+        });
+        li.appendChild(x);
+        return li;
+    }
+
+    var REVIEW_KEYS = 'keydown.easyadmin-review';
+
+    // Draws the review panel into ``$root`` (replacing one already there), or removes it when ``opts``
+    // is null. opts: {summary, notes: [{text, error}], lines, applyLabel, onApply, onKeep,
+    // onDiscard(line, index), focusIndex}. A line with ``locked`` (the reason, as text) has a disabled x.
+    // ``index`` is the line's place in the list as drawn; the page gives it back as focusIndex after a
+    // discard so focus moves to the next x that can be used (else the one before, else the heading).
+    // Without it focus lands on the heading.
+    function reviewPanel($root, opts) {
+        var old = $root.find('.ea-review');
+        var scroll = old.length ? (old.find('.ea-review-list')[0] || {}).scrollTop || 0 : 0;
+        old.remove();
+        $root.find('.ea-review-backdrop').remove();
+        $(document).off(REVIEW_KEYS);
+        if (!opts) { return; }
+
+        var backdrop = reviewNode('div', 'ea-review-backdrop');
+        $(backdrop).on('click', function () { opts.onKeep(); });
+        var panel = reviewNode('aside', 'ea-review');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-labelledby', 'ea-review-title');
+        var title = reviewNode('h2', 'ea-review-title', 'Review changes');
+        title.setAttribute('id', 'ea-review-title');
+        title.setAttribute('tabindex', '-1');
+        panel.appendChild(title);
+        panel.appendChild(reviewNode('p', 'ea-review-summary', opts.summary));
+        var i;
+        for (i = 0; i < opts.notes.length; i += 1) {
+            var note = reviewNode('p', 'ea-review-note' + (opts.notes[i].error ? ' ea-review-note-error' : ''),
+                opts.notes[i].text);
+            if (opts.notes[i].error) { note.setAttribute('role', 'alert'); }
+            panel.appendChild(note);
+        }
+
+        var list = reviewNode('div', 'ea-review-list');
+        var flat = [];
+        var groups = reviewGroups(opts.lines);
+        var discard = function (line) { opts.onDiscard(line, flat.indexOf(line)); };
+        var g;
+        for (g = 0; g < groups.length; g += 1) {
+            var section = reviewNode('section', 'ea-review-group');
+            section.setAttribute('data-owner', groups[g].owner);
+            section.appendChild(reviewNode('h3', 'ea-review-owner', groups[g].owner));
+            var ul = reviewNode('ul', 'ea-review-lines');
+            var j;
+            for (j = 0; j < groups[g].lines.length; j += 1) {
+                flat.push(groups[g].lines[j]);
+                ul.appendChild(reviewLineNode(groups[g].lines[j], discard));
+            }
+            section.appendChild(ul);
+            list.appendChild(section);
+        }
+        panel.appendChild(list);
+
+        var actions = reviewNode('div', 'ea-review-actions');
+        var keep = reviewNode('button', 'btn ea-review-keep', 'Keep editing');
+        keep.setAttribute('type', 'button');
+        $(keep).on('click', function () { opts.onKeep(); });
+        var apply = reviewNode('button', 'btn btn-primary ea-review-apply', opts.applyLabel);
+        apply.setAttribute('type', 'button');
+        $(apply).on('click', function () { opts.onApply(); });
+        actions.appendChild(keep);
+        actions.appendChild(apply);
+        panel.appendChild(actions);
+
+        $root.append($(backdrop)).append($(panel));
+        list.scrollTop = scroll;
+
+        // Escape closes, and Tab stays inside while the panel is open (it is modal). On the document,
+        // not the panel: after a click on plain text focus is on the body, and Escape must still work.
+        $(document).on(REVIEW_KEYS, function (event) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                opts.onKeep();
+                return;
+            }
+            if (event.key !== 'Tab') { return; }
+            var stops = $.grep(panel.querySelectorAll('button, [tabindex="0"]'), function (node) {
+                return !node.disabled;
+            });
+            var first = stops[0];
+            var last = stops[stops.length - 1];
+            var at = document.activeElement;
+            var inside = panel.contains(at);
+            if (event.shiftKey && (!inside || at === first || at === title)) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && (!inside || at === last)) {
+                event.preventDefault();
+                first.focus();
+            }
+        });
+
+        // A disabled button cannot take focus, so it would be lost to the page behind the panel.
+        var buttons = panel.querySelectorAll('.ea-review-discard');
+        var target = title;
+        if (typeof opts.focusIndex === 'number') {
+            var k;
+            for (k = Math.min(opts.focusIndex, buttons.length - 1); k >= 0 && target === title; k -= 1) {
+                if (!buttons[k].disabled) { target = buttons[k]; }
+            }
+            for (k = opts.focusIndex; k < buttons.length && target === title; k += 1) {
+                if (!buttons[k].disabled) { target = buttons[k]; }
+            }
+        }
+        target.focus();
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -740,6 +981,11 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         csvCell: csvCell,
         csvText: csvText,
         pad: pad,
+        REVIEW_CUT: REVIEW_CUT,
+        reviewIsLong: reviewIsLong,
+        reviewValueText: reviewValueText,
+        reviewGroups: reviewGroups,
+        reviewPanel: reviewPanel,
         MAX_REQUEST_BYTES: MAX_REQUEST_BYTES,
         requestBytes: requestBytes,
         requestLimit: requestLimit,

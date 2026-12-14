@@ -160,7 +160,7 @@ Open **Easy Admin > Role management**.
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
-| **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
+| **Save N change(s)** | Opens a list of every pending change, on every tab, each with its own x. Apply there submits them all in one request. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes. |
@@ -170,7 +170,7 @@ Open **Easy Admin > Role management**.
 The app follows the light or dark theme chosen in your Splunk account
 preferences.
 
-The confirmation warns you when a save changes a role you hold yourself.
+The review warns you when a save changes a role you hold yourself.
 
 ### User management
 

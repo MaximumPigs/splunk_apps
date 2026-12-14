@@ -13,7 +13,7 @@ scope = "#easyadmin-roles"
 settle_ms = 1500
 
 # The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
-# cap so one ticked cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+# cap so one ticked cell exceeds it; the refusal comes before the review opens, so nothing is sent.
 [[views.role_management.states]]
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
@@ -22,6 +22,15 @@ click = [
     '#easyadmin-roles .ea-save',
 ]
 ready = "#easyadmin-roles .ea-message.ea-error"
+
+# The Review changes panel Save opens: one ticked cell staged, nothing is sent.
+[[views.role_management.states]]
+name = "review"
+click = [
+    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-roles .ea-save',
+]
+ready = "#easyadmin-roles .ea-review"
 
 # The inline form that stages a new role, open and empty.
 [[views.role_management.states]]
@@ -46,7 +55,7 @@ scope = "#easyadmin-users"
 settle_ms = 1500
 
 # The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
-# cap so one ticked role cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+# cap so one ticked role cell exceeds it; the refusal comes before the review opens, so nothing is sent.
 [[views.user_management.states]]
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
@@ -55,6 +64,15 @@ click = [
     '#easyadmin-users .ea-save',
 ]
 ready = "#easyadmin-users .ea-message.ea-error"
+
+# The Review changes panel Save opens: one ticked role cell staged, nothing is sent.
+[[views.user_management.states]]
+name = "review"
+click = [
+    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-users .ea-save',
+]
+ready = "#easyadmin-users .ea-review"
 
 # The effective-access panel for the first user listed, open on the saved state.
 [[views.user_management.states]]

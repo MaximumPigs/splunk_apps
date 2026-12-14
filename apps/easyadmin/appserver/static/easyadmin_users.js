@@ -12,7 +12,8 @@
  * their roles (see "effective access panel" below); it follows the unsaved role ticks.
  *
  * It tracks every cell the user has changed, on both tabs, and submits all of
- * them in one request. Either tab can also be exported to CSV, built in the
+ * them in one request. Save first opens a "Review changes" panel listing every staged change,
+ * each with its own x; its Apply button sends the request. Nothing is sent before that. Either tab can also be exported to CSV, built in the
  * page from the saved state.
  *
  * Rendering only: what a change means, validation and the writes themselves
@@ -97,6 +98,8 @@ require([
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
         exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
         busy: false,
+        review: false,         // the Review changes panel is open (Save opens it, Apply sends)
+        focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
         message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
         rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
         panelUser: null        // the user whose effective access the open panel shows
@@ -289,7 +292,7 @@ require([
         return found || common.MAX_VALUE_LENGTH;
     }
 
-    // The line the confirmation adds when a value was held back for being too long: what is not
+    // The note the review adds when a value was held back for being too long: what is not
     // in this save, so nobody finds out afterwards that it was left out.
     function refusedNote() {
         var labels = newMap();
@@ -303,43 +306,221 @@ require([
         if (!names.length) { return ''; }
         var shown = names.slice(0, 5).join(', ');
         if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
-        return '\n\n' + names.length + (names.length === 1 ? ' setting is' : ' settings are') +
+        return names.length + (names.length === 1 ? ' setting is' : ' settings are') +
             ' too long to save and not included: ' + shown + '.';
     }
 
+    // Save opens the review. The size check stays here, before the panel: over the cap, nothing is
+    // asked or sent and every staged edit stays staged. Discarding lines can only make the request
+    // smaller, so Apply does not check again; the server enforces the same cap as the backstop.
     function save() {
         var changes = collectChanges();
         if (!changes.length) { return; }
 
         // The body is built once and the measured string is the one sent, so the size the page
-        // checks is the size the server counts. Over the cap, nothing is asked or sent and every
-        // staged edit stays staged; the server enforces the same cap as the backstop.
-        var body = JSON.stringify({ changes: changes });
+        // checks is the size the server counts.
+        var bytes = common.requestBytes(JSON.stringify({ changes: changes }));
         var limit = common.requestLimit();
-        var bytes = common.requestBytes(body);
         if (bytes > limit) {
             state.message = { kind: 'error', cap: true,
                 lines: ['Nothing was saved. ' + common.sizeRefusal(bytes, limit, 'save')] };
             $root.find('.ea-messages').replaceWith(renderMessage());
             return;
         }
+        // A filter waits for a pause in typing. Save pressed inside that pause applies it now, so the
+        // grid behind the review and the review's "hidden by filter" tags agree.
+        if (filterTimer) {
+            flushFilters();
+            renderBody();
+        }
+        // The effective-access panel uses the same slot on the right: one panel at a time.
+        if (state.panelUser) {
+            state.panelUser = null;
+            buildPanel();
+        }
+        state.review = true;
+        drawReview();
+    }
 
+    // Role edits take effect at once, so the size of the submit is explicit first.
+    function reviewSummary(changes) {
         var users = newMap();
         $.each(changes, function (i, change) { users[change.user] = true; });
+        return 'Apply ' + changes.length + ' change(s) to ' + size(users) + ' user(s)?';
+    }
 
-        // Role edits take effect at once, so make the size of the submit
-        // explicit first. Changing your own roles can remove your own access
-        // to this page and to Splunk administration, so say so; it is allowed.
-        var prompt = 'Apply ' + changes.length + ' change(s) to ' + size(users) + ' user(s)?';
+    // Changing your own roles can remove your own access to this page and to Splunk administration,
+    // so say so first, as an error; it is allowed.
+    function reviewNotes(changes) {
+        var notes = [];
         if (changesOwnRoles(changes)) {
-            prompt += '\n\nThis changes the roles of your own account (' + state.data.user_name +
-                '). Removing roles can lock you out of this page and of Splunk administration.';
+            notes.push({ error: true, text: 'This changes the roles of your own account (' +
+                state.data.user_name + '). Removing roles can lock you out of this page and of Splunk administration.' });
         }
-        prompt += refusedNote();
-        if (!window.confirm(prompt)) {
+        var refused = refusedNote();
+        if (refused) { notes.push({ text: refused }); }
+        return notes;
+    }
+
+    // What a value looks like in the list: an empty Default app takes the roles' default, any other
+    // empty value is just empty.
+    function settingText(field, value) {
+        return common.reviewValueText(value, field === 'defaultApp' ? '(role default)' : '(empty)');
+    }
+
+    var ACTION_LABELS = { unlock: 'Unlock', force_password_change: 'Require a new password' };
+    var ACTION_ORDER = ['unlock', 'force_password_change'];
+
+    // One line per staged change (their count is pendingCount, the Save button's). A user or role the
+    // name filters hide is tagged: the change is kept and saved, and the list is how it is seen. The
+    // hide boxes never hide a staged change, so they are not part of this.
+    function reviewLines() {
+        var lines = [];
+        var labels = newMap();
+        var order = newMap();
+        $.each(state.data.fields, function (i, field) {
+            labels[field.name] = field.label;
+            order[field.name] = i;
+        });
+        var userNeedle = state.filter.toLowerCase();
+        var roleNeedle = state.roleFilter.toLowerCase();
+        var userHidden = function (name) {
+            if (!userNeedle) { return false; }
+            var row = state.byName[name];
+            return name.toLowerCase().indexOf(userNeedle) === -1 &&
+                (!row || row.realname.toLowerCase().indexOf(userNeedle) === -1);
+        };
+        // A user must keep one role (the grid disables the last ticked box; splunkd refuses none). Discarding
+        // the tick of the only role a user would hold leaves them none, so that line's x is locked, and the
+        // note names the unticks to discard first. One pass over the staged ticks, not one per line: a column
+        // box can stage a tick for every user at once.
+        var staged = newMap();   // user -> role -> staged tick
+        var stagedName;
+        for (stagedName in state.rolePending) {
+            var bits = stagedName.split(SEP);
+            if (!staged[bits[0]]) { staged[bits[0]] = newMap(); }
+            staged[bits[0]][bits[2]] = state.rolePending[stagedName];
+        }
+        var lastRoleNote = function (userName, role) {
+            var mine = staged[userName];
+            var row = state.byName[userName];
+            if (!mine || !mine[role] || !row) { return ''; }
+            var others = 0;
+            var unticked = [];
+            $.each(row.roles, function (i, held) {
+                if (held !== role && mine[held] !== false) { others += 1; }
+            });
+            $.each(mine, function (held, tick) {
+                if (held !== role && tick && $.inArray(held, row.roles) === -1) { others += 1; }
+                if (!tick) { unticked.push('"' + held + '"'); }
+            });
+            if (others) { return ''; }
+            unticked.sort();
+            return 'Kept: "' + userName + '" would have no role left. Discard the change to ' +
+                (unticked.length > 1 ? 'one of ' : '') + unticked.join(', ') + ' first.';
+        };
+        var name;
+        var parts;
+        for (name in state.rolePending) {
+            parts = name.split(SEP);
+            var keep = lastRoleNote(parts[0], parts[2]);
+            lines.push({ owner: parts[0], kind: 'tick', key: name, tab: 'roles', field: 'roles', item: parts[2],
+                tabIndex: 0, fieldIndex: 0, where: 'Roles',
+                from: state.explicit[name] === true ? 'ticked' : 'unticked',
+                to: state.rolePending[name] ? 'ticked' : 'unticked',
+                note: keep, locked: keep ? 'A user must keep at least one role.' : '',
+                hidden: userHidden(parts[0]) ||
+                    (!!roleNeedle && parts[2].toLowerCase().indexOf(roleNeedle) === -1) });
+        }
+        for (name in state.settingPending) {
+            parts = name.split(SEP);
+            lines.push({ owner: parts[0], kind: 'setting', key: name, tab: 'settings', field: parts[1],
+                tabIndex: 1, fieldIndex: order[parts[1]] || 0, where: 'Settings / ' + (labels[parts[1]] || parts[1]),
+                from: settingText(parts[1], state.settingPending[name].previous),
+                to: settingText(parts[1], state.settingPending[name].value),
+                hidden: userHidden(parts[0]) });
+        }
+        for (name in state.actionPending) {
+            parts = name.split(SEP);
+            lines.push({ owner: parts[0], kind: 'action', key: name, tab: 'settings', field: parts[1],
+                tabIndex: 1, fieldIndex: state.data.fields.length + $.inArray(parts[1], ACTION_ORDER),
+                where: 'Settings / ' + (ACTION_LABELS[parts[1]] || parts[1]), hidden: userHidden(parts[0]) });
+        }
+        return lines;
+    }
+
+    function drawReview(focusIndex) {
+        var changes = state.data ? collectChanges() : [];
+        if (!state.review || !changes.length) {
+            state.review = false;
+            common.reviewPanel($root, null);
             return;
         }
+        common.reviewPanel($root, {
+            summary: reviewSummary(changes),
+            notes: reviewNotes(changes),
+            lines: reviewLines(),
+            applyLabel: 'Apply ' + pendingCount() + ' change(s)',
+            onApply: function () {
+                state.review = false;
+                common.reviewPanel($root, null);
+                applySave();
+            },
+            onKeep: function () { closeReview(); },
+            onDiscard: discardReviewLine,
+            focusIndex: focusIndex
+        });
+    }
 
+    // Focus goes to Save when it can take it (changes are still staged), else to the user filter.
+    function focusSaveOrFilter() {
+        var $save = $root.find('.ea-save');
+        ($save.length && !$save.prop('disabled') ? $save : $root.find('.ea-filter')).first().trigger('focus');
+    }
+
+    function closeReview() {
+        state.review = false;
+        common.reviewPanel($root, null);
+        focusSaveOrFilter();
+    }
+
+    // The x on a line undoes the change the way the grid's own controls do, then the grid, the tab
+    // counts and the Save count are brought up to date at once and the list is drawn again.
+    function discardReviewLine(line, index) {
+        if (state.busy || line.locked) { return; }
+        if (line.kind === 'tick') {
+            delete state.rolePending[line.key];
+        } else if (line.kind === 'setting') {
+            delete state.settingPending[line.key];
+        } else {
+            delete state.actionPending[line.key];
+        }
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        refreshTabCounts();
+        if (pendingCount()) {
+            drawReview(index);
+            return;
+        }
+        state.review = false;
+        common.reviewPanel($root, null);
+        state.message = { kind: 'info', lines: ['Nothing left to save: every change was discarded.'] };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        focusSaveOrFilter();
+    }
+
+    // What Apply sends: whatever is staged at that moment, built again so a line discarded in the
+    // review is not in it.
+    function applySave() {
+        var changes = collectChanges();
+        if (!changes.length) { return; }
+        var body = JSON.stringify({ changes: changes });
+
+        state.focusAfterApply = true;
         // What this request carries. Edits made while it is in flight are not
         // in it, so only these are cleared when it succeeds.
         var submitted = snapshotPending();
@@ -1468,6 +1649,13 @@ require([
         renderBody();
         updateSaveButtons();
         buildPanel();
+        drawReview();
+        if (state.focusAfterApply && !state.busy) {
+            // After a save the page is redrawn and focus would be lost: Save if failures kept
+            // changes staged, otherwise the filter.
+            state.focusAfterApply = false;
+            focusSaveOrFilter();
+        }
     }
 
     function refreshTabCounts() {

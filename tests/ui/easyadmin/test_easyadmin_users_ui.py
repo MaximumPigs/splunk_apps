@@ -62,25 +62,29 @@ def _open_tab(page, label):
     page.wait_for_selector(READY)
 
 
-def _save(page, accept=True):
-    """Click Save; answer the confirmation. Returns the confirmation's text."""
-    seen = {}
+def _review_text(page):
+    """What the Review changes panel says: its summary, then each note, as the old confirmation did."""
+    summary = page.locator(ROOT + " .ea-review-summary").inner_text()
+    notes = page.locator(ROOT + " .ea-review-note").all_inner_texts()
+    return "\n\n".join([summary] + notes)
 
-    def answer(dialog):
-        seen["message"] = dialog.message
-        if accept:
-            dialog.accept()
-        else:
-            dialog.dismiss()
-    page.once("dialog", answer)
+
+def _save(page, accept=True):
+    """Click Save; read the review; Apply (or Keep editing). Returns the review's text."""
     page.locator(ROOT + " .ea-save").click()
-    if accept:
-        page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
-        # The message shows while the old model is still drawn; wait for the
-        # reload ("Working...") to finish so the new model is what is on show.
-        page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
-        page.wait_for_selector(READY)
-    return seen.get("message")
+    page.wait_for_selector(ROOT + " .ea-review")
+    message = _review_text(page)
+    if not accept:
+        page.locator(ROOT + " .ea-review-keep").click()
+        page.locator(ROOT + " .ea-review").wait_for(state="detached")
+        return message
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    # The message shows while the old model is still drawn; wait for the
+    # reload ("Working...") to finish so the new model is what is on show.
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    return message
 
 
 def _content(splunk, user):
@@ -1044,6 +1048,10 @@ def _click_save_recording_dialogs(page):
         dialog.dismiss()
     page.on("dialog", refuse)
     page.locator(ROOT + " .ea-save").click()
+    page.wait_for_timeout(300)
+    if page.locator(ROOT + " .ea-review").count():
+        dialogs.append(_review_text(page))
+        page.locator(ROOT + " .ea-review-keep").click()
     page.remove_listener("dialog", refuse)
     return dialogs
 
@@ -1054,7 +1062,7 @@ def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
     box = _box(page, user, role)
     box.check()
     dialogs = _click_save_recording_dialogs(page)
-    assert dialogs == []  # nothing was asked: the page refused before the confirmation
+    assert dialogs == []  # nothing was asked: the page refused before the review opened
     message = page.locator(ROOT + " .ea-message.ea-error")
     assert message.get_attribute("role") == "alert"
     text = message.inner_text()
@@ -1101,14 +1109,7 @@ def test_the_test_hook_cannot_raise_the_cap_or_turn_it_off(sandbox, web, page, u
     _open_capped(web, page, cap)
     assert _limit_in_force(page) == 16 * 1024 * 1024
     _box(page, user, role).check()
-    seen = {}
-
-    def answer(dialog):
-        seen["message"] = dialog.message
-        dialog.dismiss()
-    page.once("dialog", answer)
-    page.locator(ROOT + " .ea-save").click()
-    assert seen["message"] == "Apply 1 change(s) to 1 user(s)?"  # it fits: the confirmation is asked
+    assert _save(page, accept=False) == "Apply 1 change(s) to 1 user(s)?"  # it fits: the review is opened
     assert page.locator(ROOT + " .ea-message.ea-error").count() == 0
 
 

@@ -465,3 +465,41 @@ def test_effectiveAccess_of_many_roles_is_quick(node, tmp_path):
     names = ["role%03d" % i for i in range(0, 500, 10)]
     got = one(node, tmp_path, "effectiveAccess", names, lookup, "")
     assert len(got["roles"]) == 500 and len(got["capabilities"]) == 200
+
+
+# ---------------------------------------------------------------- the review before saving (item 175)
+
+def test_reviewGroups_orders_owners_without_case_then_tab_attribute_and_item(node, tmp_path):
+    lines = [
+        {"owner": "power", "tabIndex": 1, "fieldIndex": 0, "item": "b"},
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 1, "item": "z"},
+        {"owner": "power", "tabIndex": 0, "fieldIndex": 1, "item": "a"},
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 0, "item": "y"},
+        {"owner": "power", "tabIndex": -1, "fieldIndex": -1},          # a new role comes first in its group
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 0, "item": "x"},
+        {"owner": "alpha", "tabIndex": 0, "fieldIndex": 0, "item": "q"},
+    ]
+    groups = one(node, tmp_path, "reviewGroups", lines)
+    assert [g["owner"] for g in groups] == ["Admin", "alpha", "power"]
+    assert [[line.get("item") for line in g["lines"]] for g in groups] == [
+        ["x", "y", "z"], ["q"], [None, "a", "b"]]
+
+
+def test_reviewGroups_keeps_the_order_of_equal_lines_and_handles_none(node, tmp_path):
+    same = [{"owner": "a", "tabIndex": 0, "fieldIndex": 0, "item": "i", "n": n} for n in range(5)]
+    assert [line["n"] for line in one(node, tmp_path, "reviewGroups", same)[0]["lines"]] == [0, 1, 2, 3, 4]
+    assert one(node, tmp_path, "reviewGroups", []) == []
+
+
+def test_reviewValueText_joins_lists_and_names_an_empty_value(node, tmp_path):
+    got = call(node, tmp_path, [
+        ("reviewValueText", [["a", "b"]]), ("reviewValueText", [[]]), ("reviewValueText", [""]),
+        ("reviewValueText", [None]), ("reviewValueText", [None, "(role default)"]),
+        ("reviewValueText", ["x"]), ("reviewValueText", [0]), ("reviewValueText", [-1])])
+    assert got == ["a, b", "(empty)", "(empty)", "(empty)", "(role default)", "x", "0", "-1"]
+
+
+def test_reviewIsLong_cuts_after_sixty_characters(node, tmp_path):
+    assert one(node, tmp_path, "reviewIsLong", "x" * 60) is False
+    assert one(node, tmp_path, "reviewIsLong", "x" * 61) is True
+    assert one(node, tmp_path, "reviewIsLong", "") is False

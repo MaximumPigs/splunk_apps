@@ -8,7 +8,8 @@
  *   settings tabs  a grid of fields, roles down the side and settings across
  *
  * It tracks every cell the user has changed, on every tab, and submits all of
- * them in one request.
+ * them in one request. Save first opens a "Review changes" panel listing every staged change,
+ * each with its own x; its Apply button sends the request. Nothing is sent before that.
  *
  * Rendering only: what a cell means, validation and the writes themselves all
  * live server-side in bin/easyadmin_core.py, where they are unit tested.
@@ -99,6 +100,8 @@ require([
         form: null,          // the open New role / Clone form: {cloneOf, name, touched}
         exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
         busy: false,
+        review: false,       // the Review changes panel is open (Save opens it, Apply sends)
+        focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
         message: null        // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
 
@@ -318,7 +321,7 @@ require([
         return list;
     }
 
-    // The line the confirmation adds when a value was held back (too long, or not a whole number
+    // The note the review adds when a value was held back (too long, or not a whole number
     // in range): what is not in this save, so nobody finds out afterwards that it was left out.
     function refusedNote() {
         var labels = newMap();
@@ -335,62 +338,211 @@ require([
         if (!names.length) { return ''; }
         var shown = names.slice(0, 5).join(', ');
         if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
-        return '\n\n' + names.length + (names.length === 1 ?
+        return names.length + (names.length === 1 ?
             ' setting cannot be saved as typed and is not included: ' :
             ' settings cannot be saved as typed and are not included: ') + shown + '.';
     }
 
+    // Save opens the review. The size check stays here, before the panel: over the cap, nothing is
+    // asked or sent and every staged edit stays staged. Discarding lines can only make the request
+    // smaller, so Apply does not check again; the server enforces the same cap as the backstop.
     function save() {
         var changes = collectChanges();
         var newRoles = collectNewRoles();
         if (!changes.length && !newRoles.length) { return; }
 
         // The body is built once and the measured string is the one sent, so the size the page
-        // checks is the size the server counts. Over the cap, nothing is asked or sent and every
-        // staged edit stays staged; the server enforces the same cap as the backstop.
+        // checks is the size the server counts.
         var payload = { changes: changes };
         if (newRoles.length) { payload.new_roles = newRoles; }
-        var body = JSON.stringify(payload);
+        var bytes = common.requestBytes(JSON.stringify(payload));
         var limit = common.requestLimit();
-        var bytes = common.requestBytes(body);
         if (bytes > limit) {
             state.message = { kind: 'error', cap: true,
                 lines: ['Nothing was saved. ' + common.sizeRefusal(bytes, limit, 'save')] };
             $root.find('.ea-messages').replaceWith(renderMessage());
             return;
         }
+        // A filter waits for a pause in typing. Save pressed inside that pause applies it now, so the
+        // grid behind the review and the review's "hidden by filter" tags agree.
+        if (filterTimer !== null) {
+            flushFilters();
+            renderBody(currentTab());
+        }
+        state.review = true;
+        drawReview();
+    }
 
-        // The changes to roles that exist; those naming a new role are part of creating it.
+    // The sentence the review opens with. Role edits take effect immediately for every user holding
+    // the role, so the size of the submit is explicit before it happens.
+    function reviewSummary(changes, newRoles) {
         var roles = newMap();
         var existing = 0;
         $.each(changes, function (i, change) {
-            if (state.newRoles[change.role]) { return; }
+            if (state.newRoles[change.role]) { return; }   // part of creating that role
             roles[change.role] = true;
             existing += 1;
         });
-        var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
-
-        // Role edits take effect immediately for every user holding the role,
-        // so make the size of the submit explicit before it happens. Editing a
-        // role you hold yourself can remove your own access, so say so.
-        var prompt = newRoles.length ? 'Create ' + newRoles.length + ' new role(s)' : '';
+        var text = newRoles.length ? 'Create ' + newRoles.length + ' new role(s)' : '';
         if (existing) {
-            prompt += (prompt ? ' and apply ' : 'Apply ') + existing + ' change(s) to ' + size(roles) + ' role(s)';
+            text += (text ? ' and apply ' : 'Apply ') + existing + ' change(s) to ' + size(roles) + ' role(s)';
         }
-        prompt += '?';
+        return text + '?';
+    }
+
+    // What else the person should know before Apply, each as its own note. Editing a role you hold
+    // yourself can remove your own access, so that one comes first and is drawn as an error.
+    function reviewNotes(changes) {
+        var notes = [];
+        var roles = newMap();
+        $.each(changes, function (i, change) {
+            if (!state.newRoles[change.role]) { roles[change.role] = true; }
+        });
+        var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
         if (own.length) {
-            prompt += '\n\nThis changes role(s) you hold yourself (' + own.join(', ') +
-                '). Removing capabilities from them can lock you out of this page.';
+            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + own.join(', ') +
+                '). Removing capabilities from them can lock you out of this page.' });
         }
-        prompt += refusedNote();
+        var refused = refusedNote();
+        if (refused) { notes.push({ text: refused }); }
         if (state.form && state.form.name) {
             // Typed but not staged: Save would leave it out, so say so before anyone finds out later.
-            prompt += '\n\nThe form for "' + state.form.name + '" is still open: it is not staged, so it is not created.';
+            notes.push({ text: 'The form for "' + state.form.name +
+                '" is still open: it is not staged, so it is not created.' });
         }
-        if (!window.confirm(prompt)) {
+        return notes;
+    }
+
+    // "Indexes / Included", or just "Capabilities" where the attribute is the tab's only one.
+    function whereText(tab, field) {
+        return field.label === tab.label ? tab.label : tab.label + ' / ' + field.label;
+    }
+
+    // One line per staged change (their count is pendingCount, the Save button's). A role or column the
+    // name filters hide is tagged: the change is kept and saved, and the list is how it is seen. The
+    // hide boxes never hide a staged change, so they are not part of this.
+    function reviewLines() {
+        var lines = [];
+        var where = newMap();   // attribute name -> its tab and place in the tab order
+        $.each(state.data.tabs, function (ti, tab) {
+            $.each(tab.fields, function (fi, field) {
+                where[field.name] = { tab: tab, tabIndex: ti, field: field, fieldIndex: fi };
+            });
+        });
+        var roleNeedle = state.roleFilter.toLowerCase();
+        var roleHidden = function (name) {
+            return !!roleNeedle && name.toLowerCase().indexOf(roleNeedle) === -1;
+        };
+        var name;
+        var parts;
+        var at;
+        for (name in state.matrixPending) {
+            parts = name.split(SEP);
+            at = where[parts[1]] || { tab: { id: '', label: parts[1] }, tabIndex: 999, field: { label: parts[1] },
+                fieldIndex: 0 };
+            var needle = (state.filterByTab[at.tab.id] || '').toLowerCase();
+            lines.push({ owner: parts[0], kind: 'tick', key: name, tab: at.tab.id, field: parts[1], item: parts[2],
+                tabIndex: at.tabIndex, fieldIndex: at.fieldIndex, where: whereText(at.tab, at.field),
+                from: state.explicit[name] === true ? 'ticked' : 'unticked',
+                to: state.matrixPending[name] ? 'ticked' : 'unticked',
+                hidden: roleHidden(parts[0]) || (!!needle && parts[2].toLowerCase().indexOf(needle) === -1) });
+        }
+        for (name in state.settingsPending) {
+            parts = name.split(SEP);
+            at = where[parts[1]] || { tab: { id: '', label: parts[1] }, tabIndex: 999, field: { label: parts[1] },
+                fieldIndex: 0 };
+            lines.push({ owner: parts[0], kind: 'setting', key: name, tab: at.tab.id, field: parts[1],
+                tabIndex: at.tabIndex, fieldIndex: at.fieldIndex, where: whereText(at.tab, at.field),
+                from: common.reviewValueText(state.settingsPending[name].previous),
+                to: common.reviewValueText(state.settingsPending[name].value),
+                hidden: roleHidden(parts[0]) });
+        }
+        $.each(state.newRoles, function (roleName, fresh) {
+            lines.push({ owner: roleName, kind: 'new', key: roleName, tabIndex: -1, fieldIndex: -1,
+                change: fresh.cloneOf ? 'Create role, copy of ' + fresh.cloneOf : 'Create role',
+                note: fresh.cloneOf ? 'Its settings start as ' + fresh.cloneOf + '\'s own, as the settings tabs show.' : '',
+                hidden: roleHidden(roleName) });
+        });
+        return lines;
+    }
+
+    function drawReview(focusIndex) {
+        var changes = state.data ? collectChanges() : [];
+        var newRoles = state.data ? collectNewRoles() : [];
+        if (!state.review || !changes.length && !newRoles.length) {
+            state.review = false;
+            common.reviewPanel($root, null);
             return;
         }
+        common.reviewPanel($root, {
+            summary: reviewSummary(changes, newRoles),
+            notes: reviewNotes(changes),
+            lines: reviewLines(),
+            applyLabel: 'Apply ' + pendingCount() + ' change(s)',
+            onApply: function () {
+                state.review = false;
+                common.reviewPanel($root, null);
+                applySave();
+            },
+            onKeep: function () { closeReview(); },
+            onDiscard: discardReviewLine,
+            focusIndex: focusIndex
+        });
+    }
 
+    // Focus goes to Save when it can take it (changes are still staged), else to the filter.
+    function focusSaveOrFilter() {
+        var $save = $root.find('.ea-save');
+        ($save.length && !$save.prop('disabled') ? $save : $root.find('.ea-role-filter')).first().trigger('focus');
+    }
+
+    function closeReview() {
+        state.review = false;
+        common.reviewPanel($root, null);
+        focusSaveOrFilter();
+    }
+
+    // The x on a line undoes the change the way the grid's own controls do, then the grid, the tab
+    // counts and the Save count are brought up to date at once and the list is drawn again.
+    function discardReviewLine(line, index) {
+        if (state.busy) { return; }
+        if (line.kind === 'tick') {
+            delete state.matrixPending[line.key];
+        } else if (line.kind === 'setting') {
+            delete state.settingsPending[line.key];
+        } else if (dropNewRoleConfirmed(line.owner) < 0) {
+            return;   // the person kept it
+        }
+        var tab = currentTab();
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody(tab);
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        refreshTabCounts();
+        if (pendingCount()) {
+            drawReview(index);
+            return;
+        }
+        state.review = false;
+        common.reviewPanel($root, null);
+        state.message = { kind: 'info', lines: ['Nothing left to save: every change was discarded.'] };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        focusSaveOrFilter();
+    }
+
+    // What Apply sends: whatever is staged at that moment, built again so a line discarded in the
+    // review is not in it.
+    function applySave() {
+        var changes = collectChanges();
+        var newRoles = collectNewRoles();
+        if (!changes.length && !newRoles.length) { return; }
+        var payload = { changes: changes };
+        if (newRoles.length) { payload.new_roles = newRoles; }
+        var body = JSON.stringify(payload);
+
+        state.focusAfterApply = true;
         state.busy = true;
         state.message = null;
         render();
@@ -1382,6 +1534,13 @@ require([
         $root.append(el('div', 'ea-table-wrap'));
         renderBody(tab);
         updateSaveButtons();
+        drawReview();
+        if (state.focusAfterApply && !state.busy) {
+            // After a save the page is redrawn and focus would be lost: Save if failures kept
+            // changes staged, otherwise the filter.
+            state.focusAfterApply = false;
+            focusSaveOrFilter();
+        }
     }
 
     function refreshTabCounts() {
@@ -1770,15 +1929,22 @@ require([
     });
 
     // The x on a staged role's row header.
-    $root.on('click', '.ea-discard-role', function () {
-        if (state.busy) { return; }
-        var name = this.getAttribute('data-role');
+    // Drops a staged role the way its row's x does: after a confirmation when other staged ticks import
+    // it. Returns how many staged changes went with it, or -1 when the person declined.
+    function dropNewRoleConfirmed(name) {
         var imports = importsOf(name);
         if (imports && !window.confirm('Discard the new role ' + name + ' and ' + imports +
                 ' staged change(s) that import it?')) {
-            return;
+            return -1;
         }
-        var dropped = dropNewRole(name);
+        return dropNewRole(name);
+    }
+
+    $root.on('click', '.ea-discard-role', function () {
+        if (state.busy) { return; }
+        var name = this.getAttribute('data-role');
+        var dropped = dropNewRoleConfirmed(name);
+        if (dropped < 0) { return; }
         state.message = { kind: 'info', lines: ['Discarded the new role "' + name + '"' +
             (dropped ? ' and its ' + dropped + ' unsaved change(s)' : '') + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];

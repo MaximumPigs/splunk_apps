@@ -660,7 +660,7 @@ NEW_ROLE_STEPS = [
     {"fill": ".ea-new-role-name", "value": "splktest_x"},
     {"click": ".ea-new-role-stage"},
 ]
-SAVE = [{"click": ".ea-save"}]
+SAVE = [{"click": ".ea-save"}, {"click": ".ea-review-apply"}]
 
 
 def test_a_new_role_is_staged_and_saved_as_a_create(node, tmp_path):
@@ -1016,3 +1016,259 @@ def test_the_table_scrolls_in_its_own_box_under_the_cap_message(node, tmp_path):
     assert len(probes[".ea-table-scroll table.ea-objtable"]) == 1
     assert [p["text"][:26] for p in probes[".ea-table-wrap .ea-message"]] == ["Showing the first 1000 of "]
     assert probes[".ea-table-scroll .ea-message"] == []
+
+
+# ---------------------------------------------------- review the staged changes before saving (item 175)
+
+SAVE_ONLY = [{"click": ".ea-save"}]
+TICK_POWER_WEB = {"check": '.ea-cell input[data-role="power"][data-field="srchIndexesAllowed"][data-item="web"]'}
+TICK_USER_WEB = {"check": '.ea-cell input[data-role="user"][data-field="srchIndexesAllowed"][data-item="web"]'}
+
+
+def probe(page, selector):
+    return page["probes"][selector]
+
+
+def lines(page):
+    """Each review line as {attrs, text} (the where/item/change texts are read by their own probes)."""
+    return probe(page, ".ea-review-line")
+
+
+def test_save_opens_the_review_and_sends_nothing(node, tmp_path):
+    for view, step in (("role_management", TICK_POWER_WEB),
+                       ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'})):
+        page = run_page(node, tmp_path, view, steps=[step] + SAVE_ONLY, probe=[".ea-review", ".ea-review-title"])
+        assert page["errors"] == [], failures(page)
+        assert posted(page) == [], view
+        assert len(probe(page, ".ea-review")) == 1, view
+        dialog = probe(page, ".ea-review")[0]["attrs"]
+        assert dialog["role"] == "dialog" and dialog["aria-modal"] == "true"
+        assert page["active"]["classes"] == ["ea-review-title"], page["active"]
+
+
+def test_the_review_lists_each_change_grouped_by_role_in_tab_order(node, tmp_path):
+    steps = [
+        {"click": ".ea-tab", "nth": 1},
+        {"check": '.ea-cell input[data-role="power"][data-field="capabilities"][data-item="search"]'},
+        {"click": ".ea-tab", "nth": 0},
+        TICK_POWER_WEB,
+        TICK_USER_WEB,
+        {"click": ".ea-new-role-open"},
+        {"fill": ".ea-new-role-name", "value": "alpha"},
+        {"click": ".ea-new-role-stage"},
+    ] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=[".ea-review-group", ".ea-review-line", ".ea-review-where", ".ea-review-item",
+                           ".ea-review-change", ".ea-review-summary", ".ea-review-apply"])
+    assert page["errors"] == [], failures(page)
+    assert [g["attrs"]["data-owner"] for g in probe(page, ".ea-review-group")] == ["alpha", "power", "user"]
+    # power's lines follow the tab order (Indexes before Capabilities), whatever order they were staged in.
+    assert [(l["attrs"]["data-owner"], l["attrs"]["data-kind"]) for l in lines(page)] == [
+        ("alpha", "new"), ("power", "tick"), ("power", "tick"), ("user", "tick")]
+    # The capabilities tab's attribute label equals the tab's, so it is not said twice.
+    assert [w["text"] for w in probe(page, ".ea-review-where")] == [
+        "Indexes / Included", "Capabilities", "Indexes / Included"]
+    assert [i["text"] for i in probe(page, ".ea-review-item")] == ["web", "search", "web"]
+    changes = [c["text"] for c in probe(page, ".ea-review-change")]
+    assert changes[0].startswith("Create role")
+    assert changes[1:] == ["unticked \u2192 ticked"] * 3
+    assert probe(page, ".ea-review-summary")[0]["text"] == "Create 1 new role(s) and apply 3 change(s) to 2 role(s)?"
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 4 change(s)"
+
+
+def test_a_lines_x_discards_it_and_apply_sends_the_rest(node, tmp_path):
+    steps = [TICK_POWER_WEB, TICK_USER_WEB] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="power"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=[".ea-review-line", ".ea-review-apply", ".ea-save"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-owner"] for l in lines(page)] == ["user"]
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 1 change(s)"
+    assert probe(page, ".ea-save")[0]["text"] == "Save 1 change(s)"   # the page behind dropped at once
+    assert posted(page) == []
+    page = run_page(node, tmp_path, "role_management", steps=steps + [{"click": ".ea-review-apply"}])
+    assert page["errors"] == [], failures(page)
+    assert [(c["role"], c["item"]) for c in posted(page)[0]["changes"]] == [("user", "web")]
+
+
+def test_discarding_the_last_line_closes_the_review_and_sends_nothing(node, tmp_path):
+    for view, step, filt in (("role_management", TICK_POWER_WEB, "ea-role-filter"),
+                             ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+                              "ea-filter")):
+        page = run_page(node, tmp_path, view, steps=[step] + SAVE_ONLY + [{"click": ".ea-review-discard"}],
+                        probe=[".ea-review", ".ea-save"])
+        assert page["errors"] == [], failures(page)
+        assert probe(page, ".ea-review") == [], view
+        assert posted(page) == []
+        assert "Nothing left to save: every change was discarded." in page["root_text"]
+        assert filt in page["active"]["classes"], page["active"]
+
+
+def test_keep_editing_and_escape_keep_everything_staged(node, tmp_path):
+    for close in ([{"click": ".ea-review-keep"}], [{"key": "Escape"}]):
+        page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + close,
+                        probe=[".ea-review", ".ea-save"])
+        assert page["errors"] == [], failures(page)
+        assert probe(page, ".ea-review") == []
+        assert probe(page, ".ea-save")[0]["text"] == "Save 1 change(s)"
+        assert posted(page) == []
+        assert "ea-save" in page["active"]["classes"], page["active"]
+
+
+def test_a_change_hidden_by_a_filter_is_tagged(node, tmp_path):
+    steps = [TICK_POWER_WEB, {"fill": ".ea-role-filter", "value": "user"}, TICK_USER_WEB] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review-line", ".ea-review-hidden"])
+    assert page["errors"] == [], failures(page)
+    tagged = [l["attrs"]["data-owner"] for l in lines(page) if "hidden by filter" in l["text"]]
+    assert tagged == ["power"], lines(page)
+    assert len(probe(page, ".ea-review-hidden")) == 1
+
+
+def test_a_filter_typed_just_before_save_is_applied_before_the_review_is_drawn(node, tmp_path):
+    """A filter applies after a pause in typing. Save pressed inside that pause applies it first, so the
+    grid behind the review and the review's "hidden by filter" tags agree (they disagreed before)."""
+    for view, tick, filt, text, hidden in (
+            ("role_management", TICK_POWER_WEB, ".ea-role-filter", "user", "power"),
+            ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+             ".ea-filter", "bob", "alice")):
+        steps = [tick, {"fill": filt, "value": text, "drain": False}] + SAVE_ONLY
+        page = run_page(node, tmp_path, view, steps=steps, probe=[".ea-review-line"])
+        assert page["errors"] == [], failures(page)
+        tagged = [l["attrs"]["data-owner"] for l in lines(page) if "hidden by filter" in l["text"]]
+        assert tagged == [hidden], (view, lines(page))
+
+
+def test_the_review_shows_unlock_and_settings_lines(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"fill": 'input.ea-setting-input[data-user="bob"][data-field="realname"]', "value": "Bob B",
+              "change": True},
+             {"check": 'input.ea-action[data-user="bob"][data-action="unlock"]'},
+             {"check": 'input.ea-action[data-user="alice"][data-action="force_password_change"]'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps,
+                    probe=[".ea-review-line", ".ea-review-change", ".ea-review-where", ".ea-review-summary"])
+    assert page["errors"] == [], failures(page)
+    assert [(l["attrs"]["data-owner"], l["attrs"]["data-kind"]) for l in lines(page)] == [
+        ("alice", "action"), ("bob", "setting"), ("bob", "action")]
+    assert [w["text"] for w in probe(page, ".ea-review-where")] == [
+        "Settings / Require a new password", "Settings / Full name", "Settings / Unlock"]
+    # The two actions carry no old and new value; only the setting does (bob's full name is empty).
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["(empty) \u2192 Bob B"]
+    assert probe(page, ".ea-review-summary")[0]["text"] == "Apply 3 change(s) to 2 user(s)?"
+
+
+def test_an_empty_default_app_reads_as_the_role_default(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"fill": 'select.ea-setting-input[data-user="bob"][data-field="defaultApp"]', "value": "",
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 (role default)"]
+
+
+def test_a_long_value_is_cut_with_the_full_value_on_hover_and_focus(node, tmp_path):
+    long_value = "x" * 4096
+    steps = [{"click": ".ea-tab", "nth": 4},
+             {"fill": 'input.ea-setting-input[data-role="admin"][data-field="srchFilter"]', "value": long_value,
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review-value", ".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    values = probe(page, ".ea-review-value")
+    assert len(values) == 2, values            # the old value (empty) and the new one
+    new = values[1]
+    assert "ea-review-cut" in new["attrs"]["class"].split()
+    assert new["attrs"]["tabindex"] == "0" and new["attrs"]["title"] == long_value
+    assert new["text"] == "x" * 60 + "\u2026"
+    # Short values are not cut and need no stop in the tab order.
+    assert "ea-review-cut" not in values[0]["attrs"]["class"].split()
+    assert "tabindex" not in values[0]["attrs"]
+
+
+def test_markup_in_a_name_and_a_value_is_listed_as_text(node, tmp_path):
+    markup = "<b>x</b><img src=x onerror=alert(1)>"
+    steps = [{"click": ".ea-tab", "nth": 4},
+             {"fill": 'input.ea-setting-input[data-role="admin"][data-field="srchFilter"]', "value": markup,
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review b", ".ea-review img"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, ".ea-review b") == [] and probe(page, ".ea-review img") == []
+    assert markup in page["root_text"]
+
+
+def test_a_users_last_role_cannot_be_discarded_from_the_review(node, tmp_path):
+    """alice holds only user. Tick admin, untick user, Save: the x on the admin line would leave her with
+    no role, which the grid never allows (its last ticked box is disabled) and splunkd refuses. So that x
+    is disabled and says why, a click on it changes nothing, and the untick's own x still works."""
+    swap = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+            {"uncheck": '.ea-cell input[data-user="alice"][data-item="user"]'}] + SAVE_ONLY
+    admin_x = '.ea-review-line[data-item="admin"] .ea-review-discard'
+    page = run_page(node, tmp_path, "user_management", steps=swap + [{"click": admin_x}],
+                    probe=[".ea-review-line", ".ea-review-line-note", ".ea-review-apply"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-item"] for l in lines(page)] == ["admin", "user"]   # nothing was discarded
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 2 change(s)"
+    xs = [b for b in page["buttons"] if b["text"] == "\u00d7" and b["title"] and "role" in b["title"]]
+    assert xs == [{"text": "\u00d7", "title": "A user must keep at least one role.", "disabled": True}], \
+        page["buttons"]
+    assert [n["text"] for n in probe(page, ".ea-review-line-note")] == [
+        'Kept: "alice" would have no role left. Discard the change to "user" first.']
+    page = run_page(node, tmp_path, "user_management", steps=swap + [
+        {"click": '.ea-review-line[data-item="user"] .ea-review-discard'}],
+        probe=[".ea-review-line", ".ea-review-line-note"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-item"] for l in lines(page)] == ["admin"]
+    assert probe(page, ".ea-review-line-note") == []   # alice keeps user now, so admin may go
+    assert not any(b["disabled"] for b in page["buttons"] if b["text"] == "\u00d7")
+
+
+def test_a_locked_x_names_every_untick_to_discard_first(node, tmp_path):
+    """bob holds power and user. Tick admin and untick both: admin's x is locked and names both unticks;
+    the two unticks stay discardable (either gives bob a second role back)."""
+    steps = [{"check": '.ea-cell input[data-user="bob"][data-item="admin"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="power"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="user"]'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps, probe=[".ea-review-line-note"])
+    assert page["errors"] == [], failures(page)
+    assert [n["text"] for n in probe(page, ".ea-review-line-note")] == [
+        'Kept: "bob" would have no role left. Discard the change to one of "power", "user" first.']
+    assert [b["disabled"] for b in page["buttons"] if b["text"] == "\u00d7"] == [True, False, False]
+
+
+def test_a_discard_moves_focus_past_a_locked_x(node, tmp_path):
+    """A disabled x cannot take focus: after a discard, focus goes to the next x that can be used."""
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+             {"check": '.ea-cell input[data-user="bob"][data-item="admin"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="power"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="user"]'}] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="alice"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "user_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert page["active"]["attrs"]["aria-label"].startswith("Discard: bob: Roles, power"), page["active"]
+
+
+def test_a_discard_moves_focus_to_the_next_x(node, tmp_path):
+    steps = [TICK_POWER_WEB, TICK_USER_WEB] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="power"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "ea-review-discard" in page["active"]["classes"], page["active"]
+    assert page["active"]["attrs"]["aria-label"].startswith("Discard: user: "), page["active"]
+
+
+def test_tab_stays_inside_the_review(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + [
+        {"key": "Tab", "shift": True}])
+    assert page["errors"] == [], failures(page)
+    assert "ea-review-apply" in page["active"]["classes"], page["active"]
+    page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + [
+        {"key": "Tab", "shift": True}, {"key": "Tab"}])
+    assert "ea-review-discard" in page["active"]["classes"], page["active"]
+
+
+def test_editing_a_role_you_hold_is_warned_about_in_the_review(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"check": '.ea-cell input[data-role="admin"][data-field="capabilities"][data-item="search"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps + SAVE_ONLY, probe=[".ea-review-note"])
+    assert page["errors"] == [], failures(page)
+    notes = probe(page, ".ea-review-note")
+    assert len(notes) == 1 and "you hold yourself (admin)" in notes[0]["text"], notes
+    assert notes[0]["attrs"]["role"] == "alert"

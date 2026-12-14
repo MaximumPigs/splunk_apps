@@ -423,11 +423,13 @@ def test_the_role_page_gives_a_whole_number_field_its_range_from_the_model():
 @pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
 def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
-    shared sentence, and send the string they measured (a second JSON.stringify could differ in
-    size from the one checked)."""
+    shared sentence, before the review opens (item 175). What Apply sends is built again from what is
+    still staged, so it can only be smaller than what was measured; it is never an inline
+    JSON.stringify in the request."""
     with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
         source = handle.read()
-    assert "common.requestBytes(body)" in source
+    assert "common.requestBytes(JSON.stringify(" in source
+    assert source.index("common.requestBytes(") < source.index("function drawReview")
     assert "common.requestLimit()" in source
     assert "common.sizeRefusal(" in source
     assert "data: body," in source
@@ -465,3 +467,26 @@ def test_the_role_page_puts_names_in_the_page_as_text_only():
     with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
         source = handle.read()
     assert ".html(" not in source and "innerHTML" not in source
+
+
+@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js"])
+def test_the_review_is_drawn_as_text_only(script):
+    """Item 175: the review lists role and user names and setting values an admin typed; none of it
+    goes in as markup (the roles page is covered by the test above)."""
+    with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
+        source = handle.read()
+    assert ".html(" not in source and "innerHTML" not in source
+
+
+def test_save_no_longer_asks_with_a_browser_confirm_box():
+    """Item 175: the confirmation is the review panel. Only the new-role x keeps a native confirm
+    (it asks whether to take staged imports of that role with it)."""
+    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0)):
+        with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
+            source = handle.read()
+        assert source.count("window.confirm(") == confirms, script
+        assert "confirm(prompt" not in source
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert source.index("window.confirm(") > source.index("function dropNewRoleConfirmed")
+    assert source.index("window.confirm(") < source.index("$root.on('click', '.ea-discard-role'")

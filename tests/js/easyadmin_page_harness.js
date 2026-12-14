@@ -17,11 +17,11 @@
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
- *            selector} or {fill: selector, value: text} (sets the value, fires input), each acting on the first match and followed by a drain; a selector with
+ *            selector}, {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
- *            root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs}]}
+ *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs}]}
  *            for every element the selector matches, in document order, so a test can read aria-sort,
  *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
@@ -594,7 +594,12 @@ class JQ {
         return this;
     }
     trigger(type, extra) {
-        this.each(function () { dispatch(this, String(type).split('.')[0], extra); });
+        var name = String(type).split('.')[0];
+        this.each(function () {
+            // jQuery's trigger('focus') also moves focus, as the browser would.
+            if (name === 'focus' && this.focus) { this.focus(); }
+            dispatch(this, name, extra);
+        });
         return this;
     }
     focus() { this.each(function () { if (this.focus) { this.focus(); } }); return this; }
@@ -891,7 +896,12 @@ function writeResult() {
         root_classes: root.classList.names(),
         roles: roles,
         buttons: buttons,
-        probes: probes
+        probes: probes,
+        active: document.activeElement ? {
+            tag: document.activeElement.tagName.toLowerCase(),
+            classes: document.activeElement.classList.names(),
+            attrs: Array.from(document.activeElement.attrs.entries()).reduce(function (o, e) { o[e[0]] = e[1]; return o; }, {})
+        } : null
     }));
 }
 
@@ -908,16 +918,28 @@ drain();
 // failure is noted, never thrown, so the result still says what happened.
 (config.steps || []).forEach(function (step) {
     try {
-        var selector = step.click || step.check || step.fill;
-        var target = document.querySelector(selector);
+        if (step.key) {
+            // A key press on whatever has focus; it bubbles to the document like the browser's.
+            dispatch(document.activeElement || document.body, 'keydown', { key: step.key, shiftKey: !!step.shift });
+            drain();
+            return;
+        }
+        var selector = step.click || step.check || step.uncheck || step.fill;
+        var target = document.querySelectorAll(selector)[step.nth || 0];
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
         if (step.check) { target.checked = true; dispatch(target, 'change'); }
-        else if (step.fill) { target.value = step.value; dispatch(target, 'input'); }
+        else if (step.uncheck) { target.checked = false; dispatch(target, 'change'); }
+        else if (step.fill) {
+            target.value = step.value;
+            dispatch(target, 'input');
+            if (step.change) { dispatch(target, 'change'); }
+        }
         else { dispatch(target, 'click'); }
     } catch (err) {
         note(err);
     }
-    drain();
+    // drain: false leaves queued timers (a filter's pause) for the next step, as a quick person would.
+    if (step.drain !== false) { drain(); }
 });
 
 // The result is written only once nothing is left to run. Microtasks (promise callbacks) run

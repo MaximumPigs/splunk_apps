@@ -104,27 +104,31 @@ def _open_tab(page, label):
     page.wait_for_selector(READY)
 
 
-def _save(page, accept=True):
-    """Click Save; answer the confirmation. Returns the confirmation's text."""
-    seen = {}
+def _review_text(page):
+    """What the Review changes panel says: its summary, then each note, as the old confirmation did."""
+    summary = page.locator(ROOT + " .ea-review-summary").inner_text()
+    notes = page.locator(ROOT + " .ea-review-note").all_inner_texts()
+    return "\n\n".join([summary] + notes)
 
-    def answer(dialog):
-        seen["message"] = dialog.message
-        if accept:
-            dialog.accept()
-        else:
-            dialog.dismiss()
-    page.once("dialog", answer)
+
+def _save(page, accept=True):
+    """Click Save; read the review; Apply (or Keep editing). Returns the review's text."""
     page.locator(ROOT + " .ea-save").click()
-    if accept:
-        page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
-        # After a save the page shows its message, then calls load(), which
-        # first re-renders the OLD model with "Working..." and only later the
-        # new one. The message alone appears during that intermediate render,
-        # so also wait for "Working..." to go: only then is the new model shown.
-        page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
-        page.wait_for_selector(READY)
-    return seen.get("message")
+    page.wait_for_selector(ROOT + " .ea-review")
+    message = _review_text(page)
+    if not accept:
+        page.locator(ROOT + " .ea-review-keep").click()
+        page.locator(ROOT + " .ea-review").wait_for(state="detached")
+        return message
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    # After a save the page shows its message, then calls load(), which
+    # first re-renders the OLD model with "Working..." and only later the
+    # new one. The message alone appears during that intermediate render,
+    # so also wait for "Working..." to go: only then is the new model shown.
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    return message
 
 
 def _role(splunk_client, role):
@@ -1175,7 +1179,8 @@ def _open_capped(web, page, cap):
 
 
 def _click_save_recording(page):
-    """Click Save and return every dialog and every request to the endpoint it caused."""
+    """Click Save and return what it asked (the review's text, or a native dialog's) and every request
+    to the endpoint it caused. An open review is answered with Keep editing, so nothing is sent."""
     dialogs = []
     posts = []
 
@@ -1190,6 +1195,9 @@ def _click_save_recording(page):
     page.on("request", seen)
     page.locator(ROOT + " .ea-save").click()
     page.wait_for_timeout(300)  # a request that was going to be sent has been by now
+    if page.locator(ROOT + " .ea-review").count():
+        dialogs.append(_review_text(page))
+        page.locator(ROOT + " .ea-review-keep").click()
     page.remove_listener("dialog", refuse)
     page.remove_listener("request", seen)
     return dialogs, posts
@@ -1201,7 +1209,7 @@ def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
     box = _box(page, role, "_internal")
     box.check()
     dialogs, posts = _click_save_recording(page)
-    assert dialogs == []   # nothing was asked: the page refused before the confirmation
+    assert dialogs == []   # nothing was asked: the page refused before the review opened
     assert posts == []     # and nothing was sent
     message = page.locator(ERROR)
     assert message.get_attribute("role") == "alert"
