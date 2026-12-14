@@ -172,25 +172,13 @@ def request_file(client, method, path, params=None, json_body=None, timeout=300)
     """One request whose answer is a file: ``(status, headers, body bytes)``.
 
     SplunkClient.request decodes JSON only, and an export is the archive itself
-    (item 174), so this makes the same request with the client's own opener and
-    credentials and returns the bytes untouched. ``headers`` is a dict keyed by
-    lower-case name. An error status comes back as a value, not an exception.
+    (item 174), so this goes through SplunkClient.request_raw and returns the
+    bytes untouched. ``headers`` is a plain dict keyed by lower-case name, so a
+    missing header is a KeyError naming it. An error status raises SplunkError
+    (``status``, ``body``, ``headers``), as request() does.
     """
-    import urllib.error
-    import urllib.request
-    query = dict(params or {})
-    query.setdefault("output_mode", "json")
-    url = "%s%s?%s" % (client.target.base_url, path, urllib.parse.urlencode(query, doseq=True))
-    data = json.dumps(json_body).encode("utf-8") if json_body is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", client._authorization())
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with client._opener.open(req, timeout=timeout) as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+    status, headers, body = client.request_raw(method, path, params, timeout=timeout, json_body=json_body)
+    return status, {k.lower(): v for k, v in headers.items()}, body
 
 
 class ExportedFile(dict):
@@ -203,8 +191,8 @@ def export_file(client, method, path, params=None, json_body=None, timeout=300):
     """An ExportedFile for an export that succeeded, with its download headers checked.
 
     The archive arrives as the file itself: attachment, not cached, not sniffed, and the same
-    size as the summary says. A refusal raises SplunkError, as SplunkClient.request does (the
-    error bodies are still JSON).
+    size as the summary says. A refusal raises SplunkError from request_raw, as
+    SplunkClient.request does (``body`` is splunkd's JSON message).
     """
     status, headers, body = request_file(client, method, path, params, json_body, timeout)
     if status != 200:

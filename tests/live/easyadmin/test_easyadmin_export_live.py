@@ -104,10 +104,15 @@ def test_the_export_is_the_archive_itself_with_download_headers_and_errors_stay_
     assert "no-store" in headers["cache-control"].split(", ") and headers["x-content-type-options"] == "nosniff"
     summary = json.loads(headers["x-easyadmin-export"])
     assert summary["bytes"] == len(body) and "data" not in summary and summary["excluded_compiled"] >= 0
-    # A refusal is still JSON, with no download headers.
-    status, headers, body = support.request_file(splunk, "GET", ENDPOINT, {"export": "easyadmin_no_such_app"})
-    assert status == 404 and "content-disposition" not in headers and "x-easyadmin-export" not in headers
-    assert json.loads(body)["messages"][0]["text"].startswith("No app named")
+    # A refusal is still JSON, with no download headers (SplunkError carries the answer's headers).
+    with pytest.raises(SplunkError) as caught:
+        support.request_file(splunk, "GET", ENDPOINT, {"export": "easyadmin_no_such_app"})
+    assert caught.value.status == 404
+    # The headers really arrived (an empty mapping would make the absence checks pass vacuously).
+    assert caught.value.headers.get("content-type", "").split(";")[0] == "application/json"
+    assert caught.value.headers.get("content-disposition") is None
+    assert caught.value.headers.get("x-easyadmin-export") is None
+    assert json.loads(caught.value.body)["messages"][0]["text"].startswith("No app named")
 
 
 def test_an_app_that_is_not_listed_or_a_bad_request_is_refused(splunk):
