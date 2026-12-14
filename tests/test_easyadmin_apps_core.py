@@ -1061,6 +1061,28 @@ def test_model_says_whether_the_caller_can_export_apps():
         assert apps.read_model(FakeGateway(capabilities=caps))["can_export"] is expected
 
 
+def test_model_says_whether_the_users_list_is_complete():
+    # splunkd lists only the caller without edit_user, and only grantable users with edit_user alone,
+    # so only a full administrator's list can say that an owner no longer exists.
+    for caps, expected in (((), False), (("edit_user",), False), (("admin_all_objects",), False),
+                           (("edit_user", "admin_all_objects"), True)):
+        assert apps.read_model(FakeGateway(capabilities=caps))["users_complete"] is expected
+
+
+def test_a_users_list_that_failed_is_never_complete():
+    class NoUsers(FakeGateway):
+        def list_user_names(self):
+            raise GatewayError("You do not have permission.", status=403)
+
+    model = apps.read_model(NoUsers(capabilities=("edit_user", "admin_all_objects")))
+    assert model["users"] == [] and model["users_complete"] is False
+
+
+def test_build_model_defaults_to_an_incomplete_users_list():
+    model = apps.build_model([], {}, {}, [], ["admin"], {"username": "admin", "capabilities": []})
+    assert model["users_complete"] is False
+
+
 def test_a_get_with_export_returns_the_package_and_not_the_model():
     class ExportGateway(FakeGateway):
         def read_app_files(self, app, folders=None):

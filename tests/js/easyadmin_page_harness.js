@@ -12,7 +12,8 @@
  *
  * Usage: node easyadmin_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
- *            model (the endpoint's GET answer), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
+ *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
+ *            one repeated; a Reload after the server's data changed), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
@@ -71,6 +72,7 @@ class PageURL extends URL {
     }
 }
 var reloads = [];
+var modelGets = 0;   // GETs of the page data so far: the first gets config.model, later ones later_models
 
 function note(err) {
     errors.push(err && err.stack ? String(err.stack) : String(err));
@@ -580,7 +582,8 @@ class JQ {
             Object.keys(name).forEach(function (k) { self.prop(k, name[k]); });
             return this;
         }
-        if (value === undefined) { return this[0] ? this[0][name] : undefined; }
+        // jQuery tells a getter from a setter by the argument count: prop('disabled', undefined) sets.
+        if (arguments.length < 2) { return this[0] ? this[0][name] : undefined; }
         this.each(function () { this[name] = value; });
         return this;
     }
@@ -636,7 +639,8 @@ class JQ {
 Object.setPrototypeOf(JQ.prototype, new Proxy(Object.prototype, {
     get: function (target, name, receiver) {
         if (typeof name === 'symbol' || name in target) { return Reflect.get(target, name, receiver); }
-        if (name === 'then' || name === 'toJSON' || name === 'inspect') { return undefined; }
+        // An index past the end (an empty match's [0]) is undefined, as in jQuery.
+        if (name === 'then' || name === 'toJSON' || name === 'inspect' || /^\d+$/.test(name)) { return undefined; }
         throw new Error('the test\'s jQuery stub has no .' + name + '(); add it to tests/js/easyadmin_page_harness.js');
     }
 }));
@@ -699,7 +703,10 @@ function ajax(options) {
         } else if (method === 'GET' && url === config.endpoint) {
             if (config.endpoint_status === 200) {
                 xhr.status = 200;
-                deferred.resolve(newContextValue(JSON.stringify(config.model)), 'success', xhr);
+                var following = config.later_models || [];
+                var answer = modelGets && following.length ? following[Math.min(modelGets, following.length) - 1] : config.model;
+                modelGets += 1;
+                deferred.resolve(newContextValue(JSON.stringify(answer)), 'success', xhr);
             } else {
                 xhr.status = config.endpoint_status;
                 deferred.reject(xhr, 'error', 'error');

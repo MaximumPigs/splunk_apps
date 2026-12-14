@@ -2146,3 +2146,206 @@ def test_a_save_never_names_the_sign_in_time(node, tmp_path):
     posts = [r for r in page["requests"] if r["method"] == "POST"]
     assert len(posts) == 1 and "a@example.com" in posts[0]["data"], page["requests"]
     assert "last_successful_login" not in posts[0]["data"]
+
+
+# ---------------------------------------------- owner and sharing filters on App management (item 185)
+
+OWNER_MENU = "select.ea-owner-filter"
+SHARING_MENU = "select.ea-sharing-filter"
+BOX_NAMES = ".ea-objects .ea-object-name"
+
+
+def owned_model(owners=("alice", "bob"), sharing=("user", "app"), users=None, complete=True):
+    """The apps model with its two saved searches given owners and sharing levels."""
+    model = apps_model()
+    assert model["users_complete"] is True, "the premise: the fake caller holds edit_user and admin_all_objects"
+    assert len(model["objects"]) == 2, "the premise: the model's two saved searches"
+    for obj, owner, level in zip(model["objects"], owners, sharing):
+        obj["owner"], obj["sharing"] = owner, level
+    if users is not None:
+        model["users"] = list(users)
+    model["users_complete"] = complete
+    return model
+
+
+def pick(menu, value):
+    return {"fill": menu, "value": value, "change": True}
+
+
+def options(page, menu=OWNER_MENU):
+    return [(o["attrs"].get("value"), o["text"]) for o in page["probes"][menu + " option"]]
+
+
+def test_the_owner_menu_lists_any_then_missing_then_each_owner_ignoring_case(node, tmp_path):
+    model = owned_model(owners=("Alice", "alice"), users=["admin", "alice"])
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "2", name="Third", owner="gone"))
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page) == [("any", "Any owner"), ("missing", "Owner no longer exists"),
+                             ("user:Alice", "Alice"), ("user:gone", "gone (no longer exists)")]
+    assert page["probes"][OWNER_MENU][0]["attrs"]["aria-label"] == "Filter objects by owner"
+    assert "not among the users Splunk lists" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_nobody_is_an_owner_in_the_menu_and_never_missing(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("nobody", "alice"), users=["admin"]),
+                    probe=[OWNER_MENU + " option"])
+    assert ("user:nobody", "nobody") in options(page), options(page)
+    assert ("user:alice", "alice (no longer exists)") in options(page), options(page)
+
+
+def test_choosing_an_owner_narrows_the_boxes_and_the_table_and_says_so(node, tmp_path):
+    steps = [pick(OWNER_MENU, "user:alice")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps,
+                    probe=[BOX_NAMES, ".ea-grid-wrap", ".ea-summary", ".ea-grid-wrap .ea-grid"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)   # alice owns the first, bob the second
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["user:alice"]
+    summary = names(page, ".ea-summary")[0]
+    assert summary.startswith("Showing 1 app and 1 object (") and summary.split(").")[0].endswith(", owner alice"), summary
+    table = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[TO_TABLE] + steps,
+                     probe=[ROW_NAMES])
+    assert names(table) == ["Slow requests"], names(table)
+
+
+def test_owner_no_longer_exists_matches_an_owner_the_list_lacks_and_nothing_else(node, tmp_path):
+    model = owned_model(owners=("gone", "ADMIN"), users=["admin", "alice"])
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "n", name="By nobody", owner="nobody"))
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "s", name="By system",
+                                 owner="splunk-system-user"))
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[pick(OWNER_MENU, "missing")],
+                    probe=[BOX_NAMES, ".ea-summary"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+    assert "owner no longer exists" in names(page, ".ea-summary")[0]
+
+
+@pytest.mark.parametrize("users", [["admin", "alice"], ["admin"], []])
+def test_without_a_complete_users_list_there_is_no_missing_option_and_no_suffix(node, tmp_path, users):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("gone", "bob"), users=users, complete=False),
+                    probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page) == [("any", "Any owner"), ("user:bob", "bob"), ("user:gone", "gone")], options(page)
+    assert "edit_user and admin_all_objects" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_the_sharing_menu_offers_the_page_labels_and_system_only_when_listed(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[SHARING_MENU + " option", SHARING_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page, SHARING_MENU) == [("any", "Any sharing"), ("user", "Private"), ("app", "This app"),
+                                           ("global", "All apps")]
+    assert page["probes"][SHARING_MENU][0]["attrs"]["aria-label"] == "Filter objects by sharing"
+    page = run_page(node, tmp_path, "app_management", model=owned_model(sharing=("system", "app")),
+                    probe=[SHARING_MENU + " option"])
+    assert options(page, SHARING_MENU)[-1] == ("system", "System")
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[pick(SHARING_MENU, "user")],
+                    probe=[BOX_NAMES, ".ea-grid-wrap"])
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+    assert attr_of(page, ".ea-grid-wrap", "data-sharing-filter") == ["user"]
+
+
+def test_owner_sharing_and_name_combine_and_an_empty_result_names_them(node, tmp_path):
+    steps = [pick(OWNER_MENU, "user:alice"), pick(SHARING_MENU, "user")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[BOX_NAMES])
+    assert names(page, BOX_NAMES) == ["Slow requests"], "alice's private object is shown by Owner and Sharing together"
+    steps.append({"fill": ".ea-filter", "value": "errors"})
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[".ea-info"])
+    assert page["errors"] == [], failures(page)
+    assert [i["text"] for i in page["probes"][".ea-info"] if "match" in i["text"]] == [
+        'No objects match the filters: "errors", owner alice, sharing Private in the apps shown. Some types are hidden; '
+        'choose "All" under "Types" to search every type.'], page["probes"][".ea-info"]
+    table = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[TO_TABLE] + steps,
+                     probe=["table.ea-objtable", ".ea-empty"])
+    assert table["probes"]["table.ea-objtable"] == []
+    # A name filter alone keeps its old sentence.
+    only = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[{"fill": ".ea-filter", "value": "zzz"}],
+                    probe=[".ea-info"])
+    assert [i["text"] for i in only["probes"][".ea-info"] if "match" in i["text"]] == [
+        'No objects match the filter "zzz" in the apps shown. Some types are hidden; '
+        'choose "All" under "Types" to search every type.']
+
+
+def test_with_both_menus_on_any_the_count_text_is_what_it_was(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[".ea-summary"])
+    assert names(page, ".ea-summary")[0].startswith("Showing 2 apps and 2 objects (")
+    assert names(page, ".ea-summary")[0].split(").")[0].endswith("types") or "all types" in names(page, ".ea-summary")[0]
+    assert "owner" not in names(page, ".ea-summary")[0] and "sharing" not in names(page, ".ea-summary")[0]
+
+
+def test_a_staged_deletion_the_owner_filter_hides_is_counted_as_hidden(node, tmp_path):
+    steps = [{"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, "Slow requests", model=owned_model())},
+             {"click": 'button[data-fid="delete-selected"]'}, pick(OWNER_MENU, "user:bob")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("alice", "bob")), steps=steps,
+                    probe=[BOX_NAMES, ".ea-hidden-staged-line", ".ea-hidden-staged"])
+    assert page["errors"] == [], failures(page)
+    assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_a_staged_owner_change_does_not_hide_the_row_the_filter_is_on(node, tmp_path):
+    key = select_fid(node, tmp_path, "Slow requests", model=owned_model())
+    steps = [{"check": '.ea-select[data-fid="%s"]' % key}, {"click": 'button[data-fid="bulk-acl"]'},
+             {"fill": 'input[data-fid="bulk-owner"]', "value": "bob"}, {"click": 'button[data-fid="bulk-stage"]'},
+             pick(OWNER_MENU, "user:alice")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)   # still alice's until Apply
+    assert "permissions changed" in page["root_text"]
+
+
+def test_an_owner_name_with_markup_is_text_in_the_menu(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("<img src=x onerror=alert(1)>", "bob")),
+                    probe=["img", OWNER_MENU + " option"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["img"] == []
+    assert "<img src=x onerror=alert(1)>" in [t for _v, t in options(page)] or \
+        "<img src=x onerror=alert(1)> (no longer exists)" in [t for _v, t in options(page)]
+
+
+def test_changing_an_owner_leaves_the_toolbar_alone_and_keeps_focus_on_the_menu(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(),
+                    steps=[{"focus": OWNER_MENU}, pick(OWNER_MENU, "user:alice")], probe=[".ea-toolbar"])
+    assert page["errors"] == [], failures(page)
+    assert "ea-owner-filter" in page["active"]["classes"], page["active"]
+
+
+RELOAD = {"click": 'button[data-fid="reload"]'}
+
+
+def test_a_reload_keeps_an_owner_who_now_owns_nothing_and_says_nothing_matches(node, tmp_path):
+    # Everything alice owned was re-owned elsewhere: the menu keeps her, so the person sees the empty result.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("bob", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:alice"), RELOAD], probe=[OWNER_MENU + " option", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert options(page)[-1] == ("user:alice", "alice"), options(page)
+    assert ("user:bob", "bob") in options(page)
+    assert names(page, BOX_NAMES) == []
+    assert "No app has objects matching the filters: owner alice." in page["root_text"], page["root_text"]
+
+
+def test_a_reload_keeps_the_sharing_choice_and_owner_no_longer_exists(node, tmp_path):
+    model = owned_model(owners=("gone", "bob"), sharing=("app", "app"), users=["admin", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, later_models=[model],
+                    steps=[pick(OWNER_MENU, "missing"), pick(SHARING_MENU, "app"), RELOAD],
+                    probe=[".ea-grid-wrap", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["missing"]
+    assert attr_of(page, ".ea-grid-wrap", "data-sharing-filter") == ["app"]
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+
+
+def test_owner_no_longer_exists_is_dropped_when_a_reload_brings_an_incomplete_users_list(node, tmp_path):
+    # The choice cannot stay on once the option is gone: every other person's objects would read as orphaned.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("gone", "bob"), users=["admin", "bob"]),
+                    later_models=[owned_model(owners=("gone", "bob"), users=["admin"], complete=False)],
+                    steps=[pick(OWNER_MENU, "missing"), RELOAD], probe=[".ea-grid-wrap", OWNER_MENU + " option", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["any"]
+    assert "missing" not in [v for v, _t in options(page)]
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "Slow requests"], names(page, BOX_NAMES)
+
+
+def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[OWNER_MENU])
+    assert "nobody or splunk-system-user are never counted" in page["probes"][OWNER_MENU][0]["attrs"]["title"]

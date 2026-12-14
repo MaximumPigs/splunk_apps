@@ -689,6 +689,8 @@ added from the **Types** menu.
 | Control | What it does |
 | --- | --- |
 | **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
+| **Owner** and **Sharing** | Two more menus beside **Types**, each a single choice that starts on **Any owner** and **Any sharing**. **Owner** lists the owners of the objects Splunk lists for you (case ignored, `nobody` included), and **Sharing** lists Private, This app and All apps, and System only when some object has it. They combine with the name filter, **Types**, **Filter apps by name** and the other switches, in Boxes and in Table. The count line and the announced count name them ("Showing 1 app and 2 objects (all types, owner alice, sharing Private)."), and when nothing matches the page says which filters are on. They match each object's *saved* owner and sharing: an object whose owner you have only staged to change with **Edit permissions** stays on show under its old owner until you Apply, so it does not vanish mid-task. A staged clone follows the owner and sharing of the object it copies. After Apply or Reload the menus keep their choice, even when that owner no longer owns anything (the page then says nothing matches, so you can see the re-owning worked). |
+| **Owner no longer exists** | An entry at the top of the **Owner** menu that finds objects owned by someone who is not among the users Splunk lists, for example a shared report whose author has left (an owner who is gone also reads "name (no longer exists)" in the list, so you can pick one person). `nobody` and `splunk-system-user` are never counted. The entry is offered only to a caller who holds both `edit_user` and `admin_all_objects` and whose users list loaded: Splunk lists only the caller's own user without `edit_user`, and only the users the caller may grant with `edit_user` alone, so for anyone else every other owner would wrongly read as gone. Without it the menu's tooltip says which capabilities are needed. To re-own what you find: choose **Owner no longer exists**, tick the objects (select all in a box ticks what is shown), **Edit permissions**, set **Owner**, then Apply. **Limit:** Splunk stops listing the *private* objects of a deleted user altogether (on 10.6 they came back when the same account was created again), so this page cannot find them. Find a leaver's private objects first (Owner = them, Sharing = Private), re-own or share them, and only then delete the account. Objects shared with an app or all apps stay listed after their owner is deleted. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
 | **View: Boxes \| Table** | Boxes (the default) draws one box per app, for moving objects between apps. **Table** draws the same filtered objects as one sortable table. Not remembered between visits: the page always opens in Boxes. Every filter, and the staged changes, apply to both. See [The table view](#the-table-view). |
 | **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
@@ -725,7 +727,7 @@ themselves, and the rest follow. An object's row moves to the top when a change
 is staged on it, and back to its place when the change is discarded.
 
 The filters narrow what a box lists, but a clone copies every type. Staged
-copies, moves, clones and deletions that the **Types** menu or the name filter keep out
+copies, moves, clones and deletions that the **Types** menu, **Owner**, **Sharing** or the name filter keep out
 of a box are counted in a line at its foot ("1 staged copy and 1 staged move
 are hidden by the filters."): a copy or move in the box it is going to, a move
 away ("1 staged move away") and a deletion in the box the object is in. A box
@@ -736,7 +738,7 @@ that has such changes stays on show whatever the app filter says.
 **Table** answers questions that cut across apps ("everything owned by bob", "every
 private object", "all disabled reports") without scrolling through the boxes. It lists
 the objects the boxes would list under the same filters (the name filter, **Types**,
-**Filter apps by name**, the built-in apps box and **Hide apps with no matching
+**Owner**, **Sharing**, **Filter apps by name**, the built-in apps box and **Hide apps with no matching
 objects**), one row each, with the same summary line above it.
 
 | Column | Shows |
@@ -1576,6 +1578,13 @@ or `config`; `format` is `spl` (the default) or `tgz`. It needs `admin_all_objec
 that is not an installed app is 404, a malformed name or a `merge`, `contents` or `format` value is 400,
 and an app over the size limits is 413. The model has `can_export`, true for
 callers who may export.
+
+The model has `users` (the user names Splunk lists for the caller) and
+`users_complete`, true only when the caller holds both `edit_user` and
+`admin_all_objects` and the users list loaded without error. The page offers
+"Owner no longer exists" only then, because splunkd lists only the caller
+without `edit_user`, and only the users the caller may grant with `edit_user`
+alone.
 
 `POST` with `export_objects` instead of `changes` returns an export of the
 selected objects and changes nothing (see

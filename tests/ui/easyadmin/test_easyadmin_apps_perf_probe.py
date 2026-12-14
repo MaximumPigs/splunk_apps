@@ -39,6 +39,7 @@ def _big(model):
         obj = json.loads(json.dumps(templates[i % len(templates)]))
         app = "perfapp_%03d" % (i % N_APPS)
         obj["name"] = "perf_obj_%05d" % i
+        obj["owner"] = "perfuser_%02d" % (i % 50)   # 50 owners, for the Owner menu (item 185)
         obj["app"] = app
         obj["key"] = "%s|perf|%s|%s" % (obj["type"], app, obj["name"])
         if isinstance(obj.get("acl"), dict):
@@ -90,6 +91,24 @@ SEQ = """async ([selector, attr, texts]) => {
       rows: document.querySelectorAll('#easyadmin-apps .ea-object').length,
       boxes: document.querySelectorAll('#easyadmin-apps .ea-app').length,
       nodes: document.querySelectorAll('#easyadmin-apps *').length});
+  }
+  return out;
+}"""
+
+# A menu changed (Owner or Sharing): to the next frame after the grid names the choice it was drawn with.
+CHOOSE = """async ([selector, attr, values]) => {
+  const out = [];""" + SETTLED + """
+  for (const value of values) {
+    const menu = document.querySelector(selector);
+    menu.focus();
+    const t0 = performance.now();
+    menu.value = value;
+    menu.dispatchEvent(new Event('change', {bubbles: true}));
+    const handler = performance.now() - t0;
+    await settled(attr, value);
+    out.push({value, handler_ms: Math.round(handler), to_settled_ms: Math.round(performance.now() - t0),
+      rows: document.querySelectorAll('#easyadmin-apps .ea-object').length,
+      boxes: document.querySelectorAll('#easyadmin-apps .ea-app').length});
   }
   return out;
 }"""
@@ -154,6 +173,10 @@ def test_filter_perf_probe(open_view, page, artifacts):
     app_seq = ["p", "perf", "perfapp_0", "perfapp_00", "perfapp_001", ""]
     out["object_filter"] = t.evaluate(SEQ, [ROOT + " .ea-filter", "data-filter", obj_seq])
     out["app_filter"] = t.evaluate(SEQ, [ROOT + " .ea-app-filter", "data-app-filter", app_seq])
+    out["owner_filter"] = t.evaluate(CHOOSE, [ROOT + " .ea-owner-filter", "data-owner-filter",
+                                              ["user:perfuser_07", "user:perfuser_08", "missing", "any"]])
+    out["sharing_filter"] = t.evaluate(CHOOSE, [ROOT + " .ea-sharing-filter", "data-sharing-filter",
+                                                ["user", "app", "global", "any"]])
     out["typed_perf_obj_gap30_ms"] = t.evaluate(TYPE, [ROOT + " .ea-filter", "data-filter", "perf_obj", 30])
     t.evaluate(SEQ, [ROOT + " .ea-filter", "data-filter", [""]])
     cdp = t.context.new_cdp_session(t)

@@ -313,7 +313,7 @@ def _missing_app(name):
             "disabled": False, "version": "", "target": False, **NO_APP_ACL}
 
 
-def build_model(app_entries, objects_by_type, failures, roles, users, context):
+def build_model(app_entries, objects_by_type, failures, roles, users, context, users_complete=False):
     """The document the page renders.
 
     ``objects_by_type`` maps a type id to its REST entries; ``failures`` maps a
@@ -345,6 +345,10 @@ def build_model(app_entries, objects_by_type, failures, roles, users, context):
                      for t in TYPES if t in failures],
         "roles": sorted(set(roles), key=lambda r: r.lower()),
         "users": sorted(set(users), key=lambda u: u.lower()),
+        # splunkd lists only the caller without edit_user, and only the users the caller may grant with
+        # edit_user alone (observed on 10.x). The page may say that an owner "no longer exists" only
+        # when this is true, or every other person's objects would read as orphaned.
+        "users_complete": bool(users_complete),
         "user": context.get("username") or "",
         "can_create_apps": can_create_apps(context),
         # The export reads the app's files, which bypasses splunkd's per-object
@@ -371,11 +375,16 @@ SLOW_TYPES = ("savedsearch", "view")
 
 def _list_names(gateway_call, error_message):
     """Run a roles or users list: a failure is logged and gives no names."""
+    return _list_names_checked(gateway_call, error_message)[0]
+
+
+def _list_names_checked(gateway_call, error_message):
+    """(names, listed): ``listed`` is False when the call failed, so an empty list can be told from an error."""
     try:
-        return gateway_call()
+        return gateway_call(), True
     except GatewayError as error:
         logger.info(error_message, error)
-        return []
+        return [], False
 
 
 def read_model(gateway):
@@ -397,7 +406,7 @@ def read_model(gateway):
         lists = [pool.submit(list_type, type_id) for type_id in order]
         roles_future = pool.submit(_list_names, gateway.list_role_names,
                                    "Could not list roles for the permissions editor: %s")
-        users_future = pool.submit(_list_names, gateway.list_user_names,
+        users_future = pool.submit(_list_names_checked, gateway.list_user_names,
                                    "Could not list users for the owner field: %s")
         context_future = pool.submit(gateway.current_context)
         apps_future = pool.submit(gateway.list_apps)
@@ -408,11 +417,13 @@ def read_model(gateway):
             else:
                 failures[type_id] = failure
         roles = roles_future.result()
-        users = users_future.result()
+        users, users_listed = users_future.result()
         # A failure here is not caught: the page cannot be built without them.
         context = context_future.result()
         apps_listed = apps_future.result()
-    model = build_model(apps_listed, objects_by_type, failures, roles, users, context)
+    caps = context.get("capabilities") or []
+    users_complete = users_listed and "edit_user" in caps and "admin_all_objects" in caps
+    model = build_model(apps_listed, objects_by_type, failures, roles, users, context, users_complete)
     # Reading the files bypasses splunkd's per-object permissions, so only
     # callers who may see every object get the name of a local file (the same
     # gate as the details panel's own settings, see add_explicit).

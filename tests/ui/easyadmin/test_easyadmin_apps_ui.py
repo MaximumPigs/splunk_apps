@@ -2986,3 +2986,77 @@ def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redr
     page.reload()
     page.wait_for_selector(READY)
     assert page.locator(HELP).get_attribute("open") is None
+
+
+# ------------------------------------------- Owner and Sharing filters (item 185)
+
+OWNER_MENU = ROOT + " select.ea-owner-filter"
+SHARING_MENU = ROOT + " select.ea-sharing-filter"
+
+
+def _choose(page, menu, value, attr, expected):
+    """Pick a value in a filter menu and wait for the grid drawn with it (data-owner-filter / data-sharing-filter)."""
+    page.locator(menu).select_option(value)
+    page.wait_for_function(
+        "([attr, text]) => { const w = document.querySelector('#easyadmin-apps .ea-grid-wrap');"
+        " return !!w && w.getAttribute(attr) === text; }", arg=[attr, expected])
+
+
+def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_view, macro, sandbox, sandbox_client):
+    """An object shared with its app whose owner was deleted is found by "Owner no longer exists"; an admin's
+    private object by Sharing "Private". Never makes a private object for the user it deletes: splunkd stops
+    listing it and it cannot be deleted through REST afterwards (observed)."""
+    orphan = macro()
+    user, _password = sandbox.create_user(roles=["user"], label="easyadmin_ui_orphan")
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(orphan),
+                           {"sharing": "app", "owner": user, "perms.read": "*", "perms.write": "admin"})
+    sandbox_client.request("DELETE", "/services/authentication/users/%s" % q(user))
+    # splunkd answers 400 (not 404) for a user that is gone, so the sandbox must not delete it again.
+    sandbox.created.remove(("user", user))
+    private = "easyadmin_ui_priv_%d" % int(time.time() * 1000)
+    sandbox_client.request("POST", "/servicesNS/admin/search/admin/macros",
+                           {"name": private, "definition": "index=_internal"})
+    try:
+        page = _open(open_view)
+        assert page.locator(OWNER_MENU + " option").first.inner_text() == "Any owner"
+        assert page.locator(OWNER_MENU + " option[value='missing']").inner_text() == "Owner no longer exists"
+        assert page.locator(OWNER_MENU + ' option[value="user:%s"]' % user).inner_text() == user + " (no longer exists)"
+        assert [o for o in page.locator(SHARING_MENU + " option").all_inner_texts()][:4] == [
+            "Any sharing", "Private", "This app", "All apps"]
+        _filter(page, "easyadmin_ui_")
+        assert _object(page, "search", orphan).count() == 1 and _object(page, "search", private).count() == 1
+
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        assert _object(page, "search", orphan).count() == 1
+        assert _object(page, "search", private).count() == 0
+        summary = page.locator(ROOT + " .ea-summary").inner_text()
+        sentence = re.match(r"^Showing .*?\)\.", summary).group(0)
+        assert sentence.startswith("Showing 1 app and 1 object (") and sentence.endswith(", owner no longer exists).")
+        _wait_status(page, sentence)
+        # The menu keeps focus-able state, and "Any owner" brings the private one back.
+        _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+        assert _object(page, "search", private).count() == 1
+
+        _choose(page, SHARING_MENU, "user", "data-sharing-filter", "user")
+        assert _object(page, "search", private).count() == 1 and _object(page, "search", orphan).count() == 0
+        # Both together: nothing is the orphan and private at once, and the page says what filters are on.
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        text = page.locator(ROOT).inner_text()
+        assert 'No objects match the filters: "easyadmin_ui_", owner no longer exists, sharing Private' in text
+        _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+        _choose(page, SHARING_MENU, "any", "data-sharing-filter", "any")
+
+        # A staged clone follows its source's owner: hidden (and counted) when the source is filtered out.
+        _object(page, "search", orphan).locator(".ea-object-name").click()
+        page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+        assert _object(page, "search", orphan + "_clone1").count() == 1
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        assert _object(page, "search", orphan + "_clone1").count() == 1
+        _choose(page, SHARING_MENU, "user", "data-sharing-filter", "user")
+        assert _object(page, "search", orphan + "_clone1").count() == 0
+        assert "1 staged clone is hidden by the filters." in page.locator(ROOT).inner_text()
+    finally:
+        try:
+            sandbox_client.request("DELETE", "/servicesNS/admin/search/admin/macros/%s" % q(private))
+        except SplunkError:
+            pass

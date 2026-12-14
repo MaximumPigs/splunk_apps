@@ -842,3 +842,41 @@ def test_model_reports_how_long_the_server_took(splunk):
     # persistent handler can keep serving old code after a deploy).
     document = model(splunk)
     assert isinstance(document["server_ms"], int) and document["server_ms"] >= 0
+
+
+def _share_with_app_as(splunk, name, owner):
+    splunk.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(name),
+                   {"sharing": "app", "owner": owner, "perms.read": "*", "perms.write": "admin"})
+
+
+def test_a_shared_object_keeps_a_deleted_owner_and_the_model_says_who_exists(splunk, sandbox, objects):
+    """Observed on 10.x: an object shared with its app keeps its owner after that user is deleted, and the
+    model's users list no longer has the name. That is what the page's "Owner no longer exists" finds.
+
+    Never make a PRIVATE object for a user this test deletes: splunkd stops listing it, and it cannot be deleted
+    through REST while the user is gone, so it would stay on the dev box."""
+    user, _password = sandbox.create_user(roles=["user"], label="easyadmin_orphan")
+    name = objects.macro()
+    _share_with_app_as(splunk, name, user)
+    before = model(splunk)
+    assert find(before, "macro", name)["owner"] == user
+    assert user in before["users"]
+    splunk.request("DELETE", "/services/authentication/users/%s" % q(user))
+    # Already deleted: splunkd answers 400 (not 404) for a second delete, so the sandbox must not repeat it.
+    sandbox.created.remove(("user", user))
+    after = model(splunk)
+    assert find(after, "macro", name)["owner"] == user
+    assert user not in after["users"]
+    assert after["users_complete"] is True
+
+
+def test_the_users_list_is_complete_only_for_a_full_administrator(splunk, sandbox):
+    """Observed: without edit_user splunkd lists only the caller, and with edit_user alone only the users the
+    caller may grant, so the page may call an owner gone only when users_complete is true."""
+    assert model(splunk)["users_complete"] is True
+    user, password = sandbox.create_user(roles=["user"], label="easyadmin_uc")
+    plain = model(splunk.as_user(user, password))
+    assert plain["users_complete"] is False and plain["users"] == [user]
+    editor_role = sandbox.create_role(label="easyadmin_uc_e", imported_roles="user", capabilities="edit_user")
+    editor, editor_password = sandbox.create_user(roles=[editor_role], label="easyadmin_uc_e")
+    assert model(splunk.as_user(editor, editor_password))["users_complete"] is False

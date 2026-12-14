@@ -160,6 +160,13 @@ require([
         filter: '',            // object name filter the grid shows
         appFilter: '',         // app name or label filter the grid shows
         filterDraft: '',       // what the field holds: becomes filter once typing pauses
+        // The Owner and Sharing menus: a choice made at once, with no draft. ownerFilter is 'any',
+        // 'missing' (owner no longer exists) or 'user:<name>'; sharingFilter is 'any' or a sharing id.
+        ownerFilter: 'any',
+        sharingFilter: 'any',
+        knownUsers: newMap(),  // lower-cased user name -> true (the users Splunk listed)
+        owners: [],            // the distinct owners of the listed objects, sorted
+        hasSystemSharing: false,
         appFilterDraft: '',
         types: null,           // type id -> true for the types on show (set on first load)
         typesOpen: false,      // the type menu is open
@@ -802,6 +809,28 @@ require([
         $.each(data.types, function (i, type) { state.typeLabels[type.id] = type.label; });
         $.each(data.apps, function (i, app) { state.apps[app.name] = app; });
         $.each(data.objects, function (i, obj) { state.byKey[obj.key] = obj; });
+        // Built once per load, not per redraw: the filters read them for every object.
+        state.knownUsers = newMap();
+        $.each(data.users, function (i, user) { state.knownUsers[user.toLowerCase()] = true; });
+        var seen = newMap();
+        state.owners = [];
+        state.hasSystemSharing = false;
+        $.each(data.objects, function (i, obj) {
+            var lower = obj.owner.toLowerCase();
+            if (!seen[lower]) {
+                seen[lower] = true;
+                state.owners.push(obj.owner);
+            }
+            if (obj.sharing === 'system') { state.hasSystemSharing = true; }
+        });
+        state.owners.sort(function (a, b) {
+            var x = a.toLowerCase();
+            var y = b.toLowerCase();
+            return x < y ? -1 : x > y ? 1 : 0;
+        });
+        // The option is not offered to a caller whose users list is partial; a choice made before a
+        // reload under other rights must not stay on.
+        if (state.ownerFilter === 'missing' && !data.users_complete) { state.ownerFilter = 'any'; }
         syncApps();
     }
 
@@ -1122,10 +1151,54 @@ require([
         return $.grep(state.data.types, function (type) { return state.types[type.id]; }).length;
     }
 
+    // Accounts that own objects without being listed as users: never "no longer exists". Splunk does not
+    // list them, and re-owning what runs as them could break it.
+    var NEVER_MISSING_OWNERS = { 'nobody': true, 'splunk-system-user': true };
+
+    // Only when the users list is complete (the server says so: users_complete). Without edit_user
+    // splunkd lists only the caller, so every other owner would read as gone.
+    function ownerMissing(owner) {
+        var lower = owner.toLowerCase();
+        return !!state.data.users_complete && lower !== '' && !NEVER_MISSING_OWNERS[lower] && !state.knownUsers[lower];
+    }
+
+    function ownerMatches(owner) {
+        var choice = state.ownerFilter;
+        if (choice === 'any') { return true; }
+        if (choice === 'missing') { return ownerMissing(owner); }
+        return owner.toLowerCase() === choice.slice(5).toLowerCase();
+    }
+
+    function objectFilterOn() {
+        return state.filter !== '' || state.ownerFilter !== 'any' || state.sharingFilter !== 'any';
+    }
+
+    // The filters in words, for the count line and the empty message: '"perf", owner alice, sharing Private'.
+    function filterWords(withName) {
+        var words = [];
+        if (withName && state.filter) { words.push(quoted(state.filter)); }
+        if (state.ownerFilter === 'missing') { words.push('owner no longer exists'); }
+        else if (state.ownerFilter !== 'any') { words.push('owner ' + state.ownerFilter.slice(5)); }
+        if (state.sharingFilter !== 'any') { words.push('sharing ' + (SHARING_LABELS[state.sharingFilter] || state.sharingFilter)); }
+        return words.join(', ');
+    }
+
+    // The one test of whether an object is on show, so boxes, table, hidden-change counts and
+    // select-all cannot disagree. Owner and sharing are the object's saved ones: an object whose
+    // owner is staged to change would vanish mid-task if the staged value were matched.
     function matches(obj) {
         if (!state.types[obj.type]) { return false; }
+        if (!ownerMatches(obj.owner || '') || (state.sharingFilter !== 'any' && obj.sharing !== state.sharingFilter)) {
+            return false;
+        }
         var needle = state.filter.toLowerCase();
         return !needle || obj.name.toLowerCase().indexOf(needle) !== -1;
+    }
+
+    // A staged clone is made with its source's ACL (_make_copy), so it matches by the source's.
+    function cloneMatches(clone) {
+        var source = state.byKey[clone.source] || {};
+        return matches({ type: clone.type, name: clone.name, owner: source.owner, sharing: source.sharing });
     }
 
     function appMatches(app) {
@@ -1167,7 +1240,7 @@ require([
         });
         $.each(keys(state.clones), function (i, key) {
             var clone = state.clones[key];
-            if (matches({ type: clone.type, name: clone.name })) {
+            if (cloneMatches(clone)) {
                 (map[clone.app] = map[clone.app] || []).push({ clone: clone });
             }
         });
@@ -1196,7 +1269,7 @@ require([
         });
         $.each(keys(state.clones), function (i, key) {
             var clone = state.clones[key];
-            if (!matches({ type: clone.type, name: clone.name })) { count(clone.app, 'clone'); }
+            if (!cloneMatches(clone)) { count(clone.app, 'clone'); }
         });
         return map;
     }
@@ -1593,6 +1666,7 @@ require([
         }));
 
         $bar.append(renderTypeMenu());
+        $bar.append(renderOwnerMenu(), renderSharingMenu());
 
         $bar.append(el('input', 'ea-app-filter').attr({
             type: 'text', placeholder: 'Filter apps by name', 'aria-label': 'Filter apps by name',
@@ -1666,6 +1740,50 @@ require([
             }));
         $bar.append($actions);
         return $bar;
+    }
+
+    // Owner and Sharing: single-choice menus (the usual task is one person or one level). A change
+    // redraws only the grid, so the menu keeps its focus and stays where it is. Every text reaches the
+    // DOM as text: owner names come from splunkd and may hold markup.
+    function filterMenu(cls, fid, label, title, entries, current, onChange) {
+        var $select = el('select', cls).attr({ 'aria-label': label, title: title, 'data-fid': fid });
+        $.each(entries, function (i, entry) { $select.append(el('option', null, entry[1]).attr('value', entry[0])); });
+        $select.val(current).on('change', function () {
+            onChange($(this).val());
+            renderFilterResults();
+        });
+        return $select;
+    }
+
+    function renderOwnerMenu() {
+        var complete = !!state.data.users_complete;
+        var entries = [['any', 'Any owner']];
+        if (complete) { entries.push(['missing', 'Owner no longer exists']); }
+        var listed = newMap();
+        $.each(state.owners, function (i, owner) {
+            listed[owner.toLowerCase()] = true;
+            entries.push(['user:' + owner, owner + (ownerMissing(owner) ? ' (no longer exists)' : '')]);
+        });
+        // The owner chosen may own nothing now (everything was re-owned): keep it, so the choice shows
+        // and the page says nothing matches, rather than quietly widening to every owner.
+        if (state.ownerFilter.indexOf('user:') === 0 && !listed[state.ownerFilter.slice(5).toLowerCase()]) {
+            entries.push([state.ownerFilter, state.ownerFilter.slice(5)]);
+        }
+        var title = complete ?
+            'Owner no longer exists: owned by someone who is not among the users Splunk lists. ' +
+                'Objects owned by nobody or splunk-system-user are never counted.' :
+            'Finding objects whose owner no longer exists needs the edit_user and admin_all_objects capabilities.';
+        return filterMenu('ea-owner-filter', 'owner-filter', 'Filter objects by owner', title, entries,
+            state.ownerFilter, function (value) { state.ownerFilter = value; });
+    }
+
+    function renderSharingMenu() {
+        var entries = [['any', 'Any sharing'], ['user', SHARING_LABELS.user], ['app', SHARING_LABELS.app],
+            ['global', SHARING_LABELS.global]];
+        if (state.hasSystemSharing || state.sharingFilter === 'system') { entries.push(['system', SHARING_LABELS.system]); }
+        return filterMenu('ea-sharing-filter', 'sharing-filter', 'Filter objects by sharing',
+            'Private, shared with the app, shared with all apps, or system', entries,
+            state.sharingFilter, function (value) { state.sharingFilter = value; });
     }
 
     // A drop-down of checkboxes, one per object type, with shortcuts for the
@@ -2096,7 +2214,7 @@ require([
         // counted apart: a clone's box holds only copies, and "0 objects" alone
         // reads as an empty box.
         var staged = objects.length - real.length;
-        $meta.append(el('span', null, (state.filter ?
+        $meta.append(el('span', null, (objectFilterOn() ?
             plural(real.length, 'match', 'matches') : plural(real.length, 'object')) +
             (staged ? ', ' + staged + ' staged' : '')));
         if (app.pending) {
@@ -2122,7 +2240,7 @@ require([
 
         var $list = el('ul', 'ea-objects').attr({ 'data-app': app.name, 'aria-label': 'Objects in ' + app.label });
         if (!objects.length) {
-            var empty = state.filter ? 'No matching objects.' :
+            var empty = objectFilterOn() ? 'No matching objects.' :
                 shownTypeCount() < state.data.types.length ? 'No objects of the selected types.' :
                     'No knowledge objects visible to your account.';
             $list.append(el('li', 'ea-empty', empty + (app.target ? ' Drop objects here to move or copy them.' : '')));
@@ -2320,7 +2438,7 @@ require([
         var $wrap = el('div', 'ea-table-wrap');
         if (!rows.length) {
             // Apps on show with nothing to list (a staged new app): never a table of headers only.
-            $wrap.append(el('p', 'ea-empty', state.filter ? 'No matching objects.' :
+            $wrap.append(el('p', 'ea-empty', objectFilterOn() ? 'No matching objects.' :
                 !allTypes ? 'No objects of the selected types.' : 'No knowledge objects visible to your account.'));
         } else {
             if (rows.length > MAX_TABLE_ROWS) {
@@ -2360,7 +2478,8 @@ require([
         };
         // Names the filters it was drawn with: tests wait on these, as the redraw
         // after a pause in typing is not otherwise observable.
-        var $wrap = el('div', 'ea-grid-wrap').attr({ 'data-filter': state.filter, 'data-app-filter': state.appFilter });
+        var $wrap = el('div', 'ea-grid-wrap').attr({ 'data-filter': state.filter, 'data-app-filter': state.appFilter,
+            'data-owner-filter': state.ownerFilter, 'data-sharing-filter': state.sharingFilter });
         var builtinHidden = $.grep(state.data.apps, function (app) {
             return app.builtin && !state.showBuiltin && appMatches(app);
         }).length;
@@ -2371,8 +2490,10 @@ require([
             shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf && !item.clone; }).length;
         });
         var allTypes = typeCount === state.data.types.length;
+        var extra = filterWords(false);
+        extra = extra ? ', ' + extra : '';
         var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
-            (allTypes ? 'all types' : typeCount + ' of ' + state.data.types.length + ' types') + ').';
+            (allTypes ? 'all types' : typeCount + ' of ' + state.data.types.length + ' types') + extra + ').';
         gridCount = countText;
         var summary = countText;
         if (builtinHidden) {
@@ -2387,8 +2508,11 @@ require([
         $wrap.append(el('p', 'ea-muted ea-summary', summary));
         if (!typeCount) {
             $wrap.append(el('p', 'ea-message ea-info', 'No object types are selected. Choose some under "Types".'));
-        } else if (state.filter && !shown) {
-            $wrap.append(el('p', 'ea-message ea-info', 'No objects match the filter "' + state.filter + '"' +
+        } else if (objectFilterOn() && !shown) {
+            // The name filter alone keeps its sentence; with Owner or Sharing the filters are listed.
+            var named = state.ownerFilter === 'any' && state.sharingFilter === 'any' ?
+                'No objects match the filter ' + quoted(state.filter) : 'No objects match the filters: ' + filterWords(true);
+            $wrap.append(el('p', 'ea-message ea-info', named +
                 (builtinHidden || state.appFilter ? ' in the apps shown.' : '.') + (allTypes ? '' :
                 ' Some types are hidden; choose "All" under "Types" to search every type.')));
         }
@@ -2396,7 +2520,9 @@ require([
             // The switch can hide every app: say so, rather than that none is visible.
             var none = state.appFilter ? 'No apps match the filter "' + state.appFilter + '"' +
                 (onShow.empty.length ? ' that have objects to list.' : '.') :
-                (onShow.empty.length ? (state.filter !== '' ? 'No app has objects matching "' + state.filter + '".' :
+                (onShow.empty.length ? (state.ownerFilter !== 'any' || state.sharingFilter !== 'any' ?
+                    'No app has objects matching the filters: ' + filterWords(true) + '.' :
+                    state.filter !== '' ? 'No app has objects matching "' + state.filter + '".' :
                     'No app has any object to list.') :
                     'No apps are visible to your account.');
             $wrap.append(el('p', 'ea-empty', none));

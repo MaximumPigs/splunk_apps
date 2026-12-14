@@ -757,6 +757,13 @@
     width: 200px;
 }
 
+/* Owner names come from users and can be long: cap the menu rather than let it push the toolbar. */
+#easyadmin-apps .ea-toolbar .ea-owner-filter,
+#easyadmin-apps .ea-toolbar .ea-sharing-filter {
+    max-width: 200px;
+    text-overflow: ellipsis;
+}
+
 /* Type menu: a drop-down of checkboxes under its button. */
 #easyadmin-apps .ea-types {
     position: relative;
