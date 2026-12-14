@@ -1021,6 +1021,7 @@ require([
         }
 
         var $table = el('table', 'ea-table');
+        $table.append(common.colGroup(columns.length));
         var $head = el('tr');
         $head.append(el('th', 'ea-corner', 'Role').attr('scope', 'col'));
         $.each(columns, function (i, column) {
@@ -2005,6 +2006,7 @@ require([
         return undefined;
     });
 
+    common.columnHighlight($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

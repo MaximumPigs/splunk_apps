@@ -528,3 +528,44 @@ def test_the_help_summary_has_a_visible_focus_ring(css):
     focus = [body for sel, body in _blocks(css) if ".ea-help summary:focus-visible" in sel or
              "summary:focus-visible" in sel]
     assert focus and any("outline" in body for body in focus)
+
+
+def _background(css, selector):
+    """The palette names a selector's rules paint with (every rule that lists that selector)."""
+    found = []
+    for sel, body in _blocks(css):
+        if selector in [s.strip() for s in sel.split(",")]:
+            found.extend(re.findall(r"background\s*:\s*([^;]+);", body))
+    return [value.strip() for value in found]
+
+
+def _declared(css, selector, prop):
+    return [value.strip() for sel, body in _blocks(css) if selector in [s.strip() for s in sel.split(",")]
+            for value in re.findall(r"(?<![-\w)])%s\s*:\s*([^;]+);" % re.escape(prop), body)]
+
+
+@pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
+def test_the_column_under_the_pointer_is_tinted_like_the_row(css, page):
+    """Item 177: the column of the box under the pointer or focus takes the row-hover colour.
+    A plain cell shows it through its (transparent) <col>; a shaded or amber cell has its own
+    hover shade; the header and its slanted strip match."""
+    root = "#easyadmin-%s .ea-table" % page
+    assert _background(css, root + " col.ea-col-hover") == ["var(--ea-hover)"]
+    assert _background(css, root + " tbody td.ea-effective.ea-col-hover") == ["var(--ea-effective-hover)"]
+    assert _background(css, root + " thead th.ea-column.ea-col-hover") == ["var(--ea-hover)"]
+    assert _background(css, root + " thead th.ea-column.ea-col-hover::before") == ["var(--ea-hover)"]
+    # Not the colour alone: forced-colours mode drops backgrounds and the header barely differs.
+    assert _declared(css, root + " thead th.ea-col-hover .ea-column-name", "text-decoration") == ["underline"]
+    # A cell must let its column's colour through; the headers stay opaque (sticky) and so does the wrap.
+    assert _background(css, root + " td") == ["transparent"]
+    assert _background(css, root + " th") == ["var(--ea-bg)"]
+    assert _background(css, "#easyadmin-%s .ea-table-wrap" % page) == ["var(--ea-bg)"]
+
+
+def test_an_added_column_keeps_its_amber_under_the_column_highlight():
+    root = "#easyadmin-roles .ea-table"
+    assert _background("easyadmin_roles.css", root + " tbody td.ea-added.ea-col-hover") == ["var(--ea-added-hover)"]
+    assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover") \
+        == ["var(--ea-added-hover)"]
+    assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover::before") \
+        == ["var(--ea-added-hover)"]

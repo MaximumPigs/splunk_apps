@@ -1412,3 +1412,175 @@ def test_help_keeps_every_former_sentence(node, tmp_path, view):
     page = run_page(node, tmp_path, view)
     for sentence in FORMER_SENTENCES[view]:
         assert sentence in page["root_text"], sentence
+
+
+# ------------------------------- the column under the pointer or focus (item 177)
+
+GRID_COLS = "table.ea-table colgroup col"
+GRID_HEADS = "table.ea-table thead th"
+GRID_CELLS = "table.ea-table tbody td"
+GRID_NAMES = ".ea-table thead th .ea-column-name"
+CROSSHAIR = [GRID_COLS, GRID_HEADS, GRID_CELLS]
+MARK = "ea-col-hover"
+
+
+def marked(page, selector):
+    """Positions of the elements a selector matched that carry the highlight class."""
+    return [i for i, e in enumerate(page["probes"][selector])
+            if MARK in e["attrs"].get("class", "").split()]
+
+
+def column_page(node, tmp_path, view, steps, model=None):
+    kwargs = {"model": model} if model is not None else {}
+    page = run_page(node, tmp_path, view, steps=steps, probe=CROSSHAIR + [GRID_NAMES], **kwargs)
+    assert page["errors"] == [], failures(page)
+    # The premise: a grid was drawn, so "nothing marked" cannot mean "no grid".
+    assert page["probes"][GRID_HEADS] and page["probes"][GRID_CELLS]
+    return page
+
+
+def widths(page):
+    """The grid's columns (not counting the row header), from the header row."""
+    return len(page["probes"][GRID_HEADS]) - 1
+
+
+# role_management: the first grid cell of the first row is `.ea-cell`; a row header is `.ea-role`.
+GRID = {
+    "role_management": {"box": ".ea-cell input[data-item]", "name": ".ea-column-name",
+                        "rowhead": "th.ea-role", "filter": ".ea-role-filter"},
+    "user_management": {"box": ".ea-cell input[data-item]", "name": ".ea-column-name",
+                        "rowhead": "th.ea-role", "filter": None},
+}
+MATRIX_VIEWS = sorted(GRID)
+# The index of the first settings tab among each page's tabs (the matrix tabs come first).
+SETTINGS_TAB = {"role_management": 3, "user_management": 1}
+
+
+def box(column):
+    """Selector and index of the first row's box in a column (document order: row 0 first)."""
+    return {"selector": ".ea-cell input[data-item]", "nth": column}
+
+
+def hover(column):
+    return {"hover": box(column)["selector"], "nth": column}
+
+
+def focus(column):
+    return {"focus": box(column)["selector"], "nth": column}
+
+
+def test_the_harness_hover_step_reaches_a_delegated_mouseover_handler(node, tmp_path):
+    script = tmp_path / "listens.js"
+    script.write_text(
+        "require(['jquery'], function ($) { $('body').on('mouseover', 'td', function (e) {"
+        " $(this).attr('data-seen', e.type); });"
+        " $('body').on('mouseout', 'td', function (e) { $(this).attr('data-left', 'yes'); }); });",
+        encoding="utf-8")
+    page = run_page(node, tmp_path, "role_management", scripts=[str(script), *read_view("role_management")[0]],
+                    steps=[{"hover": ".ea-table td", "nth": 0}, {"hover": ".ea-table td", "nth": 1}],
+                    probe=[".ea-table td[data-seen]", ".ea-table td[data-left]"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-table td[data-seen]"]) == 2
+    assert len(page["probes"][".ea-table td[data-left]"]) == 1   # moving off the first one
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_pointing_at_a_box_highlights_its_column_and_header(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [hover(1)])
+    n = widths(page)
+    assert n >= 2
+    # One col per column plus one for the row headers, so a col index is a cell index.
+    assert len(page["probes"][GRID_COLS]) == n + 1
+    assert marked(page, GRID_COLS) == [2]
+    assert marked(page, GRID_HEADS) == [2]
+    # Only state cells (shaded or amber) carry the class themselves: a plain cell shows its col.
+    cells = page["probes"][GRID_CELLS]
+    for i in marked(page, GRID_CELLS):
+        assert i % n == 1, "a cell outside the column was marked"   # th.ea-role is not a td
+        classes = cells[i]["attrs"]["class"].split()
+        assert "ea-effective" in classes or "ea-added" in classes
+
+
+def test_a_shaded_cell_in_the_column_is_marked_too(node, tmp_path):
+    # On Inheritance, admin gets `user` through power: that cell is shaded.
+    steps = [{"click": ".ea-tab", "nth": 2}, {"hover": '.ea-cell input[data-role="power"][data-item="user"]'}]
+    page = column_page(node, tmp_path, "role_management", steps)
+    n = widths(page)
+    cells = page["probes"][GRID_CELLS]
+    column = marked(page, GRID_COLS)
+    assert len(column) == 1
+    shaded = [i for i, c in enumerate(cells)
+              if "ea-effective" in c["attrs"]["class"].split() and i % n == column[0] - 1]
+    assert shaded, "premise: the column holds a shaded cell"
+    assert marked(page, GRID_CELLS) == shaded
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_highlight_follows_the_pointer_and_goes_when_it_leaves(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [hover(0), hover(1)])
+    assert marked(page, GRID_COLS) == [2] and marked(page, GRID_HEADS) == [2]
+    # A row header, the corner: no column is under the pointer.
+    page = column_page(node, tmp_path, view, [hover(1), {"hover": GRID[view]["rowhead"]}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    page = column_page(node, tmp_path, view, [hover(1), {"hover": "th.ea-corner"}])
+    assert marked(page, GRID_COLS) == []
+    page = column_page(node, tmp_path, view, [hover(1), {"leave": True}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    assert [i for i in marked(page, GRID_CELLS)] == []
+    # And it comes back on the next hover.
+    page = column_page(node, tmp_path, view, [hover(1), {"leave": True}, hover(0)])
+    assert marked(page, GRID_COLS) == [1]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_name_over_another_column_highlights_its_own_column(node, tmp_path, view):
+    # The angled name is drawn over later columns, but belongs to (and lights) its own column.
+    page = column_page(node, tmp_path, view, [{"hover": GRID_NAMES, "nth": 1}])
+    assert marked(page, GRID_COLS) == [2]
+    assert marked(page, GRID_HEADS) == [2]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_keyboard_focus_highlights_the_column(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [focus(0)])
+    assert marked(page, GRID_COLS) == [1] and marked(page, GRID_HEADS) == [1]
+    page = column_page(node, tmp_path, view, [focus(0), {"blur": True}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    # The header's own box counts as being in its column.
+    page = column_page(node, tmp_path, view, [{"focus": ".ea-select-column", "nth": 1}])
+    assert marked(page, GRID_COLS) == [2]
+    # Focus moving from one box to the next moves the column.
+    page = column_page(node, tmp_path, view, [focus(0), focus(1)])
+    assert marked(page, GRID_COLS) == [2]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_pointer_wins_over_focus_until_it_leaves(node, tmp_path, view):
+    steps = [focus(0), hover(1)]
+    page = column_page(node, tmp_path, view, steps)
+    assert marked(page, GRID_COLS) == [2]
+    page = column_page(node, tmp_path, view, steps + [{"leave": True}])
+    assert marked(page, GRID_COLS) == [1]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_settings_tab_is_never_highlighted(node, tmp_path, view):
+    steps = [{"click": ".ea-tab", "nth": SETTINGS_TAB[view]}]
+    page = run_page(node, tmp_path, view, steps=steps + [
+        {"hover": ".ea-table.ea-settings td"}, {"focus": ".ea-table.ea-settings input"}],
+        probe=[".ea-table.ea-settings", ".ea-col-hover"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-table.ea-settings"], "premise: a settings table is drawn"
+    assert page["probes"][".ea-col-hover"] == []
+
+
+def test_a_redraw_leaves_no_highlight_behind(node, tmp_path):
+    steps = [hover(1), {"fill": ".ea-role-filter", "value": "power"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-col-hover"] + CROSSHAIR)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][GRID_CELLS], "premise: the grid is drawn again"
+    assert page["probes"][".ea-col-hover"] == []
+    page = run_page(node, tmp_path, "role_management", steps=steps + [hover(0)],
+                    probe=CROSSHAIR)
+    assert page["errors"] == [], failures(page)
+    assert marked(page, GRID_COLS) == [1]

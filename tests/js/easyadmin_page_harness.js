@@ -17,7 +17,7 @@
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
- *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
+ *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
@@ -916,6 +916,7 @@ drain();
 
 // What the person does once the page has drawn. An action runs the page's own handlers; a
 // failure is noted, never thrown, so the result still says what happened.
+var lastHover = null;   // the element the last hover step pointed at
 (config.steps || []).forEach(function (step) {
     try {
         if (step.key) {
@@ -924,7 +925,22 @@ drain();
             drain();
             return;
         }
-        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle;
+        if (step.leave || step.blur) {
+            // The pointer leaves the page's content, or focus goes to nothing (the body).
+            if (step.leave && lastHover) {
+                dispatch(lastHover, 'mouseout', { relatedTarget: document.body });
+                lastHover = null;
+            }
+            if (step.blur) {
+                var was = document.activeElement;
+                if (was && was !== document.body) { dispatch(was, 'focusout', { relatedTarget: null }); }
+                document.body.focus();
+            }
+            drain();
+            return;
+        }
+        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle
+            || step.hover || step.focus;
         var target = document.querySelectorAll(selector)[step.nth || 0];
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
         if (step.check) { target.checked = true; dispatch(target, 'change'); }
@@ -933,6 +949,20 @@ drain();
             target.value = step.value;
             dispatch(target, 'input');
             if (step.change) { dispatch(target, 'change'); }
+        }
+        else if (step.hover) {
+            // As the browser orders them: leave the old element (naming the new one), then enter.
+            if (lastHover && lastHover !== target) { dispatch(lastHover, 'mouseout', { relatedTarget: target }); }
+            lastHover = target;
+            dispatch(target, 'mouseover', { relatedTarget: null });
+        }
+        else if (step.focus) {
+            var current = document.activeElement;
+            if (current && current !== document.body && current !== target) {
+                dispatch(current, 'focusout', { relatedTarget: target });
+            }
+            target.focus();
+            dispatch(target, 'focusin', { relatedTarget: null });
         }
         else if (step.toggle) {
             // A <details> opened or closed as the browser does it: the open attribute flips and

@@ -210,6 +210,21 @@ Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
 even if it was set on the role too.
 
+**The column under the pointer.** On a checkbox tab, pointing at a box lights
+its whole column as well as its row, so a box far down a long grid can be
+traced back to its angled name without following the diagonal by eye. The
+column takes the same tint as the row, and its header (the slanted strip and
+the tick-all box) takes it too, with the name underlined, which is the cue that
+still shows where a browser drops background colours. Shaded cells and an added
+column's amber cells keep their own look (each has a hover shade of its own, as under
+the row tint), and an outlined cell keeps its outline. Moving to a box with the
+keyboard lights its column in the same way. While a box has focus and the
+pointer is over another column, the pointer's column is shown, and the focused
+box's column comes back when the pointer leaves the grid. Pointing at a role's
+name, at the corner or outside the grid lights no column, and the settings tabs
+(Providers, Restrictions, Resources) are not affected. The same applies to the
+Roles tab of User management.
+
 ### Columns that are not known items
 
 A role can hold entries that are not indexes, capabilities or roles on this
@@ -368,7 +383,9 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
 
 - **Roles** has the users down the side and every role across the top, one
   checkbox per cell. The role names are drawn at an angle, rising to the right,
-  between grid lines that lean at the same angle.
+  between grid lines that lean at the same angle. Pointing at a box, or moving to
+  it with the keyboard, tints its column (header included, with the name
+  underlined) as well as its row, as on Role management.
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because

@@ -880,6 +880,7 @@ require([
 
     function renderRoles($wrap, users, roles) {
         var $table = el('table', 'ea-table');
+        $table.append(common.colGroup(roles.length));
         var $head = el('tr');
         $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
         $.each(roles, function (i, role) {
@@ -1884,6 +1885,7 @@ require([
         return undefined;
     });
 
+    common.columnHighlight($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

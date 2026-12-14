@@ -993,6 +993,123 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return $help;
     }
 
+    // ------------------------------------------------ the column under the pointer
+    //
+    // On a checkbox grid the cell under the pointer (or holding keyboard focus) lights its whole
+    // column as the row already is lit, so the eye does not have to trace an angled name down the
+    // page. The styles are in each page's stylesheet ("the column under the pointer").
+    //
+    // Cost: the grid has one <col> per column (colGroup), and lighting a column puts a class on
+    // that <col> only (one element; the browser paints its background under every transparent
+    // cell), on the column's header, and on the shaded or amber cells (they have their own hover
+    // shades, so a <col> cannot show through them). A class on every cell of a 5000-row grid took
+    // about 47 ms per move; this takes about 16 ms (median, headless Chromium, real stylesheet).
+
+    var COLUMN_CLASS = 'ea-col-hover';
+
+    // The <colgroup> of a matrix grid: one <col> for the row headers and one per column.
+    function colGroup(count) {
+        var $group = el('colgroup');
+        var i;
+        for (i = 0; i <= count; i += 1) { $group.append(el('col')); }
+        return $group;
+    }
+
+    function tagIs(node, tag) {
+        return !!node && node.nodeType === 1 && node.tagName.toLowerCase() === tag;
+    }
+
+    // Binds the delegated handlers once on the page root (never on grid elements: a redraw
+    // replaces the whole table). A settings table, a row header and the corner light nothing.
+    function columnHighlight($root) {
+        var root = $root[0];
+        var pointer = null;   // {table, index} under the pointer
+        var focused = null;   // {table, index} holding keyboard focus
+        var shown = null;     // {table, index} drawn as lit
+        var marked = [];      // the elements carrying the class, so clearing needs no search
+
+        function tableOf(node) {
+            while (node && !tagIs(node, 'table')) { node = node.parentNode; }
+            return node && node.classList.contains('ea-table') && !node.classList.contains('ea-settings') &&
+                root.contains(node) ? node : null;
+        }
+
+        // The column a node is in, or null for a row header, the corner or anything not in a grid.
+        function columnOf(node) {
+            while (node && !tagIs(node, 'td') && !tagIs(node, 'th')) { node = node.parentNode; }
+            if (!node || !(node.classList.contains('ea-cell') || node.classList.contains('ea-column'))) {
+                return null;
+            }
+            var table = tableOf(node);
+            return table ? { table: table, index: node.cellIndex } : null;
+        }
+
+        function same(a, b) {
+            return (!a && !b) || (!!a && !!b && a.table === b.table && a.index === b.index);
+        }
+
+        function mark(node) {
+            if (node) {
+                node.classList.add(COLUMN_CLASS);
+                marked.push(node);
+            }
+        }
+
+        function clear() {
+            var i;
+            for (i = 0; i < marked.length; i += 1) { marked[i].classList.remove(COLUMN_CLASS); }
+            marked = [];
+        }
+
+        function show() {
+            // The pointer is what the person is looking at, so it wins; focus comes back when it leaves.
+            var want = pointer || focused;
+            // A grid that was redrawn is no longer in the page: nothing to light until the next move.
+            if (want && !root.contains(want.table)) { want = null; }
+            if (same(want, shown)) { return; }
+            clear();
+            shown = want;
+            if (!want) { return; }
+            var table = want.table;
+            var i;
+            for (i = 0; i < table.children.length; i += 1) {
+                if (tagIs(table.children[i], 'colgroup')) { mark(table.children[i].children[want.index]); }
+            }
+            if (table.tHead && table.tHead.rows[0]) { mark(table.tHead.rows[0].cells[want.index]); }
+            var rows = table.tBodies.length ? table.tBodies[0].rows : [];
+            for (i = 0; i < rows.length; i += 1) {
+                var cell = rows[i].cells[want.index];
+                if (cell && (cell.classList.contains('ea-effective') || cell.classList.contains('ea-added'))) {
+                    mark(cell);
+                }
+            }
+        }
+
+        $root.on('mouseover', function (event) {
+            pointer = columnOf(event.target);
+            show();
+        });
+        // Moving between cells, or onto a cell's own box, stays inside the table: the mouseover
+        // that follows says where. Only leaving the table clears the pointer.
+        $root.on('mouseout', function (event) {
+            var table = tableOf(event.target);
+            if (table && !(event.relatedTarget && table.contains(event.relatedTarget))) {
+                pointer = null;
+                show();
+            }
+        });
+        $root.on('focusin', function (event) {
+            focused = columnOf(event.target);
+            show();
+        });
+        // Focus passing to another box is followed by its focusin: use where it goes, so the
+        // column is not cleared and drawn again in between.
+        $root.on('focusout', function (event) {
+            focused = event.relatedTarget ? columnOf(event.relatedTarget) : null;
+            show();
+        });
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -1029,6 +1146,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         keyCheckbox: keyCheckbox,
         keyList: keyList,
         helpDisclosure: helpDisclosure,
+        colGroup: colGroup,
+        columnHighlight: columnHighlight,
         REVIEW_CUT: REVIEW_CUT,
         reviewIsLong: reviewIsLong,
         reviewValueText: reviewValueText,

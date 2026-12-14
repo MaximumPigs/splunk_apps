@@ -204,8 +204,19 @@
     border-right: 1px solid var(--ea-grid);
     border-bottom: 1px solid var(--ea-grid);
     padding: 4px 8px;
-    background: var(--ea-bg);
     color: var(--ea-fg);
+}
+
+/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
+   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
+   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
+   rules below must still win. */
+#easyadmin-users .ea-table th {
+    background: var(--ea-bg);
+}
+
+#easyadmin-users .ea-table td {
+    background: transparent;
 }
 
 /*
@@ -345,6 +356,33 @@
 
 #easyadmin-users .ea-table tbody tr:hover td.ea-effective {
     background: var(--ea-effective-hover);
+}
+
+/*
+ * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
+ * does not have to trace the angled names down the page: a cross-hair with the row hover above.
+ * The script marks one <col> (O(1): its background is painted under every transparent cell
+ * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
+ * only the header and the shaded or amber cells, which have their own hover shades so
+ * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
+ * The name is also underlined: the header colour and the hover colour differ by a contrast of
+ * about 1.04, and forced-colours mode drops backgrounds altogether.
+ */
+#easyadmin-users .ea-table col.ea-col-hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-table tbody td.ea-effective.ea-col-hover {
+    background: var(--ea-effective-hover);
+}
+
+#easyadmin-users .ea-table thead th.ea-column.ea-col-hover,
+#easyadmin-users .ea-table thead th.ea-column.ea-col-hover::before {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-table thead th.ea-col-hover .ea-column-name {
+    text-decoration: underline;
 }
 
 /* Tabs: one per area of role configuration. */

@@ -48,6 +48,13 @@ click = [
 ]
 ready = "#easyadmin-roles th.ea-role-new"
 
+# The column under the pointer lit: the click leaves the pointer and focus on one box, and stages
+# one tick that is never saved.
+[[views.role_management.states]]
+name = "column-highlight"
+click = ['#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)']
+ready = "#easyadmin-roles col.ea-col-hover"
+
 # "How this page works" opened: the wording the key above the grid leaves out.
 [[views.role_management.states]]
 name = "help-open"
@@ -85,6 +92,12 @@ ready = "#easyadmin-users .ea-review"
 name = "effective-access"
 click = ['#easyadmin-users .ea-user-open']
 ready = "#easyadmin-users .ea-panel"
+
+# The column under the pointer lit, as on Role management.
+[[views.user_management.states]]
+name = "column-highlight"
+click = ['#easyadmin-users td.ea-cell input[data-item]:not(:disabled)']
+ready = "#easyadmin-users col.ea-col-hover"
 
 # "How this page works" opened: the wording the key above the grid leaves out.
 [[views.user_management.states]]
