@@ -1233,7 +1233,9 @@ def test_a_locked_object_with_local_changes_names_the_file_that_holds_them(open_
 def test_the_legend_says_how_local_changes_to_a_locked_object_go(open_view):
     """Visible text, since a badge's title is out of reach of the keyboard."""
     page = _open(open_view, builtin=False)
+    page.locator(ROOT + " .ea-help summary").click()
     legend = page.locator(ROOT + " .ea-legend").inner_text()
+    assert "An object with the lock ships in the app's default folder" in legend
     assert "Local changes to such an object can be removed only by editing its app's local file." in legend
 
 
@@ -2955,3 +2957,32 @@ def test_table_rows_scroll_under_a_header_that_stays_in_view(open_view, shot):
     page.locator(ROOT + ' button[data-fid="sort:owner"]').click()
     page.wait_for_selector(TABLE + '[data-sort="owner:asc"]')
     assert box.evaluate("e => e.scrollTop") == 0
+
+
+# ------------------------------------------- the legend: samples and "How this page works" (item 176)
+
+HELP = ROOT + " details.ea-help"
+
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    assert page.locator(HELP).count() == 1 and page.locator(HELP).get_attribute("open") is None
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts() == [
+        "Locked: ships in default", "Staged: not applied yet"]
+    assert page.locator(ROOT + " .ea-legend-types li").count() > 0
+    assert "Local changes to such an object" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(HELP + "[open]").wait_for()
+    # Ticking an object redraws the page: the help stays open and keeps the keyboard focus.
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    assert page.locator(HELP + "[open]").count() == 1
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Space")
+    page.locator(HELP + ":not([open])").wait_for()
+    assert page.evaluate("() => document.activeElement.tagName") == "SUMMARY"
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(HELP).get_attribute("open") is None

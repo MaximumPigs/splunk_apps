@@ -84,6 +84,7 @@ require([
         data: null,            // last model from the server
         byName: newMap(),      // user name -> its row in data.users
         tabId: 'roles',
+        helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         filter: '',            // user filter text the grid shows
         filterDraft: '',       // what the Filter users field holds
         roleFilter: '',        // role filter text the grid shows (Roles tab only)
@@ -1602,6 +1603,7 @@ require([
         if (event.key === 'Escape' && state.panelUser) { closePanel(); }
     });
 
+    // The wording behind "How this page works": everything the key above the grid does not show.
     function legend() {
         if (state.tabId === 'roles') {
             return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
@@ -1620,6 +1622,39 @@ require([
             'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
+    }
+
+    // The key above the grid: a sample of each look a cell can have on this tab, labelled in
+    // words. Only the looks that can occur: no unsaved change without edit rights or when every
+    // listed user is read-only, and no read-only sample when every listed user is editable.
+    function keyItems() {
+        var items = [];
+        var roles = state.tabId === 'roles';
+        var readOnly = $.grep(state.data.users, function (user) { return !user.editable; }).length;
+        if (roles) {
+            items.push({sample: common.keySample('', common.keyCheckbox(true)), label: 'Ticked: held directly'});
+            items.push({sample: common.keySample('ea-effective', common.keyCheckbox(false)),
+                label: 'Shaded: inherited'});
+        }
+        if (state.data.can_edit && readOnly < state.data.users.length) {
+            items.push({sample: common.keySample('ea-changed',
+                roles ? common.keyCheckbox(true) : el('span', 'ea-key-text', 'value')), label: 'Outlined: unsaved'});
+        }
+        if (readOnly) {
+            items.push({sample: common.keySample('ea-key-badge', el('span', 'ea-badge ea-readonly', 'read-only')),
+                label: 'Read-only: managed elsewhere'});
+        }
+        return items;
+    }
+
+    function renderLegend() {
+        var $legend = el('div', 'ea-legend');
+        var items = keyItems();
+        if (items.length) { $legend.append(common.keyList(items)); }
+        $legend.append(common.helpDisclosure(state.helpOpen, function (open) {
+            state.helpOpen = open;
+        }, legend()));
+        return $legend;
     }
 
     function render() {
@@ -1644,7 +1679,7 @@ require([
         $root.append(renderToolbar());
         if (state.tabId === 'roles') { $root.append(renderViewOptions()); }
         $root.append(renderMessage());
-        $root.append(el('p', 'ea-legend', legend()));
+        $root.append(renderLegend());
         $root.append(el('div', 'ea-table-wrap'));
         renderBody();
         updateSaveButtons();

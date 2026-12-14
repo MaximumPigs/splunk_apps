@@ -85,6 +85,7 @@ require([
         fieldByTab: {},      // matrix tab id -> the attribute it is showing
         filterByTab: {},     // matrix tab id -> column filter text the grid shows
         filterDraftByTab: {},// matrix tab id -> what its Filter columns field holds
+        helpOpen: false,     // How this page works is open (kept for the visit, never stored)
         roleFilter: '',      // role filter text the grid shows (every tab)
         roleFilterDraft: '', // what the Filter roles field holds
         hideInternal: true,      // Hide internal indexes (page-wide, not remembered)
@@ -1445,6 +1446,8 @@ require([
         render();
     }
 
+    // The wording behind "How this page works". What a person must get right when typing a value
+    // (the list format, the tab's value note) is not in it: renderLegend keeps that in view.
     function legend(tab) {
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
@@ -1456,12 +1459,50 @@ require([
                 'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
                 'an unsaved change stays.' + newRoleLegend();
         }
-        var hasList = $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
-            'imported roles provide. ' + (hasList ? 'Lists are comma-separated. ' : '') +
-            (tab.note ? tab.note + ' ' : '') + 'An outlined cell is an unsaved change. ' +
+            'imported roles provide. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
             'A value that cannot be saved is marked, with the reason, and not saved.' + newRoleLegend();
+    }
+
+    // The key above the grid: a sample of each cell look this tab can show, with a label that
+    // says the look in words. Samples take the grid's own state classes (the stylesheet shares
+    // the rules), and only the looks that can occur: nobody without edit rights stages anything.
+    function keyItems(tab) {
+        var canEdit = state.data.can_edit;
+        var items = [];
+        if (tab.type === 'matrix') {
+            items.push({sample: common.keySample('', common.keyCheckbox(true)), label: 'Ticked: on the role'});
+            items.push({sample: common.keySample('ea-effective', common.keyCheckbox(false)),
+                label: 'Shaded: inherited'});
+            if (canEdit) {
+                items.push({sample: common.keySample('ea-changed', common.keyCheckbox(true)),
+                    label: 'Outlined: unsaved'});
+                items.push({sample: common.keySample('ea-added', common.keyCheckbox(false)),
+                    label: 'Amber: added here'});
+            }
+            return items;
+        }
+        items.push({sample: common.keySample('ea-key-imported', el('span', 'ea-imported', 'imported: 3')),
+            label: 'Imported: from imported roles'});
+        if (canEdit) {
+            items.push({sample: common.keySample('ea-changed', el('span', 'ea-key-text', 'value')),
+                label: 'Outlined: unsaved'});
+        }
+        return items;
+    }
+
+    function renderLegend(tab) {
+        var $legend = el('div', 'ea-legend');
+        $legend.append(common.keyList(keyItems(tab)));
+        var hasList = tab.type !== 'matrix' &&
+            $.grep(tab.fields, function (field) { return field.kind === 'list'; }).length;
+        var note = (hasList ? 'Lists are comma-separated. ' : '') + (tab.note || '');
+        if (note) { $legend.append(el('p', 'ea-legend-note', note.replace(/\s+$/, ''))); }
+        $legend.append(common.helpDisclosure(state.helpOpen, function (open) {
+            state.helpOpen = open;
+        }, legend(tab)));
+        return $legend;
     }
 
     function newRoleLegend() {
@@ -1530,7 +1571,7 @@ require([
         }
         if (tab.type === 'matrix') { $root.append(renderViewOptions(tab)); }
         $root.append(renderMessage());
-        $root.append(el('p', 'ea-legend', legend(tab)));
+        $root.append(renderLegend(tab));
         $root.append(el('div', 'ea-table-wrap'));
         renderBody(tab);
         updateSaveButtons();

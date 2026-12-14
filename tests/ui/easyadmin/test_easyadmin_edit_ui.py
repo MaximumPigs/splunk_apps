@@ -506,11 +506,16 @@ def test_imported_value_is_shown_under_a_setting(open_view, sandbox, shot):
         _open_tab(page, label)
         shot(page, "tab-" + label.lower())
     legend = page.locator(ROOT + " .ea-legend")
+    # The wording is behind "How this page works"; open it so every word is read.
+    legend.locator("summary").click()
     # Only a tab with list fields explains lists.
     assert "comma-separated" not in legend.inner_text()
     _open_tab(page, "Resources")
     shot(page, "tab-resources")
-    assert "A search job limit of 0 means no limit. A time limit of -1 is unset." in legend.inner_text()
+    # The value note is in view without opening anything: it is not inside the disclosure.
+    assert page.locator(ROOT + " .ea-legend-note").inner_text() == \
+        "A search job limit of 0 means no limit. A time limit of -1 is unset."
+    assert page.locator(ROOT + " .ea-help .ea-legend-note").count() == 0
     assert "comma-separated" not in legend.inner_text()
     cell = _cell(_setting(page, child, "srchJobsQuota"))
     assert re.match(r"^imported: \d+$", cell.locator(".ea-imported").inner_text().strip())
@@ -1717,3 +1722,69 @@ def test_leaving_with_only_a_refused_value_asks_first(roles_page, role):
     page.close(run_before_unload=True)
     page.wait_for_event("close")
     assert seen == ["beforeunload"]
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+HELP = ROOT + " details.ea-help"
+
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(open_view, role):
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(HELP).count() == 1
+    assert page.locator(HELP).get_attribute("open") is None
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts() == [
+        "Ticked: on the role", "Shaded: inherited", "Outlined: unsaved", "Amber: added here"]
+    # Closed: the wording is not on screen.
+    assert "Click an outlined cell again" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(HELP + "[open]").wait_for()
+    assert "Click an outlined cell again to undo that change." in page.locator(HELP).inner_text()
+    # A redraw (switching tab) keeps it open, and the page's next visit starts closed.
+    _open_tab(page, "Capabilities")
+    assert page.locator(HELP + "[open]").count() == 1
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(HELP).get_attribute("open") is None
+    # Space closes it again.
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Space")
+    page.locator(HELP + "[open]").wait_for()
+    page.keyboard.press("Space")
+    page.locator(HELP + ":not([open])").wait_for()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_sample_cells_look_like_the_grid_cells(open_view, sandbox, theme, shot):
+    child = sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", imported_roles="user")
+    page = open_view(APP, VIEW, theme=theme, ready=READY)
+    _open_tab(page, "Capabilities")
+    _draw_palette(page, theme)
+    _add_column(page, "splktest_added_column")
+    real_inherited = _cell(_box(page, child, "change_own_password", field="capabilities"))
+    real_added = page.locator(ROOT + " td.ea-added").first
+    ticked = _box(page, child, "search", field="capabilities")
+    if not ticked.is_checked():
+        ticked.check()
+    real_changed = _cell(ticked)
+    page.mouse.move(0, 0)
+    sample = lambda state: page.locator(ROOT + " .ea-key-sample.ea-" + state)
+    assert _background(sample("effective")) == _background(real_inherited)
+    assert _background(sample("added")) == _background(real_added)
+    shadow = "el => getComputedStyle(el).boxShadow"
+    assert sample("changed").evaluate(shadow) == real_changed.evaluate(shadow)
+    shot(page, "legend-key-" + theme)
+
+
+def test_a_sample_checkbox_cannot_be_ticked_or_stage_anything(open_view, role):
+    page = open_view(APP, VIEW, ready=READY)
+    before = page.locator(ROOT + " .ea-save").inner_text()
+    sample = page.locator(ROOT + " .ea-key-sample input[type=checkbox]").first
+    was = sample.is_checked()
+    # Inert and pointer-less: a real click lands on whatever is under the sample, and a forced
+    # one does nothing.
+    sample.click(force=True, no_wait_after=True)
+    assert sample.is_checked() == was
+    assert page.locator(ROOT + " .ea-save").inner_text() == before
+    assert page.locator(ROOT + " .ea-key-sample [data-item]").count() == 0

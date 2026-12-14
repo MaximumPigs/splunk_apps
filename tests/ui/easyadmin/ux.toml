@@ -48,6 +48,12 @@ click = [
 ]
 ready = "#easyadmin-roles th.ea-role-new"
 
+# "How this page works" opened: the wording the key above the grid leaves out.
+[[views.role_management.states]]
+name = "help-open"
+click = ['#easyadmin-roles .ea-legend summary']
+ready = "#easyadmin-roles details.ea-help[open]"
+
 [views.user_management]
 # The grid exists only once the user model has loaded and rendered.
 ready = "#easyadmin-users table.ea-table"
@@ -79,6 +85,12 @@ ready = "#easyadmin-users .ea-review"
 name = "effective-access"
 click = ['#easyadmin-users .ea-user-open']
 ready = "#easyadmin-users .ea-panel"
+
+# "How this page works" opened: the wording the key above the grid leaves out.
+[[views.user_management.states]]
+name = "help-open"
+click = ['#easyadmin-users .ea-legend summary']
+ready = "#easyadmin-users details.ea-help[open]"
 
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
@@ -131,6 +143,12 @@ ready = "#easyadmin-apps table.ea-objtable"
 # There is no state for a staged move (the struck "moving to" row): a state can only click, which
 # cannot choose a destination app, and the dev Splunk has no object that can be moved. The UI test
 # test_a_staged_move_stays_in_its_old_app_struck_through draws and checks that row in both themes.
+
+# "How this page works" opened: the wording the key above the boxes leaves out.
+[[views.app_management.states]]
+name = "help-open"
+click = ['#easyadmin-apps .ea-legend summary']
+ready = "#easyadmin-apps details.ea-help[open]"
 
 [views.recent_changes]
 # A Classic dashboard table: it holds a table element only once the search has returned rows.

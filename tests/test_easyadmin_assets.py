@@ -490,3 +490,41 @@ def test_save_no_longer_asks_with_a_browser_confirm_box():
         source = handle.read()
     assert source.index("window.confirm(") > source.index("function dropNewRoleConfirmed")
     assert source.index("window.confirm(") < source.index("$root.on('click', '.ea-discard-role'")
+
+
+# ---------------------------------------------------------------- the legend (item 176)
+
+@pytest.mark.parametrize("css, page, states", [
+    ("easyadmin_roles.css", "#easyadmin-roles", ["ea-effective", "ea-changed", "ea-added"]),
+    ("easyadmin_users.css", "#easyadmin-users", ["ea-effective", "ea-changed"]),
+])
+def test_legend_samples_share_the_grid_cell_rules(css, page, states):
+    """A sample is the grid's own look: the rule that colours a cell lists the sample in its
+    selector, so a copy cannot drift when the cell's look is changed."""
+    for state in states:
+        cell = "%s .ea-table td.%s" % (page, state)
+        sample = "%s .ea-key-sample.%s" % (page, state)
+        shared = [sel for sel, _ in _blocks(css) if cell in [s.strip() for s in sel.split(",")]]
+        assert shared, "no rule colours " + cell
+        assert all(sample in [s.strip() for s in sel.split(",")] for sel in shared), (cell, shared)
+
+
+@pytest.mark.parametrize("css, page", [
+    ("easyadmin_roles.css", "#easyadmin-roles"),
+    ("easyadmin_users.css", "#easyadmin-users"),
+    ("easyadmin_apps.css", "#easyadmin-apps"),
+])
+def test_the_legend_is_not_small_grey_text(css, page):
+    """The legend used to be 12px in the muted colour, the smallest and palest text on the page."""
+    for sel, body in _blocks(css):
+        names = [s.strip() for s in sel.split(",")]
+        if any(re.match(re.escape(page) + r" \.ea-(legend|key|help)\b(?!-types)", name) for name in names):
+            assert not re.search(r"font-size\s*:\s*1[0-3]px", body), (sel, body)
+            assert "var(--ea-muted)" not in body or ".ea-key-text" in sel, (sel, body)
+
+
+@pytest.mark.parametrize("css", SHEET_IDS)
+def test_the_help_summary_has_a_visible_focus_ring(css):
+    focus = [body for sel, body in _blocks(css) if ".ea-help summary:focus-visible" in sel or
+             "summary:focus-visible" in sel]
+    assert focus and any("outline" in body for body in focus)

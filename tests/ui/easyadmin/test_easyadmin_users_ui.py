@@ -57,6 +57,13 @@ def _classes(locator):
     return (locator.get_attribute("class") or "").split()
 
 
+def _open_help(page):
+    """Open "How this page works" (closed at first) unless it is already open."""
+    if page.locator(ROOT + " details.ea-help[open]").count() == 0:
+        page.locator(ROOT + " .ea-help summary").click()
+    page.locator(ROOT + " details.ea-help[open]").wait_for()
+
+
 def _open_tab(page, label):
     page.locator(ROOT + " .ea-tab:text-is('%s')" % label).click()
     page.wait_for_selector(READY)
@@ -503,6 +510,9 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(p
     assert header.locator(".ea-sr-only").text_content() == reason
     assert header.locator(".ea-readonly").inner_text() == "read-only"
     assert header.locator(".ea-readonly").get_attribute("title") == reason
+    # The key shows a read-only sample; the full sentence is in "How this page works".
+    assert "Read-only: managed elsewhere" in page.locator(ROOT + " .ea-key").inner_text()
+    _open_help(page)
     assert ("is read-only and tagged with how it signs in (such as SAML); hover the tag for why."
             in page.locator(ROOT + " .ea-legend").inner_text())
     _open_tab(page, "Settings")
@@ -1474,4 +1484,48 @@ def test_the_settings_tab_opens_the_panel_too(access_page, access_roles):
     _name_button(page, access_roles["user"]).click()
     page.locator(PANEL).wait_for()
     assert access_roles["first"] in _panel_text(page)
+    _open_help(page)
     assert "Click a user's name" in page.locator(ROOT + " .ea-legend").inner_text()
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(users_page):
+    page = users_page
+    help_ = page.locator(ROOT + " details.ea-help")
+    assert help_.count() == 1 and help_.get_attribute("open") is None
+    labels = page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts()
+    assert labels[:3] == ["Ticked: held directly", "Shaded: inherited", "Outlined: unsaved"]
+    assert "Click a user's name" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(ROOT + " .ea-help summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(ROOT + " details.ea-help[open]").wait_for()
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " details.ea-help[open]").count() == 1
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts()[0] == "Outlined: unsaved"
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(ROOT + " details.ea-help").get_attribute("open") is None
+
+
+def test_a_sample_checkbox_cannot_stage_a_change(users_page):
+    page = users_page
+    before = page.locator(ROOT + " .ea-save").inner_text()
+    sample = page.locator(ROOT + " .ea-key-sample input[type=checkbox]").first
+    was = sample.is_checked()
+    sample.click(force=True, no_wait_after=True)
+    assert sample.is_checked() == was
+    assert page.locator(ROOT + " .ea-save").inner_text() == before
+
+
+def test_the_open_help_keeps_clear_of_the_access_panel(access_page, access_roles):
+    page = access_page
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    page.locator(ROOT + " .ea-help summary").click()
+    # The legend's box spans the page and reserves the panel's width as padding: what it holds
+    # (the key and the opened wording) must end where the panel starts.
+    panel = page.locator(PANEL).bounding_box()
+    for inner in (" .ea-key", " .ea-help p"):
+        box = page.locator(ROOT + inner).bounding_box()
+        assert box["x"] + box["width"] <= panel["x"] + 1, (inner, box, panel)

@@ -17,7 +17,7 @@
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
- *            selector}, {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
+ *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved), reloads, root_text,
@@ -924,7 +924,7 @@ drain();
             drain();
             return;
         }
-        var selector = step.click || step.check || step.uncheck || step.fill;
+        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle;
         var target = document.querySelectorAll(selector)[step.nth || 0];
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
         if (step.check) { target.checked = true; dispatch(target, 'change'); }
@@ -933,6 +933,13 @@ drain();
             target.value = step.value;
             dispatch(target, 'input');
             if (step.change) { dispatch(target, 'change'); }
+        }
+        else if (step.toggle) {
+            // A <details> opened or closed as the browser does it: the open attribute flips and
+            // toggle (which does not bubble) fires on the element. Clicking its summary does not.
+            if (target.hasAttribute('open')) { target.removeAttribute('open'); } else { target.setAttribute('open', ''); }
+            target.open = target.hasAttribute('open');
+            dispatch(target, 'toggle');
         }
         else { dispatch(target, 'click'); }
     } catch (err) {

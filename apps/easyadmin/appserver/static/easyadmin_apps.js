@@ -147,6 +147,7 @@ require([
         // Staged changes to an existing app's own permissions: app name -> {sharing, read, write}.
         // Apart from pending, which is keyed by object. The owner is not staged: the server keeps the app's own.
         appAcls: newMap(),
+        helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         restartNotice: false,  // splunkd asked for a restart after an Apply
         selected: newMap(),    // object key -> true
         details: newMap(),     // object key -> settings from the server, or 'loading' / {error}
@@ -1813,12 +1814,22 @@ require([
                 document.createTextNode(' '));
         });
         $legend.append($sharing);
-        var $note = el('p', 'ea-muted');
-        $note.append(icon('lock'), document.createTextNode(
-            ' ships in the app\'s default folder: it can be copied or re-permissioned, not moved or deleted. ' +
+        // The two looks an object can have that the icons and swatches do not show, as samples
+        // (the same badges as on the objects) with labels; the full wording is behind the disclosure.
+        var $lockSample = common.keySample('ea-key-badge', el('span', 'ea-badge ea-locked')
+            .append(icon('lock'), document.createTextNode(' default')));
+        var $stagedSample = common.keySample('ea-key-badge', el('span', 'ea-badge ea-badge-changed', 'staged'));
+        $legend.append(common.keyList([
+            {sample: $lockSample, label: 'Locked: ships in default'},
+            {sample: $stagedSample, label: 'Staged: not applied yet'}
+        ]));
+        var $help = common.helpDisclosure(state.helpOpen, function (open) {
+            state.helpOpen = open;
+        }, 'An object with the lock ships in the app\'s default folder: it can be copied or ' +
+            're-permissioned, not moved or deleted. ' +
             'Local changes to such an object can be removed only by editing its app\'s local file. ' +
-            'Staged changes are outlined and labelled until you apply them.'));
-        $legend.append($note);
+            'Staged changes are outlined and labelled until you apply them.');
+        $legend.append($help);
         return $legend;
     }
 

@@ -219,11 +219,11 @@
 
 /* Legend: every type's icon with its name, so the icons can be learned. */
 #easyadmin-apps .ea-legend {
-    font-size: 12px;
     margin-bottom: 8px;
 }
 
 #easyadmin-apps .ea-legend-types {
+    font-size: 12px;
     list-style: none;
     margin: 0 0 4px 0;
     padding: 0;
@@ -233,7 +233,7 @@
 }
 
 #easyadmin-apps .ea-legend-types li,
-#easyadmin-apps .ea-legend p {
+#easyadmin-apps .ea-sharing-key {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -746,6 +746,7 @@
 }
 
 #easyadmin-apps .ea-sharing-key {
+    font-size: 12px;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -1430,4 +1431,52 @@
 /* The scroll box draws the bottom edge; the last row's own border would double it. */
 #easyadmin-apps .ea-objtable tbody tr:last-child > * {
     border-bottom: none;
+}
+
+/*
+ * The key under the icons: samples of the two object looks the icons and swatches do not show
+ * (the lock, a staged change), drawn with the badges the objects themselves carry. Below it,
+ * the wording behind "How this page works". Both are in the page's own size and colour.
+ */
+#easyadmin-apps .ea-key {
+    list-style: none;
+    margin: 0 0 4px 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-key li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+}
+
+#easyadmin-apps .ea-key-sample {
+    display: inline-flex;
+    align-items: center;
+    pointer-events: none;
+}
+
+#easyadmin-apps .ea-key-sample .ea-badge {
+    margin-left: 0;
+}
+
+#easyadmin-apps .ea-help {
+    margin: 4px 0 0 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-apps .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
 }

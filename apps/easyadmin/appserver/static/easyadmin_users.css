@@ -171,7 +171,6 @@
     background: var(--ea-success-bg);
 }
 
-#easyadmin-users .ea-legend,
 #easyadmin-users .ea-empty {
     font-size: 12px;
     color: var(--ea-muted);
@@ -330,11 +329,13 @@
     margin: 0;
 }
 
-#easyadmin-users .ea-table td.ea-effective {
+#easyadmin-users .ea-table td.ea-effective,
+#easyadmin-users .ea-key-sample.ea-effective {
     background: var(--ea-effective);
 }
 
-#easyadmin-users .ea-table td.ea-changed {
+#easyadmin-users .ea-table td.ea-changed,
+#easyadmin-users .ea-key-sample.ea-changed {
     box-shadow: inset 0 0 0 2px var(--ea-changed);
 }
 
@@ -525,6 +526,7 @@
 }
 
 #easyadmin-users .ea-user .ea-readonly,
+#easyadmin-users .ea-key-sample .ea-readonly,
 #easyadmin-users .ea-user .ea-signin {
     cursor: help;
     white-space: nowrap;
@@ -922,4 +924,89 @@
 
 #easyadmin-users .ea-review-line[data-kind="tick"] .ea-review-change {
     white-space: nowrap;
+}
+
+/*
+ * The key above the grid: a row of samples of the cell looks, each with a label. A sample takes
+ * the grid's own state classes and shares the grid's rules (see the rules for ea-effective
+ * and ea-changed above), so it cannot drift from the real cell. It is for the eye
+ * only: it ignores the pointer, and the page also hides it from assistive technology.
+ */
+#easyadmin-users .ea-legend {
+    margin: 0 0 8px 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-users .ea-key {
+    list-style: none;
+    margin: 0 0 4px 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+}
+
+#easyadmin-users .ea-key li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+}
+
+#easyadmin-users .ea-key-sample {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 28px;
+    height: 22px;
+    padding: 0 4px;
+    border: 1px solid var(--ea-grid);
+    background: var(--ea-bg);
+    pointer-events: none;
+}
+
+#easyadmin-users .ea-key-sample input[type="checkbox"] {
+    margin: 0;
+}
+
+#easyadmin-users .ea-key-sample.ea-key-badge {
+    border: 0;
+    background: none;
+    padding: 0;
+}
+
+#easyadmin-users .ea-key-sample .ea-badge {
+    margin-left: 0;
+}
+
+#easyadmin-users .ea-key-sample .ea-key-text {
+    min-width: 5em;
+    text-align: left;
+    color: var(--ea-muted);
+}
+
+#easyadmin-users .ea-key-sample .ea-imported {
+    margin-top: 0;
+}
+
+#easyadmin-users .ea-legend-note,
+#easyadmin-users .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
+}
+
+#easyadmin-users .ea-help {
+    margin: 4px 0 0 0;
+}
+
+#easyadmin-users .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-users .ea-help summary:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
 }

@@ -1272,3 +1272,143 @@ def test_editing_a_role_you_hold_is_warned_about_in_the_review(node, tmp_path):
     notes = probe(page, ".ea-review-note")
     assert len(notes) == 1 and "you hold yourself (admin)" in notes[0]["text"], notes
     assert notes[0]["attrs"]["role"] == "alert"
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+KEY_LABELS = ".ea-legend .ea-key .ea-key-label"
+KEY_SAMPLES = ".ea-legend .ea-key .ea-key-sample"
+HELP = ".ea-legend details.ea-help"
+HELP_SUMMARY = ".ea-legend details.ea-help summary"
+LEGEND_NOTE = ".ea-legend .ea-legend-note"
+LEGEND_PROBES = [KEY_LABELS, KEY_SAMPLES, HELP, HELP_SUMMARY, LEGEND_NOTE, ".ea-legend .ea-key"]
+
+MATRIX_KEY = ["Ticked: on the role", "Shaded: inherited", "Outlined: unsaved", "Amber: added here"]
+
+
+def legend_page(node, tmp_path, view, model=None, steps=(), probe=()):
+    overrides = {"model": model} if model is not None else {}
+    page = run_page(node, tmp_path, view, steps=list(steps), probe=LEGEND_PROBES + list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def tab_index(model, tab_id):
+    return [tab["id"] for tab in model["tabs"]].index(tab_id)
+
+
+def test_role_matrix_key_shows_four_sample_cells_and_a_closed_help(node, tmp_path):
+    page = legend_page(node, tmp_path, "role_management")
+    assert names(page, KEY_LABELS) == MATRIX_KEY
+    assert attr_of(page, ".ea-legend .ea-key", "aria-label") == ["Key"]
+    # Every sample is decoration: hidden from screen readers, inert, and never a grid cell.
+    samples = page["probes"][KEY_SAMPLES]
+    assert len(samples) == 4
+    for sample in samples:
+        assert sample["attrs"].get("aria-hidden") == "true", sample
+        assert "inert" in sample["attrs"], sample
+        assert "ea-cell" not in sample["attrs"].get("class", "").split(), sample
+        assert not [name for name in sample["attrs"] if name.startswith("data-")], sample
+    # The samples carry the grid's own state classes, so they look like the cells.
+    classes = [sample["attrs"].get("class", "") for sample in samples]
+    assert "ea-effective" in classes[1] and "ea-changed" in classes[2] and "ea-added" in classes[3], classes
+    assert len(page["probes"][HELP]) == 1
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+
+
+def test_role_key_without_edit_rights_shows_only_ticked_and_shaded(node, tmp_path):
+    model = roles_model()
+    model["can_edit"] = False
+    page = legend_page(node, tmp_path, "role_management", model=model)
+    assert names(page, KEY_LABELS) == MATRIX_KEY[:2]
+
+
+def test_role_settings_tab_key_and_value_note_stay_visible(node, tmp_path):
+    model = roles_model()
+    resources = tab_index(model, "resources")
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"click": ".ea-tab", "nth": resources}])
+    assert names(page, KEY_LABELS) == ["Imported: from imported roles", "Outlined: unsaved"]
+    # The tab's value note is read without opening anything: it is not inside the disclosure.
+    assert names(page, LEGEND_NOTE) == ["A search job limit of 0 means no limit. A time limit of -1 is unset."]
+    assert "A search job limit of 0" not in names(page, HELP)[0]
+
+
+def test_the_help_stays_open_when_the_page_redraws_and_starts_closed(node, tmp_path):
+    model = roles_model()
+    other = tab_index(model, "capabilities")
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"toggle": HELP}, {"click": ".ea-tab", "nth": other}])
+    assert "open" in page["probes"][HELP][0]["attrs"], "a redraw closed the open help"
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"toggle": HELP}, {"toggle": HELP}, {"click": ".ea-tab", "nth": other}])
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+
+
+def test_users_roles_key_shows_read_only_only_when_a_user_is_read_only(node, tmp_path):
+    page = legend_page(node, tmp_path, "user_management")
+    assert names(page, KEY_LABELS) == ["Ticked: held directly", "Shaded: inherited", "Outlined: unsaved"]
+    model = users_model()
+    model["users"][0]["editable"] = False
+    model["users"][0]["reason"] = "Signs in with SAML."
+    page = legend_page(node, tmp_path, "user_management", model=model)
+    assert names(page, KEY_LABELS)[-1] == "Read-only: managed elsewhere"
+    assert len(names(page, KEY_LABELS)) == 4
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+
+
+def test_users_key_has_no_unsaved_sample_when_no_listed_user_can_be_edited(node, tmp_path):
+    # Edit rights, but every listed user is read-only: no change can be staged, so no sample says one can.
+    model = users_model()
+    assert model["can_edit"] and model["users"]
+    for user in model["users"]:
+        user["editable"] = False
+        user["reason"] = "Signs in with SAML."
+    page = legend_page(node, tmp_path, "user_management", model=model)
+    assert names(page, KEY_LABELS) == ["Ticked: held directly", "Shaded: inherited", "Read-only: managed elsewhere"]
+    page = legend_page(node, tmp_path, "user_management", model=model, steps=[{"click": ".ea-tab", "nth": 1}])
+    assert names(page, KEY_LABELS) == ["Read-only: managed elsewhere"]
+
+
+def test_users_settings_tab_key_and_help_open_state(node, tmp_path):
+    model = users_model()
+    page = legend_page(node, tmp_path, "user_management", model=model,
+                       steps=[{"toggle": HELP}, {"click": ".ea-tab", "nth": 1}])
+    assert names(page, KEY_LABELS) == ["Outlined: unsaved"]
+    assert "open" in page["probes"][HELP][0]["attrs"]
+
+
+def test_apps_legend_keeps_types_and_adds_lock_and_staged_samples(node, tmp_path):
+    page = legend_page(node, tmp_path, "app_management", probe=[".ea-legend-types li"])
+    assert len(page["probes"][".ea-legend-types li"]) == len(apps_model()["types"])
+    assert names(page, KEY_LABELS) == ["Locked: ships in default", "Staged: not applied yet"]
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+    # The old sentence started mid-thought ("[lock] ships in...") and is not drawn outside the help.
+    assert "An object with the lock ships in the app's default folder" in names(page, HELP)[0]
+
+
+def test_apps_help_stays_open_across_a_redraw(node, tmp_path):
+    page = legend_page(node, tmp_path, "app_management",
+                       steps=[{"toggle": HELP}, {"check": ".ea-object .ea-select"}])
+    assert "open" in page["probes"][HELP][0]["attrs"], "ticking an object closed the open help"
+
+
+FORMER_SENTENCES = {
+    "role_management": ["Click an outlined cell again to undo that change.",
+                        "A row marked \"new\" is a role staged with New role or Clone"],
+    "user_management": ["Click a user's name to see what they can search and do",
+                        "but a user always keeps at least one role."],
+    "app_management": ["Local changes to such an object can be removed only by editing its app's local file.",
+                       "Staged changes are outlined and labelled until you apply them."],
+}
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_help_keeps_every_former_sentence(node, tmp_path, view):
+    # textContent includes a closed <details>: nothing the old paragraph said was dropped.
+    page = run_page(node, tmp_path, view)
+    for sentence in FORMER_SENTENCES[view]:
+        assert sentence in page["root_text"], sentence

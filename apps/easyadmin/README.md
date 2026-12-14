@@ -182,6 +182,16 @@ is exported.
 
 ### Reading a checkbox
 
+Above each grid a key shows a sample of every cell look that tab can have,
+each with a short label ("Ticked: on the role", "Shaded: inherited",
+"Outlined: unsaved", "Amber: added here"). The samples are drawn with the
+grid's own styles, so they match the cells in both themes; they cannot be
+ticked. Someone who cannot edit sees only the first two, because no unsaved
+change can exist for them. The rest of the explanation is under **How this
+page works**, a disclosure that is closed each time the page is opened. Once
+opened it stays open while the page redraws (switching tabs, saving), and
+closes again on the next visit. The text below says the same in full.
+
 - **Ticked** means the item is listed on the role itself. This is the only
   thing a save changes.
 - **Shaded** means the role already has the item without listing it. It may
@@ -224,8 +234,11 @@ role's whole update with it. The editor shows the time window and earliest event
 time as drop-down lists; here they are typed as a number of seconds. As the
 editor says, a search job limit of `0` means no limit.
 
-A field you have changed is outlined and shows a small **x** beside it (the
-page's legend says so). Pressing the **x** puts that field back to the value the
+A field you have changed is outlined and shows a small **x** beside it (**How
+this page works** says so). On these tabs the key shows an `imported` sample and
+an outlined sample, and the tab's value note (the search job limit note on
+Resources, "Lists are comma-separated." where a field takes a list) stays in
+view beside it rather than behind the disclosure. Pressing the **x** puts that field back to the value the
 page loaded and leaves every other change, on this tab and the others, as it
 was; the **Save** count and the tab counts drop by one. Tick boxes on the
 checkbox tabs have no **x**: untick the box to undo it. The change is
@@ -359,7 +372,11 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because
-  Splunk refuses a user with no role.
+  Splunk refuses a user with no role. The key above the grid shows a sample of
+  ticked, shaded and outlined cells, and a `read-only` sample when at least one
+  listed user is read-only; "Click a user's name to see what they can search and
+  do" and the rest of the wording are under **How this page works**, closed at
+  first.
   The box in a role's column header ticks that role for every user shown, and
   the box beside a user's name ticks every role shown for that user; if they
   are all ticked already, it unticks them. Both follow the filters, and a user
@@ -563,7 +580,9 @@ Open **Easy Admin > App management**. Every app is a box, in alphabetical
 order of the name in its title. Each box lists the app's knowledge objects,
 staged rows first (see below), then the rest grouped by type, each with an icon
 for its type. The legend above the boxes
-names every icon. An object shows its sharing, colour-coded and in words:
+names every icon, shows the sharing colours, and gives a sample of the lock
+("Locked: ships in default") and of a staged change ("Staged: not applied
+yet"); the longer wording is under **How this page works**, closed at first. An object shows its sharing, colour-coded and in words:
 **Private** (purple), **This app** (blue), **All apps** (green), or **System**
 for objects in `etc/system`. It also shows whether it is disabled.
 
@@ -1112,7 +1131,7 @@ When an object that ships in `default/` also has a stanza in the app's
 `local/` file (a setting changed on top of the shipped one), its lock and its
 disabled **Delete object** button say so: "It has local changes, which only an
 edit of `etc/apps/<app>/local/<conf>.conf` can remove." (`etc/system/local/<conf>.conf`
-for the `system` app.) The legend says the same in plain text. No delete is
+for the `system` app.) **How this page works** says the same in plain text. No delete is
 offered, because Splunk refuses it and no REST call removes only the local
 layer (see [Why local settings cannot be deleted](#why-local-settings-cannot-be-deleted)).
 To go back to the shipped settings, edit that local file.

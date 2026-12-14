@@ -949,6 +949,50 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         target.focus();
     }
 
+    // ---------------------------------------------------------------- legend
+    //
+    // The key above a grid: a row of sample cells, each with a short label that names the look
+    // in words (colour is never the only cue). A sample is decoration for the eye: hidden from
+    // assistive technology, inert (not focusable, not clickable) and carrying no data-* attribute
+    // or cell class, so none of the grid's delegated handlers can ever see it. The page gives it
+    // the grid's own state classes, and the stylesheet shares the grid's rules with it.
+    function keySample(className, $inner) {
+        var $sample = el('span', 'ea-key-sample' + (className ? ' ' + className : ''))
+            .attr({'aria-hidden': 'true', inert: ''});
+        if ($inner) { $sample.append($inner); }
+        // A browser without inert still must not toggle a sample or let the click out.
+        $sample.on('click', function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        return $sample;
+    }
+
+    function keyCheckbox(checked) {
+        return el('input').attr({type: 'checkbox', tabindex: '-1'}).prop('checked', !!checked);
+    }
+
+    // items: [{sample: $node, label: text}] in the order shown.
+    function keyList(items) {
+        var $list = el('ul', 'ea-key').attr('aria-label', 'Key');
+        $.each(items, function (i, item) {
+            $list.append(el('li').append(item.sample, el('span', 'ea-key-label', item.label)));
+        });
+        return $list;
+    }
+
+    // The wording that explains the page, behind a native disclosure (keyboard and screen readers
+    // for free). Built closed; the page keeps the open state in memory (not stored) and passes it
+    // back in, because the page is redrawn on most actions and a fresh element is closed.
+    function helpDisclosure(isOpen, onToggle, text) {
+        var $help = el('details', 'ea-help');
+        if (isOpen) { $help.attr('open', ''); }
+        $help.append(el('summary', null, 'How this page works').attr('data-fid', 'help'));
+        $help.append(el('p', null, text));
+        $help.on('toggle', function () { onToggle(this.open); });
+        return $help;
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -981,6 +1025,10 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         csvCell: csvCell,
         csvText: csvText,
         pad: pad,
+        keySample: keySample,
+        keyCheckbox: keyCheckbox,
+        keyList: keyList,
+        helpDisclosure: helpDisclosure,
         REVIEW_CUT: REVIEW_CUT,
         reviewIsLong: reviewIsLong,
         reviewValueText: reviewValueText,
