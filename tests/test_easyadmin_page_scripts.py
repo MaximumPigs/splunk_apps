@@ -121,6 +121,10 @@ class RolesGateway(GatewayBase):
         return [{"name": "alice", "content": {"roles": ["user"]}},
                 {"name": "bob", "content": {"roles": ["power", "user"]}}]
 
+    def default_role_names(self):
+        # The roles a default authorize.conf defines: none of these three can be deleted here.
+        return {"admin", "power", "user"}
+
 
 class UsersGateway(GatewayBase):
     def list_users(self):
@@ -756,6 +760,329 @@ def test_a_disabled_stage_button_says_why(node, tmp_path):
     page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS[:2])
     assert stage(page) == [{"text": "Stage role", "title": "Stage the role; it is created when you save.",
                             "disabled": False}]
+
+
+# ------------------------------------------------------------ deleting roles (item 189)
+
+class DeleteGateway(RolesGateway):
+    """Local roles to delete, and the users and importers that make a panel worth reading.
+
+    analyst: held by carol (with user), imported by lead, named in a macro's permissions.
+    solo: held by erin alone. mine: the caller's own. many: 25 holders and 25 importers.
+    """
+
+    def __init__(self, caps=("edit_roles", "edit_user")):
+        self.caps = list(caps)
+
+    def current_context(self):
+        return {"username": "admin", "capabilities": self.caps, "roles": ["admin", "mine"]}
+
+    def list_roles(self):
+        roles = super().list_roles()
+        roles.append({"name": "analyst", "content": {"capabilities": ["search"], "srchIndexesAllowed": ["main"]}})
+        roles.append({"name": "lead", "content": {"imported_roles": ["analyst"]}})
+        roles.append({"name": "solo", "content": {}})
+        roles.append({"name": "mine", "content": {}})
+        roles.append({"name": "many", "content": {}})
+        for number in range(25):
+            roles.append({"name": "importer%02d" % number, "content": {"imported_roles": ["many"]}})
+        return roles
+
+    def list_users(self):
+        users = super().list_users()
+        users.append({"name": "carol", "content": {"roles": ["analyst", "user"]}})
+        users.append({"name": "erin", "content": {"roles": ["solo"]}})
+        users.append({"name": "admin", "content": {"roles": ["admin", "mine"]}})
+        for number in range(25):
+            users.append({"name": "holder%02d" % number, "content": {"roles": ["many", "user"]}})
+        return users
+
+
+def delete_model(caps=("edit_roles", "edit_user")):
+    return _ok(core.handle_request("GET", None, DeleteGateway(caps)))
+
+
+def apps_answer():
+    """App management's model, with a macro whose permissions name analyst (and one that only has *)."""
+    gateway = AppsGateway()
+    named = knowledge_object("macro", "analyst_only", "search")
+    named["acl"]["perms"] = {"read": ["admin", "analyst"], "write": ["analyst"]}
+    open_to_all = knowledge_object("macro", "for_everyone", "search")
+    open_to_all["acl"]["perms"] = {"read": ["*"], "write": ["admin"]}
+    gateway.objects["admin/macros"] = [named, open_to_all]
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    # An app whose read permission names analyst, so the panel's app line is drawn too.
+    for app in model["apps"]:
+        if app["name"] == "myapp":
+            app["read"] = ["analyst"]
+    return {"status": 200, "json": model}
+
+
+APPS_URL = "/en-US/splunkd/__raw/services/easyadmin/apps"
+
+
+def delete_page(node, tmp_path, steps=(), apps=None, **overrides):
+    overrides.setdefault("model", delete_model())
+    overrides.setdefault("get_answers", {APPS_URL: apps or apps_answer()})
+    return run_page(node, tmp_path, "role_management", steps=list(steps), **overrides)
+
+
+def delete_buttons(page):
+    found = page["probes"][".ea-delete"]
+    return dict((b["attrs"]["data-role"], b["attrs"].get("aria-disabled")) for b in found)
+
+
+def open_delete(name):
+    return {"click": '.ea-delete[data-role="%s"]' % name}
+
+
+STAGE_DELETE = {"click": ".ea-delete-stage"}
+
+
+def test_only_local_roles_have_a_delete_button_and_a_refused_one_is_aria_disabled(node, tmp_path):
+    page = delete_page(node, tmp_path, probe=[".ea-delete"])
+    assert page["errors"] == [], failures(page)
+    buttons = delete_buttons(page)
+    assert "admin" not in buttons and "power" not in buttons and "user" not in buttons
+    assert buttons["analyst"] is None and buttons["lead"] is None and buttons["many"] is None
+    assert buttons["solo"] == "true" and buttons["mine"] == "true"
+    titles = dict((b["attrs"]["data-role"], b["attrs"]["title"]) for b in page["probes"][".ea-delete"])
+    assert titles["solo"].startswith("1 user holds only solo (erin).")
+    assert titles["mine"] == "You hold mine yourself. Deleting it could lock you out."
+    # The reason is in the accessible name too, not only the hover text.
+    labels = dict((b["attrs"]["data-role"], b["attrs"]["aria-label"]) for b in page["probes"][".ea-delete"])
+    assert labels["mine"].endswith("You hold mine yourself. Deleting it could lock you out.")
+    assert labels["analyst"] == "Delete analyst"
+
+
+def test_a_read_only_page_has_no_delete_button(node, tmp_path):
+    page = delete_page(node, tmp_path, model=delete_model(caps=("edit_user",)), probe=[".ea-delete"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-delete"] == []
+
+
+def test_the_delete_panel_lists_who_holds_it_who_imports_it_and_what_names_it(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Delete role analyst?" in text
+    assert "Users who hold it directly (1):carol" in text
+    assert "They lose analyst at Save and keep their other roles." in text
+    assert "Roles that import it (1):lead" in text
+    assert "They stop inheriting from analyst at Save." in text
+    # Object and app names quoted, as App management writes them (UX W4).
+    assert 'Search macro "analyst_only" in "search" (read, write)' in text
+    assert 'App "myapp" (read)' in text
+    assert "for_everyone" not in text            # * is not the name
+    assert "Splunk does not remove the name from their permissions" in text
+    assert "Only objects your account can see are listed." in text
+    assert posted(page) == []                    # opening asks Splunk for nothing but reads
+    assert page["active"]["classes"] == ["ea-delete-title"]   # focus moved into the panel
+
+
+def test_the_panel_says_so_when_nobody_holds_or_imports_or_names_the_role(node, tmp_path):
+    empty = {"status": 200, "json": dict(apps_answer()["json"], objects=[])}
+    page = delete_page(node, tmp_path, steps=[open_delete("mine" if False else "lead")], apps=empty)
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "No user holds it directly." in text and "No role imports it." in text
+    assert "No object or app you can see names it in its permissions." in text
+
+
+def test_the_panel_shows_a_loading_line_and_an_error_when_the_lookup_fails(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")],
+                       get_answers={APPS_URL: {"pending": True}}, probe=[".ea-delete-refs"])
+    assert page["errors"] == [], failures(page)
+    assert "Looking for objects whose permissions name analyst..." in page["root_text"]
+    # A status region from the first paint, so the lookup's result is announced when it ends.
+    assert page["probes"][".ea-delete-refs"][0]["attrs"]["role"] == "status"
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")],
+                       get_answers={APPS_URL: {"status": 403, "json": {"messages": [{"type": "ERROR", "text": "No way."}]}}})
+    assert "Could not check the objects' permissions: No way." in page["root_text"]
+    assert "Looking for" not in page["root_text"]
+    # Staging is still allowed after a failed lookup.
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE],
+                       get_answers={APPS_URL: {"status": 403, "json": {}}})
+    assert "will be deleted" in page["root_text"]
+
+
+def test_each_list_in_the_panel_is_cut_at_twenty_and_counts_the_rest(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("many")])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Users who hold it directly (25):" in text
+    assert "holder19, and 5 more" in text and "holder20" not in text
+    assert "Roles that import it (25):" in text
+    assert "importer19, and 5 more" in text and "importer20," not in text
+
+
+def test_a_lookup_that_ends_after_the_panel_closed_changes_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), {"click": ".ea-delete-cancel"}])
+    assert page["errors"] == [], failures(page)
+    assert "Delete role analyst?" not in page["root_text"] and "analyst_only" not in page["root_text"]
+    assert page["active"]["attrs"].get("data-role") == "analyst"   # focus is back on its Delete
+    assert "ea-delete" in page["active"]["classes"]
+
+
+def test_escape_closes_the_panel_and_stages_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), {"focus": ".ea-delete-stage"},
+                                              {"key": "Escape"}])
+    assert page["errors"] == [], failures(page)
+    assert "Delete role analyst?" not in page["root_text"] and "will be deleted" not in page["root_text"]
+    assert "Save changes" in page["root_text"]
+
+
+def test_staging_a_deletion_marks_the_row_counts_in_save_and_sends_it_last(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE], probe=[
+        "th.ea-role-deleting .ea-role-name", ".ea-badge-delete", ".ea-discard-delete",
+        '.ea-cell input[data-role="analyst"]'])
+    assert page["errors"] == [], failures(page)
+    assert [p["text"] for p in page["probes"]["th.ea-role-deleting .ea-role-name"]] == ["analyst"]
+    assert [p["text"] for p in page["probes"][".ea-badge-delete"]] == ["will be deleted"]
+    assert page["probes"][".ea-discard-delete"][0]["attrs"]["aria-label"] == "Undo the deletion of analyst"
+    assert all(p["disabled"] for p in page["probes"]['.ea-cell input[data-role="analyst"]'])
+    assert 'Staged the deletion of "analyst". Save to delete it.' in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    assert posted(page) == []
+    answer = {"results": [{"role": "analyst", "status": "deleted", "message": ""}], "created": 0,
+              "updated": 0, "deleted": 1, "unchanged": 0, "failed": 0}
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert posted(page) == [{"changes": [], "delete_roles": ["analyst"]}]
+    assert "Deleted 1 role(s)." in page["root_text"]
+    assert "Updated 0 role(s)" not in page["root_text"]
+
+
+def test_staging_drops_the_roles_own_unsaved_changes_and_the_ticks_that_import_it(node, tmp_path):
+    tabs = [t["id"] for t in delete_model()["tabs"]]
+    inheritance = tabs.index("inheritance")
+    steps = [{"check": '.ea-cell input[data-role="analyst"][data-item="web"]'},
+             {"click": ".ea-tab", "nth": inheritance},
+             {"check": '.ea-cell input[data-role="solo"][data-item="analyst"]'},
+             open_delete("analyst")]
+    page = delete_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Staging the deletion discards 1 unsaved change to analyst and 1 unsaved tick that makes " \
+        "another role import it." in page["root_text"]
+    page = delete_page(node, tmp_path, steps=steps + [STAGE_DELETE])
+    # Its own change and the other role's tick are counted apart, not both as "its" changes.
+    assert 'Staged the deletion of "analyst". Save to delete it. Discarded 1 unsaved change to it and ' \
+        '1 unsaved tick that imports it.' in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    answer = {"results": [{"role": "analyst", "status": "deleted", "message": ""}], "created": 0,
+              "updated": 0, "deleted": 1, "unchanged": 0, "failed": 0}
+    page = delete_page(node, tmp_path, steps=steps + [STAGE_DELETE] + SAVE, post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert posted(page) == [{"changes": [], "delete_roles": ["analyst"]}]
+
+
+def test_a_staged_role_cannot_be_ticked_for_another_role_to_import(node, tmp_path):
+    tabs = [t["id"] for t in delete_model()["tabs"]]
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"click": ".ea-tab", "nth": tabs.index("inheritance")}],
+        probe=['.ea-cell input[data-role="solo"][data-item="analyst"]',
+               '.ea-cell input[data-role="solo"][data-item="lead"]'])
+    assert page["errors"] == [], failures(page)
+    locked = page["probes"]['.ea-cell input[data-role="solo"][data-item="analyst"]'][0]
+    free = page["probes"]['.ea-cell input[data-role="solo"][data-item="lead"]'][0]
+    assert locked["disabled"] and not free["disabled"]
+
+
+def test_the_review_lists_the_deletion_with_its_counts_and_its_x_undoes_it(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"}])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Delete 1 role(s)?" in text
+    assert "Delete role" in text
+    assert "Held by 1 user directly; imported by 1 role; named in the permissions of 2 objects." in text
+    assert "Apply 1 change(s)" in text
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"},
+                                              {"click": ".ea-review-discard"}])
+    assert "will be deleted" not in page["root_text"]
+    assert "Nothing left to save: every change was discarded." in page["root_text"]
+
+
+def test_the_review_tags_a_deletion_the_role_filter_hides(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"fill": ".ea-role-filter", "value": "lead"},
+        {"click": ".ea-save"}])
+    assert page["errors"] == [], failures(page)
+    assert "hidden by filter" in page["root_text"]
+
+
+def test_the_summary_names_creates_edits_and_deletes_together(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-role="lead"][data-item="web"]'}] + NEW_ROLE_STEPS + [
+        open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"}]
+    page = delete_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Create 1 new role(s), apply 1 change(s) to 1 role(s) and delete 1 role(s)?" in page["root_text"]
+
+
+def test_activating_a_refused_delete_says_why_and_stages_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("solo")])
+    assert page["errors"] == [], failures(page)
+    assert "1 user holds only solo (erin). Splunk deletes a user whose last role is deleted" in page["root_text"]
+    assert "Delete role solo?" not in page["root_text"] and "Save changes" in page["root_text"]
+    page = delete_page(node, tmp_path, steps=[open_delete("mine")])
+    assert "You hold mine yourself. Deleting it could lock you out." in page["root_text"]
+
+
+def test_discard_changes_and_the_row_x_undo_a_staged_deletion(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-discard-delete"}])
+    assert page["errors"] == [], failures(page)
+    assert "will be deleted" not in page["root_text"] and 'Undid the deletion of "analyst".' in page["root_text"]
+    assert page["active"]["attrs"].get("data-role") == "analyst"
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-discard"}])
+    assert "will be deleted" not in page["root_text"] and "Save changes" in page["root_text"]
+
+
+def test_the_page_script_keeps_a_staged_deletion_out_of_a_csv_and_says_so(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-export"}])
+    assert page["errors"] == [], failures(page)
+    assert "1 unsaved change(s) were left out" in page["root_text"]
+
+
+def test_a_refused_delete_keeps_it_staged_and_a_vanished_role_drops_it_with_a_line(node, tmp_path):
+    refused = {"results": [{"role": "analyst", "status": "error",
+                            "message": "Not deleted: Splunk has no role named analyst; it may have been deleted elsewhere."}],
+               "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 1}
+    gone = dict(delete_model())
+    gone["roles"] = [r for r in gone["roles"] if r["name"] != "analyst"]
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=refused, later_models=[gone])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "analyst: Not deleted: Splunk has no role named analyst" in text
+    assert "1 could not be saved and still show as unsaved:" in text
+    assert 'The role "analyst" no longer exists, so its staged deletion was dropped.' in text
+    assert "will be deleted" not in text
+    # A refusal that leaves the role there keeps the deletion staged.
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=dict(refused, results=[dict(refused["results"][0], message="Not deleted: no")]))
+    assert "analyst: Not deleted: no" in page["root_text"] and "will be deleted" in page["root_text"]
+
+
+def test_a_reload_drops_a_deletion_that_is_no_longer_allowed_and_says_why(node, tmp_path):
+    refused = {"results": [{"role": "analyst", "status": "error", "message": "Not deleted: x"}],
+               "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 1}
+    later = delete_model()
+    for role in later["roles"]:
+        if role["name"] == "analyst":
+            role["delete"] = {"allowed": False, "reason": "1 user holds only analyst (carol)."}
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=refused, later_models=[later])
+    assert 'The staged deletion of "analyst" was dropped: 1 user holds only analyst (carol).' in page["root_text"]
+
+
+def test_clone_does_not_stage_an_import_of_a_role_staged_for_deletion(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"click": '.ea-clone[data-role="lead"]'},
+        {"click": ".ea-new-role-stage"}] + SAVE)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    assert body["delete_roles"] == ["analyst"]
+    assert not [c for c in body["changes"] if c.get("item") == "analyst"]
 
 
 # ---------------------------------------------------- effective access panel (item 184)

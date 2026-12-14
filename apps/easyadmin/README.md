@@ -7,7 +7,8 @@ It has four pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
-  you like, on as many tabs as you like, then save them all at once.
+  you like, on as many tabs as you like, then save them all at once. Roles
+  can be created, cloned and deleted in the same way.
 - **User management** shows every user against every role as checkboxes, and a
   table of their other settings (full name, email, time zone, default app),
   with an unlock and a require-a-new-password action for each user. Change
@@ -79,10 +80,12 @@ Open **Easy Admin > Role management**.
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
 | **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
-| **Save N change(s)** | Opens **Review changes**, a list of every pending change on every tab. Nothing is sent until you press **Apply** there, which submits them all in one request. A staged new role counts as one change. See "Reviewing changes before saving". |
+| **Delete...** (beside **Clone...**) | Opens a panel that says who holds the role, which roles import it and which objects name it in their permissions, and stages its deletion. Only a role defined here (not one Splunk ships) has it. When Splunk would be left with a user who has no role, or the deletion could lock you out, it is shown but disabled, with the reason as its hover text: see "Deleting roles". Not shown on a read-only page. |
+| **will be deleted** and its **x** (after a staged role's name) | A role staged for deletion has its name struck through and this text badge. The **x** undoes the staging. Its row and, on the Inheritance tab, its column cannot be ticked. |
+| **Save N change(s)** | Opens **Review changes**, a list of every pending change on every tab. Nothing is sent until you press **Apply** there, which submits them all in one request. A staged new role, and a staged deletion, count as one change each. See "Reviewing changes before saving". |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or one of the hide boxes has hidden something (so at first, on the Indexes tab). See "Exporting a tab to CSV". |
-| **Discard changes** | Drops all pending changes, on every tab, any added columns and every staged new role. |
+| **Discard changes** | Drops all pending changes, on every tab, any added columns, every staged new role and every staged deletion. |
 | **x** on a staged new role's name | Drops that role, every change staged for it and every staged tick that makes another role import it (after a confirmation when there are any). |
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
@@ -118,6 +121,8 @@ in it.
   (or, on User management, your own account) you hold yourself, in the error
   colours; a setting that cannot be saved as typed and is left out; and, on Role
   management, a New role or Clone form that is still open and so is not staged.
+  A deletion reads in the question too: `Create 1 new role(s), apply 4 change(s) to 2
+  role(s) and delete 1 role(s)?`.
 - Below that is one line for every pending change, grouped under the role (or
   user) it belongs to, roles in name order and each role's lines in tab order. A
   line says where (`Indexes / Included`), the item, and old then new: `unticked ->
@@ -363,6 +368,107 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
 - Create and clone use your own session, so Splunk's own checks decide: a user with
   `edit_roles_grantable` can create what its grantable roles allow and no more.
 
+### Deleting roles
+
+**Delete...** beside **Clone...** stages the deletion of a role. Like every other change it
+reaches Splunk only when you **Save** and **Apply**, and it is applied last, after creates and
+edits. Splunk was observed on 10.6.1 to give no way back (see "What Splunk does" below), so the
+page asks first, looks at what the role touches, and refuses what would lock someone out.
+
+- **Which roles.** A role that is defined here: a custom role, or a clone made on this page.
+  A built-in role, one that has a `[role_<name>]` stanza in `etc/system/default/authorize.conf` or
+  in any app's `default/authorize.conf` (`admin`, `power`, `user`, `can_delete`,
+  `splunk-system-role`, the `data_management_*` roles and so on), has no **Delete...** button.
+  Splunk reports `removable: false` for every role, built-in or not, and the stanza's own
+  `removable` flag is readable only with the `admin` role (all observed on 10.6.1), so the app
+  reads the default `authorize.conf` files, read-only, to tell them apart. It sends the page only
+  a yes or no for each role you already see. If it cannot read
+  `etc/system/default/authorize.conf` the page still loads, but every **Delete...** is disabled
+  with `Easy Admin could not read Splunk's default authorize.conf, so it cannot tell built-in
+  roles from your own.` What Splunk does when it is asked to delete a role from a default file was
+  **not tried** (it was not safe to try on a real built-in role), so nothing here says. The page
+  never sends one.
+- **The panel**, titled `Delete role <name>?`, opens where the New role form does and takes
+  focus. It lists, each list cut at 20 names and then `and N more`:
+  - `Users who hold it directly (N):` and their names (they lose the role at Save and keep their
+    other roles), or `No user holds it directly.`
+  - `Roles that import it (N):` and their names (they stop inheriting from it at Save), or
+    `No role imports it.`
+  - `Objects and apps whose permissions name it:`, each as `Search macro "m" in "search" (read,
+    write)` or `App "search" (read)`, or `No object or app you can see names it in its
+    permissions.`, or `Could not check the objects' permissions: <Splunk's reason>.` It reads
+    them from App management's own list with your session once each time the panel opens, so only
+    objects your account can see are listed, and a name only counts when it is the role's exact name
+    in a read or write list, not `*`. A line says that Splunk does not remove the name from
+    their permissions.
+  - When the role has unsaved changes, or unsaved ticks make another role import it, a line says
+    how many staging discards, and after **Stage deletion** the message says how many of each were
+    discarded.
+
+  **Stage deletion** stages it; **Cancel** and **Escape** close the panel and stage nothing, and
+  focus goes back to the role's **Delete...**.
+- **A staged deletion** keeps its row in place, with its name struck through, a `will be deleted`
+  badge and an **x** (`Undo the deletion of <name>`). Its tick boxes and setting fields are disabled,
+  and its column on the Inheritance tab cannot be ticked for another role (hover it for why).
+  **Discard changes** drops it. **Review changes** has a `Delete role` line under the role, with
+  what the panel said (`Held by 3 users directly; imported by 1 role; named in the permissions
+  of 4 objects.`), and an **x** that undoes it.
+- **Renaming** is a clone and a delete in one save: the clone reads its source before the
+  deletion. Whatever imported the old role still has `importRoles` on it (see below), so it
+  is not carried over.
+- **When Delete is refused.** The button stays on the page, dimmed and `aria-disabled` (the arrow
+  keys still reach it); activating it, or hovering it, says why:
+  - `You hold <name> yourself. Deleting it could lock you out.` For a role you hold, or
+    `You hold <name> through <role>. ...` when you hold it through an imported role.
+  - `<N> user(s) hold only <name> (<names>). Splunk deletes a user whose last role is deleted,
+    and creating the role again does not bring them back. Give them another role on User
+    management first.`
+  - `Deleting a role needs the edit_user capability, so the page can check that no user is left
+    without a role.` (your account cannot list users).
+  - `Your account cannot delete roles: it needs the edit_roles or edit_roles_grantable
+    capability.` Only a hand-made request can meet this one: the page shows no **Delete...** to
+    such an account.
+  - `<name> is not one of the roles you may grant.` For an account that holds
+    `edit_roles_grantable` but not `edit_roles`: it may delete only the roles in the
+    `grantable_roles` of a role it holds, directly or through imports. Splunk itself was observed
+    to delete a role outside that list for such an account, so the page is stricter than Splunk.
+- **The server checks again at Save**, with fresh reads, and never trusts the page. A request made
+  by hand that deletes a built-in role, a role you hold, a user's only role, a role without
+  `edit_user`, or (for a limited admin) one outside its grantable roles gets `<name>: Not
+  deleted: <reason>`, Splunk is not asked, and the role and its users are unchanged. A role
+  that is deleted elsewhere in the meantime reads `Not deleted: Splunk has no role named
+  <name>; it may have been deleted elsewhere.` When two roles are deleted together and that would
+  leave a user with none, the second is refused. There is no transaction in Splunk, so a user given
+  that last role between the check and the delete cannot be protected.
+- **When Splunk answers an error to the delete.** Splunk was observed to answer HTTP 400
+  (`got request for grantable roles of non-existing role=<name>`) to a user who deleted their
+  own last role, and the role *was* deleted (and, as below, the user with it). So after any error
+  the page's server reads the role again: if it is gone, it counts as deleted, and Splunk's message
+  goes to the log; if it is still there, the role stays staged and the result lists Splunk's reason.
+- **On the next load**, a staged deletion of a role that no longer exists, or that can no longer
+  be deleted (one of the refusals above now applies), is dropped with a line that says why.
+
+#### What Splunk does (observed on 10.6.1)
+
+- A role deleted with users, importers, a `grantable_roles` entry and a macro's permissions that
+  name it answers 200. Afterwards the role is 404 (a second delete answers 404 `Could not
+  delete role that does not exist: <name>`).
+- **A user who held it and another role** keeps the other role. Creating the role again does not
+  give it back.
+- **A user whose only role is deleted is deleted too**: their account is 404, and signing in fails
+  (HTTP 401). Creating the role again does not bring the account back. This is why the page
+  refuses a role that is a user's only role.
+- **A role that imports it** stops importing it: its `imported_roles` no longer lists it, though its
+  `authorize.conf` stanza still has `importRoles = <name>`. After the role was created again the
+  importing role's `imported_roles` stayed empty (read straight away; not checked after a restart).
+- **`grantable_roles` of other roles, and the read and write permissions of objects, keep
+  the name.** Nothing is edited for you: Easy Admin deletes the role and nothing else. On App
+  management, the **Edit permissions** panel of an object that still names a deleted role lists it
+  as an ordinary row at the end of the role list, with its **Read** and **Write** boxes ticked and
+  nothing to say that the role no longer exists.
+- Tried on 10.6.1 only, not on 9.3 or on Splunk Cloud (where `sc_admin` holds
+  `edit_roles_grantable` and so is limited to its grantable roles).
+
 ## How a save is applied
 
 - **Checkbox changes are deltas.** Each role is re-read immediately before it
@@ -383,6 +489,9 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   `x: Not created: <Splunk's reason>`; the other roles are still attempted. A refused
   create leaves no role behind. A role that was created but not fully saved is listed as
   `Created, but not everything was saved: ...`.
+- **Deletions come last**, one request each, after the creates and edits, and every check of
+  "Deleting roles" is made again first. A refusal does not stop the others. A role deleted
+  here can be cloned in the same save (the clone reads it first).
 - **One write per role**, however many tabs the changes were on.
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
   Providers tab) takes at most 1000 values. The page refuses a larger save at
@@ -1395,7 +1504,7 @@ Each row is one change:
 | **Time** | When the change was logged, to the second. |
 | **User** | Who made it. |
 | **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** is logged the same way by Role management and User management, so its page reads **Role or User management**. |
-| **Action** | What was done: Edit role, Create role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
+| **Action** | What was done: Edit role, Create role, Delete role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
 | **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
 | **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |
 | **Details** | What was written, as the log records it: the attributes of a role edit, the names (never the values) of the settings changed, the permissions set, or Splunk's reason for a refusal. Cut at 300 characters, with `...`. |
@@ -1453,6 +1562,14 @@ capabilities:
 
 - Saving needs `edit_roles` or `edit_roles_grantable` (what `sc_admin` holds on
   Splunk Cloud). Without either, the page is read-only.
+- Deleting a role is made with your own session as well, so Splunk's `edit_roles` check
+  applies. The page is stricter than Splunk in three places, each checked again by the
+  server: it needs `edit_user` (to know that no user is left without a role), it never deletes
+  a role you hold, and an account with only `edit_roles_grantable` may delete only its
+  grantable roles. To tell a built-in role from your own, the handler reads
+  `etc/system/default/authorize.conf` and each app's `default/authorize.conf`, read-only, with
+  the same size and link checks as Configuration precedence; no setting from them leaves the
+  server, only which of the roles you already list is built-in.
 - With `edit_roles_grantable`, Splunk limits which roles and values the user
   may grant, exactly as it does in Settings. Refusals are reported per role.
 - Saving on User management needs `edit_user`. Without it the page is
@@ -1522,7 +1639,10 @@ endpoint accepts: 0 for the five limits, -9007199254740991 for the two time
 fields, 9007199254740991 for all) and, per role and attribute, `value` and `imported`.
 
 `GET` also returns `clone_copies`, the attributes a clone copies from its source besides the
-fields the tabs show.
+fields the tabs show. Each entry of `roles` has `delete`: `null` for a role with no Delete (a
+built-in role, or a page that cannot edit), else `{"allowed": true, "reason": null}` or
+`{"allowed": false, "reason": "..."}`; and its `users` also has `sole`, how many users hold only this
+role, and `sole_names`, the first 50 of them.
 
 `POST` takes a JSON body (or a form field `changes` holding the same list):
 
@@ -1546,7 +1666,17 @@ another new role of the same request. The result of a role that was created has 
 `created`; one created but not fully saved has `status` `error` and `"created": true`. A name
 must be lower-case letters, digits, `_`, `-` and `.`, starting with a letter or digit, at most
 100 characters, each named once; at most 100 new roles per request. A malformed `new_roles`, or
-a hidden attribute in `changes`, is refused with HTTP 400 and nothing is written. At most 5000 changes per request, at most
+a hidden attribute in `changes`, is refused with HTTP 400 and nothing is written.
+
+To delete roles, add `delete_roles`, a list of role names (a JSON body, or a form field holding
+the list); `changes` may then be empty or absent. A result has `status` `deleted` or `error`
+(`Not deleted: <reason>`), and the response has a `deleted` count besides the others. A
+`delete_roles` that is not a list, holds more than 100 names, a name that is not a non-empty string
+without surrounding spaces, `.` or `..`, or a control character, names a role twice, names a role
+that is also in `new_roles`, named by a change, or granted as an import by a change of the same request,
+is refused with HTTP 400 and nothing is written, the creates and edits sent with it included. A
+refusal of one role (built-in, held by you, a user's only role, no `edit_user`, outside your
+grantable roles) is an `error` result for that role and Splunk is not asked. At most 5000 changes per request, at most
 1000 values in one list setting, at most 4096 characters in one value and a
 whole number within its `minimum` and `maximum` (HTTP 400 otherwise) and at most 16 MB of
 request body; a larger body is refused with HTTP 413 before it is read, and
@@ -1762,7 +1892,13 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   transparent-mode provider, as the editor does.
 - The index list is what the search head knows. In a distributed deployment
   whose indexes are defined only on indexers, add columns by name.
-- Roles cannot be deleted here; use **Settings > Roles**.
+- Built-in roles (any role in a default `authorize.conf`) cannot be deleted here; use
+  **Settings > Roles**. Deleting a local role was tried on Splunk 10.6.1 only, not on 9.3 or
+  Splunk Cloud, where `sc_admin` holds `edit_roles_grantable` and so is limited to its
+  grantable roles.
+- Deleting a role leaves its name behind in the `grantable_roles` of other roles, the
+  `importRoles` line of the roles that imported it and the read and write permissions of
+  objects and apps (see "What Splunk does"): Easy Admin deletes the role and nothing else.
 - Users cannot be created or deleted on User management, and passwords cannot
   be set; use **Settings > Users**. Locking an account is not offered (Splunk
   ignores it), and whether a new password has been required cannot be shown

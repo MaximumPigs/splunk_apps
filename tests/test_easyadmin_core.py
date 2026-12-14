@@ -15,13 +15,15 @@ class FakeGateway(object):
     """An in-memory stand-in for easyadmin_rest.SplunkdGateway."""
 
     def __init__(self, roles=None, indexes=None, capabilities=(),
-                 user_capabilities=("edit_roles",), user_roles=("admin",), refuse=()):
+                 user_capabilities=("edit_roles",), user_roles=("admin",), refuse=(),
+                 default_roles=()):
         self.roles = {name: dict(content) for name, content in (roles or {}).items()}
         self.indexes = list(indexes or [])
         self.capabilities = list(capabilities)
         self.context = {"capabilities": list(user_capabilities), "roles": list(user_roles)}
         self.refuse = set(refuse)  # role names splunkd will not let us write
         self.writes = []
+        self.default_roles = set(default_roles)  # roles a default authorize.conf defines
 
     def list_roles(self):
         return [{"name": name, "content": content} for name, content in self.roles.items()]
@@ -40,6 +42,9 @@ class FakeGateway(object):
         if name not in self.roles:
             raise core.GatewayError("Role %s was not found." % name, status=404)
         return self.roles[name]
+
+    def default_role_names(self):
+        return set(self.default_roles)
 
     def update_role(self, name, fields):
         if name in self.refuse:

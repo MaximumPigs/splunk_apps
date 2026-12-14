@@ -189,6 +189,12 @@ MAX_ROLE_NAME = 100
 # New roles in one save. Creating a role is cheap, and a clone per team can pass 20.
 MAX_NEW_ROLES = 100
 
+# Roles deleted in one save. Each is one DELETE plus the checks before it, so the cap bounds the work.
+MAX_DELETE_ROLES = 100
+
+# How many names of users who hold only a role go into a refusal's text.
+MAX_REFUSAL_NAMES = 5
+
 # The attributes a clone takes from its source that the page does not show. An allow-list, not
 # "every key splunkd returns": that would include the derived imported_* and *.implicit_deny_list
 # values. The browser never sends these; the server reads them from the source at save time with
@@ -464,28 +470,151 @@ def role_holders(user_entries, role_names):
 
     Only roles a user lists themselves count, not roles reached through imported_roles. Every
     name in ``role_names`` is in the result, 0 included; roles that are not in it are ignored.
+    ``sole`` counts the users whose only role is this one, and ``sole_names`` is the first of
+    them: Splunk deletes a user whose last role is deleted (observed on 10.6.1), so a deletion
+    is refused for them.
     """
     wanted = set(role_names)
     holders = dict((name, set()) for name in wanted)
+    sole = dict((name, set()) for name in wanted)
     for entry in user_entries or []:
         name = entry.get("name")
         if not name:
             continue
-        for role in set(as_list((entry.get("content") or {}).get("roles"))):
+        roles = set(as_list((entry.get("content") or {}).get("roles")))
+        for role in roles:
             if role in holders:
                 holders[role].add(name)
+                if len(roles) == 1:
+                    sole[role].add(name)
     result = {}
     for role, names in holders.items():
-        ordered = sorted(names, key=lambda item: (item.lower(), item))
-        result[role] = {"count": len(ordered), "names": ordered[:MAX_HOLDER_NAMES]}
+        ordered = _sorted_names(names)
+        only = _sorted_names(sole[role])
+        result[role] = {"count": len(ordered), "names": ordered[:MAX_HOLDER_NAMES],
+                        "sole": len(only), "sole_names": only[:MAX_HOLDER_NAMES]}
     return result
 
 
+def _sorted_names(names):
+    return sorted(names, key=lambda item: (item.lower(), item))
+
+
+def default_role_names(texts):
+    """The names of the roles that a default ``authorize.conf`` defines.
+
+    ``texts`` is the text of each default authorize.conf (a list, or a dict whose values are the
+    texts). A ``[role_<name>]`` stanza makes ``<name>`` a built-in role: splunkd reports the
+    same ``removable: false`` for every role, so the files are the only way to tell a built-in
+    role from a local one (observed on 10.6.1).
+    """
+    # Imported here: easyadmin_conf_core imports this module at load.
+    import easyadmin_conf_core as conf_core
+
+    names = set()
+    for text in (texts.values() if isinstance(texts, dict) else texts):
+        for stanza, _attrs in conf_core.parse_conf(text):
+            if stanza.startswith("role_") and len(stanza) > len("role_"):
+                names.add(stanza[len("role_"):])
+    return names
+
+
+class Refusal(object):
+    """Why a role may not be deleted here: a ``kind``, the ``text`` the page shows, and a ``log``
+    form that holds no user name."""
+
+    def __init__(self, kind, text, log=None):
+        self.kind = kind
+        self.text = text
+        self.log = log or text
+
+
+def _own_roles(context, imports):
+    """{role the caller holds or reaches through imports: the role they hold that reaches it}."""
+    held = sorted(set(as_list((context or {}).get("roles"))))
+    reached = {}
+    for role in held:
+        reached.setdefault(role, role)
+    for role in held:
+        # _inherited_roles gives only the roles behind the direct imports, so those are added
+        # here. The walk stops at a role it has seen, so an import cycle cannot loop.
+        stack = list(imports.get(role, []))
+        while stack:
+            current = stack.pop()
+            if current in reached:
+                continue
+            reached[current] = role
+            stack.extend(imports.get(current, []))
+    return reached
+
+
+def delete_refusal(name, role_contents, context, holders, defaults):
+    """Whether ``name`` may be deleted here: None when it may, else a ``Refusal``.
+
+    One function for the page's model and the save's re-check, so they cannot differ.
+    ``role_contents`` is {role: content} of every role, ``context`` the caller's current-context,
+    ``holders`` is ``role_holders`` output or None when the users could not be listed, and
+    ``defaults`` the set of built-in role names or None when the default files could not be read
+    (fail closed: a built-in role must never look deletable).
+    """
+    if defaults is None:
+        return Refusal("defaults", "Easy Admin could not read Splunk's default authorize.conf, so it "
+                                   "cannot tell built-in roles from your own.")
+    if name in defaults:
+        return Refusal("builtin", "%s is a built-in role, which cannot be deleted here." % name)
+    capabilities = as_list((context or {}).get("capabilities"))
+    if not any(cap in EDIT_CAPABILITIES for cap in capabilities):
+        return Refusal("noedit", "Your account cannot delete roles: it needs the edit_roles or "
+                                 "edit_roles_grantable capability.")
+    imports = dict((role, as_list(content.get("imported_roles")))
+                   for role, content in role_contents.items())
+    own = _own_roles(context, imports)
+    if name in own:
+        if own[name] == name:
+            return Refusal("self", "You hold %s yourself. Deleting it could lock you out." % name)
+        return Refusal("self", "You hold %s through %s. Deleting it could lock you out."
+                       % (name, own[name]))
+    if holders is None:
+        return Refusal("users", "Deleting a role needs the edit_user capability, so the page can "
+                                "check that no user is left without a role.")
+    sole = (holders.get(name) or {}).get("sole", 0)
+    if sole:
+        names = (holders.get(name) or {}).get("sole_names", [])[:MAX_REFUSAL_NAMES]
+        listed = ", ".join(names) + (", and %d more" % (sole - len(names)) if sole > len(names) else "")
+        who = "1 user holds" if sole == 1 else "%d users hold" % sole
+        return Refusal(
+            "sole", "%s only %s (%s). Splunk deletes a user whose last role is deleted, and "
+                    "creating the role again does not bring them back. Give them another role on "
+                    "User management first." % (who, name, listed),
+            log="%d user(s) hold only this role" % sole)
+    if "edit_roles" not in capabilities:
+        # edit_roles_grantable alone: limited to grantable_roles. splunkd was observed to delete
+        # a role outside that list, so the app is stricter than splunkd here.
+        grantable = set()
+        for role in own:
+            grantable.update(as_list(role_contents.get(role, {}).get("grantable_roles")))
+        if name not in grantable:
+            return Refusal("grantable", "%s is not one of the roles you may grant." % name)
+    return None
+
+
+def _delete_state(name, role_contents, context, holders, defaults):
+    """A role's ``delete`` field: None (no Delete button) or {"allowed", "reason"}."""
+    refusal = delete_refusal(name, role_contents, context, holders, defaults)
+    if refusal is None:
+        return {"allowed": True, "reason": None}
+    if refusal.kind == "builtin":
+        return None
+    return {"allowed": False, "reason": refusal.text}
+
+
 def build_model(role_entries, index_entries, capability_names, context,
-                holders=None, holders_note=None):
+                holders=None, holders_note=None, defaults=None):
     """Shape roles, indexes and capabilities into the payload the page renders.
 
     ``holders`` is ``role_holders`` output, or None when the caller's account cannot list users.
+    ``defaults`` is the set of built-in role names, or None when the default files could not be
+    read (every role then carries the fail-closed reason).
     """
     roles = []
     for entry in role_entries:
@@ -514,15 +643,20 @@ def build_model(role_entries, index_entries, capability_names, context,
     tabs.extend(_settings_tab(tab, roles) for tab in SETTINGS_TABS)
 
     context = context or {}
+    can_edit = any(cap in EDIT_CAPABILITIES for cap in as_list(context.get("capabilities")))
+    contents = dict((role["name"], role["content"]) for role in roles)
     return {
-        "can_edit": any(cap in EDIT_CAPABILITIES for cap in as_list(context.get("capabilities"))),
+        "can_edit": can_edit,
         # From here, so the page's wording about what a clone copies cannot drift from the server.
         "clone_copies": list(CLONE_COPIES),
         "user_roles": as_list(context.get("roles")),
         "roles": [{"name": role["name"],
                    "imported_roles": as_list(role["content"].get("imported_roles")),
                    # None = not shown (the caller cannot list users, or splunkd refused).
-                   "users": None if holders is None else holders.get(role["name"])}
+                   "users": None if holders is None else holders.get(role["name"]),
+                   # None = no Delete button (built-in, or a page that cannot edit).
+                   "delete": _delete_state(role["name"], contents, context, holders, defaults)
+                   if can_edit else None}
                   for role in roles],
         "users_shown": holders is not None,
         "users_note": holders_note,
@@ -549,8 +683,15 @@ def read_model(gateway):
         else:
             holders = role_holders(users, [entry["name"] for entry in role_entries
                                            if entry.get("name")])
+    defaults = None
+    if any(cap in EDIT_CAPABILITIES for cap in as_list((context or {}).get("capabilities"))):
+        try:
+            defaults = gateway.default_role_names()
+        except Exception as error:  # pylint: disable=broad-except
+            # Fail closed: without the list no role may look deletable. The page still loads.
+            logger.warning("Role management: default authorize.conf not read: %s", error)
     return build_model(role_entries, index_entries, capability_names, context,
-                       holders=holders, holders_note=note)
+                       holders=holders, holders_note=note, defaults=defaults)
 
 
 # ------------------------------------------------------------------ changes
@@ -744,6 +885,47 @@ def parse_changes(raw, new_names=(), allow_empty=False):
                        if entry["matrix"] or entry["settings"])
 
 
+def parse_delete_roles(raw, new_names=(), plan=None):
+    """Validate the roles to delete: a list of role names, or None for none. Returns the list.
+
+    Raises EasyAdminError (400) on anything malformed, so a bad payload writes nothing: that
+    includes the creates and edits sent with it. A role may not also be created, changed or
+    imported by a change of the same save (the deletion would make that change meaningless);
+    ``clone_of`` naming a deleted role is allowed, which is how a role is renamed.
+    """
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise EasyAdminError("'delete_roles' must be a list.")
+    if len(raw) > MAX_DELETE_ROLES:
+        raise EasyAdminError("Too many roles to delete in one save (%d, at most %d)."
+                             % (len(raw), MAX_DELETE_ROLES))
+    plan = plan or {}
+    imported = set()
+    for entry in plan.values():
+        imported.update(entry["matrix"].get("imported_roles", {}).get("grant", []))
+    names = []
+    for position, name in enumerate(raw, 1):
+        what = "Role to delete %d" % position
+        if not isinstance(name, str) or not name or name != name.strip():
+            raise EasyAdminError("%s: the name must be a non-empty string without surrounding "
+                                 "spaces." % what)
+        if len(name) > MAX_VALUE_LENGTH:
+            raise EasyAdminError("%s: the name is longer than %d characters."
+                                 % (what, MAX_VALUE_LENGTH))
+        _check_role_in_path(name, what)
+        if name in names:
+            raise EasyAdminError("%s: %s is named twice." % (what, name))
+        if name in new_names:
+            raise EasyAdminError("%s: %s is also a new role of this save." % (what, name))
+        if name in plan:
+            raise EasyAdminError("%s: %s is also changed in this save." % (what, name))
+        if name in imported:
+            raise EasyAdminError("%s: a change of this save makes a role import %s." % (what, name))
+        names.append(name)
+    return names
+
+
 def apply_delta(current, grant, revoke):
     """Return ``current`` with ``revoke`` removed and ``grant`` appended.
 
@@ -916,7 +1098,87 @@ def _finish_new_role(gateway, name, info, plan, failed_new):
     return {"role": name, "status": "created", "message": ""}
 
 
-def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None):
+def _fresh_holders(gateway, context, role_names):
+    """``role_holders`` from a fresh user list, or None when the caller may not list users or
+    splunkd refused the list (the deletion is then refused: a user could be left with no role)."""
+    if LIST_USERS_CAPABILITY not in as_list((context or {}).get("capabilities")):
+        return None
+    try:
+        return role_holders(gateway.list_users(), role_names)
+    except GatewayError as error:
+        logger.warning("Delete role: users not listed: %s", error)
+        return None
+
+
+def _delete_roles(gateway, names, user, results):
+    """Step 4: delete each role, after every check is made again with fresh reads.
+
+    The page's own flags are only for display: a hand-made request gets the same refusals.
+    A refused role is never sent to splunkd. splunkd was observed to answer an error to a DELETE
+    that still deleted the role (the caller's own last role), so after an error the role is read
+    again and a 404 counts as deleted.
+    """
+    if not names:
+        return
+    try:
+        contents = dict((entry["name"], entry["content"]) for entry in gateway.list_roles()
+                        if entry.get("name"))
+        context = gateway.current_context() or {}
+    except GatewayError as error:
+        for name in names:
+            logger.warning("user=%s role=%s delete refused: status=%s %s",
+                           user, name, error.status, error)
+            results.append({"role": name, "status": "error", "message": "Not deleted: %s" % error})
+        return
+    try:
+        defaults = gateway.default_role_names()
+    except Exception as error:  # pylint: disable=broad-except
+        logger.warning("Delete role: default authorize.conf not read: %s", error)
+        defaults = None
+    holders = _fresh_holders(gateway, context, list(contents))
+    deleted_any = False
+    for name in names:
+        if deleted_any:
+            # An earlier deletion of this save may have left a user holding only this role.
+            holders = _fresh_holders(gateway, context, list(contents))
+            deleted_any = False
+        if name not in contents:
+            message = "Splunk has no role named %s; it may have been deleted elsewhere." % name
+            logger.warning("user=%s role=%s delete refused: no such role", user, name)
+            results.append({"role": name, "status": "error", "message": "Not deleted: " + message})
+            continue
+        refusal = delete_refusal(name, contents, context, holders, defaults)
+        if refusal is not None:
+            logger.warning("user=%s role=%s delete refused: %s", user, name, refusal.log)
+            results.append({"role": name, "status": "error",
+                            "message": "Not deleted: %s" % refusal.text})
+            continue
+        said = ""
+        try:
+            gateway.delete_role(name)
+        except GatewayError as error:
+            try:
+                gateway.get_role(name)
+            except GatewayError as again:
+                if again.status != 404:
+                    logger.warning("user=%s role=%s delete refused: status=%s %s",
+                                   user, name, error.status, error)
+                    results.append({"role": name, "status": "error",
+                                    "message": "Not deleted: %s" % error})
+                    continue
+                said = " (splunkd said: %s, but the role is gone)" % error
+            else:
+                logger.warning("user=%s role=%s delete refused: status=%s %s",
+                               user, name, error.status, error)
+                results.append({"role": name, "status": "error",
+                                "message": "Not deleted: %s" % error})
+                continue
+        logger.info("user=%s role=%s deleted%s", user, name, said)
+        results.append({"role": name, "status": "deleted", "message": ""})
+        deleted_any = True
+
+
+def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw_delete_roles=None):
     """Apply a validated save: create the new roles, then change roles, one write per role.
 
     Order: every new role is created (one POST each); each is then finished (matrix lists made
@@ -931,11 +1193,16 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None):
     splunkd has no transaction across roles, so this is not atomic. Every role is attempted and
     reported individually; one refusal does not stop the rest. A role that could not be created
     gets none of its staged changes (the name may belong to a role the caller cannot see), and an
-    existing role that would import it is not written either.
+    existing role that would import it is not written either. Deletions come last, so a clone
+    of a role deleted in the same save has read it first (how a role is renamed).
     """
     new_roles = parse_new_roles(raw_new_roles)
     new_names = set(entry["name"] for entry in new_roles)
-    plan = parse_changes(raw_changes, new_names, allow_empty=bool(new_roles))
+    # Every part is validated before anything is written, so a bad one writes nothing. A save of
+    # deletions alone carries no changes, so an empty change list is allowed for it too.
+    plan = parse_changes(raw_changes, new_names,
+                         allow_empty=bool(new_roles or raw_delete_roles))
+    delete_names = parse_delete_roles(raw_delete_roles, new_names, plan)
     results = []
 
     created, failed_new = _create_new_roles(gateway, new_roles, plan, new_names, user, results)
@@ -978,10 +1245,13 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None):
         logger.info("user=%s role=%s updated %s", user, role, json.dumps(update, sort_keys=True))
         results.append({"role": role, "status": "updated", "message": ""})
 
+    _delete_roles(gateway, delete_names, user, results)
+
     return {
         "results": results,
         "created": sum(1 for r in results if r["status"] == "created"),
         "updated": sum(1 for r in results if r["status"] == "updated"),
+        "deleted": sum(1 for r in results if r["status"] == "deleted"),
         "unchanged": sum(1 for r in results if r["status"] == "unchanged"),
         "failed": sum(1 for r in results if r["status"] == "error"),
     }
@@ -1040,12 +1310,13 @@ def query_dict(pairs):
 
 
 def extract_request(body):
-    """Pull ``(new_roles, changes)`` out of a POST body.
+    """Pull ``(new_roles, changes, delete_roles)`` out of a POST body.
 
     The page sends JSON (``{"new_roles": [...], "changes": [...]}``). A form-encoded body with
     ``new_roles`` and ``changes`` fields holding those JSON lists is accepted too, because that
-    is what generic REST clients (and this repo's live tests) send. ``new_roles`` is None when
-    absent; ``changes`` is [] when absent but roles are being created, else None (refused later).
+    is what generic REST clients (and this repo's live tests) send. ``new_roles`` and
+    ``delete_roles`` are None when absent; ``changes`` is [] when absent but roles are being
+    created or deleted, else None (refused later).
     """
     if isinstance(body, bytes):
         body = body.decode("utf-8", "replace")
@@ -1059,17 +1330,20 @@ def extract_request(body):
                 raise EasyAdminError("Request body is not valid JSON.")
             new_roles = document.get("new_roles")
             changes = document.get("changes")
+            delete_roles = document.get("delete_roles")
         else:
             fields = parse_qs(text, keep_blank_values=True)
-            if "changes" not in fields and "new_roles" not in fields:
+            if not any(name in fields for name in ("changes", "new_roles", "delete_roles")):
                 raise EasyAdminError("Request has no 'changes' field.")
             new_roles = json.loads(fields["new_roles"][0]) if "new_roles" in fields else None
             changes = json.loads(fields["changes"][0]) if "changes" in fields else None
+            delete_roles = (json.loads(fields["delete_roles"][0]) if "delete_roles" in fields
+                            else None)
     except ValueError:
         raise EasyAdminError("Request body is not valid JSON.")
-    if changes is None and new_roles:
+    if changes is None and (new_roles or delete_roles):
         changes = []
-    return new_roles, changes
+    return new_roles, changes, delete_roles
 
 
 def extract_changes(body):
@@ -1148,8 +1422,9 @@ def handle_request(method, body, gateway, user="unknown"):
             return 200, read_model(gateway)
         if method == "POST":
             check_request_size(body, user=user)
-            new_roles, changes = extract_request(body)
-            return 200, submit_changes(gateway, changes, user=user, raw_new_roles=new_roles)
+            new_roles, changes, delete_roles = extract_request(body)
+            return 200, submit_changes(gateway, changes, user=user, raw_new_roles=new_roles,
+                                       raw_delete_roles=delete_roles)
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:
         return error.status, error_payload(str(error))

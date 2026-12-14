@@ -39,6 +39,11 @@ require([
     var ROLE_NAME_MAX = 100;
     var MAX_NEW_ROLES = 100;
 
+    // The Delete panel looks for objects whose permissions name the role with App management's own
+    // endpoint, as the signed-in user. Each list in the panel is cut at this many names.
+    var APPS_ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/apps');
+    var DELETE_LIST_CUT = 20;
+
     // ---------------------------------------------------------------- shared helpers
     //
     // The helpers both management pages use (theme, CSV, select-all boxes, ...) live in
@@ -99,6 +104,8 @@ require([
         explicit: newMap(),  // role+field+item -> true for entries listed on the role
         newRoles: newMap(),  // name -> {name, cloneOf, initial}: roles staged with New role or Clone
         form: null,          // the open New role / Clone form: {cloneOf, name, touched}
+        deleteRoles: newMap(),   // name -> {users, importers, objects}: roles staged for deletion (the counts are what the panel said)
+        deleteForm: null,    // the open Delete panel: {name, loading, error, refs, token}
         exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
         busy: false,
         review: false,       // the Review changes panel is open (Save opens it, Apply sends)
@@ -106,9 +113,11 @@ require([
         message: null        // {kind: 'error' | 'success' | 'info', lines: [..]}
     };
 
-    // A staged new role is one change of its own, besides the ticks and values staged for it.
+    // A staged new role, and a staged deletion, is one change of its own, besides the ticks and values
+    // staged for it.
     function pendingCount() {
-        return size(state.matrixPending) + size(state.settingsPending) + size(state.newRoles);
+        return size(state.matrixPending) + size(state.settingsPending) + size(state.newRoles) +
+            size(state.deleteRoles);
     }
 
     function listsColumn(tab, name) {
@@ -243,6 +252,32 @@ require([
             if (lines.length) {
                 state.message = { kind: 'info', lines: lines.concat(state.message ? state.message.lines : []) };
             }
+            // A staged deletion of a role that is gone, or that can no longer be deleted (a refusal now
+            // applies: it was given a user's last role, say), is dropped, and the person is told why.
+            var byName = newMap();
+            $.each(data.roles, function (i, role) { byName[role.name] = role; });
+            var gone = [];
+            for (name in state.deleteRoles) {
+                var target = byName[name];
+                if (!target) {
+                    delete state.deleteRoles[name];
+                    gone.push('The role "' + name + '" no longer exists, so its staged deletion was dropped.');
+                } else if (!target.delete || !target.delete.allowed) {
+                    delete state.deleteRoles[name];
+                    gone.push('The staged deletion of "' + name + '" was dropped: ' +
+                        (target.delete ? target.delete.reason : name + ' cannot be deleted here.'));
+                }
+            }
+            if (state.deleteForm && !(byName[state.deleteForm.name] && byName[state.deleteForm.name].delete &&
+                    byName[state.deleteForm.name].delete.allowed)) {
+                state.deleteForm = null;
+            }
+            if (gone.length) {
+                // After what is there: a save's own result comes first and keeps its kind.
+                state.message = state.message ?
+                    { kind: state.message.kind, lines: state.message.lines.concat(gone) } :
+                    { kind: 'info', lines: gone };
+            }
             // A pending change the server state now already satisfies is no
             // longer a change (someone else made it, or the save applied it).
             for (name in state.matrixPending) {
@@ -322,6 +357,10 @@ require([
         return list;
     }
 
+    function collectDeleteRoles() {
+        return Object.keys(state.deleteRoles);
+    }
+
     // The note the review adds when a value was held back (too long, or not a whole number
     // in range): what is not in this save, so nobody finds out afterwards that it was left out.
     function refusedNote() {
@@ -350,12 +389,14 @@ require([
     function save() {
         var changes = collectChanges();
         var newRoles = collectNewRoles();
-        if (!changes.length && !newRoles.length) { return; }
+        var deletes = collectDeleteRoles();
+        if (!changes.length && !newRoles.length && !deletes.length) { return; }
 
         // The body is built once and the measured string is the one sent, so the size the page
         // checks is the size the server counts.
         var payload = { changes: changes };
         if (newRoles.length) { payload.new_roles = newRoles; }
+        if (deletes.length) { payload.delete_roles = deletes; }
         var bytes = common.requestBytes(JSON.stringify(payload));
         var limit = common.requestLimit();
         if (bytes > limit) {
@@ -376,7 +417,7 @@ require([
 
     // The sentence the review opens with. Role edits take effect immediately for every user holding
     // the role, so the size of the submit is explicit before it happens.
-    function reviewSummary(changes, newRoles) {
+    function reviewSummary(changes, newRoles, deletes) {
         var roles = newMap();
         var existing = 0;
         $.each(changes, function (i, change) {
@@ -384,11 +425,14 @@ require([
             roles[change.role] = true;
             existing += 1;
         });
-        var text = newRoles.length ? 'Create ' + newRoles.length + ' new role(s)' : '';
+        var parts = [];
+        if (newRoles.length) { parts.push('Create ' + newRoles.length + ' new role(s)'); }
         if (existing) {
-            text += (text ? ' and apply ' : 'Apply ') + existing + ' change(s) to ' + size(roles) + ' role(s)';
+            parts.push((parts.length ? 'apply ' : 'Apply ') + existing + ' change(s) to ' + size(roles) + ' role(s)');
         }
-        return text + '?';
+        if (deletes.length) { parts.push((parts.length ? 'delete ' : 'Delete ') + deletes.length + ' role(s)'); }
+        var last = parts.pop();
+        return (parts.length ? parts.join(', ') + ' and ' : '') + last + '?';
     }
 
     // What else the person should know before Apply, each as its own note. Editing a role you hold
@@ -464,19 +508,41 @@ require([
                 note: fresh.cloneOf ? 'Its settings start as ' + fresh.cloneOf + '\'s own, as the settings tabs show.' : '',
                 hidden: roleHidden(roleName) });
         });
+        $.each(state.deleteRoles, function (roleName, counts) {
+            // After every other line of the role (there are none: staging drops them), as the last word.
+            lines.push({ owner: roleName, kind: 'delete', key: roleName, tabIndex: 1000, fieldIndex: 0,
+                change: 'Delete role', note: deleteCountsText(counts), hidden: roleHidden(roleName) });
+        });
         return lines;
+    }
+
+    // What the panel said was affected, as one sentence for the review: "Held by 3 users directly;
+    // imported by 1 role; named in the permissions of 4 objects." Parts that were not known are left out.
+    function deleteCountsText(counts) {
+        var parts = [];
+        if (counts.users) { parts.push('Held by ' + plural(counts.users, 'user') + ' directly'); }
+        if (counts.importers) { parts.push('imported by ' + plural(counts.importers, 'role')); }
+        if (counts.objects) { parts.push('named in the permissions of ' + plural(counts.objects, 'object')); }
+        if (!parts.length) { return ''; }
+        var text = parts.join('; ');
+        return text.charAt(0).toUpperCase() + text.slice(1) + '.';
+    }
+
+    function plural(count, one, many) {
+        return count + ' ' + (count === 1 ? one : (many || one + 's'));
     }
 
     function drawReview(focusIndex) {
         var changes = state.data ? collectChanges() : [];
         var newRoles = state.data ? collectNewRoles() : [];
-        if (!state.review || !changes.length && !newRoles.length) {
+        var deletes = state.data ? collectDeleteRoles() : [];
+        if (!state.review || !changes.length && !newRoles.length && !deletes.length) {
             state.review = false;
             common.reviewPanel($root, null);
             return;
         }
         common.reviewPanel($root, {
-            summary: reviewSummary(changes, newRoles),
+            summary: reviewSummary(changes, newRoles, deletes),
             notes: reviewNotes(changes),
             lines: reviewLines(),
             applyLabel: 'Apply ' + pendingCount() + ' change(s)',
@@ -511,6 +577,8 @@ require([
             delete state.matrixPending[line.key];
         } else if (line.kind === 'setting') {
             delete state.settingsPending[line.key];
+        } else if (line.kind === 'delete') {
+            delete state.deleteRoles[line.key];
         } else if (dropNewRoleConfirmed(line.owner) < 0) {
             return;   // the person kept it
         }
@@ -538,9 +606,11 @@ require([
     function applySave() {
         var changes = collectChanges();
         var newRoles = collectNewRoles();
-        if (!changes.length && !newRoles.length) { return; }
+        var deletes = collectDeleteRoles();
+        if (!changes.length && !newRoles.length && !deletes.length) { return; }
         var payload = { changes: changes };
         if (newRoles.length) { payload.new_roles = newRoles; }
+        if (deletes.length) { payload.delete_roles = deletes; }
         var body = JSON.stringify(payload);
 
         state.focusAfterApply = true;
@@ -571,6 +641,8 @@ require([
                         (result.status === 'created' || (result.status === 'error' && result.created))) {
                     delete state.newRoles[result.role];
                 }
+                // Gone from Splunk: no longer staged. A refusal keeps it staged, with the reason above.
+                if (result.status === 'deleted') { delete state.deleteRoles[result.role]; }
             });
             // Keep the edits for roles that failed, so they can be retried or
             // corrected; everything else has been applied. A role that was made but not fully
@@ -584,12 +656,16 @@ require([
                 }
             });
             var made = body.created || 0;
+            var removed = body.deleted || 0;
             var said = [];
             if (made) { said.push('Created ' + made + ' role(s)'); }
-            if (body.updated || !made) { said.push((made ? 'updated ' : 'Updated ') + (body.updated || 0) + ' role(s)'); }
+            if (body.updated || (!made && !removed && !deletes.length)) {
+                said.push((made ? 'updated ' : 'Updated ') + (body.updated || 0) + ' role(s)');
+            }
+            if (removed) { said.push((said.length ? 'deleted ' : 'Deleted ') + removed + ' role(s)'); }
             if (body.failed) {
-                lines.unshift(said.join('; ') + '; ' + body.failed + ' could not be ' +
-                    (newRoles.length ? 'saved' : 'updated') + ' and still show as unsaved:');
+                lines.unshift((said.length ? said.join('; ') + '; ' : '') + body.failed + ' could not be ' +
+                    (newRoles.length || deletes.length ? 'saved' : 'updated') + ' and still show as unsaved:');
                 state.message = { kind: 'error', lines: lines };
             } else {
                 state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
@@ -617,7 +693,8 @@ require([
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes');
         // A refused value is not counted in Save (nothing of it is sent), but Discard clears it.
         $root.find('.ea-discard').prop('disabled',
-            state.busy || !(count || addedColumnCount() || size(state.settingsRefused) || state.form));
+            state.busy || !(count || addedColumnCount() || size(state.settingsRefused) || state.form ||
+                state.deleteForm));
     }
 
     function renderTabs() {
@@ -737,7 +814,9 @@ require([
                 state.settingsRefused = newMap();
                 state.extraColumns = {};
                 state.newRoles = newMap();
+                state.deleteRoles = newMap();
                 state.form = null;
+                state.deleteForm = null;
                 state.message = null;
                 render();
             }));
@@ -805,6 +884,22 @@ require([
         return $link;
     }
 
+    // Delete... beside Clone... on a role that may be deleted here (the model gives built-in roles
+    // none). A refused one stays on the page, aria-disabled so the arrow keys still reach it, with
+    // the reason as its hover text and in its accessible name; activating it says the reason too.
+    function deleteButton(role) {
+        var allowed = role.delete.allowed;
+        var $button = el('button', 'btn ea-delete', 'Delete...').prop('disabled', state.busy).attr({
+            type: 'button',
+            'data-role': role.name,
+            'aria-label': allowed ? 'Delete ' + role.name : 'Delete ' + role.name + '. ' + role.delete.reason,
+            title: allowed ? 'Stage the deletion of ' + role.name + '. It is deleted when you save.'
+                : role.delete.reason
+        });
+        if (!allowed) { $button.attr('aria-disabled', 'true'); }
+        return $button;
+    }
+
     // withBox: a checkbox tab's row header gets the tick-all box; the settings
     // tabs have no cells to tick. The name sits in its own span so the header's
     // text stays exactly the role name.
@@ -840,12 +935,26 @@ require([
                     }));
             }
         } else if (state.data.can_edit) {
+            if (state.deleteRoles[role.name]) {
+                // Staged for deletion: struck through, with a text badge and the x that undoes it, so
+                // it is not told by the strike-through or by colour alone.
+                $name.addClass('ea-role-deleting');
+                $name.append(el('span', 'ea-badge ea-badge-delete', 'will be deleted'));
+                $name.append(el('button', 'ea-discard-one ea-discard-delete', '\u00d7')
+                    .prop('disabled', state.busy).attr({
+                        type: 'button',
+                        'data-role': role.name,
+                        'aria-label': 'Undo the deletion of ' + role.name,
+                        title: 'Undo the staged deletion of ' + role.name
+                    }));
+            }
             $name.append(el('button', 'btn ea-clone', 'Clone...').prop('disabled', state.busy).attr({
                 type: 'button',
                 'data-role': role.name,
                 'aria-label': 'Clone ' + role.name,
                 title: 'Stage a new role that starts from ' + role.name + '\'s own settings'
             }));
+            if (role.delete && !state.deleteRoles[role.name]) { $name.append(deleteButton(role)); }
         }
         if (withBox) {
             // One tab stop for the whole grid: the buttons in a row header join the arrow keys.
@@ -950,7 +1059,7 @@ require([
         if (state.hideEmptyRows) {
             roles = $.grep(namedRoles, function (role) {
                 var i;
-                if (role.isNew) { return true; }   // staged: the row is the change
+                if (role.isNew || state.deleteRoles[role.name]) { return true; }   // staged: the row is the change
                 for (i = 0; i < columns.length; i += 1) {
                     if (cellTicked(role.name, field, columns[i].name)) { return true; }
                 }
@@ -1116,6 +1225,7 @@ require([
                 var checked = cellKey in state.matrixPending ? state.matrixPending[cellKey] : explicit;
                 var reason = cell.effective[column.name];
                 var $td = el('td', 'ea-cell');
+                var locked = deletionLock(role.name, field, column.name);
                 var $box = el('input').attr({
                     type: 'checkbox',
                     tabindex: '-1',
@@ -1123,10 +1233,11 @@ require([
                     'data-field': field,
                     'data-item': column.name,
                     'aria-label': role.name + ' / ' + column.name
-                }).prop('checked', checked).prop('disabled', !canEdit);
+                }).prop('checked', checked).prop('disabled', !canEdit || !!locked);
                 if (reason) {
                     $td.addClass('ea-effective').attr('title', reason);
                 }
+                if (locked) { $td.attr('title', locked); }
                 if (column.kind === 'added') {
                     $td.addClass('ea-added');
                 }
@@ -1154,9 +1265,21 @@ require([
     // brought up to date in lineChanged / refreshSelectBoxes (pattern
     // large-list-filter-debounce: grep every reader first).
 
+    // Why a cell cannot be ticked while a deletion is staged, or ''. The row of the role to be deleted
+    // is dead, and so is its column on the Inheritance tab: nothing may start to import it.
+    function deletionLock(role, field, item) {
+        if (state.deleteRoles[role]) { return role + ' is staged for deletion.'; }
+        if (field === 'imported_roles' && state.deleteRoles[item]) {
+            return item + ' is staged for deletion, so no role can import it.';
+        }
+        return '';
+    }
+
     // A role cannot import itself, so that one cell is left out of "tick all".
     function cellEligible(input) {
         if (!state.data.can_edit) { return false; }
+        if (deletionLock(input.getAttribute('data-role'), input.getAttribute('data-field'),
+                input.getAttribute('data-item'))) { return false; }
         return !(input.getAttribute('data-field') === 'imported_roles' &&
             input.getAttribute('data-item') === input.getAttribute('data-role'));
     }
@@ -1277,7 +1400,7 @@ require([
                     'data-kind': field.kind,
                     'data-label': field.label,
                     'aria-label': role.name + ' / ' + field.label
-                }).addClass('ea-setting-input').prop('disabled', !canEdit);
+                }).addClass('ea-setting-input').prop('disabled', !canEdit || !!state.deleteRoles[role.name]);
                 if (field.kind === 'int' && field.minimum !== undefined) {
                     $input.attr({ 'data-minimum': field.minimum, 'data-maximum': field.maximum });
                 }
@@ -1456,8 +1579,10 @@ require([
                 if (roles[bits[0]] && fields[bits[1]]) { count += 1; }
             }
         }
-        // The staged roles drawn are changes the file does not hold either.
-        $.each(drawnRoles(tab), function (i, role) { if (role.isNew) { count += 1; } });
+        // The staged roles (and the staged deletions) drawn are changes the file does not hold either.
+        $.each(drawnRoles(tab), function (i, role) {
+            if (role.isNew || state.deleteRoles[role.name]) { count += 1; }
+        });
         return count;
     }
 
@@ -1633,6 +1758,8 @@ require([
             $root.append($form);
             renderFormNote(roleNameProblem(state.form.name, state.form.touched));
         }
+        var $delete = renderDeleteForm();
+        if ($delete) { $root.append($delete); }
         if (tab.type === 'matrix') { $root.append(renderViewOptions(tab)); }
         $root.append(renderMessage());
         $root.append(renderLegend(tab));
@@ -1856,6 +1983,7 @@ require([
 
     function openForm(cloneOf) {
         if (state.busy) { return; }
+        state.deleteForm = null;
         state.form = { cloneOf: cloneOf, name: cloneOf ? copyName(cloneOf) : '', touched: !!cloneOf };
         render();
         $root.find('.ea-new-role-name').trigger('focus');
@@ -1880,6 +2008,8 @@ require([
             if (tab.type === 'matrix') {
                 $.each(tab.cells[fresh.cloneOf] || {}, function (field, cell) {
                     $.each(cell.explicit, function (j, item) {
+                        // A role staged for deletion cannot be imported by a new one.
+                        if (field === 'imported_roles' && state.deleteRoles[item]) { return; }
                         state.matrixPending[key(fresh.name, field, item)] = true;
                     });
                 });
@@ -2059,6 +2189,256 @@ require([
         wrap = $root.find('.ea-table-wrap')[0];
         if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
         $root.find('.ea-new-role-open').first().trigger('focus');
+    });
+
+    // ------------------------------------------------------------ Delete role
+    //
+    // One panel at a time, in the place of the New role form. Opening it stages nothing: it says
+    // who holds the role, which roles import it and which objects name it in their permissions,
+    // then Stage deletion puts the role in state.deleteRoles. Splunk is asked at Save, last.
+    // Everything here is text and attributes: a role, user or object name is data.
+
+    var deleteSeq = 0;
+
+    function roleNamed(name) {
+        var found = null;
+        $.each(state.data.roles, function (i, role) {
+            if (role.name === name) { found = role; }
+        });
+        return found;
+    }
+
+    // The saved roles that import ``name``, by name.
+    function importersOf(name) {
+        var names = [];
+        $.each(state.data.roles, function (i, role) {
+            if ($.inArray(name, role.imported_roles) !== -1) { names.push(role.name); }
+        });
+        return names;
+    }
+
+    // "a, b, c, and 3 more": at most DELETE_LIST_CUT names, the rest counted.
+    function cutNames(names, total) {
+        var shown = names.slice(0, DELETE_LIST_CUT);
+        var text = shown.join(', ');
+        if (total > shown.length) { text += ', and ' + (total - shown.length) + ' more'; }
+        return text;
+    }
+
+    // Objects and apps whose read or write permissions hold exactly ``name`` (not a wildcard), from
+    // App management's model: [{text}] for the panel.
+    function permissionRefs(model, name) {
+        var refs = [];
+        var types = newMap();
+        $.each(model.types || [], function (i, type) { types[type.id] = type.label; });
+        var where = function (item) {
+            var kinds = [];
+            if ($.inArray(name, item.read || []) !== -1) { kinds.push('read'); }
+            if ($.inArray(name, item.write || []) !== -1) { kinds.push('write'); }
+            return kinds.join(', ');
+        };
+        $.each(model.objects || [], function (i, object) {
+            var kinds = where(object);
+            if (kinds) {
+                refs.push((types[object.type] || object.type) + ' "' + object.name + '" in "' + object.app +
+                    '" (' + kinds + ')');
+            }
+        });
+        $.each(model.apps || [], function (i, app) {
+            var kinds = where(app);
+            if (kinds) { refs.push('App "' + app.name + '" (' + kinds + ')'); }
+        });
+        return refs;
+    }
+
+    function openDeleteForm(name) {
+        if (state.busy) { return; }
+        var role = roleNamed(name);
+        if (!role || !role.delete) { return; }
+        if (!role.delete.allowed) {
+            // Activated while refused: say why, in the message area, without redrawing the grid.
+            state.message = { kind: 'info', lines: [role.delete.reason] };
+            $root.find('.ea-messages').replaceWith(renderMessage());
+            return;
+        }
+        deleteSeq += 1;
+        var token = deleteSeq;
+        state.form = null;
+        state.deleteForm = { name: name, loading: true, error: null, refs: null, token: token };
+        render();
+        $root.find('.ea-delete-title').trigger('focus');
+        $.ajax({
+            url: APPS_ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false
+        }).done(function (model) {
+            var form = state.deleteForm;
+            if (!form || form.token !== token) { return; }   // closed, or opened for another role
+            form.refs = permissionRefs(model || {}, name);
+            form.loading = false;
+            fillDeleteRefs(form);
+        }).fail(function (xhr) {
+            var form = state.deleteForm;
+            if (!form || form.token !== token) { return; }
+            form.error = String(errorText(xhr)).replace(/[\s.]+$/, '');
+            form.loading = false;
+            fillDeleteRefs(form);
+        });
+    }
+
+    function closeDeleteForm() {
+        var name = state.deleteForm ? state.deleteForm.name : null;
+        state.deleteForm = null;
+        render();
+        var $back = $root.find('.ea-delete').filter(function () {
+            return this.getAttribute('data-role') === name;
+        });
+        if (!$back.length) { $back = $root.find('.ea-new-role-open'); }
+        $back.first().trigger('focus');
+    }
+
+    // The lookup has ended: its result goes into the region already on the page (role=status), so
+    // it is announced (a live region inserted with its text is not), and focus stays where it is.
+    function fillDeleteRefs(form) {
+        $root.find('.ea-delete-refs').empty().append(renderDeleteRefs(form).children());
+    }
+
+    // The objects part: loading, the list, none, or why it could not be checked.
+    function renderDeleteRefs(form) {
+        var $refs = el('div', 'ea-delete-refs').attr({ role: 'status', 'aria-live': 'polite' });
+        $refs.append(el('p', 'ea-delete-heading', 'Objects and apps whose permissions name it:'));
+        if (form.loading) {
+            $refs.append(el('p', 'ea-delete-loading', 'Looking for objects whose permissions name ' +
+                form.name + '...'));
+        } else if (form.error) {
+            $refs.append(el('p', 'ea-delete-error', 'Could not check the objects\' permissions: ' +
+                form.error + '.'));
+        } else if (!form.refs.length) {
+            $refs.append(el('p', 'ea-delete-none', 'No object or app you can see names it in its permissions.'));
+        } else {
+            var $list = el('ul', 'ea-delete-list');
+            $.each(form.refs.slice(0, DELETE_LIST_CUT), function (i, text) {
+                $list.append(el('li', null, text));
+            });
+            if (form.refs.length > DELETE_LIST_CUT) {
+                $list.append(el('li', null, 'and ' + (form.refs.length - DELETE_LIST_CUT) + ' more'));
+            }
+            $refs.append($list);
+        }
+        $refs.append(el('p', 'ea-delete-note', 'Splunk does not remove the name from their permissions, so ' +
+            form.name + ' stays in them. Only objects your account can see are listed.'));
+        return $refs;
+    }
+
+    function renderDeleteForm() {
+        var form = state.deleteForm;
+        if (!form || !state.data.can_edit) { return null; }
+        var role = roleNamed(form.name);
+        if (!role) { return null; }
+        var heading = 'Delete role ' + role.name + '?';
+        var $box = el('div', 'ea-delete-panel').attr({ role: 'group', 'aria-label': heading });
+        $box.append(el('h3', 'ea-delete-title', heading).attr('tabindex', '-1'));
+        $box.append(el('p', 'ea-delete-help', 'It is deleted when you save. Creating a role of the same ' +
+            'name again does not give it back to the users who held it or the roles that imported it.'));
+
+        var users = role.users;
+        if (!users || !users.count) {
+            $box.append(el('p', 'ea-delete-users', 'No user holds it directly.'));
+        } else {
+            $box.append(el('p', 'ea-delete-heading', 'Users who hold it directly (' + users.count + '):'));
+            $box.append(el('p', 'ea-delete-users', cutNames(users.names, users.count)));
+            $box.append(el('p', 'ea-delete-after', 'They lose ' + role.name + ' at Save and keep their other roles.'));
+        }
+        var importers = importersOf(role.name);
+        if (!importers.length) {
+            $box.append(el('p', 'ea-delete-importers', 'No role imports it.'));
+        } else {
+            $box.append(el('p', 'ea-delete-heading', 'Roles that import it (' + importers.length + '):'));
+            $box.append(el('p', 'ea-delete-importers', cutNames(importers, importers.length)));
+            $box.append(el('p', 'ea-delete-after', 'They stop inheriting from ' + role.name + ' at Save.'));
+        }
+        $box.append(renderDeleteRefs(form));
+
+        var unsaved = 0;
+        var pendingName;
+        for (pendingName in state.matrixPending) {
+            if (pendingName.split(SEP)[0] === role.name) { unsaved += 1; }
+        }
+        for (pendingName in state.settingsPending) {
+            if (pendingName.split(SEP)[0] === role.name) { unsaved += 1; }
+        }
+        var imports = importsOf(role.name);
+        if (unsaved || imports) {
+            var said = [];
+            if (unsaved) { said.push(plural(unsaved, 'unsaved change') + ' to ' + role.name); }
+            if (imports) {
+                said.push(plural(imports, 'unsaved tick') + (imports === 1 ? ' that makes' : ' that make') +
+                    ' another role import it');
+            }
+            $box.append(el('p', 'ea-delete-unsaved', 'Staging the deletion discards ' + said.join(' and ') + '.'));
+        }
+
+        $box.append(el('div', 'ea-delete-row')
+            .append(el('button', 'btn btn-primary ea-delete-stage', 'Stage deletion').attr('type', 'button')
+                .attr('title', 'Stage the deletion; the role is deleted when you save.').on('click', stageDelete))
+            .append(el('button', 'btn ea-delete-cancel', 'Cancel').attr('type', 'button').on('click', closeDeleteForm)));
+        $box.on('keydown', function (event) {
+            if (event.key === 'Escape' || event.which === 27) {
+                event.preventDefault();
+                closeDeleteForm();
+            }
+        });
+        return $box;
+    }
+
+    function stageDelete() {
+        var form = state.deleteForm;
+        var role = form && roleNamed(form.name);
+        if (!role || !role.delete || !role.delete.allowed || state.busy) { return; }
+        var name = role.name;
+        // What it said, for the review; the lookup may not have finished or may have failed.
+        var counts = { users: role.users ? role.users.count : 0, importers: importersOf(name).length,
+            objects: form.loading || form.error ? 0 : form.refs.length };
+        // Its unsaved ticks and values, and every unsaved tick that makes another role import it, are
+        // dropped: the role is going, so they would be refused or lost.
+        var imports = importsOf(name);
+        var own = dropNewRole(name) - imports;
+        state.deleteRoles[name] = counts;
+        state.deleteForm = null;
+        var discarded = [];
+        if (own) { discarded.push(plural(own, 'unsaved change') + ' to it'); }
+        if (imports) { discarded.push(plural(imports, 'unsaved tick') + (imports === 1 ? ' that imports' : ' that import') + ' it'); }
+        var lines = ['Staged the deletion of "' + name + '". Save to delete it.' +
+            (discarded.length ? ' Discarded ' + discarded.join(' and ') + '.' : '')];
+        if (state.roleFilter && name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) === -1) {
+            lines.push('The role filter "' + state.roleFilter + '" hides it. Clear the filter to see it.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
+        $root.find('.ea-save').trigger('focus');
+    }
+
+    $root.on('click', '.ea-delete', function () {
+        openDeleteForm(this.getAttribute('data-role'));
+    });
+
+    // The x beside "will be deleted": undoes the staging, and focus goes back to the row's Delete.
+    $root.on('click', '.ea-discard-delete', function () {
+        if (state.busy) { return; }
+        var name = this.getAttribute('data-role');
+        delete state.deleteRoles[name];
+        state.message = { kind: 'info', lines: ['Undid the deletion of "' + name + '".'] };
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        render();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        $root.find('.ea-delete').filter(function () {
+            return this.getAttribute('data-role') === name;
+        }).first().trigger('focus');
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

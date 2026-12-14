@@ -109,13 +109,13 @@ def test_a_hidden_attribute_in_changes_is_still_refused():
 
 def test_extract_request_reads_new_roles_from_json_and_form_bodies():
     body = {"new_roles": [new("a")], "changes": [grant("a", "main")]}
-    assert core.extract_request(json.dumps(body)) == ([new("a")], [grant("a", "main")])
+    assert core.extract_request(json.dumps(body)) == ([new("a")], [grant("a", "main")], None)
     from urllib.parse import urlencode
     form = urlencode({"new_roles": json.dumps([new("a")]), "changes": json.dumps([grant("a", "main")])})
-    assert core.extract_request(form) == ([new("a")], [grant("a", "main")])
+    assert core.extract_request(form) == ([new("a")], [grant("a", "main")], None)
     # No changes field at all is fine when roles are being created.
-    assert core.extract_request(json.dumps({"new_roles": [new("a")]})) == ([new("a")], [])
-    assert core.extract_request(json.dumps({"changes": [grant("a", "main")]})) == (None, [grant("a", "main")])
+    assert core.extract_request(json.dumps({"new_roles": [new("a")]})) == ([new("a")], [], None)
+    assert core.extract_request(json.dumps({"changes": [grant("a", "main")]})) == (None, [grant("a", "main")], None)
 
 
 def test_handle_request_post_creates_a_role():

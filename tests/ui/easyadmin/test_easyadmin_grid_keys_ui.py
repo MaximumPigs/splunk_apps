@@ -127,6 +127,11 @@ def test_arrows_reach_the_headers_buttons_and_boxes_in_order(caps, child):
     page = caps
     _row_boxes(page, child).first.focus()
     page.keyboard.press("ArrowLeft")
+    # Delete... (item 189) is the last control of a local role's header, after Clone...: a refused one
+    # is aria-disabled, not disabled, so the arrow keys still reach it.
+    button = _where(page)
+    assert button["tag"] == "button" and button["label"].startswith("Delete " + child)
+    page.keyboard.press("ArrowLeft")
     button = _where(page)
     assert button["tag"] == "button" and button["label"] == "Clone " + child
     page.keyboard.press("ArrowLeft")

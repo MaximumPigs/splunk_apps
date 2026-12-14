@@ -139,6 +139,24 @@ def test_a_created_role_is_listed_as_created(splunk, search, sandbox, me):
     assert (rows[0]["user"], rows[0]["action"], rows[0]["result"]) == (me, "create_role", "Applied")
 
 
+def test_a_deleted_role_is_listed_as_deleted(splunk, search, sandbox, me):
+    name = sandbox.create_role(label="easyadmin_rcdel")
+    assert ea.submit_json(splunk, {"delete_roles": [name]})["deleted"] == 1
+    rows = change(search, object=name)
+    assert (rows[0]["user"], rows[0]["action"], rows[0]["result"]) == (me, "delete_role", "Applied")
+    page = wait_for_rows(search, view_search(action="delete_role") + ' | where Changed="%s"' % name)
+    assert [(r["Action"], r["Page"], r["Result"]) for r in page] == [
+        ("Delete role", "Role management", "Applied")]
+
+
+def test_a_refused_role_delete_is_not_applied(splunk, search, sandbox, me):
+    name = sandbox.create_role(label="easyadmin_rcdelno")
+    user, _password = sandbox.create_user(roles=[name], label="easyadmin_rcdelu")
+    assert ea.submit_json(splunk, {"delete_roles": [name]})["failed"] == 1
+    rows = change(search, object=name)
+    assert (rows[0]["user"], rows[0]["action"], rows[0]["result"]) == (me, "delete_role", "Not applied")
+
+
 def test_a_user_edit_names_the_user_changed(splunk, search, sandbox, role, me):
     user, _password = sandbox.create_user(roles=["user"], label="easyadmin_rcu")
     summary = splunk.request("POST", USERS_ENDPOINT, {"changes": json.dumps(

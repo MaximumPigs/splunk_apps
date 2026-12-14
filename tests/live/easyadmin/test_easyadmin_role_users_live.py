@@ -9,7 +9,9 @@ import easyadmin_live_support as ea
 
 
 def _holders(document, role):
-    return next(r for r in document["roles"] if r["name"] == role)["users"]
+    """The count and names; the sole holders have their own tests (item 189)."""
+    users = next(r for r in document["roles"] if r["name"] == role)["users"]
+    return {"count": users["count"], "names": users["names"]}
 
 
 def test_the_count_is_the_direct_holders_and_the_names_are_listed(splunk, sandbox, search):

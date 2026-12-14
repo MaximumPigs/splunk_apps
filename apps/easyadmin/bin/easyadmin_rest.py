@@ -26,10 +26,16 @@ Every call to splunkd is made with the *calling user's* session token
 capabilities. The app never elevates: someone who cannot edit a role in
 Settings cannot edit it here either.
 
+The one thing read outside splunkd is each default authorize.conf (etc/system/default and every
+etc/apps/<app>/default), read-only, and only to tell a built-in role from one defined locally:
+splunkd reports the same removable flag for both (observed on 10.6.1). Nothing from those files
+reaches the browser except which of the roles the caller already lists is built-in.
+
 Must remain valid on Python 3.9 as well as 3.13 - see python.required in
 default/restmap.conf.
 """
 
+import io
 import json
 import logging
 import logging.handlers
@@ -48,6 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import splunk.rest as splunk_rest  # noqa: E402  (must follow the sys.path setup)
 from splunk.persistconn.application import PersistentServerConnectionApplication  # noqa: E402
 
+import easyadmin_conf_core as conf_core  # noqa: E402  (imports only easyadmin_core)
 import easyadmin_core as core  # noqa: E402
 
 logger = logging.getLogger("easyadmin")
@@ -196,6 +203,36 @@ class SplunkdGateway(object):
         self._request("/services/authorization/roles/%s" % quote(name, safe=""),
                       method="POST", postargs=self._postargs(fields))
 
+    def delete_role(self, name):
+        # With the caller's own token, so splunkd's edit_roles check applies. The name is quoted
+        # into one path segment; core has already refused "." and "..".
+        self._request("/services/authorization/roles/%s" % quote(name, safe=""), method="DELETE")
+
+    def default_role_names(self):
+        """The names of the roles a default authorize.conf defines (built-in roles).
+
+        Raises when etc/system/default/authorize.conf cannot be read: the page then fails closed
+        and offers no Delete, rather than guessing which roles are built-in.
+        """
+        etc = os.path.join(os.environ["SPLUNK_HOME"], "etc")
+        etc_real = os.path.realpath(etc)
+        system = _read_default_authorize(
+            os.path.join(etc, "system", "default", "authorize.conf"), etc_real)
+        if system is None:
+            raise core.GatewayError("etc/system/default/authorize.conf could not be read.")
+        texts = [system]
+        try:
+            apps = sorted(os.listdir(os.path.join(etc, "apps")))
+        except OSError:
+            apps = []
+        for app in apps:
+            # A directory name from listdir: never a path from the request.
+            text = _read_default_authorize(
+                os.path.join(etc, "apps", app, "default", "authorize.conf"), etc_real)
+            if text is not None:
+                texts.append(text)
+        return core.default_role_names(texts)
+
     def create_role(self, name, fields):
         # One POST to the collection with the caller's own token, so splunkd's own checks
         # (edit_roles, or edit_roles_grantable and its limits) decide, and a refused create
@@ -205,8 +242,31 @@ class SplunkdGateway(object):
         self._request("/services/authorization/roles", method="POST", postargs=postargs)
 
 
+def _read_default_authorize(path, etc_real):
+    """The text of one default authorize.conf, or None when it is missing, links outside etc/,
+    or is longer than the limit the Configuration precedence reader applies."""
+    try:
+        if not os.path.isfile(path):
+            return None
+        real = os.path.realpath(path)
+        if not real.startswith(etc_real + os.sep):
+            logger.warning("Skipped %s: it links outside etc/", path)
+            return None
+        with io.open(path, encoding="utf-8", errors="replace") as handle:
+            # One character past the limit, rather than trusting a size checked earlier.
+            text = handle.read(conf_core.MAX_FILE_CHARS + 1)
+    except (IOError, OSError) as error:
+        logger.info("Could not read %s: %s", path, error)
+        return None
+    if len(text) > conf_core.MAX_FILE_CHARS:
+        logger.warning("Skipped %s: longer than %d characters", path, conf_core.MAX_FILE_CHARS)
+        return None
+    return text
+
+
 class RolesHandler(PersistentServerConnectionApplication):
-    """GET returns every tab of the role model; POST creates new roles and applies a list of changes."""
+    """GET returns every tab of the role model; POST creates new roles, applies a list of changes
+    and deletes roles."""
 
     def __init__(self, command_line, command_arg):
         PersistentServerConnectionApplication.__init__(self)

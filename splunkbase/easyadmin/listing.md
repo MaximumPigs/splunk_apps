@@ -75,8 +75,10 @@ filter, the default app, search job limits, time windows and disk quota as
 editable fields. Change as many cells as you need, on as many tabs as you
 need, and submit them together. A tick box on each row and column header ticks or
 unticks the whole row or column shown. A role can be created, or cloned from
-an existing one, in the same way: it is staged with the other changes and
-created when you save.
+an existing one, or deleted, in the same way: it is staged with the other
+changes and created or deleted when you save. Deleting says first who holds the
+role, which roles import it and which objects name it in their permissions, and
+is refused where it would lock you out or leave a user without a role.
 
 The grids are honest about what they show. A tick means the item is listed on
 the role itself. Where a role has an item some other way - through a role it
@@ -272,7 +274,8 @@ index=_internal source=*easyadmin.log
 
 - The index list is what the search head knows. Where indexes are defined only
   on indexers, add columns by name.
-- Roles cannot be created or deleted here.
+- Roles Splunk ships (any role in a default authorize.conf) cannot be deleted
+  here; deletion was tried on Splunk Enterprise 10.6.1 only.
 - Role attributes the role editor does not offer, such as
   `srchIndexesDisallowed` or the KV store deny lists, are not edited here.
 

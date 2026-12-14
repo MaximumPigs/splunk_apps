@@ -35,6 +35,11 @@ def model(users, caps=CAPS, **kwargs):
     return core.read_model(gateway), gateway
 
 
+def counted(users):
+    """The count and names of a role's holders; the sole holders have their own tests."""
+    return {"count": users["count"], "names": users["names"]}
+
+
 def by_name(result):
     return {role["name"]: role for role in result["roles"]}
 
@@ -42,14 +47,14 @@ def by_name(result):
 def test_only_direct_holders_are_counted_not_users_who_inherit_the_role():
     result, _ = model([user("a", "user"), user("b", "user", "power"), user("c", "power")])
     roles = by_name(result)
-    assert roles["user"]["users"] == {"count": 2, "names": ["a", "b"]}
-    assert roles["power"]["users"] == {"count": 2, "names": ["b", "c"]}
+    assert counted(roles["user"]["users"]) == {"count": 2, "names": ["a", "b"]}
+    assert counted(roles["power"]["users"]) == {"count": 2, "names": ["b", "c"]}
     assert result["users_shown"] is True and result["users_note"] is None
 
 
 def test_a_role_nobody_holds_has_a_zero_count_not_a_missing_one():
     result, _ = model([user("a", "user")])
-    assert by_name(result)["empty"]["users"] == {"count": 0, "names": []}
+    assert counted(by_name(result)["empty"]["users"]) == {"count": 0, "names": []}
 
 
 def test_sixty_holders_give_the_exact_count_and_fifty_names_sorted_ignoring_case():
@@ -64,7 +69,7 @@ def test_sixty_holders_give_the_exact_count_and_fifty_names_sorted_ignoring_case
 
 def test_a_role_listed_twice_for_one_user_counts_once():
     result, _ = model([user("a", "user", "user")])
-    assert by_name(result)["user"]["users"] == {"count": 1, "names": ["a"]}
+    assert counted(by_name(result)["user"]["users"]) == {"count": 1, "names": ["a"]}
 
 
 def test_nameless_users_unknown_roles_and_a_single_string_are_handled():
@@ -76,7 +81,7 @@ def test_nameless_users_unknown_roles_and_a_single_string_are_handled():
                {"name": "d"}]
     result, _ = model(entries)
     roles = by_name(result)
-    assert roles["user"]["users"] == {"count": 1, "names": ["b"]}
+    assert counted(roles["user"]["users"]) == {"count": 1, "names": ["b"]}
     assert "gone" not in roles
 
 
@@ -111,4 +116,5 @@ def test_the_model_with_counts_round_trips_through_the_handler():
 
 def test_role_holders_is_pure_and_covers_every_requested_role():
     assert core.role_holders([], ["x", "y"]) == {
-        "x": {"count": 0, "names": []}, "y": {"count": 0, "names": []}}
+        "x": {"count": 0, "names": [], "sole": 0, "sole_names": []},
+        "y": {"count": 0, "names": [], "sole": 0, "sole_names": []}}

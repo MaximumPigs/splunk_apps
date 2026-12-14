@@ -277,6 +277,10 @@ def read_action(line):
 @pytest.mark.parametrize("line, action", [
     ('INFO user=admin role=r1 created {"capabilities": ["search"]}', "create_role"),
     ("WARNING user=admin role=r1 create refused: status=403 x", "create_role"),
+    ("INFO user=admin role=r1 deleted", "delete_role"),
+    ("INFO user=admin role=r1 deleted (splunkd said: x, but the role is gone)", "delete_role"),
+    ("WARNING user=admin role=r1 delete refused: status=403 x", "delete_role"),
+    ("WARNING user=admin role=r1 delete refused: 1 user(s) hold only this role", "delete_role"),
     ('INFO user=admin role=r1 updated {"srchFilter": "user=evil action=delete"}', "edit_role"),
     ("WARNING user=admin role=r1 update refused: status=400 x", "edit_role"),
     ('INFO user=admin target=u1 updated {"roles": ["user"]}', "edit_user"),

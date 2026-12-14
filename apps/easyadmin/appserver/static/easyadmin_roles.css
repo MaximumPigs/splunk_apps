@@ -634,6 +634,100 @@
     vertical-align: middle;
 }
 
+/* Delete role (item 189). Delete... sits beside Clone... and is as small. A refused one stays on the
+   page: dimmed and not-allowed, but never `disabled`, so the arrow keys reach it and it can say why. */
+#easyadmin-roles .ea-table th.ea-role .ea-delete {
+    margin: 0 0 0 4px;
+    padding: 0 6px;
+    min-height: 24px;
+    font-size: 11px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+
+#easyadmin-roles .ea-delete[aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* A role staged for deletion: struck through, plus a text badge with a solid border (the strike-through
+   and the colour are never the only cue). */
+#easyadmin-roles .ea-table th.ea-role-deleting .ea-role-name {
+    text-decoration: line-through;
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-badge-delete {
+    border: 1px solid var(--ea-danger);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-discard-delete {
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* The Delete panel: the New role form's place and shape, with a solid edge in the danger colour. */
+#easyadmin-roles .ea-delete-panel {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--ea-danger);
+    background: var(--ea-info-bg);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-help,
+#easyadmin-roles .ea-delete-panel .ea-delete-after,
+#easyadmin-roles .ea-delete-panel .ea-delete-note {
+    margin: 0 0 8px;
+    color: var(--ea-muted);
+    overflow-wrap: anywhere;
+}
+
+/* Colour set on every text element: left alone they take Splunk Web's own paragraph colour, which is
+   unreadable on the panel's background in the other theme (seen in the light palette on a dark page). */
+#easyadmin-roles .ea-delete-panel .ea-delete-heading {
+    margin: 0 0 2px;
+    font-weight: 600;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-users,
+#easyadmin-roles .ea-delete-panel .ea-delete-importers,
+#easyadmin-roles .ea-delete-panel .ea-delete-loading,
+#easyadmin-roles .ea-delete-panel .ea-delete-none,
+#easyadmin-roles .ea-delete-panel .ea-delete-unsaved {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-error {
+    margin: 0 0 4px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-list {
+    margin: 0 0 4px 18px;
+    padding: 0;
+    overflow-wrap: anywhere;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+}
+
 /* The inline form. */
 #easyadmin-roles .ea-new-role {
     margin: 0 0 12px;
