@@ -1584,3 +1584,162 @@ def test_a_redraw_leaves_no_highlight_behind(node, tmp_path):
                     probe=CROSSHAIR)
     assert page["errors"] == [], failures(page)
     assert marked(page, GRID_COLS) == [1]
+
+
+# ------------------------------- arrow keys in the checkbox grids (item 178)
+
+ALL_CONTROLS = ".ea-table input, .ea-table button"
+BOXES = ".ea-cell input"
+
+
+def key_page(node, tmp_path, view, steps, probe=(), **overrides):
+    page = run_page(node, tmp_path, view, steps=steps, probe=[ALL_CONTROLS, BOXES] + list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][BOXES], "premise: a grid was drawn"
+    return page
+
+
+def label_of(page, index):
+    return page["probes"][BOXES][index]["attrs"]["aria-label"]
+
+
+def active_label(page):
+    return page["active"]["attrs"].get("aria-label")
+
+
+def press(name, ctrl=False):
+    return {"key": name, "ctrl": ctrl}
+
+
+def columns_of(page):
+    """How many boxes a row holds, from the first row's labels (they share the row's name)."""
+    first = label_of(page, 0).split(" / ")[0] + " / "
+    return len([e for e in page["probes"][BOXES] if e["attrs"]["aria-label"].startswith(first)])
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_drawn_grid_is_one_tab_stop_on_its_first_cell(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [])
+    stops = [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert len(stops) == 1, stops
+    assert stops[0]["attrs"]["aria-label"] == label_of(page, 0)
+    # Every other control is out of the Tab order but still focusable by script.
+    assert all(e["attrs"].get("tabindex") in ("0", "-1") for e in page["probes"][ALL_CONTROLS]), "all set"
+
+
+def test_a_read_only_grid_draws_with_no_tab_stop_on_a_box_that_cannot_be_used(node, tmp_path):
+    """Without edit rights every box is disabled (a browser cannot focus one) and there is no Clone...:
+    the grid draws, no box is made the tab stop, and the keys have nothing to act on."""
+    model = roles_model()
+    model["can_edit"] = False
+    page = key_page(node, tmp_path, "role_management", [], model=model)
+    assert not [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert all(e["attrs"].get("tabindex") == "-1" for e in page["probes"][BOXES])
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_grid_is_a_labelled_grid(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [], probe=["table.ea-table"])
+    table = page["probes"]["table.ea-table"][0]["attrs"]
+    assert table["role"] == "grid"
+    assert table["aria-label"] == {"role_management": "Indexes for each role",
+                                   "user_management": "Roles of each user"}[view]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_arrow_keys_move_between_cells_and_the_tab_stop_follows(node, tmp_path, view):
+    steps = [focus(0), press("ArrowRight")]
+    page = key_page(node, tmp_path, view, steps)
+    assert active_label(page) == label_of(page, 1)
+    stops = [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert [e["attrs"]["aria-label"] for e in stops] == [label_of(page, 1)]
+    width = columns_of(page)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown")])
+    assert active_label(page) == label_of(page, width + 1)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown"), press("ArrowLeft")])
+    assert active_label(page) == label_of(page, width)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown"), press("ArrowUp"), press("ArrowLeft")])
+    assert active_label(page) == label_of(page, 0)
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_left_of_the_first_cell_is_the_rows_header_controls_and_then_the_edge(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft")])
+    assert active_label(page) is None or "Tick or untick" not in active_label(page)
+    assert page["active"]["tag"] == "button", page["active"]       # Clone... / the user's name
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft"), press("ArrowLeft")])
+    assert "ea-select-row" in page["active"]["classes"]
+    again = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft"), press("ArrowLeft"), press("ArrowLeft")])
+    assert again["active"] == page["active"]                       # the edge: no wrap, no move
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_up_from_the_first_row_is_the_columns_tick_all_box_and_then_the_edge(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(1), press("ArrowUp")])
+    assert "ea-select-column" in page["active"]["classes"]
+    head = page["active"]
+    page = key_page(node, tmp_path, view, [focus(1), press("ArrowUp"), press("ArrowUp")])
+    assert page["active"] == head
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_home_end_and_ctrl_home_end(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(1), press("Home")])
+    assert "ea-select-row" in page["active"]["classes"]
+    width = columns_of(page)
+    page = key_page(node, tmp_path, view, [focus(1), press("End")])
+    # User management: alice holds one role, whose box is disabled (a user keeps one role), so End
+    # stops at the last box that can take focus.
+    assert active_label(page) == label_of(page, width - (2 if view == "user_management" else 1))
+    page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True)])
+    assert page["active"]["tag"] == "input" and "ea-select-column" not in page["active"]["classes"]
+    page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True), press("Home", ctrl=True)])
+    assert active_label(page) == label_of(page, 0)
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_key_with_alt_meta_shift_or_ctrl_is_left_to_the_browser(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowRight", ctrl=True)])
+    assert active_label(page) == label_of(page, 0)
+    page = key_page(node, tmp_path, view, [{"key": "ArrowRight", "shift": True}], probe=[])
+    assert page["active"]["tag"] == "body"
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_settings_table_keeps_its_own_tab_order_and_keys(node, tmp_path, view):
+    steps = [{"click": ".ea-tab", "nth": SETTINGS_TAB[view]}, {"focus": ".ea-table.ea-settings input"},
+             press("ArrowRight"), press("ArrowDown")]
+    page = run_page(node, tmp_path, view, steps=steps, probe=[".ea-table.ea-settings input, .ea-table.ea-settings button",
+                                                               ".ea-table.ea-settings"])
+    assert page["errors"] == [], failures(page)
+    controls = page["probes"][".ea-table.ea-settings input, .ea-table.ea-settings button"]
+    assert controls, "premise: a settings table is drawn"
+    assert all("tabindex" not in e["attrs"] for e in controls)
+    assert "role" not in page["probes"][".ea-table.ea-settings"][0]["attrs"]
+    first = run_page(node, tmp_path, view, steps=steps[:2], probe=[])
+    assert page["active"] == first["active"]
+
+
+def test_a_redraw_keeps_the_place_when_the_role_is_still_shown(node, tmp_path):
+    # Find a role other than the first and park the tab stop on it, then filter to it.
+    page = key_page(node, tmp_path, "role_management", [])
+    role = [e["attrs"]["aria-label"].split(" / ")[0] for e in page["probes"][BOXES]]
+    other = sorted(set(role), key=role.index)[1]
+    steps = [{"focus": ".ea-cell input", "nth": 0}, press("ArrowDown"), press("ArrowRight"),
+             {"fill": ".ea-role-filter", "value": other, "change": True}]
+    page = key_page(node, tmp_path, "role_management", steps)
+    stops = [e["attrs"]["aria-label"] for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert stops == [other + " / " + label_of(page, 1).split(" / ")[1]], stops
+    # Filtered to a role that does not hold the place: the first cell.
+    steps = [{"focus": ".ea-cell input", "nth": 0}, press("ArrowDown"),
+             {"fill": ".ea-role-filter", "value": role[0], "change": True}]
+    page = key_page(node, tmp_path, "role_management", steps)
+    stops = [e["attrs"]["aria-label"] for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert stops == [label_of(page, 0)], stops
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_help_names_the_keys(node, tmp_path, view):
+    page = run_page(node, tmp_path, view)
+    for words in ("arrow keys move between boxes", "Ctrl+Home and Ctrl+End", "Tab moves on past the grid"):
+        assert words in page["root_text"], words

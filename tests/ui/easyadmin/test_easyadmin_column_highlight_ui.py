@@ -147,7 +147,8 @@ def test_keyboard_focus_tints_the_column(role_page, child):
     first_index = _lit(page, ROOT)
     assert first_index is not None
     assert first_index == _column_index(page, ROOT, _column_header(page, "admin_all_objects"))
-    page.keyboard.press("Tab")                 # the next box in the row: the next column
+    # The next box in the row, the next column. Tab would leave the grid now (item 178).
+    page.keyboard.press("ArrowRight")
     assert _lit(page, ROOT) == first_index + 1
     # The pointer's column wins while it is over the grid; focus comes back when it leaves.
     _box(page, child, "admin_all_objects", field="capabilities").hover()

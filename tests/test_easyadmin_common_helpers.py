@@ -503,3 +503,146 @@ def test_reviewIsLong_cuts_after_sixty_characters(node, tmp_path):
     assert one(node, tmp_path, "reviewIsLong", "x" * 60) is False
     assert one(node, tmp_path, "reviewIsLong", "x" * 61) is True
     assert one(node, tmp_path, "reviewIsLong", "") is False
+
+
+# ---------------------------------------------------------------- arrow keys in a grid (item 178)
+#
+# A grid is rows of cells of controls: shape[row][cell] = [(kind, enabled), ...]. Row 0 is the header
+# row. The drawing below is a Role management grid with two roles and three columns.
+
+I, B = "input", "button"
+
+
+def ctl(kind=I, enabled=True):
+    return {"kind": kind, "enabled": enabled}
+
+
+def shape(rows):
+    return [[[ctl(*c) if isinstance(c, tuple) else ctl(c) for c in cell] for cell in row] for row in rows]
+
+
+def grid():
+    #            corner   col a        col b          col c
+    return shape([
+        [[], [I], [(B), I], [I]],                          # header: column b is an added column (x, box)
+        [[I, B], [I], [I], [I]],                           # role 1: row box, Clone, three cells
+        [[I, B], [I], [I], [I]],                           # role 2
+    ])
+
+
+def go(node, tmp_path, rows, row, cell, stop, key, ctrl=False):
+    return one(node, tmp_path, "gridTargetIn", rows, {"row": row, "cell": cell, "stop": stop},
+               {"key": key, "ctrl": ctrl})
+
+
+def at(row, cell, stop):
+    return {"row": row, "cell": cell, "stop": stop}
+
+
+def test_gridTarget_is_there_to_call(node, tmp_path):
+    # A new function: this fails (it is not found) until the helper exists.
+    assert go(node, tmp_path, grid(), 1, 1, 0, "ArrowRight") is not None
+
+
+def test_gridTarget_right_and_left_walk_the_row_through_the_header_controls(node, tmp_path):
+    g = grid()
+    # row box -> Clone -> cell a -> cell b -> cell c, and back.
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowRight") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") == at(1, 1, 0)
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowRight") == at(1, 3, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "ArrowLeft") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowLeft") == at(1, 0, 0)
+    # The header row: the x (button) then the box of a column.
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowRight") == at(0, 2, 1)
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowLeft") == at(0, 2, 0)
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowLeft") == at(0, 1, 0)   # the corner has no control
+
+
+def test_gridTarget_stops_at_the_edges_and_does_not_wrap(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 3, 0, "ArrowRight") is None
+    assert go(node, tmp_path, g, 2, 0, 0, "ArrowLeft") is None
+    assert go(node, tmp_path, g, 0, 1, 0, "ArrowLeft") is None          # the corner holds nothing
+    assert go(node, tmp_path, g, 0, 1, 0, "ArrowUp") is None
+    assert go(node, tmp_path, g, 2, 1, 0, "ArrowDown") is None
+
+
+def test_gridTarget_up_and_down_keep_the_column_and_reach_the_header_box(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowDown") == at(2, 2, 0)
+    assert go(node, tmp_path, g, 2, 2, 0, "ArrowUp") == at(1, 2, 0)
+    # From the first body row up to the column's box, not its x.
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowUp") == at(0, 2, 1)
+    assert go(node, tmp_path, g, 1, 1, 0, "ArrowUp") == at(0, 1, 0)
+    # Down from the x goes to the cell below; down from the header box too.
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowDown") == at(1, 2, 0)
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowDown") == at(1, 2, 0)
+
+
+def test_gridTarget_a_row_box_goes_to_the_row_box_and_a_button_to_the_button(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowDown") == at(2, 0, 0)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowDown") == at(2, 0, 1)
+    assert go(node, tmp_path, g, 2, 0, 1, "ArrowUp") == at(1, 0, 1)
+    # The header's corner holds nothing: there is nowhere up from the row's own controls.
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowUp") is None
+    # A row without the button (no edit rights on that row) gives the box instead.
+    odd = grid()
+    odd[2][0] = [ctl(I)]
+    assert go(node, tmp_path, odd, 1, 0, 1, "ArrowDown") == at(2, 0, 0)
+
+
+def test_gridTarget_skips_disabled_controls_in_the_direction_of_travel(node, tmp_path):
+    g = grid()
+    g[1][2] = [ctl(I, False)]
+    g[1][1] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 3, 0, "ArrowLeft") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") == at(1, 3, 0)
+    # Down over a row whose box is disabled lands on the next one that is enabled.
+    g[2][2] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowDown") is None
+    assert go(node, tmp_path, g, 0, 3, 0, "ArrowDown") == at(1, 3, 0)
+    # Nothing enabled that way: no move.
+    for cell in (1, 2, 3):
+        g[1][cell] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") is None
+
+
+def test_gridTarget_home_and_end_go_to_the_ends_of_the_row(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 2, 0, "Home") == at(1, 0, 0)
+    assert go(node, tmp_path, g, 1, 2, 0, "End") == at(1, 3, 0)
+    assert go(node, tmp_path, g, 0, 2, 1, "Home") == at(0, 1, 0)
+    assert go(node, tmp_path, g, 0, 2, 0, "End") == at(0, 3, 0)
+    g[1][3] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 1, 0, "End") == at(1, 2, 0)
+
+
+def test_gridTarget_ctrl_home_and_end_go_to_the_first_and_last_box_never_a_header_box(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 2, 3, 0, "Home", ctrl=True) == at(1, 1, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "End", ctrl=True) == at(2, 3, 0)
+    # A first and last box that are disabled (a read-only user) are skipped.
+    g[1][1] = [ctl(I, False)]
+    g[2][3] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 2, 2, 0, "Home", ctrl=True) == at(1, 2, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "End", ctrl=True) == at(2, 2, 0)
+    # A first row that is disabled whole.
+    for cell in (1, 2, 3):
+        g[1][cell] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 2, 2, 0, "Home", ctrl=True) == at(2, 1, 0)
+
+
+def test_gridTarget_a_grid_of_one_box_and_a_grid_with_no_enabled_box(node, tmp_path):
+    one_box = shape([[[], [I]], [[I], [I]]])
+    for key in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"):
+        assert go(node, tmp_path, one_box, 1, 1, 0, key) in (None, at(0, 1, 0), at(1, 0, 0))
+    assert go(node, tmp_path, one_box, 1, 1, 0, "ArrowRight") is None
+    assert go(node, tmp_path, one_box, 1, 1, 0, "ArrowDown") is None
+    none = shape([[[], [(I, False)]], [[(I, False)], [(I, False)]]])
+    assert go(node, tmp_path, none, 1, 1, 0, "Home", ctrl=True) is None
+
+
+def test_gridTarget_ignores_a_key_that_is_not_a_movement(node, tmp_path):
+    for key in ("a", "Tab", "Enter", " ", "PageDown", "Escape"):
+        assert go(node, tmp_path, grid(), 1, 1, 0, key) is None

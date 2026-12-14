@@ -710,15 +710,19 @@ require([
         if (withBox) {
             $head.append(el('input', 'ea-select-row').attr({
                 type: 'checkbox',
+                // Arrow keys move between a grid's controls; only one is a tab stop (gridKeys).
+                tabindex: '-1',
                 'aria-label': 'Tick or untick every role shown for ' + user.name,
                 title: 'Tick or untick every role shown for ' + user.name
             }));
         }
         // A real button: the name opens the effective-access panel (keyboard and screen reader too).
-        $label.append(el('button', 'ea-user-name ea-user-open btn-link', user.name).attr({
+        var $open = el('button', 'ea-user-name ea-user-open btn-link', user.name).attr({
             type: 'button', 'data-user': user.name, 'aria-haspopup': 'dialog',
             title: 'Show the effective access of ' + user.name
-        }));
+        });
+        if (withBox) { $open.attr('tabindex', '-1'); }
+        $label.append($open);
         if (user.name === state.data.user_name) {
             $tags.append(el('span', 'ea-badge ea-you', 'you'));
         }
@@ -879,17 +883,19 @@ require([
     }
 
     function renderRoles($wrap, users, roles) {
-        var $table = el('table', 'ea-table');
+        // role=grid: a screen reader passes the arrow keys to the page (see common.gridKeys).
+        var $table = el('table', 'ea-table').attr({ role: 'grid', 'aria-label': 'Roles of each user' });
         $table.append(common.colGroup(roles.length));
-        var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
+        var $head = el('tr').attr('data-row', '');
+        $head.append(el('th', 'ea-corner', 'User').attr({ scope: 'col', 'data-col': '' }));
         $.each(roles, function (i, role) {
-            var $th = el('th', 'ea-column').attr('scope', 'col');
+            var $th = el('th', 'ea-column').attr({ scope: 'col', 'data-col': role.name });
             $th.append(el('span', 'ea-column-label').append(el('span', 'ea-column-name', role.name)));
             var title = role.name;
             if (role.imported_roles.length) { title += ' inherits from: ' + role.imported_roles.join(', '); }
             $th.append(el('input', 'ea-select-column').attr({
                 type: 'checkbox',
+                tabindex: '-1',
                 'data-col-index': String(i),
                 'aria-label': 'Tick or untick ' + role.name + ' for every user shown',
                 title: 'Tick or untick ' + role.name + ' for every user shown'
@@ -902,13 +908,14 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         $.each(users, function (j, user) {
-            var $tr = el('tr').append(userHeader(user, true));
+            var $tr = el('tr').attr('data-row', user.name).append(userHeader(user, true));
             $.each(roles, function (i, role) {
                 var cellKey = key(user.name, 'roles', role.name);
                 var reason = user.inherited[role.name];
                 var $td = el('td', 'ea-cell');
                 var $box = el('input').attr({
                     type: 'checkbox',
+                    tabindex: '-1',
                     'data-user': user.name,
                     'data-item': role.name,
                     'aria-label': user.name + ' / ' + role.name
@@ -924,6 +931,7 @@ require([
         refreshSelectBoxes($table[0]);
         $wrap.append($table);
         fitColumnHeads($table[0]);
+        common.gridReady($table[0], 'roles');
     }
 
     // ------------------------------------------------- tick boxes in headers
@@ -1614,7 +1622,9 @@ require([
                 'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
                 'change on a role it hides is kept and still counted in Save. ' +
                 'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
-                'an unsaved change stays. ' +
+                'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
+                'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
+                'Space ticks, and Tab moves on past the grid. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
         return ACCESS_HINT + ' Each field is the value set on the user itself. An empty default app means the ' +
@@ -1886,6 +1896,8 @@ require([
     });
 
     common.columnHighlight($root);
+    // Last, after every page handler on the root: it reads the disabled state they set.
+    common.gridKeys($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

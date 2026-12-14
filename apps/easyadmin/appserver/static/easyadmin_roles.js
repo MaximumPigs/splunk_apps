@@ -777,6 +777,8 @@ require([
         if (withBox) {
             $name.append(el('input', 'ea-select-row').attr({
                 type: 'checkbox',
+                // Arrow keys move between a grid's controls; only one is a tab stop (gridKeys).
+                tabindex: '-1',
                 'aria-label': 'Tick or untick every column shown for ' + role.name,
                 title: 'Tick or untick every column shown for ' + role.name
             }));
@@ -806,6 +808,10 @@ require([
                 'aria-label': 'Clone ' + role.name,
                 title: 'Stage a new role that starts from ' + role.name + '\'s own settings'
             }));
+        }
+        if (withBox) {
+            // One tab stop for the whole grid: the buttons in a row header join the arrow keys.
+            $name.find('button').attr('tabindex', '-1');
         }
         return $name;
     }
@@ -1020,12 +1026,13 @@ require([
             return;
         }
 
-        var $table = el('table', 'ea-table');
+        // role=grid: a screen reader passes the arrow keys to the page (see common.gridKeys).
+        var $table = el('table', 'ea-table').attr({ role: 'grid', 'aria-label': tab.label + ' for each role' });
         $table.append(common.colGroup(columns.length));
-        var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'Role').attr('scope', 'col'));
+        var $head = el('tr').attr('data-row', '');
+        $head.append(el('th', 'ea-corner', 'Role').attr({ scope: 'col', 'data-col': '' }));
         $.each(columns, function (i, column) {
-            var $th = el('th', 'ea-column').attr('scope', 'col');
+            var $th = el('th', 'ea-column').attr({ scope: 'col', 'data-col': column.name });
             var $label = el('span', 'ea-column-label');
             // First, before the name: the label is capped in width and clipped, so an x after
             // a long name would be cut off. Inside the label, so the column stays one box wide.
@@ -1033,6 +1040,7 @@ require([
                 $label.append(el('button', 'ea-discard-one ea-discard-column', '\u00d7')
                     .prop('disabled', state.busy).attr({
                         type: 'button',
+                        tabindex: '-1',
                         'data-item': column.name,
                         'aria-label': 'Discard the added column ' + column.name,
                         title: 'Discard this added column and its unsaved ticks'
@@ -1049,6 +1057,7 @@ require([
             $th.append($label);
             $th.append(el('input', 'ea-select-column').attr({
                 type: 'checkbox',
+                tabindex: '-1',
                 'data-col-index': String(i),
                 'aria-label': 'Tick or untick ' + column.name + ' for every role shown',
                 title: 'Tick or untick ' + column.name + ' for every role shown'
@@ -1061,7 +1070,7 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         $.each(roles, function (j, role) {
-            var $tr = el('tr').append(roleHeader(role, true));
+            var $tr = el('tr').attr('data-row', role.name).append(roleHeader(role, true));
             var cell = (tab.cells[role.name] || {})[field] || { explicit: [], effective: {} };
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
@@ -1071,6 +1080,7 @@ require([
                 var $td = el('td', 'ea-cell');
                 var $box = el('input').attr({
                     type: 'checkbox',
+                    tabindex: '-1',
                     'data-role': role.name,
                     'data-field': field,
                     'data-item': column.name,
@@ -1093,6 +1103,7 @@ require([
         refreshSelectBoxes($table[0]);
         $wrap.append($table);
         fitColumnHeads($table[0]);
+        common.gridReady($table[0], tab.id + SEP + field);
     }
 
     // ------------------------------------------------- tick boxes in headers
@@ -1458,7 +1469,9 @@ require([
                 'Click an outlined cell again to undo that change. The box in a column ' +
                 'or row header ticks or unticks every cell shown in it. The boxes above the grid ' +
                 'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
-                'an unsaved change stays.' + newRoleLegend();
+                'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
+                'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
+                'Space ticks, and Tab moves on past the grid.' + newRoleLegend();
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. An outlined cell is an unsaved change. ' +
@@ -2007,6 +2020,8 @@ require([
     });
 
     common.columnHighlight($root);
+    // Last, after every page handler on the root: it reads the disabled state they set.
+    common.gridKeys($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

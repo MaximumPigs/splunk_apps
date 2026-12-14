@@ -1110,6 +1110,358 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         });
     }
 
+    // ------------------------------------------------ arrow keys in a checkbox grid
+    //
+    // A checkbox grid is one tab stop (a roving tabindex): the arrow keys move between its
+    // controls, Home and End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last
+    // box, and Tab leaves the grid. The controls are the boxes (row header, column header, cells)
+    // and the buttons in the headers (Clone..., the x on a new role or an added column, a user's
+    // name). Only the tab stop has tabindex 0; the page sets -1 on every other one while it
+    // builds the grid (one pass, no second walk over tens of thousands of boxes).
+    //
+    // gridTarget is pure: it works on an accessor, so the rules are unit-tested in Node. Row 0 is
+    // the header row. A position is {row, cell, stop}: the control `stop` of cell number `cell`
+    // (its index in the row) in row `row`.
+
+    // The first enabled control from a position in one direction along a row, the position
+    // itself included. Omit cell and stop to start at the row's end.
+    function scanRow(grid, row, dir, cell, stop) {
+        var count = grid.cells(row);
+        var c = cell === undefined ? (dir > 0 ? 0 : count - 1) : cell;
+        var first = stop !== undefined;
+        while (c >= 0 && c < count) {
+            var stops = grid.stops(row, c);
+            var s = first ? stop : (dir > 0 ? 0 : stops.length - 1);
+            first = false;
+            for (; s >= 0 && s < stops.length; s += dir) {
+                if (stops[s].enabled) { return { row: row, cell: c, stop: s }; }
+            }
+            c += dir;
+        }
+        return null;
+    }
+
+    // A control of the cell for a move that arrives from another row: the same kind as the one
+    // left (a box to a box, a button to a button) and else the other kind, enabled either way.
+    function pickStop(stops, kind) {
+        var other = -1;
+        var i;
+        for (i = 0; i < stops.length; i += 1) {
+            if (!stops[i].enabled) { continue; }
+            if (stops[i].kind === kind) { return i; }
+            if (other < 0) { other = i; }
+        }
+        return other;
+    }
+
+    // The first (dir 1) or last (dir -1) box of a body cell: the first role's first column, or
+    // the last role's last. Never a header box, so Space there cannot discard an added column.
+    function gridEdge(grid, dir) {
+        var rows = grid.rows;
+        var r = dir > 0 ? 1 : rows - 1;
+        for (; r >= 1 && r < rows; r += dir) {
+            var count = grid.cells(r);
+            var c = dir > 0 ? 1 : count - 1;
+            for (; c >= 1 && c < count; c += dir) {
+                var stops = grid.stops(r, c);
+                var s = dir > 0 ? 0 : stops.length - 1;
+                for (; s >= 0 && s < stops.length; s += dir) {
+                    if (stops[s].enabled && stops[s].kind === 'input') { return { row: r, cell: c, stop: s }; }
+                }
+            }
+        }
+        return null;
+    }
+
+    // Where the tab stop goes when the grid has none: the first cell, else (no enabled box in
+    // a body cell: a read-only grid) the first enabled control anywhere.
+    function gridStart(grid) {
+        var found = gridEdge(grid, 1);
+        var r;
+        for (r = 1; !found && r < grid.rows; r += 1) { found = scanRow(grid, r, 1); }
+        return found || (grid.rows ? scanRow(grid, 0, 1) : null);
+    }
+
+    // The control a key moves to, or null (an edge, nothing enabled that way, a key that is not
+    // ours). key: {key: 'ArrowUp', ctrl: bool}.
+    function gridTarget(grid, from, key) {
+        var name = key.key;
+        var dir;
+        if (name === 'ArrowRight') { return scanRow(grid, from.row, 1, from.cell, from.stop + 1); }
+        if (name === 'ArrowLeft') { return scanRow(grid, from.row, -1, from.cell, from.stop - 1); }
+        if (name === 'Home' || name === 'End') {
+            dir = name === 'Home' ? 1 : -1;
+            return key.ctrl ? gridEdge(grid, dir) : scanRow(grid, from.row, dir);
+        }
+        if (name === 'ArrowUp' || name === 'ArrowDown') {
+            dir = name === 'ArrowDown' ? 1 : -1;
+            var kind = grid.stops(from.row, from.cell)[from.stop].kind;
+            var r;
+            for (r = from.row + dir; r >= 0 && r < grid.rows; r += dir) {
+                if (from.cell >= grid.cells(r)) { continue; }
+                var stops = grid.stops(r, from.cell);
+                var at = pickStop(stops, kind);
+                if (at >= 0) { return { row: r, cell: from.cell, stop: at }; }
+            }
+        }
+        return null;
+    }
+
+    // The same on a plain nested array, shape[row][cell] = [{kind, enabled}], for the Node tests.
+    function gridTargetIn(shape, from, key) {
+        return gridTarget({
+            rows: shape.length,
+            cells: function (r) { return shape[r].length; },
+            stops: function (r, c) { return shape[r][c]; }
+        }, from, key);
+    }
+
+    // ---- the DOM side
+
+    var gridMemory = newMap();   // grid id -> the control last held: {row, col, kind, index}
+    // Whether focus was in a grid and on what; pointer: a mouse button went down in this turn.
+    var gridFocus = { inside: false, last: null, pointer: false };
+
+    function gridStops(cell) {
+        return Array.prototype.slice.call(cell.querySelectorAll('input, button'));
+    }
+
+    function rowNumber(table, tr) {
+        return typeof tr.rowIndex === 'number' ? tr.rowIndex : Array.prototype.indexOf.call(table.rows, tr);
+    }
+
+    function gridAccessor(table) {
+        return {
+            rows: table.rows.length,
+            cells: function (r) { return table.rows[r].cells.length; },
+            stops: function (r, c) {
+                return gridStops(table.rows[r].cells[c]).map(function (node) {
+                    return { kind: node.tagName.toLowerCase(), enabled: !node.disabled };
+                });
+            }
+        };
+    }
+
+    function gridOf(node) {
+        var table = node && node.closest ? node.closest('table') : null;
+        return table && table.getAttribute('role') === 'grid' ? table : null;
+    }
+
+    function isControl(node) {
+        return !!node && node.nodeType === 1 && (tagIs(node, 'input') || tagIs(node, 'button'));
+    }
+
+    function positionOf(table, node) {
+        var cell = node.closest('td, th');
+        if (!cell) { return null; }
+        return {
+            row: rowNumber(table, cell.parentNode),
+            cell: cell.cellIndex,
+            stop: gridStops(cell).indexOf(node)
+        };
+    }
+
+    function controlAt(table, pos) {
+        return pos ? gridStops(table.rows[pos.row].cells[pos.cell])[pos.stop] : null;
+    }
+
+    // Makes this control the grid's one tab stop.
+    function setStop(table, node) {
+        var current = table.querySelectorAll('input[tabindex="0"], button[tabindex="0"]');
+        var i;
+        for (i = 0; i < current.length; i += 1) {
+            if (current[i] !== node) { current[i].setAttribute('tabindex', '-1'); }
+        }
+        node.setAttribute('tabindex', '0');
+        var id = table.getAttribute('data-grid');
+        var pos = positionOf(table, node);
+        if (id && pos) {
+            var head = table.rows[0].cells[pos.cell];
+            var same = gridStops(node.closest('td, th')).filter(function (other) {
+                return other.tagName === node.tagName;
+            });
+            gridMemory[id] = {
+                row: table.rows[pos.row].getAttribute('data-row') || '',
+                col: head ? head.getAttribute('data-col') || '' : '',
+                kind: node.tagName.toLowerCase(),
+                index: same.indexOf(node)
+            };
+        }
+    }
+
+    // The remembered control, if its row and column are still drawn. Rows and columns are found
+    // by comparing attributes in script, never with a selector built from a name.
+    function recall(table, memory) {
+        var head = table.rows[0].cells;
+        var column = -1;
+        var r;
+        var c;
+        for (c = 0; c < head.length; c += 1) {
+            if ((head[c].getAttribute('data-col') || '') === memory.col) { column = c; break; }
+        }
+        if (column < 0) { return null; }
+        for (r = 0; r < table.rows.length; r += 1) {
+            if ((table.rows[r].getAttribute('data-row') || '') !== memory.row) { continue; }
+            var cell = table.rows[r].cells[column];
+            var same = cell ? gridStops(cell).filter(function (node) {
+                return node.tagName.toLowerCase() === memory.kind && !node.disabled;
+            }) : [];
+            return same[memory.index] || same[0] || null;
+        }
+        return null;
+    }
+
+    // Keeps the tab stop on an enabled control: when its box became disabled (a user's last
+    // role), it moves to the nearest enabled one in its row, else the grid's first.
+    function ensureStop(table) {
+        var current = table.querySelector('input[tabindex="0"], button[tabindex="0"]');
+        if (current && !current.disabled) { return; }
+        var grid = gridAccessor(table);
+        var pos = current ? positionOf(table, current) : null;
+        var target = null;
+        if (pos) {
+            target = scanRow(grid, pos.row, 1, pos.cell, pos.stop + 1) ||
+                scanRow(grid, pos.row, -1, pos.cell, pos.stop - 1);
+        }
+        target = target || gridStart(grid);
+        if (current) { current.setAttribute('tabindex', '-1'); }
+        if (target) { controlAt(table, target).setAttribute('tabindex', '0'); }
+    }
+
+    // Scrolls the grid's own box so the cell is not under the sticky header row or the sticky
+    // row header, then lets the page scroll if the grid itself is off screen. Without layout
+    // (the Node harness) there is nothing to do.
+    function reveal(node) {
+        var cell = node.closest ? node.closest('td, th') : null;
+        var wrap = cell ? cell.closest('.ea-table-wrap') : null;
+        if (!cell || !cell.getBoundingClientRect) { return; }
+        if (wrap) {
+            var box = wrap.getBoundingClientRect();
+            var at = cell.getBoundingClientRect();
+            var row = cell.parentNode;
+            var inHead = !!row.parentNode && tagIs(row.parentNode, 'thead');
+            var table = cell.closest('table');
+            var top = box.top + wrap.clientTop;
+            var left = box.left + wrap.clientLeft;
+            if (!inHead && table.tHead) { top += table.tHead.getBoundingClientRect().height; }
+            if (cell.cellIndex > 0) { left += row.cells[0].getBoundingClientRect().width; }
+            var bottom = box.top + wrap.clientTop + wrap.clientHeight;
+            var right = box.left + wrap.clientLeft + wrap.clientWidth;
+            if (!inHead) {
+                if (at.top < top) { wrap.scrollTop -= top - at.top; }
+                else if (at.bottom > bottom) { wrap.scrollTop += at.bottom - bottom; }
+            }
+            if (cell.cellIndex > 0) {
+                if (at.left < left) { wrap.scrollLeft -= left - at.left; }
+                else if (at.right > right) { wrap.scrollLeft += at.right - right; }
+            }
+        }
+        if (cell.scrollIntoView) { cell.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+    }
+
+    function focusControl(node) {
+        node.focus({ preventScroll: true });
+        reveal(node);
+    }
+
+    function anyEnabled(table) {
+        var controls = table.querySelectorAll('input, button');
+        var i;
+        for (i = 0; i < controls.length; i += 1) {
+            if (!controls[i].disabled) { return true; }
+        }
+        return false;
+    }
+
+    // Called by a page after each grid it draws is in the document: the tab stop goes back to
+    // the control last held (same row and column, when still drawn), else the first cell. Focus
+    // is moved only when it was in the grid before the redraw took the element away.
+    function gridReady(table, gridId) {
+        table.setAttribute('data-grid', gridId);
+        var target = gridMemory[gridId] ? recall(table, gridMemory[gridId]) : null;
+        // A read-only grid has no enabled control at all, and gridStart would walk every cell to
+        // find that out (about 170 ms on 100,000 boxes, on every redraw): one flat pass says so.
+        if (!target && anyEnabled(table)) {
+            var start = gridStart(gridAccessor(table));
+            target = controlAt(table, start);
+        }
+        if (target) {
+            setStop(table, target);
+            ensureStop(table);
+        }
+        var doc = table.ownerDocument;
+        var lost = gridFocus.inside && gridFocus.last && !doc.documentElement.contains(gridFocus.last) &&
+            (!doc.activeElement || doc.activeElement === doc.body);
+        if (lost) {
+            var stop = table.querySelector('input[tabindex="0"], button[tabindex="0"]');
+            if (stop) { focusControl(stop); gridFocus.last = stop; }
+        }
+    }
+
+    var GRID_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, Home: 1, End: 1 };
+
+    // Binds the delegated handlers once on the page root. Call it after the page's own change
+    // handlers, so the tab stop sees the boxes' disabled state they set.
+    function gridKeys($root) {
+        var root = $root[0];
+
+        $root.on('keydown', function (event) {
+            var native = event.originalEvent || event;
+            var name = native.key;
+            var node = event.target;
+            if (!GRID_KEYS[name] || native.altKey || native.metaKey || native.shiftKey) { return; }
+            if (native.ctrlKey && name !== 'Home' && name !== 'End') { return; }
+            var table = isControl(node) ? gridOf(node) : null;
+            if (!table || !root.contains(table)) { return; }
+            var pos = positionOf(table, node);
+            if (!pos || pos.stop < 0) { return; }
+            event.preventDefault();   // at an edge too: the page must not scroll
+            var to = gridTarget(gridAccessor(table), pos, { key: name, ctrl: !!native.ctrlKey });
+            var next = controlAt(table, to);
+            if (!next) { return; }
+            setStop(table, next);
+            gridFocus.inside = true;
+            gridFocus.last = next;
+            focusControl(next);
+        });
+        $root.on('focusin', function (event) {
+            var node = event.target;
+            var table = isControl(node) ? gridOf(node) : null;
+            if (table && root.contains(table) && positionOf(table, node)) {
+                setStop(table, node);
+                gridFocus.inside = true;
+                gridFocus.last = node;
+                // Tab (or Shift+Tab) back into the grid lands on the box last held, which the
+                // grid's own scrolling may since have put under the sticky header row or role
+                // column: a browser only brings a focused element inside the scroll box, so it
+                // would stay hidden (WCAG 2.4.11). Not on a click: scrolling between mousedown and
+                // mouseup would move the box out from under the pointer and lose the click.
+                if (!gridFocus.pointer) { reveal(node); }
+            } else {
+                gridFocus.inside = false;
+                gridFocus.last = null;
+            }
+        });
+        // A click on bare page, or on a button a browser does not focus on click, is the person
+        // leaving the grid: a later redraw must not take them back. (Not focusout: a browser sends
+        // that, with nothing as the next target, just before it removes a focused element in a
+        // redraw, which is exactly when focus has to be put back.)
+        $(root.ownerDocument).on('mousedown', function (event) {
+            var node = event.target;
+            // The focus a click gives is moved before this turn ends; anything later is not it.
+            gridFocus.pointer = true;
+            setTimeout(function () { gridFocus.pointer = false; }, 0);
+            if (!(isControl(node) && gridOf(node))) {
+                gridFocus.inside = false;
+                gridFocus.last = null;
+            }
+        });
+        $root.on('change', function (event) {
+            var table = gridOf(event.target);
+            if (table && root.contains(table)) { ensureStop(table); }
+        });
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -1148,6 +1500,10 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         helpDisclosure: helpDisclosure,
         colGroup: colGroup,
         columnHighlight: columnHighlight,
+        gridTarget: gridTarget,
+        gridTargetIn: gridTargetIn,
+        gridKeys: gridKeys,
+        gridReady: gridReady,
         REVIEW_CUT: REVIEW_CUT,
         reviewIsLong: reviewIsLong,
         reviewValueText: reviewValueText,

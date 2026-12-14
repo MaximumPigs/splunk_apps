@@ -225,6 +225,28 @@ name, at the corner or outside the grid lights no column, and the settings tabs
 (Providers, Restrictions, Resources) are not affected. The same applies to the
 Roles tab of User management.
 
+**Moving with the keyboard.** Each checkbox tab is one stop in the Tab order:
+**Tab** goes into the grid on one box (the first role's first box the first time,
+and afterwards the one you last held), and the next **Tab** leaves it for the
+next control on the page; **Shift+Tab** comes back to the same box. Inside the
+grid the **arrow keys** move to the next box in that direction, and they stop at
+the edges rather than wrapping. **Home** and **End** go to the first and last
+control of the row, and **Ctrl+Home** and **Ctrl+End** to the first role's first
+box and the last role's last box. **Space** ticks or unticks the box as a click
+does. The row's own controls and the column header's are on the arrow keys too,
+in the order they are drawn: the row's tick-all box, then **Clone...** (or the
+**x** on a role staged as new), then the boxes; and in the header row an added
+column's **x** and then its tick-all box. Up from the first role reaches the
+column's tick-all box. The arrow keys skip a box that is disabled. When the grid
+is drawn again (a filter, **Reload**, switching to another tab and back)
+the Tab stop stays on the same role and column if they are still shown, and
+otherwise goes back to the first box; each tab and attribute remembers its own
+place. The table is a labelled grid ("Capabilities for each role"), and each box
+is labelled "role / column". The settings tabs
+(Providers, Restrictions, Resources) keep the normal Tab order, because the
+arrow keys already work inside their fields. The same applies to the Roles tab of
+User management, where the user's name is the button in the row.
+
 ### Columns that are not known items
 
 A role can hold entries that are not indexes, capabilities or roles on this
@@ -385,7 +407,11 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   checkbox per cell. The role names are drawn at an angle, rising to the right,
   between grid lines that lean at the same angle. Pointing at a box, or moving to
   it with the keyboard, tints its column (header included, with the name
-  underlined) as well as its row, as on Role management.
+  underlined) as well as its row, as on Role management. The grid is one Tab stop
+  and the arrow keys, Home, End, Ctrl+Home, Ctrl+End and Space work as described under
+  "Moving with the keyboard" under [Reading a checkbox](#reading-a-checkbox) on Role management; the
+  user's name button is in the row, before the row's boxes, and the arrow keys skip a box
+  that is disabled (a user's last role).
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason). A user's last ticked role cannot be unticked, because
