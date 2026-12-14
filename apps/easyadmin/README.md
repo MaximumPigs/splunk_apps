@@ -698,6 +698,7 @@ added from the **Types** menu.
 | Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Filter apps by name** or **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, including those the name filter hides, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
+| **Disable** and **Enable** | Stage the ticked objects to be disabled or enabled, written at **Apply**: see [Disabling and enabling objects](#disabling-and-enabling-objects). An object already in that state, one that cannot be toggled and one staged for deletion are left alone, and the message says how many and why. |
 | **Delete** | Stages the ticked objects for deletion. |
 | **Export...** in an app's title | Opens a panel to download the app as a package (`<app>-<version>.spl` or `.tgz`): see [Exporting an app](#exporting-an-app). Shown only to accounts with `admin_all_objects`, and not on the system box or a staged new app. |
 | **Permissions...** in an app's title | Opens a panel with the app's own permissions, as in **Apps > Manage Apps > Permissions**: **Sharing for config-file-only objects** (**This app only** or **All apps (system)**) and a table of read and write roles, **Everyone (\*)** first. A role the app lists that the Splunk instance does not have (for example `sc_admin`) stays in the table, so a change keeps it. Every tick is staged at once: the box gets a `permissions changed` badge with a × that undoes it, and **Undo staged changes** in the panel does the same. Shown only when splunkd says your account may change that app's permissions (`can_change_perms`), and not on the system box or a staged new app. A built-in app has the button once **Show Splunk's built-in apps** is ticked. See [Changing an app's permissions](#changing-an-apps-permissions). |
@@ -706,12 +707,12 @@ added from the **Types** menu.
 | **Clone in this app**, in an object's panel | Stages a second object in the same app at once, asking for nothing: `<name>_clone1`, or `_clone2`, `_clone3`... when that name is taken. For a macro with arguments the number goes before the count (`m(1)` becomes `m_clone1(1)`). It shows as a dashed `clone of <name>` row with a ×: see [Cloning an object](#cloning-an-object). |
 | Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
 | A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
-| **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned and deleted, and names each app whose own permissions change. When a staged change leaves an app with no read role, the confirmation adds `No role will have read access to <app>.` New apps are created first and app permissions last. |
-| The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
+| **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned, disabled, enabled and deleted, and names each app whose own permissions change. When a staged change leaves an app with no read role, the confirmation adds `No role will have read access to <app>.` New apps are created first and app permissions last. |
+| The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings, a disable or enable, or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
 | **Discard changes** | Drops every staged change, after asking. If an open panel also holds typing that is not staged, the same single question names it too (`Discard the staged changes to 1 object and your edit to the setting "definition" of search macro "x"?`), and declining keeps both. |
 
 A staged change is outlined and labelled on the object (`moving from search`,
-`copying to launcher`, `permissions changed`, `will be deleted`). A moved
+`copying to launcher`, `permissions changed`, `will be disabled`, `will be enabled`, `will be deleted`). A moved
 object shows in the box it is moving to, labelled `moving from search`, and
 stays in the box it is leaving until **Apply**, struck through like a deletion
 and labelled `moving to launcher`; that row cannot be ticked or dragged, and
@@ -748,7 +749,7 @@ objects**), one row each, with the same summary line above it.
 | **App** | The app's label, and its folder name under it when that differs. |
 | **Owner** | The owner, as it will be after **Apply**. |
 | **Sharing** | `Private`, `This app`, `All apps` or `System`, in the same colours as the boxes. |
-| **State** | `default` when nothing applies; otherwise `disabled` and a badge for each staged change (`will be deleted`, `moving from search`, `copying to launcher`, `permissions changed`, `settings changed (n)`), each with the same **x** that discards it. |
+| **State** | `default` when nothing applies; otherwise `disabled` and a badge for each staged change (`will be deleted`, `moving from search`, `copying to launcher`, `permissions changed`, `will be disabled`, `will be enabled`, `settings changed (n)`), each with the same **x** that discards it. |
 
 Click a column's name to sort by it, ascending; click it again for descending. The
 sorted column shows an arrow, and a screen reader is told ("Sorted by Owner,
@@ -1209,7 +1210,8 @@ cannot either. (Splunk still lists move and delete actions for a report in
 a default folder, then refuses them; the page goes by Splunk's `removable`
 flag instead. Should Splunk refuse a move anyway, the page stages a copy in
 its place and asks you to apply again.) It can be copied to another app (dragging it there stages a
-copy), and its permissions can still be changed. Whether an object is locked comes from Splunk itself
+copy), and its permissions can still be changed. Where Splunk offers it, it can also be disabled and
+enabled: see [Disabling and enabling objects](#disabling-and-enabling-objects). Whether an object is locked comes from Splunk itself
 for each object, not from a list kept by this app.
 
 Lookup table files are not split into default and local folders, and Splunk
@@ -1234,6 +1236,55 @@ models, KV store collections and alert actions. Field extractions, aliases,
 calculated fields, automatic lookups, source type renaming, tags, dashboards,
 navigation and panels are not covered (their details panel shows the `local`
 layer badges).
+
+### Disabling and enabling objects
+
+**Disable** and **Enable** in the selection bar, and **Disable object** or **Enable object** in an
+object's panel, stage a disable or an enable like any other change: the object shows `will be
+disabled` or `will be enabled` with a ×, and **Apply** writes it after the confirmation counts it
+(`Apply changes to 2 objects: disable 2 objects?`). Disabling stops an object without deleting it
+(a report stops running, a macro stops expanding) and **Enable** undoes it. Nothing is written
+until **Apply**.
+
+- **A mixed selection works.** An object already in the state asked for is not staged, and the
+  message counts it (`1 was already disabled.`). One that cannot be toggled is left alone with the
+  reason, and one staged for deletion is named as left alone. Nothing is refused as a whole.
+- **Why an object cannot be toggled** is decided for each object, and each reason has its own
+  sentence, in the message and beside the panel's disabled button: its type cannot be (Splunk
+  cannot disable or enable it through its REST API), Splunk does not offer the action for this
+  object, or your account cannot change it.
+- **Types.** Reports and alerts, dashboards, macros, event types, tags, field transformations,
+  lookup definitions, workflow actions, time ranges and KV store collections. Not offered: field
+  extractions, field aliases, calculated fields, automatic lookups, source type renaming, lookup
+  table files, alert actions, data models, navigation menus and prebuilt panels. Splunk lists a
+  disable action for a data model and then refuses it (`This handler does not support the
+  enable/disable action`), so the page goes by type and never trusts the link alone. Navigation menus
+  and prebuilt panels have not been tried on a local object, so they are not offered. A dashboard that
+  ships in an app's default folder lists no action, so it is not offered either; one created through
+  the REST API is.
+- **An account that cannot write the object** (a `user`-role account looking at an administrator's
+  shared macro, observed on 10.6.1) is told so: the object is not offered, with `Your account cannot
+  change this object.`, and a request sent anyway is refused for that object with nothing changed.
+- **Owner and sharing are kept.** Disabling or enabling changes only the object's `disabled`
+  setting: the owner, sharing, roles and app stay as they were, and a private object stays private.
+- **Objects in a default folder.** A report that ships in an app's default folder can be enabled and
+  disabled (Splunk writes it as a local override). Its lock stays and **Delete** stays refused.
+- **With other changes.** A disable or enable can go with a move, a permission change and edited
+  settings, and is written last, in the app and namespace the object ends up in, then read back
+  from Splunk. It cannot go with a copy or a deletion. Staging a copy replaces a staged disable or
+  enable, and the reverse, and the page says so (`Replaced the staged copy with a disable`). Staging
+  a deletion drops it, and an object staged for deletion is left alone by **Disable** and **Enable**
+  (its panel button stays unavailable until **Keep this object**).
+- **Already in that state at Apply.** If someone else changed it meanwhile, the object is skipped
+  (`... was already disabled; nothing was changed.`), which counts as neither applied nor failed.
+- **Refused.** Splunk's reason is shown for that object and the change stays staged. If a move or a
+  permission change was written and the disable then failed, the message says which part was done
+  and only the disable stays staged, on the object where it now is.
+- Each write is logged as `action=disable` or `action=enable` (see [Recent changes](#recent-changes)).
+
+Disable and enable use only Splunk's own `<object>/disable` and `<object>/enable` actions. Writing
+`disabled=` to the object itself is never used: on a lookup definition Splunk answered 404 and
+rewrote the stanza with only `disabled = 1`, which destroyed the definition (observed on 10.6.1).
 
 ### Changing an app's permissions
 
@@ -1272,6 +1323,9 @@ splunkd's defaults.
   the permissions are set in the new app. If the move works but the
   permissions are refused, the page says so and keeps the permission change
   staged to retry.
+- Settings are written first, then the move, then the permissions, and a disable or enable last,
+  in the namespace and app where the object ends up (a private object shared with an app lives under
+  `nobody` afterwards; an action sent to its old namespace made a second, private copy).
 - Not atomic across objects. Every object is attempted; any that Splunk
   refuses are listed with its reason and stay staged, while the others are
   applied.
@@ -1341,7 +1395,7 @@ Each row is one change:
 | **Time** | When the change was logged, to the second. |
 | **User** | Who made it. |
 | **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** is logged the same way by Role management and User management, so its page reads **Role or User management**. |
-| **Action** | What was done: Edit role, Create role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
+| **Action** | What was done: Edit role, Create role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
 | **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
 | **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |
 | **Details** | What was written, as the log records it: the attributes of a role edit, the names (never the values) of the settings changed, the permissions set, or Splunk's reason for a refusal. Cut at 300 characters, with `...`. |
@@ -1607,7 +1661,8 @@ objects can be moved into it), `objects`, `roles`, `users` and `warnings`
 `app`, `ns` (the namespace it lives in: its owner for a private object,
 `nobody` otherwise), `owner`, `sharing`, `read`, `write`, `movable`,
 `copyable`, `copy_reason` (`null`, `alertaction` or `global_tag`: why it cannot be
-copied), `cloneable`, `removable`, `can_change_perms` and `local_file` (the path of the local file that
+copied), `cloneable`, `disabled`, `toggleable` (whether it can be disabled or enabled) and `toggle_reason`
+(`null`, `type`, `not_offered` or `no_write`: why not), `removable`, `can_change_perms` and `local_file` (the path of the local file that
 holds a stanza of a locked object, or `null`; only filled in for callers with
 `admin_all_objects`, see [An object that also has local changes](#an-object-that-also-has-local-changes)). With `type`, `ns`, `app` and `name`, it
 returns that one object with its `settings` (all, as splunkd reports them) and,
@@ -1649,10 +1704,15 @@ file has another; it can go with `move_to`, `copy_to` and `acl`, not with
 `delete`, and its names and values are validated (no `=`, `[`, `#`, `eai:` or
 secret names, values up to 65536 characters, control characters other than
 newline and tab refused). Each result also has `settings_applied`. `acl` always carries `sharing` and `owner`; `read` and `write` are ignored for
-`"sharing": "user"`. An empty `write` list leaves no write roles. The response
-has one result per object with `status` of `applied` or `error`, its
-`message`, and `moved_to` when it was moved, plus `applied` and `failed`
-counts. At most 2000 objects per request, and at most 16 MB of request body
+`"sharing": "user"`. An empty `write` list leaves no write roles. `disabled` is `true` to disable and
+`false` to enable (a real boolean: `1` and `"true"` are refused). It can go with `move_to`, `acl` and
+`settings`; it is refused with `delete`, `copy_to` and `clone_as`, and for a type that cannot be
+toggled (HTTP 400, nothing written). The object is re-read first, and refused when Splunk lists no
+such action for it or the caller cannot write it. The response
+has one result per object with `status` of `applied`, `skipped` (already in the state asked for) or
+`error`, its `message`, `moved_to` when it was moved, `acl_applied` when its permissions were written
+and `now_key` when the object is now somewhere else than its `key`, plus `applied` and `failed`
+counts (`skipped` is in neither). At most 2000 objects per request, and at most 16 MB of request body
 (measured in bytes, before the change list is read): a larger request is refused
 with HTTP 413 and nothing is written.
 
@@ -1720,6 +1780,11 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   `sc_admin` may edit), nor on 9.3. Time zone names are checked by the app
   against the names the search head's Python knows, not by Splunk. Where that
   Python has no time zone data, only the shape of the name is checked.
+- Field extractions, field aliases, calculated fields, automatic lookups, source type renaming,
+  lookup table files, alert actions, data models, navigation menus and prebuilt panels cannot be
+  disabled or enabled here, nor can a dashboard that ships in an app's default folder (see
+  [Disabling and enabling objects](#disabling-and-enabling-objects)). Disable and enable were tried on
+  Splunk Enterprise 10.6.1 only, not on 9.3 or Splunk Cloud Platform.
 - App management lists the knowledge object types above. Inputs, indexes and
   search commands are not listed.
 - Objects in an app's `default/` folder cannot be moved or deleted (see

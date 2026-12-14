@@ -20,11 +20,16 @@ HOST = "https://127.0.0.1:8089"
 
 
 def entry(type_id, name, app, owner="nobody", sharing="app", ns=None, local=True,
-          read=("*",), write=("admin",), can_change_perms=True, content=None, fields=None, can_write=True):
+          read=("*",), write=("admin",), can_change_perms=True, content=None, fields=None, can_write=True,
+          toggle=True):
     ns = ns or (owner if sharing == "user" else "nobody")
     links = {"edit": "x", "list": "x"}
     if local:
         links.update({"move": "x", "remove": "x"})
+    # splunkd lists the action that would change the state: disable when enabled, enable when disabled.
+    # ``toggle=False`` is an object that offers neither (a shipped dashboard, a props object).
+    if toggle:
+        links["enable" if (content or {}).get("disabled") else "disable"] = "x"
     return {
         "name": name,
         "id": HOST + apps.object_path(type_id, ns, app, name),
@@ -62,6 +67,8 @@ class FakeGateway(object):
         for type_id, item in objects:
             self.objects[self._path(type_id, item)] = (type_id, item)
         self.refuse_acl = set(refuse_acl)
+        self.refuse_toggle = {}   # path -> the text splunkd refuses a disable or enable with
+        self.ignore_toggle = set()  # paths that answer 200 and change nothing
         self.calls = []
         # Kept apart from calls: some tests assert calls exactly. Which of the
         # two context reads ran matters: capability checks must use the narrow
@@ -157,6 +164,30 @@ class FakeGateway(object):
         type_id, item = self.objects[path]
         item["acl"]["sharing"] = postargs["sharing"]
         item["acl"]["owner"] = postargs["owner"]
+        # A private object lives in its owner's namespace, a shared one in nobody's: the
+        # path changes with the sharing (observed on 10.6.1).
+        new_ns = postargs["owner"] if postargs["sharing"] == "user" else "nobody"
+        new_path = apps.object_path(type_id, new_ns, item["acl"]["app"], item["name"])
+        if new_path != path:
+            del self.objects[path]
+            item["id"] = HOST + new_path
+            self.objects[new_path] = (type_id, item)
+
+    def set_enabled(self, path, disabled):
+        # Observed on 10.6.1: /disable and /enable on an object that is already in that state
+        # answer 200 and change nothing; the links swap; the owner and sharing are kept; a path
+        # in the wrong namespace answers 404.
+        self.calls.append(("set_enabled", path, disabled))
+        if path in self.refuse_toggle:
+            raise GatewayError(self.refuse_toggle[path], status=400)
+        if path not in self.objects:
+            raise GatewayError("Object not found.", status=404)
+        if path in self.ignore_toggle:
+            return
+        type_id, item = self.objects[path]
+        item["content"]["disabled"] = bool(disabled)
+        item["links"].pop("disable" if disabled else "enable", None)
+        item["links"]["enable" if disabled else "disable"] = "x"
 
     def create_object(self, collection, args):
         self.calls.append(("create", collection, dict(args)))
@@ -1760,3 +1791,227 @@ def test_automatic_lookup_shapes_seen_live_with_no_output_and_with_several():
     assert apps.props_copy_args("autolookup", {"content": several}) == {
         "name": "a", "stanza": "st", "transform": "tr", "overwrite": "1", "lookup.field.input.a": "b",
         "lookup.field.output.o": "p", "lookup.field.output.o2": "p2"}
+
+
+# ------------------------------------------------------- disable and enable
+
+def _toggles(gateway):
+    return [c for c in gateway.calls if c[0] == "set_enabled"]
+
+
+def test_build_object_says_whether_it_can_be_disabled_and_why_not():
+    macro = apps.build_object("macro", entry("macro", "m", "search"))
+    assert (macro["toggleable"], macro["toggle_reason"]) == (True, None)
+    off = apps.build_object("lookupdef", entry("lookupdef", "l", "search", content={"disabled": True}))
+    assert off["toggleable"] is True and off["disabled"] is True
+    # splunkd lists a disable action for a data model and then refuses it: the type decides.
+    model = apps.build_object("datamodel", entry("datamodel", "dm", "search"))
+    assert (model["toggleable"], model["toggle_reason"]) == (False, "type")
+    shipped = apps.build_object("view", entry("view", "home", "search", toggle=False))
+    assert (shipped["toggleable"], shipped["toggle_reason"]) == (False, "not_offered")
+    props = apps.build_object("extraction", entry("extraction", "x", "search", toggle=False))
+    assert props["toggle_reason"] == "type"
+    readonly = apps.build_object("macro", entry("macro", "m", "search", can_write=False))
+    assert (readonly["toggleable"], readonly["toggle_reason"]) == (False, "no_write")
+
+
+def test_only_the_types_observed_to_toggle_are_toggleable():
+    on = {t for t, spec in apps.TYPES.items() if spec["toggle"]}
+    assert on == {"savedsearch", "view", "macro", "eventtype", "tag", "transform", "lookupdef",
+                  "workflow", "timerange", "collection"}
+
+
+@pytest.mark.parametrize("value", [1, 0, "1", "true", "false", "", [], {}])
+def test_disabled_must_be_a_real_boolean(value):
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes([change("macro", "m", "search", disabled=value)])
+    assert "'disabled' must be true or false" in str(caught.value)
+
+
+def test_a_change_with_only_disabled_is_a_change():
+    parsed = apps.parse_changes([change("macro", "a", "search", disabled=True),
+                                 change("macro", "b", "search", disabled=False)])
+    assert [c["disabled"] for c in parsed] == [True, False]
+    assert apps.parse_changes([change("macro", "c", "search", delete=True)])[0]["disabled"] is None
+
+
+@pytest.mark.parametrize("raw, message", [
+    (change("macro", "m", "search", delete=True, disabled=True), "cannot also be disabled or enabled"),
+    (change("macro", "m", "search", copy_to="other", disabled=True), "cannot be disabled or enabled in the same Apply"),
+    (change("macro", "m", "search", clone_as="m2", disabled=True), "a clone is staged on its own"),
+    (change("datamodel", "dm", "search", disabled=True), "Data model objects cannot be disabled or enabled"),
+    (change("extraction", "x", "search", disabled=False), "Field extraction objects cannot be disabled or enabled"),
+])
+def test_disabled_is_refused_with_what_it_cannot_go_with(raw, message):
+    with pytest.raises(apps.EasyAdminError) as caught:
+        apps.parse_changes([raw])
+    assert message in str(caught.value)
+
+
+def test_disable_posts_the_action_and_never_a_disabled_field():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)], user="admin")
+    assert (result["applied"], result["failed"]) == (1, 0)
+    assert _toggles(gateway) == [("set_enabled", "/servicesNS/nobody/search/admin/macros/m", True)]
+    assert not [c for c in gateway.calls if c[0] in ("set_conf", "create", "acl", "move", "delete")]
+    assert result["results"][0]["message"] == 'Disabled search macro "m".'
+    assert gateway.objects["/servicesNS/nobody/search/admin/macros/m"][1]["content"]["disabled"] is True
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=False)], user="admin")
+    assert result["results"][0]["message"] == 'Enabled search macro "m".'
+    assert _toggles(gateway)[-1][2] is False
+
+
+def test_an_object_already_in_the_state_is_skipped_and_not_logged_as_a_change(caplog):
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", content={"disabled": True}))])
+    with caplog.at_level("DEBUG"):
+        result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)], user="admin")
+    outcome = result["results"][0]
+    assert outcome["status"] == "skipped"
+    assert outcome["message"] == 'Search macro "m" was already disabled; nothing was changed.'
+    assert (result["applied"], result["failed"]) == (0, 0)
+    assert not _toggles(gateway)
+    assert not [r for r in caplog.records if "action=" in r.getMessage()]
+
+
+def test_a_disable_the_object_no_longer_offers_is_refused_without_writing():
+    # The page read links that have changed since: the fresh read decides.
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", toggle=False))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)])
+    assert result["failed"] == 1
+    assert 'Splunk does not offer to disable search macro "m"' in result["results"][0]["message"]
+    assert not _toggles(gateway)
+
+
+def test_a_read_only_account_is_refused_without_writing():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", can_write=False))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)])
+    assert result["results"][0]["message"] == 'Your account cannot disable "m".'
+    assert not _toggles(gateway)
+
+
+def test_a_refusal_before_the_move_leaves_the_object_where_it_was():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", toggle=False))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", move_to="myapp", disabled=True)])
+    assert result["failed"] == 1
+    assert not [c for c in gateway.calls if c[0] == "move"]
+
+
+def test_a_forged_disable_for_a_data_model_writes_nothing():
+    # splunkd lists "disable" for a data model and then answers 400 to it.
+    gateway = FakeGateway([("datamodel", entry("datamodel", "dm", "search"))])
+    with pytest.raises(apps.EasyAdminError):
+        apps.submit_changes(gateway, [change("datamodel", "dm", "search", disabled=True)])
+    assert not _toggles(gateway)
+
+
+def test_move_and_disable_go_to_the_target_app_and_one_message_says_both():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", move_to="myapp", disabled=True)])
+    outcome = result["results"][0]
+    assert outcome["status"] == "applied" and outcome["moved_to"] == "myapp"
+    assert _toggles(gateway) == [("set_enabled", "/servicesNS/nobody/myapp/admin/macros/m", True)]
+    assert outcome["message"] == 'Moved search macro "m" to "myapp" and disabled it.'
+    assert outcome["now_key"] is None or outcome["now_key"] == apps.object_key("macro", "nobody", "myapp", "m")
+
+
+def test_move_acl_and_disable_say_all_three():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", move_to="myapp", disabled=True, acl={
+        "sharing": "global", "owner": "admin", "read": ["*"], "write": ["admin"]})])
+    assert result["results"][0]["message"] == \
+        'Moved search macro "m" to "myapp", changed its permissions and disabled it.'
+    # settings first, then move, then permissions, the disable last
+    assert [c[0] for c in gateway.calls if c[0] in ("move", "acl", "set_enabled")] == ["move", "acl", "set_enabled"]
+
+
+def test_a_private_object_shared_and_disabled_is_disabled_in_the_namespace_it_ends_up_in():
+    # Observed on 10.6.1: after private -> app the object lives under nobody; a disable sent to the
+    # old admin namespace answered 200 and made a second, private, disabled copy.
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", owner="admin", sharing="user"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", ns="admin", disabled=True, acl={
+        "sharing": "app", "owner": "nobody", "read": ["*"], "write": ["admin"]})])
+    assert result["results"][0]["status"] == "applied", result
+    assert _toggles(gateway) == [("set_enabled", "/servicesNS/nobody/search/admin/macros/m", True)]
+    assert list(gateway.objects) == ["/servicesNS/nobody/search/admin/macros/m"]
+
+
+def test_a_shared_object_made_private_and_disabled_is_disabled_in_the_new_owners_namespace():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True, acl={
+        "sharing": "user", "owner": "bob"})])
+    assert result["results"][0]["status"] == "applied", result
+    assert _toggles(gateway) == [("set_enabled", "/servicesNS/bob/search/admin/macros/m", True)]
+
+
+def test_a_disable_that_splunkd_accepts_but_does_not_carry_out_is_an_error():
+    path = "/servicesNS/nobody/search/admin/macros/m"
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    gateway.ignore_toggle.add(path)
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error"
+    assert outcome["message"] == '"m": Splunk accepted the request, but "m" is still enabled.'
+
+
+def test_a_disable_refused_after_a_move_and_a_permission_change_says_what_was_done():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", owner="admin", sharing="user"))])
+    gateway.refuse_toggle["/servicesNS/nobody/myapp/admin/macros/m"] = "This handler does not support it."
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", ns="admin", move_to="myapp",
+                                                   disabled=True, acl={"sharing": "app", "owner": "nobody",
+                                                                       "read": ["*"], "write": ["admin"]})])
+    outcome = result["results"][0]
+    assert outcome["status"] == "error" and outcome["moved_to"] == "myapp"
+    assert outcome["message"] == ('Moved to "myapp" and its permissions were changed, but it was not '
+                                  'disabled: This handler does not support it.')
+    assert outcome["acl_applied"] is True
+    assert outcome["now_key"] == apps.object_key("macro", "nobody", "myapp", "m")
+
+
+def test_a_plain_refusal_of_a_disable_names_the_object():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    gateway.refuse_toggle["/servicesNS/nobody/search/admin/macros/m"] = "You do not have permission."
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)])
+    assert result["results"][0]["message"] == '"m": You do not have permission.'
+    assert result["results"][0]["now_key"] is None and result["results"][0]["acl_applied"] is False
+
+
+def test_a_move_that_finds_the_object_already_disabled_still_moves_it():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search", content={"disabled": True}))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", move_to="myapp", disabled=True)])
+    outcome = result["results"][0]
+    assert outcome["status"] == "applied"
+    assert outcome["message"] == 'Moved search macro "m" to "myapp". It was already disabled.'
+    assert not _toggles(gateway)
+
+
+def test_settings_then_disable_writes_the_settings_first(monkeypatch):
+    order = []
+    monkeypatch.setattr(apps, "_apply_settings",
+                        lambda gw, ch, user: order.append("settings") or ("applied", 'Changed 1 setting of macro "m".'))
+    gateway = FakeGateway([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True, settings=[
+        {"name": "definition", "value": "x", "previous": "y"}])])
+    outcome = result["results"][0]
+    assert order == ["settings"] and _toggles(gateway)
+    assert outcome["settings_applied"] is True
+    assert outcome["message"] == 'Changed 1 setting of macro "m". Disabled search macro "m".'
+
+
+def test_skipped_counts_as_neither_applied_nor_failed():
+    gateway = FakeGateway([("macro", entry("macro", "a", "search", content={"disabled": True})),
+                           ("macro", entry("macro", "b", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "a", "search", disabled=True),
+                                           change("macro", "b", "search", disabled=True)])
+    assert (result["applied"], result["failed"]) == (1, 0)
+    assert sorted(r["status"] for r in result["results"]) == ["applied", "skipped"]
+
+
+def test_each_write_is_logged_with_the_user_in_the_shape_recent_changes_reads(caplog):
+    gateway = FakeGateway([("macro", entry("macro", "m", "search")),
+                           ("macro", entry("macro", "n", "search", content={"disabled": True}))])
+    with caplog.at_level("INFO"):
+        apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True),
+                                      change("macro", "n", "search", disabled=False)], user="alice")
+    lines = [r.getMessage() for r in caplog.records if "action=" in r.getMessage()]
+    assert 'user=alice action=disable type=macro app=search owner_ns=nobody name="m"' in lines
+    assert 'user=alice action=enable type=macro app=search owner_ns=nobody name="n"' in lines

@@ -359,6 +359,15 @@ def test_management_pages_load_the_shared_script_first(page, view):
     assert [name.strip() for name in scripts.split(",")] == ["easyadmin_common.js", "easyadmin_%s.js" % page]
 
 
+
+def test_the_app_management_description_names_every_bulk_action():
+    """Item 186: the line under the page title lists what the page does; Disable came in 1.34.0."""
+    path = os.path.join(os.path.dirname(STATIC), "..", "default", "data", "ui", "views", "app_management.xml")
+    with open(path, encoding="utf-8") as handle:
+        description = re.search(r"<description>([^<]*)</description>", handle.read()).group(1)
+    for action in ("Move or copy", "permissions", "disable", "delete"):
+        assert action in description
+
 def _top_level_functions(source):
     """name -> text of each function declared at four spaces of indentation (the module body)."""
     found = {}

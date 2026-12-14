@@ -153,7 +153,7 @@ def knowledge_object(type_id, name, app):
         "acl": {"app": app, "owner": "nobody", "sharing": "app", "perms": {"read": ["*"], "write": ["admin"]},
                 "can_change_perms": True, "can_share_app": True, "can_share_global": True,
                 "removable": True, "can_write": True},
-        "links": {"edit": "x", "list": "x", "move": "x", "remove": "x"},
+        "links": {"edit": "x", "list": "x", "move": "x", "remove": "x", "disable": "x"},
         "fields": {},
         "content": {"disabled": False},
     }
@@ -2349,3 +2349,284 @@ def test_owner_no_longer_exists_is_dropped_when_a_reload_brings_an_incomplete_us
 def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[OWNER_MENU])
     assert "nobody or splunk-system-user are never counted" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+# ------------------------------------------------------ disable and enable
+
+DISABLE = 'button[data-fid="disable-selected"]'
+ENABLE = 'button[data-fid="enable-selected"]'
+APPLY = 'button[data-fid="apply"]'
+BADGES = ".ea-object .ea-badge-changed"
+
+
+def toggle_model(**states):
+    """The apps model with named objects changed: ``name=dict(disabled=..., toggleable=..., toggle_reason=...)``."""
+    model = apps_model()
+    # The fake gateway lists its macro under an endpoint the core does not read, so add it as the core builds it.
+    model["objects"].append(apps_core.build_object("macro", knowledge_object("macro", "errors_only", "search")))
+    found = {o["name"]: o for o in model["objects"]}
+    assert set(found) == {"Errors per hour", "Slow requests", "errors_only"}, "the premise: the three objects"
+    assert all(o["toggleable"] for o in found.values()), "the premise: the fake objects list a disable link"
+    for name, changes in states.items():
+        found[name].update(changes)
+    return model
+
+
+def tick(node, tmp_path, name, **overrides):
+    overrides.setdefault("model", toggle_model())
+    return {"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, name, **overrides)}
+
+
+PANEL_DETAILS = {"settings": [], "editable": False, "edit_note": None, "explicit_note": None}
+
+
+def open_panel(key):
+    return {"click": 'button[data-fid="open:%s"]' % key}
+
+
+def key_of(model, name):
+    return [o["key"] for o in model["objects"] if o["name"] == name][0]
+
+
+def test_disable_stages_the_selected_objects_and_apply_posts_disabled_true(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "Errors per hour"), tick(node, tmp_path, "errors_only"), {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES, ".ea-apply"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES).count("will be disabled\u00d7") == 2, names(page, BADGES)
+    assert "Staged 2 objects to be disabled. Apply to disable them." in page["root_text"]
+    assert names(page, ".ea-apply") == ["Apply changes to 2 objects"]
+    answer = {"apps": [], "app_acls": [], "applied": 2, "failed": 0, "restart_required": False, "results": [
+        {"key": key_of(model, n), "status": "applied", "message": 'Disabled "%s".' % n}
+        for n in ("Errors per hour", "errors_only")]}
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}], post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == ["Apply changes to 2 objects: disable 2 objects?"]
+    posts = [r for r in page["requests"] if r["method"] == "POST"]
+    assert len(posts) == 1
+    changes = json.loads(posts[0]["data"])["changes"]
+    assert sorted(c["name"] for c in changes) == ["Errors per hour", "errors_only"]
+    assert all(c["disabled"] is True and "delete" not in c and "move_to" not in c for c in changes), changes
+
+
+def test_enable_stages_disabled_objects_and_apply_posts_disabled_false(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True}, "errors_only": {"disabled": True}})
+    steps = [tick(node, tmp_path, "Errors per hour", model=model), tick(node, tmp_path, "errors_only", model=model),
+             {"click": ENABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}],
+                    probe=[BADGES], post_answer={"apps": [], "app_acls": [], "results": [], "applied": 0, "failed": 0})
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == ["Apply changes to 2 objects: enable 2 objects?"]
+    changes = json.loads([r for r in page["requests"] if r["method"] == "POST"][0]["data"])["changes"]
+    assert [c["disabled"] for c in changes] == [False, False]
+    shown = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert names(shown, BADGES).count("will be enabled\u00d7") == 2
+    assert "Staged 2 objects to be enabled. Apply to enable them." in shown["root_text"]
+
+
+def test_a_mixed_selection_stages_what_it_can_and_counts_the_rest(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True},
+                            "Slow requests": {"toggleable": False, "toggle_reason": "not_offered"}})
+    steps = [tick(node, tmp_path, n, model=model) for n in ("Errors per hour", "Slow requests", "errors_only")]
+    # A fourth, staged for deletion, is left alone: it was staged before.
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": DISABLE}], probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Staged 1 object to be disabled. Apply to disable it." in text
+    assert "1 was already disabled." in text
+    # Navigation menus never reach this reason (their type is refused first), so it names dashboards only.
+    assert ("1 object cannot be disabled here: Splunk does not offer to disable it (some objects that ship in "
+            "an app's default folder, such as dashboards, are like this).") in text
+    assert names(page, BADGES) == ["will be disabled\u00d7"]
+
+
+def test_objects_that_cannot_be_toggled_say_why_for_each_reason(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"toggleable": False, "toggle_reason": "type"},
+                            "Slow requests": {"toggleable": False, "toggle_reason": "no_write"}})
+    steps = [tick(node, tmp_path, n, model=model) for n in ("Errors per hour", "Slow requests")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": DISABLE}], probe=[BADGES])
+    text = page["root_text"]
+    assert ("1 object cannot be disabled here: its type cannot be disabled or enabled through Splunk's REST API "
+            "(field extractions, data models and some others).") in text
+    assert "1 object cannot be disabled here: your account cannot change it." in text
+    assert page["probes"][BADGES] == [] and "Staged 1 object" not in text
+
+
+def test_a_staged_deletion_is_left_alone_and_named_in_the_message(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"click": 'button[data-fid="delete-selected"]'}, {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert "1 object staged for deletion was left alone." in page["root_text"]
+    assert names(page, BADGES) == ["will be deleted\u00d7"]
+
+
+
+def test_staging_a_deletion_drops_a_staged_disable(node, tmp_path):
+    # The README says a deletion replaces a staged disable; Apply must not send both.
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE},
+             {"click": 'button[data-fid="delete-selected"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES) == ["will be deleted\u00d7"]
+
+def test_the_badge_cross_unstages_a_disable_and_focus_returns_to_the_name(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    probe=['button[data-fid="discard:toggle:%s"]' % key])
+    cross = page["probes"]['button[data-fid="discard:toggle:%s"]' % key]
+    assert [c["attrs"]["aria-label"] for c in cross] == ["Discard staged change: will be disabled (errors_only)"]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=steps + [{"click": 'button[data-fid="discard:toggle:%s"]' % key}], probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][BADGES] == []
+    assert page["active"]["attrs"]["data-fid"] == "open:" + key
+    assert 'Discarded the staged change "will be disabled" for "errors_only".' in page["root_text"]
+
+
+def test_the_panel_button_stages_and_unstages_and_the_label_follows_the_state(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True}})
+    macro, report = key_of(model, "errors_only"), key_of(model, "Errors per hour")
+
+    def buttons(page):
+        return {b["text"]: b["disabled"] for b in page["buttons"]}
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[open_panel(macro)], details=PANEL_DETAILS)
+    assert buttons(page)["Disable object"] is False and "Enable object" not in buttons(page)
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[open_panel(report)], details=PANEL_DETAILS)
+    assert buttons(page)["Enable object"] is False and "Disable object" not in buttons(page)
+    staged = [open_panel(macro), {"click": 'button[data-fid="panel-toggle"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=staged, probe=[BADGES, ".ea-panel-state"],
+                    details=PANEL_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert "Keep enabled" in buttons(page) and "Disable object" not in buttons(page)
+    assert names(page, ".ea-panel-state") == ["Staged: will be disabled. Apply to make the change."]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=staged + [{"click": 'button[data-fid="panel-untoggle"]'}], probe=[BADGES],
+                    details=PANEL_DETAILS)
+    assert page["probes"][BADGES] == [] and "Disable object" in buttons(page)
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"toggleable": False, "toggle_reason": "type"}, "Splunk cannot disable or enable objects of this type"),
+    ({"toggleable": False, "toggle_reason": "not_offered"}, "Splunk does not offer to disable or enable this object. "
+     "Some objects that ship in an app's default folder, such as dashboards, are like this."),
+    ({"toggleable": False, "toggle_reason": "no_write"}, "Your account cannot change this object."),
+])
+def test_the_panel_button_is_disabled_with_its_reason_in_view(node, tmp_path, change, reason):
+    model = toggle_model(errors_only=change)
+    key = key_of(model, "errors_only")
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=[open_panel(key)], probe=[".ea-toggle-reason"], details=PANEL_DETAILS)
+    assert {b["text"]: b["disabled"] for b in page["buttons"]}["Disable object"] is True
+    assert reason in names(page, ".ea-toggle-reason")[0]
+
+
+def test_the_panel_button_waits_while_a_deletion_is_staged(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    steps = [open_panel(key), {"click": 'button[data-fid="panel-delete"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[".ea-toggle-reason"],
+                    details=PANEL_DETAILS)
+    assert {b["text"]: b["disabled"] for b in page["buttons"]}["Disable object"] is True
+    assert names(page, ".ea-toggle-reason") == ["This object is staged for deletion."]
+
+
+def test_staging_a_copy_replaces_a_staged_disable_and_the_reverse(node, tmp_path):
+    model = toggle_model()
+    copy = [{"fill": "select.ea-move-target", "value": "launcher", "change": True}, {"click": 'button[data-fid="copy-selected"]'}]
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}] + copy
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert "This replaced 1 staged disable or enable: a copy cannot be disabled or enabled in the same Apply." \
+        in page["root_text"]
+    assert not [t for t in names(page, BADGES) if "disabled" in t]
+    reverse = [tick(node, tmp_path, "errors_only")] + copy + [{"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=reverse, probe=[BADGES])
+    assert "This replaced 1 staged copy: a copy cannot be disabled or enabled in the same Apply." in page["root_text"]
+    assert names(page, BADGES) == ["will be disabled\u00d7"]
+
+
+def test_a_disable_can_be_staged_with_a_move(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"fill": "select.ea-move-target", "value": "myapp", "change": True},
+             {"click": 'button[data-fid="move-selected"]'}, {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    post_answer={"apps": [], "app_acls": [], "results": [], "applied": 0, "failed": 0})
+    assert page["confirms"] == ["Apply changes to 1 object: move 1 object, disable 1 object?"]
+    change = json.loads([r for r in page["requests"] if r["method"] == "POST"][0]["data"])["changes"][0]
+    assert change["move_to"] == "myapp" and change["disabled"] is True
+
+
+def test_a_staged_disable_the_filter_hides_is_counted_as_hidden(node, tmp_path):
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"fill": ".ea-filter", "value": "zzz"}]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps)
+    assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_the_table_counts_a_hidden_staged_disable_and_a_hidden_deletion_in_the_singular(node, tmp_path):
+    # The table sums the hidden counts itself: a count it did not know made the total NaN and the
+    # line read "1 staged deletion are hidden".
+    hide = {"fill": ".ea-filter", "value": "zzz"}
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(),
+                    steps=[tick(node, tmp_path, "errors_only"), {"click": DISABLE}, hide, TO_TABLE])
+    assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(),
+                    steps=[tick(node, tmp_path, "errors_only"), {"click": 'button[data-fid="delete-selected"]'},
+                           hide, TO_TABLE])
+    assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_the_table_shows_the_badge_and_does_not_strike_the_row_through(node, tmp_path):
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps,
+                    probe=[TABLE_ROWS, "tr.ea-deleted"])
+    assert any("will be disabled" in r["text"] for r in page["probes"][TABLE_ROWS])
+    assert page["probes"]["tr.ea-deleted"] == []
+
+
+def test_a_skipped_result_is_told_not_counted_and_leaves_nothing_staged(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    answer = {"apps": [], "app_acls": [], "applied": 0, "failed": 0, "restart_required": False, "results": [
+        {"key": key, "status": "skipped", "message": 'Search macro "errors_only" was already disabled; nothing was changed.'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES, ".ea-apply"],
+                    post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert "Nothing needed to change:" in page["root_text"]
+    assert 'Search macro "errors_only" was already disabled; nothing was changed.' in page["root_text"]
+    assert "Applied changes to 0 objects" not in page["root_text"]
+    assert page["probes"][BADGES] == []
+
+
+def test_a_disable_refused_after_a_move_stays_staged_at_the_new_key_without_the_move(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    moved = apps_core.object_key("macro", "nobody", "myapp", "errors_only")
+    after = toggle_model()
+    for o in after["objects"]:
+        if o["name"] == "errors_only":
+            o.update(app="myapp", key=moved)
+    answer = {"apps": [], "app_acls": [], "applied": 0, "failed": 1, "restart_required": False, "results": [
+        {"key": key, "status": "error", "moved_to": "myapp", "now_key": moved, "acl_applied": True,
+         "message": 'Moved to "myapp" and its permissions were changed, but it was not disabled: refused.'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"fill": "select.ea-move-target", "value": "myapp", "change": True},
+             {"click": 'button[data-fid="move-selected"]'}, {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, later_models=[after],
+                    probe=[BADGES], post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES) == ["will be disabled\u00d7"], page["root_text"]
+    assert "but it was not disabled: refused." in page["root_text"]
+    again = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}],
+                     later_models=[after], post_answer=answer)
+    posts = [json.loads(r["data"])["changes"] for r in again["requests"] if r["method"] == "POST"]
+    assert len(posts) == 2
+    assert posts[1] == [{"type": "macro", "ns": "nobody", "app": "myapp", "name": "errors_only", "disabled": True}]
+
+
+def test_the_legend_help_explains_disable_and_enable(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[{"toggle": ".ea-legend details"}])
+    assert "Disabling an object stops it (a report stops running, a macro stops expanding) without deleting it, " \
+        "and can be undone with Enable." in page["root_text"]

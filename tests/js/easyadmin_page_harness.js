@@ -13,7 +13,9 @@
  * Usage: node easyadmin_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
- *            one repeated; a Reload after the server's data changed), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
+ *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
+ *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
+ *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
@@ -21,7 +23,7 @@
  *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            probe (optional): a list of selectors to report on once the steps have run.
- *   result:  errors, requests (method, url and the body a POST sent), downloads (file names the page saved, and the
+ *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
  *            text of a file it built from strings), reloads, root_text,
  *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs}]}
  *            for every element the selector matches, in document order, so a test can read aria-sort,
@@ -72,6 +74,7 @@ class PageURL extends URL {
     }
 }
 var reloads = [];
+var confirms = [];   // the text of each confirm dialog the page opened
 var modelGets = 0;   // GETs of the page data so far: the first gets config.model, later ones later_models
 
 function note(err) {
@@ -700,6 +703,10 @@ function ajax(options) {
                 xhr.status = 500;
                 deferred.reject(xhr, 'error', 'Internal Server Error');
             }
+        } else if (method === 'GET' && url === config.endpoint && config.details && options.data &&
+                typeof options.data === 'object' && options.data.type) {
+            xhr.status = 200;
+            deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
         } else if (method === 'GET' && url === config.endpoint) {
             if (config.endpoint_status === 200) {
                 xhr.status = 200;
@@ -711,6 +718,9 @@ function ajax(options) {
                 xhr.status = config.endpoint_status;
                 deferred.reject(xhr, 'error', 'error');
             }
+        } else if (method === 'POST' && url === config.endpoint && config.post_answer) {
+            xhr.status = 200;
+            deferred.resolve(newContextValue(JSON.stringify(config.post_answer)), 'success', xhr);
         } else {
             // Nothing is sent anywhere: an unexpected request is recorded and refused.
             xhr.status = 500;
@@ -868,7 +878,7 @@ var windowObject = {
     getComputedStyle: function (el) {
         return { backgroundColor: el === document.body ? config.background : 'rgba(0, 0, 0, 0)' };
     },
-    confirm: function () { return true; },
+    confirm: function (text) { confirms.push(String(text)); return true; },
     setTimeout: function (fn, delay) { return later(fn, delay); },
     clearTimeout: function (id) { cancelled.add(id); },
     // An interval is registered but never fired: a smoke run must end, and nothing the page
@@ -923,6 +933,7 @@ function writeResult() {
     fs.writeFileSync(resultPath, JSON.stringify({
         errors: errors,
         requests: requests,
+        confirms: confirms,
         downloads: downloads,
         reloads: reloads,
         root_text: root.textContent,

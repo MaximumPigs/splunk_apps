@@ -162,6 +162,18 @@ def test_a_move_and_a_delete_name_the_object(splunk, search, macros, me):
     assert (deleted[0]["user"], deleted[0]["result"]) == (me, "Applied")
 
 
+def test_a_disable_and_an_enable_are_logged_with_their_own_actions(splunk, search, macros, me):
+    name = macros()
+    obj = next(o for o in splunk.request("GET", APPS_ENDPOINT)["objects"] if o["type"] == "macro" and o["name"] == name)
+    ref = {"type": obj["type"], "ns": obj["ns"], "app": obj["app"], "name": obj["name"]}
+    assert splunk.request("POST", APPS_ENDPOINT, json_body={"changes": [dict(ref, disabled=True)]})["applied"] == 1
+    disabled = change(search, object=name, action="disable")
+    assert (disabled[0]["user"], disabled[0]["result"]) == (me, "Applied")
+    assert splunk.request("POST", APPS_ENDPOINT, json_body={"changes": [dict(ref, disabled=False)]})["applied"] == 1
+    enabled = change(search, object=name, action="enable")
+    assert (enabled[0]["user"], enabled[0]["result"]) == (me, "Applied")
+
+
 def test_an_app_export_is_read_with_the_exporting_user(splunk, search, me):
     """`User X exported app A` has no user= field: the user and the app come from the line's own words."""
     ea.export_file(splunk, "GET", APPS_ENDPOINT, {"export": "launcher", "merge": "1"})

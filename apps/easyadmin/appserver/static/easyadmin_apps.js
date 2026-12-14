@@ -139,7 +139,7 @@ require([
         byKey: newMap(),       // object key -> object
         typeLabels: newMap(),  // type id -> label
         apps: newMap(),        // app name -> app
-        pending: newMap(),     // object key -> {moveTo, copyTo, acl, del, settings: {name: {value, previous}}}
+        pending: newMap(),     // object key -> {moveTo, copyTo, acl, del, disabled (true, false or null), settings: {name: {value, previous}}}
         // Staged clones: new object key -> {key, type, ns, app, name, source, sourceName}. Apart from
         // pending: one object can have several (name_clone1, name_clone2), and pending holds one entry per object.
         clones: newMap(),
@@ -265,20 +265,32 @@ require([
 
     // Store one object's staged edits, dropping any that match what it is now.
     function setPending(obj, edits) {
-        var pending = state.pending[obj.key] || { moveTo: null, copyTo: null, acl: null, del: false, settings: null };
+        var pending = state.pending[obj.key] ||
+            { moveTo: null, copyTo: null, acl: null, del: false, disabled: null, settings: null };
         if ('moveTo' in edits) {
             pending.moveTo = edits.moveTo === obj.app ? null : edits.moveTo;
             if (pending.moveTo) { pending.copyTo = null; }   // moved or copied, not both
         }
         if ('copyTo' in edits) {
             pending.copyTo = edits.copyTo === obj.app ? null : edits.copyTo;
-            if (pending.copyTo) { pending.moveTo = null; }
+            // A copy and a disable together would leave it unclear which of the two is disabled.
+            if (pending.copyTo) { pending.moveTo = null; pending.disabled = null; }
+        }
+        if ('disabled' in edits) {
+            // Staging the state the object is already in is no change: it drops a staged opposite.
+            pending.disabled = typeof edits.disabled === 'boolean' && edits.disabled !== obj.disabled ?
+                edits.disabled : null;
+            if (pending.disabled !== null) { pending.copyTo = null; }
         }
         if ('acl' in edits) { pending.acl = edits.acl && !sameAcl(edits.acl, currentAcl(obj)) ? edits.acl : null; }
         if ('del' in edits) { pending.del = !!edits.del; }
         if ('settings' in edits) { pending.settings = edits.settings && size(edits.settings) ? edits.settings : null; }
-        if (pending.del) { pending.moveTo = null; pending.copyTo = null; pending.acl = null; pending.settings = null; }
-        if (pending.moveTo || pending.copyTo || pending.acl || pending.del || pending.settings) {
+        if (pending.del) {
+            pending.moveTo = null; pending.copyTo = null; pending.acl = null; pending.settings = null;
+            pending.disabled = null;
+        }
+        if (pending.moveTo || pending.copyTo || pending.acl || pending.del || pending.settings ||
+                typeof pending.disabled === 'boolean') {
             state.pending[obj.key] = pending;
         } else {
             delete state.pending[obj.key];
@@ -332,6 +344,88 @@ require([
         if (app === obj.app) { return true; }
         var key = [obj.type, obj.ns, app, obj.name].join('\u0000');
         return !state.byKey[key] && !state.clones[key];
+    }
+
+    // -------------------------------------------------- disable and enable
+
+    function hasToggle(pending) {
+        return !!pending && typeof pending.disabled === 'boolean';
+    }
+
+    // Why an object cannot be disabled or enabled, in words (model: toggle_reason).
+    function toggleReason(obj) {
+        if (obj.toggle_reason === 'type') {
+            return 'Splunk cannot disable or enable objects of this type through its REST API.' +
+                (obj.type === 'datamodel' ? ' It lists the action for data models but refuses it.' : '');
+        }
+        if (obj.toggle_reason === 'not_offered') {
+            // Navigation menus are refused by type first, so only dashboards are named here.
+            return 'Splunk does not offer to disable or enable this object. Some objects that ship in an app\'s ' +
+                'default folder, such as dashboards, are like this.';
+        }
+        return 'Your account cannot change this object.';
+    }
+
+    // Stage a disable (``disabled`` true) or an enable of the given objects, and say what was left alone and
+    // why: nothing is refused as a whole. Objects already in that state are not staged (staging what an
+    // object is now is no change), so a mixed selection works.
+    function stageToggle(objectKeys, disabled) {
+        var word = disabled ? 'disabled' : 'enabled';
+        var staged = 0;
+        var already = 0;
+        var dropped = 0;
+        var replaced = 0;
+        var deleting = 0;
+        var cannot = { type: 0, not_offered: 0, no_write: 0 };
+        $.each(objectKeys, function (i, objKey) {
+            var obj = state.byKey[objKey];
+            if (!obj) { return; }
+            var before = state.pending[obj.key];
+            if (before && before.del) { deleting += 1; return; }
+            if (!obj.toggleable) { cannot[obj.toggle_reason] = (cannot[obj.toggle_reason] || 0) + 1; return; }
+            if (obj.disabled === disabled) {
+                // Already so. A staged opposite is dropped: the object ends up as it is now.
+                if (hasToggle(before)) { dropped += 1; setPending(obj, { disabled: null }); } else { already += 1; }
+                return;
+            }
+            if (before && before.copyTo) { replaced += 1; }
+            setPending(obj, { disabled: disabled });
+            staged += 1;
+        });
+        var lines = [];
+        if (staged) {
+            lines.push('Staged ' + plural(staged, 'object') + ' to be ' + word + '. Apply to ' +
+                (disabled ? 'disable' : 'enable') + (staged === 1 ? ' it.' : ' them.'));
+        }
+        if (replaced) {
+            lines.push('This replaced ' + plural(replaced, 'staged copy', 'staged copies') +
+                ': a copy cannot be disabled or enabled in the same Apply.');
+        }
+        if (dropped) {
+            lines.push('Dropped the staged ' + (disabled ? 'enable' : 'disable') + ' of ' + plural(dropped, 'object') +
+                ': ' + (dropped === 1 ? 'it is' : 'they are') + ' ' + word + ' already.');
+        }
+        if (already) { lines.push(already + (already === 1 ? ' was' : ' were') + ' already ' + word + '.'); }
+        var their = function (n) { return n === 1 ? 'it' : 'them'; };
+        var verb = disabled ? 'disabled' : 'enabled';
+        if (cannot.type) {
+            lines.push(plural(cannot.type, 'object') + ' cannot be ' + verb + ' here: ' + (cannot.type === 1 ? 'its' : 'their') + ' type cannot be ' +
+                'disabled or enabled through Splunk\'s REST API (field extractions, data models and some others).');
+        }
+        if (cannot.not_offered) {
+            lines.push(plural(cannot.not_offered, 'object') + ' cannot be ' + verb + ' here: Splunk does not offer ' +
+                'to ' + (disabled ? 'disable' : 'enable') + ' ' + their(cannot.not_offered) + ' (some objects that ship in an app\'s ' +
+                'default folder, such as dashboards, are like this).');
+        }
+        if (cannot.no_write) {
+            lines.push(plural(cannot.no_write, 'object') + ' cannot be ' + verb + ' here: your account cannot ' +
+                'change ' + their(cannot.no_write) + '.');
+        }
+        if (deleting) {
+            lines.push(plural(deleting, 'object') + ' staged for deletion ' + (deleting === 1 ? 'was' : 'were') +
+                ' left alone.');
+        }
+        return lines;
     }
 
     // ------------------------------------------------------------- clones
@@ -431,6 +525,7 @@ require([
         var same = 0;
         var clash = [];
         var replaced = 0;
+        var replacedToggles = 0;
         $.each(objectKeys, function (i, objKey) {
             var obj = state.byKey[objKey];
             if (!obj) { return; }
@@ -442,6 +537,7 @@ require([
             if (!clashFree(obj, app)) { clash.push(obj.name); return; }
             var before = state.pending[obj.key];
             if (before && (copy ? before.moveTo : before.copyTo)) { replaced += 1; }
+            if (copy && before && typeof before.disabled === 'boolean') { replacedToggles += 1; }
             setPending(obj, copy ? { copyTo: app, del: false } : { moveTo: app, del: false });
             if (copy) { copied += 1; } else { moved += 1; }
         });
@@ -455,6 +551,10 @@ require([
         if (replaced) {
             lines.push('This replaced ' + plural(replaced, 'staged ' + (mode === 'copy' ? 'move' : 'copy'),
                 'staged ' + (mode === 'copy' ? 'moves' : 'copies')) + ': an object is either moved or copied.');
+        }
+        if (replacedToggles) {
+            lines.push('This replaced ' + plural(replacedToggles, 'staged disable or enable', 'staged disables or enables') +
+                ': a copy cannot be disabled or enabled in the same Apply.');
         }
         if (moved || copied) { lines.push('Apply to make the changes.'); }
         if (clash.length) {
@@ -724,6 +824,7 @@ require([
             } else {
                 if (pending.moveTo) { change.move_to = pending.moveTo; }
                 if (pending.copyTo) { change.copy_to = pending.copyTo; }
+                if (hasToggle(pending)) { change.disabled = pending.disabled; }
                 if (pending.acl) {
                     change.acl = { sharing: pending.acl.sharing, owner: pending.acl.owner,
                         read: pending.acl.read, write: pending.acl.write };
@@ -894,7 +995,7 @@ require([
                 } else {
                     var pending = state.pending[objKey];
                     setPending(obj, { moveTo: pending.moveTo || obj.app, copyTo: pending.copyTo || obj.app,
-                        acl: pending.acl, del: pending.del });
+                        acl: pending.acl, del: pending.del, disabled: hasToggle(pending) ? pending.disabled : null });
                 }
             });
             // A staged clone whose original has gone, or whose name now exists
@@ -983,7 +1084,11 @@ require([
         var edits = 0;
         var deletes = 0;
         var clones = 0;
+        var disables = 0;
+        var enables = 0;
         $.each(changes, function (i, change) {
+            if (change.disabled === true) { disables += 1; }
+            if (change.disabled === false) { enables += 1; }
             if (change.clone_as) { clones += 1; }
             if (change['delete']) { deletes += 1; }
             if (change.settings) { edits += 1; }
@@ -998,6 +1103,8 @@ require([
         if (copies) { parts.push('copy ' + plural(copies, 'object') + ' into another app'); }
         if (edits) { parts.push('change settings of ' + plural(edits, 'object')); }
         if (acls) { parts.push('change the permissions of ' + plural(acls, 'object')); }
+        if (disables) { parts.push('disable ' + plural(disables, 'object')); }
+        if (enables) { parts.push('enable ' + plural(enables, 'object')); }
         if (deletes) { parts.push('delete ' + plural(deletes, 'object')); }
         if (appAcls.length) {
             parts.push('change the permissions of ' + plural(appAcls.length, 'app') + ': ' +
@@ -1085,7 +1192,15 @@ require([
                 // what is left to retry, or Apply would write them again.
                 if (result.settings_applied && pending) {
                     pending.settings = null;
-                    if (!pending.moveTo && !pending.copyTo && !pending.acl && !pending.del) {
+                    if (!pending.moveTo && !pending.copyTo && !pending.acl && !pending.del && !hasToggle(pending)) {
+                        delete state.pending[result.key];
+                    }
+                }
+                // The permissions were written even though a later step failed: do not write them again.
+                if (result.acl_applied && pending) {
+                    pending.acl = null;
+                    if (!pending.moveTo && !pending.copyTo && !pending.del && !hasToggle(pending) &&
+                            !pending.settings) {
                         delete state.pending[result.key];
                     }
                 }
@@ -1095,20 +1210,24 @@ require([
                     pending.copyTo = null;
                     if (!pending.acl) { delete state.pending[result.key]; }
                 }
-                // Moved but not re-permissioned: keep the permission edit,
-                // now addressed at the object's new app, so it can be retried.
-                if (result.moved_to && obj && pending) {
+                // Moved or re-shared but not finished: keep what is left (the permission edit, the
+                // disable or enable), now addressed where the object is, so it can be retried.
+                var nowKey = result.now_key ||
+                    (result.moved_to && obj ? [obj.type, obj.ns, result.moved_to, obj.name].join('\u0000') : null);
+                if (nowKey && nowKey !== result.key && pending) {
                     delete state.pending[result.key];
-                    var movedKey = [obj.type, obj.ns, result.moved_to, obj.name].join('\u0000');
-                    if (pending.acl) {
-                        state.pending[movedKey] = { moveTo: null, acl: pending.acl, del: false, settings: null };
+                    if (pending.acl || hasToggle(pending)) {
+                        state.pending[nowKey] = { moveTo: null, copyTo: null, acl: pending.acl, del: false,
+                            disabled: hasToggle(pending) ? pending.disabled : null, settings: null };
                     }
                 }
             });
             if (body.failed) {
                 state.message = { kind: 'error', lines: ['Applied ' + plural(body.applied, 'change') + '; ' +
                     plural(body.failed, 'item') + ' could not be changed and still show as staged:']
-                    .concat(failures).concat(copiesInstead ? [plural(copiesInstead, 'move was', 'moves were') +
+                    .concat(failures).concat($.map($.grep(body.results || [], function (r) {
+                        return r.status === 'skipped';
+                    }), function (r) { return r.message; })).concat(copiesInstead ? [plural(copiesInstead, 'move was', 'moves were') +
                         ' staged as a copy instead, because ' + (copiesInstead === 1 ? 'that object' : 'those objects') +
                         ' cannot be moved. Apply again to copy ' + (copiesInstead === 1 ? 'it.' : 'them.')] : [])
                     .concat(aclOnOriginal.length ? ['The staged permission change of ' +
@@ -1118,12 +1237,15 @@ require([
                 // Say what was done, object by object (the server words each one).
                 var done = $.map($.grep(body.results || [], function (r) { return r.status !== 'error'; }),
                     function (r) { return r.message; });
+                // An object already in the state asked for was skipped, not changed: it is told, not counted.
+                var changed = $.grep(body.results || [], function (r) { return r.status === 'applied'; }).length;
                 var heading = appLines.length ?
-                    plural(appLines.length, 'app') + ' created' + (done.length ? ', and changes applied to ' +
-                        plural(done.length, 'object') : '') + (aclLines.length ? ', and the permissions of ' +
+                    plural(appLines.length, 'app') + ' created' + (changed ? ', and changes applied to ' +
+                        plural(changed, 'object') : '') + (aclLines.length ? ', and the permissions of ' +
                         plural(aclLines.length, 'app') + ' changed' : '') + ':' :
-                    done.length || !aclLines.length ? 'Applied changes to ' + plural(done.length, 'object') +
+                    changed || (!aclLines.length && !done.length) ? 'Applied changes to ' + plural(changed, 'object') +
                         (aclLines.length ? ' and to the permissions of ' + plural(aclLines.length, 'app') : '') + ':' :
+                        !aclLines.length ? 'Nothing needed to change:' :
                         'Changed the permissions of ' + plural(aclLines.length, 'app') + ':';
                 state.message = { kind: 'success', lines: [heading].concat(appLines).concat(aclLines)
                     .concat(done.slice(0, 10))
@@ -1257,7 +1379,7 @@ require([
     function hiddenStagedByApp() {
         var map = newMap();
         function count(app, kind) {
-            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0, clone: 0 };
+            var entry = map[app] = map[app] || { copy: 0, move: 0, out: 0, del: 0, clone: 0, toggle: 0 };
             entry[kind] += 1;
         }
         $.each(state.data.objects, function (i, obj) {
@@ -1266,6 +1388,7 @@ require([
             if (pending.copyTo) { count(pending.copyTo, 'copy'); }
             if (pending.moveTo) { count(pending.moveTo, 'move'); count(obj.app, 'out'); }
             if (pending.del) { count(obj.app, 'del'); }
+            if (hasToggle(pending)) { count(pending.moveTo || obj.app, 'toggle'); }
         });
         $.each(keys(state.clones), function (i, key) {
             var clone = state.clones[key];
@@ -1282,7 +1405,8 @@ require([
         if (entry.out) { parts.push(plural(entry.out, 'staged move away', 'staged moves away')); }
         if (entry.del) { parts.push(plural(entry.del, 'staged deletion')); }
         if (entry.clone) { parts.push(plural(entry.clone, 'staged clone')); }
-        var total = entry.copy + entry.move + entry.out + entry.del + entry.clone;
+        if (entry.toggle) { parts.push(plural(entry.toggle, 'staged disable or enable', 'staged disables or enables')); }
+        var total = entry.copy + entry.move + entry.out + entry.del + entry.clone + entry.toggle;
         var head = parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0];
         return head + (total === 1 ? ' is' : ' are') + ' hidden by the filters.';
     }
@@ -1837,13 +1961,13 @@ require([
         if (!count && state.view === 'table') {
             // The table has no tick boxes (a later stage adds them); a selection made in Boxes stays.
             $bar.append(el('span', 'ea-muted',
-                'Click an object\'s name to see and change it. To move, copy, re-permission or delete ' +
-                'several at once, switch to Boxes and tick them.'));
+                'Click an object\'s name to see and change it. To move, copy, re-permission, disable or ' +
+                'delete several at once, switch to Boxes and tick them.'));
             return $bar;
         }
         if (!count) {
             $bar.append(el('span', 'ea-muted',
-                'Tick objects to move, copy, re-permission or delete several at once, or drag an object to ' +
+                'Tick objects to move, copy, re-permission, disable or delete several at once, or drag an object to ' +
                 'another app (hold Ctrl, or Cmd on a Mac, to copy instead of moving).'));
             return $bar;
         }
@@ -1871,6 +1995,16 @@ require([
         });
         $bar.append(el('button', 'btn', 'Edit permissions').attr({ type: 'button', 'data-fid': 'bulk-acl' })
             .on('click', function () { openPanel({ mode: 'bulk' }); }));
+        $.each([['Disable', true], ['Enable', false]], function (i, action) {
+            $bar.append(el('button', 'btn', action[0]).attr({ type: 'button',
+                'data-fid': action[0].toLowerCase() + '-selected' })
+                .on('click', function () {
+                    var lines = [];
+                    var within = withinCap(function () { lines = stageToggle(keys(state.selected), action[1]); });
+                    if (within) { state.message = { kind: 'info', lines: lines }; }
+                    render();
+                }));
+        });
         // Reads files, which needs admin_all_objects (the same gate as the app export).
         if (state.data.can_export) {
             $bar.append(el('button', 'btn', 'Export...').attr({ type: 'button', 'data-fid': 'export-selected' })
@@ -1953,6 +2087,8 @@ require([
         }, 'An object with the lock ships in the app\'s default folder: it can be copied or ' +
             're-permissioned, not moved or deleted. ' +
             'Local changes to such an object can be removed only by editing its app\'s local file. ' +
+            'Disabling an object stops it (a report stops running, a macro stops expanding) without deleting it, ' +
+            'and can be undone with Enable. ' +
             'Staged changes are outlined and labelled until you apply them.');
         $legend.append($help);
         return $legend;
@@ -1968,6 +2104,9 @@ require([
         if (pending.moveTo) { parts.push({ kind: 'move', text: 'moving from ' + obj.app }); }
         if (pending.copyTo) { parts.push({ kind: 'copy', text: 'copying to ' + pending.copyTo }); }
         if (pending.acl) { parts.push({ kind: 'acl', text: 'permissions changed' }); }
+        if (hasToggle(pending)) {
+            parts.push({ kind: 'toggle', text: pending.disabled ? 'will be disabled' : 'will be enabled' });
+        }
         if (pending.settings) {
             parts.push({ kind: 'settings', text: 'settings changed (' + size(pending.settings) + ')' });
         }
@@ -1979,13 +2118,14 @@ require([
     }
 
     // Drop one staged change from one object, leaving its other changes.
-    // Prototype-free, so only these five kinds are ever accepted.
+    // Prototype-free, so only these six kinds are ever accepted.
     var DISCARD = newMap();
     DISCARD.del = { del: false };
     DISCARD.move = { moveTo: null };
     DISCARD.copy = { copyTo: null };
     DISCARD.acl = { acl: null };
     DISCARD.settings = { settings: null };
+    DISCARD.toggle = { disabled: null };
 
     // A staged clone's own row: its key is the new object's, not the original's.
     function discardClone(cloneKey) {
@@ -2426,11 +2566,11 @@ require([
     // move is counted where it goes only: the boxes also count "move away" at the source, and
     // adding that here would say one move twice.
     function hiddenStagedTotal(hidden) {
-        var total = { copy: 0, move: 0, out: 0, del: 0, clone: 0 };
+        var total = { copy: 0, move: 0, out: 0, del: 0, clone: 0, toggle: 0 };
         $.each(keys(hidden), function (i, app) {
-            $.each(['copy', 'move', 'del', 'clone'], function (j, kind) { total[kind] += hidden[app][kind]; });
+            $.each(['copy', 'move', 'del', 'clone', 'toggle'], function (j, kind) { total[kind] += hidden[app][kind]; });
         });
-        return total.copy + total.move + total.del + total.clone ? total : null;
+        return total.copy + total.move + total.del + total.clone + total.toggle ? total : null;
     }
 
     function renderTable(apps, byApp, hidden, allTypes) {
@@ -2729,6 +2869,30 @@ require([
         }
 
         var $actions = el('div', 'ea-panel-actions');
+        var toggleNote = null;
+        if (hasToggle(pending)) {
+            $actions.append(el('button', 'btn', obj.disabled ? 'Keep disabled' : 'Keep enabled')
+                .attr({ type: 'button', 'data-fid': 'panel-untoggle' })
+                .on('click', function () { setPending(obj, { disabled: null }); rerender(); }));
+        } else {
+            var wantDisabled = !obj.disabled;
+            var toggleStopped = !obj.toggleable ? toggleReason(obj) :
+                (pending && pending.del ? 'This object is staged for deletion.' : null);
+            $actions.append(el('button', 'btn', wantDisabled ? 'Disable object' : 'Enable object')
+                .attr({ type: 'button', 'data-fid': 'panel-toggle' })
+                .prop('disabled', !!toggleStopped || state.busy)
+                .on('click', function () {
+                    var hadCopy = pending && pending.copyTo;
+                    var fits = withinCap(function () { setPending(obj, { disabled: wantDisabled }); });
+                    if (fits && hadCopy) {
+                        state.message = { kind: 'info', lines: ['Replaced the staged copy with a ' +
+                            (wantDisabled ? 'disable' : 'enable') + ': a copy cannot be disabled or enabled in ' +
+                            'the same Apply.'] };
+                    }
+                    rerender();
+                }));
+            toggleNote = toggleStopped;
+        }
         if (pending && pending.del) {
             $actions.append(el('button', 'btn', 'Keep this object').attr({ type: 'button', 'data-fid': 'panel-undelete' })
                 .on('click', function () { setPending(obj, { del: false }); rerender(); }));
@@ -2744,6 +2908,8 @@ require([
                 .on('click', function () { state.capRefusal = null; delete state.pending[obj.key]; rerender(); }));
         }
         $panel.append($actions);
+        // Visible beside the button, not only a title: a disabled button explains itself.
+        if (toggleNote) { $panel.append(el('p', 'ea-muted ea-toggle-reason', toggleNote)); }
 
         var details = state.details[obj.key];
         if (!details || details === 'loading') {

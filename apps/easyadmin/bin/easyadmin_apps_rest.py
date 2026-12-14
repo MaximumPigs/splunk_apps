@@ -262,6 +262,13 @@ class AppsGateway(roles_rest.SplunkdGateway):
             quote(ns, safe=""), quote(app, safe=""), conf, quote(stanza, safe="")),
             method="POST", postargs=dict(postargs))
 
+    def set_enabled(self, path, disabled):
+        # Only splunkd's own <object>/disable and /enable actions, with an
+        # empty body. Never POST ``disabled=`` to the object itself: it needs
+        # every required argument, and on a lookup definition it answered 404
+        # and rewrote the stanza with only ``disabled = 1``, destroying it.
+        self._request(path + ("/disable" if disabled else "/enable"), method="POST", postargs={})
+
     def delete_object(self, path):
         self._request(path, method="DELETE")
 

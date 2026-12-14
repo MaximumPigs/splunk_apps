@@ -79,33 +79,43 @@ logger = logging.getLogger("easyadmin")
 # A clone keeps the type's name rule (``<name>_clone1``), which only holds for
 # the "fields" types: it would change a tag's value, a props object's class or
 # a lookup file's extension.
+# ``toggle`` says whether the type may be disabled and enabled, through
+# splunkd's own ``<object>/disable`` and ``<object>/enable`` actions (observed
+# on 10.6.1). A link alone is not trusted: data models list ``disable`` and
+# answer both calls with HTTP 400 "This handler does not support the
+# enable/disable action", and the props types, lookup table files and alert
+# actions list neither. Navigation menus and prebuilt panels were not tried
+# on a local object, so they stay off until a live test shows it works.
+# Posting ``disabled=`` to the object itself is never used: it needs every
+# required argument, and on a lookup definition it answered 404 and rewrote
+# the stanza with only ``disabled = 1``, destroying the definition.
 # ``common`` marks what users create day to day (reports, dashboards, lookups,
 # macros...): the page shows those types at first and leaves the
 # administrator's ones (navigation, panels, time ranges...) to be added.
 # admin/directory was not used: on 10.6.1 it omits lookup table files, data
 # models and calculated fields (75 of them on the dev target).
 TYPES = OrderedDict((t["id"], t) for t in (
-    {"id": "savedsearch", "label": "Report or alert", "endpoint": "saved/searches", "common": True, "copy": "fields", "clone": True},
-    {"id": "view", "label": "Dashboard", "endpoint": "data/ui/views", "common": True, "copy": "fields", "clone": True},
-    {"id": "nav", "label": "Navigation menu", "endpoint": "data/ui/nav", "common": False, "copy": "fields", "clone": False},
-    {"id": "panel", "label": "Prebuilt panel", "endpoint": "data/ui/panels", "common": False, "copy": "fields", "clone": True},
-    {"id": "macro", "label": "Search macro", "endpoint": "admin/macros", "common": True, "copy": "fields", "clone": True},
-    {"id": "eventtype", "label": "Event type", "endpoint": "saved/eventtypes", "common": True, "copy": "fields", "clone": True},
-    {"id": "tag", "label": "Tag", "endpoint": "saved/fvtags", "common": True, "copy": "tags", "clone": False},
-    {"id": "extraction", "label": "Field extraction", "endpoint": "data/props/extractions", "common": True, "copy": "props", "clone": False},
-    {"id": "fieldalias", "label": "Field alias", "endpoint": "data/props/fieldaliases", "common": True, "copy": "props", "clone": False},
-    {"id": "calcfield", "label": "Calculated field", "endpoint": "data/props/calcfields", "common": True, "copy": "props", "clone": False},
-    {"id": "autolookup", "label": "Automatic lookup", "endpoint": "data/props/lookups", "common": True, "copy": "props", "clone": False},
+    {"id": "savedsearch", "label": "Report or alert", "endpoint": "saved/searches", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "view", "label": "Dashboard", "endpoint": "data/ui/views", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "nav", "label": "Navigation menu", "endpoint": "data/ui/nav", "common": False, "copy": "fields", "clone": False, "toggle": False},
+    {"id": "panel", "label": "Prebuilt panel", "endpoint": "data/ui/panels", "common": False, "copy": "fields", "clone": True, "toggle": False},
+    {"id": "macro", "label": "Search macro", "endpoint": "admin/macros", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "eventtype", "label": "Event type", "endpoint": "saved/eventtypes", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "tag", "label": "Tag", "endpoint": "saved/fvtags", "common": True, "copy": "tags", "clone": False, "toggle": True},
+    {"id": "extraction", "label": "Field extraction", "endpoint": "data/props/extractions", "common": True, "copy": "props", "clone": False, "toggle": False},
+    {"id": "fieldalias", "label": "Field alias", "endpoint": "data/props/fieldaliases", "common": True, "copy": "props", "clone": False, "toggle": False},
+    {"id": "calcfield", "label": "Calculated field", "endpoint": "data/props/calcfields", "common": True, "copy": "props", "clone": False, "toggle": False},
+    {"id": "autolookup", "label": "Automatic lookup", "endpoint": "data/props/lookups", "common": True, "copy": "props", "clone": False, "toggle": False},
     {"id": "sourcetyperename", "label": "Source type renaming",
-     "endpoint": "data/props/sourcetype-rename", "common": False, "copy": "props", "clone": False},
-    {"id": "transform", "label": "Field transformation", "endpoint": "data/transforms/extractions", "common": False, "copy": "fields", "clone": True},
-    {"id": "lookupdef", "label": "Lookup definition", "endpoint": "data/transforms/lookups", "common": True, "copy": "fields", "clone": True},
-    {"id": "lookupfile", "label": "Lookup table file", "endpoint": "data/lookup-table-files", "common": True, "copy": "lookupfile", "clone": False},
-    {"id": "workflow", "label": "Workflow action", "endpoint": "data/ui/workflow-actions", "common": True, "copy": "fields", "clone": True},
-    {"id": "timerange", "label": "Time range", "endpoint": "data/ui/times", "common": False, "copy": "fields", "clone": True},
-    {"id": "datamodel", "label": "Data model", "endpoint": "datamodel/model", "common": True, "copy": "fields", "clone": True},
-    {"id": "collection", "label": "KV store collection", "endpoint": "storage/collections/config", "common": False, "copy": "fields", "clone": True},
-    {"id": "alertaction", "label": "Alert action", "endpoint": "data/ui/alerts", "common": False, "copy": None, "clone": False},
+     "endpoint": "data/props/sourcetype-rename", "common": False, "copy": "props", "clone": False, "toggle": False},
+    {"id": "transform", "label": "Field transformation", "endpoint": "data/transforms/extractions", "common": False, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "lookupdef", "label": "Lookup definition", "endpoint": "data/transforms/lookups", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "lookupfile", "label": "Lookup table file", "endpoint": "data/lookup-table-files", "common": True, "copy": "lookupfile", "clone": False, "toggle": False},
+    {"id": "workflow", "label": "Workflow action", "endpoint": "data/ui/workflow-actions", "common": True, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "timerange", "label": "Time range", "endpoint": "data/ui/times", "common": False, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "datamodel", "label": "Data model", "endpoint": "datamodel/model", "common": True, "copy": "fields", "clone": True, "toggle": False},
+    {"id": "collection", "label": "KV store collection", "endpoint": "storage/collections/config", "common": False, "copy": "fields", "clone": True, "toggle": True},
+    {"id": "alertaction", "label": "Alert action", "endpoint": "data/ui/alerts", "common": False, "copy": None, "clone": False, "toggle": False},
 ))
 
 SHARING = ("user", "app", "global")
@@ -222,6 +232,22 @@ def copy_block(type_id, sharing):
     return None
 
 
+def toggle_block(type_id, links, acl):
+    """Why an object cannot be disabled or enabled: None, "type", "not_offered" or "no_write".
+
+    Decided per object: the type allows it, splunkd lists the action in this
+    object's links (a shipped dashboard has none, a new one does) and the
+    caller may write it. Links alone are not enough (see TYPES).
+    """
+    if not TYPES[type_id]["toggle"]:
+        return "type"
+    if "disable" not in links and "enable" not in links:
+        return "not_offered"
+    if not _is_true((acl or {}).get("can_write", False)):
+        return "no_write"
+    return None
+
+
 def build_object(type_id, entry):
     """Normalise one REST entry (name, id, acl, links, content) for the page."""
     acl = entry.get("acl") or {}
@@ -256,6 +282,10 @@ def build_object(type_id, entry):
         # Why it cannot be copied (None when it can): the page words the reason.
         "copy_reason": copy_block(type_id, sharing),
         "cloneable": TYPES[type_id]["clone"],
+        # Whether Disable / Enable can be staged, and if not why ("type",
+        # "not_offered" or "no_write"): the page words the reason.
+        "toggleable": toggle_block(type_id, links, acl) is None,
+        "toggle_reason": toggle_block(type_id, links, acl),
         "removable": "remove" in links and _is_true(acl.get("removable", True)),
         "can_change_perms": _is_true(acl.get("can_change_perms")),
         "can_share_global": _is_true(acl.get("can_share_global", True)),
@@ -947,7 +977,9 @@ def parse_changes(raw, allow_empty=False):
 
     Each entry addresses the object where the page last saw it (type, ns,
     app, name) and carries any of: ``move_to`` or ``copy_to`` (an app name),
-    ``acl`` (sharing, owner, read, write) and ``delete`` (true, alone).
+    ``acl`` (sharing, owner, read, write), ``settings`` and ``delete`` (true,
+    alone). ``disabled`` (true to disable, false to enable) goes with a move,
+    ``acl`` or ``settings``, never with ``delete`` or ``copy_to``.
     ``clone_as`` (a new name, alone) makes a second object in the same app;
     its entry is keyed by the *new* object, so one source can have several.
     ``allow_empty`` is for a request that creates apps and changes nothing.
@@ -974,7 +1006,7 @@ def parse_changes(raw, allow_empty=False):
                 raise EasyAdminError('%s: the clone of "%s" must differ in name from it.' % (where, name))
             if not TYPES[type_id]["clone"]:
                 raise EasyAdminError("%s: %s objects cannot be cloned." % (where, TYPES[type_id]["label"]))
-            if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings", "delete")):
+            if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings", "delete", "disabled")):
                 raise EasyAdminError("%s: a clone is staged on its own." % where)
         key = object_key(type_id, ns, app, clone_as if clone_as is not None else name)
         if key in seen:
@@ -982,7 +1014,7 @@ def parse_changes(raw, allow_empty=False):
         seen.add(key)
         change = {"key": key, "type": type_id, "ns": ns, "app": app, "name": name,
                   "move_to": None, "copy_to": None, "acl": None, "delete": False, "settings": None,
-                  "clone_as": clone_as}
+                  "disabled": None, "clone_as": clone_as}
         if clone_as is not None:
             changes.append(change)
             continue
@@ -990,9 +1022,24 @@ def parse_changes(raw, allow_empty=False):
         if entry.get("delete") is not None:
             if entry.get("delete") is not True:
                 raise EasyAdminError("%s: 'delete' must be true when present." % where)
+            if entry.get("disabled") is not None:
+                raise EasyAdminError("%s: a deleted object cannot also be disabled or enabled." % where)
             if any(entry.get(k) is not None for k in ("move_to", "copy_to", "acl", "settings")):
                 raise EasyAdminError("%s: a deleted object cannot also be moved, copied or changed." % where)
             change["delete"] = True
+
+        if entry.get("disabled") is not None:
+            # Exactly a JSON boolean: 1, "1" and "true" are refused so that a
+            # sloppy client cannot disable an object by accident.
+            if not isinstance(entry.get("disabled"), bool):
+                raise EasyAdminError("%s: 'disabled' must be true or false." % where)
+            if entry.get("copy_to") is not None:
+                raise EasyAdminError("%s: a copy cannot be disabled or enabled in the same Apply. "
+                                     "Apply the copy first, then disable the object you mean." % where)
+            if not TYPES[type_id]["toggle"]:
+                raise EasyAdminError("%s: %s objects cannot be disabled or enabled." % (
+                    where, TYPES[type_id]["label"]))
+            change["disabled"] = entry.get("disabled")
 
         if entry.get("settings") is not None:
             change["settings"] = parse_settings(entry.get("settings"), type_id, where)
@@ -1026,7 +1073,8 @@ def parse_changes(raw, allow_empty=False):
                 clean["write"] = _clean_roles(acl.get("write", []), "%s write" % where)
             change["acl"] = clean
 
-        if not (change["delete"] or change["move_to"] or change["copy_to"] or change["acl"] or change["settings"]):
+        if not (change["delete"] or change["move_to"] or change["copy_to"] or change["acl"] or change["settings"]
+                or change["disabled"] is not None):
             raise EasyAdminError("%s for \"%s\" changes nothing." % (where, name))
         changes.append(change)
     return changes
@@ -1420,7 +1468,7 @@ def _apply_one(gateway, change, user):
     if status == "error":
         return status, message, None
     change["settings_applied"] = True
-    if not (change["move_to"] or change["copy_to"] or change["acl"]):
+    if not (change["move_to"] or change["copy_to"] or change["acl"] or change["disabled"] is not None):
         return status, message, None
     try:
         rest = _apply_object(gateway, change, user)
@@ -1428,7 +1476,87 @@ def _apply_one(gateway, change, user):
         return ("error", 'The settings of "%s" were changed, but the rest was not: %s' % (change["name"], error), None)
     if rest[0] == "error":
         return "error", 'The settings of "%s" were changed, but the rest was not: %s' % (change["name"], rest[1]), rest[2]
+    # "skipped" (already in the state asked for) still wrote the settings.
     return "applied", "%s %s" % (message, rest[1]), rest[2]
+
+
+def final_namespace(change):
+    """The namespace an object is in once the staged change is applied.
+
+    A permission change moves a private object to ``nobody`` when it is shared
+    with an app or everyone, and a shared one to its new owner when it is made
+    private (observed on 10.6.1). An action sent to the old namespace answered
+    200 and made a second, private, disabled copy, or answered 404.
+    """
+    acl = change["acl"] if change.get("acl_applied") else None
+    if acl is None:
+        return change["ns"]
+    return acl["owner"] if acl["sharing"] == "user" else "nobody"
+
+
+def _done_text(change, moved_to):
+    """What a failing later step must say was already done, or None."""
+    done = []
+    if moved_to:
+        done.append('moved to "%s"' % moved_to)
+    elif change.get("copied"):
+        done.append('copied to "%s"' % change["copy_to"])
+    if change.get("acl_applied"):
+        done.append("its permissions were changed")
+    if not done:
+        return None
+    text = " and ".join(done)
+    return text[0].upper() + text[1:]
+
+
+def _toggle_step(gateway, change, user, wanted, toggling, moved_to):
+    """Disable or enable the object where it now is. (status, message, moved_to).
+
+    It goes last, to the namespace and app the object ends up in, and the
+    result is read back: splunkd answers 200 to an action it did not carry
+    out (a data model, or the wrong namespace).
+    """
+    type_id, name = change["type"], change["name"]
+    label = TYPES[type_id]["label"].lower()
+    ns, app = final_namespace(change), moved_to or change["app"]
+    word = "disabled" if wanted else "enabled"
+    done = _done_text(change, moved_to)
+    if not toggling:
+        # Someone else already put it in this state: not an error, not a change.
+        logger.debug("user=%s toggle skipped: %s %s is already %s", user, type_id, json.dumps(name), word)
+        if not done and not change.get("settings_applied"):
+            return ("skipped", '%s "%s" was already %s; nothing was changed.' % (
+                TYPES[type_id]["label"], name, word), None)
+        return ("applied", "%s. It was already %s." % (_changed_text(change, label, moved_to, None), word)
+                if done else "It was already %s." % word, moved_to)
+    path = object_path(type_id, ns, app, name)
+    try:
+        gateway.set_enabled(path, wanted)
+        after = get_in_app(gateway, type_id, ns, app, name)
+        if _is_true((after.get("content") or {}).get("disabled", False)) != wanted:
+            raise GatewayError('Splunk accepted the request, but "%s" is still %s.' % (
+                name, "enabled" if wanted else "disabled"))
+    except GatewayError as error:
+        if not done:
+            raise
+        return ("error", "%s, but it was not %s: %s" % (done, word, error), moved_to)
+    logger.info("user=%s action=%s type=%s app=%s owner_ns=%s name=%s",
+                user, "disable" if wanted else "enable", type_id, app, ns, json.dumps(name))
+    return ("applied", "%s." % _changed_text(change, label, moved_to, word), moved_to)
+
+
+def _changed_text(change, label, moved_to, word):
+    """One sentence of what was done: moved, re-permissioned and disabled or enabled."""
+    name = change["name"]
+    parts = []
+    if moved_to:
+        parts.append('moved %s "%s" to "%s"' % (label, name, moved_to))
+    if change.get("acl_applied"):
+        parts.append("changed its permissions" if parts else 'changed the permissions of %s "%s"' % (label, name))
+    if word:
+        parts.append("%s it" % word if parts else '%s %s "%s"' % (word, label, name))
+    text = parts[0] if len(parts) == 1 else "%s and %s" % (", ".join(parts[:-1]), parts[-1])
+    return text[0].upper() + text[1:]
 
 
 def _apply_object(gateway, change, user):
@@ -1454,6 +1582,20 @@ def _apply_object(gateway, change, user):
         logger.info("user=%s action=delete type=%s app=%s owner_ns=%s name=%s",
                     user, type_id, app, ns, json.dumps(name))
         return ("applied", 'Deleted %s "%s" from "%s".' % (label, name, app), None)
+
+    wanted = change["disabled"]
+    current = _is_true((entry.get("content") or {}).get("disabled", False))
+    toggling = wanted is not None and wanted != current
+    if toggling:
+        # Refused before anything is written, so a change that cannot be
+        # completed does not leave half of it done. The links and can_write
+        # come from this fresh read, not from what the page showed.
+        verb = "disable" if wanted else "enable"
+        reason = toggle_block(type_id, links, entry.get("acl"))
+        if reason == "no_write":
+            return "error", 'Your account cannot %s "%s".' % (verb, name), None
+        if reason is not None or verb not in links:
+            return ("error", 'Splunk does not offer to %s %s "%s".' % (verb, label, name), None)
 
     if change["copy_to"]:
         status, message = _copy_one(gateway, change, entry, user)
@@ -1482,12 +1624,12 @@ def _apply_object(gateway, change, user):
         logger.info("user=%s action=move type=%s app=%s to=%s owner_ns=%s name=%s",
                     user, type_id, app, change["move_to"], ns, json.dumps(name))
         moved_to = app = change["move_to"]
+        change["now_app"] = moved_to
         path = object_path(type_id, ns, app, name)
 
     if change["acl"]:
         # Moved or copied already: a refusal now must say that part was done.
-        done = ('Moved to "%s"' % moved_to if moved_to else
-                'Copied to "%s"' % change["copy_to"] if change.get("copied") else None)
+        done = _done_text(change, moved_to)
         acl = entry.get("acl") or {}
         if not _is_true(acl.get("can_change_perms", True)):
             message = 'Your account cannot change the permissions of "%s".' % name
@@ -1500,8 +1642,12 @@ def _apply_object(gateway, change, user):
                 raise
             return ("error", "%s, but %s permissions were not changed: %s" % (
                 done, "the original's" if change.get("copied") else "its", error), moved_to)
+        change["acl_applied"] = True
         logger.info("user=%s action=acl type=%s app=%s owner_ns=%s name=%s acl=%s",
                     user, type_id, app, ns, json.dumps(name), json.dumps(change["acl"], sort_keys=True))
+
+    if wanted is not None:
+        return _toggle_step(gateway, change, user, wanted, toggling, moved_to)
 
     if change["copy_to"]:
         return ("applied", 'Copied %s "%s" to "%s" and changed the original\'s permissions.' % (
@@ -1563,7 +1709,13 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None, raw_app_
         # the same change failed, so it stops staging the copy.
         # copy_instead: the move was refused because the object cannot be
         # moved, and it can be copied; the page offers to stage a copy.
+        now_key = object_key(change["type"], final_namespace(change), change.get("now_app") or change["app"],
+                             change["name"])
         results.append({"key": change["key"], "status": status, "message": message,
+                        # Where the object is now, when an earlier step moved it or changed its
+                        # sharing and a later one failed: the page re-stages what is left there.
+                        "now_key": now_key if now_key != change["key"] else None,
+                        "acl_applied": bool(change.get("acl_applied")),
                         "moved_to": moved_to, "copied_to": change["copy_to"] if change.get("copied") else None,
                         "copy_instead": bool(change.get("copy_instead")),
                         # The settings were written even if a later step failed.
