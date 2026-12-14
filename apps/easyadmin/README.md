@@ -1006,6 +1006,18 @@ and edits that one line only. Dashboards, navigation menus and prebuilt
 panels are XML files whose settings are all their own, and are better edited
 in Splunk's own editors; lookup table files are not settings at all.
 
+**Show in Configuration precedence**, under that note, closes the panel (asking
+first only if typing in it would be lost) and opens the
+[Configuration precedence](#configuration-precedence) tab on the object's file,
+with **Filter stanzas** set to its name, **Any app** chosen and **Include
+stanzas without conflicts** ticked. The object's own stanza is listed first,
+expanded, with the settings it sets in one place only shown too; stanzas whose
+names merely contain the name follow it. Staged changes on the Apps tab are
+kept. It is not offered for private objects, whose files the tab does not read,
+nor for props-based objects. If the file is not found in any app the tab says so
+instead of showing another file, and if the file has no stanza of that name any
+more it says that above the list.
+
 **Filter settings** searches the names and values of the settings. With text
 in it, every matching setting is listed, including settings the object only
 inherits, each labelled `inherited`. Each value is in a code block with a

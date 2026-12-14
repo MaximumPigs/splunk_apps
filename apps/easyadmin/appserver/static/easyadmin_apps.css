@@ -1039,8 +1039,14 @@
     font-weight: normal;
 }
 
-#easyadmin-apps .ea-show-all {
+#easyadmin-apps .ea-show-all,
+#easyadmin-apps .ea-show-precedence {
     padding-left: 0;
+}
+
+#easyadmin-apps .ea-show-precedence {
+    display: block;
+    margin-bottom: 8px;
 }
 
 /* Creating and cloning apps: the pending box, its buttons, the restart notice. */

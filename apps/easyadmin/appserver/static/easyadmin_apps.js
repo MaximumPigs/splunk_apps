@@ -176,7 +176,12 @@ require([
             app: '',           // only stanzas this app sets something in
             all: false,        // include stanzas without conflicts
             open: Object.create(null),     // stanza -> true when expanded
-            single: Object.create(null)    // stanza -> true to show settings set once
+            single: Object.create(null),   // stanza -> true to show settings set once
+            // Set by "Show in Configuration precedence": the stanza to list first, expand and
+            // focus. Any change of file, filter, app or Reload ends it.
+            focus: null,           // {conf, stanza}
+            focusPending: false,   // move keyboard focus to that stanza once it is drawn
+            missing: null          // {conf, stanza}: the object's file is not in the file list
         },
         showBuiltin: false,
         // The Apps tab as boxes or as one sortable table. Not remembered between page loads, like
@@ -1484,8 +1489,10 @@ require([
         if (state.tab === 'conf' && state.data) {
             var conf = state.conf;
             var alertText = conf.error && !conf.loading ? 'Could not read the configuration. ' + conf.error : '';
+            var absent = absentText(conf);
             var statusText = conf.loading ? 'Reading ' + conf.name + '.conf from every app...' :
-                (conf.data && !alertText ? plural(conf.data.conflicting_stanzas, 'stanza') + ' with conflicts in ' +
+                (conf.missing && !conf.data ? missingText(conf.missing) : conf.data && !alertText ?
+                    (absent ? absent + ' ' : '') + plural(conf.data.conflicting_stanzas, 'stanza') + ' with conflicts in ' +
                     conf.data.conf + '.conf.' : '');
             setLive(alertText, statusText);
             return;
@@ -2945,6 +2952,13 @@ require([
         if (explicit) {
             $panel.append(el('p', 'ea-muted', 'From its [' + obj.name + '] stanza in ' + details.explicit_conf +
                 '.conf. Settings it inherits from defaults are listed only when you filter or ask for them.'));
+            // A private object lives under etc/users and a props-based one is a line of a shared
+            // stanza: the tab can show neither, so neither is offered the link.
+            if (details.explicit_conf !== 'props' && obj.sharing !== 'user') {
+                $panel.append(el('button', 'btn btn-link ea-show-precedence', 'Show in Configuration precedence').attr({
+                    type: 'button', 'data-fid': 'panel-precedence'
+                }).on('click', function () { showInPrecedence(obj, details); }));
+            }
         } else {
             $panel.append(el('p', 'ea-muted', details.explicit_note === 'capability' ?
                 'All settings, including inherited defaults: telling the object\'s own settings apart needs the ' +
@@ -3704,16 +3718,22 @@ require([
 
     // ------------------------------------------------- configuration tab
 
+    // Each request takes a number; only the latest one may change the tab, so a slow
+    // answer to an earlier request never overwrites a newer result.
+    var confSeq = 0;
+
     function confRequest(params, done) {
         var conf = state.conf;
+        var seq = ++confSeq;
         conf.loading = true;
         conf.error = null;
         render();
         $.ajax({ url: CONF_ENDPOINT, type: 'GET', dataType: 'json', cache: false,
             data: $.extend({ output_mode: 'json' }, params) })
-            .done(done)
-            .fail(function (xhr) { conf.error = errorText(xhr); })
+            .done(function (body) { if (seq === confSeq) { done(body); } })
+            .fail(function (xhr) { if (seq === confSeq) { conf.error = errorText(xhr); } })
             .always(function () {
+                if (seq !== confSeq) { return; }
                 conf.loading = false;
                 render();
             });
@@ -3724,14 +3744,78 @@ require([
         if (!conf.list) {
             confRequest({}, function (body) {
                 conf.list = body.confs;
-                if ($.inArray(conf.name, conf.list) === -1 && conf.list.length) { conf.name = conf.list[0]; }
+                if ($.inArray(conf.name, conf.list) === -1) {
+                    if (conf.focus) {
+                        // Said plainly: showing another file would answer a question nobody asked.
+                        conf.missing = conf.focus;
+                        conf.name = '';
+                        conf.data = null;
+                        return;
+                    }
+                    if (conf.list.length) { conf.name = conf.list[0]; }
+                }
                 loadConf();
             });
             return;
         }
+        if (!conf.name) { return; }   // waiting for a file to be chosen
         var params = { conf: conf.name };
         if (conf.all) { params.all = '1'; }
-        confRequest(params, function (body) { conf.data = body; });
+        confRequest(params, function (body) {
+            conf.data = body;
+            if (conf.focus && conf.focus.conf === conf.name) {
+                var found = $.grep(body.stanzas, function (stanza) { return stanza.name === conf.focus.stanza; })[0];
+                if (found) {
+                    conf.open[found.name] = true;
+                    conf.single[found.name] = true;   // a new object's stanza is all settings set once
+                    conf.focusPending = true;
+                }
+            }
+        });
+    }
+
+    function missingText(missing) {
+        return missing.conf + '.conf was not found in any app or in etc/system, so the stanza [' +
+            missing.stanza + '] cannot be shown. Choose a file above, or Reload to look again.';
+    }
+
+    // The link's own stanza is not in its file (removed outside the page since the panel
+    // loaded): said on the page and to a screen reader, not left to the generic empty text.
+    function absentText(conf) {
+        if (!conf.data || !conf.focus || conf.focus.conf !== conf.data.conf) { return ''; }
+        var found = $.grep(conf.data.stanzas, function (stanza) { return stanza.name === conf.focus.stanza; });
+        return found.length ? '' : 'No app or etc/system sets a [' + conf.focus.stanza + '] stanza in ' +
+            conf.data.conf + '.conf.';
+    }
+
+    // Selects a tab: the one place that sets the tab, its address and the type menu.
+    function switchTab(id) {
+        state.tab = id;
+        state.typesOpen = false;
+        try {
+            window.history.replaceState(null, '', id === 'conf' ? '#precedence' : '#');
+        } catch (ignore) { /* history may be unavailable in a sandboxed frame */ }
+    }
+
+    // The details panel's link: the precedence tab on the object's file, filtered to its stanza.
+    function showInPrecedence(obj, details) {
+        if (!leavePanel()) { return; }   // the fixed panel would cover the tab; asks if typing is lost
+        var conf = state.conf;
+        conf.focus = { conf: details.explicit_conf, stanza: obj.name };
+        conf.focusPending = false;
+        conf.missing = null;
+        conf.name = details.explicit_conf;
+        conf.filter = obj.name;
+        conf.app = '';        // an app filter could hide the very stanza asked for
+        conf.all = true;      // a stanza without a conflict is listed too
+        conf.open = Object.create(null);
+        conf.single = Object.create(null);
+        conf.data = null;
+        conf.list = null;     // the cached list may predate a file made since
+        switchTab('conf');
+        loadConf();
+        render();
+        focusFid('tab:conf');
     }
 
     function renderTabs() {
@@ -3745,11 +3829,7 @@ require([
                 // Roving tabindex: Tab reaches the active tab; arrows move between them.
                 tabindex: active ? '0' : '-1', 'data-fid': 'tab:' + tab[0]
             }).toggleClass('ea-tab-active', active).on('click', function () {
-                state.tab = tab[0];
-                state.typesOpen = false;
-                try {
-                    window.history.replaceState(null, '', tab[0] === 'conf' ? '#precedence' : '#');
-                } catch (ignore) { /* history may be unavailable in a sandboxed frame */ }
+                switchTab(tab[0]);
                 if (tab[0] === 'conf' && !state.conf.data && !state.conf.loading) { loadConf(); }
                 render();
             });
@@ -3770,11 +3850,15 @@ require([
         var $bar = el('div', 'ea-toolbar');
         var $file = el('select', 'ea-conf-file').attr({ 'aria-label': 'Configuration file', 'data-fid': 'conf-file' })
             .prop('disabled', conf.loading || !conf.list);
+        // While the object's file is missing nothing is chosen, so any real choice is a change.
+        if (!conf.name) { $file.append(el('option', null, 'Choose a file').attr('value', '')); }
         $.each(conf.list || [conf.name], function (i, name) {
             $file.append(el('option', null, name + '.conf').attr('value', name));
         });
         $file.val(conf.name).on('change', function () {
             conf.name = $(this).val();
+            conf.focus = null;
+            conf.missing = null;
             conf.data = null;
             conf.app = '';     // the app may have no copy of the new file
             conf.open = Object.create(null);
@@ -3786,6 +3870,7 @@ require([
             type: 'text', placeholder: 'Filter stanzas', 'aria-label': 'Filter stanzas by name', 'data-fid': 'conf-filter'
         }).val(conf.filter).on('input', function () {
             conf.filter = $(this).val();
+            conf.focus = null;
             render();
         }));
         var $app = el('select', 'ea-conf-app').attr({ 'aria-label': 'Only stanzas set by app', 'data-fid': 'conf-app' });
@@ -3799,6 +3884,7 @@ require([
         });
         $app.val(conf.app).on('change', function () {
             conf.app = $(this).val();
+            conf.focus = null;
             render();
         });
         $bar.append($app);
@@ -3806,6 +3892,7 @@ require([
         $all.append(el('input').attr({ type: 'checkbox', 'data-fid': 'conf-all' }).prop('checked', conf.all)
             .on('change', function () {
                 conf.all = this.checked;
+                conf.focus = null;
                 loadConf();
             }));
         $all.append(document.createTextNode(' Include stanzas without conflicts'));
@@ -3813,6 +3900,11 @@ require([
         $bar.append(el('span', 'ea-actions').append(el('button', 'btn', 'Reload').attr({ type: 'button', 'data-fid': 'conf-reload' })
             .prop('disabled', conf.loading).on('click', function () {
                 conf.list = null;
+                // The missing-file message says "Reload to look again": look for that same file
+                // and stanza, not whichever file happens to be first in the list.
+                if (conf.missing) { conf.name = conf.missing.conf; }
+                conf.focus = conf.missing;
+                conf.missing = null;
                 loadConf();
             })));
         return $bar;
@@ -3904,6 +3996,10 @@ require([
                     .on('click', loadConf));
             }
         }
+        if (conf.missing && !conf.data && !conf.loading) {
+            $wrap.append(el('div', 'ea-message ea-info ea-prec-missing', missingText(conf.missing)));
+            return $wrap;
+        }
         // The explanation is folded away so the stanzas start near the top.
         var $how = el('details', 'ea-prec-how').prop('open', !!conf.howOpen).on('toggle', function () {
             conf.howOpen = this.open;
@@ -3937,6 +4033,14 @@ require([
             return (!needle || stanza.name.toLowerCase().indexOf(needle) !== -1) &&
                 (!conf.app || $.inArray(conf.app, stanza.apps) !== -1);
         });
+        var arrived = conf.focus && conf.focus.conf === conf.data.conf ? conf.focus.stanza : null;
+        if (arrived !== null) {
+            var at = -1;
+            $.each(stanzas, function (i, stanza) { if (stanza.name === arrived) { at = i; } });
+            if (at > 0) { stanzas.unshift(stanzas.splice(at, 1)[0]); }   // before the cap can drop it
+        }
+        var absent = absentText(conf);
+        if (absent) { $wrap.append(el('div', 'ea-message ea-info ea-prec-absent', absent)); }
         var summary = plural(conf.data.conflicting_stanzas, 'stanza') + ' in ' + conf.data.conf + '.conf ' +
             (conf.data.conflicting_stanzas === 1 ? 'has' : 'have') + ' settings with different values in different places.';
         if (stanzas.length !== conf.data.stanzas.length) {
@@ -3963,6 +4067,16 @@ require([
         return $wrap;
     }
 
+    // Once, after the link's stanza is drawn: later renders must not take focus back.
+    function focusArrivedStanza() {
+        var conf = state.conf;
+        if (!conf.focusPending || conf.loading || !conf.focus) { return; }
+        conf.focusPending = false;
+        focusFid('stanza:' + conf.focus.stanza);
+        var active = document.activeElement;
+        if (active && active.scrollIntoView) { active.scrollIntoView({ block: 'nearest' }); }
+    }
+
     function render() {
         common.applyTheme($root);
         if (!$body[0].parentNode) {
@@ -3986,6 +4100,7 @@ require([
         if (state.tab === 'conf') {
             $panel.append(renderConfView());
             restore(snap);
+            focusArrivedStanza();
             return;
         }
         $panel.append(renderToolbar());
