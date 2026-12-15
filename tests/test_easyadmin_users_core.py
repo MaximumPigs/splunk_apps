@@ -526,7 +526,7 @@ def _padded_body(total, change=None):
 
 
 USER_REFUSAL = "This save is 17.2 MB, and one save can send at most 16 MB. Save the changes in smaller batches."
-USER_REFUSAL_LOG = "user=alice action=save refused: request is 18035507 bytes, over the 16777216 byte limit"
+USER_REFUSAL_LOG = "user=alice action=save page=users refused: request is 18035507 bytes, over the 16777216 byte limit"
 
 
 def test_post_over_the_cap_is_refused_before_anything_is_read_or_written():

@@ -14,6 +14,7 @@ import re
 import time
 
 import pytest
+from playwright.sync_api import expect
 
 from splk import ui as splk_ui
 from splk.sandbox import write_user_prefs
@@ -116,8 +117,9 @@ def test_a_user_who_cannot_search_internal_is_told_why(sandbox, web, shot):
     except splk_ui.UiError as exc:
         pytest.fail("Session as the narrow user failed: %s" % exc)
     shot(page, "recent_changes-no-access")
-    text = page.locator("body").inner_text()
-    assert "_internal" in text and "ask an administrator" in text.lower()
+    # A retrying assertion: the view may still be filling in when the heading has appeared.
+    expect(page.locator("body")).to_contain_text("_internal")
+    expect(page.locator("body")).to_contain_text("ask an administrator", ignore_case=True)
     # No table, no filters, and no "no changes" message: there is nothing to filter or to count.
     page.wait_for_timeout(1500)
     # (Splunk keeps a panel whose token is unmet in the page, hidden: so check what is visible.)
@@ -176,8 +178,8 @@ def test_a_check_that_splunk_refuses_says_so_and_what_to_do(web, page, shot):
     except splk_ui.UiError as exc:
         pytest.fail(str(exc))
     shot(page, "recent_changes-check-failed")
-    text = page.locator("body").inner_text()
-    assert "Reload the page" in text and "ask an administrator" in text
+    expect(page.locator("body")).to_contain_text("Reload the page")
+    expect(page.locator("body")).to_contain_text("ask an administrator")
     # Not "checking" for ever, and nothing to filter.
     assert not page.get_by_text(CHECKING).is_visible()
     assert not page.locator('.input-dropdown label:text-is("User")').is_visible()

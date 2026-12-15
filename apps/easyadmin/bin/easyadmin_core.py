@@ -1346,7 +1346,7 @@ def megabytes(count):
     return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
 
 
-def check_request_size(body, user="unknown", action="save", lead="", advice=None):
+def check_request_size(body, user="unknown", action="save", lead="", advice=None, page="unknown"):
     """Refuse a body over MAX_REQUEST_BYTES before it is parsed (HTTP 413).
 
     ``action`` is the word the page's button uses ("save" on the role page,
@@ -1357,11 +1357,16 @@ def check_request_size(body, user="unknown", action="save", lead="", advice=None
     for a request that sends no changes. Pass literals, never text from the
     request: they go into the message and the log line unescaped. Every
     endpoint shares this one check so a fix cannot reach only one of them.
+
+    ``page`` ("roles", "users", "apps") says which endpoint refused. It goes into the log
+    line only, as ``page=``, so Recent changes can tell Role management's refused save from
+    User management's; a caller that gives none logs ``page=unknown``. It stays out of the
+    message because ``action`` is what the person reads there ("This save is ...").
     """
     size = request_size(body)
     if size > MAX_REQUEST_BYTES:
-        logger.warning("user=%s action=%s refused: request is %d bytes, over the %d byte limit",
-                       user, action.lower(), size, MAX_REQUEST_BYTES)
+        logger.warning("user=%s action=%s page=%s refused: request is %d bytes, over the %d byte limit",
+                       user, action.lower(), page, size, MAX_REQUEST_BYTES)
         if advice is None:
             advice = "%s the changes in smaller batches." % (action[:1].upper() + action[1:])
         raise EasyAdminError(
@@ -1495,7 +1500,7 @@ def handle_request(method, body, gateway, user="unknown"):
         if method == "GET":
             return 200, read_model(gateway)
         if method == "POST":
-            check_request_size(body, user=user)
+            check_request_size(body, user=user, page="roles")
             new_roles, changes, delete_roles = extract_request(body)
             return 200, submit_changes(gateway, changes, user=user, raw_new_roles=new_roles,
                                        raw_delete_roles=delete_roles)

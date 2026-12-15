@@ -1245,12 +1245,12 @@ def test_the_apply_refusal_message_and_log_line_are_exact(caplog):
     assert result["messages"][0]["text"] == (
         "This Apply is 17.2 MB, and one Apply can send at most 16 MB. Apply the changes in smaller batches.")
     assert [record.getMessage() for record in caplog.records] == [
-        "user=alice action=apply refused: request is 18035507 bytes, over the 16777216 byte limit"]
+        "user=alice action=apply page=apps refused: request is 18035507 bytes, over the 16777216 byte limit"]
 
 
 EXPORT_REFUSAL = ("Nothing was exported. This export is 17.2 MB, and one export can send at most 16 MB. "
                   "Export fewer objects at a time.")
-EXPORT_REFUSAL_LOG = "user=alice action=export refused: request is 18035507 bytes, over the 16777216 byte limit"
+EXPORT_REFUSAL_LOG = "user=alice action=export page=apps refused: request is 18035507 bytes, over the 16777216 byte limit"
 
 
 def _padded_export(total_bytes, head='{"export_objects": [], "pad": "', tail='"}', as_bytes=False):

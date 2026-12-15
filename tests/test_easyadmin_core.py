@@ -420,7 +420,7 @@ def test_post_over_the_cap_is_refused_before_parsing_and_touches_nothing():
 
 
 ROLE_REFUSAL = "This save is 17.2 MB, and one save can send at most 16 MB. Save the changes in smaller batches."
-ROLE_REFUSAL_LOG = "user=alice action=save refused: request is 18035507 bytes, over the 16777216 byte limit"
+ROLE_REFUSAL_LOG = "user=alice action=save page=roles refused: request is 18035507 bytes, over the 16777216 byte limit"
 
 
 def test_the_role_refusal_message_and_log_line_are_exact(caplog):
@@ -439,9 +439,24 @@ def test_check_request_size_defaults_to_the_role_wording(caplog):
     body = _padded_body(int(17.2 * 1024 * 1024))
     with caplog.at_level("WARNING", logger="easyadmin"):
         with pytest.raises(core.EasyAdminError) as caught:
-            core.check_request_size(body, user="alice")
+            core.check_request_size(body, user="alice", page="roles")
     assert str(caught.value) == ROLE_REFUSAL and caught.value.status == 413
     assert [record.getMessage() for record in caplog.records] == [ROLE_REFUSAL_LOG]
+
+
+def test_the_page_goes_into_the_log_line_only_never_into_the_message(caplog):
+    # Item 197: Recent changes could not tell which page a refused save came from. The key is
+    # log-only because the person reads "This save is ..." and "save roles" would change it.
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        with pytest.raises(core.EasyAdminError) as with_page:
+            core.check_request_size(body, user="alice", page="users")
+        with pytest.raises(core.EasyAdminError) as without:
+            core.check_request_size(body, user="alice")
+    assert str(with_page.value) == str(without.value) == ROLE_REFUSAL
+    assert [record.getMessage() for record in caplog.records] == [
+        ROLE_REFUSAL_LOG.replace("page=roles", "page=users"),
+        ROLE_REFUSAL_LOG.replace("page=roles", "page=unknown")]
     assert core.check_request_size("{}") == 2
 
 
@@ -453,7 +468,7 @@ def test_check_request_size_takes_the_action_word_as_written(caplog):
     assert str(caught.value) == ("This Apply is 17.2 MB, and one Apply can send at most 16 MB. "
                                  "Apply the changes in smaller batches.")
     assert [record.getMessage() for record in caplog.records] == [
-        ROLE_REFUSAL_LOG.replace("action=save", "action=apply")]
+        ROLE_REFUSAL_LOG.replace("action=save page=roles", "action=apply page=unknown")]
 
 
 def test_check_request_size_takes_a_lead_and_closing_advice(caplog):
@@ -466,7 +481,7 @@ def test_check_request_size_takes_a_lead_and_closing_advice(caplog):
                                  "most 16 MB. Export fewer objects at a time.")
     assert caught.value.status == 413
     assert [record.getMessage() for record in caplog.records] == [
-        ROLE_REFUSAL_LOG.replace("action=save", "action=export")]
+        ROLE_REFUSAL_LOG.replace("action=save page=roles", "action=export page=unknown")]
 
 
 def test_query_dict_keeps_the_last_value_and_skips_malformed_pairs():

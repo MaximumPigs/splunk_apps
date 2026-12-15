@@ -1810,9 +1810,9 @@ def handle_request(method, body, query, gateway, user="unknown"):
             # request is refused; an Apply with a setting named export_objects gets the export words.
             if looks_like_export(body):
                 check_request_size(body, user, action="export", lead="Nothing was exported. ",
-                                   advice="Export fewer objects at a time.")
+                                   advice="Export fewer objects at a time.", page="apps")
             else:
-                check_request_size(body, user, action="Apply")
+                check_request_size(body, user, action="Apply", page="apps")
             document = extract_document(body)
             if "export_objects" in document:
                 # Imported here: that module imports this one for the types.

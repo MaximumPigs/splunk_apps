@@ -1556,7 +1556,7 @@ Each row is one change:
 | --- | --- |
 | **Time** | When the change was logged, to the second. |
 | **User** | Who made it. |
-| **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** is logged the same way by Role management and User management, so its page reads **Role or User management**. |
+| **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** names the page it came from: Role management or User management. Refusals logged before version 1.41.0 did not record the page, so they still read **Role or User management**; they are not hidden. |
 | **Action** | What was done: Edit role, Create role, Delete role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
 | **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
 | **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |

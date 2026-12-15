@@ -11,6 +11,7 @@ that shows here proves the ``[props]`` export reaches other apps.
 """
 
 import json
+import random
 import re
 import time
 import urllib.parse
@@ -313,3 +314,41 @@ def test_the_table_is_newest_first(splunk, search, role, me):
     # The role edited above is among the newest rows: nothing from long before it comes first.
     mine = [r["Time"] for r in rows if r["Changed"] == role]
     assert mine and rows[0]["Time"] >= mine[0]
+
+
+# ------------------------------------------------------------ which page a refused save came from (item 197)
+
+OVER_THE_CAP = 16 * 1024 * 1024 + 1024
+
+
+def refusal_rows(search, action, size):
+    """The page's own rows for the refusal of a request of exactly ``size`` bytes.
+
+    Each request below is padded to a length no other test sends, so its row is found by
+    its size alone: counting all refusals in a sliding window instead would go wrong when
+    another test's refusal is indexed late or ages out of the window mid-poll.
+    """
+    return wait_for_rows(search, view_search(action=action)
+                         + ' | where Details="refused: request is %d bytes, over the %d byte limit"'
+                         % (size, 16 * 1024 * 1024) + " | table Page Action Changed Result")
+
+
+@pytest.mark.parametrize("endpoint, action, page", [
+    (ea.ENDPOINT, "save", "Role management"),
+    (USERS_ENDPOINT, "save", "User management"),
+    (APPS_ENDPOINT, "apply", "App management"),
+])
+def test_a_refused_save_is_listed_under_the_page_it_came_from(splunk, search, endpoint, action, page):
+    body = {"changes": [], "pad": "x" * (OVER_THE_CAP + random.randrange(1, 1000000))}
+    # What the client sends (json.dumps with its default separators), so the logged size.
+    size = len(json.dumps(body).encode("utf-8"))
+    with pytest.raises(SplunkError) as caught:
+        splunk.request("POST", endpoint, json_body=body)
+    assert caught.value.status == 413
+    # What the person reads is unchanged: no page word in the sentence.
+    assert ("This %s is" % ("Apply" if action == "apply" else "save")) in str(caught.value)
+    rows = refusal_rows(search, action, size)
+    # One row, under the page that refused it: not "Role or User management", the name both
+    # pages shared before the log said which one it was.
+    assert [r["Page"] for r in rows] == [page], rows
+    assert rows[0]["Changed"] == "The whole request" and rows[0]["Result"] == "Not applied", rows

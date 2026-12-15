@@ -318,3 +318,48 @@ def test_the_page_script_only_hands_the_theme_to_the_shared_helper():
     code = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
     assert "common.start(" in code
     assert not re.search(r"\.html\(|innerHTML|\.append\(|\.text\(|document\.write|eval\(", code)
+
+
+# ---------------------------------------------------------------- the page a refusal came from (item 197)
+
+def page_rex():
+    """The view's rex that reads the log-only ``page=`` key of a refusal, as a Python regex."""
+    found = [line for line in table_query().splitlines() if line.startswith("| rex ") and "ea_page" in line]
+    assert len(found) == 1, found
+    return re.compile(re.search(STRING, found[0]).group(1).replace("(?<", "(?P<"))
+
+
+def test_every_size_refusal_in_the_app_names_its_page():
+    """A new endpoint that calls check_request_size without page= would read as 'Role or User management'."""
+    calls = 0
+    for path in sorted(BIN.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "check_request_size"):
+                calls += 1
+                keys = {keyword.arg: keyword.value for keyword in node.keywords}
+                assert "page" in keys and isinstance(keys["page"], ast.Constant), "%s:%d" % (path.name, node.lineno)
+    assert calls >= 4, "the scan found %d calls; has the helper been renamed?" % calls
+
+
+@pytest.mark.parametrize("line, page", [
+    ("WARNING user=admin action=save page=roles refused: request is 2 bytes, over the 1 byte limit", "roles"),
+    ("WARNING user=admin action=save page=users refused: request is 2 bytes, over the 1 byte limit", "users"),
+    ("WARNING user=admin action=apply page=apps refused: request is 2 bytes, over the 1 byte limit", "apps"),
+    # Lines written before the key existed carry no page, and say so.
+    ("WARNING user=admin action=save refused: request is 2 bytes, over the 1 byte limit", None),
+    # A written value cannot pose as the key: only the fixed place after action= counts.
+    ('INFO user=admin role=r1 updated {"srchFilter": "action=save page=users"}', None),
+])
+def test_the_view_reads_the_page_from_the_fixed_place_in_the_line(line, page):
+    found = page_rex().search("2026-12-13 10:00:00,000 " + line)
+    assert (found.group("ea_page") if found else None) == page
+
+
+def test_a_refused_save_reads_as_the_page_it_came_from_and_older_lines_keep_the_shared_name():
+    query = table_query()
+    page = next(line for line in query.splitlines() if line.startswith("| eval Page="))
+    assert 'ea_page="roles","Role management"' in page
+    assert 'ea_page="users","User management"' in page
+    assert '"Role or User management"' in page  # lines written before the key existed
+    # The key is not part of what Details says: it has its own column.
+    assert '"^action=\\S+ page=[a-z]+ "' in query

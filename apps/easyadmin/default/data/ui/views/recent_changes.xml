@@ -137,10 +137,12 @@
 | sort 0 - _time
 | rex "^\S+ \S+ [A-Z]+ user=\S+ action=\S+ type=(?&lt;ea_type&gt;\S+) app=(?&lt;ea_app&gt;\S+) (?:to=(?&lt;ea_to&gt;\S+) )?"
 | rex "^\S+ \S+ [A-Z]+ User \S+ exported knowledge objects: objects=(?&lt;ea_n&gt;\d+)"
+| rex "^\S+ \S+ [A-Z]+ user=\S+ action=\S+ page=(?&lt;ea_page&gt;[a-z]+) "
 | eval ea_rest=replace(_raw, "(?s)^\S+ \S+ [A-Z]+ (?:user=\S+ |User \S+ exported )", "")
+| eval ea_rest=replace(ea_rest, "^action=\S+ page=[a-z]+ ", "")
 | eval ea_rest=replace(ea_rest, "^(?:action=\S+ |role=\S+ |target=\S+ |app [^\s:]+: |knowledge objects: )", "")
 | eval ea_rest=replace(ea_rest, "^(?:type=\S+ app=\S+ (?:to=\S+ )?owner_ns=\S+ name=\"(?:[^\"\\\\]|\\\\.)*\" ?|app=\"(?:[^\"\\\\]|\\\\.)*\" ?|object=\"(?:[^\"\\\\]|\\\\.)*\" ?)", "")
-| eval Page=case(action IN ("edit_role","create_role","delete_role"),"Role management", action="edit_user","User management", action="save","Role or User management", true(),"App management")
+| eval Page=case(action IN ("edit_role","create_role","delete_role"),"Role management", action="edit_user","User management", action="save",case(ea_page="roles","Role management", ea_page="users","User management", true(),"Role or User management"), true(),"App management")
 | eval Action=case(action="edit_role","Edit role", action="create_role","Create role", action="delete_role","Delete role", action="edit_user","Edit user", action="move","Move object", action="copy","Copy object", action="clone","Clone object", action="acl","Change object permissions", action="settings","Change object settings", action="delete","Delete object", action="disable","Disable object", action="enable","Enable object", action="change","Change object (refused)", action="create_app","Create app", action="app_acl","Change app permissions", action="export_app","Export app", action="export_objects","Export objects", action="save","Save (too large)", action="apply","Apply (too large)", action="export","Export (too large)", true(),action)
 | eval ea_name=replace(object, "\\\\([\"\\\\\\\\])", "\\1")
 | eval Changed=case(isnotnull(ea_type) AND isnotnull(ea_name), ea_type." \"".ea_name."\" in ".ea_app.if(isnotnull(ea_to) AND action!="clone", " to ".ea_to, ""), isnotnull(ea_name), ea_name, isnotnull(ea_n), ea_n.if(ea_n=1, " object", " objects"), true(), "The whole request")

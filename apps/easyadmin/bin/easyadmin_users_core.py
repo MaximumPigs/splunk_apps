@@ -660,7 +660,7 @@ def handle_request(method, body, gateway, user="unknown"):
             return 200, read_model(gateway)
         if method == "POST":
             # Before anything is read or parsed: any signed-in user can reach this endpoint.
-            core.check_request_size(body, user=user)
+            core.check_request_size(body, user=user, page="users")
             return 200, submit_changes(gateway, extract_changes(body), user=user)
         return 405, error_payload("Method %s is not supported." % method)
     except EasyAdminError as error:
