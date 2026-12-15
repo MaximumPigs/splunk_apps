@@ -49,7 +49,10 @@ class Transport:
         if isinstance(answer, BaseException):
             raise answer
         if answer.status >= 300:  # what the real opener's HTTPErrorProcessor does
-            raise urllib.error.HTTPError(request.full_url, answer.status, "scripted", {}, None)
+            # A body stream, as the real opener always supplies: on Python 3.9 an
+            # HTTPError built with fp=None raises KeyError from close().
+            raise urllib.error.HTTPError(
+                request.full_url, answer.status, "scripted", {}, io.BytesIO(b""))
         return answer
 
 
