@@ -1498,13 +1498,13 @@ require([
     // their roles (indexes, capabilities, search filter, limits, default app), each value with the
     // role it comes from. It is computed in the page, from the roles' own values the endpoint
     // sends (common.effectiveAccess, held to its Python twin by a unit test), so it follows the
-    // role ticks that are staged and not yet saved. Only the panel is redrawn on a tick, and only
+    // role ticks and the Default app that are staged and not yet saved. Only the panel is redrawn on a tick, and only
     // one user's roles are merged. Same shape as App management's panel: non-modal, Close and
     // Escape, focus to the title and back.
 
     var ACCESS_DEFAULT_APP = 'launcher';
     var ACCESS_HINT = 'Click a user\'s name to see what they can search and do through all their ' +
-        'roles, including unsaved role changes.';
+        'roles, including unsaved role and default app changes.';
 
     // The roles the user holds with the staged ticks applied: the rule of roleChecked, over every
     // role (also the columns Filter roles hides).
@@ -1521,6 +1521,13 @@ require([
             if (held[name]) { names.push(name); }
         }
         return names.sort();
+    }
+
+    // The Default app the user would have after Save: the one staged on the Settings tab, else
+    // the saved one. A value the field refused (too long) is not staged, so it never reaches here.
+    function heldDefaultApp(user) {
+        var cellKey = key(user.name, 'defaultApp');
+        return cellKey in state.settingPending ? state.settingPending[cellKey].value : user.defaultApp;
     }
 
     // A space between two parts of a line, as a text node: jQuery parses a string given to
@@ -1633,6 +1640,26 @@ require([
         }));
     }
 
+    // The note's role sentence: which roles the staged ticks add and remove.
+    function roleChangeSentence(user, held) {
+        var savedSet = newMap();
+        var heldSet = newMap();
+        var added = [];
+        var removed = [];
+        var parts = [];
+        $.each(user.roles, function (i, role) { savedSet[role] = true; });
+        $.each(held, function (i, role) {
+            heldSet[role] = true;
+            if (!savedSet[role]) { added.push(role); }
+        });
+        $.each(user.roles.slice().sort(), function (i, role) {
+            if (!heldSet[role]) { removed.push(role); }
+        });
+        if (added.length) { parts.push('adds ' + added.join(', ')); }
+        if (removed.length) { parts.push('removes ' + removed.join(', ')); }
+        return 'Includes unsaved role changes: ' + parts.join('; ') + '.';
+    }
+
     function buildPanel() {
         var $old = $root.find('.ea-panel');
         var scroll = $old.length ? $old[0].scrollTop : 0;
@@ -1643,7 +1670,11 @@ require([
 
         var held = heldRoles(user);
         var changed = held.join(SEP) !== user.roles.slice().sort().join(SEP);
-        var now = common.effectiveAccess(held, state.rolesByName, user.defaultApp);
+        // changed is about the roles only: the role sections do not depend on the default app, so
+        // an app-only change marks nothing in them.
+        var app = heldDefaultApp(user);
+        var appChanged = (app || '') !== (user.defaultApp || '');
+        var now = common.effectiveAccess(held, state.rolesByName, app);
         var saved = changed ? common.effectiveAccess(user.roles, state.rolesByName, user.defaultApp) : now;
 
         var $panel = el('aside', 'ea-panel').attr({ role: 'dialog', 'aria-labelledby': 'ea-panel-title' });
@@ -1669,24 +1700,15 @@ require([
                 'Some of this user\'s roles are not visible to your account, so this view may be ' +
                 'incomplete.').attr('role', 'status'));
         }
-        if (changed) {
-            var savedSet = newMap();
-            var heldSet = newMap();
-            var added = [];
-            var removed = [];
-            $.each(user.roles, function (i, role) { savedSet[role] = true; });
-            $.each(held, function (i, role) {
-                heldSet[role] = true;
-                if (!savedSet[role]) { added.push(role); }
-            });
-            $.each(user.roles.slice().sort(), function (i, role) {
-                if (!heldSet[role]) { removed.push(role); }
-            });
-            var parts = [];
-            if (added.length) { parts.push('adds ' + added.join(', ')); }
-            if (removed.length) { parts.push('removes ' + removed.join(', ')); }
-            $panel.append(el('p', 'ea-unsaved-note',
-                'Includes unsaved role changes: ' + parts.join('; ') + '.'));
+        if (changed || appChanged) {
+            var sentences = [];
+            if (changed) { sentences.push(roleChangeSentence(user, held)); }
+            if (appChanged) {
+                // The app is quoted so a name that is an ordinary word ("search") reads as a name.
+                sentences.push('Includes an unsaved default app change: ' + (app ?
+                    'sets it to "' + app + '".' : 'clears the user\'s own, so their roles decide.'));
+            }
+            $panel.append(el('p', 'ea-unsaved-note', sentences.join(' ')));
         }
 
         // Roles: held first, then reached through imports; a role the account cannot see is named.
@@ -1775,9 +1797,10 @@ require([
         }
 
         accessSection($panel, 'Default app');
-        var info = defaultAppInfo(user, now, changed);
+        var info = defaultAppInfo(user, now, changed || appChanged);
         var $app = el('p', 'ea-access-item', defaultAppText(info));
-        if (changed && defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {
+        if ((changed || appChanged) &&
+                defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {
             $app.append(gap()).append(el('span', 'ea-unsaved', '(unsaved; was ' +
                 defaultAppText(defaultAppInfo(user, saved, false)) + ')'));
         }
@@ -2049,6 +2072,8 @@ require([
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', cellKey in state.settingPending);
         markLength(this);
+        // Only the Default app is in the effective-access panel; no other setting needs a redraw.
+        if (field === 'defaultApp') { refreshPanel(userName); }
         // Add the x only if there is none: a recreated button would swallow the click that
         // caused this blur (change fires on mousedown, click on mouseup).
         var $row = $cell.find('.ea-setting-row');
@@ -2086,6 +2111,7 @@ require([
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
+        if (field === 'defaultApp') { refreshPanel(userName); }
         $input.trigger('focus');
     });
 

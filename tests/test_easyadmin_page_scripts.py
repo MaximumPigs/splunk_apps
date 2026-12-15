@@ -1312,6 +1312,100 @@ def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_p
     assert "No capabilities." not in text and "Searchable indexes" not in text
 
 
+# ------------------------- the panel follows a Default app staged on the Settings tab (item 196)
+
+class AccessAppGateway(AccessGateway):
+    """AccessGateway where the power role sets a default app: alice has none of her own and
+    Splunk's default applies; bob holds power and has his own, search."""
+    def list_roles(self):
+        roles = AccessGateway.list_roles(self)
+        roles[1]["content"]["defaultApp"] = "launcher"
+        return roles
+
+
+def access_app_model():
+    return _ok(users_core.handle_request("GET", None, AccessAppGateway()))
+
+
+SETTINGS = {"click": ".ea-tab", "nth": 1}
+OPEN_BOB = [{"click": '.ea-user-open[data-user="bob"]'}]
+
+
+def pick_app(user, value):
+    return {"fill": 'select.ea-setting-input[data-user="%s"][data-field="defaultApp"]' % user,
+            "value": value, "change": True}
+
+
+def panel_of(page, user):
+    start = page["root_text"].find("Effective access of " + user)
+    assert start >= 0, page["root_text"][-500:]
+    return page["root_text"][start:]
+
+
+def test_a_staged_default_app_shows_in_the_open_panel(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "search, set on the user (overrides the roles) (unsaved; was Splunk's default (launcher))" in text
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+    # Only the Default app line moves: nothing in the role sections is marked.
+    assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
+
+
+def test_clearing_a_users_own_default_app_shows_what_the_roles_give(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_BOB + [SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "bob")
+    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+    assert "Includes an unsaved default app change: clears the user's own, so their roles decide." in text
+
+
+def test_the_panel_reads_a_default_app_staged_before_it_opened(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=[SETTINGS, pick_app("alice", "search")] + OPEN_ALICE)
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "search, set on the user (overrides the roles) (unsaved; was Splunk's default (launcher))" in text
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+
+
+def test_undoing_a_staged_default_app_returns_the_panel_to_the_saved_state(node, tmp_path):
+    staged = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                      steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")])
+    assert "(unsaved; was" in panel_of(staged, "alice"), "the premise: the change shows before it is undone"
+    x = {"click": '.ea-setting-cell .ea-discard-one[data-user="alice"][data-field="defaultApp"]'}
+    for undo in ([x], [pick_app("alice", "")], [{"click": ".ea-discard"}]):
+        page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                        steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")] + undo)
+        assert page["errors"] == [], failures(page)
+        text = panel_of(page, "alice")
+        assert "Splunk's default (launcher)" in text and "(unsaved" not in text, undo
+        assert "Includes an unsaved" not in text, undo
+
+
+def test_a_role_tick_and_a_default_app_change_share_the_note(node, tmp_path):
+    tick = {"check": '.ea-cell input[data-user="bob"][data-item="admin"]'}
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_BOB + [tick, SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "bob")
+    assert "Includes unsaved role changes: adds admin. Includes an unsaved default app change: " \
+        "clears the user's own, so their roles decide." in text
+    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+
+
+def test_a_default_app_staged_for_another_user_leaves_the_open_panel_alone(node, tmp_path):
+    """The panel is alice's: bob's staged app is not hers, so it neither changes her Default app
+    line nor adds a note."""
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_ALICE + [SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "Splunk's default (launcher)" in text and "Includes an unsaved" not in text
+
+
 # ------------------------------------------- the Table view of App management (item 187)
 
 TO_TABLE = {"click": 'button[data-fid="view:table"]'}

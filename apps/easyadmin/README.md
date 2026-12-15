@@ -689,7 +689,17 @@ role for that user (a cell or a header box) and it updates at once: it says `Inc
 changes: adds <roles>; removes <roles>.`, marks each value that only the change brings in
 `(unsaved)`, strikes through what it takes away and says so in words, and shows `was` beside a
 limit that changes. Undoing the tick, **Discard changes** or a save returns it
-to the saved state. If a reload no longer lists the user, the panel closes and the page says so.
+to the saved state.
+
+It follows a **Default app** chosen on the Settings tab and not yet saved in the same way: the
+**Default app** line reads `<app>, set on the user (overrides the roles) (unsaved; was <saved
+line>)`, and the note adds `Includes an unsaved default app change: sets it to "<app>".` Choosing
+the first choice (the role default) for a user who has an app of their own shows what their roles
+give instead and says `Includes an unsaved default app change: clears the user's own, so their
+roles decide.` With both a role and an app change the note carries both sentences, the role one
+first. A change to the default app marks nothing in the role, index, capability or limit
+sections. The field's **x**, choosing the saved value again, **Discard changes** or a save returns
+the line to the saved state. If a reload no longer lists the user, the panel closes and the page says so.
 Nothing is saved from the panel.
 
 How Splunk combines a user's roles was observed on Splunk 10.6.1 with throwaway users who really
@@ -708,7 +718,7 @@ The time limits are worked out from each role's own values over the whole import
 the `imported_` fields Splunk reports: for a role that imports one role at 3600 and one at -1,
 Splunk reported `imported_srchTimeEarliest` as -1 on one run (and 3600 on another), yet a user holding
 it was held to 3600 seconds either way.
-With no unsaved role change the default app shown is the one Splunk reports for the user.
+With no unsaved role or default app change the default app shown is the one Splunk reports for the user.
 
 ### Exporting a users tab to CSV
 

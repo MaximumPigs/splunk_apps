@@ -1482,6 +1482,50 @@ def test_a_user_who_is_gone_after_a_reload_closes_the_panel_and_says_so(
         page.locator(ROOT + " .ea-messages").inner_text()
 
 
+def _panel_app_line(page):
+    """The Default app line of the panel: the paragraph right after the Default app heading."""
+    return page.locator(PANEL + " h3:text-is('Default app') + p")
+
+
+def test_a_staged_default_app_shows_in_the_panel_before_it_is_saved(
+        access_page, access_roles, splunk, shot, page_log):
+    page = access_page
+    user, first = access_roles["user"], access_roles["first"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    saved = "search, from %s" % first
+    assert _panel_app_line(page).inner_text() == saved
+    before = _content(splunk, user).get("defaultAppIsUserOverride")
+
+    # The panel stays open across the tab switch and follows the app picked on Settings.
+    _open_tab(page, "Settings")
+    page.locator(PANEL).wait_for()
+    _input(page, user, "defaultApp").focus()     # select_option does not focus it
+    _input(page, user, "defaultApp").select_option("launcher")
+    staged = "launcher, set on the user (overrides the roles) (unsaved; was %s)" % saved
+    assert _panel_app_line(page).inner_text() == staged
+    assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
+        'Includes an unsaved default app change: sets it to "launcher".'
+    assert "(unsaved)" not in _panel_text(page)       # no role section is marked
+    # The redraw leaves the keyboard where it was: on the select.
+    assert page.evaluate("document.activeElement && document.activeElement.getAttribute('data-field')") \
+        == "defaultApp"
+    shot(page, "user_management-access-app-unsaved")
+    assert _content(splunk, user).get("defaultAppIsUserOverride") == before     # nothing was saved
+
+    _discard(page, user, "defaultApp").click()
+    assert _panel_app_line(page).inner_text() == saved
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+
+    _input(page, user, "defaultApp").select_option("launcher")
+    assert _panel_app_line(page).inner_text() == staged
+    page.locator(ROOT + " .ea-discard").click()
+    page.locator(PANEL).wait_for()
+    assert _panel_app_line(page).inner_text() == saved
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert page_log(page).page_errors == []
+
+
 def test_the_settings_tab_opens_the_panel_too(access_page, access_roles):
     page = access_page
     _open_tab(page, "Settings")
