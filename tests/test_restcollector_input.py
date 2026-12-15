@@ -304,6 +304,7 @@ def test_validate_input_passes_good_settings(env, monkeypatch):
     ({"collect_url": URL, "collect_params": "[oops"}, "collect_params"),
     ({"collect_url": URL, "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers"),
     ({"collect_url": URL, "interval": "*/5 * * * *"}, "interval"),
+    ({"collect_url": URL, "collect_params": '[{"name": "a", "value": "${earliest|nope}"}]'}, "collect_params"),
     ({}, "collect_url"),
 ])
 def test_validate_input_refuses_with_the_setting_named(env, monkeypatch, tmp_path, parameters, setting):
@@ -320,6 +321,28 @@ def test_validate_input_refuses_with_the_setting_named(env, monkeypatch, tmp_pat
     logged = (home / "var" / "log" / "splunk" / "restcollector.log").read_text(encoding="utf-8")
     assert "collector my_collector: validation refused it: %s:" % setting in logged
     assert "abc123" not in logged
+
+
+def test_validate_input_gives_the_position_of_a_bad_template(env, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(Definition(collect_url=URL + "&a=${earliest|nope}"))
+    assert str(info.value).startswith("collect_url: position ")
+    assert "unknown filter" in str(info.value)
+    assert "nope" not in str(info.value)
+
+
+def test_a_run_with_a_bad_template_is_one_error_line_and_sends_nothing(env):
+    transport = Transport()
+    ok, writer = run(env, transport, {
+        "collect_params": '[{"name": "a", "value": "${\'abc\'|epoch}"}]'})
+    assert ok is False and transport.requests == [] and writer.events == []
+    lines = [line for line in log_text(env).splitlines() if "failed" in line]
+    assert len(lines) == 1
+    assert "collector my_collector: failed: collect_params: entry 1: the value: position" in lines[0]
+    assert "epoch needs a time in epoch seconds" in lines[0] and "abc" not in lines[0]
 
 
 def test_the_scheme_lists_every_setting_with_a_description():

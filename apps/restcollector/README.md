@@ -59,7 +59,74 @@ from the end of the previous successful run to now; the first run covers one
 `interval` back from now. A run that fails does not move the range on, so the
 next run covers the window again. The end of the last range is kept in a small
 file in the input's checkpoint directory, written after the events. Any other
-`${...}` is sent as typed.
+`${...}` is a template (see below); an unknown name is refused, never sent as typed.
+
+## Templates and conditions
+
+The URL, parameter names and values, header values and the body can hold
+`${...}` placeholders. The app parses them itself; no code runs and nothing is
+passed to an interpreter. A template that does not parse is refused when the
+input is saved, naming the setting, the entry, the character position (counted
+from 1 in the value you typed) and a fixed reason, for example
+`collect_params: entry 2: the value: position 12: unknown filter; the filters are ...`.
+The message never repeats your text. Header names stay literal.
+
+**Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
+they are numbers, so a field after them (`${earliest.ms}`) is refused.
+`${token}`, `${id}`, `${state.<key>}` and `${secret:<name>}` are part of the
+language, but the features that supply them are not built yet, so using one is
+refused with a message saying what is missing. A literal `${` is written `$${`;
+a `$` not followed by `{` is ordinary text.
+
+**Filters** are chained after a `|`, left to right, and all times are UTC:
+
+| Filter | Example | Result |
+| --- | --- | --- |
+| `epoch` | `${earliest\|epoch}` | whole seconds, `1765792800` |
+| `epoch_ms` | `${earliest\|epoch_ms}` | milliseconds, `1765792800000` |
+| `iso8601` | `${earliest\|iso8601}` | `2025-12-15T10:00:00Z` |
+| `strftime("<pattern>")` | `${earliest\|strftime("%Y-%m-%d")}` | `2025-12-15` |
+| `urlencode` | `${'a b&c'\|urlencode}` | `a%20b%26c` |
+| `base64` | `${'user:pw'\|base64}` | `dXNlcjpwdw==` |
+| `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
+
+The time filters need epoch seconds and fail the run with a clear message
+otherwise. A `strftime` pattern is at most 64 characters and may use only
+`%Y %y %m %d %j %H %I %M %S %f %p %a %A %b %B %z %Z %%`; others (`%s`, `%c`,
+`%-d`) differ between platforms and are refused.
+
+**Conditional values.** `${if <condition> then <value> else <value>}`, the
+`else` part optional. A parameter or header whose value holds a placeholder and
+comes out empty is not sent, which makes two parameters mutually exclusive:
+
+```
+[{"name": "since", "value": "${if state.position == null then earliest|iso8601}"},
+ {"name": "streamPosition", "value": "${if state.position != null then state.position}"}]
+```
+
+(That pair needs saved state, which is not built yet; today a condition can
+test `earliest` and `latest`.) A literal empty value (`"value": ""`) is still
+sent as `name=`.
+
+**Conditions** are comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`; `===` and `!==`
+mean the same as `==` and `!=`) between a path and a literal or another path,
+joined with `and`, `or`, `not` and brackets. Literals are `true`, `false`,
+`null`, numbers and quoted strings. A path is dotted, a number picks a list
+element (`foo.0.bar`), a missing part is `null`. A bool is never a number;
+a number or flag compared with a quoted string compares its JSON text
+(`false == 'false'`, `5 == '5'`); `null` equals only `null`; the ordering
+operators compare numbers with numbers and strings with strings, anything else
+is false. A bare value (`if x then`), a single `=`, a nested `if` and a secret
+inside a condition are refused.
+
+**Limits.** A placeholder is at most 4096 characters, 32 levels deep and 256
+parts; a setting holds at most 256 placeholders. Names may not start with `__`.
+A filter's result is at most 65536 characters; a longer one fails the run.
+In a URL, `https://`, the host name and any port are typed out, followed by
+`/` or `?`, before the first placeholder (`https://api.example.com/${...}`, not
+`https://api${...}`), so no placeholder can choose where the request goes.
+A header value that renders with a line break or a non-ASCII
+character fails the run and nothing is sent.
 
 ## Results
 

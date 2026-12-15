@@ -142,21 +142,24 @@ class RestCollector(Script):
         scheme.use_single_instance = False
         text = Argument.data_type_string
         for name, title, description, required in (
-            ("collect_url", "URL (collect_url)", "The https:// URL to call. ${earliest} and ${latest} are "
-             "replaced by the run's time range. Required; plain http is refused.", True),
+            ("collect_url", "URL (collect_url)", "The https:// URL to call. ${...} templates (for example "
+             "${earliest|iso8601}) are replaced on each run; see the README. Required; plain http is "
+             "refused.", True),
             ("collect_method", "Method (collect_method)", "get (default), post (parameters in the body), "
              "post_with_body (collect_body as the body) or other (the verb in collect_verb).",
              False),
             ("collect_verb", "Verb (collect_verb)", "The HTTP verb when the method is other: GET, POST, PUT, "
              "PATCH, DELETE or OPTIONS.", False),
             ("collect_body", "Request body (collect_body)", "The body for post_with_body and other. "
-             "${earliest} and ${latest} are replaced. Up to 65536 characters.", False),
+             "${...} templates are replaced on each run. Up to 65536 characters.", False),
             ("collect_params", "Parameters (collect_params)", 'A JSON array of {"name": "...", "value": "..."} '
-             "objects sent as request parameters. A name already in the URL keeps the URL's "
-             "value.", False),
+             "objects sent as request parameters; ${...} templates are replaced on each run, and "
+             "a value that comes out empty is not sent. A name already in the URL keeps the "
+             "URL's value.", False),
             ("collect_headers", "Headers (collect_headers)", 'A JSON array of {"name": "...", "value": "..."} '
-             "objects sent as request headers. Authorization, Proxy-Authorization and Cookie "
-             "are refused.", False),
+             "objects sent as request headers; ${...} templates in a value are replaced on each "
+             "run, and a value that comes out empty is not sent. Authorization, "
+             "Proxy-Authorization and Cookie are refused.", False),
             ("request_timeout", "Timeout in seconds (request_timeout)", "Seconds to wait for the server, 1 to "
              "300. Default 30.", False),
             ("data_field", "Records field (data_field)", "The key, as a dotted path (for example data.items), "

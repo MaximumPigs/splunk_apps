@@ -7,7 +7,9 @@ conftest.py); the requests come from Splunk, so a test reads only what was
 indexed (``/echo`` shows what the collector sent). Stanzas are created through
 ``sandbox`` and deleted afterwards.
 """
+import calendar
 import json
+import time
 import urllib.parse
 
 import pytest
@@ -38,6 +40,16 @@ REFUSED = [
     ("refused header", {"collect_url": "https://example.invalid/x",
                         "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers", "not accepted"),
     ("cron interval", {"collect_url": "https://example.invalid/x", "interval": "*/5 * * * *"}, "interval", "cron"),
+    ("unknown placeholder", {"collect_url": "https://example.invalid/x?a=${nope}"}, "collect_url", "position"),
+    ("dunder name", {"collect_url": "https://example.invalid/x", "collect_method": "post_with_body",
+                     "collect_body": "${earliest.__class__}"}, "collect_body", "position"),
+    ("field after earliest", {"collect_url": "https://example.invalid/x?a=${earliest.ms}"},
+     "collect_url", "no fields"),
+    ("placeholder in the host", {"collect_url": "https://example.invalid${latest}/x"},
+     "collect_url", "before the first placeholder"),
+    ("token not built yet", {"collect_url": "https://example.invalid/x",
+                             "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
+     "authentication"),
 ]
 
 
@@ -156,3 +168,43 @@ def test_an_error_status_indexes_nothing_and_logs_one_line_without_the_address(c
     rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
                   earliest="-1h", latest="+1d")
     assert rows[0]["count"] == "0"
+
+
+def test_formatted_times_and_filters_are_sent(collector, events, mock_url):
+    """${earliest}/${latest} formatted as ISO 8601, epoch milliseconds and a strftime date, a
+    url-encoded value in the URL, and a conditional parameter that comes out empty and is not sent."""
+    params = json.dumps([
+        {"name": "since", "value": "${earliest|iso8601}"},
+        {"name": "until", "value": "${latest|epoch_ms}"},
+        {"name": "day", "value": '${earliest|strftime("%Y-%m-%d")}'},
+        {"name": "never", "value": "${if earliest < 0 then 'x'}"},
+        {"name": "flag", "value": ""},
+    ])
+    c = collector(collect_url="%s/echo?q=${'a b&c'|urlencode}" % mock_url, collect_params=params,
+                  data_field="query", interval="3600")
+    (row,) = events(c, 1, fields=("q", "since", "until", "day", "never", "flag"))
+    query = json.loads(row["_raw"])
+    since = calendar.timegm(time.strptime(query["since"], "%Y-%m-%dT%H:%M:%SZ"))
+    assert int(query["until"]) % 1000 == 0
+    assert int(query["until"]) // 1000 - since == 3600
+    assert query["day"] == query["since"][:10]
+    assert query["q"] == "a b&c"
+    assert query["flag"] == ""
+    assert "never" not in query
+
+
+def test_filters_in_headers_and_an_empty_header_is_not_sent(collector, events, mock_url):
+    """A base64 header, a default() header and a header whose placeholder renders empty."""
+    headers = json.dumps([
+        {"name": "X-Rc-Basic", "value": "${'user:pw'|base64}"},
+        {"name": "X-Rc-Default", "value": "${if earliest < 0 then 'x' else ''|default('fallback')}"},
+        {"name": "X-Rc-Gone", "value": "${if earliest < 0 then 'x'}"},
+        {"name": "X-Rc-Literal", "value": "$${earliest}"},
+    ])
+    c = collector(collect_url="%s/echo" % mock_url, data_field="headers", collect_headers=headers)
+    (row,) = events(c, 1)
+    echoed = json.loads(row["_raw"])
+    assert echoed["x-rc-basic"] == "dXNlcjpwdw=="
+    assert echoed["x-rc-default"] == "fallback"
+    assert echoed["x-rc-literal"] == "${earliest}"
+    assert "x-rc-gone" not in echoed

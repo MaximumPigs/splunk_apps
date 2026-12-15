@@ -40,6 +40,8 @@ import urllib.error
 import urllib.parse
 from collections import namedtuple
 
+import restcollector_template_core as template
+
 # ---------------------------------------------------------------- limits
 
 MAX_URL_LENGTH = 8192
@@ -88,6 +90,18 @@ REPLACEMENT = "�"
 # The input's own User-Agent, unless the admin sets one.
 USER_AGENT = "restcollector/1.0"
 DEFAULT_ACCEPT = "application/json, */*;q=0.5"
+
+# The roots a ${...} can name. earliest and latest exist now; the others are
+# part of the grammar but need a feature that is not built yet, and say so
+# rather than being sent as empty text.
+AVAILABLE_ROOTS = ("earliest", "latest")
+LATER_ROOTS = {
+    "token": "uses ${token}, which needs authentication; this version has none yet",
+    "id": "uses ${id}, which needs a discover step; this version has none yet",
+    "state": "uses ${state.<key>}, which needs saved state; this version has none yet",
+    "secret": ("uses ${secret:<name>}, which needs secrets from storage/passwords "
+               "(authentication); this version has none yet"),
+}
 
 SETTING_NAMES = (
     "collect_url", "collect_method", "collect_verb", "collect_body",
@@ -145,6 +159,10 @@ def _text(raw, name):
     return value.strip()
 
 
+_HOST_NAME = re.compile(r"[a-z0-9._-]+")
+_IPV6_HOST = re.compile(r"[0-9a-f:.]+")
+
+
 def check_https_url(url, setting="collect_url"):
     """Refuse anything that is not a plain ``https://host...`` URL.
 
@@ -177,6 +195,12 @@ def check_https_url(url, setting="collect_url"):
         host.encode("idna")
     except UnicodeError:
         raise SettingError(setting, "must name a valid host name")
+    # urlsplit takes anything up to / ? or # as the host, so https://a${b}/
+    # (a literal $${ in the URL) or https://a{b}/ would pass and only fail
+    # at run time as a name that does not resolve.
+    if not (_HOST_NAME.fullmatch(host) or (":" in host and _IPV6_HOST.fullmatch(host))):
+        raise SettingError(setting, "must name a valid host name: letters, digits, dots, "
+                                    "hyphens and underscores, or an [IPv6] address")
     if "@" in parts.netloc:
         raise SettingError(setting, "must not contain a user name or password; "
                                     "credentials are not accepted in the URL")
@@ -189,6 +213,76 @@ def _check_text_chars(setting, text, what):
     for char in text:
         if char in "\r\n\x00":
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
+
+
+def compile_template(text, setting, where=""):
+    """Parse one setting's text; raise ``SettingError`` naming the setting,
+    the entry (``where``), the 1-based position and a fixed reason.
+
+    Every root is checked here, not in the parser, so a later feature adds its
+    own without touching it.
+    """
+    prefix = where + ": " if where else ""
+    try:
+        parsed = template.parse_template(text)
+    except template.TemplateError as exc:
+        raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
+    for root, position in parsed.root_uses:
+        if root in AVAILABLE_ROOTS:
+            continue
+        reason = LATER_ROOTS.get(root)
+        if reason is None:
+            reason = ("unknown placeholder; the placeholders are %s"
+                      % " and ".join(AVAILABLE_ROOTS))
+        raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
+    # earliest and latest are numbers: a field after them would always come
+    # out empty, which drops the parameter without a word.
+    for root, position in parsed.field_uses:
+        if root in AVAILABLE_ROOTS:
+            raise SettingError(setting, "%sposition %d: earliest and latest are numbers and have "
+                                        "no fields; remove the part after the dot"
+                               % (prefix, position))
+    return parsed
+
+
+def render_template(parsed, context, setting, where=""):
+    """Render at run time; a failure (a time filter on a value that is not a
+    time) is a ``SettingError`` with the position, never the value."""
+    try:
+        return parsed.render(context)
+    except template.TemplateError as exc:
+        prefix = where + ": " if where else ""
+        raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
+
+
+def check_url_template(url, setting="collect_url"):
+    """The save-time URL check for a URL that holds placeholders.
+
+    The shape is checked with each placeholder as ``x``, and the literal text
+    before the first one must hold the whole ``https://host[:port]`` and the
+    ``/`` or ``?`` that ends it. A placeholder can then never supply the
+    scheme or any part of the host or port: once a value can come from a
+    response (``${id}``, ``${state.x}``), ``https://a${id}`` would let the API
+    choose where the next request goes.
+    """
+    if len(url) > MAX_URL_LENGTH:
+        raise SettingError(setting, "must be at most %d characters" % MAX_URL_LENGTH)
+    parsed = compile_template(url, setting)
+    if parsed.has_placeholders and not _URL_AUTHORITY.match(parsed.literal_prefix()):
+        raise SettingError(setting, "must spell out https://, the host name and any port, followed "
+                                    "by / or ?, before the first placeholder; a placeholder cannot "
+                                    "supply any of them")
+    check_https_url(parsed.with_placeholders_as("x"), setting)
+    return parsed
+
+
+# https:// and an authority that a following / or ? ends, as urlsplit reads it.
+_URL_AUTHORITY = re.compile(r"https://([^/?#]+)[/?]", re.I)
+
+
+def _url_authority(url):
+    match = _URL_AUTHORITY.match(url)
+    return match.group(1).lower() if match else None
 
 
 def parse_pairs(raw_text, setting):
@@ -244,6 +338,11 @@ def parse_pairs(raw_text, setting):
             seen.add(name.lower())
             if any(ord(c) > 126 or (ord(c) < 32 and c != "\t") for c in value):
                 raise SettingError(setting, "%s: the value must use printable ASCII characters" % where)
+        # Header names stay literal (the name check above refuses "{"); a
+        # parameter name may hold placeholders.
+        if not headers:
+            compile_template(name, setting, "%s: the name" % where)
+        compile_template(value, setting, "%s: the value" % where)
         pairs.append((name, value))
     return pairs
 
@@ -255,7 +354,7 @@ def parse_settings(raw):
     ``SettingError`` naming the first setting that is wrong.
     """
     url = _text(raw, "collect_url")
-    check_https_url(url, "collect_url")
+    check_url_template(url, "collect_url")
 
     method = _text(raw, "collect_method").lower() or DEFAULT_METHOD
     if method not in METHODS:
@@ -281,6 +380,7 @@ def parse_settings(raw):
         raise SettingError("collect_body", "must be at most %d characters" % MAX_BODY_LENGTH)
     if "\x00" in body:
         raise SettingError("collect_body", "must not contain a NUL character")
+    compile_template(body, "collect_body")
 
     params = parse_pairs(_text(raw, "collect_params"), "collect_params")
     headers = parse_pairs(_text(raw, "collect_headers"), "collect_headers")
@@ -343,34 +443,66 @@ def time_range(previous, now, interval):
     return now - int(interval), now
 
 
-def substitute(text, earliest, latest):
-    """Replace exactly ``${earliest}`` and ``${latest}``; any other text, including
-    any other ``${...}``, is left as typed. Literal replacement: nothing is evaluated."""
-    return text.replace("${earliest}", str(earliest)).replace("${latest}", str(latest))
-
-
 # ---------------------------------------------------------------- request
 
+def _header_value(text, where):
+    """A rendered header value must still be something a header can carry: a
+    value that came from a response could hold a line break."""
+    text = text.strip()
+    if len(text) > MAX_VALUE_LENGTH:
+        raise SettingError("collect_headers", "%s: the value after replacement is longer than %d "
+                           "characters" % (where, MAX_VALUE_LENGTH))
+    if any(ord(c) > 126 or (ord(c) < 32 and c != "\t") for c in text):
+        raise SettingError("collect_headers", "%s: the value after replacement holds a character "
+                           "a header cannot carry" % where)
+    return text
+
+
 def build_request(settings, earliest, latest):
-    """The request one run sends, with ``${earliest}``/``${latest}`` replaced.
+    """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
-    so the URL's value wins.
+    so the URL's value wins. A parameter or header whose value holds a
+    placeholder and comes out empty is not sent; a literal empty value is.
     """
-    url = substitute(settings.collect_url, earliest, latest)
-    # Checked again after substitution; nothing may turn the URL into a
-    # non-https one.
+    context = {"earliest": earliest, "latest": latest}
+    url_template = compile_template(settings.collect_url, "collect_url")
+    url = render_template(url_template, context, "collect_url")
+    # Checked again after rendering; nothing may turn the URL into a
+    # non-https one, or send it to another host than the one typed.
     check_https_url(url, "collect_url")
+    if url_template.has_placeholders and (
+            _url_authority(url) != _url_authority(url_template.literal_prefix())):
+        raise SettingError("collect_url", "the host name or port changed when the placeholders "
+                                          "were replaced; type them out before the first placeholder")
     parts = urllib.parse.urlsplit(url)
     url_names = {name for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
     params = []
-    for name, value in settings.params:
-        name = substitute(name, earliest, latest)
-        if name in url_names:
+    for number, (name, value) in enumerate(settings.params, 1):
+        where = "entry %d" % number
+        name_template = compile_template(name, "collect_params", where + ": the name")
+        value_template = compile_template(value, "collect_params", where + ": the value")
+        name = render_template(name_template, context, "collect_params", where + ": the name")
+        if not name or name in url_names:
             continue
-        params.append((name, substitute(value, earliest, latest)))
+        value = render_template(value_template, context, "collect_params", where + ": the value")
+        if len(name) > MAX_NAME_LENGTH or len(value) > MAX_VALUE_LENGTH:
+            raise SettingError("collect_params", "%s: the name or value after replacement is too "
+                               "long (at most %d and %d characters)"
+                               % (where, MAX_NAME_LENGTH, MAX_VALUE_LENGTH))
+        if value == "" and value_template.has_placeholders:
+            continue
+        params.append((name, value))
 
-    headers = [(name, substitute(value, earliest, latest)) for name, value in settings.headers]
+    headers = []
+    for number, (name, value) in enumerate(settings.headers, 1):
+        where = "entry %d" % number
+        value_template = compile_template(value, "collect_headers", where + ": the value")
+        text = _header_value(render_template(value_template, context, "collect_headers",
+                                             where + ": the value"), where)
+        if text == "" and value_template.has_placeholders:
+            continue
+        headers.append((name, text))
     present = {name.lower() for name, _ in headers}
     method = settings.verb if settings.method == "other" else "GET" if settings.method == "get" else "POST"
     body = None
@@ -386,7 +518,11 @@ def build_request(settings, earliest, latest):
             url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
         if settings.method in ("post_with_body", "other") and (
                 settings.body or settings.method == "post_with_body"):
-            text = substitute(settings.body, earliest, latest)
+            text = render_template(compile_template(settings.body, "collect_body"), context,
+                                   "collect_body")
+            if len(text) > MAX_BODY_LENGTH:
+                raise SettingError("collect_body", "must be at most %d characters after "
+                                   "replacement" % MAX_BODY_LENGTH)
             body = text.encode("utf-8")
             default_type = ("application/json" if text.lstrip()[:1] in ("{", "[")
                             else "text/plain; charset=utf-8")
@@ -505,7 +641,7 @@ def display_name(stanza):
 def describe_error(exc):
     """Fixed text for a failure, naming what to check. Never ``str(exc)``:
     a certificate error holds the host name and an HTTP error can hold a URL."""
-    if isinstance(exc, SettingError):
+    if isinstance(exc, (SettingError, template.TemplateError)):
         return str(exc)
     if isinstance(exc, ResponseError):
         return str(exc)
