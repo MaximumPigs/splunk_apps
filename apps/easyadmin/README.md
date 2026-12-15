@@ -803,7 +803,7 @@ added from the **Types** menu.
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
 | **View: Boxes \| Table** | Boxes (the default) draws one box per app, for moving objects between apps. **Table** draws the same filtered objects as one sortable table. Not remembered between visits: the page always opens in Boxes. Every filter, and the staged changes, apply to both. See [The table view](#the-table-view). |
 | **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
-| The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. |
+| The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. In the Table view, the box in the header does the same for every row shown (at most 1000). |
 | Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Filter apps by name** or **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, including those the name filter hides, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
@@ -853,6 +853,7 @@ objects**), one row each, with the same summary line above it.
 
 | Column | Shows |
 | --- | --- |
+| (tick box) | A tick box that selects the object (see below). Staged clones have none. The column has no sort button and no heading text; its header holds the box that selects every row shown. |
 | **Name** | The object's name, a button that opens the same details panel as in Boxes. |
 | **Type** | The type's icon and name. |
 | **App** | The app's label, and its folder name under it when that differs. |
@@ -881,10 +882,22 @@ The table draws at most 1000 rows. Beyond that it says `Showing the first 1000 o
 objects; narrow them with the filters.` above the table and draws the first 1000 in the
 chosen order; when some of the rows it leaves out have a staged change, the message says how many and to sort by State. When nothing matches, the page says so instead of drawing an empty table.
 
-The table has no tick boxes and nothing can be dragged from it. To move, copy,
-re-permission or delete several objects, switch to Boxes and tick them there; a selection
-made in Boxes stays while you look at the table, its rows are marked `selected`, and the selection bar's buttons still act
-on it. Selecting from the table is planned as a later stage.
+**Selecting in the table.** Each row has a tick box, labelled with the object's type and name
+(`Select search macro <name>`), and the box in the header ticks every row shown. The table uses the
+same selection as Boxes: tick in one view, switch to the other, and the same objects are ticked
+(an app's select-all box there follows). The selection bar above the table is the one the boxes
+have: **To app...** with **Move** or **Copy**, **Edit permissions**, **Disable**, **Enable**, **Export...**,
+**Delete** and **Clear selection**, so you can sort by Owner and then re-permission everything a
+person owns. With nothing ticked it says `Tick objects to move, copy, re-permission, disable or
+delete several at once, or click an object's name to see and change it.`
+
+- The header box acts on the rows drawn: after every filter, and at most the first 1000 (its label
+  then reads `Select all 1000 objects shown`). It is half-ticked when only some of them are ticked.
+  Unticking it unticks those rows only.
+- An object you ticked that a filter later hides stays selected, and the bar still counts it, as in
+  Boxes.
+- A staged clone is not an object yet, so its row has an empty cell instead of a tick box.
+- Nothing can be dragged from the table; use **To app...**.
 
 ### Large installations
 
@@ -911,7 +924,7 @@ and in-page search treat those boxes was not observed. The height of a box that
 has not been drawn yet is estimated (380 px), so the scrollbar length and
 position can shift as boxes are drawn.
 
-Ticking an object, or an app's select-all box, updates only the selection bar, that app's select-all box and, if it is open, the **Edit permissions** panel; before 1.10.3 each tick drew the whole page again. Measured in headless Chromium with the apps stubbed (300 apps; the objects copied from real ones, so 4,034 and 19,034 rows were on the page), from the click to the next painted frame (opt-in probe `test_tick_perf_probe`, run with `EASYADMIN_PERF_PROBE=1`):
+Ticking an object, or an app's select-all box (or the Table's header box), updates only the selection bar, that select-all box and, if it is open, the **Edit permissions** panel; before 1.10.3 each tick drew the whole page again. Measured in headless Chromium with the apps stubbed (300 apps; the objects copied from real ones, so 4,034 and 19,034 rows were on the page), from the click to the next painted frame (opt-in probe `test_tick_perf_probe`, run with `EASYADMIN_PERF_PROBE=1`):
 
 | Rows on the page | A tick before 1.10.3 | A tick from 1.10.3 | One app's select-all before | and from 1.10.3 |
 | --- | --- | --- | --- | --- |

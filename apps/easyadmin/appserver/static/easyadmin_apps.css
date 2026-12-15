@@ -1373,6 +1373,24 @@
     background: var(--ea-hover);
 }
 
+/* The tick box is the first, narrow column; the header's thead th has no padding of its own
+   (the sort buttons supply it), so this one does. */
+#easyadmin-apps .ea-objtable .ea-col-tick {
+    width: 1%;
+    white-space: nowrap;
+    text-align: center;
+}
+
+#easyadmin-apps .ea-objtable thead th.ea-col-tick {
+    padding: 6px 8px;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-tick .ea-select,
+#easyadmin-apps .ea-objtable .ea-select-shown {
+    margin: 0;
+    vertical-align: middle;
+}
+
 #easyadmin-apps .ea-objtable .ea-col-name {
     min-width: 160px;
     overflow-wrap: anywhere;
@@ -1419,7 +1437,7 @@
     background: var(--ea-changed-bg);
 }
 
-#easyadmin-apps .ea-objtable tr.ea-row.ea-changed .ea-col-name {
+#easyadmin-apps .ea-objtable tr.ea-row.ea-changed > :first-child {
     box-shadow: inset 3px 0 0 var(--ea-changed);
 }
 
@@ -1434,11 +1452,6 @@
 #easyadmin-apps .ea-hidden-staged-line {
     margin: 6px 0 0 0;
     font-style: italic;
-}
-
-#easyadmin-apps .ea-objtable .ea-selected-mark {
-    margin-left: 6px;
-    vertical-align: middle;
 }
 
 /* The scroll box draws the bottom edge; the last row's own border would double it. */

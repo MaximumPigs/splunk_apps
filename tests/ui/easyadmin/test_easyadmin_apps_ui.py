@@ -2746,15 +2746,18 @@ def test_table_view_shows_an_object_with_its_columns_and_opens_its_panel(open_vi
     row = _row(page, name)
     assert row.count() == 1
     cells = [c.strip() for c in row.locator("th, td").all_inner_texts()]
-    assert cells[0] == name and cells[1] == "Search macro"
-    assert cells[2].startswith(label)
+    assert cells[0] == "", "the first cell is the tick box"
+    assert cells[1] == name and cells[2] == "Search macro"
+    assert cells[3].startswith(label)
     acl = _acl(sandbox_client, "search", name)
-    assert cells[3] == acl["owner"]
-    assert cells[4] == {"user": "Private", "app": "This app", "global": "All apps"}[acl["sharing"]]
-    assert cells[5] == "default"
+    assert cells[4] == acl["owner"]
+    assert cells[5] == {"user": "Private", "app": "This app", "global": "All apps"}[acl["sharing"]]
+    assert cells[6] == "default"
     heads = [t.strip() for t in page.locator(TABLE + " thead th").all_inner_texts()]
-    assert [h.rstrip("\u25b2\u25bc").strip() for h in heads] == ["Name", "Type", "App", "Owner", "Sharing", "State"]
-    assert heads[0].endswith("\u25b2"), "the sorted column shows its direction"
+    assert [h.rstrip("\u25b2\u25bc").strip() for h in heads] == \
+        ["", "Name", "Type", "App", "Owner", "Sharing", "State"]
+    assert heads[1].endswith("\u25b2"), "the sorted column shows its direction"
+    assert page.locator(TABLE + " thead th").first.locator("button").count() == 0, "the tick column does not sort"
     assert "Showing 1 app and 1 object" in _summary_sentence(page)
     shot(page, "app_management_table")
     row.locator(".ea-object-name").click()
@@ -2805,9 +2808,9 @@ def test_table_shows_staged_badges_and_their_x_discards(open_view, macro):
     assert "will be deleted" in row.inner_text()
     assert "line-through" in row.locator(".ea-object-name").evaluate("n => getComputedStyle(n).textDecorationLine")
     assert "ea-changed" in row.get_attribute("class")
-    # The selection made in Boxes stays, and its bar still acts on it.
+    # The selection made in Boxes stays, its bar still acts on it, and the row's tick shows it.
     assert "1 object selected" in _bar_text(page)
-    assert row.locator(".ea-selected-mark").inner_text() == "selected"   # marked in words, not invisible
+    assert row.locator(".ea-select").is_checked()
     row.locator('.ea-discard-one[data-kind="del"]').click()
     row = _row(page, name)
     assert row.count() == 1 and "will be deleted" not in row.inner_text()
@@ -2830,12 +2833,13 @@ def test_table_shows_a_staged_move_at_its_destination_and_a_clone_as_its_own_row
     moved = _row(page, name)
     assert moved.count() == 1, "a staged move is one row, in the app it is going to"
     cells = [c.strip() for c in moved.locator("th, td").all_inner_texts()]
-    assert cells[2].startswith(launcher_label) and "moving from search" in cells[5]
+    assert cells[3].startswith(launcher_label) and "moving from search" in cells[6]
     clone = _row(page, name + "_clone1")
     assert clone.count() == 1
     cells = [c.strip() for c in clone.locator("th, td").all_inner_texts()]
-    assert cells[3] == "—" and cells[4] == "—" and cells[5].startswith("clone of " + name)
-    assert clone.locator("td").nth(2).get_attribute("title") == "Set by Splunk when the clone is made"
+    assert cells[4] == "—" and cells[5] == "—" and cells[6].startswith("clone of " + name)
+    assert clone.locator("td").nth(3).get_attribute("title") == "Set by Splunk when the clone is made"
+    assert clone.locator(".ea-select").count() == 0 and cells[0] == "", "a clone is not an object yet: no tick"
     assert "ea-ghost" in clone.get_attribute("class")
     assert clone.locator(".ea-object-name").evaluate("n => getComputedStyle(n).fontStyle") == "italic"
     # The clone's unknown owner and sharing sort after every known one, in both columns (its owner
@@ -2847,6 +2851,58 @@ def test_table_shows_a_staged_move_at_its_destination_and_a_clone_as_its_own_row
     clone.locator('.ea-discard-one[data-kind="clone"]').click()
     assert _row(page, name + "_clone1").count() == 0
     assert _row(page, name).count() == 1
+
+
+def test_table_ticks_select_rows_and_the_header_selects_what_is_shown(open_view, macro, shot):
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    header = page.locator(TABLE + " .ea-select-shown")
+    one = _row(page, first).locator(".ea-select")
+    two = _row(page, second).locator(".ea-select")
+    assert header.get_attribute("aria-label") == "Select all 2 objects shown"
+    assert header.evaluate("n => !n.checked && !n.indeterminate") is True
+    assert "Tick objects to move" in page.locator(ROOT + " .ea-selection").inner_text()
+    _watch_redraws(page)
+    one.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "1 object selected"
+    assert header.evaluate("n => n.indeterminate && !n.checked") is True
+    assert _same_focus(page, one), "a tick keeps the keyboard where it was"
+    # Keyboard: the header's box, ticked with Space, ticks the rest of the rows shown.
+    header.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "2 objects selected"
+    assert one.is_checked() and two.is_checked()
+    assert header.evaluate("n => n.checked && !n.indeterminate") is True
+    assert _redraws(page)["grids"] == 0, "a tick redraws nothing but the bar"
+    shot(page, "app_management_table_ticked")
+    # The bar acts from the table: the panel for both, then a copy staged for both.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(ROOT + " #ea-panel-title").inner_text() == "Permissions for 2 selected objects"
+    page.keyboard.press("Escape")
+    page.locator(ROOT + " .ea-move-target").select_option("launcher")
+    page.locator(ROOT + ' button[data-fid="copy-selected"]').click()
+    assert "copying to" in _row(page, first).inner_text() and "copying to" in _row(page, second).inner_text()
+    # Both ticks are still there, and the same selection is what Boxes shows.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    assert _object(page, "search", first).locator(".ea-select").is_checked()
+    assert page.locator(ROOT + ' .ea-app[data-app="search"] .ea-select-app').evaluate(
+        "n => n.checked && !n.indeterminate") is True
+    _to_table(page)
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
+    assert page.locator(TABLE + " .ea-select:checked").count() == 0
+    assert header.evaluate("n => !n.checked && !n.indeterminate") is True
+    # Cleared, then the header ticks only what the filter leaves on show.
+    _filter(page, second)
+    header.check()
+    assert _bar_text(page) == "1 object selected"
+    _filter(page, "easyadmin_ui_")
+    assert _row(page, second).locator(".ea-select").is_checked()
+    assert not _row(page, first).locator(".ea-select").is_checked()
+    assert header.evaluate("n => n.indeterminate && !n.checked") is True
 
 
 def test_table_keeps_the_filters_and_redraws_after_a_pause(open_view, macro):
@@ -2895,6 +2951,9 @@ def test_table_hides_staged_changes_the_filters_hide_and_says_how_many(open_view
 
 def _check_table_theme(page, name):
     row = _row(page, name)
+    # A checkbox has no text to measure: it must be on show, in both themes.
+    assert row.locator(".ea-select").is_visible()
+    assert page.locator(TABLE + " .ea-select-shown").is_visible()
     for locator in (page.locator(TABLE + ' button[data-fid="sort:name"]'), row.locator(".ea-object-name"),
                     row.locator("td").last.locator(".ea-muted, .ea-badge").first,
                     row.locator(".ea-share")):

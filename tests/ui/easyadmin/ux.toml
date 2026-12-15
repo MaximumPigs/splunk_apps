@@ -153,6 +153,16 @@ click = [
 ]
 ready = "#easyadmin-apps table.ea-objtable"
 
+# One object ticked in the Table view: the selection bar over the table, and the header's half-ticked box.
+[[views.app_management.states]]
+name = "table-ticked"
+click = [
+    '#easyadmin-apps input[data-fid="builtin"]',
+    '#easyadmin-apps button[data-fid="view:table"]',
+    '#easyadmin-apps table.ea-objtable tbody .ea-select',
+]
+ready = '#easyadmin-apps .ea-selection button[data-fid="delete-selected"]'
+
 # There is no state for a staged move (the struck "moving to" row): a state can only click, which
 # cannot choose a destination app, and the dev Splunk has no object that can be moved. The UI test
 # test_a_staged_move_stays_in_its_old_app_struck_through draws and checks that row in both themes.

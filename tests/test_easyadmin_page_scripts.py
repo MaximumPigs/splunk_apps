@@ -1192,7 +1192,7 @@ def test_the_table_view_lists_each_object_with_its_columns(node, tmp_path):
     assert probes[".ea-grid"] == [] and len(probes["table.ea-objtable"]) == 1
     # The sorted column's arrow (aria-hidden) follows its name.
     assert [p["text"].rstrip("▲▼") for p in probes['th[scope="col"]']] == \
-        ["Name", "Type", "App", "Owner", "Sharing", "State"]
+        ["", "Name", "Type", "App", "Owner", "Sharing", "State"]
     rows = [p["text"] for p in probes[TABLE_ROWS]]
     assert len(rows) == 2
     first = rows[0]
@@ -1262,11 +1262,12 @@ def test_a_table_of_fewer_than_1000_rows_has_no_cap_message(node, tmp_path):
     assert "Showing the first" not in page["root_text"]
 
 
-def test_the_selection_hint_in_the_table_says_to_switch_to_boxes(node, tmp_path):
+def test_the_selection_hint_in_the_table_says_to_tick_rows(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE])
     assert page["errors"] == [], failures(page)
-    assert "switch to Boxes and tick them" in page["root_text"]
-    assert "drag an object" not in page["root_text"]
+    assert "Tick objects to move, copy, re-permission, disable or delete several at once, " \
+        "or click an object's name to see and change it." in page["root_text"]
+    assert "drag an object" not in page["root_text"] and "switch to Boxes" not in page["root_text"]
     boxes = run_page(node, tmp_path, "app_management")
     assert "drag an object" in boxes["root_text"] and "switch to Boxes" not in boxes["root_text"]
 
@@ -1317,14 +1318,108 @@ def test_names_sort_character_by_character_ignoring_case(node, tmp_path):
     assert names(page) == ["a10", "A2"]
 
 
-def test_a_selection_made_in_boxes_is_marked_in_the_table(node, tmp_path):
+TABLE_TICKS = "tr.ea-row .ea-select"
+TABLE_TICKED = "tr.ea-row .ea-select:checked"
+SHOWN_TICK = 'th[scope="col"] .ea-select-shown'
+BAR_DELETE = 'button[data-fid="delete-selected"]'
+
+
+def test_a_selection_carries_between_boxes_and_table_both_ways(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", steps=[{"check": ".ea-object .ea-select"}, TO_TABLE],
-                    probe=[".ea-selected-mark", TABLE_ROWS])
+                    probe=[".ea-selected-mark", TABLE_TICKED, TABLE_TICKS])
     assert page["errors"] == [], failures(page)
-    assert [p["text"] for p in page["probes"][".ea-selected-mark"]] == ["selected"]
+    assert page["probes"][".ea-selected-mark"] == [], "the stop-gap badge is gone"
+    assert len(page["probes"][TABLE_TICKS]) == 2 and len(page["probes"][TABLE_TICKED]) == 1
     assert "1 object selected" in page["root_text"]
-    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[".ea-selected-mark"])
-    assert page["probes"][".ea-selected-mark"] == []
+    back = {"click": 'button[data-fid="view:boxes"]'}
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, {"check": TABLE_TICKS}, back],
+                    probe=[".ea-object .ea-select:checked", ".ea-select-app:checked", ".ea-select-app"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-object .ea-select:checked"]) == 1
+    assert "1 object selected" in page["root_text"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[TABLE_TICKED])
+    assert page["probes"][TABLE_TICKED] == []
+
+
+def test_each_table_row_has_a_tick_box_named_for_its_object(node, tmp_path):
+    boxes = run_page(node, tmp_path, "app_management", probe=[".ea-object .ea-select"])["probes"][".ea-object .ea-select"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE],
+                    probe=[TABLE_TICKS, SHOWN_TICK, "tr.ea-row .ea-col-tick", "tr.ea-row[draggable]"])
+    assert page["errors"] == [], failures(page)
+    ticks = page["probes"][TABLE_TICKS]
+    assert sorted(t["attrs"]["aria-label"] for t in ticks) == sorted(b["attrs"]["aria-label"] for b in boxes)
+    assert sorted(t["attrs"]["data-fid"] for t in ticks) == sorted(b["attrs"]["data-fid"] for b in boxes)
+    assert all(t["attrs"]["type"] == "checkbox" for t in ticks)
+    assert len(page["probes"]["tr.ea-row .ea-col-tick"]) == 2, "each row has a tick cell"
+    assert page["probes"]["tr.ea-row[draggable]"] == [], "there is no drag in the table"
+    shown = page["probes"][SHOWN_TICK]
+    assert [s["attrs"]["aria-label"] for s in shown] == ["Select all 2 objects shown"]
+    assert shown[0]["attrs"]["title"] == "Select all objects shown in the table"
+
+
+def test_ticking_a_table_row_selects_it_and_the_bar_acts_from_the_table(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, {"check": TABLE_TICKS}],
+                    probe=[TABLE_TICKED, BAR_DELETE, "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert "1 object selected" in page["root_text"]
+    assert len(page["probes"][TABLE_TICKED]) == 1 and len(page["probes"][BAR_DELETE]) == 1
+    assert len(page["probes"]["table.ea-objtable"]) == 1
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"check": TABLE_TICKS}, {"click": BAR_DELETE}], probe=[TABLE_ROWS])
+    assert "will be deleted" in page["probes"][TABLE_ROWS][0]["text"], page["probes"][TABLE_ROWS][0]["text"]
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"check": TABLE_TICKS}, {"uncheck": TABLE_TICKS}], probe=[TABLE_TICKED])
+    assert "1 object selected" not in page["root_text"] and page["probes"][TABLE_TICKED] == []
+    assert "Tick objects to move" in page["root_text"]
+
+
+def test_the_table_header_tick_selects_every_row_shown_and_only_those(node, tmp_path):
+    both = [TO_TABLE, {"check": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", steps=both, probe=[TABLE_TICKED, SHOWN_TICK + ":checked"])
+    assert page["errors"] == [], failures(page)
+    assert "2 objects selected" in page["root_text"]
+    assert len(page["probes"][TABLE_TICKED]) == 2 and len(page["probes"][SHOWN_TICK + ":checked"]) == 1
+    # A filter leaving one of the two: the header takes that one only.
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, narrow, {"check": SHOWN_TICK}],
+                    probe=[TABLE_TICKED, SHOWN_TICK])
+    assert "1 object selected" in page["root_text"], page["root_text"]
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 1 object shown"]
+    # Widening the filter again: the other row is not ticked, and the header is not ticked.
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, narrow, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": ""}],
+                    probe=[TABLE_TICKED, SHOWN_TICK + ":checked"])
+    assert len(page["probes"][TABLE_TICKED]) == 1 and page["probes"][SHOWN_TICK + ":checked"] == []
+    # Unticking the header clears only what is shown.
+    page = run_page(node, tmp_path, "app_management", steps=both + [{"uncheck": SHOWN_TICK}], probe=[TABLE_TICKED])
+    assert page["probes"][TABLE_TICKED] == [] and "selected" not in page["root_text"].replace("Selected objects", "")
+
+
+def test_a_ticked_object_a_filter_hides_stays_selected(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "Slow"}, {"uncheck": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[TABLE_TICKED])
+    assert page["errors"] == [], failures(page)
+    assert "1 object selected" in page["root_text"], "the hidden one is still counted, as in Boxes"
+
+
+def test_a_staged_clone_row_has_no_tick_box(node, tmp_path):
+    clone = [{"click": ".ea-object-name"}, {"click": 'button[data-fid="panel-clone"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=clone + [TO_TABLE], details=PANEL_DETAILS,
+                    probe=["tr.ea-ghost", "tr.ea-ghost .ea-select", "tr.ea-ghost .ea-col-tick", TABLE_TICKS, SHOWN_TICK])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"]["tr.ea-ghost"]) == 1, "premise: the clone has a row of its own"
+    assert page["probes"]["tr.ea-ghost .ea-select"] == []
+    assert [p["text"] for p in page["probes"]["tr.ea-ghost .ea-col-tick"]] == [""]
+    assert len(page["probes"][TABLE_TICKS]) == 2
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 2 objects shown"]
+
+
+def test_the_header_tick_acts_on_the_1000_rows_drawn(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=big_model(1200),
+                    steps=[TO_TABLE, {"check": SHOWN_TICK}], probe=[SHOWN_TICK])
+    assert page["errors"] == [], failures(page)
+    assert "1000 objects selected" in page["root_text"]
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 1000 objects shown"]
 
 
 def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):

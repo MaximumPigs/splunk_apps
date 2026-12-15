@@ -1959,10 +1959,10 @@ require([
         var count = size(state.selected);
         var $bar = el('div', 'ea-selection').attr('aria-label', 'Selected objects');
         if (!count && state.view === 'table') {
-            // The table has no tick boxes (a later stage adds them); a selection made in Boxes stays.
+            // No drag in the table: To app... on the bar is the way to move or copy.
             $bar.append(el('span', 'ea-muted',
-                'Click an object\'s name to see and change it. To move, copy, re-permission, disable or ' +
-                'delete several at once, switch to Boxes and tick them.'));
+                'Tick objects to move, copy, re-permission, disable or delete several at once, or click an ' +
+                'object\'s name to see and change it.'));
             return $bar;
         }
         if (!count) {
@@ -2256,6 +2256,17 @@ require([
         return made;
     }
 
+    // The tick box of one object, in a box and in the table: one function, so the label and the
+    // data-fid cannot drift between the two views.
+    function selectTick(obj, typeLabel) {
+        var tick = setAttrs(node('input', 'ea-select'), {
+            type: 'checkbox', 'aria-label': 'Select ' + typeLabel.toLowerCase() + ' ' + obj.name,
+            'data-fid': 'sel:' + obj.key
+        });
+        tick.checked = !!state.selected[obj.key];
+        return tick;
+    }
+
     function renderObject(obj) {
         var pending = state.pending[obj.key];
         var acl = aclOf(obj);
@@ -2264,12 +2275,7 @@ require([
         li.setAttribute('data-key', obj.key);
         if (obj.movable || obj.copyable) { li.setAttribute('draggable', 'true'); }
 
-        var tick = setAttrs(node('input', 'ea-select'), {
-            type: 'checkbox', 'aria-label': 'Select ' + typeLabel.toLowerCase() + ' ' + obj.name,
-            'data-fid': 'sel:' + obj.key
-        });
-        tick.checked = !!state.selected[obj.key];
-        li.appendChild(tick);
+        li.appendChild(selectTick(obj, typeLabel));
         li.appendChild(icon(obj.type, typeLabel));
         li.appendChild(setAttrs(node('button', 'ea-object-name', obj.name), {
             type: 'button', title: typeLabel + ': ' + obj.name + ' (owner ' + obj.owner + ')',
@@ -2460,9 +2466,23 @@ require([
         });
     }
 
-    function tableHead() {
+    // ``tickable`` is how many drawn rows have a tick box and ``picked`` how many of them are ticked.
+    // The header's own box acts on those rows only, never on rows the filters or the cap leave out.
+    function tableHead(tickable, picked) {
         var head = node('thead');
         var tr = node('tr');
+        var tickHead = setAttrs(node('th', 'ea-col-tick'), { scope: 'col' });
+        if (tickable) {
+            var all = setAttrs(node('input', 'ea-select-shown'), {
+                type: 'checkbox', 'data-fid': 'selshown',
+                'aria-label': 'Select all ' + plural(tickable, 'object') + ' shown',
+                title: 'Select all objects shown in the table'
+            });
+            all.checked = picked === tickable;
+            all.indeterminate = picked > 0 && picked < tickable;
+            tickHead.appendChild(all);
+        }
+        tr.appendChild(tickHead);
         $.each(TABLE_COLUMNS, function (i, column) {
             var current = state.tableSort.column === column[0];
             var th = setAttrs(node('th'), { scope: 'col' });
@@ -2499,6 +2519,12 @@ require([
         // A clone's row opens its source's panel (the clone does not exist yet), as in the box.
         tr.setAttribute('data-key', clone ? clone.source : obj.key);
 
+        // A staged clone is not an object yet (Boxes refuses to select it too): an empty cell keeps
+        // the columns lined up.
+        var tickCell = node('td', 'ea-col-tick');
+        if (obj) { tickCell.appendChild(selectTick(obj, typeLabel)); }
+        tr.appendChild(tickCell);
+
         var name = setAttrs(node('th', 'ea-col-name'), { scope: 'row' });
         name.appendChild(setAttrs(node('button', 'ea-object-name', row.name), clone ? {
             type: 'button', title: 'Staged clone of ' + typeLabel.toLowerCase() + ' ' + clone.sourceName,
@@ -2507,11 +2533,6 @@ require([
             type: 'button', title: typeLabel + ': ' + obj.name + ' (owner ' + aclOf(obj).owner + ')',
             'data-fid': 'open:' + obj.key
         }));
-        if (obj && state.selected[obj.key]) {
-            // The table has no tick boxes: a selection made in Boxes (which the selection bar still acts
-            // on) is marked in words, so it is never an invisible set.
-            name.appendChild(node('span', 'ea-badge ea-selected-mark', 'selected'));
-        }
         if (obj && !obj.movable && !obj.removable) {
             // Icon only: the State column already says "default" for nothing staged.
             var lock = setAttrs(node('span', 'ea-locked'), { title: lockedTitle(obj) });
@@ -2594,9 +2615,12 @@ require([
                 'data-sort': state.tableSort.column + ':' + state.tableSort.dir
             });
             table.appendChild(node('caption', 'ea-sr-only', 'Knowledge objects'));
-            table.appendChild(tableHead());
+            var drawn = rows.slice(0, MAX_TABLE_ROWS);
+            var tickable = $.grep(drawn, function (row) { return row.obj; });
+            var picked = $.grep(tickable, function (row) { return state.selected[row.obj.key]; }).length;
+            table.appendChild(tableHead(tickable.length, picked));
             var body = node('tbody');
-            $.each(rows.slice(0, MAX_TABLE_ROWS), function (i, row) { body.appendChild(tableRow(row)); });
+            $.each(drawn, function (i, row) { body.appendChild(tableRow(row)); });
             table.appendChild(body);
             $wrap.append($(node('div', 'ea-table-scroll')).append(table));
         }
@@ -4441,15 +4465,15 @@ require([
     // The selection changed (a tick, or an app's select-all): update what it drives
     // and nothing else. A full render() here cost 1 s at 5,000 rows and 2.5 s at
     // 20,000, for a tick. Three things read state.selected while drawing: the app's
-    // select-all box (checked or half-ticked), the selection bar, and the open bulk
+    // select-all box or the table's header box (checked or half-ticked), the selection bar, and the open bulk
     // permissions panel. Keep this function in step with anything new that does.
-    // ``box`` is the .ea-app section the tick is in; its ticks are the same set
-    // renderApp counts, and reading them is O(rows in the box), not O(model).
+    // ``box`` is the .ea-app section, or the .ea-objtable, the tick is in; its ticks are the same set
+    // renderApp and renderTable count, and reading them is O(rows in it), not O(model).
     function selectionChanged(box) {
         if (box) {
             var $ticks = $(box).find('.ea-select');
             var picked = $ticks.filter(':checked').length;
-            $(box).find('.ea-select-app').first().prop({
+            $(box).find('.ea-select-app, .ea-select-shown').first().prop({
                 checked: $ticks.length > 0 && picked === $ticks.length,
                 indeterminate: picked > 0 && picked < $ticks.length
             });
@@ -4469,11 +4493,12 @@ require([
     // --------------------------------------------------------------- events
 
     $root.on('change', '.ea-select', function () {
-        var objKey = $(this).closest('.ea-object').attr('data-key');
+        // The box's li and the table's tr both carry the object's key; a clone's row has no tick.
+        var objKey = $(this).closest('[data-key]').attr('data-key');
         if (this.checked) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
         // Not flushFilters(): as with a select-all, a tick acts on the list the person
         // can see; a pending filter redraws the grid later from state.selected.
-        selectionChanged($(this).closest('.ea-app')[0]);
+        selectionChanged($(this).closest('.ea-app, .ea-objtable')[0]);
     });
 
     // Left and Right move between the tabs, as in any tab list.
@@ -4529,13 +4554,13 @@ require([
             working: false, status: null });
     });
 
-    $root.on('change', '.ea-select-app', function () {
-        var box = $(this).closest('.ea-app')[0];
+    $root.on('change', '.ea-select-app, .ea-select-shown', function () {
+        var box = $(this).closest('.ea-app, .ea-objtable')[0];
         var on = this.checked;
-        // The box's own ticks are the objects shown in it: a staged copy or a move's
-        // old row draws a spacer, not a tick, so it cannot be selected.
+        // The box's (or the table's) own ticks are the objects shown in it: a staged copy or a move's
+        // old row draws a spacer, a clone's row an empty cell, not a tick, so it cannot be selected.
         $(box).find('.ea-select').each(function () {
-            var objKey = $(this).closest('.ea-object').attr('data-key');
+            var objKey = $(this).closest('[data-key]').attr('data-key');
             if (on) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
             this.checked = on;
         });
