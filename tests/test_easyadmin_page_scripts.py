@@ -172,7 +172,7 @@ class AppsGateway(GatewayBase):
         self.objects = {
             "saved/searches": [knowledge_object("savedsearch", "Errors per hour", "search"),
                                knowledge_object("savedsearch", "Slow requests", "myapp")],
-            "data/macros": [knowledge_object("macro", "errors_only", "search")],
+            "admin/macros": [knowledge_object("macro", "errors_only", "search")],
         }
 
     def current_context(self):
@@ -206,6 +206,19 @@ class AppsGateway(GatewayBase):
 
     def restart_required(self):
         return False
+
+
+def test_every_fixture_type_of_the_apps_gateway_reaches_the_model():
+    # A fixture keyed by an endpoint the object lister never reads is silently dropped, and every
+    # test that thinks it covers that object covers nothing (item 191: "data/macros" for "admin/macros").
+    gateway = AppsGateway()
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    listed = {t["endpoint"]: t["id"] for t in apps_core.TYPES.values()}
+    unknown = sorted(key for key in gateway.objects if key not in listed)
+    assert not unknown, "fixture keys that are no object type's endpoint: %s" % unknown
+    in_model = {o["type"] for o in model["objects"]}
+    missing = sorted(key for key, objs in gateway.objects.items() if objs and listed.get(key) not in in_model)
+    assert not missing, "fixture types absent from the model: %s" % missing
 
 
 def _ok(result):
@@ -522,7 +535,7 @@ def test_with_node_the_gate_gives_its_path(monkeypatch):
 
 class BigAppsGateway(AppsGateway):
     """``search`` holds ``extra`` more macros than the base gateway, under the endpoint the
-    object lister really reads (``admin/macros``; the base fixture's ``data/macros`` is never listed)."""
+    object lister really reads (``admin/macros``, the same key the base fixture lists its macro under)."""
     extra = 2000
 
     def __init__(self):
@@ -1168,7 +1181,7 @@ def test_the_harness_probe_reports_every_match_and_nothing_for_a_missing_selecto
     assert page["errors"] == [], failures(page)
     assert page["probes"][".no-such-class"] == []
     found = page["probes"][".ea-object-name"]
-    assert [p["text"] for p in found] == ["Slow requests", "Errors per hour"]   # Myapp's box, then Search's
+    assert [p["text"] for p in found] == ["Slow requests", "Errors per hour", "errors_only"]   # Myapp's box, then Search's
     assert found[0]["attrs"]["type"] == "button" and found[0]["attrs"]["data-fid"].startswith("open:")
 
 
@@ -1194,40 +1207,41 @@ def test_the_table_view_lists_each_object_with_its_columns(node, tmp_path):
     assert [p["text"].rstrip("▲▼") for p in probes['th[scope="col"]']] == \
         ["", "Name", "Type", "App", "Owner", "Sharing", "State"]
     rows = [p["text"] for p in probes[TABLE_ROWS]]
-    assert len(rows) == 2
+    assert len(rows) == 3
     first = rows[0]
     for text in ("Errors per hour", "Report or alert", "Search", "nobody", "This app", "default"):
         assert text in first, (text, first)
-    assert "Slow requests" in rows[1] and "Myapp" in rows[1]
+    assert "errors_only" in rows[1] and "Search macro" in rows[1]
+    assert "Slow requests" in rows[2] and "Myapp" in rows[2]
 
 
 def test_the_table_sorts_by_name_and_reverses_on_a_second_click(node, tmp_path):
     sort_name = {"click": 'button[data-sort="name"]'}
     probe = [ROW_NAMES, "table.ea-objtable", 'th[aria-sort]']
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=probe)
-    assert names(page) == ["Errors per hour", "Slow requests"], "Name ascending is the default"
+    assert names(page) == ["Errors per hour", "errors_only", "Slow requests"], "Name ascending is the default"
     assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:asc"]
     assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, sort_name], probe=probe)
     assert page["errors"] == [], failures(page)
-    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert names(page) == ["Slow requests", "errors_only", "Errors per hour"]
     assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:desc"]
     assert attr_of(page, "th[aria-sort]", "aria-sort") == ["descending"]
     assert "Sorted by Name, descending." in page["root_text"]
 
 
 def test_the_table_sorts_by_app_label_and_a_new_column_starts_ascending(node, tmp_path):
-    # Slow requests is in "myapp" (label Myapp), Errors per hour in "search" (label Search).
+    # Slow requests is in "myapp" (label Myapp), Errors per hour and errors_only in "search" (label Search).
     page = run_page(node, tmp_path, "app_management",
                     steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}], probe=[ROW_NAMES, "th[aria-sort]"])
     assert page["errors"] == [], failures(page)
-    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert names(page) == ["Slow requests", "Errors per hour", "errors_only"]
     assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
     assert "Sorted by App, ascending." in page["root_text"]
     page = run_page(node, tmp_path, "app_management",
                     steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}, {"click": 'button[data-sort="app"]'}],
                     probe=[ROW_NAMES])
-    assert names(page) == ["Errors per hour", "Slow requests"]
+    assert names(page) == ["Errors per hour", "errors_only", "Slow requests"]
 
 
 def test_the_table_puts_staged_rows_first_when_sorted_by_state(node, tmp_path):
@@ -1240,7 +1254,7 @@ def test_the_table_puts_staged_rows_first_when_sorted_by_state(node, tmp_path):
              TO_TABLE, {"click": 'button[data-sort="state"]'}]
     page = run_page(node, tmp_path, "app_management", steps=steps, probe=[ROW_NAMES, TABLE_ROWS])
     assert page["errors"] == [], failures(page)
-    assert names(page) == ["Slow requests", "Errors per hour"]
+    assert names(page) == ["Slow requests", "Errors per hour", "errors_only"]
     assert "will be deleted" in page["probes"][TABLE_ROWS][0]["text"]
     assert "default" in page["probes"][TABLE_ROWS][1]["text"]
 
@@ -1258,7 +1272,7 @@ def test_the_table_draws_at_most_1000_rows_and_says_so(node, tmp_path):
 def test_a_table_of_fewer_than_1000_rows_has_no_cap_message(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[TABLE_ROWS])
     assert page["errors"] == [], failures(page)
-    assert len(page["probes"][TABLE_ROWS]) == 2
+    assert len(page["probes"][TABLE_ROWS]) == 3
     assert "Showing the first" not in page["root_text"]
 
 
@@ -1315,7 +1329,7 @@ def test_names_sort_character_by_character_ignoring_case(node, tmp_path):
     searches[0]["name"], searches[1]["name"] = "A2", "a10"
     page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE], probe=[ROW_NAMES])
     assert page["errors"] == [], failures(page)
-    assert names(page) == ["a10", "A2"]
+    assert names(page) == ["a10", "A2", "errors_only"]
 
 
 TABLE_TICKS = "tr.ea-row .ea-select"
@@ -1329,7 +1343,7 @@ def test_a_selection_carries_between_boxes_and_table_both_ways(node, tmp_path):
                     probe=[".ea-selected-mark", TABLE_TICKED, TABLE_TICKS])
     assert page["errors"] == [], failures(page)
     assert page["probes"][".ea-selected-mark"] == [], "the stop-gap badge is gone"
-    assert len(page["probes"][TABLE_TICKS]) == 2 and len(page["probes"][TABLE_TICKED]) == 1
+    assert len(page["probes"][TABLE_TICKS]) == 3 and len(page["probes"][TABLE_TICKED]) == 1
     assert "1 object selected" in page["root_text"]
     back = {"click": 'button[data-fid="view:boxes"]'}
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, {"check": TABLE_TICKS}, back],
@@ -1350,10 +1364,10 @@ def test_each_table_row_has_a_tick_box_named_for_its_object(node, tmp_path):
     assert sorted(t["attrs"]["aria-label"] for t in ticks) == sorted(b["attrs"]["aria-label"] for b in boxes)
     assert sorted(t["attrs"]["data-fid"] for t in ticks) == sorted(b["attrs"]["data-fid"] for b in boxes)
     assert all(t["attrs"]["type"] == "checkbox" for t in ticks)
-    assert len(page["probes"]["tr.ea-row .ea-col-tick"]) == 2, "each row has a tick cell"
+    assert len(page["probes"]["tr.ea-row .ea-col-tick"]) == 3, "each row has a tick cell"
     assert page["probes"]["tr.ea-row[draggable]"] == [], "there is no drag in the table"
     shown = page["probes"][SHOWN_TICK]
-    assert [s["attrs"]["aria-label"] for s in shown] == ["Select all 2 objects shown"]
+    assert [s["attrs"]["aria-label"] for s in shown] == ["Select all 3 objects shown"]
     assert shown[0]["attrs"]["title"] == "Select all objects shown in the table"
 
 
@@ -1377,8 +1391,8 @@ def test_the_table_header_tick_selects_every_row_shown_and_only_those(node, tmp_
     both = [TO_TABLE, {"check": SHOWN_TICK}]
     page = run_page(node, tmp_path, "app_management", steps=both, probe=[TABLE_TICKED, SHOWN_TICK + ":checked"])
     assert page["errors"] == [], failures(page)
-    assert "2 objects selected" in page["root_text"]
-    assert len(page["probes"][TABLE_TICKED]) == 2 and len(page["probes"][SHOWN_TICK + ":checked"]) == 1
+    assert "3 objects selected" in page["root_text"]
+    assert len(page["probes"][TABLE_TICKED]) == 3 and len(page["probes"][SHOWN_TICK + ":checked"]) == 1
     # A filter leaving one of the two: the header takes that one only.
     narrow = {"fill": ".ea-filter", "value": "Slow"}
     page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, narrow, {"check": SHOWN_TICK}],
@@ -1399,7 +1413,7 @@ def test_a_ticked_object_a_filter_hides_stays_selected(node, tmp_path):
     steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "Slow"}, {"uncheck": SHOWN_TICK}]
     page = run_page(node, tmp_path, "app_management", steps=steps, probe=[TABLE_TICKED])
     assert page["errors"] == [], failures(page)
-    assert "1 object selected" in page["root_text"], "the hidden one is still counted, as in Boxes"
+    assert "2 objects selected" in page["root_text"], "the hidden ones are still counted, as in Boxes"
 
 
 def test_a_staged_clone_row_has_no_tick_box(node, tmp_path):
@@ -1410,8 +1424,8 @@ def test_a_staged_clone_row_has_no_tick_box(node, tmp_path):
     assert len(page["probes"]["tr.ea-ghost"]) == 1, "premise: the clone has a row of its own"
     assert page["probes"]["tr.ea-ghost .ea-select"] == []
     assert [p["text"] for p in page["probes"]["tr.ea-ghost .ea-col-tick"]] == [""]
-    assert len(page["probes"][TABLE_TICKS]) == 2
-    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 2 objects shown"]
+    assert len(page["probes"][TABLE_TICKS]) == 3
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 3 objects shown"]
 
 
 def test_the_header_tick_acts_on_the_1000_rows_drawn(node, tmp_path):
@@ -2578,11 +2592,14 @@ BOX_NAMES = ".ea-objects .ea-object-name"
 
 
 def owned_model(owners=("alice", "bob"), sharing=("user", "app"), users=None, complete=True):
-    """The apps model with its two saved searches given owners and sharing levels."""
+    """The apps model with its two saved searches given owners and sharing levels; the macro is
+    owned and shared like the second search, so it adds no owner or level to the menus."""
     model = apps_model()
     assert model["users_complete"] is True, "the premise: the fake caller holds edit_user and admin_all_objects"
-    assert len(model["objects"]) == 2, "the premise: the model's two saved searches"
-    for obj, owner, level in zip(model["objects"], owners, sharing):
+    searches = [o for o in model["objects"] if o["type"] == "savedsearch"]
+    macros = [o for o in model["objects"] if o["type"] == "macro"]
+    assert len(searches) == 2 and len(macros) == 1 and len(model["objects"]) == 3, "the premise: two saved searches and a macro"
+    for obj, owner, level in zip(searches + macros, owners + owners[-1:], sharing + sharing[-1:]):
         obj["owner"], obj["sharing"] = owner, level
     if users is not None:
         model["users"] = list(users)
@@ -2689,7 +2706,7 @@ def test_owner_sharing_and_name_combine_and_an_empty_result_names_them(node, tmp
 
 def test_with_both_menus_on_any_the_count_text_is_what_it_was(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[".ea-summary"])
-    assert names(page, ".ea-summary")[0].startswith("Showing 2 apps and 2 objects (")
+    assert names(page, ".ea-summary")[0].startswith("Showing 2 apps and 3 objects (")
     assert names(page, ".ea-summary")[0].split(").")[0].endswith("types") or "all types" in names(page, ".ea-summary")[0]
     assert "owner" not in names(page, ".ea-summary")[0] and "sharing" not in names(page, ".ea-summary")[0]
 
@@ -2765,7 +2782,7 @@ def test_owner_no_longer_exists_is_dropped_when_a_reload_brings_an_incomplete_us
     assert page["errors"] == [], failures(page)
     assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["any"]
     assert "missing" not in [v for v, _t in options(page)]
-    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "Slow requests"], names(page, BOX_NAMES)
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "Slow requests", "errors_only"], names(page, BOX_NAMES)
 
 
 def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, tmp_path):
@@ -2784,8 +2801,6 @@ BADGES = ".ea-object .ea-badge-changed"
 def toggle_model(**states):
     """The apps model with named objects changed: ``name=dict(disabled=..., toggleable=..., toggle_reason=...)``."""
     model = apps_model()
-    # The fake gateway lists its macro under an endpoint the core does not read, so add it as the core builds it.
-    model["objects"].append(apps_core.build_object("macro", knowledge_object("macro", "errors_only", "search")))
     found = {o["name"]: o for o in model["objects"]}
     assert set(found) == {"Errors per hour", "Slow requests", "errors_only"}, "the premise: the three objects"
     assert all(o["toggleable"] for o in found.values()), "the premise: the fake objects list a disable link"
