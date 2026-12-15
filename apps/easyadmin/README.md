@@ -364,7 +364,12 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   sent.
 - **A clone** starts with the ticks and settings set on the source role itself, on every
   tab, shown as unsaved changes you can edit before saving. Inherited values are not
-  copied: the clone imports the same roles. Unsaved changes to the source are not copied
+  copied: the clone imports the same roles, and its row shows them as the shaded cells its
+  source's row has, with the same reason on hover, so you can see everything the clone will
+  have before you save. The shading is the source's as saved: if you change the clone's
+  imported roles before saving, it does not follow (a saved role's shading does not follow
+  staged changes either). A role staged with **New role** has no shaded cells, because it
+  imports nothing until it is saved. Unsaved changes to the source are not copied
   either, and the form says how many there are. Every setting the clone shows is written, so
   an emptied list means none. The five capabilities Splunk adds to every new role are
   removed again when the source does not hold them (the stock `power` and `admin` roles do

@@ -3219,3 +3219,55 @@ def test_the_legend_help_explains_disable_and_enable(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", steps=[{"toggle": ".ea-legend details"}])
     assert "Disabling an object stops it (a report stops running, a macro stops expanding) without deleting it, " \
         "and can be undone with Enable." in page["root_text"]
+
+
+# ---------------------------------------- a staged clone's inherited cells (item 195)
+
+CLONE_SHADED = 'tr[data-row="admin_copy"] td.ea-effective'
+SAVED_SHADED = 'tr[data-row="admin"] td.ea-effective'
+INHERITANCE_TAB = {"click": ".ea-tab", "nth": 2}   # admin gets `user` through power (asserted below)
+
+
+def test_a_staged_clone_row_is_shaded_like_its_sources(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    saved = page["probes"][SAVED_SHADED]
+    assert len(saved) == 1, "premise: admin has one inherited import (user, through power)"
+    clone = page["probes"][CLONE_SHADED]
+    assert [p["attrs"]["title"] for p in clone] == [p["attrs"]["title"] for p in saved]
+    assert clone[0]["attrs"]["title"], "the hover reason is the source's"
+
+
+def test_a_staged_clone_is_shaded_on_a_tab_other_than_inheritance(node, tmp_path):
+    class Gateway(RolesGateway):
+        def list_roles(self):
+            roles = RolesGateway.list_roles(self)
+            roles[0]["content"]["imported_capabilities"] = ["schedule_search"]   # what admin gets through power
+            return roles
+
+    model = _ok(core.handle_request("GET", None, Gateway()))
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, {"click": ".ea-tab", "nth": 1}]
+    page = run_page(node, tmp_path, "role_management", model=model, steps=steps,
+                    probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][SAVED_SHADED]) == 1, "premise: admin has an inherited capability"
+    assert len(page["probes"][CLONE_SHADED]) == 1
+
+
+def test_a_new_role_that_is_not_a_clone_has_no_shaded_cells(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [INHERITANCE_TAB]
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=['tr[data-row="splktest_x"] td.ea-effective', 'tr[data-row="splktest_x"]'])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"]['tr[data-row="splktest_x"]']) == 1, "premise: the new role has a row"
+    assert page["probes"]['tr[data-row="splktest_x"] td.ea-effective'] == []
+
+
+def test_a_staged_clone_keeps_the_sources_shading_when_its_imports_change(node, tmp_path):
+    # As for a saved role, the shading is what was saved, not what is staged.
+    untick = {"click": '.ea-cell input[data-role="admin_copy"][data-item="power"]'}
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB, untick]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][CLONE_SHADED]) == len(page["probes"][SAVED_SHADED]) == 1

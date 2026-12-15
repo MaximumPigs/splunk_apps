@@ -354,3 +354,24 @@ def test_a_clone_splunk_refuses_for_a_grant_only_user_says_what_it_copied(web, s
     shot(page, "role_management-clone-refused")
     roles = splunk.request("GET", "/services/authorization/roles", {"count": 0})["entry"]
     assert clone not in [entry["name"] for entry in roles]
+
+
+def test_a_staged_clone_shows_what_it_inherits_like_its_source(roles_page, sandbox, shot):
+    page = roles_page
+    # power imports user, so a role that imports power reaches user through it.
+    source = sandbox.create_role(label="easyadmin_ui_inh", imported_roles="power")
+    _reload(page)
+    clone = source + "_copy"
+    sandbox.track("role", clone)
+    page.locator('%s .ea-clone[data-role="%s"]' % (ROOT, source)).click()
+    page.locator(STAGE).click()
+    _open_tab(page, "Inheritance")
+    cell = _box(page, clone, "user", field="imported_roles").locator("xpath=ancestor::td[1]")
+    source_cell = _box(page, source, "user", field="imported_roles").locator("xpath=ancestor::td[1]")
+    assert "ea-effective" in _classes(source_cell), "premise: the source's row is shaded"
+    assert "ea-effective" in _classes(cell)
+    assert cell.get_attribute("title") == source_cell.get_attribute("title")
+    # The shaded cell is not a staged tick: only power, which the clone copies, is ticked.
+    assert not _box(page, clone, "user", field="imported_roles").is_checked()
+    assert _box(page, clone, "power", field="imported_roles").is_checked()
+    shot(page, "role_management-staged-clone-inherited")

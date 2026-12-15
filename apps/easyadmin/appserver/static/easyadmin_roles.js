@@ -1225,7 +1225,11 @@ require([
         var $body = el('tbody');
         $.each(roles, function (j, role) {
             var $tr = el('tr').attr('data-row', role.name).append(roleHeader(role, true));
-            var cell = (tab.cells[role.name] || {})[field] || { explicit: [], effective: {} };
+            // A staged clone imports what its source imports, so what its source inherits is what it
+            // will inherit; a staged new role, with no source, inherits nothing until it is saved.
+            // As for a saved role, the shading is what the server saved, not the imports staged since.
+            var cell = (tab.cells[role.isNew ? role.cloneOf : role.name] || {})[field] ||
+                { explicit: [], effective: {} };
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
                 var explicit = state.explicit[cellKey] === true;
