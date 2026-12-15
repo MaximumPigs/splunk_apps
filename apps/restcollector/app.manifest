@@ -1,0 +1,56 @@
+{
+    "schemaVersion": "2.0.0",
+    "info": {
+        "title": "MaximumPigs REST API Collector Add-on",
+        "id": {
+            "group": null,
+            "name": "restcollector",
+            "version": "1.0.0"
+        },
+        "author": [
+            {
+                "name": "MaximumPigs",
+                "email": null,
+                "company": null
+            }
+        ],
+        "releaseDate": null,
+        "description": "Collects records from an HTTPS REST API on a schedule and indexes them, one event per record.",
+        "classification": {
+            "intendedAudience": "IT Professionals",
+            "categories": [
+                "Utilities"
+            ],
+            "developmentStatus": "Production/Stable"
+        },
+        "commonInformationModels": null,
+        "license": {
+            "name": "Apache-2.0",
+            "text": "LICENSE",
+            "uri": "https://github.com/maximumpigs"
+        },
+        "privacyPolicy": {
+            "name": null,
+            "text": null,
+            "uri": null
+        },
+        "releaseNotes": {
+            "name": null,
+            "text": "README.md",
+            "uri": "https://github.com/maximumpigs"
+        }
+    },
+    "dependencies": null,
+    "tasks": null,
+    "inputGroups": null,
+    "incompatibleApps": null,
+    "platformRequirements": null,
+    "supportedDeployments": [
+        "_standalone",
+        "_distributed"
+    ],
+    "targetWorkloads": [
+        "_search_heads",
+        "_forwarders"
+    ]
+}

@@ -1,0 +1,503 @@
+"""Unit tests of restcollector_core: settings, requests, records, errors."""
+import http.client
+import json
+import socket
+import ssl
+import urllib.error
+import urllib.parse
+
+import pytest
+
+import restcollector_core as core
+
+URL = "https://api.example.test/v1/records"
+SECRET_HOST = "secret-host.example.test"
+
+
+def settings(**raw):
+    raw.setdefault("collect_url", URL)
+    return core.parse_settings(raw)
+
+
+def refused(**raw):
+    with pytest.raises(core.SettingError) as info:
+        settings(**raw)
+    return info.value
+
+
+# ------------------------------------------------------------- https URL
+
+@pytest.mark.parametrize("url", [
+    "http://api.example.test/", "ftp://api.example.test/", "file:///etc/passwd",
+    "//api.example.test/", "api.example.test/x", "javascript:alert(1)",
+])
+def test_non_https_urls_are_refused(url):
+    error = refused(collect_url=url)
+    assert error.setting == "collect_url"
+    assert "https://" in str(error)
+
+
+def test_https_is_case_insensitive():
+    assert settings(collect_url="HTTPS://api.example.test/x").collect_url.startswith("HTTPS://")
+
+
+@pytest.mark.parametrize("url", [
+    "https://", "https:///path", "https://user:pw@api.example.test/", "https://user@api.example.test/",
+    "https://api.example.test/x#frag", "https://api.example.test/a b", "https://api.example.test/a\nb",
+    "https://api.example.test/\x00", "https://api.example.test/café", "https://api.example.test\\x",
+    "https://api.example.test:notaport/", "https://[::1/", "https://api.example.test/" + "a" * 9000,
+])
+def test_malformed_urls_are_refused(url):
+    assert refused(collect_url=url).setting == "collect_url"
+
+
+def test_missing_url_is_required():
+    for blank in (None, "", "   "):
+        assert "required" in str(refused(collect_url=blank))
+
+
+def test_url_messages_never_repeat_the_url():
+    for url in ("http://%s/path?token=abc123" % SECRET_HOST,
+                "https://user:pw@%s/x?token=abc123" % SECRET_HOST,
+                "https://%s/x?token=abc123#f" % SECRET_HOST):
+        text = str(refused(collect_url=url))
+        assert SECRET_HOST not in text and "abc123" not in text and "pw" not in text.split(":", 1)[1]
+
+
+def test_template_cannot_make_the_url_plain_http():
+    # The scheme is checked before and after substitution; a template in the
+    # scheme position is refused when the stanza is saved.
+    assert refused(collect_url="${latest}://api.example.test/").setting == "collect_url"
+    ok = settings(collect_url="https://api.example.test/${latest}/x")
+    assert core.build_request(ok, 1, 2).url == "https://api.example.test/2/x"
+
+
+# --------------------------------------------------------------- settings
+
+def test_defaults():
+    s = settings()
+    assert (s.method, s.verb, s.body, s.params, s.headers) == ("get", "", "", [], [])
+    assert (s.timeout, s.data_field, s.interval) == (30, "", 300)
+
+
+@pytest.mark.parametrize("method", ["get", "post", "post_with_body", "GET", " Post "])
+def test_methods_accepted(method):
+    assert settings(collect_method=method).method == method.strip().lower()
+
+
+def test_unknown_method_names_the_allowed_values():
+    error = refused(collect_method="put")
+    assert error.setting == "collect_method"
+    assert "post_with_body" in str(error)
+
+
+def test_other_requires_an_allowed_verb():
+    assert refused(collect_method="other").setting == "collect_verb"
+    assert refused(collect_method="other", collect_verb="TRACE").setting == "collect_verb"
+    assert refused(collect_method="other", collect_verb="CONNECT").setting == "collect_verb"
+    assert settings(collect_method="other", collect_verb="patch").verb == "PATCH"
+
+
+def test_a_stale_verb_is_ignored_when_the_method_is_not_other():
+    assert settings(collect_method="get", collect_verb="TRACE").verb == ""
+
+
+@pytest.mark.parametrize("value,expected", [("1", 1), ("30", 30), ("300", 300), (None, 30), ("", 30), (" 45 ", 45)])
+def test_request_timeout_accepted(value, expected):
+    assert settings(request_timeout=value).timeout == expected
+
+
+@pytest.mark.parametrize("value", ["0", "301", "abc", "1.5", "-1", "1e3", "99999999", "٣"])
+def test_request_timeout_refused_with_the_range(value):
+    error = refused(request_timeout=value)
+    assert error.setting == "request_timeout"
+    assert "1 to 300" in str(error)
+    assert len(value) < 3 or value not in str(error)
+
+
+@pytest.mark.parametrize("value", ["*/5 * * * *", "0", "-1", "1.5", "abc", "99999999999"])
+def test_interval_must_be_whole_seconds_not_cron(value):
+    error = refused(interval=value)
+    assert error.setting == "interval"
+    assert "cron" in str(error)
+
+
+def test_interval_accepted():
+    assert settings(interval="3600").interval == 3600
+
+
+def test_body_limits():
+    assert settings(collect_body="x" * 65536).body
+    assert refused(collect_body="x" * 65537).setting == "collect_body"
+    assert refused(collect_body="a\x00b").setting == "collect_body"
+    assert settings(collect_body='{"a":\n1}').body
+
+
+def test_data_field_validation():
+    assert settings(data_field="data.items.0").data_field == "data.items.0"
+    for bad in ("a..b", ".a", "a.", "a\nb", "x" * 1025):
+        assert refused(data_field=bad).setting == "data_field"
+
+
+# ------------------------------------------------------ params and headers
+
+def pairs(*items):
+    return json.dumps([{"name": n, "value": v} for n, v in items])
+
+
+def test_params_keep_order_and_repeated_names():
+    s = settings(collect_params=pairs(("a", "1"), ("b", "2"), ("a", "3")))
+    assert s.params == [("a", "1"), ("b", "2"), ("a", "3")]
+
+
+@pytest.mark.parametrize("text", [
+    "not json", "{}", '"x"', "[1]", '[{"name": "a"}]', '[{"value": "a"}]',
+    '[{"name": "a", "value": "b", "extra": "c"}]', '[{"name": "a", "value": 1}]',
+    '[{"name": 1, "value": "a"}]', '[{"name": "", "value": "a"}]',
+    '[{"name": "a", "value": "x\\ny"}]', '[{"name": "a\\rb", "value": "x"}]',
+    '[{"name": "a", "value": "x\\u0000"}]', "[" * 100000,
+])
+def test_malformed_pairs_are_refused_naming_the_setting(text):
+    for setting in ("collect_params", "collect_headers"):
+        error = refused(**{setting: text})
+        assert error.setting == setting
+
+
+def test_pair_counts_and_lengths():
+    assert len(settings(collect_params=pairs(*[("n%d" % i, "v") for i in range(100)])).params) == 100
+    assert refused(collect_params=pairs(*[("n%d" % i, "v") for i in range(101)])).setting == "collect_params"
+    assert len(settings(collect_headers=pairs(*[("X-%d" % i, "v") for i in range(50)])).headers) == 50
+    assert refused(collect_headers=pairs(*[("X-%d" % i, "v") for i in range(51)])).setting == "collect_headers"
+    assert refused(collect_params=pairs(("n" * 257, "v"))).setting == "collect_params"
+    assert refused(collect_params=pairs(("n", "v" * 8193))).setting == "collect_params"
+
+
+@pytest.mark.parametrize("name", [
+    "Authorization", "authorization", "AUTHORIZATION", "Proxy-Authorization", "Cookie",
+    "Host", "Content-Length", "Transfer-Encoding", "Connection",
+])
+def test_refused_headers_case_insensitive(name):
+    error = refused(collect_headers=pairs((name, "x")))
+    assert error.setting == "collect_headers"
+    assert "x" not in str(error).split("entry 1:", 1)[1].split("(")[0]
+
+
+@pytest.mark.parametrize("name", ["Bad Name", "Bad:Name", "badé", "a(b)", "x/y"])
+def test_header_names_must_be_tokens(name):
+    assert "not a valid header name" in str(refused(collect_headers=pairs((name, "v"))))
+
+
+def test_header_values_ascii_and_unique_names():
+    assert refused(collect_headers=pairs(("X-A", "café"))).setting == "collect_headers"
+    assert "twice" in str(refused(collect_headers=pairs(("X-A", "1"), ("x-a", "2"))))
+    assert settings(collect_headers=pairs(("X-A", " 1 "))).headers == [("X-A", "1")]
+
+
+def test_pair_messages_never_hold_the_values():
+    error = str(refused(collect_headers=pairs(("Authorization", "Bearer sk-live-12345"))))
+    assert "sk-live-12345" not in error
+
+
+# ------------------------------------------------------------- time range
+
+def test_first_run_covers_one_interval():
+    assert core.time_range(None, 1000, 300) == (700, 1000)
+
+
+def test_next_run_starts_where_the_last_ended():
+    assert core.time_range(900, 1000, 300) == (900, 1000)
+
+
+@pytest.mark.parametrize("previous", [2000, -5, "900", 900.5, True, [], {}])
+def test_unusable_saved_value_is_a_first_run(previous):
+    assert core.time_range(previous, 1000, 300) == (700, 1000)
+    assert not core.usable_previous(previous, 1000)
+
+
+def test_substitute_replaces_only_the_two_placeholders():
+    text = "a=${earliest}&b=${latest}&c=${other}&${earliest}"
+    assert core.substitute(text, 5, 9) == "a=5&b=9&c=${other}&5"
+
+
+# ---------------------------------------------------------------- request
+
+def build(method="get", **raw):
+    return core.build_request(settings(collect_method=method, **raw), 100, 160)
+
+
+def header(request, name):
+    return dict((k.lower(), v) for k, v in request.headers).get(name.lower())
+
+
+def test_get_sends_params_in_the_query_and_no_body():
+    r = build(collect_params=pairs(("since", "${earliest}"), ("until", "${latest}")))
+    assert (r.method, r.body) == ("GET", None)
+    assert r.url == URL + "?since=100&until=160"
+
+
+def test_post_form_encodes_params_in_the_body():
+    r = build("post", collect_params=pairs(("a", "x y"), ("b", "&=")))
+    assert r.method == "POST"
+    assert r.url == URL
+    assert r.body == b"a=x+y&b=%26%3D"
+    assert header(r, "content-type") == "application/x-www-form-urlencoded"
+
+
+def test_post_with_body_sends_the_body_and_params_in_the_query():
+    r = build("post_with_body", collect_body='{"from": ${earliest}}', collect_params=pairs(("p", "1")))
+    assert r.method == "POST"
+    assert r.url == URL + "?p=1"
+    assert r.body == b'{"from": 100}'
+    assert header(r, "content-type") == "application/json"
+
+
+def test_plain_text_body_and_an_explicit_content_type():
+    assert header(build("post_with_body", collect_body="hello"), "content-type") == "text/plain; charset=utf-8"
+    r = build("post_with_body", collect_body="a=1", collect_headers=pairs(("content-type", "text/x")))
+    assert [v for k, v in r.headers if k.lower() == "content-type"] == ["text/x"]
+
+
+def test_post_with_an_empty_body_still_posts():
+    r = build("post_with_body")
+    assert (r.method, r.body) == ("POST", b"")
+
+
+def test_other_uses_the_verb_and_sends_a_body_only_when_set():
+    r = build("other", collect_verb="put", collect_body="x")
+    assert (r.method, r.body) == ("PUT", b"x")
+    r = build("other", collect_verb="delete")
+    assert (r.method, r.body) == ("DELETE", None)
+
+
+def test_body_is_not_sent_by_get():
+    assert build("get", collect_body="ignored").body is None
+
+
+def test_url_value_wins_over_a_parameter_of_the_same_name():
+    r = core.build_request(
+        settings(collect_url=URL + "?group=url&x=1", collect_params=pairs(("group", "param"), ("y", "2"), ("group", "again"))),
+        1, 2)
+    query = urllib.parse.parse_qsl(urllib.parse.urlsplit(r.url).query)
+    assert query == [("group", "url"), ("x", "1"), ("y", "2")]
+
+
+def test_url_value_wins_for_the_post_body_too():
+    r = core.build_request(
+        settings(collect_url=URL + "?group=url", collect_method="post",
+                 collect_params=pairs(("group", "param"), ("y", "2"))), 1, 2)
+    assert r.body == b"y=2"
+    assert r.url.endswith("?group=url")
+
+
+def test_precedence_applies_after_substitution():
+    r = core.build_request(
+        settings(collect_url=URL + "?since=7", collect_params=pairs(("since", "${earliest}"))), 1, 2)
+    assert r.url.endswith("?since=7")
+
+
+def test_substitution_in_headers_and_url():
+    r = core.build_request(settings(collect_url=URL + "?t=${latest}",
+                                    collect_headers=pairs(("X-From", "${earliest}"))), 5, 9)
+    assert r.url.endswith("?t=9")
+    assert header(r, "x-from") == "5"
+
+
+def test_default_headers_are_added_unless_the_admin_sets_them():
+    r = build()
+    assert header(r, "user-agent").startswith("restcollector/")
+    assert "json" in header(r, "accept")
+    r = build(collect_headers=pairs(("user-agent", "mine"), ("ACCEPT", "text/plain")))
+    assert [v for k, v in r.headers if k.lower() == "user-agent"] == ["mine"]
+    assert [v for k, v in r.headers if k.lower() == "accept"] == ["text/plain"]
+
+
+def test_a_substituted_url_is_checked_again():
+    s = core.Settings("http://api.example.test/", "get", "", "", [], [], 30, "", 300)
+    with pytest.raises(core.SettingError):
+        core.build_request(s, 1, 2)
+
+
+def test_no_placeholder_is_evaluated():
+    r = build("post_with_body", collect_body="${earliest.__class__} {0.__class__} %(x)s")
+    assert r.body == b"${earliest.__class__} {0.__class__} %(x)s"
+
+
+# ----------------------------------------------------------------- records
+
+def records(body, field="", content_type="application/json"):
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode("utf-8")
+    return core.extract_records(body, content_type, field)
+
+
+def test_a_bare_array_is_one_event_per_element():
+    assert records([{"id": 1}, {"id": 2}]) == ['{"id":1}', '{"id":2}']
+
+
+def test_a_single_object_or_scalar_is_one_event():
+    assert records({"id": 1, "a": [1, 2]}) == ['{"id":1,"a":[1,2]}']
+    assert records(5) == ["5"]
+    assert records("text") == ['"text"']
+
+
+def test_an_empty_array_is_no_events():
+    assert records([]) == []
+    assert records({"items": []}, "items") == []
+
+
+def test_data_field_dotted_path_and_index():
+    body = {"data": {"items": [{"id": 1}, {"id": 2}]}, "meta": {"n": 2}}
+    assert records(body, "data.items") == ['{"id":1}', '{"id":2}']
+    assert records(body, "data.items.1") == ['{"id":2}']
+    assert records(body, "meta") == ['{"n":2}']
+
+
+def test_null_at_the_path_is_no_events():
+    assert records({"items": None}, "items") == []
+
+
+@pytest.mark.parametrize("field", ["missing", "data.nope", "data.items.9", "data.items.x", "meta.n.deeper"])
+def test_a_missing_path_names_data_field(field):
+    body = {"data": {"items": [1]}, "meta": {"n": 2}}
+    with pytest.raises(core.ResponseError) as info:
+        records(body, field)
+    assert "data_field" in str(info.value)
+    assert field not in str(info.value)
+
+
+def test_non_json_is_one_raw_event_even_with_data_field():
+    assert records(b"item-1\nitem-2\nitem-3\n", "items", "text/plain") == ["item-1\nitem-2\nitem-3"]
+
+
+def test_empty_or_blank_body_is_no_events():
+    assert records(b"") == []
+    assert records(b"  \n ") == []
+
+
+def test_unicode_is_kept_not_escaped():
+    assert records([{"name": "café ☃"}]) == ['{"name":"café ☃"}']
+
+
+def test_invalid_utf8_is_an_error_without_the_bytes():
+    with pytest.raises(core.ResponseError) as info:
+        core.extract_records(b'{"a": "\xff\xfe"}', "application/json", "")
+    assert "not valid" in str(info.value)
+
+
+def test_charset_from_content_type_and_bom():
+    body = '[{"n": "café"}]'.encode("latin-1")
+    assert records(body, "", "application/json; charset=ISO-8859-1") == ['{"n":"café"}']
+    assert records(b"\xef\xbb\xbf[1]") == ["1"]
+    with pytest.raises(core.ResponseError):
+        records(b"[1]", "", "text/plain; charset=nonsense-9")
+
+
+def test_characters_xml_cannot_carry_are_replaced():
+    assert records(b"a\x01b\x0bc\td\n", "", "text/plain") == ["a�b�c\td"]
+    out = records(b'["\\ud800x"]')
+    assert out == ['"�x"']
+    out[0].encode("utf-8")  # must be encodable
+
+
+def test_deeply_nested_json_does_not_crash():
+    assert records(("[" * 100000).encode()) == ["[" * 100000]
+
+
+# ------------------------------------------------------------------- state
+
+def test_state_round_trip_and_garbage():
+    assert core.decode_state(core.encode_state(1700000000)) == 1700000000
+    for bad in ("", "nope", "[]", "{}", '{"latest": "5"}', '{"latest": true}', '{"latest": 1.5}', None):
+        assert core.decode_state(bad) is None
+
+
+def test_checkpoint_name_is_a_hash_not_the_stanza():
+    name = core.checkpoint_name("restcollector://../../etc/passwd")
+    assert name.endswith(".json") and "/" not in name and ".." not in name
+
+
+def test_display_name():
+    assert core.display_name("restcollector://my collector") == "my collector"
+    assert core.display_name("restcollector://a\nbé") == "a?b?"
+    assert len(core.display_name("restcollector://" + "x" * 500)) == 100
+
+
+# ------------------------------------------------------------ error text
+
+ERRORS = [
+    core.SettingError("request_timeout", "must be a whole number"),
+    core.ResponseError("data_field was not found"),
+    core.HTTPStatusError(500),
+    core.ResponseTooLarge(),
+    core.RedirectRefused(),
+    urllib.error.HTTPError("https://%s/x?t=1" % SECRET_HOST, 404, "Not Found", {}, None),
+    urllib.error.HTTPError("https://%s/x?t=1" % SECRET_HOST, 302, "Found", {}, None),
+    urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed for %s" % SECRET_HOST)),
+    urllib.error.URLError(socket.gaierror(-2, "Name or service not known: %s" % SECRET_HOST)),
+    urllib.error.URLError(ConnectionRefusedError("refused %s" % SECRET_HOST)),
+    urllib.error.URLError("reason %s" % SECRET_HOST),
+    ssl.SSLError("bad %s" % SECRET_HOST),
+    socket.timeout("timed out %s" % SECRET_HOST),
+    TimeoutError("timed out %s" % SECRET_HOST),
+    ConnectionResetError("reset %s" % SECRET_HOST),
+    http.client.IncompleteRead(b"x"),
+    http.client.RemoteDisconnected("gone %s" % SECRET_HOST),
+    http.client.BadStatusLine("junk %s" % SECRET_HOST),
+    OSError("oops %s" % SECRET_HOST),
+    RuntimeError("boom %s?token=abc123" % SECRET_HOST),
+]
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda e: type(e).__name__)
+def test_error_text_never_holds_the_exception_text(error):
+    text = core.describe_error(error)
+    assert text
+    assert SECRET_HOST not in text and "abc123" not in text and "token" not in text
+
+
+def test_a_3xx_that_is_not_a_redirect_is_described_by_its_status():
+    error = urllib.error.HTTPError("https://%s/x" % SECRET_HOST, 304, "Not Modified", {}, None)
+    assert core.describe_error(error) == "the server answered HTTP 304"
+    error = urllib.error.HTTPError("https://%s/x" % SECRET_HOST, 307, "Temporary", {}, None)
+    assert "redirect was not followed" in core.describe_error(error)
+
+
+def test_records_are_serialised_one_at_a_time(monkeypatch):
+    """A 16 MiB body of tiny records is millions of records: serialising all of
+    them before the first is written doubles the peak memory."""
+    calls = []
+    real = core.json.dumps
+    monkeypatch.setattr(core.json, "dumps", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+    records = core.iter_records(b"[1,2,3]", "application/json", "")
+    assert calls == []
+    assert next(records) == "1" and len(calls) == 1
+    assert list(records) == ["2", "3"]
+
+
+def test_a_missing_data_field_raises_before_any_record_is_produced():
+    with pytest.raises(core.ResponseError):
+        core.iter_records(b'{"a": [1]}', "application/json", "b")
+
+
+def test_error_text_says_what_to_check():
+    assert "HTTP 500" in core.describe_error(core.HTTPStatusError(500))
+    assert "16 MiB" in core.describe_error(core.ResponseTooLarge())
+    assert "certificate" in core.describe_error(ssl.SSLCertVerificationError("x"))
+    assert "request_timeout" in core.describe_error(socket.timeout("x"))
+    assert "resolved" in core.describe_error(socket.gaierror(-2, "x"))
+    assert "not followed" in core.describe_error(core.RedirectRefused())
+    assert core.describe_error(core.SettingError("collect_url", "must start with https://")).startswith("collect_url:")
+
+
+# ------------------------------------------------- review findings (security)
+
+@pytest.mark.parametrize("url", ["https://a..b/x", "https://" + "a" * 70 + ".example.test/", "https://.example.test/"])
+def test_a_host_that_cannot_be_sent_is_refused_at_save(url):
+    error = refused(collect_url=url)
+    assert error.setting == "collect_url" and "host" in str(error)
+
+
+def test_a_non_ascii_digit_in_data_field_is_not_an_index():
+    with pytest.raises(core.ResponseError) as info:
+        records([1, 2, 3], "²")
+    assert "data_field" in str(info.value)
