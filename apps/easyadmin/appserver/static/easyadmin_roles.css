@@ -506,12 +506,27 @@
     gap: 4px;
 }
 
-#easyadmin-roles .ea-setting-cell input[type="text"] {
+#easyadmin-roles .ea-setting-cell input[type="text"],
+#easyadmin-roles .ea-setting-cell select {
     margin: 0;
     flex: 1 1 auto;
     width: 100%;
     min-width: 120px;
     box-sizing: border-box;
+}
+
+#easyadmin-roles .ea-setting-cell select:disabled {
+    opacity: 0.6;
+}
+
+/* Why a saved default app is shown as not found: plain muted words, not an alert. */
+#easyadmin-roles .ea-setting-note {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--ea-muted);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 260px;
 }
 
 /* The x beside a staged change: discards that one change. 24 x 24 px is the

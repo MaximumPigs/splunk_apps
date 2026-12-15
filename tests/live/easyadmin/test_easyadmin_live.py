@@ -339,6 +339,38 @@ def test_the_resources_model_carries_each_whole_number_range(splunk, scratch_rol
     assert "minimum" not in fields["defaultApp"]
 
 
+def test_the_default_app_is_a_choice_of_the_apps_the_account_can_see(splunk, scratch_role):
+    """Item 192: the model offers the installed apps (the same list User management reads)."""
+    model = splunk.request("GET", ENDPOINT)
+    fields = {f["name"]: f for f in _tab(model, "resources")["fields"]}
+    assert fields["defaultApp"]["kind"] == "app"
+    assert "search" in model["apps"]
+    assert model["apps"] == sorted(set(model["apps"]), key=lambda n: (n.lower(), n))
+
+
+def test_an_unknown_default_app_is_refused_whole_and_a_known_or_empty_one_is_written(splunk, scratch_role):
+    """Item 192: splunkd refuses an unknown default app for that role alone, which lost the role's
+    other changes while other roles were written; the endpoint refuses it first, before any write.
+    The match is exact (splunkd's is: 'Search' is not 'search')."""
+    before = _text(splunk, scratch_role, "defaultApp")
+    for name in ("splktest_nosuchapp", "Search"):
+        with pytest.raises(SplunkError) as caught:
+            _submit(splunk, [_grant(scratch_role, "_internal"),
+                             _setting(scratch_role, "defaultApp", name, before)])
+        assert caught.value.status == 400
+        assert ('Change 2: default app "%s" for role %s is not an app your account can see.'
+                % (name, scratch_role)) in str(caught.value)
+        assert _text(splunk, scratch_role, "defaultApp") == before
+        assert _values(splunk, scratch_role) == {"main"}
+    summary = _submit(splunk, [_grant(scratch_role, "_internal"),
+                               _setting(scratch_role, "defaultApp", "search", before)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "defaultApp") == "search"
+    summary = _submit(splunk, [_setting(scratch_role, "defaultApp", "", "search")])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "defaultApp") == ""
+
+
 def test_a_list_of_1001_provider_values_is_refused(splunk, scratch_role):
     before = _values(splunk, scratch_role, "srchFederatedProvidersAllowed")
     values = ["splktest_%d" % n for n in range(1001)]

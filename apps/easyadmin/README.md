@@ -127,7 +127,8 @@ in it.
   user) it belongs to, roles in name order and each role's lines in tab order. A
   line says where (`Indexes / Included`), the item, and old then new: `unticked ->
   ticked` for a box, the saved value then the new one for a setting (`(empty)` for
-  no value; on User management an empty **Default app** reads `(role default)`). A
+  no value; an empty **Default app** reads `(not set)` on Role management and
+  `(role default)` on User management). A
   staged new role reads `Create role`, or `Create role, copy of power`. On User
   management **Unlock** and **Require a new password** are lines with no old and
   new value. No password is ever shown: the page never handles one.
@@ -289,6 +290,24 @@ was; the **Save** count and the tab counts drop by one. Tick boxes on the
 checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
+
+**Default app.** On the Resources tab a role's **Default app** is a list, not free text:
+`(not set)`, then the apps your account can see, sorted ignoring case, disabled and hidden apps
+included (splunkd accepted both as a role's default app). Pick one to stage it; pick the saved
+one again, or press the **x**, to undo it. A saved value that is not in the
+list (an app since removed, or one whose permissions hide it from your account, which the list
+leaves out) shows as `<name> (not found)` with a note saying so. It is kept as it is and
+changes only if you pick another app; the not-found choice stays in the list so you can pick it
+back. A clone does not copy a default app that is not in your list, and says so when you stage
+it. The endpoint refuses any other name with HTTP 400 for the whole save, before anything is
+written (`Change 2: default app "x" for role r is not an app your account can see.`); the match
+is exact, so `Search` is refused as splunkd refuses it. Before this, splunkd refused such a name
+(`Cannot set default app to 'x': app does not exist`) for that role alone, so its other changes
+were lost while other roles were written. A default app equal to the value the page loaded is
+not checked, since it writes nothing, and an empty one is always accepted. A save with no
+default app change does not list the apps. If Splunk does not list the apps when the page loads,
+the page says so, offers only each role's saved value and calls none of them not found; reload
+to choose another.
 
 **Values that cannot be saved.** Easy Admin saves at most 4,096 characters in one setting
 value, and at most 1,000 values in a list. A whole number must also be digits
@@ -1583,6 +1602,9 @@ capabilities:
   `etc/system/default/authorize.conf` and each app's `default/authorize.conf`, read-only, with
   the same size and link checks as Configuration precedence; no setting from them leaves the
   server, only which of the roles you already list is built-in.
+- Role management lists the apps (`/services/apps/local`, as User management does) with
+  your own session, for the Default app choice and to check a name; Splunk leaves out apps
+  your account cannot read.
 - With `edit_roles_grantable`, Splunk limits which roles and values the user
   may grant, exactly as it does in Settings. Refusals are reported per role.
 - Saving on User management needs `edit_user`. Without it the page is

@@ -137,6 +137,11 @@ class SplunkdGateway(object):
         # count=0 lifts the default page size of 30; the page shows every role.
         return self._entries(self._request("/services/authorization/roles", getargs={"count": 0}))
 
+    def list_apps(self):
+        # count=0 lifts the default page size. The list includes disabled and hidden apps (as
+        # splunkd accepts them as a default app) but only those the caller may read.
+        return self._entries(self._request("/services/apps/local", getargs={"count": 0}))
+
     def list_users(self):
         # Role management counts holders from this. count=0 lifts the page size of 30, and f=roles
         # drops each user's ~250 capabilities, which the counts do not need (observed with

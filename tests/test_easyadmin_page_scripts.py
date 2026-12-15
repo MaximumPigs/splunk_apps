@@ -125,6 +125,9 @@ class RolesGateway(GatewayBase):
         # The roles a default authorize.conf defines: none of these three can be deleted here.
         return {"admin", "power", "user"}
 
+    def list_apps(self):
+        return [{"name": name, "content": {}} for name in ("search", "launcher", "Search_Helper")]
+
 
 class UsersGateway(GatewayBase):
     def list_users(self):
@@ -757,6 +760,155 @@ def test_the_clone_form_says_the_sources_unsaved_changes_are_not_copied(node, tm
     assert page["errors"] == [], failures(page)
     assert "The 1 unsaved change(s) to power are not copied: the clone starts from what is saved." \
         in page["root_text"]
+
+
+# ------------------------------------------- the Default app choice (item 192)
+
+class DefaultAppGateway(RolesGateway):
+    """power has a default app that is listed, user one that is not."""
+
+    def list_roles(self):
+        roles = super(DefaultAppGateway, self).list_roles()
+        roles[1]["content"]["defaultApp"] = "search"
+        roles[2]["content"]["defaultApp"] = "gone_app"
+        return roles
+
+
+RESOURCES = {"click": ".ea-tab", "nth": 5}  # the Resources tab (asserted below)
+POWER_APP = 'select.ea-setting-input[data-role="power"][data-field="defaultApp"]'
+USER_APP = 'select.ea-setting-input[data-role="user"][data-field="defaultApp"]'
+
+
+def default_app_page(node, tmp_path, steps=(), probe=(), **overrides):
+    model = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    assert tab_index(model, "resources") == RESOURCES["nth"]
+    return run_page(node, tmp_path, "role_management", steps=[RESOURCES] + list(steps), model=model,
+                    probe=list(probe), **overrides)
+
+
+def test_the_default_app_is_a_choice_of_the_apps_the_account_can_see(node, tmp_path):
+    page = default_app_page(node, tmp_path, probe=[POWER_APP, POWER_APP + " option"])
+    assert page["errors"] == [], failures(page)
+    select = probe(page, POWER_APP)[0]
+    assert select["attrs"]["data-kind"] == "app"
+    assert select["attrs"]["aria-label"] == "power / Default app"
+    options = probe(page, POWER_APP + " option")
+    assert [o["text"] for o in options] == ["(not set)", "launcher", "search", "Search_Helper"]
+    assert [o["attrs"]["value"] for o in options] == ["", "launcher", "search", "Search_Helper"]
+
+
+def test_picking_another_default_app_stages_one_change_and_picking_back_undoes_it(node, tmp_path):
+    pick = {"fill": POWER_APP, "value": "launcher", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick] + SAVE_ONLY, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert "Save 1 change(s)" in page["root_text"]
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 launcher"]
+    back = {"fill": POWER_APP, "value": "search", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick, back], probe=[".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert "Save changes" in page["root_text"] and probe(page, ".ea-discard-one") == []
+
+
+def test_clearing_a_default_app_stages_an_empty_value(node, tmp_path):
+    clear = {"fill": POWER_APP, "value": "", "change": True}
+    page = default_app_page(node, tmp_path, steps=[clear] + SAVE)
+    assert page["errors"] == [], failures(page)
+    assert [c for c in posted(page)[0]["changes"]] == [
+        {"role": "power", "field": "defaultApp", "value": "", "previous": "search"}]
+
+
+def test_the_review_calls_a_cleared_default_app_not_set_as_the_choice_does(node, tmp_path):
+    """The choice's empty option reads (not set); the review list says the same, not (empty)."""
+    clear = {"fill": POWER_APP, "value": "", "change": True}
+    page = default_app_page(node, tmp_path, steps=[clear] + SAVE_ONLY, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 (not set)"]
+
+
+def test_the_cross_puts_the_saved_default_app_back(node, tmp_path):
+    steps = [{"fill": POWER_APP, "value": "launcher", "change": True}, {"click": ".ea-discard-one"}]
+    page = default_app_page(node, tmp_path, steps=steps, probe=[POWER_APP, ".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, POWER_APP)[0]["attrs"].get("data-kind") == "app"
+    assert probe(page, ".ea-discard-one") == []
+    assert "Save changes" in page["root_text"]
+
+
+def test_a_default_app_that_is_not_listed_is_shown_as_not_found_and_left_alone(node, tmp_path):
+    page = default_app_page(node, tmp_path, probe=[USER_APP + " option", ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert [o["text"] for o in probe(page, USER_APP + " option")][-1] == "gone_app (not found)"
+    notes = probe(page, ".ea-setting-note")
+    assert [n["text"] for n in notes] == [
+        "Not an app your account can see: it is not installed, or its permissions hide it. "
+        "Pick another to change it."]
+    assert "Save changes" in page["root_text"]
+    # Choosing another app changes it, and the not-found choice can be picked back.
+    pick = {"fill": USER_APP, "value": "launcher", "change": True}
+    back = {"fill": USER_APP, "value": "gone_app", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick], probe=[".ea-review-change"])
+    assert "Save 1 change(s)" in page["root_text"]
+    page = default_app_page(node, tmp_path, steps=[pick, back])
+    assert "Save changes" in page["root_text"]
+
+
+def test_a_clone_leaves_behind_a_default_app_the_account_cannot_see(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="user"]'}, {"click": ".ea-new-role-stage"}]
+    page = default_app_page(node, tmp_path, steps=steps + SAVE)
+    assert page["errors"] == [], failures(page)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == []
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert "Its default app, gone_app, is not an app your account can see, so it is not copied." \
+        in page["root_text"]
+    # One that is listed is copied, as before.
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
+    page = default_app_page(node, tmp_path, steps=steps + SAVE)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == [
+        {"role": "power_copy", "field": "defaultApp", "value": "search", "previous": ""}]
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert "is not copied" not in page["root_text"]
+
+
+def test_a_new_role_starts_with_the_default_app_not_set(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [{"fill": 'select.ea-setting-input[data-role="splktest_x"]'
+                                       '[data-field="defaultApp"]', "value": "search", "change": True}] + SAVE
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert {"role": "splktest_x", "field": "defaultApp", "value": "search", "previous": ""} \
+        in posted(page)[0]["changes"]
+
+
+def test_a_default_app_choice_is_disabled_without_the_right_to_edit(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    model["can_edit"] = False
+    page = run_page(node, tmp_path, "role_management", steps=[RESOURCES], model=model,
+                    probe=[POWER_APP, ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, POWER_APP)[0]["disabled"] is True
+    # The choice cannot be used, so the note does not say to pick another.
+    assert [n["text"] for n in probe(page, ".ea-setting-note")] == [
+        "Not an app your account can see: it is not installed, or its permissions hide it."]
+
+
+class AppsNotListedGateway(DefaultAppGateway):
+    def list_apps(self):
+        raise core.GatewayError("splunkd is busy", status=503)
+
+
+def test_when_the_apps_cannot_be_listed_the_page_says_so_and_calls_nothing_not_found(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, AppsNotListedGateway()))
+    page = run_page(node, tmp_path, "role_management", steps=[RESOURCES], model=model,
+                    probe=[USER_APP + " option", ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert "Default app offers only each role's saved value: Splunk did not list the apps " \
+        "(splunkd is busy). Reload the page to choose another." in page["root_text"]
+    assert [o["text"] for o in probe(page, USER_APP + " option")] == ["(not set)", "gone_app"]
+    assert probe(page, ".ea-setting-note") == []
+    # A clone copies the saved value: the server lists the apps again when the save is sent.
+    steps = [RESOURCES, {"click": '.ea-clone[data-role="user"]'}, {"click": ".ea-new-role-stage"}] + SAVE
+    page = run_page(node, tmp_path, "role_management", steps=steps, model=model)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == [
+        {"role": "user_copy", "field": "defaultApp", "value": "gone_app", "previous": ""}]
 
 
 def test_a_disabled_stage_button_says_why(node, tmp_path):

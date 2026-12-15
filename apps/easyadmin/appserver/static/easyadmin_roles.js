@@ -498,8 +498,11 @@ require([
                 fieldIndex: 0 };
             lines.push({ owner: parts[0], kind: 'setting', key: name, tab: at.tab.id, field: parts[1],
                 tabIndex: at.tabIndex, fieldIndex: at.fieldIndex, where: whereText(at.tab, at.field),
-                from: common.reviewValueText(state.settingsPending[name].previous),
-                to: common.reviewValueText(state.settingsPending[name].value),
+                // An empty default app reads as the choice's own empty option says.
+                from: common.reviewValueText(state.settingsPending[name].previous,
+                    at.field.kind === 'app' ? '(not set)' : undefined),
+                to: common.reviewValueText(state.settingsPending[name].value,
+                    at.field.kind === 'app' ? '(not set)' : undefined),
                 hidden: roleHidden(parts[0]) });
         }
         $.each(state.newRoles, function (roleName, fresh) {
@@ -848,6 +851,10 @@ require([
         if (state.data && state.data.users_note) {
             // Standing, like the read-only notice: the counts stay missing until the page is loaded again.
             $box.append(el('div', 'ea-message ea-info', state.data.users_note));
+        }
+        if (state.data && state.data.apps_note) {
+            // Standing too: the app list stays missing until the page is loaded again.
+            $box.append(el('div', 'ea-message ea-info', state.data.apps_note));
         }
         return $box;
     }
@@ -1340,7 +1347,8 @@ require([
         var $note = $cell.find('.ea-setting-problem');
         $cell.toggleClass('ea-too-long', !!message);
         if (!message) {
-            $input.removeAttr('aria-invalid aria-describedby');
+            $input.removeAttr('aria-invalid');
+            if ($note.length) { $input.removeAttr('aria-describedby'); }
             $note.remove();
             return false;
         }
@@ -1352,6 +1360,46 @@ require([
         $note.text(message);
         $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
         return true;
+    }
+
+    // The apps the caller can see, as a lookup built once per load: hundreds of roles are drawn
+    // against a few hundred apps, so a scan per cell would be slow. The match is exact, as
+    // splunkd's is. An old cached page meeting a new endpoint has no list, hence the default.
+    function knownApps() {
+        if (state.appsFor !== state.data) {
+            state.appsFor = state.data;
+            state.appLookup = {};
+            $.each(state.data.apps || [], function (i, name) { state.appLookup[name] = true; });
+        }
+        return state.appLookup;
+    }
+
+    // When the apps could not be listed (apps_shown false, and the page says so), nothing is
+    // known to be missing: a saved value is shown plainly and a clone copies it, as the server
+    // lists the apps again when the save is sent.
+    function appKnown(name) {
+        return state.data.apps_shown === false ||
+            Object.prototype.hasOwnProperty.call(knownApps(), name);
+    }
+
+    // The choice for a default app: (not set), then every app the caller can see. A value that is
+    // not among them (set by hand, or the app was removed, or its permissions hide it) stays
+    // choosable as "<name> (not found)", so it is shown as saved and only changes when the person
+    // picks something else. Names go in with text() and attr() only.
+    function appSelect(shown, saved) {
+        var $select = el('select');
+        $select.append(el('option').attr('value', '').text('(not set)'));
+        var added = {};
+        $.each(state.data.apps || [], function (i, name) {
+            added[name] = true;
+            $select.append(el('option').attr('value', name).text(name));
+        });
+        $.each([shown, saved], function (i, name) {
+            if (name === '' || name === undefined || added[name] === true) { return; }
+            added[name] = true;
+            $select.append(el('option').attr('value', name).text(appKnown(name) ? name : name + ' (not found)'));
+        });
+        return $select.val(shown);
     }
 
     function renderSettings(tab, $wrap) {
@@ -1386,9 +1434,13 @@ require([
                 var refused = cellKey in state.settingsRefused;
                 var $td = el('td', 'ea-cell ea-setting-cell');
                 // What was typed and held back is shown as typed, not the saved value.
-                var $input = el('input').attr({ type: 'text', spellcheck: 'false' })
-                    .val(refused ? state.settingsRefused[cellKey] : displayValue(field, value));
-                if (role.isNew && !role.cloneOf) {
+                var $input = field.kind === 'app'
+                    ? appSelect(value, loaded.value)
+                    : el('input').attr({ type: 'text', spellcheck: 'false' })
+                        .val(refused ? state.settingsRefused[cellKey] : displayValue(field, value));
+                if (field.kind === 'app') {
+                    // A select has no placeholder.
+                } else if (role.isNew && !role.cloneOf) {
                     // Splunk's _new endpoint gives no defaults, so they are not known before the role exists.
                     $input.attr('placeholder', 'Splunk default');
                 } else if (field.kind === 'list') {
@@ -1408,6 +1460,17 @@ require([
                 if (pending || refused) { $row.append(discardButton(role.name, field)); }
                 $td.append($row);
                 if (refused) { markProblem($input); }
+                if (field.kind === 'app' && loaded.value !== '' && !appKnown(loaded.value)) {
+                    // Plain muted text, not an alert: the role is not wrong, the list is just what
+                    // this account can see. A counter, never a role name, makes the id. Where the
+                    // choice is disabled, it does not tell the person to pick another.
+                    problemSeq += 1;
+                    $td.append(el('div', 'ea-setting-note',
+                        'Not an app your account can see: it is not installed, or its permissions ' +
+                        'hide it.' + ($input.prop('disabled') ? '' : ' Pick another to change it.'))
+                        .attr('id', 'ea-setting-note-' + problemSeq));
+                    $input.attr('aria-describedby', 'ea-setting-note-' + problemSeq);
+                }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
                 if (loaded.imported !== null && loaded.imported !== undefined &&
@@ -2014,7 +2077,17 @@ require([
                     });
                 });
             } else {
+                var appFields = {};
+                $.each(tab.fields, function (j, field) {
+                    if (field.kind === 'app') { appFields[field.name] = true; }
+                });
                 $.each(tab.values[fresh.cloneOf] || {}, function (field, loaded) {
+                    // The server refuses an app the caller cannot see for the whole save, clone
+                    // and all, so such a default app is left behind and the person is told.
+                    if (appFields[field] && loaded.value !== '' && !appKnown(loaded.value)) {
+                        fresh.leftBehind = loaded.value;
+                        return;
+                    }
                     fresh.initial[field] = $.isArray(loaded.value) ? loaded.value.slice() : loaded.value;
                 });
             }
@@ -2037,6 +2110,10 @@ require([
         if (fresh.cloneOf) {
             lines[0] += ' It starts with the ticks and settings set on "' + fresh.cloneOf +
                 '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
+        }
+        if (fresh.leftBehind !== undefined) {
+            lines[0] += ' Its default app, ' + fresh.leftBehind +
+                ', is not an app your account can see, so it is not copied.';
         }
         if (state.roleFilter && fresh.name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) === -1) {
             lines.push('The role filter "' + state.roleFilter + '" hides it. Clear the filter to see it.');

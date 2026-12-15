@@ -16,7 +16,7 @@ class FakeGateway(object):
 
     def __init__(self, roles=None, indexes=None, capabilities=(),
                  user_capabilities=("edit_roles",), user_roles=("admin",), refuse=(),
-                 default_roles=()):
+                 default_roles=(), apps=("search", "launcher"), apps_error=None):
         self.roles = {name: dict(content) for name, content in (roles or {}).items()}
         self.indexes = list(indexes or [])
         self.capabilities = list(capabilities)
@@ -24,6 +24,9 @@ class FakeGateway(object):
         self.refuse = set(refuse)  # role names splunkd will not let us write
         self.writes = []
         self.default_roles = set(default_roles)  # roles a default authorize.conf defines
+        self.apps = list(apps)
+        self.apps_error = apps_error
+        self.list_apps_calls = 0
 
     def list_roles(self):
         return [{"name": name, "content": content} for name, content in self.roles.items()]
@@ -34,6 +37,12 @@ class FakeGateway(object):
 
     def list_capabilities(self):
         return self.capabilities
+
+    def list_apps(self):
+        self.list_apps_calls += 1
+        if self.apps_error:
+            raise self.apps_error
+        return [{"name": name, "content": {}} for name in self.apps]
 
     def current_context(self):
         return self.context
@@ -231,7 +240,7 @@ def test_settings_tab_reports_value_and_imported_value():
     values = t["values"]["power"]
     assert values["srchJobsQuota"] == {"value": "10", "imported": "3"}
     assert values["defaultApp"] == {"value": "", "imported": None}
-    assert {f["name"]: f["kind"] for f in t["fields"]}["defaultApp"] == "text"
+    assert {f["name"]: f["kind"] for f in t["fields"]}["defaultApp"] == "app"
     restrictions = tab(model({"power": {"srchFilter": ""}}), "restrictions")
     assert restrictions["values"]["power"]["srchFilter"] == {"value": "", "imported": None}
 
@@ -526,6 +535,99 @@ def test_submit_refuses_a_setting_changed_since_the_page_loaded():
     assert gateway.writes == []  # the whole role is held back, not half-written
     assert summary["results"][0]["status"] == "error"
     assert "Changed elsewhere since the page loaded: srchJobsQuota" in summary["results"][0]["message"]
+
+
+def test_an_unknown_default_app_is_refused_before_anything_is_written():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}, "power": {"srchIndexesAllowed": []}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [
+            grant("power", "main"),
+            setting("user", "defaultApp", "nosuchapp", "search"),
+        ])
+    assert caught.value.status == 400
+    assert str(caught.value) == ('Change 2: default app "nosuchapp" for role user is not an app '
+                                 'your account can see.')
+    assert gateway.writes == []
+
+
+def test_a_default_app_is_matched_exactly():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}})
+    with pytest.raises(core.EasyAdminError):
+        core.submit_changes(gateway, [setting("user", "defaultApp", "Search", "search")])
+    assert gateway.writes == []
+
+
+def test_a_known_or_empty_default_app_is_written():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}, "power": {"defaultApp": "search"}})
+    summary = core.submit_changes(gateway, [
+        setting("user", "defaultApp", "launcher", "search"),
+        setting("power", "defaultApp", "", "search"),
+    ])
+    assert summary["updated"] == 2
+    assert gateway.writes == [("user", {"defaultApp": "launcher"}), ("power", {"defaultApp": ""})]
+    assert gateway.list_apps_calls == 1  # asked once for both
+
+
+def test_a_default_app_equal_to_the_loaded_value_is_not_checked():
+    gateway = FakeGateway({"user": {"defaultApp": "gone"}})
+    summary = core.submit_changes(gateway, [setting("user", "defaultApp", "gone", "gone")])
+    assert summary["unchanged"] == 1
+    assert gateway.writes == []
+    assert gateway.list_apps_calls == 0
+
+
+def test_a_save_without_a_default_app_change_does_not_list_apps():
+    gateway = FakeGateway({"user": {"srchJobsQuota": "3"}})
+    core.submit_changes(gateway, [setting("user", "srchJobsQuota", "4", "3")])
+    assert gateway.list_apps_calls == 0
+
+
+def test_a_save_is_refused_when_the_apps_cannot_be_listed():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}},
+                          apps_error=core.GatewayError("splunkd is busy", status=503))
+    with pytest.raises(core.GatewayError):
+        core.submit_changes(gateway, [setting("user", "defaultApp", "launcher", "search")])
+    assert gateway.writes == []
+
+
+def test_a_new_role_with_an_unknown_default_app_is_not_created():
+    gateway = FakeGateway({})
+    with pytest.raises(core.EasyAdminError):
+        core.submit_changes(gateway, [setting("fresh", "defaultApp", "nosuchapp", "")],
+                            raw_new_roles=[{"name": "fresh"}])
+    assert gateway.writes == []
+    assert "fresh" not in gateway.roles
+
+
+def test_a_new_role_cannot_skip_the_default_app_check_by_claiming_it_was_loaded():
+    """A new role has no loaded value (its previous is ignored when it is created), so a
+    hand-crafted previous equal to the value must not let an unknown app through: splunkd would
+    refuse the create, and every role importing it would go unwritten too."""
+    gateway = FakeGateway({"user": {}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [setting("fresh", "defaultApp", "nosuchapp", "nosuchapp"),
+                                      grant("user", "fresh", field="imported_roles")],
+                            raw_new_roles=[{"name": "fresh"}])
+    assert "not an app your account can see" in str(caught.value)
+    assert gateway.writes == []
+    assert "fresh" not in gateway.roles
+
+
+def test_the_page_still_loads_when_the_apps_cannot_be_listed():
+    m = model({"user": {"defaultApp": "search"}},
+              apps_error=core.GatewayError("splunkd is busy", status=503))
+    assert m["apps"] == []
+    assert tab(m, "resources")["values"]["user"]["defaultApp"]["value"] == "search"
+    # Said, or every saved default app would read as not found.
+    assert m["apps_shown"] is False
+    assert m["apps_note"] == ("Default app offers only each role's saved value: Splunk did not "
+                              "list the apps (splunkd is busy). Reload the page to choose another.")
+
+
+def test_the_model_lists_the_apps_sorted_without_case_and_without_repeats():
+    m = model({"user": {}}, apps=("search", "Zeta", "alpha", "search", ""))
+    assert m["apps"] == ["alpha", "search", "Zeta"]
+    assert m["apps_shown"] is True and m["apps_note"] is None
 
 
 def test_submit_compares_list_settings_as_sets():

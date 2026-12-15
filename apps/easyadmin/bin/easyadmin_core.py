@@ -98,8 +98,8 @@ MATRIX_TABS = (
 )
 
 # kind: "int" (whole number; the range is per field, see whole_number_range),
-# "text" (any string, may be empty) or "list" (several values, edited
-# comma-separated).
+# "text" (any string, may be empty), "app" (the name of an app the caller can
+# see, or empty) or "list" (several values, edited comma-separated).
 SETTINGS_TABS = (
     {
         "id": "providers",
@@ -126,7 +126,7 @@ SETTINGS_TABS = (
         # a new role gets) as "Unset".
         "note": "A search job limit of 0 means no limit. A time limit of -1 is unset.",
         "fields": (
-            ("defaultApp", "Default app", "text"),
+            ("defaultApp", "Default app", "app"),
             ("cumulativeSrchJobsQuota", "Standard role search limit", "int"),
             ("cumulativeRTSrchJobsQuota", "Real-time role search limit", "int"),
             ("srchJobsQuota", "Standard user search limit", "int"),
@@ -609,12 +609,14 @@ def _delete_state(name, role_contents, context, holders, defaults):
 
 
 def build_model(role_entries, index_entries, capability_names, context,
-                holders=None, holders_note=None, defaults=None):
+                holders=None, holders_note=None, defaults=None, app_names=(), apps_note=None):
     """Shape roles, indexes and capabilities into the payload the page renders.
 
     ``holders`` is ``role_holders`` output, or None when the caller's account cannot list users.
     ``defaults`` is the set of built-in role names, or None when the default files could not be
-    read (every role then carries the fail-closed reason).
+    read (every role then carries the fail-closed reason). ``app_names`` are the apps the caller
+    can see, offered as the choice for a default app; ``apps_note`` says why they could not be
+    listed (the page then offers each role's saved value only, and does not call it not found).
     """
     roles = []
     for entry in role_entries:
@@ -658,6 +660,9 @@ def build_model(role_entries, index_entries, capability_names, context,
                    "delete": _delete_state(role["name"], contents, context, holders, defaults)
                    if can_edit else None}
                   for role in roles],
+        "apps": sorted(set(name for name in app_names if name), key=lambda n: (n.lower(), n)),
+        "apps_shown": apps_note is None,
+        "apps_note": apps_note,
         "users_shown": holders is not None,
         "users_note": holders_note,
         "tabs": tabs,
@@ -690,8 +695,21 @@ def read_model(gateway):
         except Exception as error:  # pylint: disable=broad-except
             # Fail closed: without the list no role may look deletable. The page still loads.
             logger.warning("Role management: default authorize.conf not read: %s", error)
+    apps_note = None
+    try:
+        app_names = [entry["name"] for entry in gateway.list_apps()]
+    except GatewayError as error:
+        # The page is useful without the choice: each saved default app still shows, and the
+        # page says why there is nothing else to pick (without the note every saved value would
+        # read as not found). A save that changes a default app lists the apps itself and is
+        # refused if it cannot, so nothing unchecked is written.
+        logger.warning("Role management: apps not listed for the Default app choice: %s", error)
+        app_names = []
+        apps_note = ("Default app offers only each role's saved value: Splunk did not list the "
+                     "apps (%s). Reload the page to choose another." % str(error).rstrip(". "))
     return build_model(role_entries, index_entries, capability_names, context,
-                       holders=holders, holders_note=note, defaults=defaults)
+                       holders=holders, holders_note=note, defaults=defaults,
+                       app_names=app_names, apps_note=apps_note)
 
 
 # ------------------------------------------------------------------ changes
@@ -726,7 +744,7 @@ def _clean_setting(value, kind, field, position):
                 seen.add(item)
                 cleaned.append(item)
         return cleaned
-    text = _clean_string(value, field, position, allow_empty=(kind == "text"))
+    text = _clean_string(value, field, position, allow_empty=(kind in ("text", "app")))
     if kind == "int" and not INT_RE.match(text):
         raise EasyAdminError("Change %d: %s must be a whole number." % (position, field))
     if kind == "int":
@@ -808,7 +826,7 @@ def parse_new_roles(raw):
     return roles
 
 
-def parse_changes(raw, new_names=(), allow_empty=False):
+def parse_changes(raw, new_names=(), allow_empty=False, app_names=None):
     """Validate a submitted change list and group it by role.
 
     Two shapes, by field:
@@ -824,6 +842,11 @@ def parse_changes(raw, new_names=(), allow_empty=False):
 
     ``new_names`` are the roles this save creates: a change may name one, but only to grant (it
     has nothing to revoke). ``allow_empty`` lets a save of new roles alone carry no changes.
+
+    ``app_names`` is a zero-argument callable returning the names of the apps the caller can see.
+    A new default app must be one of them (exact match), or empty: splunkd refuses any other name
+    for that role alone, which would lose the role's other changes while other roles are written.
+    The callable is called at most once and only when a default app needs checking.
     """
     if not isinstance(raw, list):
         raise EasyAdminError("'changes' must be a list.")
@@ -835,6 +858,7 @@ def parse_changes(raw, new_names=(), allow_empty=False):
 
     seen = {}
     plan = OrderedDict()
+    known_apps = []  # filled on first use; a list so the loop can test it without a flag
     for position, change in enumerate(raw, 1):
         if not isinstance(change, dict):
             raise EasyAdminError("Change %d is not an object." % position)
@@ -873,6 +897,18 @@ def parse_changes(raw, new_names=(), allow_empty=False):
                                      % position)
             if field in per_role["settings"]:
                 raise EasyAdminError("Change %d sets %s on role %s twice." % (position, field, role))
+            # A value equal to the loaded one writes nothing, so it needs no check (the role may
+            # name an app this caller cannot see). A new role has no loaded value: its previous
+            # is never compared, so every value it is created with is checked.
+            if (kind == "app" and value and app_names is not None
+                    and (value != previous or role in new_names)):
+                if not known_apps:
+                    known_apps.append(set(app_names()))
+                if value not in known_apps[0]:
+                    # json.dumps keeps a control character or quote from bending the message.
+                    raise EasyAdminError(
+                        "Change %d: default app %s for role %s is not an app your account can see."
+                        % (position, json.dumps(value), role))
             per_role["settings"][field] = (value, previous)
         else:
             # Includes attributes splunkd accepts but Splunk Web's role
@@ -1201,7 +1237,9 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw
     # Every part is validated before anything is written, so a bad one writes nothing. A save of
     # deletions alone carries no changes, so an empty change list is allowed for it too.
     plan = parse_changes(raw_changes, new_names,
-                         allow_empty=bool(new_roles or raw_delete_roles))
+                         allow_empty=bool(new_roles or raw_delete_roles),
+                         app_names=lambda: [entry["name"] for entry in gateway.list_apps()
+                                            if entry["name"]])
     delete_names = parse_delete_roles(raw_delete_roles, new_names, plan)
     results = []
 

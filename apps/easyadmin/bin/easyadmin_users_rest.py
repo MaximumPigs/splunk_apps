@@ -73,9 +73,6 @@ class UsersGateway(roles_rest.SplunkdGateway):
         return self._entries(self._request("/services/authentication/users",
                                            getargs={"count": 0}))
 
-    def list_apps(self):
-        return self._entries(self._request("/services/apps/local", getargs={"count": 0}))
-
     def get_user(self, name):
         try:
             entries = self._entries(self._request(

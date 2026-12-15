@@ -1788,3 +1788,40 @@ def test_a_sample_checkbox_cannot_be_ticked_or_stage_anything(open_view, role):
     assert sample.is_checked() == was
     assert page.locator(ROOT + " .ea-save").inner_text() == before
     assert page.locator(ROOT + " .ea-key-sample [data-item]").count() == 0
+
+
+# ------------------------------------------------- the Default app choice (item 192)
+
+@pytest.fixture
+def app_role(sandbox):
+    """A throwaway role whose default app is search, created before the page opens."""
+    return sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", defaultApp="search")
+
+
+def test_the_default_app_is_a_choice_that_stages_and_saves(open_view, app_role, sandbox_client, shot):
+    """The cell is a list of apps, not free text: picking one stages it, the x puts the saved app
+    back, and Save writes the pick (read back through splunkd)."""
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _open_tab(page, "Resources")
+    select = _setting(page, app_role, "defaultApp")
+    assert select.evaluate("el => el.tagName") == "SELECT"
+    assert select.input_value() == "search"
+    options = select.locator("option").all_inner_texts()
+    assert options[0] == "(not set)"
+    assert "launcher" in options and options.count("search") == 1
+
+    select.select_option("launcher")
+    select.blur()
+    assert "ea-changed" in _classes(_cell(select))
+    assert _discard(page, app_role, "defaultApp").count() == 1
+    assert _save_label(page) == "Save 1 change(s)"
+    shot(page, "edit-default-app-staged")
+
+    _discard(page, app_role, "defaultApp").click()
+    assert select.input_value() == "search"
+    assert _discard(page, app_role, "defaultApp").count() == 0
+
+    select.select_option("launcher")
+    select.blur()
+    _save(page)
+    assert _role(sandbox_client, app_role)["defaultApp"] == "launcher"
