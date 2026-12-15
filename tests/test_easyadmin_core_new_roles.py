@@ -324,3 +324,74 @@ def test_a_change_to_a_role_named_dot_dot_or_with_a_control_character_is_refused
             core.submit_changes(gateway, [grant("user", "main"), change])
         assert "is not a role name" in str(caught.value) and caught.value.status == 400
     assert gateway.calls == []
+
+
+# ------------------------------------------- item 194: a refused clone names what it copied
+
+GENERIC_403 = "[HTTP 403] Client is not authorized to perform requested action"
+
+
+class RefusingGateway(CreatingGateway):
+    """create_role answers the generic 403 splunkd gave a grant-only user (observed on 10.6.1)."""
+
+    def create_role(self, name, fields):
+        self.calls.append(("create", name))
+        raise core.GatewayError(GENERIC_403, status=403)
+
+
+def test_a_403_on_a_clone_names_the_copied_attributes_and_what_to_do():
+    gateway = RefusingGateway({"deny": {"srchIndexesDisallowed": ["_audit"], "grantable_roles": ["user"],
+                                        "srchJobsQuota": "9"}})
+    summary = core.submit_changes(gateway, [grant("copy", "user", field="imported_roles")],
+                                  raw_new_roles=[new("copy", "deny")])
+    message = summary["results"][0]["message"]
+    assert summary["results"][0]["status"] == "error"
+    assert message.startswith('Not created: Splunk refused to create the clone of "deny".')
+    assert 'more permissive than "deny".' in message  # names are quoted inside the sentence
+    assert "srchIndexesDisallowed=_audit" in message and "grantable_roles=user" in message
+    assert "srchJobsQuota" not in message  # not a copied attribute
+    assert "edit_roles" in message and "new role" in message
+    assert message.endswith("Splunk said: " + GENERIC_403)
+    # Nothing is sent again without the copied attributes: one create, no weaker clone.
+    assert [kind for kind, _ in gateway.calls if kind == "create"] == ["create"]
+    assert "copy" not in gateway.roles
+
+
+def test_a_403_on_a_clone_with_nothing_copied_keeps_the_plain_message():
+    gateway = RefusingGateway({"plain": {"srchJobsQuota": "9"}})
+    summary = core.submit_changes(gateway, [], raw_new_roles=[new("copy", "plain")])
+    assert summary["results"][0]["message"] == "Not created: " + GENERIC_403
+
+
+def test_a_refusal_other_than_403_on_a_clone_keeps_the_plain_message():
+    gateway = CreatingGateway({"deny": {"srchIndexesDisallowed": ["_audit"]}}, hold=["copy"])
+    summary = core.submit_changes(gateway, [], raw_new_roles=[new("copy", "deny")])
+    assert summary["results"][0]["message"] == \
+        "Not created: Role 'copy' already exists. Keeping original role"
+
+
+def test_a_403_on_a_plain_new_role_keeps_the_plain_message():
+    gateway = RefusingGateway({"user": {}})
+    summary = core.submit_changes(gateway, [], raw_new_roles=[new("fresh")])
+    assert summary["results"][0]["message"] == "Not created: " + GENERIC_403
+
+
+def test_a_403_while_reading_the_source_keeps_the_plain_message():
+    class NoRead(CreatingGateway):
+        def get_role(self, name):
+            raise core.GatewayError(GENERIC_403, status=403)
+
+    summary = core.submit_changes(NoRead({"deny": {}}), [], raw_new_roles=[new("copy", "deny")])
+    assert summary["results"][0]["message"] == "Not created: " + GENERIC_403
+
+
+def test_long_copied_values_are_shortened_in_the_refusal():
+    many = ["index_%03d" % number for number in range(200)]
+    message = core.clone_refusal_message("deny", OrderedDictOf(srchIndexesDisallowed=many), GENERIC_403)
+    assert "srchIndexesDisallowed=index_000" in message
+    assert "index_199" not in message and "..." in message
+    assert len(message) < 1500
+
+
+def OrderedDictOf(**fields):
+    return core.OrderedDict(fields)

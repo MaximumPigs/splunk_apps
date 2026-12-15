@@ -169,7 +169,11 @@ def test_a_user_who_may_only_grant_cannot_clone_a_role_that_denies_an_index(splu
     summary = create(client, sandbox, [{"name": name, "clone_of": source}],
                      [ea.grant(name, "user", field="imported_roles")])
     assert summary["failed"] == 1 and summary["created"] == 0, summary
-    assert summary["results"][0]["message"].startswith("Not created: "), summary
+    message = summary["results"][0]["message"]
+    assert message.startswith('Not created: Splunk refused to create the clone of "%s".' % source), summary
+    # Item 194: the refusal names the copied hidden attribute and keeps splunkd's own words.
+    assert "srchIndexesDisallowed=_audit" in message, summary
+    assert "Ask someone with edit_roles" in message and "Splunk said: " in message, summary
     assert name not in [r["name"] for r in ea.model(splunk)["roles"]]
     # What it may do works: a plain role importing user.
     plain = new_name("easyadmin_plain")

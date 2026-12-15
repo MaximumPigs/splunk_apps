@@ -314,3 +314,43 @@ def test_a_read_only_user_has_neither_new_role_nor_clone(web, sandbox):
         pytest.fail("Read-only session failed: %s" % exc)
     assert page.locator(OPEN).count() == 0
     assert page.locator(ROOT + " .ea-clone").count() == 0
+
+
+def test_a_clone_splunk_refuses_for_a_grant_only_user_says_what_it_copied(web, sandbox, shot):
+    """Item 194: the refusal a grant-only user meets on the page names the copied hidden attribute."""
+    splunk = sandbox.client
+    source = sandbox.create_role(label="easyadmin_ui_deny", imported_roles="user", srchIndexesDisallowed="_audit")
+    # One capability the grantor holds, so only the hidden deny list can be what Splunk refuses.
+    splunk.request("POST", "/services/authorization/roles/%s" % source, {"capabilities": "search"})
+    grantor = sandbox.create_role(label="easyadmin_ui_grantor", imported_roles="user",
+                                  capabilities="edit_roles_grantable")
+    splunk.request("POST", "/services/authorization/roles/%s" % grantor, {"grantable_roles": ["user", source]})
+    name, password = sandbox.create_user(roles=[grantor], label="easyadmin_ui_grantor")
+    current = splunk.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [grantor])
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Grant-only session failed: %s" % exc)
+    _show_internal(page)
+
+    clone = source + "_copy"
+    sandbox.track("role", clone)
+    page.locator('%s .ea-clone[data-role="%s"]' % (ROOT, source)).click()
+    page.locator(STAGE).click()
+    _save(page)
+
+    error = page.locator(ROOT + " .ea-message.ea-error")
+    text = error.inner_text()
+    assert error.get_attribute("role") == "alert"
+    assert '%s: Not created: Splunk refused to create the clone of "%s".' % (clone, source) in text, text
+    assert "srchIndexesDisallowed=_audit" in text, text
+    assert "Ask someone with edit_roles to make the clone" in text, text
+    assert "Splunk said: " in text, text
+    # Refused, not lost: the clone is still staged so it can be discarded or retried.
+    assert _new_row(page, clone).count() == 1
+    shot(page, "role_management-clone-refused")
+    roles = splunk.request("GET", "/services/authorization/roles", {"count": 0})["entry"]
+    assert clone not in [entry["name"] for entry in roles]

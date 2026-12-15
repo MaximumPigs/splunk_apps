@@ -506,7 +506,13 @@ page asks first, looks at what the role touches, and refuses what would lock som
   role you cannot see holds the name), nothing staged for that name is written to the role that
   has it, and an existing role that would import it is not written either. The result lists
   `x: Not created: <Splunk's reason>`; the other roles are still attempted. A refused
-  create leaves no role behind. A role that was created but not fully saved is listed as
+  create leaves no role behind. When Splunk answers a **clone** with HTTP 403 (a user who holds only
+  `edit_roles_grantable` cannot set a hidden attribute such as `srchIndexesDisallowed=_audit`), the
+  message names the attributes the clone copied from its source with their values (long ones
+  shortened), says the clone is not created without them because it would be more permissive than
+  its source, suggests asking someone with `edit_roles` or creating a new role and granting what you
+  can, and ends with `Splunk said:` and Splunk's own text. Nothing is sent again. A 403 on a plain
+  new role, or on reading the source, keeps Splunk's text alone. A role that was created but not fully saved is listed as
   `Created, but not everything was saved: ...`.
 - **Deletions come last**, one request each, after the creates and edits, and every check of
   "Deleting roles" is made again first. A refusal does not stop the others. A role deleted

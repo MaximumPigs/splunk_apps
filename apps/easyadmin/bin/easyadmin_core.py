@@ -1055,6 +1055,33 @@ def _staged_settings(plan, name):
         if entry else OrderedDict()
 
 
+# A copied value longer than this is cut in the refusal message: a deny list can be long, and the
+# person can read the whole of it on the source role.
+_REFUSAL_VALUE_CHARS = 80
+
+
+def clone_refusal_message(source_name, copied, error_text):
+    """What to say when splunkd refuses the create of a clone with HTTP 403.
+
+    The generic "Client is not authorized" does not say which copied hidden attribute (for example
+    srchIndexesDisallowed=_audit) a grant-only user may not set (observed on 10.6.1). The clone must
+    not be sent again without them, since it would be more permissive than its source, so the
+    message names them, says what to do instead and keeps splunkd's own words at the end.
+    """
+    parts = []
+    for name, value in copied.items():
+        text = ",".join(value) if isinstance(value, (list, tuple)) else str(value)
+        if len(text) > _REFUSAL_VALUE_CHARS:
+            text = text[:_REFUSAL_VALUE_CHARS] + "..."
+        parts.append("%s=%s" % (name, text))
+    # Quoted (UX W4): a role named "user" or "power" must read as a name inside the sentence.
+    return ("Splunk refused to create the clone of \"%s\". The clone copies these hidden attributes "
+            "from it: %s. Splunk refused the combination for your account, and the role is not created "
+            "without them because it would be more permissive than \"%s\". Ask someone with edit_roles "
+            "to make the clone, or create a new role and grant what you can. Splunk said: %s"
+            % (source_name, "; ".join(parts), source_name, error_text))
+
+
 def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
     """Step 1: create each new role with one POST. Returns (created, failed_names).
 
@@ -1066,9 +1093,11 @@ def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
         name, source_name = entry["name"], entry["clone_of"]
         try:
             fields = OrderedDict()
+            copied = OrderedDict()
             if source_name is not None:
                 try:
-                    fields.update(_clone_fields(gateway.get_role(source_name)))
+                    copied = _clone_fields(gateway.get_role(source_name))
+                    fields.update(copied)
                 except GatewayError as error:
                     if error.status != 404:
                         raise
@@ -1077,7 +1106,14 @@ def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
             now, later = _staged_matrix(plan, name, new_names)
             fields.update(now)
             fields.update(_staged_settings(plan, name))
-            gateway.create_role(name, fields)
+            try:
+                gateway.create_role(name, fields)
+            except GatewayError as error:
+                # Only the create: a 403 while reading the source cannot be about copied attributes.
+                if error.status == 403 and copied:
+                    raise GatewayError(clone_refusal_message(source_name, copied, str(error)),
+                                       status=403)
+                raise
         except GatewayError as error:
             logger.warning("user=%s role=%s create refused: status=%s %s",
                            user, name, error.status, error)
