@@ -7,6 +7,7 @@ conftest.py); the requests come from Splunk, so a test reads only what was
 indexed (``/echo`` shows what the collector sent). Stanzas are created through
 ``sandbox`` and deleted afterwards.
 """
+import base64
 import calendar
 import json
 import time
@@ -19,6 +20,10 @@ from splk.rest import SplunkError
 SCHEME = "restcollector"
 
 LOCAL_TIME_RANGE = '[{"name":"group","value":"param"},{"name":"since","value":"${earliest}"},{"name":"until","value":"${latest}"}]'
+
+
+def basic_credential(user, password):
+    return base64.b64encode(("%s:%s" % (user, password)).encode("utf-8")).decode("ascii")
 
 
 def encode(**query):
@@ -39,6 +44,21 @@ REFUSED = [
     ("malformed params", {"collect_url": "https://example.invalid/x", "collect_params": "[oops"}, "collect_params", "JSON array"),
     ("refused header", {"collect_url": "https://example.invalid/x",
                         "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers", "not accepted"),
+    ("unknown authentication", {"collect_url": "https://example.invalid/x", "authentication": "sideways"},
+     "authentication", "must be one of"),
+    ("basic without user", {"collect_url": "https://example.invalid/x", "authentication": "basic"},
+     "username", "required"),
+    ("login over http", {"collect_url": "https://example.invalid/x", "authentication": "login", "username": "u",
+                         "login_url": "http://example.invalid/login"}, "login_url", "https://"),
+    ("both token settings", {"collect_url": "https://example.invalid/x", "authentication": "login", "username": "u",
+                             "login_url": "https://example.invalid/login", "token_attribute": "a",
+                             "token_from_header": "X-T"}, "token_attribute", "cannot be set together"),
+    ("token with basic", {"collect_url": "https://example.invalid/x", "authentication": "basic", "username": "u",
+                          "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
+     "authentication = login"),
+    ("password outside the sign-in", {"collect_url": "https://example.invalid/x",
+                                      "collect_headers": '[{"name":"X-A","value":"${password}"}]'},
+     "collect_headers", "login_body"),
     ("cron interval", {"collect_url": "https://example.invalid/x", "interval": "*/5 * * * *"}, "interval", "cron"),
     ("unknown placeholder", {"collect_url": "https://example.invalid/x?a=${nope}"}, "collect_url", "position"),
     ("dunder name", {"collect_url": "https://example.invalid/x", "collect_method": "post_with_body",
@@ -60,9 +80,9 @@ REFUSED = [
                                                   "response_attribute": "next",
                                                   "last_page_expression": "more = false"},
      "last_page_expression", "position"),
-    ("token not built yet", {"collect_url": "https://example.invalid/x",
-                             "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
-     "authentication"),
+    ("token needs login", {"collect_url": "https://example.invalid/x",
+                           "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
+     "authentication = login"),
 ]
 
 
@@ -317,3 +337,152 @@ def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collecto
     assert "5 records, 1 page in" in summary
     assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
+
+
+# ---------------------------------------------------------- authentication
+
+def read_all_logs(search):
+    rows = search("search index=_internal source=*restcollector.log | table _raw", earliest="-2h", latest="+1d")
+    return "\n".join(row["_raw"] for row in rows)
+
+
+def test_basic_authentication_indexes_what_the_mock_returns(
+        collector, events, mock_url, mock_credentials, secret, new_stanza):
+    """basic: username in the input, the password in storage/passwords as <collector>.password."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  authentication="basic", username=user)
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("label,extra,path", [
+    ("attribute", {"token_attribute": "data.token"}, "/auth/login"),
+    ("header", {"token_from_header": "X-Auth-Token"}, "/auth/login"),
+    ("plain text", {}, "/auth/login?plain=1"),
+    ("json body", {"token_attribute": "token",
+                   "login_body": '{"username":"${username}","password":"${password}"}'}, "/auth/login"),
+], ids=["attribute", "header", "plain-text", "json-body"])
+def test_login_signs_in_once_and_sends_the_token(
+        label, extra, path, collector, events, mock_url, mock_credentials, secret, new_stanza, collector_log):
+    """login: the token comes from an attribute, a header or the plain body, and the
+    default Authorization: Bearer header carries it to /auth/bearer."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?total=3" % mock_url, data_field="items",
+                  authentication="login", username=user, login_url=mock_url + path, **extra)
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    assert not [line for line in collector_log(c) if "ERROR" in line]
+
+
+def test_the_token_is_available_in_a_header(
+        collector, events, mock_url, mock_credentials, secret, new_stanza):
+    """${token} in collect_headers reaches an API that reads the token from its own header."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?header=x-api-token&total=2" % mock_url,
+                  data_field="items", authentication="login", username=user,
+                  login_url=mock_url + "/auth/login", token_attribute="data.token",
+                  collect_headers='[{"name":"X-Api-Token","value":"${token}"}]')
+    assert len(events(c, 2)) == 2
+
+
+def test_a_stored_secret_is_sent_in_an_authorization_header(
+        collector, events, mock_url, mock_credentials, secret, new_stanza):
+    """An API key is a header whose value is ${secret:<name>}."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".apikey", basic_credential(user, password))
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  collect_headers=json.dumps([{"name": "Authorization",
+                                               "value": "Basic ${secret:%s.apikey}" % stanza}]))
+    assert len(events(c, 3)) == 3
+
+
+def test_credentials_are_masked_in_events_and_logs_and_not_readable_from_conf(
+        collector, events, mock_url, mock_credentials, secret, new_stanza, search, target, splunk):
+    """/echo reflects the request: the Authorization value is masked in the event, neither
+    the password nor its base64 form is in the index or restcollector.log, and conf holds neither."""
+    user, password = mock_credentials
+    credential = basic_credential(user, password)
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/echo" % mock_url, data_field="headers",
+                  authentication="basic", username=user)
+    (row,) = events(c, 1)
+    assert json.loads(row["_raw"])["authorization"] == "********"
+    everything = "\n".join(r["_raw"] for r in search(
+        'search index=%s source="%s" | table _raw' % (target.test_index, c.source), earliest="-1h", latest="+1d"))
+    everything += read_all_logs(search)
+    for value in (password, credential):
+        assert value not in everything
+    # The input is read back through the three places conf shows it.
+    seen = ""
+    for path in ("/servicesNS/-/-/configs/conf-inputs", "/servicesNS/-/-/data/inputs/restcollector",
+                 "/servicesNS/nobody/restcollector/configs/conf-passwords"):
+        seen += json.dumps(splunk.request("GET", path, {"count": 0}))
+    assert stanza in seen
+    assert password not in seen and credential not in seen
+
+
+def test_a_wrong_stored_password_logs_one_clear_error_and_indexes_nothing(
+        collector, collector_log, mock_url, mock_credentials, secret, new_stanza, search, target):
+    user, _ = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", "wrong-password-0000")
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  authentication="basic", username=user)
+    lines = collector_log(c, wait=150)
+    assert lines and "ERROR" in lines[0] and "HTTP 401 again after signing in again" in lines[0]
+    assert "wrong-password-0000" not in "\n".join(lines)
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"
+
+
+def test_a_missing_password_says_where_to_store_it(collector, collector_log, mock_url, mock_credentials):
+    user, _ = mock_credentials
+    c = collector(collect_url="%s/auth/basic?total=3" % mock_url, authentication="basic", username=user)
+    lines = collector_log(c, wait=150)
+    assert lines and "the password is not stored" in lines[0]
+    assert "realm restcollector and name %s.password" % c.stanza in lines[0]
+
+
+def test_a_refused_sign_in_logs_which_credentials_to_check(
+        collector, collector_log, mock_url, mock_credentials, secret, new_stanza):
+    user, _ = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", "wrong-password-0000")
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?total=3" % mock_url, authentication="login",
+                  username=user, login_url=mock_url + "/auth/login", token_attribute="data.token")
+    lines = collector_log(c, wait=150)
+    assert lines and "the sign-in request was refused (HTTP 401)" in lines[0]
+
+
+def test_a_role_that_can_list_passwords_but_is_not_admin_cannot_read_the_secrets(
+        splunk, sandbox, secret, new_stanza):
+    """The README's claim for the [passwords] permissions: a role holding
+    list_storage_passwords, which is not admin or sc_admin, cannot read this app's
+    secrets, while an admin can."""
+    name = new_stanza() + ".password"
+    path = "/servicesNS/nobody/restcollector/storage/passwords/" + urllib.parse.quote(
+        "restcollector:%s:" % name, safe="")
+    secret(name, "role-check-value-0000")
+    # The premise: the entry exists and an admin reads it.
+    entry = splunk.request("GET", path)["entry"][0]["content"]
+    assert entry["clear_password"] == "role-check-value-0000"
+    role = sandbox.create_role(label="rc_lister", imported_roles="user")
+    splunk.request("POST", "/services/authorization/roles/%s" % role,
+                   {"capabilities": "list_storage_passwords"})
+    user, password = sandbox.create_user(roles=[role], label="rc_lister")
+    client = splunk.as_user(user, password)
+    with pytest.raises(SplunkError) as info:
+        client.request("GET", path)
+    assert info.value.status in (403, 404)
+    listed = client.request("GET", "/servicesNS/-/restcollector/storage/passwords", {"count": 0})
+    assert "role-check-value-0000" not in json.dumps(listed)

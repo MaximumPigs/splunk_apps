@@ -49,8 +49,9 @@ from restcollector_core import (
 MAX_TOTAL_SECONDS = 600
 CHUNK = 64 * 1024
 
-# headers: [(name, value)], kept for the paging types that read one. Never logged.
-Response = namedtuple("Response", ["status", "content_type", "body", "headers"])
+# headers: [(name, value)], kept for the paging types and sign-in steps that
+# read one. Never logged.
+Response = namedtuple("Response", ["status", "content_type", "body", "headers"], defaults=((),))
 
 
 def make_context():
@@ -158,7 +159,8 @@ def _read_capped(resp, cap, clock):
     return b"".join(chunks)
 
 
-def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.monotonic):
+def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.monotonic,
+          setting="collect_url"):
     """Send one prepared request; return ``Response`` for a 2xx answer.
 
     Any other outcome raises: ``HTTPStatusError`` (the body is discarded, never
@@ -166,7 +168,7 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
     own exception, which the caller describes with ``describe_error``.
     """
     # The last line of defence before bytes leave: the URL is re-checked here.
-    check_https_url(prepared.url, "collect_url")
+    check_https_url(prepared.url, setting)
     request = urllib.request.Request(prepared.url, data=prepared.body, method=prepared.method)
     for name, value in prepared.headers:
         request.add_header(name, value)

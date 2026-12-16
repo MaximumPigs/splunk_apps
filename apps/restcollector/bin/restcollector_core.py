@@ -46,7 +46,7 @@ import restcollector_template_core as template
 
 MAX_URL_LENGTH = 8192
 MAX_BODY_LENGTH = 65536
-MAX_PAIRS = {"collect_params": 100, "collect_headers": 50}
+MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50}
 MAX_NAME_LENGTH = 256
 MAX_VALUE_LENGTH = 8192
 MAX_DATA_FIELD_LENGTH = 1024
@@ -91,22 +91,32 @@ REPLACEMENT = "�"
 USER_AGENT = "restcollector/1.0"
 DEFAULT_ACCEPT = "application/json, */*;q=0.5"
 
-# The roots a ${...} can name. earliest and latest exist now; the others are
-# part of the grammar but need a feature that is not built yet, and say so
-# rather than being sent as empty text.
-AVAILABLE_ROOTS = ("earliest", "latest")
+# The roots a ${...} can name. earliest, latest and secret always exist and
+# token needs a type that signs in (TOKEN_TYPES). The others are part of the
+# grammar but need a feature that is not built yet, and say so rather than
+# being sent as empty text.
+AVAILABLE_ROOTS = ("earliest", "latest", "secret")
+TOKEN_TYPES = ("login",)
+AUTH_TYPES = ("none", "basic", "login")
+# Text values, never objects: a field after them would always come out empty.
+SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
-    "token": "uses ${token}, which needs authentication; this version has none yet",
+    "token": "uses ${token}, which needs authentication = login",
+    "username": "uses ${username}, which is only available in login_body and auth_request_headers",
+    "password": "uses ${password}, which is only available in login_body and auth_request_headers",
     "id": "uses ${id}, which needs a discover step; this version has none yet",
     "state": "uses ${state.<key>}, which needs saved state; this version has none yet",
-    "secret": ("uses ${secret:<name>}, which needs secrets from storage/passwords "
-               "(authentication); this version has none yet"),
 }
+
+
+def roots_for(authentication):
+    """The roots a collect template may use under one authentication type."""
+    return AVAILABLE_ROOTS + (("token",) if authentication in TOKEN_TYPES else ())
 
 SETTING_NAMES = (
     "collect_url", "collect_method", "collect_verb", "collect_body",
     "collect_params", "collect_headers", "request_timeout", "data_field",
-    "interval",
+    "interval", "authentication",
 )
 
 
@@ -143,8 +153,8 @@ class RedirectRefused(Exception):
 
 Settings = namedtuple("Settings", [
     "collect_url", "method", "verb", "body", "params", "headers",
-    "timeout", "data_field", "interval",
-])
+    "timeout", "data_field", "interval", "authentication",
+], defaults=("none",))
 
 PreparedRequest = namedtuple("PreparedRequest", ["method", "url", "headers", "body"])
 
@@ -215,7 +225,7 @@ def _check_text_chars(setting, text, what):
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
 
 
-def compile_template(text, setting, where=""):
+def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
@@ -228,20 +238,20 @@ def compile_template(text, setting, where=""):
     except template.TemplateError as exc:
         raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
     for root, position in parsed.root_uses:
-        if root in AVAILABLE_ROOTS:
+        if root in roots:
             continue
         reason = LATER_ROOTS.get(root)
         if reason is None:
-            reason = ("unknown placeholder; the placeholders are %s"
-                      % " and ".join(AVAILABLE_ROOTS))
+            reason = ("unknown placeholder; the placeholders are %s" % ", ".join(roots))
         raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
     # earliest and latest are numbers: a field after them would always come
     # out empty, which drops the parameter without a word.
     for root, position in parsed.field_uses:
-        if root in AVAILABLE_ROOTS:
-            raise SettingError(setting, "%sposition %d: earliest and latest are numbers and have "
-                                        "no fields; remove the part after the dot"
-                               % (prefix, position))
+        if root in SCALAR_ROOTS:
+            what = ("earliest and latest are numbers" if root in ("earliest", "latest")
+                    else "${%s} is a single value" % root)
+            raise SettingError(setting, "%sposition %d: %s and have no fields; remove the part "
+                                        "after the dot" % (prefix, position, what))
     return parsed
 
 
@@ -255,7 +265,7 @@ def render_template(parsed, context, setting, where=""):
         raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
 
 
-def check_url_template(url, setting="collect_url"):
+def check_url_template(url, setting="collect_url", roots=AVAILABLE_ROOTS):
     """The save-time URL check for a URL that holds placeholders.
 
     The shape is checked with each placeholder as ``x``, and the literal text
@@ -267,7 +277,7 @@ def check_url_template(url, setting="collect_url"):
     """
     if len(url) > MAX_URL_LENGTH:
         raise SettingError(setting, "must be at most %d characters" % MAX_URL_LENGTH)
-    parsed = compile_template(url, setting)
+    parsed = compile_template(url, setting, roots=roots)
     if parsed.has_placeholders and not _URL_AUTHORITY.match(parsed.literal_prefix()):
         raise SettingError(setting, "must spell out https://, the host name and any port, followed "
                                     "by / or ?, before the first placeholder; a placeholder cannot "
@@ -285,7 +295,10 @@ def _url_authority(url):
     return match.group(1).lower() if match else None
 
 
-def parse_pairs(raw_text, setting):
+HEADER_SETTINGS = ("collect_headers", "auth_request_headers")
+
+
+def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS):
     """Parse ``collect_params`` / ``collect_headers``: a JSON array of
     ``{"name": ..., "value": ...}`` objects, in order. Returns ``[(name, value)]``.
     """
@@ -302,7 +315,7 @@ def parse_pairs(raw_text, setting):
     limit = MAX_PAIRS[setting]
     if len(items) > limit:
         raise SettingError(setting, "may hold at most %d entries" % limit)
-    headers = setting == "collect_headers"
+    headers = setting in HEADER_SETTINGS
     pairs = []
     seen = set()
     for position, item in enumerate(items, 1):
@@ -327,11 +340,16 @@ def parse_pairs(raw_text, setting):
         if headers:
             if not HEADER_NAME.match(name):
                 raise SettingError(setting, "%s: the name is not a valid header name" % where)
-            if name.lower() in REFUSED_HEADERS:
+            # A credential header is accepted only when its value is a
+            # ${secret:...}, so no credential is typed into a plain input.
+            if name.lower() in REFUSED_HEADERS and not (
+                    name.lower() == "authorization" and "secret" in compile_template(
+                        value, setting, "%s: the value" % where, roots).roots):
                 raise SettingError(
                     setting, "%s: this header is not accepted (credentials do not belong in "
-                    "a plain input; Authorization, Proxy-Authorization and Cookie are refused, and "
-                    "Host, Content-Length, Transfer-Encoding and Connection are set by the "
+                    "a plain input: Authorization is accepted only with a ${secret:<name>} in its "
+                    "value, and Proxy-Authorization and Cookie are refused; Host, "
+                    "Content-Length, Transfer-Encoding and Connection are set by the "
                     "request itself)" % where)
             if name.lower() in seen:
                 raise SettingError(setting, "%s: this header is listed twice" % where)
@@ -341,8 +359,8 @@ def parse_pairs(raw_text, setting):
         # Header names stay literal (the name check above refuses "{"); a
         # parameter name may hold placeholders.
         if not headers:
-            compile_template(name, setting, "%s: the name" % where)
-        compile_template(value, setting, "%s: the value" % where)
+            compile_template(name, setting, "%s: the name" % where, roots)
+        compile_template(value, setting, "%s: the value" % where, roots)
         pairs.append((name, value))
     return pairs
 
@@ -353,8 +371,13 @@ def parse_settings(raw):
     ``raw`` maps setting names to the text Splunk holds. Raises
     ``SettingError`` naming the first setting that is wrong.
     """
+    authentication = _text(raw, "authentication").lower() or "none"
+    if authentication not in AUTH_TYPES:
+        raise SettingError("authentication", "must be one of %s" % ", ".join(AUTH_TYPES))
+    roots = roots_for(authentication)
+
     url = _text(raw, "collect_url")
-    check_url_template(url, "collect_url")
+    check_url_template(url, "collect_url", roots)
 
     method = _text(raw, "collect_method").lower() or DEFAULT_METHOD
     if method not in METHODS:
@@ -380,10 +403,10 @@ def parse_settings(raw):
         raise SettingError("collect_body", "must be at most %d characters" % MAX_BODY_LENGTH)
     if "\x00" in body:
         raise SettingError("collect_body", "must not contain a NUL character")
-    compile_template(body, "collect_body")
+    compile_template(body, "collect_body", roots=roots)
 
-    params = parse_pairs(_text(raw, "collect_params"), "collect_params")
-    headers = parse_pairs(_text(raw, "collect_headers"), "collect_headers")
+    params = parse_pairs(_text(raw, "collect_params"), "collect_params", roots)
+    headers = parse_pairs(_text(raw, "collect_headers"), "collect_headers", roots)
 
     timeout_text = _text(raw, "request_timeout")
     if not timeout_text:
@@ -420,7 +443,8 @@ def parse_settings(raw):
         if not 1 <= interval <= MAX_INTERVAL:
             raise SettingError("interval", interval_message)
 
-    return Settings(url, method, verb, body, params, headers, timeout, data_field, interval)
+    return Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
+                    authentication)
 
 
 # ------------------------------------------------------------- time range
@@ -445,15 +469,15 @@ def time_range(previous, now, interval):
 
 # ---------------------------------------------------------------- request
 
-def _header_value(text, where):
+def _header_value(text, where, setting="collect_headers"):
     """A rendered header value must still be something a header can carry: a
     value that came from a response could hold a line break."""
     text = text.strip()
     if len(text) > MAX_VALUE_LENGTH:
-        raise SettingError("collect_headers", "%s: the value after replacement is longer than %d "
+        raise SettingError(setting, "%s: the value after replacement is longer than %d "
                            "characters" % (where, MAX_VALUE_LENGTH))
     if any(ord(c) > 126 or (ord(c) < 32 and c != "\t") for c in text):
-        raise SettingError("collect_headers", "%s: the value after replacement holds a character "
+        raise SettingError(setting, "%s: the value after replacement holds a character "
                            "a header cannot carry" % where)
     return text
 
@@ -466,7 +490,7 @@ def _drop_query_names(query, names):
     return "&".join(kept)
 
 
-def build_request(settings, earliest, latest, page=None):
+def build_request(settings, earliest, latest, page=None, extra_context=None):
     """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
@@ -481,7 +505,9 @@ def build_request(settings, earliest, latest, page=None):
     body stay those of the first request.
     """
     context = {"earliest": earliest, "latest": latest}
-    url_template = compile_template(settings.collect_url, "collect_url")
+    context.update(extra_context or {})
+    roots = roots_for(settings.authentication)
+    url_template = compile_template(settings.collect_url, "collect_url", roots=roots)
     url = render_template(url_template, context, "collect_url")
     # Checked again after rendering; nothing may turn the URL into a
     # non-https one, or send it to another host than the one typed.
@@ -500,8 +526,8 @@ def build_request(settings, earliest, latest, page=None):
     params = []
     for number, (name, value) in enumerate(settings.params, 1):
         where = "entry %d" % number
-        name_template = compile_template(name, "collect_params", where + ": the name")
-        value_template = compile_template(value, "collect_params", where + ": the value")
+        name_template = compile_template(name, "collect_params", where + ": the name", roots)
+        value_template = compile_template(value, "collect_params", where + ": the value", roots)
         name = render_template(name_template, context, "collect_params", where + ": the name")
         if not name or name in url_names:
             continue
@@ -518,7 +544,7 @@ def build_request(settings, earliest, latest, page=None):
     headers = []
     for number, (name, value) in enumerate(settings.headers, 1):
         where = "entry %d" % number
-        value_template = compile_template(value, "collect_headers", where + ": the value")
+        value_template = compile_template(value, "collect_headers", where + ": the value", roots)
         text = _header_value(render_template(value_template, context, "collect_headers",
                                              where + ": the value"), where)
         if text == "" and value_template.has_placeholders:
@@ -539,7 +565,7 @@ def build_request(settings, earliest, latest, page=None):
             url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
         if settings.method in ("post_with_body", "other") and (
                 settings.body or settings.method == "post_with_body"):
-            text = render_template(compile_template(settings.body, "collect_body"), context,
+            text = render_template(compile_template(settings.body, "collect_body", roots=roots), context,
                                    "collect_body")
             if len(text) > MAX_BODY_LENGTH:
                 raise SettingError("collect_body", "must be at most %d characters after "
@@ -681,6 +707,10 @@ def display_name(stanza):
 def describe_error(exc):
     """Fixed text for a failure, naming what to check. Never ``str(exc)``:
     a certificate error holds the host name and an HTTP error can hold a URL."""
+    # An authentication or secret-store failure carries its own fixed text.
+    safe_text = getattr(exc, "safe_text", None)
+    if isinstance(safe_text, str):
+        return safe_text
     if isinstance(exc, (SettingError, template.TemplateError)):
         return str(exc)
     if isinstance(exc, ResponseError):

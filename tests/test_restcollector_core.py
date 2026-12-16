@@ -528,7 +528,7 @@ def test_an_unknown_placeholder_is_refused_naming_the_setting_and_position():
     error = refused(collect_url=URL + "?a=${nope}")
     assert error.setting == "collect_url"
     assert str(error) == ("collect_url: position %d: unknown placeholder; " % (len(URL) + 6) +
-                          "the placeholders are earliest and latest")
+                          "the placeholders are earliest, latest, secret")
     assert "nope" not in str(error)
 
 
@@ -543,8 +543,7 @@ def test_a_bad_template_names_the_entry_and_the_part():
 
 
 @pytest.mark.parametrize("root,needs", [
-    ("token", "authentication"), ("id", "a discover step"),
-    ("state.cursor", "saved state"), ("secret:key", "secrets from storage/passwords"),
+    ("id", "a discover step"), ("state.cursor", "saved state"),
 ])
 @pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
 def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
@@ -771,3 +770,34 @@ def test_parse_body_once_serves_the_records_and_the_pager():
     assert list(core.iter_records_from(parsed, "items")) == ["1", "2"]
     raw = core.parse_body(b" plain text ", "text/plain")
     assert not raw.is_json and list(core.iter_records_from(raw, "items")) == ["plain text"]
+
+
+# ---------------------------------------------------------------- authentication roots
+
+def test_token_is_accepted_only_with_login_and_secret_always():
+    login = {"authentication": "login", "collect_url": URL + "?a=${token}",
+             "collect_params": pairs(("t", "${token}")), "collect_method": "post_with_body",
+             "collect_body": "${token}"}
+    assert core.parse_settings(login).authentication == "login"
+    for kind in ("none", "basic"):
+        with pytest.raises(core.SettingError) as info:
+            core.parse_settings(dict(login, authentication=kind))
+        assert "authentication = login" in str(info.value)
+    assert core.parse_settings({"collect_url": URL + "?a=${secret:k.v}",
+                                "collect_body": "${secret:k}"}).authentication == "none"
+
+
+def test_build_request_renders_token_and_secret_from_the_extra_context():
+    settings = core.parse_settings({
+        "authentication": "login", "collect_url": URL + "?a=${token}",
+        "collect_headers": pairs(("X-Key", "${secret:k}"))})
+    prepared = core.build_request(settings, 1, 2,
+                                  extra_context={"token": "T-1", "secret": lambda name: "S-" + name})
+    assert prepared.url.endswith("?a=T-1") and ("X-Key", "S-k") in prepared.headers
+
+
+def test_a_secret_without_a_resolver_is_refused_at_run_time():
+    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"})
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(settings, 1, 2)
+    assert "a secret cannot be read here" in str(info.value)

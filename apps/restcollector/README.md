@@ -9,8 +9,9 @@ collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
 (in another app's `local/`; this app ships no stanza and nothing runs until you
 create one).
 
-This release has no authentication yet and no retries. See "Out of scope" for
-what the app will not do at all.
+This release has basic authentication and a sign-in step (see
+"Authentication"), no OAuth or request signing yet, and no retries. See "Out of
+scope" for what the app will not do at all.
 
 ## Settings
 
@@ -30,6 +31,15 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
+| `authentication` | `none` | `none`, `basic` or `login`; see "Authentication". |
+| `username` | | For `basic` and `login` (required there). For `basic` it cannot hold a colon. The password is not a setting: it is stored as `<collector>.password` (see "Authentication"). |
+| `login_url` | | For `login` (required): the `https://` URL the sign-in request is POSTed to. It takes no `${...}` placeholders. |
+| `login_body` | `username=${username\|urlencode}&password=${password\|urlencode}` | For `login`: the sign-in request body, up to 65,536 characters. `${username}`, `${password}` and `${secret:<name>}` are replaced. A body that starts with `{` or `[` is sent as JSON, any other as `application/x-www-form-urlencoded`. |
+| `token_from_header` | | For `login`: the sign-in response header that holds the token. Set this or `token_attribute`, not both. With neither, the whole response body (trimmed) is the token. |
+| `token_attribute` | | For `login`: the dotted path of the token in a JSON sign-in response (`data.token`). |
+| `auth_header` | `Authorization` | For `login`: the request header that carries the token. |
+| `authorize_expression` | `Bearer ${token}` | For `login`: the value of that header; it must contain `${token}`. |
+| `auth_request_headers` | | For `login`: a JSON array of `{"name": "...", "value": "..."}` objects sent with the sign-in request only. `${username}`, `${password}` and `${secret:<name>}` are replaced in values. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
 | `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
@@ -61,11 +71,12 @@ index = orders
 A name that appears both in the URL's own query and in `collect_params` is sent
 once, with the URL's value.
 
-`collect_headers` refuses `Authorization`, `Proxy-Authorization` and `Cookie`,
-the standard credential headers; authentication arrives with its own settings.
-Any other header you set, an API key header included, is stored as plain text in
-`inputs.conf`. It also refuses `Host`, `Content-Length`, `Transfer-Encoding` and
-`Connection`, which the request sets itself.
+`collect_headers` accepts `Authorization` only when its value holds a
+`${secret:<name>}`, so a credential is never typed into `inputs.conf`; a literal
+`Authorization`, `Proxy-Authorization` and `Cookie` are refused. Any other header
+you set is stored as plain text in `inputs.conf`, so put an API key in a secret
+(see "API keys"). It also refuses `Host`, `Content-Length`, `Transfer-Encoding`
+and `Connection`, which the request sets itself.
 
 ## Time range
 
@@ -89,9 +100,11 @@ The message never repeats your text. Header names stay literal.
 
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
-`${token}`, `${id}`, `${state.<key>}` and `${secret:<name>}` are part of the
-language, but the features that supply them are not built yet, so using one is
-refused with a message saying what is missing. A literal `${` is written `$${`;
+`${secret:<name>}` works everywhere a placeholder does in the collect settings,
+and `${token}` when `authentication` is `login` (see "Authentication"); with
+another type it is refused. `${id}` and `${state.<key>}` are part of the language,
+but the features that supply them are not built yet, so using one is refused with
+a message saying what is missing. A literal `${` is written `$${`;
 a `$` not followed by `{` is ordinary text.
 
 **Filters** are chained after a `|`, left to right, and all times are UTC:
@@ -258,8 +271,95 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
 
+## Authentication
+
+Every secret is kept in Splunk's `storage/passwords` under this app, with the
+realm `restcollector`; `inputs.conf` holds only the names. A collector's own
+password is the entry named `<collector>.password` (for `[restcollector://orders]`:
+`orders.password`). A secret you use through `${secret:<name>}` is the entry with
+that name in the same realm.
+
+**Storing a secret.** There is no setup page yet, so create it with a POST to the
+REST endpoint `/servicesNS/nobody/restcollector/storage/passwords` on the
+management port, as an `admin` or `sc_admin`, with the form fields `name` (for
+example `orders.password`), `realm` (`restcollector`) and `password` (the value).
+The live tests store their secrets this way. Send the value from a file or a
+prompt, never typed on a command line.
+
+The secret may be stored before or after the input; a run that finds none fails
+(see "Failures") and the next run tries again.
+
+**`basic`.** Set `authentication = basic` and `username`. Every request carries
+`Authorization: Basic ...`, built from the user name and the stored password, so an
+`Authorization` entry in `collect_headers` is refused with this type (as with
+`login`, for its `auth_header`).
+
+```
+[restcollector://orders]
+collect_url = https://api.example.com/v1/orders
+authentication = basic
+username = reporting
+```
+
+**`login`.** The input signs in once per run with a POST to `login_url`, takes the
+token from the response, and sends it as `auth_header` with `authorize_expression`
+on every request of that run (`Authorization: Bearer <token>` by default). The
+token comes from the header `token_from_header`, from the JSON path
+`token_attribute`, or, with neither set, from the whole response body.
+
+```
+[restcollector://orders]
+collect_url = https://api.example.com/v1/orders
+authentication = login
+username = reporting
+login_url = https://api.example.com/v1/login
+token_attribute = data.token
+```
+
+`${token}` can also be used in `collect_url` (after the host), `collect_params`,
+`collect_headers` and `collect_body`, for an API that wants it somewhere other than
+the header. The default `login_body` is form-encoded and safe for any password. A
+JSON body (`{"username":"${username}","password":"${password}"}`) breaks if the
+password holds a `"` or a `\`, because the template language has no JSON escaping.
+`auth_request_headers` are sent with the sign-in request only.
+
+**API keys.** A header whose value is a secret: store the key as `orders.apikey`
+and set `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:orders.apikey}"}]`
+(any header name works the same way). A secret is read once per run.
+
+**When a request is answered 401.** The input signs in again (`login`) or reads the
+password again (`basic`, so a changed password is picked up) and retries that one
+request once. A second 401 ends the run with `the server answered HTTP 401 again
+after signing in again; check the credentials`, and the time range does not move.
+With `authentication = none` a 401 is an ordinary HTTP error. The sign-in request
+itself is never retried: a 401 or 403 from it ends the run.
+
+**Failures** are logged as one ERROR line naming the collector, with fixed text and
+never a value: the password is not stored (the line names the realm and entry to
+create), the secret store could not be read (with the HTTP status), the sign-in was
+refused, the token was not found where `token_attribute` or `token_from_header`
+says (or is empty, over 8192 characters or holds a character a header cannot carry),
+or the sign-in response is over 1 MiB.
+
+**What a role needs.** Storing a secret is limited to `admin` and `sc_admin` by
+this app's `[passwords]` permissions, which also stop other roles from reading its
+secrets. The input reads its secrets with its own session, so collecting needs no
+extra role.
+
+Out of scope for now: OAuth and request signing (HMAC) are not built yet.
+
 ## Security
 
+* **Secrets** live only in `storage/passwords`. Secrets and tokens of four or more
+  characters are replaced by `********` in every `restcollector.log` line and in
+  every event's text before it is written, including their URL-encoded, JSON-escaped
+  and Basic-credential forms; a secret of one to three characters is not masked.
+* **Reading a secret** is one request for that entry's exact name to splunkd's
+  management port, with the input's own session, sent directly (never through a
+  proxy) and never redirected; the answer is never logged.
+* **The password is sent only to `login_url`** (`https://`, certificate verified,
+  never redirected with its body), and the token only to the collect URL's host: the
+  authentication header is dropped when a redirect leaves the host or port.
 * **HTTPS only.** A URL that is not `https://` is refused when the input is
   saved and again before the request is sent. Certificates and host names are
   always verified (TLS 1.2 or newer); there is no setting that turns that off.

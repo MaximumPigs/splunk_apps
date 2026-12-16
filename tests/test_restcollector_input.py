@@ -69,11 +69,11 @@ def env(tmp_path):
         handler.close()
 
 
-def run(env, transport, params=None, now=NOW, writer=None):
+def run(env, transport, params=None, now=NOW, writer=None, secrets=None):
     params = dict({"collect_url": URL, "interval": "60"}, **(params or {}))
     writer = writer or FakeWriter()
     ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
-                    flush=lambda: None)
+                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None)
     return ok, writer
 
 
@@ -229,7 +229,7 @@ def test_plain_http_is_refused_at_run_time_too(env):
 def test_a_response_over_the_cap_indexes_nothing(env, monkeypatch):
     import restcollector_http as http
     original = http.fetch  # its default cap was bound at import, so pass a small one
-    monkeypatch.setattr(http, "fetch", lambda p, t, o=None: original(p, t, o, cap=10))
+    monkeypatch.setattr(http, "fetch", lambda p, t, o=None, **kw: original(p, t, o, cap=10))
     ok, writer = run(env, Transport(Reply(b'[{"a": 1}, {"a": 2}]')))
     assert not ok and writer.events == []
     assert "16 MiB" in log_text(env)
@@ -248,7 +248,7 @@ def test_one_failing_stanza_does_not_stop_the_next(env):
     # stream_events uses the real transport; point it at the scripted one.
     import restcollector_http as http
     original = http.fetch
-    http.fetch = lambda p, t, o=None: original(p, t, transport)
+    http.fetch = lambda p, t, o=None, **kw: original(p, t, transport, **kw)
     try:
         os.environ.setdefault("SPLUNK_HOME", os.path.dirname(env["checkpoints"]))
         rc.RestCollector().stream_events(Inputs, writer)
@@ -351,7 +351,10 @@ def test_the_scheme_lists_every_setting_with_a_description():
     args = {a.find("name").text if a.find("name") is not None else a.get("name"): a
             for a in xml.iter("arg")}
     expected = {"collect_url", "collect_method", "collect_verb", "collect_body",
-                "collect_params", "collect_headers", "request_timeout", "data_field"}
+                "collect_params", "collect_headers", "request_timeout", "data_field",
+                "authentication", "username", "login_url", "login_body", "token_from_header",
+                "token_attribute", "auth_header", "authorize_expression",
+                "auth_request_headers"}
     expected |= set(pagination.SETTING_NAMES)
     assert set(args) == expected
     for name, node in args.items():
@@ -613,3 +616,299 @@ def test_validate_input_refuses_bad_pagination_naming_the_setting(env, monkeypat
     with pytest.raises(ValueError) as info:
         rc.RestCollector().validate_input(definition)
     assert str(info.value).startswith(setting + ":")
+
+
+# ---------------------------------------------------------------- authentication
+
+import base64  # noqa: E402
+
+PASSWORD = "p4ss-w0rd/9z"
+OWN = "my_collector.password"
+LOGIN = "https://auth.example.test/login"
+TOKEN = "tok-Zq81xYv"
+
+
+def sent(transport, index):
+    """(method, url, headers dict with lower-case names, body text) of one request."""
+    request = transport.requests[index][0]
+    headers = {k.lower(): v for k, v in request.header_items()}
+    return (request.get_method(), request.full_url, headers,
+            request.data.decode() if request.data else None)
+
+
+def login_json(token=TOKEN):
+    return Reply(json.dumps({"data": {"token": token}}).encode())
+
+
+BASIC = {"authentication": "basic", "username": "alice"}
+LOGGED = {"authentication": "login", "username": "alice", "login_url": LOGIN,
+          "token_attribute": "data.token"}
+
+
+def test_no_authentication_reads_no_secret_and_sends_no_credentials(env):
+    reads = []
+    transport = Transport(Reply())
+    ok, _ = run(env, transport, secrets=type("S", (), {"get": staticmethod(
+        lambda name: reads.append(name))})())
+    assert ok and reads == []
+    assert "authorization" not in sent(transport, 0)[2]
+
+
+def test_basic_sends_the_credential_on_the_request(env):
+    transport = Transport(Reply())
+    ok, _ = run(env, transport, BASIC, secrets={OWN: PASSWORD})
+    assert ok
+    expected = "Basic " + base64.b64encode(("alice:" + PASSWORD).encode()).decode()
+    assert sent(transport, 0)[2]["authorization"] == expected
+
+
+def test_basic_encodes_a_non_ascii_password_as_utf8(env):
+    transport = Transport(Reply())
+    run(env, transport, BASIC, secrets={OWN: "pässwörd-€"})
+    value = sent(transport, 0)[2]["authorization"]
+    assert base64.b64decode(value.split()[1]).decode("utf-8") == "alice:pässwörd-€"
+
+
+def test_login_signs_in_once_and_sends_the_token(env):
+    transport = Transport(login_json(), Reply())
+    ok, _ = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert ok
+    method, url, headers, body = sent(transport, 0)
+    assert (method, url) == ("POST", LOGIN)
+    assert body == "username=alice&password=" + "p4ss-w0rd%2F9z"
+    assert headers["content-type"] == "application/x-www-form-urlencoded"
+    assert sent(transport, 1)[2]["authorization"] == "Bearer " + TOKEN
+    assert "authorization" not in headers
+
+
+def test_a_json_login_body_is_sent_as_json_with_the_sign_in_headers_only_there(env):
+    transport = Transport(login_json(), Reply())
+    params = dict(LOGGED, login_body='{"u":"${username}","p":"${password}"}',
+                  auth_request_headers='[{"name":"X-Tenant","value":"acme"}]')
+    ok, _ = run(env, transport, params, secrets={OWN: PASSWORD})
+    assert ok
+    _, _, headers, body = sent(transport, 0)
+    assert headers["content-type"] == "application/json"
+    assert json.loads(body) == {"u": "alice", "p": PASSWORD}
+    assert headers["x-tenant"] == "acme"
+    assert "x-tenant" not in sent(transport, 1)[2]
+
+
+def test_the_token_can_come_from_a_header_or_the_plain_body(env):
+    params = {k: v for k, v in LOGGED.items() if k != "token_attribute"}
+    reply = Reply(b"ignored")
+    reply.headers["X-Auth-Token"] = TOKEN
+    transport = Transport(reply, Reply())
+    run(env, transport, dict(params, token_from_header="x-auth-token"), secrets={OWN: PASSWORD})
+    assert sent(transport, 1)[2]["authorization"] == "Bearer " + TOKEN
+    transport = Transport(Reply(b"  " + TOKEN.encode() + b"\n", content_type="text/plain"), Reply())
+    run(env, transport, params, secrets={OWN: PASSWORD})
+    assert sent(transport, 1)[2]["authorization"] == "Bearer " + TOKEN
+
+
+def test_the_token_is_available_in_the_url_params_headers_and_body(env):
+    transport = Transport(login_json(), Reply())
+    params = dict(LOGGED, collect_url="https://api.example.test/${token}/x",
+                  collect_params='[{"name":"t","value":"${token}"}]',
+                  collect_headers='[{"name":"X-Api-Token","value":"${token}"}]',
+                  authorize_expression="Token ${token}")
+    ok, _ = run(env, transport, params, secrets={OWN: PASSWORD})
+    assert ok
+    _, url, headers, _ = sent(transport, 1)
+    assert url == "https://api.example.test/%s/x?t=%s" % (TOKEN, TOKEN)
+    assert headers["x-api-token"] == TOKEN and headers["authorization"] == "Token " + TOKEN
+
+
+def test_a_secret_in_an_authorization_header_is_read_from_storage(env):
+    transport = Transport(Reply())
+    reads = []
+
+    def read(name):
+        reads.append(name)
+        return "key-77aa"
+    ok = rc.collect(STANZA, {"collect_url": URL, "interval": "60", "collect_headers":
+                             '[{"name":"Authorization","value":"ApiKey ${secret:svc.key}${secret:svc.key}"}]'},
+                    env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
+                    flush=lambda: None, read_secret=read)
+    assert ok and reads == ["svc.key"]
+    assert sent(transport, 0)[2]["authorization"] == "ApiKey key-77aakey-77aa"
+
+
+def test_a_missing_secret_in_a_template_fails_the_run_naming_it_and_sends_nothing(env):
+    transport = Transport(Reply())
+    ok, _ = run(env, transport, {"collect_headers": '[{"name":"X-K","value":"${secret:svc.key}"}]'},
+                secrets={})
+    assert not ok and transport.requests == []
+    assert "svc.key is not stored" in log_text(env)
+
+
+def test_several_requests_of_a_run_sign_in_once(env):
+    transport = Transport(login_json(), Reply())
+    session_log = []
+    original = rc.auth_core.AuthSession.start
+    rc.auth_core.AuthSession.start = lambda self: (session_log.append(1), original(self))[1]
+    try:
+        run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    finally:
+        rc.auth_core.AuthSession.start = original
+    assert len(session_log) == 1 and len(transport.requests) == 2
+
+
+def test_a_401_signs_in_again_and_retries_with_the_new_token(env):
+    transport = Transport(login_json("old-token-1"), Reply(status=401), login_json("new-token-2"),
+                          Reply(b'[{"a":1}]'))
+    params = dict(LOGGED, collect_params='[{"name":"t","value":"${token}"}]')
+    ok, writer = run(env, transport, params, secrets={OWN: PASSWORD})
+    assert ok and len(writer.events) == 1
+    assert [r[0].get_method() for r in transport.requests] == ["POST", "GET", "POST", "GET"]
+    assert sent(transport, 1)[2]["authorization"] == "Bearer old-token-1"
+    assert sent(transport, 3)[2]["authorization"] == "Bearer new-token-2"
+    assert sent(transport, 3)[1].endswith("t=new-token-2")
+
+
+def test_a_second_401_fails_the_run_and_does_not_move_the_range(env):
+    transport = Transport(login_json("old-token-1"), Reply(status=401), login_json("new-token-2"),
+                          Reply(status=401))
+    ok, writer = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and writer.events == []
+    assert "HTTP 401 again after signing in again" in log_text(env)
+    assert not os.path.exists(state_file(env))
+    assert len(transport.requests) == 4
+
+
+def test_basic_reads_the_password_again_after_a_401(env):
+    passwords = iter(["first-pass", "second-pass"])
+    transport = Transport(Reply(status=401), Reply())
+    ok = rc.collect(STANZA, dict({"collect_url": URL, "interval": "60"}, **BASIC),
+                    env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
+                    flush=lambda: None, read_secret=lambda name: next(passwords))
+    assert ok
+    first, second = (base64.b64decode(sent(transport, i)[2]["authorization"].split()[1]).decode()
+                     for i in (0, 1))
+    assert (first, second) == ("alice:first-pass", "alice:second-pass")
+
+
+def test_without_authentication_a_401_is_an_ordinary_error_with_no_retry(env):
+    transport = Transport(Reply(status=401))
+    ok, _ = run(env, transport)
+    assert not ok and len(transport.requests) == 1
+    assert "the server answered HTTP 401" in log_text(env)
+
+
+def test_a_refused_sign_in_is_not_retried_and_says_what_to_check(env):
+    transport = Transport(Reply(status=401))
+    ok, _ = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and len(transport.requests) == 1
+    text = log_text(env)
+    assert "the sign-in request was refused (HTTP 401)" in text and OWN in text
+
+
+def test_a_missing_own_password_sends_no_request_and_says_where_to_store_it(env):
+    for params in (BASIC, LOGGED):
+        transport = Transport(Reply())
+        ok, _ = run(env, transport, params, secrets={})
+        assert not ok and transport.requests == []
+    text = log_text(env)
+    assert "the password is not stored" in text and "realm restcollector and name " + OWN in text
+
+
+def test_an_unreadable_secret_store_gives_fixed_text(env):
+    def read(name):
+        raise rc.auth_core.SecretStoreError(403)
+    ok = rc.collect(STANZA, dict({"collect_url": URL}, **BASIC), env["checkpoints"], FakeWriter(),
+                    opener=Transport(), now=NOW, flush=lambda: None, read_secret=read)
+    assert not ok
+    assert "the secrets could not be read from storage/passwords (HTTP 403)" in log_text(env)
+
+
+@pytest.mark.parametrize("reply,words", [
+    (Reply(b"{}"), "token_attribute: not found"),
+    (Reply(b"not json"), "token_attribute: the sign-in response is not JSON"),
+    (Reply(b'{"data":{"token":""}}'), "empty token"),
+    (Reply(b'{"data":{"token":"a\\r\\nX-Evil: 1"}}'), "a character a header cannot carry"),
+    (Reply(json.dumps({"data": {"token": "x" * 9000}}).encode()), "longer than 8192"),
+])
+def test_a_sign_in_response_without_a_usable_token_fails_with_fixed_text(env, reply, words):
+    transport = Transport(reply)
+    ok, _ = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and len(transport.requests) == 1
+    text = log_text(env)
+    assert words in text and "x" * 20 not in text and "X-Evil" not in text
+
+
+def test_a_missing_token_header_is_named(env):
+    params = {k: v for k, v in LOGGED.items() if k != "token_attribute"}
+    ok, _ = run(env, Transport(Reply()), dict(params, token_from_header="X-Token"),
+                secrets={OWN: PASSWORD})
+    assert not ok and "token_from_header: the sign-in response has no such header" in log_text(env)
+
+
+def test_a_sign_in_response_over_one_mebibyte_is_refused(env):
+    ok, _ = run(env, Transport(Reply(b"x" * (1024 * 1024 + 1))), LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and "larger than 1 MiB" in log_text(env)
+
+
+# ------------------------------------------------------------- redaction
+
+class Capture(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+SECRET_SCENARIOS = [
+    ("basic ok", BASIC, [Reply()]),
+    ("basic 401 twice", BASIC, [Reply(status=401), Reply(status=401)]),
+    ("login ok", LOGGED, [login_json(), Reply()]),
+    ("login 401 twice", LOGGED, [login_json(), Reply(status=401), login_json(), Reply(status=401)]),
+    ("login refused", LOGGED, [Reply(status=403)]),
+    ("login bad token", LOGGED, [Reply(b'{"data":{"token":"a b\\u00e9"}}')]),
+    ("server error", dict(LOGGED, collect_params='[{"name":"t","value":"${token}"}]'),
+     [login_json(), Reply(status=500)]),
+]
+
+
+@pytest.mark.parametrize("name,params,answers", SECRET_SCENARIOS, ids=[s[0] for s in SECRET_SCENARIOS])
+def test_no_log_record_holds_a_secret_token_or_credential(env, name, params, answers):
+    """Run with a capturing handler and no filter: it fails if any code path
+    formats a value into a log record (the filter is only the second layer)."""
+    capture = Capture()
+    rc.log.addHandler(capture)
+    try:
+        run(env, Transport(*answers), params, secrets={OWN: PASSWORD})
+    finally:
+        rc.log.removeHandler(capture)
+    assert capture.messages, name
+    credential = base64.b64encode(("alice:" + PASSWORD).encode()).decode()
+    for message in capture.messages:
+        for value in (PASSWORD, TOKEN, "old-token-1", credential, "p4ss-w0rd%2F9z"):
+            assert value not in message, (name, message)
+
+
+def test_the_log_file_masks_a_secret_that_is_logged_anyway(env):
+    redactor = rc.redactor
+    redactor.add("hunter2-secret")
+    try:
+        rc.log.info("note %s and %s", "hunter2-secret", "hunter2%2Dsecret")
+        text = log_text(env)
+    finally:
+        redactor.clear()
+    assert "hunter2-secret" not in text and "note ******** and" in text
+
+
+def test_an_event_that_echoes_the_credentials_is_masked(env):
+    credential = "Basic " + base64.b64encode(("alice:" + PASSWORD).encode()).decode()
+    body = json.dumps({"headers": {"authorization": credential}, "note": PASSWORD})
+    ok, writer = run(env, Transport(Reply(body.encode())), BASIC, secrets={OWN: PASSWORD})
+    assert ok
+    data = writer.events[0].data
+    assert PASSWORD not in data and credential not in data
+    assert json.loads(data) == {"headers": {"authorization": "********"}, "note": "********"}
+
+
+def test_values_do_not_carry_over_to_the_next_run(env):
+    run(env, Transport(Reply()), BASIC, secrets={OWN: PASSWORD})
+    assert not rc.redactor.active

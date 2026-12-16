@@ -14,3 +14,8 @@
 
 []
 access = read : [ * ], write : [ admin, sc_admin ]
+
+# Collectors keep their secrets in this app's storage/passwords. Without this a
+# role that holds list_storage_passwords but is not an admin could read them.
+[passwords]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]

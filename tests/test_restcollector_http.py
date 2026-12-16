@@ -357,3 +357,35 @@ def test_fetch_returns_the_response_headers_in_order_including_repeats():
     opener, _ = opener_for({"https://a.example.test/x": answer})
     links = [value for name, value in http.fetch(prepared(), 5, opener).headers if name == "Link"]
     assert links == ["<a>; rel=next", "<b>; rel=prev"]
+
+
+# -------------------------------------------------------- authentication
+
+def test_fetch_returns_the_response_headers():
+    opener, _ = opener_for({"https://a.example.test/x": reply(200, b"[]", {"X-Auth-Token": "t-1234"})})
+    response = http.fetch(prepared(), 5, opener)
+    assert [(k.lower(), v) for k, v in response.headers] == [("x-auth-token", "t-1234")]
+
+
+def test_the_url_check_names_the_setting_it_was_given():
+    opener, scripted = opener_for({})
+    with pytest.raises(core.SettingError) as info:
+        http.fetch(prepared("http://a.example.test/x"), 5, opener, setting="login_url")
+    assert info.value.setting == "login_url" and scripted.seen == []
+
+
+def test_a_redirect_to_another_host_drops_the_authorization_header():
+    start = "https://a.example.test/x"
+    other = "https://b.example.test/y"
+    opener, scripted = opener_for({start: reply(302, b"", {"Location": other}), other: reply(200, b"[1]")})
+    http.fetch(prepared(start, headers=(("Authorization", "Bearer tok-1234"),)), 5, opener)
+    assert scripted.seen[0].get_header("Authorization") == "Bearer tok-1234"
+    assert scripted.seen[1].get_header("Authorization") is None
+
+
+def test_a_sign_in_post_answered_307_is_refused_and_its_body_is_not_resent():
+    start = "https://a.example.test/login"
+    opener, scripted = opener_for({start: reply(307, b"", {"Location": "https://b.example.test/y"})})
+    with pytest.raises(core.RedirectRefused):
+        http.fetch(prepared(start, "POST", (), b"password=pw"), 5, opener, setting="login_url")
+    assert len(scripted.seen) == 1

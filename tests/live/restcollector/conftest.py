@@ -9,6 +9,7 @@ Searches use ``source="restcollector://<stanza>"``, never the URL.
 """
 import os
 import time
+import urllib.parse
 
 import pytest
 
@@ -51,9 +52,10 @@ class Collector:
 @pytest.fixture
 def collector(sandbox, target, scheme_registered):
     """``make(**settings)`` creates a collector writing into the test index."""
-    def make(**settings):
+    def make(stanza=None, **settings):
         settings.setdefault("interval", "3600")
-        stanza = sandbox.create_modinput(APP, SCHEME, label="rc", index=target.test_index, **settings)
+        stanza = sandbox.create_modinput(APP, SCHEME, stanza=stanza, label="rc",
+                                         index=target.test_index, **settings)
         return Collector(stanza)
     return make
 
@@ -93,3 +95,55 @@ def log_lines(search, collector, wait=0):
 @pytest.fixture
 def collector_log(search):
     return lambda collector, wait=0: log_lines(search, collector, wait)
+
+
+# ------------------------------------------------------------- secrets
+
+PASSWORDS = "/servicesNS/nobody/%s/storage/passwords" % APP
+REALM = "restcollector"
+
+
+def secret_path(name):
+    """The entity path of one secret (realm:name:, URL-quoted)."""
+    return "%s/%s" % (PASSWORDS, urllib.parse.quote("%s:%s:" % (REALM, name.replace(":", "\\:")), safe=""))
+
+
+@pytest.fixture
+def new_stanza():
+    """A stanza name chosen before the collector exists, so its own secret can be
+    stored first and the first run finds it."""
+    from splk.sandbox import new_name
+    return lambda: new_name("rc")
+
+
+@pytest.fixture
+def secret(splunk):
+    """``store(name, value)`` puts a secret in storage/passwords (realm restcollector);
+    every one is deleted afterwards, even when the test fails. Names start splktest_
+    so a killed run's leftovers are recognisable."""
+    from splk.rest import SplunkError
+    stored = []
+
+    def store(name, value):
+        assert name.startswith("splktest_"), name
+        splunk.request("POST", PASSWORDS, {"name": name, "realm": REALM, "password": value})
+        stored.append(name)
+
+    yield store
+    for name in stored:
+        try:
+            splunk.request("DELETE", secret_path(name))
+        except SplunkError:
+            pass
+
+
+@pytest.fixture(scope="session")
+def mock_credentials(mock_url):
+    """(user name, password) the mock accepts, from the environment; never printed."""
+    user = os.environ.get("RESTCOLLECTOR_MOCK_USERNAME", "")
+    password = os.environ.get("RESTCOLLECTOR_MOCK_PASSWORD", "")
+    if not user or not password:
+        pytest.fail("RESTCOLLECTOR_MOCK_USERNAME and RESTCOLLECTOR_MOCK_PASSWORD are not set; "
+                    "this is a failure, not a skip: authentication was not observed.")
+    return user, password
+
