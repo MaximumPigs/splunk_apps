@@ -26,8 +26,10 @@ fields, so every series gets its own row in every bucket.
 The bucket grid is anchored on the timestamps actually present in the data:
 synthetic buckets are only inserted *between* consecutive observed times, never
 computed from a fabricated origin. That keeps generated rows aligned with
-whatever binning produced the input, including day and week boundaries that are
-not a constant number of seconds apart across a daylight-saving transition.
+whatever binning produced the input. Day and week boundaries are not a constant
+number of seconds apart across a daylight-saving transition, so a gap of one
+span plus or minus the clock shift is counted by rounding: no bucket is ever
+added within the shift of a real one.
 
 Nothing here imports splunklib, so the logic is unit testable without a Splunk
 install or the vendored SDK on sys.path.
@@ -43,6 +45,7 @@ __all__ = [
     "FillContinuousError",
     "FillResult",
     "build_grid",
+    "check_marker",
     "check_range_bound",
     "field_names",
     "fill",
@@ -87,6 +90,17 @@ _UNIT_SECONDS = {
 # comparing timestamps. Keeps an exact multiple such as 300/100 from flooring to
 # 2 because the division landed on 2.9999999996.
 _QUOTIENT_EPSILON = 1e-9
+
+# Splunk bins day and week spans (and multiples) in the local midnight of the
+# user's timezone; shorter spans stay on fixed epoch boundaries (observed on the
+# dev Splunk: 1h to 12h buckets kept exactly their span across a clock change).
+# So only spans of a day or more can meet a day that is not 24 hours long.
+_DAY_SECONDS = 86400
+
+# The largest daylight-saving shift in the tz database is two hours
+# (Antarctica/Troll); it is one hour almost everywhere. Well under half a day, so
+# rounding a gap to a whole number of spans is never ambiguous.
+_MAX_CLOCK_SHIFT = 7200
 
 _CALENDAR_UNITS = frozenset([
     "mon", "month", "months",
@@ -139,6 +153,40 @@ def check_range_bound(name, value):
         "example %s=1767225600. Infinity, nan and values too large to "
         "represent, such as 1e400, are not accepted." % (name, name)
     )
+
+
+def check_marker(marker_field, group_fields):
+    """Return ``marker_field`` if it can name a new field, else raise.
+
+    The marker is written onto every row, so a name the command already uses
+    would be overwritten with 0 and 1: a group-by field would merge the series,
+    ``_time`` would break the ordering. ``__mv_`` is the SDK's prefix for the
+    values of a multivalue field, so a marker there writes a second column of
+    the same name. A field the results already carry is checked in ``fill``,
+    which is the only place that sees the rows.
+    """
+    if not marker_field:
+        return marker_field
+    suggestion = "Name a field the results do not have, for example marker=was_filled."
+    if marker_field in ("_time", "_span"):
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a field the command sets itself. "
+            "The marker is a new field, 1 on added rows and 0 on real ones. %s"
+            % (marker_field, suggestion)
+        )
+    if marker_field.startswith("__mv_"):
+        raise FillContinuousError(
+            "fillcontinuous marker=%s uses the __mv_ prefix, which Splunk "
+            "reserves for the values of multivalue fields. %s"
+            % (marker_field, suggestion)
+        )
+    if marker_field in group_fields:
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a group-by field, so it would "
+            "replace every %s value with 0 or 1 and merge the series. %s"
+            % (marker_field, marker_field, suggestion)
+        )
+    return marker_field
 
 
 def parse_span(text):
@@ -200,6 +248,38 @@ def infer_span(times):
     # Most frequent difference wins. Ties break toward the smaller span so that
     # data with many long gaps is still filled at the finer resolution.
     return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def _interior_buckets(earlier, later, span, tolerance):
+    """Yield the synthetic buckets between two consecutive observed times.
+
+    A generator, so the caller's bucket guard trips before a huge gap is built.
+    """
+    gap = later - earlier
+    if span >= _DAY_SECONDS - tolerance:
+        # A day or week bucket across a clock change is 23 or 25 hours (167 or
+        # 169 for a week) long. Count the buckets by rounding, so a gap that is
+        # one span plus or minus the shift holds none, and never place one
+        # within the shift of a real row.
+        count = int(round(gap / span))
+        shift = gap - count * span
+        if count >= 1 and tolerance < abs(shift) <= _MAX_CLOCK_SHIFT + tolerance:
+            for i in range(1, count):
+                # The results cannot show on which day of a multi-day gap the
+                # clocks changed. Stepping from the nearer real row is right
+                # more often than anchoring every bucket on one end.
+                if 2 * i < count:
+                    yield earlier + i * span
+                else:
+                    yield later - (count - i) * span
+            return
+
+    step = 1
+    # Multiply from the anchor rather than accumulating, so a long run of
+    # synthetic buckets cannot drift by repeated float addition.
+    while earlier + step * span < later - tolerance:
+        yield earlier + step * span
+        step += 1
 
 
 def build_grid(times, span, range_start=None, range_end=None,
@@ -267,13 +347,9 @@ def build_grid(times, span, range_start=None, range_end=None,
 
     grid.append(first)
     for earlier, later in zip(ordered, ordered[1:]):
-        step = 1
-        # Multiply from the anchor rather than accumulating, so a long run of
-        # synthetic buckets cannot drift by repeated float addition.
-        while earlier + step * span < later - tolerance:
-            grid.append(earlier + step * span)
+        for bucket in _interior_buckets(earlier, later, span, tolerance):
+            grid.append(bucket)
             guard()
-            step += 1
         grid.append(later)
         guard()
 
@@ -295,12 +371,20 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     ``records`` is any iterable of mappings, as delivered by a search command.
     ``group_fields`` names the fields whose combined values identify a series.
     Records without a numeric ``_time`` are passed through untouched rather than
-    dropped, so nothing is silently lost.
+    dropped, so nothing is silently lost. A multivalue group value (a list) is
+    one series made of its values in order, and filled rows carry the same list.
+    ``marker_field`` must be a new field: one the rows already carry is refused
+    rather than overwritten.
     """
     if span is not None and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
     check_range_bound("start", range_start)
     check_range_bound("end", range_end)
+    # Materialised first: an iterator of group fields would otherwise be used
+    # up by the marker check, leaving no fields and merging every series.
+    group_fields = list(group_fields)
+    # Here as well as in the command, so the core is safe on its own.
+    check_marker(marker_field, group_fields)
 
     # Callers may hand through unset command options rather than omitting the
     # argument, so None means "use the default" rather than being an error.
@@ -321,16 +405,22 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     value_seen = set()
     span_field_present = False
 
-    group_fields = list(group_fields)
     group_lookup = set(group_fields)
 
+    marker_in_use = False
+
     for record in records:
+        # Key presence, not truthiness: an empty value is still the user's
+        # field. Passthrough rows count too, so the answer does not depend on
+        # whether _time parsed.
+        if marker_field and marker_field in record:
+            marker_in_use = True
         moment = _to_epoch(record.get("_time"))
         if moment is None:
             passthrough.append(record)
             continue
 
-        key = tuple(record.get(field) for field in group_fields)
+        key = tuple(_series_value(record.get(field)) for field in group_fields)
         if key not in series_seen:
             series_seen.add(key)
             series_order.append(key)
@@ -351,6 +441,14 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             elif field not in value_seen:
                 value_seen.add(field)
                 value_fields.append(field)
+
+    if marker_in_use:
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a field the results already have, "
+            "so marking rows would overwrite its values with 0 and 1. Name a "
+            "field the results do not have, for example marker=was_filled, or "
+            "rename the existing field before this command." % marker_field
+        )
 
     if not originals:
         return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough))
@@ -383,30 +481,41 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     span_text = _format_number(span)
     output = []
 
+    # Built once per series, not per row: a multivalue of a thousand values
+    # filled across many buckets would otherwise copy its list and its joined
+    # sort string into every synthetic row (hundreds of MB from two input rows).
+    sort_keys = {key: _sortable(key) for key in series_order}
+
     for moment, key, record in originals:
         if marker_field:
             record = dict(record)
             record[marker_field] = "0"
-        output.append((moment, _sortable(key), record))
+        output.append((moment, sort_keys[key], record))
 
     filled_count = 0
     for key in series_order:
+        # A field that was absent on the real rows stays absent, rather than
+        # being invented as an empty string. A multivalue goes back as a list,
+        # the type the real rows carry; the rows of one series share it, which
+        # is safe because nothing downstream mutates a record's values.
+        group_values = [
+            (field, list(value) if isinstance(value, tuple) else value)
+            for field, value in zip(group_fields, key)
+            if value is not None
+        ]
+        sort_key = sort_keys[key]
         for bucket in grid:
             if (key, _quantise(bucket)) in occupied:
                 continue
             synthetic = {"_time": _format_time(bucket)}
-            for field, value in zip(group_fields, key):
-                # A field that was absent on the real rows stays absent, rather
-                # than being invented as an empty string.
-                if value is not None:
-                    synthetic[field] = value
+            synthetic.update(group_values)
             for field in value_fields:
                 synthetic[field] = fillvalue
             if span_field_present:
                 synthetic["_span"] = span_text
             if marker_field:
                 synthetic[marker_field] = "1"
-            output.append((bucket, _sortable(key), synthetic))
+            output.append((bucket, sort_key, synthetic))
             filled_count += 1
 
     # Matches the ordering of `stats by _time, ...`, which is what the input
@@ -458,9 +567,36 @@ def _quantise(moment):
     return round(moment, 6)
 
 
+def _series_value(value):
+    """Hashable form of one group-by value, for the series key.
+
+    splunklib hands a multivalue field over as a list, and the key goes into
+    sets. The values stay in their order, so ["a", "b"] and ["b", "a"] are two
+    series. splunklib only makes a list for two or more values, so a one-item
+    list is folded into its item and an empty one into None (absent), so one
+    series is never split in two.
+    """
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        if len(value) == 1:
+            return value[0]
+        return tuple(value)
+    return value
+
+
 def _sortable(key):
-    """Sort key for a series tuple, since None and str do not compare."""
-    return tuple("" if value is None else str(value) for value in key)
+    """Sort key for a series tuple, since None and str do not compare.
+
+    A multivalue sorts as its values joined by a newline, which is how Splunk
+    shows it as one string; str() of the tuple would put "('a', 'b')" first.
+    """
+    return tuple(
+        "" if value is None
+        else "\n".join(str(item) for item in value) if isinstance(value, tuple)
+        else str(value)
+        for value in key
+    )
 
 
 def _format_time(moment):

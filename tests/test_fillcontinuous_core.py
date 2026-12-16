@@ -9,6 +9,7 @@ from fillcontinuous_core import (
     DEFAULT_MAX_BUCKETS,
     FillContinuousError,
     build_grid,
+    check_marker,
     check_range_bound,
     field_names,
     fill,
@@ -109,6 +110,79 @@ def test_build_grid_preserves_irregular_real_boundaries():
     day = 86400.0
     times = [0, day, day + 23 * HOUR]
     assert build_grid(times, day) == times
+
+
+DAY = 86400.0
+WEEK = 604800.0
+
+
+def test_build_grid_adds_no_bucket_beside_a_25_hour_day():
+    # Europe/London leaves summer time on 2026-10-25: the day is 25 hours, so the
+    # next local midnight is 90000s on, not 86400s. 1792796400 / 1792882800 /
+    # 1792972800 are the real bucket times Splunk returned for 24, 25 and 26 Oct.
+    assert build_grid([0, DAY, DAY + 25 * HOUR], DAY) == [0, DAY, DAY + 25 * HOUR]
+    real = [1792796400, 1792882800, 1792972800]
+    assert build_grid(real, DAY) == real
+
+
+def test_build_grid_places_a_missing_day_after_a_25_hour_day_on_local_midnight():
+    # The 26th has no data: its bucket is the local midnight, 1792972800, not
+    # 24 hours after the 25th (1792969200, the evening before).
+    times = [1792796400, 1792882800, 1793059200]
+    assert build_grid(times, DAY) == [1792796400, 1792882800, 1792972800, 1793059200]
+    assert build_grid([0, DAY, 262800], DAY) == [0, DAY, 176400, 262800]
+
+
+def test_build_grid_counts_a_missing_day_across_a_23_hour_day():
+    # Spring: the day is 23 hours, so one missing day sits 82800s on, not 86400s.
+    assert build_grid([0, 169200], DAY) == [0, 82800, 169200]
+
+
+def test_build_grid_places_a_run_of_missing_days_from_the_nearer_real_row():
+    # The results cannot show on which day of the run the clocks changed, so
+    # the first half steps on from the earlier row and the rest back from the
+    # later one (README: at most half the filled rows an hour off).
+    assert build_grid([0, 4 * DAY + HOUR], DAY) == [
+        0, DAY, 2 * DAY + HOUR, 3 * DAY + HOUR, 4 * DAY + HOUR]
+    assert build_grid([0, 4 * DAY - HOUR], DAY) == [
+        0, DAY, 2 * DAY - HOUR, 3 * DAY - HOUR, 4 * DAY - HOUR]
+    # A single missing day is placed from the later row: right when the day
+    # with data was the 25-hour one, an hour off when the missing day was.
+    assert build_grid([0, 2 * DAY + HOUR], DAY) == [0, DAY + HOUR, 2 * DAY + HOUR]
+
+
+def test_build_grid_handles_a_169_hour_week():
+    assert build_grid([0, 608400], WEEK) == [0, 608400]
+    assert build_grid([0, 1213200], WEEK) == [0, 608400, 1213200]
+
+
+def test_build_grid_sub_day_spans_keep_stepping_forward():
+    # Sub-day spans are not aligned to local time, so they never get the rule.
+    assert build_grid([0, 250], 100) == [0, 100, 200, 250]
+    assert build_grid([0, 9000], HOUR) == [0, 3600, 7200, 9000]
+
+
+def test_build_grid_day_gap_beyond_a_clock_shift_steps_forward():
+    # 28 hours is off a whole day by four hours, more than any clock change.
+    assert build_grid([0, 100800], DAY) == [0, 86400, 100800]
+
+
+def test_build_grid_clock_shift_gap_still_trips_the_bucket_guard():
+    with pytest.raises(FillContinuousError):
+        build_grid([0, DAY * 200000 + HOUR], DAY)
+
+
+def test_fill_adds_no_row_beside_a_25_hour_day():
+    records = [
+        _record(0, "A", "x", 1), _record(0, "B", "x", 2),
+        _record(86400, "A", "x", 3), _record(86400, "B", "x", 4),
+        _record(176400, "A", "x", 5), _record(176400, "B", "x", 6),
+    ]
+    result = fill(records, ["host", "sourcetype"], span=DAY)
+    assert result.bucket_count == 3
+    assert result.filled_count == 0
+    assert not [r for r in result.records if r["_time"] == "172800"]
+    assert len(result.records) == 6
 
 
 def test_build_grid_fills_partial_gaps_without_overshooting():
@@ -297,6 +371,109 @@ def test_fill_treats_distinct_group_values_as_distinct_series():
 
     assert result.series_count == 2
     assert result.filled_count == 0          # one bucket, both series present
+
+
+def _mv_record(moment, host, count=1, **extra):
+    record = {
+        "_time": moment if isinstance(moment, list) else str(moment),
+        "host": host,
+        "count": str(count),
+    }
+    record.update(extra)
+    return record
+
+
+def test_fill_treats_a_multivalue_group_value_as_one_series():
+    # splunklib hands a multivalue field over as a list; the issue's two rows.
+    records = [_mv_record(0, ["a", "b"]), _mv_record(7200, "a", 2)]
+    result = fill(records, ["host"], span=3600)
+
+    assert len(result.records) == 6
+    assert result.series_count == 2
+    assert result.filled_count == 4
+    filled_mv = [
+        r for r in result.records
+        if r["host"] == ["a", "b"] and r["_time"] in ("3600", "7200")
+    ]
+    assert len(filled_mv) == 2
+    assert all(isinstance(r["host"], list) for r in filled_mv)
+    assert all(r["count"] == "0" for r in filled_mv)
+
+
+def test_fill_keeps_the_multivalue_on_the_real_row():
+    original = _mv_record(0, ["a", "b"])
+    result = fill([original, _mv_record(7200, "a", 2)], ["host"], span=3600)
+
+    real = [r for r in result.records if r["_time"] == "0" and r["count"] == "1"]
+    assert len(real) == 1
+    assert real[0]["host"] == ["a", "b"]
+
+
+def test_fill_keys_a_multivalue_on_its_values_in_order():
+    result = fill([_mv_record(0, ["a", "b"]), _mv_record(0, ["b", "a"])], ["host"], span=3600)
+    assert result.series_count == 2
+
+    # A one-item list is the same series as the plain string it stands for.
+    result = fill([_mv_record(0, ["a"]), _mv_record(3600, "a")], ["host"], span=3600)
+    assert result.series_count == 1
+    assert result.filled_count == 0
+
+
+def test_fill_orders_a_multivalue_series_by_its_joined_values():
+    records = [
+        _mv_record(0, "b"),
+        _mv_record(0, ["a", "b"]),
+        _mv_record(0, "a"),
+        _mv_record(3600, "a"),
+    ]
+    result = fill(records, ["host"], span=3600)
+
+    first_bucket = [r["host"] for r in result.records if r["_time"] == "0"]
+    assert first_bucket == ["a", ["a", "b"], "b"]
+
+
+def test_fill_multivalue_with_a_second_group_field():
+    records = [
+        {"_time": "0", "host": ["a", "b"], "sourcetype": "x", "count": "1"},
+        {"_time": "0", "host": ["a", "b"], "sourcetype": "y", "count": "1"},
+        {"_time": "7200", "host": ["a", "b"], "sourcetype": "x", "count": "1"},
+    ]
+    result = fill(records, ["host", "sourcetype"], span=3600)
+
+    assert result.series_count == 2
+    assert result.filled_count == 3
+    gap = [r for r in result.records if r["_time"] == "3600" and r["sourcetype"] == "y"]
+    assert len(gap) == 1 and gap[0]["host"] == ["a", "b"]
+
+
+def test_fill_does_not_copy_a_large_multivalue_into_every_filled_row():
+    # Two rows of a 1000-value multivalue, 5000 buckets apart. Copying the list
+    # and its joined sort string per filled row took about 90 MB here; one copy
+    # per series stays near 2 MB.
+    import tracemalloc
+
+    big = ["value%04d" % i for i in range(1000)]
+    records = [_mv_record(0, big), _mv_record(3600 * 5000, big)]
+    tracemalloc.start()
+    try:
+        result = fill(records, ["host"], span=3600)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.filled_count == 4999
+    assert all(r["host"] == big for r in result.records)
+    assert peak < 20 * 2 ** 20, "peak %d bytes" % peak
+
+
+def test_fill_passes_through_a_multivalue_time():
+    # Not a new failure path (a list is not a numeric time); it pins the
+    # warning route for a multivalue _time next to the group-by change.
+    records = [_mv_record(0, "a"), _mv_record(7200, "a"), _mv_record(["100", "200"], "a")]
+    result = fill(records, ["host"], span=3600)
+
+    assert result.skipped_count == 1
+    assert any(r["_time"] == ["100", "200"] for r in result.records)
 
 
 def test_fill_sets_span_on_synthesised_rows_when_the_input_carries_it():
@@ -525,3 +702,80 @@ def test_fill_reports_an_unreachable_range_start_as_the_bucket_limit():
 @pytest.mark.parametrize("value", [None, 0, 1767225600.5, -1.7e308])
 def test_check_range_bound_accepts_none_and_finite_values(value):
     assert check_range_bound("start", value) == value
+
+
+# ---------------------------------------------------------------------------
+# marker= must name a new field (item 248)
+# ---------------------------------------------------------------------------
+
+def test_a_marker_naming_a_group_by_field_is_refused():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="host")
+    assert "marker=host" in str(raised.value)
+    assert "group-by" in str(raised.value)
+
+
+@pytest.mark.parametrize("name", ["_time", "_span", "__mv_host"])
+def test_a_marker_the_command_or_sdk_uses_itself_is_refused(name):
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field=name)
+    assert "marker=" + name in str(raised.value)
+
+
+def test_a_marker_naming_an_aggregate_is_refused_and_nothing_is_overwritten():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="count")
+    assert "marker=count" in str(raised.value)
+    assert "already have" in str(raised.value)
+    assert records[0]["count"] == "1"
+
+
+@pytest.mark.parametrize("extra", [
+    {"was_filled": "kept"},
+    {"was_filled": ""},
+])
+def test_a_marker_present_on_only_one_row_is_still_refused(extra):
+    records = [_record(0, "a", "x", 1), dict(_record(7200, "a", "x", 2), **extra)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="was_filled")
+    assert "already have" in str(raised.value)
+
+
+def test_a_marker_present_only_on_a_row_without_a_time_is_still_refused():
+    records = [_record(0, "a", "x", 1), {"host": "a", "was_filled": "y"}]
+    with pytest.raises(FillContinuousError):
+        fill(records, ["host"], span=3600, marker_field="was_filled")
+
+
+def test_a_marker_that_differs_only_in_case_is_a_new_field():
+    records = [_record(0, "a", "x", 1), _record(7200, "a", "x", 2)]
+    result = fill(records, ["host"], span=3600, marker_field="Host")
+    assert {r["Host"] for r in result.records} == {"0", "1"}
+
+
+def test_group_fields_given_as_an_iterator_are_not_used_up_by_the_marker_check():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    result = fill(records, iter(["host"]), span=3600, marker_field="was_filled")
+    assert result.series_count == 2
+    assert len(result.records) == 6
+
+
+def test_a_marker_with_no_results_is_not_an_error():
+    assert fill([], ["host"], span=3600, marker_field="was_filled").records == []
+
+
+def test_check_marker_returns_accepted_names():
+    assert check_marker(None, ["host"]) is None
+    assert check_marker("", ["host"]) == ""
+    assert check_marker("was_filled", ["host"]) == "was_filled"
+    assert check_marker("_filled", ["host"]) == "_filled"
+    assert check_marker("Host", ["host"]) == "Host"
+
+
+def test_check_marker_refuses_time_before_group_fields():
+    with pytest.raises(FillContinuousError) as raised:
+        check_marker("_time", ["_time"])
+    assert "sets itself" in str(raised.value)

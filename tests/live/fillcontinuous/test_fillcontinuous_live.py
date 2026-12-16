@@ -71,6 +71,29 @@ def test_marker_flags_only_synthesised_rows(search):
     assert sum(1 for v in flags.values() if v == "1") == 3
 
 
+def test_marker_naming_a_group_by_field_is_refused(splunk):
+    """marker=host used to turn every host into 0 or 1 and merge the series."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=host by host")
+    assert "marker=host" in text, text
+    assert "group-by" in text, text
+    assert "Traceback" not in text, text
+
+
+def test_marker_naming_an_existing_field_is_refused(splunk):
+    """marker=count used to replace every real count with 0."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=count by host")
+    assert "marker=count" in text, text
+    assert "already have" in text, text
+    assert "Traceback" not in text, text
+
+
+@pytest.mark.parametrize("name", ["_time", "_span", "__mv_host"])
+def test_marker_naming_a_field_the_command_or_sdk_uses_is_refused(splunk, name):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=%s by host" % name)
+    assert "marker=" + name in text, text
+    assert "Traceback" not in text, text
+
+
 def test_real_rows_keep_internal_fields_when_a_filled_row_comes_first(search):
     """_raw and a user _ field survive when a synthesised row is written first.
 
@@ -163,6 +186,53 @@ def test_power_user_cannot_write_the_commands(splunk, sandbox):
 
 
 # ---------------------------------------------------------------------------
+# Daylight saving
+# ---------------------------------------------------------------------------
+
+# Europe/London leaves summer time on 2026-10-25, so that local day is 25 hours.
+# Local midnights, as `bin _time span=1d` returned them for a London user:
+# 24 Oct 1792796400 (+0100), 25 Oct 1792882800 (+0100), 26 Oct 1792972800 (+0000),
+# 27 Oct 1793059200 (+0000).
+LONDON_DAYS = {24: 1792796400, 25: 1792882800, 26: 1792972800, 27: 1793059200}
+
+
+def test_a_25_hour_day_gets_no_extra_row_and_the_next_missing_day_lands_on_local_midnight(
+        splunk, sandbox):
+    """No row an hour before a real day, and a missing day sits on local midnight.
+
+    Nothing has data on the 26th. The binning timezone is the signed-in user's,
+    so the user's tz is set rather than relying on the server's (UTC on the dev box).
+    """
+    user, password = sandbox.create_user(
+        roles=["user"], label="fillcontinuous_tz", tz="Europe/London")
+    as_london = splunk.as_user(user, password)
+
+    # (day, host): web01 on 24, 25 and 27; web02 on 24 and 27. Noon, so bin has work to do.
+    points = [(24, "web01"), (25, "web01"), (27, "web01"), (24, "web02"), (27, "web02")]
+    cases = ", ".join('n==%d, %d' % (i + 1, LONDON_DAYS[day] + 12 * 3600)
+                      for i, (day, _) in enumerate(points))
+    hosts = ", ".join('n==%d, "%s"' % (i + 1, host) for i, (_, host) in enumerate(points))
+    spl = (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=case(%s), host=case(%s) "
+        "| bin _time span=1d | stats count by _time, host "
+        "| fillcontinuous span=1d by host "
+        '| eval epoch=_time, local=strftime(_time, "%%H:%%M") '
+        "| table epoch host count local" % (len(points), cases, hosts)
+    )
+    rows = as_london.oneshot(spl, earliest="0", latest="+10y")
+
+    grid = _grid(rows)
+    assert len(rows) == 8, rows          # 4 local days x 2 hosts, nothing extra
+    assert {epoch for epoch, _ in grid} == set(LONDON_DAYS.values())
+    assert {row["local"] for row in rows} == {"00:00"}
+    assert grid[(LONDON_DAYS[26], "web01")]["count"] == "0"
+    assert grid[(LONDON_DAYS[25], "web02")]["count"] == "0"
+    assert grid[(LONDON_DAYS[26], "web02")]["count"] == "0"
+    assert grid[(LONDON_DAYS[25], "web01")]["count"] == "1"
+
+
+# ---------------------------------------------------------------------------
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 
@@ -203,6 +273,78 @@ def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk
     assert "time buckets" in text, text
     assert "raise maxbuckets" in text, text
     assert "100000" in text, text
+
+
+# ---------------------------------------------------------------------------
+# Multivalue group-by field
+# ---------------------------------------------------------------------------
+
+def _mv_key(row):
+    """(epoch, host) with a multivalue host as a tuple; the JSON gives a list."""
+    host = row["host"]
+    if isinstance(host, list):
+        host = tuple(host)
+    return (int(float(row["epoch"])), host)
+
+
+def test_a_multivalue_group_by_field_is_filled_as_one_series(search):
+    """A host of ["a","b"] was a traceback (unhashable list); now it is one series."""
+    rows = search(
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), host=if(n==1, split(\"a,b\", \",\"), \"a\"), count=n "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    keyed = {}
+    for row in rows:
+        key = _mv_key(row)
+        assert key not in keyed, "duplicate row for %s" % (key,)
+        keyed[key] = row
+
+    ab = ("a", "b")
+    assert set(keyed) == {(T0 + h * 3600, host) for h in range(3) for host in ("a", ab)}
+    assert keyed[(T0, ab)]["count"] == "1"
+    assert keyed[(T0 + 7200, "a")]["count"] == "2"
+    for key in set(keyed) - {(T0, ab), (T0 + 7200, "a")}:
+        assert keyed[key]["count"] == "0", key
+    # Filled rows carry the same multivalue, not a joined string or a repr.
+    assert keyed[(T0 + 3600, ab)]["host"] == ["a", "b"]
+    assert keyed[(T0 + 7200, ab)]["host"] == ["a", "b"]
+
+
+def test_a_multivalue_group_by_field_keeps_its_order_as_part_of_the_series(search):
+    """["a","b"] and ["b","a"] are two series, as the README says."""
+    rows = search(
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + if(n==3, 3600, 0), "
+        "host=if(n==2, split(\"b,a\", \",\"), split(\"a,b\", \",\")), count=n "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    keyed = {_mv_key(row): row for row in rows}
+    assert len(rows) == 4
+    assert keyed[(T0, ("a", "b"))]["count"] == "1"
+    assert keyed[(T0, ("b", "a"))]["count"] == "2"
+    assert keyed[(T0 + 3600, ("a", "b"))]["count"] == "3"
+    assert keyed[(T0 + 3600, ("b", "a"))]["count"] == "0"
+
+
+def test_mvsort_before_the_command_makes_both_orders_one_series(search):
+    """The README's advice for order-insensitive grouping does what it says."""
+    rows = search(
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + if(n==3, 3600, 0), "
+        "host=if(n==2, split(\"b,a\", \",\"), split(\"a,b\", \",\")), count=n "
+        "| eval host=mvsort(host) "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    assert len(rows) == 3, rows
+    assert all(row["host"] == ["a", "b"] for row in rows), rows
+    assert sorted(row["count"] for row in rows) == ["1", "2", "3"]
 
 
 # ---------------------------------------------------------------------------

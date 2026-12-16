@@ -301,6 +301,26 @@ def test_real_rows_keep_internal_fields_when_a_filled_row_comes_first(command):
     assert all(r["_raw"] == "" and r["_extra"] == "" for r in synthesised)
 
 
+def test_a_multivalue_group_value_reaches_the_wire_as_multivalue(command):
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.prepare()
+
+    command._finished = True
+    command._record_writer.write_records(command.transform(iter([
+        {"_time": "0", "host": ["a", "b"], "count": "1"},
+        {"_time": "7200", "host": "a", "count": "2"},
+    ])))
+    text = command._record_writer._buffer.getvalue()
+    rows = list(csv.DictReader(io.StringIO(text)))
+
+    assert len(rows) == 6
+    multi = [r for r in rows if r["host"] == "a\nb"]
+    assert len(multi) == 3
+    # Filled rows carry the multivalue marker too, not a repr or a joined string.
+    assert all(r["__mv_host"] == "$a$;$b$" for r in multi)
+
+
 def test_a_passthrough_row_keeps_a_field_no_timed_row_has(command):
     command.fieldnames = ["host"]
     command.span = "1h"
@@ -313,3 +333,65 @@ def test_a_passthrough_row_keeps_a_field_no_timed_row_has(command):
     ])
 
     assert [r["only_here"] for r in rows if r["only_here"]] == ["y"]
+
+
+# ---------------------------------------------------------------------------
+# marker= must name a new field (item 248)
+# ---------------------------------------------------------------------------
+
+def _prepare_error(command):
+    with pytest.raises(SystemExit):
+        command.prepare()
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1
+    return errors[0]
+
+
+def test_prepare_refuses_a_marker_naming_a_group_by_field(command):
+    command.fieldnames = ["host"]
+    command.marker = "host"
+    error = _prepare_error(command)
+    assert "marker=host" in error
+    assert "group-by" in error
+
+
+def test_prepare_refuses_a_marker_naming_a_by_option_field(command):
+    command.by = ["host"]
+    command.marker = "host"
+    assert "marker=host" in _prepare_error(command)
+
+
+def test_prepare_refuses_a_marker_in_a_by_list_with_commas(command):
+    command.fieldnames = ["by", "host,", "sourcetype"]
+    command.marker = "sourcetype"
+    assert "marker=sourcetype" in _prepare_error(command)
+
+
+@pytest.mark.parametrize("name", ["_time", "_span", "__mv_host"])
+def test_prepare_refuses_a_reserved_marker(command, name):
+    command.fieldnames = ["host"]
+    command.marker = name
+    assert "marker=" + name in _prepare_error(command)
+
+
+def test_prepare_accepts_a_new_marker_name(command):
+    command.fieldnames = ["host"]
+    command.marker = "was_filled"
+    command.prepare()
+
+
+def test_transform_refuses_a_marker_naming_an_existing_field(command):
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.marker = "count"
+    command.prepare()
+
+    command._finished = True
+    rows = list(command.transform(iter([
+        {"_time": "0", "host": "a", "count": "1"},
+        {"_time": "7200", "host": "b", "count": "2"},
+    ])))
+
+    assert rows == []
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1 and "marker=count" in errors[0]

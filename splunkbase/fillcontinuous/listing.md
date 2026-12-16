@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.1.
+Last reviewed against app version 1.1.9.
 
 
 ===============================================================================
@@ -180,7 +180,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | --- | --- | --- |
 | `span` | inferred | Bucket width. Fixed-width units only: ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
-| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. |
+| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. Infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. Can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. Can be lowered, not raised. |
@@ -232,10 +232,14 @@ index=web
   synthetic buckets inserted only between consecutive observed times - never
   computed from a fabricated origin. Real rows are therefore never moved,
   duplicated or misaligned.
-- **Daylight saving is handled by that anchoring.** Splunk bins d and w spans
-  in the server's local timezone, so the day containing a transition is 23 or
-  25 hours, not 24. Stepping a fixed 86400 seconds from a start time would
-  drift out of alignment after it; anchoring on observed timestamps cannot.
+- **Daylight saving is handled by anchoring and counting.** Splunk bins d and w
+  spans in the timezone of the user running the search, so the day containing a
+  transition is 23 or 25 hours, not 24. Stepping a fixed 86400 seconds from a
+  start time would drift out of alignment after it. Missing buckets in such a
+  gap are counted by rounding, so a 25-hour day gets no extra row. When several
+  days are missing, or the missing day is the day of the change, the results do
+  not show when the clocks changed, so some filled rows (at most half of them)
+  may be an hour from local midnight.
 - **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
   raise a clear error, because months and years have no constant length and
   stepping them as seconds would silently misalign the buckets.
@@ -250,10 +254,13 @@ index=web
   added where a series has no row in a bucket.
 - A group-by field absent from the real rows stays absent on added rows, rather
   than being invented as an empty string.
+- A group-by field holding several values is one series made of all its values
+  in their order, so `a` then `b` and `b` then `a` are two series. Use
+  `eval host=mvsort(host)` first to treat them as one.
 - Aggregate fields are collected across all rows, so a field present on only
   some rows still gets a fill value everywhere and the columns stay consistent.
-- Every successful run reports how many rows it added, across how many buckets
-  and series.
+- Every run over rows with a numeric `_time` reports how many rows it added,
+  across how many buckets and series.
 
 ### Resource limits
 
@@ -386,6 +393,6 @@ the platform selects the highest available. Check
 **Getting more detail**
 
 Errors appear in the job inspector and in
-`$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every successful run writes an INFO
-message saying how many rows were added, across how many buckets and series - a
-quick way to confirm the command did what you expected.
+`$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every run over rows with a numeric
+`_time` writes an INFO message saying how many rows were added, across how many
+buckets and series - a quick way to confirm the command did what you expected.
