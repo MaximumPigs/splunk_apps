@@ -347,8 +347,9 @@ def read_all_logs(search):
 
 
 def test_basic_authentication_indexes_what_the_mock_returns(
-        collector, events, mock_url, mock_credentials, secret, new_stanza):
-    """basic: username in the input, the password in storage/passwords as <collector>.password."""
+        collector, events, mock_url, mock_credentials, secret, new_stanza, search):
+    """basic: username in the input, the password in storage/passwords as <collector>.password,
+    read through the bundled Splunk SDK (splunkd's access log shows its User-Agent)."""
     user, password = mock_credentials
     stanza = new_stanza()
     secret(stanza + ".password", password)
@@ -356,6 +357,15 @@ def test_basic_authentication_indexes_what_the_mock_returns(
                   authentication="basic", username=user)
     rows = events(c, 3, fields=("id",))
     assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    spl = ('search index=_internal sourcetype=splunkd_access '
+           '"/storage/passwords/restcollector%%3A%s.password%%3A" | table _raw' % stanza)
+    deadline = time.time() + 90
+    while True:
+        lines = [r["_raw"] for r in search(spl, earliest="-1h", latest="+1d")]
+        if lines or time.time() > deadline:
+            break
+        time.sleep(5)  # the access log is monitored, so a line lands a few seconds late
+    assert lines and all('"splunk-sdk-python/' in line for line in lines), lines
 
 
 @pytest.mark.parametrize("label,extra,path", [

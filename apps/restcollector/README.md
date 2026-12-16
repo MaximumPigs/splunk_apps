@@ -355,8 +355,9 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   every event's text before it is written, including their URL-encoded, JSON-escaped
   and Basic-credential forms; a secret of one to three characters is not masked.
 * **Reading a secret** is one request for that entry's exact name to splunkd's
-  management port, with the input's own session, sent directly (never through a
-  proxy) and never redirected; the answer is never logged.
+  management port, made through the bundled Splunk SDK with the input's own
+  session, sent directly (never through a proxy) and never redirected; the answer
+  is never logged.
 * **The password is sent only to `login_url`** (`https://`, certificate verified,
   never redirected with its body), and the token only to the collect URL's host: the
   authentication header is dropped when a redirect leaves the host or port.

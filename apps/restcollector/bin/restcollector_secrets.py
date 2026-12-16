@@ -16,19 +16,23 @@
 
 """Reads one secret from Splunk's storage/passwords with the input's own session.
 
-The only part of authentication that talks to splunkd. It is written on the
-standard library: the vendored SDK's HTTP layer asks for the installed
-``splunk-sdk`` package's metadata, which a vendored copy does not have, so any
-call through it fails inside splunkd's Python. An error text here is never
-passed on (a urllib or splunkd message can hold the request path): a failure
-becomes ``SecretStoreError`` with the HTTP status only.
+The only part of authentication that talks to splunkd, and it does so through
+the vendored Splunk SDK (``splunklib.client``) with the input's session key, in
+the app's namespace. The rule for this app: anything that reads or changes
+splunkd state goes through the SDK with the caller's own session; hand-written
+HTTP is used only where the SDK has no call for the job, with a comment naming
+the missing call. Outbound calls to the collected APIs are not splunkd state
+and stay on the standard library in ``restcollector_http``.
+
+An error text from the SDK is never passed on (it holds splunkd's message and
+can hold the request path): a failure becomes ``SecretStoreError`` with the
+HTTP status only.
 """
 
-import json
 import ssl
-import urllib.error
 import urllib.parse
-import urllib.request
+
+from splunklib import binding, client
 
 from restcollector_auth_core import APP, REALM, SecretStoreError, entity_name
 
@@ -37,39 +41,37 @@ from restcollector_auth_core import APP, REALM, SecretStoreError, entity_name
 # cannot be verified; any other address is verified like every other call.
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 TIMEOUT = 30
-MAX_ANSWER_BYTES = 1024 * 1024
 
 
-def _context(host):
-    context = ssl.create_default_context()
-    if host in LOOPBACK:
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-    return context
+def make_transport(host):
+    """The SDK's own request function, with the certificate policy above.
 
-
-def make_opener(host):
-    """An opener that talks to splunkd directly and only there.
-
-    ``build_opener`` would add a proxy from the environment (``https_proxy``)
-    and follow redirects with every header, so the session key could reach a
-    proxy, which on loopback is not even certificate-checked, or another
-    host. Neither is wanted: no proxy handler and no redirect handler, so a
-    3xx answer is an error like any other status.
+    ``http.client`` underneath reads no proxy from the environment and follows
+    no redirect, so the session key goes to splunkd and nowhere else.
     """
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        urllib.request.ProxyHandler({}),
-        urllib.request.UnknownHandler(),
-        urllib.request.HTTPSHandler(context=_context(host)),
-        urllib.request.HTTPDefaultErrorHandler(),
-        urllib.request.HTTPErrorProcessor(),
-    ):
-        opener.add_handler(handler)
-    return opener
+    if host in LOOPBACK:
+        return binding.handler(timeout=TIMEOUT, verify=False)
+    return binding.handler(timeout=TIMEOUT, verify=True, context=ssl.create_default_context())
 
 
-def make_reader(server_uri, session_key, opener=None):
+def _refuse_redirects(transport, statuses):
+    """Turn a 3xx into a failure: the SDK accepts any status under 400 as an
+    answer and would read the body of a redirect as the secret. A status of 400
+    or more is left to the SDK, whose 404-to-KeyError mapping is the one used.
+    Each status is appended to ``statuses`` so the reader can tell that 404
+    from the KeyError the SDK also raises for an answer it cannot read."""
+    def send(url, message, **kwargs):
+        response = transport(url, message, **kwargs)
+        status = response["status"]
+        statuses.append(status)
+        if status < 400 and not 200 <= status < 300:
+            response["body"].close()
+            raise SecretStoreError(status)
+        return response
+    return send
+
+
+def make_reader(server_uri, session_key, transport=None):
     """``read(name) -> str | None`` using the input's session key.
 
     Reads exactly one entry by name in the app's namespace, never the whole
@@ -77,27 +79,44 @@ def make_reader(server_uri, session_key, opener=None):
     ``None`` means the entry does not exist.
     """
     parts = urllib.parse.urlsplit(server_uri or "")
-    if parts.scheme != "https" or not parts.hostname or not session_key:
+    try:
+        port = parts.port
+    except ValueError:
+        raise SecretStoreError(0) from None
+    if parts.scheme != "https" or not parts.hostname or not session_key or port == 0:
         raise SecretStoreError(0)
-    base = "https://" + parts.netloc
-    if opener is None:
-        opener = make_opener(parts.hostname)
+    statuses = []
+    # Building the service sends nothing; the first request is the read.
+    service = client.Service(
+        scheme="https", host=parts.hostname, port=port or 8089, token=session_key,
+        owner="nobody", app=APP,
+        handler=_refuse_redirects(transport or make_transport(parts.hostname), statuses))
 
     def read(name):
-        path = "/servicesNS/nobody/%s/storage/passwords/%s?output_mode=json" % (
-            APP, urllib.parse.quote(entity_name(REALM, name), safe=""))
-        request = urllib.request.Request(base + path, headers={
-            "Authorization": "Splunk " + session_key, "Accept": "application/json"})
+        # Percent-encoded here and passed as already encoded, so the name stays
+        # one path segment ("/", "?", "#", ".." and a space included); the SDK
+        # would encode a space as "+".
+        key = binding.UrlEncoded(
+            urllib.parse.quote(entity_name(REALM, name), safe=""), skip_encode=True)
+        del statuses[:]
         try:
-            with opener.open(request, timeout=TIMEOUT) as response:
-                data = json.loads(response.read(MAX_ANSWER_BYTES).decode("utf-8"))
-            return data["entry"][0]["content"]["clear_password"]
-        except urllib.error.HTTPError as exc:
-            status = exc.code
-            exc.close()
-            if status == 404:
+            value = service.storage_passwords[key].clear_password
+        except KeyError:
+            # Only splunkd's 404 means the entry does not exist; the SDK raises
+            # KeyError for some unreadable 200 answers too, and those are failures.
+            if statuses == [404]:
                 return None
-            raise SecretStoreError(status)
-        except (KeyError, IndexError, TypeError, ValueError, OSError):
-            raise SecretStoreError(0)
+            raise SecretStoreError(0) from None
+        except SecretStoreError:
+            raise
+        except binding.HTTPError as exc:
+            raise SecretStoreError(exc.status) from None
+        except Exception:
+            # The SDK raises a varied set on a malformed answer (ParseError,
+            # TypeError, AttributeError, ValueError) and the connection can
+            # raise OSError or ssl errors; none may carry its text out.
+            raise SecretStoreError(0) from None
+        if not isinstance(value, str):
+            raise SecretStoreError(0)  # an entry without a password is not "missing"
+        return value
     return read
