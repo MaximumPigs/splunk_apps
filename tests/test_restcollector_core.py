@@ -214,11 +214,6 @@ def test_unusable_saved_value_is_a_first_run(previous):
     assert not core.usable_previous(previous, 1000)
 
 
-def test_substitute_replaces_only_the_two_placeholders():
-    text = "a=${earliest}&b=${latest}&c=${other}&${earliest}"
-    assert core.substitute(text, 5, 9) == "a=5&b=9&c=${other}&5"
-
-
 # ---------------------------------------------------------------- request
 
 def build(method="get", **raw):
@@ -317,9 +312,15 @@ def test_a_substituted_url_is_checked_again():
         core.build_request(s, 1, 2)
 
 
-def test_no_placeholder_is_evaluated():
-    r = build("post_with_body", collect_body="${earliest.__class__} {0.__class__} %(x)s")
-    assert r.body == b"${earliest.__class__} {0.__class__} %(x)s"
+def test_nothing_outside_a_placeholder_is_evaluated():
+    r = build("post_with_body", collect_body="{0.__class__} %(x)s {earliest} $5 $x")
+    assert r.body == b"{0.__class__} %(x)s {earliest} $5 $x"
+
+
+def test_a_dunder_name_in_a_placeholder_is_refused_at_save():
+    error = refused(collect_method="post_with_body", collect_body="${earliest.__class__}")
+    assert (error.setting, str(error)) == (
+        "collect_body", "collect_body: position 12: a name must not start with __")
 
 
 # ----------------------------------------------------------------- records
@@ -497,7 +498,220 @@ def test_a_host_that_cannot_be_sent_is_refused_at_save(url):
     assert error.setting == "collect_url" and "host" in str(error)
 
 
+@pytest.mark.parametrize("url", ["https://a\x24\x24{b}/x", "https://a{b}.example.test/", "https://a$b/",
+                                 "https://a%41.example.test/", "https://a!b/", "https://[::1x]/"])
+def test_a_host_with_characters_no_host_name_has_is_refused_at_save(url):
+    # urlsplit takes anything before / ? or # as the host, so these passed and
+    # only failed at run time as a name that does not resolve. (Python 3.11+
+    # refuses a bad [IPv6] itself, as "not a valid URL"; 3.9 does not.)
+    error = refused(collect_url=url)
+    assert error.setting == "collect_url", url
+    assert "host" in str(error) or "not a valid URL" in str(error), url
+
+
+@pytest.mark.parametrize("url", ["https://api.example.test/", "https://API.Example.test:8443/x",
+                                 "https://my_host.example.test/", "https://10.0.0.1/", "https://[::1]/",
+                                 "https://[2001:db8::1]:8443/x"])
+def test_ordinary_host_names_and_addresses_are_accepted(url):
+    assert settings(collect_url=url).collect_url == url
+
+
 def test_a_non_ascii_digit_in_data_field_is_not_an_index():
     with pytest.raises(core.ResponseError) as info:
         records([1, 2, 3], "²")
     assert "data_field" in str(info.value)
+
+
+# ------------------------------------------------- templates in settings
+
+def test_an_unknown_placeholder_is_refused_naming_the_setting_and_position():
+    error = refused(collect_url=URL + "?a=${nope}")
+    assert error.setting == "collect_url"
+    assert str(error) == ("collect_url: position %d: unknown placeholder; " % (len(URL) + 6) +
+                          "the placeholders are earliest and latest")
+    assert "nope" not in str(error)
+
+
+def test_a_bad_template_names_the_entry_and_the_part():
+    error = refused(collect_params=pairs(("a", "1"), ("b", "${earliest|nope}")))
+    assert error.setting == "collect_params"
+    assert str(error).startswith("collect_params: entry 2: the value: position 12: unknown filter;")
+    error = refused(collect_params=pairs(("${nope}", "1")))
+    assert str(error).startswith("collect_params: entry 1: the name: position 3: unknown placeholder")
+    error = refused(collect_headers=pairs(("X-A", "${earliest|}")))
+    assert str(error).startswith("collect_headers: entry 1: the value: position 12:")
+
+
+@pytest.mark.parametrize("root,needs", [
+    ("token", "authentication"), ("id", "a discover step"),
+    ("state.cursor", "saved state"), ("secret:key", "secrets from storage/passwords"),
+])
+@pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
+def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
+    text = "${%s}" % root
+    raw = {
+        "url": {"collect_url": URL + "?a=" + text},
+        "param_name": {"collect_params": pairs((text, "1"))},
+        "param_value": {"collect_params": pairs(("a", text))},
+        "header": {"collect_headers": pairs(("X-A", text))},
+        "body": {"collect_method": "post_with_body", "collect_body": text},
+    }[where]
+    error = refused(**raw)
+    assert needs in str(error) and "this version has none yet" in str(error)
+    assert "position" in str(error)
+
+
+def test_messages_never_repeat_the_template_text():
+    marker = "marker-9f3a"
+    for raw in ({"collect_url": URL + "?a=${%s}" % marker},
+                {"collect_params": pairs(("a", "${earliest|%s}" % marker))},
+                {"collect_headers": pairs(("X-A", "${%s.__x}" % marker))},
+                {"collect_method": "post_with_body", "collect_body": "${earliest|strftime('%%Q-%s')}" % marker}):
+        assert marker not in str(refused(**raw))
+
+
+def test_the_url_scheme_and_host_cannot_come_from_a_placeholder():
+    for url in ("${latest}://api.example.test/", "https://${latest}/x", "https://${latest}.example.test/",
+                "http${latest}://api.example.test/"):
+        assert refused(collect_url=url).setting == "collect_url"
+    assert settings(collect_url="https://api.example.test/${latest|urlencode}").collect_url
+
+
+def test_no_part_of_the_url_host_or_port_can_come_from_a_placeholder():
+    # Once ${id} or ${state.x} exist their values come from an API response:
+    # https://a${id} would let that response choose the host.
+    for url in ("https://a${latest}/x", "https://api.example.test${latest}/x",
+                "https://api.example.test${latest}", "https://api.example.test:${latest}/x",
+                "https://api.example.test:44${latest}/x", "https://${'a'}.example.test/x"):
+        error = refused(collect_url=url)
+        assert error.setting == "collect_url", url
+        assert "before the first placeholder" in str(error), url
+    for url in ("https://api.example.test/${latest}", "https://api.example.test?a=${latest}",
+                "https://api.example.test:8443/v1/${latest}", "HTTPS://API.example.test/${latest}"):
+        assert settings(collect_url=url).collect_url == url
+
+
+def test_a_url_whose_host_changes_when_rendered_is_not_sent():
+    # build_request re-checks the host itself, so Settings made in code
+    # (not through parse_settings) cannot send a request elsewhere either.
+    s = settings()._replace(collect_url="https://a${latest}/x")
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(s, 1, 2)
+    assert info.value.setting == "collect_url" and "host name or port changed" in str(info.value)
+    s = settings()._replace(collect_url="https://api.example.test/${latest}")
+    assert core.build_request(s, 1, 2).url == "https://api.example.test/2"
+
+
+def test_a_url_template_is_checked_with_its_placeholders_filled():
+    assert refused(collect_url="https://api.example.test/a b/${latest}").setting == "collect_url"
+    assert refused(collect_url="https://api.example.test/${latest}#x").setting == "collect_url"
+    assert refused(collect_url="https://api.example.test/${if latest > 1 then 'x'}" + "a" * 8200
+                   ).setting == "collect_url"
+
+
+def test_formatted_times_in_params_headers_url_and_body():
+    s = settings(
+        collect_url=URL + "?q=${'a b&c'|urlencode}",
+        collect_method="post_with_body",
+        collect_body='{"from": "${earliest|iso8601}", "to": ${latest|epoch_ms}}',
+        collect_params=pairs(("day", '${earliest|strftime("%Y-%m-%d")}'), ("s", "${latest|epoch}")),
+        collect_headers=pairs(("X-Auth", "${'user:pw'|base64}"), ("X-Since", "${earliest|iso8601}")))
+    r = core.build_request(s, 1765792800, 1765793100)
+    assert r.url == URL + "?q=a%20b%26c&day=2025-12-15&s=1765793100"
+    assert r.body == b'{"from": "2025-12-15T10:00:00Z", "to": 1765793100000}'
+    assert header(r, "x-auth") == "dXNlcjpwdw=="
+    assert header(r, "x-since") == "2025-12-15T10:00:00Z"
+
+
+def test_a_placeholder_that_renders_empty_drops_its_parameter_or_header():
+    s = settings(
+        collect_params=pairs(("keep", "${earliest}"), ("gone", "${if earliest < 0 then 'x'}"),
+                             ("flag", ""), ("${if earliest < 0 then 'n'}", "v"),
+                             ("fallback", "${if earliest < 0 then 'x' else ''|default('d')}")),
+        collect_headers=pairs(("X-Gone", "${if earliest < 0 then 'x'}"), ("X-Flag", ""),
+                              ("X-Keep", "${latest}")))
+    r = core.build_request(s, 100, 160)
+    assert r.url == URL + "?keep=100&flag=&fallback=d"
+    assert header(r, "x-gone") is None
+    assert header(r, "x-flag") == ""
+    assert header(r, "x-keep") == "160"
+
+
+def test_conditional_parameters_are_mutually_exclusive():
+    s = settings(collect_params=pairs(
+        ("since", "${if earliest > 50 then earliest|iso8601}"),
+        ("window", "${if earliest <= 50 then latest}")))
+    assert core.build_request(s, 100, 160).url.endswith("?since=1970-01-01T00%3A01%3A40Z")
+    assert core.build_request(s, 10, 160).url.endswith("?window=160")
+
+
+def test_a_literal_placeholder_is_written_with_a_doubled_dollar():
+    s = settings(collect_params=pairs(("a", "$${earliest}"), ("b", "price=$5"), ("c", "$$x")),
+                 collect_url="https://api.example.test/a$b")
+    r = core.build_request(s, 1, 2)
+    assert r.url == "https://api.example.test/a$b?a=%24%7Bearliest%7D&b=price%3D%245&c=%24%24x"
+
+
+def test_a_url_parameter_with_the_same_name_still_wins():
+    s = settings(collect_url=URL + "?t=1", collect_params=pairs(("t", "${latest}"), ("u", "${latest}")))
+    assert core.build_request(s, 1, 2).url == URL + "?t=1&u=2"
+
+
+def test_a_time_filter_on_something_that_is_not_a_time_fails_the_run():
+    s = settings(collect_params=pairs(("a", "${'abc'|iso8601}")))
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(s, 1, 2)
+    assert str(info.value) == ("collect_params: entry 1: the value: position 9: "
+                               "iso8601 needs a time in epoch seconds")
+    assert "abc" not in str(info.value)
+    assert core.describe_error(info.value) == str(info.value)
+
+
+def test_a_rendered_header_value_with_a_line_break_is_refused(monkeypatch):
+    s = settings(collect_headers=pairs(("X-A", "${earliest}")))
+    # Nothing available now can hold one; a later root (an id or a saved
+    # value from a response) can, so the check is exercised by forcing it.
+    import restcollector_template_core as t
+    monkeypatch.setattr(t._Value, "render", lambda self, ctx: "a\r\nX-Evil: 1")
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(s, 1, 2)
+    assert str(info.value) == ("collect_headers: entry 1: the value after replacement holds a "
+                               "character a header cannot carry")
+    assert "Evil" not in str(info.value)
+
+
+def test_rendered_lengths_are_limited(monkeypatch):
+    import restcollector_template_core as t
+    big = "x" * 70000
+    monkeypatch.setattr(t._Value, "render", lambda self, ctx: big)
+    for raw in ({"collect_headers": pairs(("X-A", "${earliest}"))},
+                {"collect_params": pairs(("a", "${earliest}"))},
+                {"collect_method": "post_with_body", "collect_body": "${earliest}"}):
+        s = settings(**raw)
+        with pytest.raises(core.SettingError):
+            core.build_request(s, 1, 2)
+
+
+def test_a_hostile_body_of_dollars_and_braces_is_handled_quickly():
+    import time
+    for text in ("$" * 60000, "${" * 30000, "$${" * 20000, "{$" * 30000):
+        began = time.perf_counter()
+        try:
+            settings(collect_method="post_with_body", collect_body=text)
+        except core.SettingError:
+            pass
+        assert time.perf_counter() - began < 1
+
+
+@pytest.mark.parametrize("raw", [
+    {"collect_url": URL + "?a=${earliest.ms}"},
+    {"collect_params": pairs(("a", "${latest.0|epoch_ms}"))},
+    {"collect_params": pairs(("${earliest.x}", "1"))},
+    {"collect_headers": pairs(("X-A", "${if earliest.x == 1 then 'y'}"))},
+    {"collect_method": "post_with_body", "collect_body": "${earliest.value}"},
+])
+def test_a_field_after_earliest_or_latest_is_refused_not_sent_empty(raw):
+    error = refused(**raw)
+    assert "position" in str(error)
+    assert str(error).endswith("earliest and latest are numbers and have no fields; "
+                               "remove the part after the dot")
