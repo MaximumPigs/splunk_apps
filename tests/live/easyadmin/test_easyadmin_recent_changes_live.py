@@ -222,6 +222,30 @@ def test_splunk_reads_a_refused_clone_as_a_clone_and_a_refused_copy_as_a_copy(sp
     assert [(r["line"], r["action"]) for r in rows] == expected
 
 
+def test_a_copy_and_a_clone_that_were_made_are_each_one_applied_row(splunk, search, macros, me):
+    """The line is written once the permissions are set, so a made copy reads as one Applied row.
+
+    A refused copy (splunkd refusing the permissions) cannot be produced on demand; the unit tests
+    prove it logs no line. This pins the other half: what is made still logs, once, Applied."""
+    name = macros()
+    clone = name + "_clone1"
+    obj = next(o for o in splunk.request("GET", APPS_ENDPOINT)["objects"] if o["type"] == "macro" and o["name"] == name)
+    ref = {"type": obj["type"], "ns": obj["ns"], "app": obj["app"], "name": obj["name"]}
+    try:
+        assert splunk.request("POST", APPS_ENDPOINT, json_body={"changes": [dict(ref, copy_to="launcher")]})["applied"] == 1
+        assert splunk.request("POST", APPS_ENDPOINT, json_body={"changes": [dict(ref, clone_as=clone)]})["applied"] == 1
+        copied = change(search, object=name, action="copy")
+        cloned = change(search, object=name, action="clone")
+    finally:
+        for app in ("search", "launcher"):
+            try:
+                splunk.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(clone)))
+            except SplunkError:
+                pass
+    assert [(r["user"], r["result"]) for r in copied] == [(me, "Applied")]
+    assert [(r["user"], r["result"]) for r in cloned] == [(me, "Applied")]
+
+
 # ------------------------------------------------------------ the page's search
 
 def test_the_pages_search_gives_the_columns_and_leaves_out_precedence_reads(splunk, search, role, me):

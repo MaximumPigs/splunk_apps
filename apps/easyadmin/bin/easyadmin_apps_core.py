@@ -1297,8 +1297,6 @@ def _make_copy(gateway, change, entry, user, target, new_name, action, past, nou
             gateway.create_object(collection, args)
     except EasyAdminError as error:
         return "error", '%s "%s" could not be %s: %s' % (label, name, past, error)
-    logger.info("user=%s action=%s type=%s app=%s to=%s owner_ns=%s name=%s as=%s",
-                user, action, type_id, change["app"], target, ns, json.dumps(name), json.dumps(new_name))
     # The new object gets the source's sharing, owner and roles. A private one
     # already has its owner's namespace, and splunkd keeps it private.
     acl = entry.get("acl") or {}
@@ -1327,6 +1325,10 @@ def _make_copy(gateway, change, entry, user, target, new_name, action, past, nou
                     name, past, target, error, undone)
             return "error", '"%s" was not %s as "%s" in "%s": its permissions could not be set (%s), so %s.' % (
                 name, past, new_name, target, error, undone)
+    # Logged last, so a copy that is refused and removed leaves only its warning:
+    # Recent changes reads this line as an applied change.
+    logger.info("user=%s action=%s type=%s app=%s to=%s owner_ns=%s name=%s as=%s",
+                user, action, type_id, change["app"], target, ns, json.dumps(name), json.dumps(new_name))
     return "applied", None
 
 

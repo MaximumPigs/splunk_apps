@@ -1571,6 +1571,11 @@ instead of showing only an empty table.
 What it leaves out: a read of the **Configuration precedence** tab, which changes
 nothing, and the log's diagnostic lines.
 
+A copy or a clone is logged once its permissions are set, so one that Splunk refuses
+the permissions of (and that is removed again) appears only as **Not applied**, not
+also as **Applied**. Before version 1.42.0 the **Applied** line was written first;
+rows logged then stay as they were.
+
 **Who sees it.** The page uses the same access as the rest of the app (`admin` and
 `sc_admin`). A user who can open it but whose roles cannot search `_internal`
 sees an explanation of what is missing and who can grant it (an administrator adds
