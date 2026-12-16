@@ -10,6 +10,7 @@ import pytest
 
 import restcollector as rc
 import restcollector_core as core
+import restcollector_discovercore as discovercore
 import restcollector_paginationcore as pagination
 
 STANZA = "restcollector://my_collector"
@@ -356,6 +357,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
                 "token_attribute", "auth_header", "authorize_expression",
                 "auth_request_headers"}
     expected |= set(pagination.SETTING_NAMES)
+    expected |= set(discovercore.SETTING_NAMES)
     assert set(args) == expected
     for name, node in args.items():
         assert node.find("description").text
@@ -912,3 +914,396 @@ def test_an_event_that_echoes_the_credentials_is_masked(env):
 def test_values_do_not_carry_over_to_the_next_run(env):
     run(env, Transport(Reply()), BASIC, secrets={OWN: PASSWORD})
     assert not rc.redactor.active
+
+
+# --------------------------------------------------------------- discover
+
+ITEMS_URL = "https://%s/items" % HOST
+RECORDS = "https://%s/records/${id|urlencode}" % HOST
+
+
+def discovered(env, transport, params=None, **kwargs):
+    base = {"collect_url": RECORDS, "discover_type": "http_request", "discover_url": ITEMS_URL}
+    base.update(params or {})
+    writer = kwargs.pop("writer", None) or FakeWriter()
+    secrets = kwargs.pop("secrets", None)
+    ok = rc.collect(STANZA, base, env["checkpoints"], writer, opener=transport, now=NOW,
+                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None)
+    return ok, writer
+
+
+def reply_json(value):
+    return Reply(json.dumps(value).encode())
+
+
+def urls(transport):
+    return [r[0].full_url for r in transport.requests]
+
+
+def error_lines(env):
+    return [line for line in log_text(env).splitlines() if " ERROR " in line]
+
+
+def test_discover_by_http_request_runs_one_collect_per_item_in_order(env):
+    transport = Transport(reply_json(["a b", "c"]), reply_json([{"n": 1}, {"n": 2}]), reply_json([{"n": 3}]))
+    ok, writer = discovered(env, transport)
+    assert ok
+    assert urls(transport) == [ITEMS_URL, "https://%s/records/a%%20b" % HOST, "https://%s/records/c" % HOST]
+    assert [e.data for e in writer.events] == ['{"n":1}', '{"n":2}', '{"n":3}']
+    assert {e.time for e in writer.events} == {str(NOW)}
+    assert "GET 3 records from 2 discovered items in" in log_text(env)
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+
+
+def test_the_item_fields_reach_the_url_parameters_headers_and_body(env):
+    items = [{"id": "x", "region": "eu", "n": 5}]
+    transport = Transport(reply_json({"data": items}), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {
+        "discover_data_field": "data", "collect_method": "post_with_body",
+        "collect_url": "https://%s/${region}/${id}" % HOST,
+        "collect_params": '[{"name":"n","value":"${n}"}]',
+        "collect_headers": '[{"name":"X-Region","value":"${region}"}]',
+        "collect_body": '{"id":"${id}"}'})
+    assert ok
+    method, url, headers, body = sent(transport, 1)
+    assert (method, url) == ("POST", "https://%s/eu/x?n=5" % HOST)
+    assert headers["x-region"] == "eu" and body == '{"id":"x"}'
+
+
+def test_scalar_items_are_the_id_and_an_item_field_picks_one_value(env):
+    transport = Transport(reply_json([{"log": "/a.log"}, {"log": "/b.log"}]), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_item_field": "log",
+                                        "collect_url": "https://%s/f?p=${id|urlencode}" % HOST})
+    assert ok and urls(transport)[1:] == ["https://%s/f?p=%%2Fa.log" % HOST, "https://%s/f?p=%%2Fb.log" % HOST]
+
+
+def test_item_list_and_json_response_need_no_discover_request(env):
+    transport = Transport(Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_type": "item_list", "discover_items": '["a","b"]'})
+    assert ok and urls(transport) == ["https://%s/records/a" % HOST, "https://%s/records/b" % HOST]
+    transport = Transport(Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_type": "json_response",
+                                        "discover_result": '{"r":[{"id":"z"}]}', "discover_data_field": "r"})
+    assert ok and urls(transport) == ["https://%s/records/z" % HOST]
+
+
+def test_the_discover_request_has_its_own_settings_and_the_collect_ones_do_not_leak(env):
+    transport = Transport(reply_json(["a"]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {
+        "discover_method": "post_with_body", "discover_body": '{"since":${earliest}}',
+        "discover_headers": '[{"name":"X-D","value":"d"}]',
+        "collect_headers": '[{"name":"X-C","value":"c"}]'})
+    assert ok
+    method, url, headers, body = sent(transport, 0)
+    assert method == "POST" and body == '{"since":%d}' % (NOW - 300)
+    assert headers["x-d"] == "d" and "x-c" not in headers
+    assert sent(transport, 1)[2]["x-c"] == "c" and "x-d" not in sent(transport, 1)[2]
+
+
+def test_discover_pages_are_followed_and_collect_paginates_per_item(env):
+    transport = Transport(
+        page_reply(["a"], "https://%s/items?cursor=1" % HOST),
+        page_reply(["b"], None),
+        page_reply([{"n": 1}], "/records/a?cursor=1"), page_reply([{"n": 2}], None),
+        page_reply([{"n": 3}], None))
+    ok, writer = discovered(env, transport, {
+        "discover_data_field": "items", "discover_pagination_type": "response_body",
+        "discover_response_attribute": "next_url", "data_field": "items",
+        "pagination_type": "response_body", "response_attribute": "next_url",
+        "collect_url": "https://%s/records/${id}" % HOST})
+    assert ok
+    assert urls(transport) == [ITEMS_URL, "https://%s/items?cursor=1" % HOST, "https://%s/records/a" % HOST,
+                               "https://%s/records/a?cursor=1" % HOST, "https://%s/records/b" % HOST]
+    assert [e.data for e in writer.events] == ["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"]
+    assert "3 records from 2 discovered items, 3 pages in" in log_text(env)
+
+
+def test_discover_paging_is_off_unless_its_own_type_is_set(env):
+    transport = Transport(page_reply(["a"], "https://%s/items?cursor=1" % HOST), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_data_field": "items", "pagination_type": "response_body",
+                                        "response_attribute": "next_url"})
+    assert ok and len(transport.requests) == 2
+
+
+def test_collect_pagination_applies_to_each_item_with_its_own_page_limit(env):
+    transport = Transport(reply_json(["a", "b"]), page_reply([1], "/r?c=1"), page_reply([2], "/r?c=2"),
+                          page_reply([3], "/r?c=3"), page_reply([4], "/r?c=4"))
+    ok, writer = discovered(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url",
+        "page_limit": "2"})
+    assert ok and [e.data for e in writer.events] == ["1", "2", "3", "4"]
+    assert "page_limit" in log_text(env)
+
+
+def test_one_failed_item_does_not_stop_the_others_and_the_range_does_not_move(env):
+    transport = Transport(reply_json(["ok-1", "500", "ok-3"]), reply_json([{"n": 1}]),
+                          Reply(b"x", status=500), reply_json([{"n": 3}]))
+    ok, writer = discovered(env, transport)
+    assert not ok
+    assert [e.data for e in writer.events] == ['{"n":1}', '{"n":3}']
+    assert len(transport.requests) == 4
+    errors = error_lines(env)
+    assert len(errors) == 2
+    assert "collector my_collector: item 2 of 3 (id 500): failed: the server answered HTTP 500" in errors[0]
+    assert ("collector my_collector: 2 of 3 discovered items collected, 1 failed; 2 records; the time "
+            "range was not moved, so the next run covers it again for every item") in errors[1]
+    assert not os.path.exists(state_file(env))
+
+
+def test_a_failed_item_on_a_later_page_names_the_page(env):
+    transport = Transport(reply_json(["a"]), page_reply([1], "/r?c=1"), Reply(b"x", status=500))
+    ok, _ = discovered(env, transport, {"data_field": "items", "pagination_type": "response_body",
+                                        "response_attribute": "next_url"})
+    assert not ok and "item 1 of 1 (id a): failed on page 2: the server answered HTTP 500" in log_text(env)
+
+
+def test_the_item_label_is_printable_and_short_and_a_token_in_it_is_masked(env):
+    long_id = "line\nbreak-" + TOKEN + "-" + "x" * 100
+    transport = Transport(login_json(), reply_json([long_id]), Reply(b"x", status=500))
+    ok, _ = discovered(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok
+    first = error_lines(env)[0]
+    assert "line?break-" in first and TOKEN not in first and "********" in first
+    assert len(first.split("(id ", 1)[1].split(")", 1)[0]) <= 64
+
+
+def test_at_most_fifty_failed_items_are_listed(env):
+    count = 60
+    transport = Transport(reply_json(["i%d" % n for n in range(count)]),
+                          *[Reply(b"x", status=500) for _ in range(count)])
+    ok, _ = discovered(env, transport)
+    errors = error_lines(env)
+    assert not ok and len(errors) == 51
+    assert "60 failed" in errors[-1] and "first 50" in errors[-1]
+
+
+def test_a_discover_failure_fails_the_run_before_any_collect_request(env):
+    for answer, words in [(Reply(b"x", status=500), "discover failed: the server answered HTTP 500"),
+                          (Reply(b"<html>", content_type="application/json"), "discover failed: the response is not valid JSON"),
+                          (reply_json({"other": []}), "discover failed: discover_data_field was not found")]:
+        transport = Transport(answer)
+        ok, writer = discovered(env, transport, {"discover_data_field": "items"})
+        assert not ok and len(transport.requests) == 1 and writer.events == []
+        assert words in log_text(env)
+        assert not os.path.exists(state_file(env))
+
+
+def test_a_discover_failure_on_a_later_page_names_the_page(env):
+    transport = Transport(page_reply(["a"], "/items?cursor=1"), Reply(b"x", status=500))
+    ok, _ = discovered(env, transport, {"discover_data_field": "items", "discover_pagination_type": "response_body",
+                                        "discover_response_attribute": "next_url"})
+    assert not ok and "discover failed on page 2: the server answered HTTP 500" in log_text(env)
+
+
+def test_discover_next_page_off_host_is_refused_naming_discover_url(env):
+    transport = Transport(page_reply(["a"], "https://other.example.test/items?c=1"))
+    ok, _ = discovered(env, transport, {"discover_data_field": "items", "discover_pagination_type": "response_body",
+                                        "discover_response_attribute": "next_url"})
+    assert not ok and "discover_url" in log_text(env) and "other.example.test" not in log_text(env)
+
+
+def test_discover_over_the_cap_fails_with_the_count_and_collects_nothing(env):
+    transport = Transport(reply_json(["i%d" % n for n in range(1001)]))
+    ok, writer = discovered(env, transport)
+    assert not ok and len(transport.requests) == 1 and writer.events == []
+    assert "discover failed: found 1001 items, more than the 1000 a run can collect" in log_text(env)
+
+
+def test_discover_stops_asking_for_pages_once_the_cap_is_passed(env):
+    transport = Transport(page_reply(["i%d" % n for n in range(1001)], "/items?cursor=1"))
+    ok, _ = discovered(env, transport, {"discover_data_field": "items", "discover_pagination_type": "response_body",
+                                        "discover_response_attribute": "next_url"})
+    assert not ok and len(transport.requests) == 1 and "found at least 1001 items" in log_text(env)
+
+
+def test_exactly_the_cap_is_collected(env):
+    transport = Transport(reply_json(["i%d" % n for n in range(1000)]), *[Reply(b"[]")] * 1000)
+    ok, _ = discovered(env, transport)
+    assert ok and len(transport.requests) == 1001
+
+
+def test_zero_items_is_a_success_that_moves_the_range(env):
+    transport = Transport(reply_json([]))
+    ok, writer = discovered(env, transport)
+    assert ok and writer.events == [] and len(transport.requests) == 1
+    assert "collector my_collector: discover found no items; nothing to collect" in log_text(env)
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+
+
+def test_records_without_an_item_are_skipped_with_one_warning(env):
+    transport = Transport(reply_json([{"f": "a"}, {"f": None}, {"g": 1}, {"f": ""}, {"f": "a"}, {"f": "b"}]),
+                          Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_item_field": "f"})
+    warnings = [line for line in log_text(env).splitlines() if " WARNING " in line]
+    assert ok and len(transport.requests) == 3
+    assert len(warnings) == 1 and "3 discovered records had no usable item and were skipped" in warnings[0]
+
+
+def test_an_item_missing_a_field_the_template_uses_fails_only_that_item(env):
+    transport = Transport(reply_json([{"id": "a", "region": "eu"}, {"id": "b"}, {"id": "c", "region": "us"}]),
+                          Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"collect_url": "https://%s/${region}/${id}" % HOST})
+    assert not ok and len(transport.requests) == 3
+    assert "item 2 of 3 (id b): failed: collect_url: uses ${region}, which this discovered item does not have" \
+        in log_text(env)
+
+
+def test_a_null_item_field_renders_empty(env):
+    transport = Transport(reply_json([{"id": "a", "region": None}]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"collect_url": "https://%s/r/${id}?x=${region}" % HOST})
+    assert ok and urls(transport)[1] == "https://%s/r/a?x=" % HOST
+
+
+def test_item_fields_are_added_to_object_records_and_the_records_own_value_wins(env):
+    transport = Transport(reply_json([{"id": "item-1", "LogFile": "/l", "region": "eu"}]),
+                          reply_json([{"id": 7, "n": 1}, [1, 2], "text", 5]))
+    ok, writer = discovered(env, transport, {"remove_discover_fields": "Log*"})
+    assert ok
+    assert [json.loads(e.data) for e in writer.events] == [
+        {"id": 7, "n": 1, "region": "eu"}, [1, 2], "text", 5]
+
+
+def test_scalar_items_add_nothing_to_events(env):
+    transport = Transport(reply_json(["a"]), reply_json([{"n": 1}]))
+    ok, writer = discovered(env, transport)
+    assert ok and writer.events[0].data == '{"n":1}'
+
+
+def test_identical_items_are_collected_once(env):
+    transport = Transport(reply_json(["a", "a", "b"]), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport)
+    assert ok and len(transport.requests) == 3 and "from 2 discovered items" in log_text(env)
+
+
+def test_strict_formats_fail_discover_on_a_mismatch_and_parse_the_right_body(env):
+    xml = b"<items><item><id>a</id></item><item><id>b</id></item></items>"
+    transport = Transport(Reply(xml, content_type="text/plain"), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_response_format": "xml", "discover_data_field": "item",
+                                        "collect_url": "https://%s/r/${id}" % HOST})
+    assert ok and urls(transport)[1:] == ["https://%s/r/a" % HOST, "https://%s/r/b" % HOST]
+    transport = Transport(Reply(b"[1]", content_type="application/xml"))
+    ok, _ = discovered(env, transport, {"discover_response_format": "xml"})
+    assert not ok and "discover failed: the response is not well-formed XML" in log_text(env)
+    transport = Transport(Reply(b'{"a":1}\nbad\n'), )
+    ok, _ = discovered(env, transport, {"discover_response_format": "ndjson"})
+    assert not ok and "discover failed: line 2 of the response is not valid JSON" in log_text(env)
+
+
+def test_text_format_gives_one_item_per_line(env):
+    transport = Transport(Reply(b"a\n\nb\n", content_type="text/plain"), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"discover_response_format": "text"})
+    assert ok and len(transport.requests) == 3
+
+
+def test_authentication_signs_in_once_for_discover_and_every_item(env):
+    transport = Transport(login_json(), reply_json(["a", "b"]), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert ok
+    assert [r[0].get_method() for r in transport.requests] == ["POST", "GET", "GET", "GET"]
+    assert all(sent(transport, n)[2]["authorization"] == "Bearer " + TOKEN for n in (1, 2, 3))
+
+
+def test_a_401_on_discover_signs_in_again_and_retries(env):
+    transport = Transport(login_json("old-token-1"), Reply(status=401), login_json("new-token-2"),
+                          reply_json(["a"]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert ok and sent(transport, 3)[2]["authorization"] == "Bearer new-token-2"
+
+
+def test_the_token_is_available_in_discover_templates_and_the_request_stays_on_its_host(env):
+    transport = Transport(login_json(), reply_json(["a"]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, dict(LOGGED, discover_params='[{"name":"t","value":"${token}"}]'),
+                       secrets={OWN: PASSWORD})
+    assert ok and sent(transport, 1)[1].endswith("?t=" + TOKEN)
+
+
+def test_an_item_cannot_move_the_request_to_another_host(env):
+    transport = Transport(reply_json(["../../x", "@evil.example.test"]), Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {"collect_url": "https://%s/records/${id}" % HOST})
+    for url in urls(transport)[1:]:
+        assert url.startswith("https://%s/" % HOST)
+
+
+def test_an_item_field_named_like_a_built_in_never_replaces_it(env):
+    transport = Transport(reply_json([{"id": "a", "earliest": "BAD", "latest": "BAD"}]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {
+        "collect_url": "https://%s/r/${id}?e=${earliest}&l=${latest}" % HOST})
+    assert ok and urls(transport)[1].endswith("/r/a?e=%d&l=%d" % (NOW - 300, NOW))
+
+
+def test_no_log_line_holds_a_url_parameter_header_body_or_item_value_but_the_label(env):
+    params = {"discover_params": '[{"name":"key","value":"param-secret-555"}]',
+              "discover_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]',
+              "collect_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]'}
+    for first in (Reply(b"x", status=500), TimeoutError(HOST), reply_json([{"id": "a", "secretfield": "field-secret-1"}])):
+        answers = [first]
+        if not isinstance(first, (BaseException,)) and first.status == 200:
+            answers += [Reply(b"x", status=500)]
+        discovered(env, Transport(*answers), params)
+    text = log_text(env)
+    for forbidden in (HOST, "private", "param-secret-555", "sk-live-777", "field-secret-1", "/items"):
+        assert forbidden not in text
+
+
+def test_a_write_failure_stops_the_run_instead_of_failing_every_item(env):
+    class Broken(FakeWriter):
+        def write_event(self, event):
+            raise BrokenPipeError("gone")
+
+    transport = Transport(reply_json(["a", "b", "c"]), Reply(b"[1]"))
+    ok, _ = discovered(env, transport, writer=Broken())
+    assert not ok and len(transport.requests) == 2 and len(error_lines(env)) == 1
+    assert not os.path.exists(state_file(env))
+
+
+def test_a_record_that_cannot_be_serialised_fails_only_its_item(env, monkeypatch):
+    # Only the output is fatal; a problem with one item's data is that item's.
+    real = rc.redactor.redact
+
+    def redact(text):
+        if "poison" in text:
+            raise ValueError("cannot serialise")
+        return real(text)
+
+    monkeypatch.setattr(rc.redactor, "redact", redact)
+    transport = Transport(reply_json(["a", "b", "c"]), Reply(b'[{"n":1}]'),
+                          Reply(b'[{"n":"poison"}]'), Reply(b'[{"n":3}]'))
+    ok, writer = discovered(env, transport)
+    assert not ok and len(transport.requests) == 4 and len(writer.events) == 2
+    errors = error_lines(env)
+    assert len(errors) == 2 and "item 2 of 3 (id b)" in errors[0]
+    assert "2 of 3 discovered items collected, 1 failed" in errors[1]
+
+
+def test_a_rejected_sign_in_stops_the_run_instead_of_failing_every_item(env):
+    transport = Transport(login_json(), reply_json(["a", "b"]), Reply(status=401), login_json(), Reply(status=401))
+    ok, _ = discovered(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and len(error_lines(env)) == 1 and "401" in error_lines(env)[0]
+
+
+def test_none_runs_exactly_as_before(env):
+    transport = Transport(Reply(b'[{"a":1}]'))
+    ok, writer = run(env, transport, {"discover_type": "none", "discover_url": "http://ignored.example.test/"})
+    assert ok and len(transport.requests) == 1 and "1 records in" in log_text(env)
+    assert "discovered" not in log_text(env)
+
+
+@pytest.mark.parametrize("parameters,setting", [
+    ({"discover_type": "http_request"}, "discover_url"),
+    ({"discover_type": "http_request", "discover_url": "http://x.example.test/"}, "discover_url"),
+    ({"discover_type": "item_list", "discover_items": "[oops"}, "discover_items"),
+    ({"discover_type": "json_response", "discover_result": '[{"a":"x"}]', "discover_item_field": "a..b"},
+     "discover_item_field"),
+    ({"discover_type": "sideways"}, "discover_type"),
+    ({"collect_url": "https://a.example.test/${id}"}, "collect_url"),
+    ({"discover_type": "http_request", "discover_url": "https://a.example.test/",
+      "discover_pagination_type": "offset_limit", "discover_record_limit": "0"}, "discover_record_limit"),
+])
+def test_validate_input_refuses_bad_discover_settings_naming_them(env, monkeypatch, tmp_path, parameters, setting):
+    home = tmp_path / "home"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    parameters = dict({"collect_url": "https://a.example.test/${id}"}, **parameters)
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(Definition(**parameters))
+    assert str(info.value).startswith(setting + ":")

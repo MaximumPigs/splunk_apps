@@ -10,7 +10,8 @@ collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
 create one).
 
 This release has basic authentication and a sign-in step (see
-"Authentication"), no OAuth or request signing yet, and no retries. See "Out of
+"Authentication"), a discover step that collects once per item of a list the app
+works out first (see "Discover"), no OAuth or request signing yet, and no retries. See "Out of
 scope" for what the app will not do at all.
 
 ## Settings
@@ -56,6 +57,16 @@ of seconds from 1 to 300` points at the field to correct.
 | `total_page_field` | blank | `page_size` only: dotted path of the total page count in the body. |
 | `zero_based_index` | `false` | `offset_limit` and `page_size`: the API counts from 0. Accepts `1 0 true false yes no t f on off` in any case. |
 | `stop_on_empty_results` | `true` | Every type except `none`: stop when a page holds no records. |
+| `discover_type` | `none` | `none`, `item_list`, `json_response` or `http_request`; see "Discover". |
+| `discover_items` | | `item_list`: a JSON array of text, numbers or objects. Required then. |
+| `discover_result` | | `json_response`: a JSON value that holds the items. Required then. |
+| `discover_data_field` | blank | `json_response` and `http_request`: the dotted path of the items. Blank: the value itself. |
+| `discover_item_field` | blank | `json_response` and `http_request`: a dotted path taken from each record as the item. |
+| `discover_url` | | `http_request`: the `https://` URL that lists the items. Required then. |
+| `discover_method`, `discover_verb`, `discover_body`, `discover_params`, `discover_headers` | as `collect_` | `http_request`: the discover request, with the same values and limits as the `collect_` settings of the same name. |
+| `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
+| `discover_pagination_type` and the 16 other pagination settings with a `discover_` prefix | `none` | `http_request`: pages of the discover response, with the same types and rules as the collect pagination. |
+| `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
 
 Example `inputs.conf` stanza:
 
@@ -102,10 +113,13 @@ The message never repeats your text. Header names stay literal.
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
 `${secret:<name>}` works everywhere a placeholder does in the collect settings,
 and `${token}` when `authentication` is `login` (see "Authentication"); with
-another type it is refused. `${id}` and `${state.<key>}` are part of the language,
-but the features that supply them are not built yet, so using one is refused with
-a message saying what is missing. A literal `${` is written `$${`;
-a `$` not followed by `{` is ordinary text.
+another type it is refused. `${id}` and the fields of an item work when a
+`discover_type` is set (see "Discover") and are refused without one, with a message
+that names `discover_type`. `${state.<key>}` is part of the language, but the feature
+that supplies it is not built yet, so using it is refused with a message saying what
+is missing. `${secret}` needs a name (`${secret:<name>}`); without one it is refused
+when the input is saved. A literal `${` is written `$${`; a `$` not followed by `{` is
+ordinary text.
 
 **Filters** are chained after a `|`, left to right, and all times are UTC:
 
@@ -271,6 +285,112 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
 
+## Discover
+
+Discover works out a list of items first, then runs one collect per item, one after
+another. `discover_type` chooses where the list comes from; with `none` (the default)
+nothing changes and the collector makes the one collect it always did.
+
+| `discover_type` | The items are |
+| --- | --- |
+| `item_list` | The entries of `discover_items`, a JSON array of text, numbers or objects: `["a", "b"]` or `[{"id": "x", "region": "eu"}]`. A list that is not valid JSON, has more than 1000 entries, or holds `true`, `false`, `null`, an empty text or a list is refused when the input is saved, naming the entry. |
+| `json_response` | The records found in `discover_result`, a JSON value you type in, at `discover_data_field`. Everything about it is checked when the input is saved. |
+| `http_request` | The records found in the response to `discover_url`. It is an ordinary request: the same URL rules (`https://` only, certificate verified), the collector's authentication, `request_timeout`, and `discover_method`, `discover_verb`, `discover_body`, `discover_params` and `discover_headers` that work as their `collect_` namesakes. `${earliest}`, `${latest}`, `${secret:<name>}` and `${token}` can be used in it; item fields cannot, because no item exists yet. |
+
+**From a response to records.** `discover_data_field` is the dotted path of the
+records in the response (blank: the response itself). A list gives one record per
+element, an object or a single value gives one record, and `null` gives none.
+`discover_response_format` says how the response is read and is checked against the
+body alone, whatever the `Content-Type` says (only its character set is used); a body
+that is not in that format fails discover:
+
+* `json` (default): one JSON value.
+* `ndjson`: one JSON value per line; blank lines are skipped, and a bad line fails discover naming its number. `discover_data_field` must be blank.
+* `xml`: well-formed XML with no `DOCTYPE` (one is refused, which also rules out entities). The root element becomes an object: each child element becomes a field named after its tag, a repeated child becomes a list, an element that holds only text becomes that text, and an attribute becomes a field of the same name (a child element of that name wins). Namespaces are dropped from names. The text of an element that also has attributes or child elements is not kept. Walk to the records with `discover_data_field`: for `<items><item><id>a</id></item></items>` it is `item`. Nesting is limited to 64 levels and 200,000 elements.
+* `text`: one item per line, trimmed; blank lines are skipped. `discover_data_field` and `discover_item_field` must be blank.
+
+An `http_request` discover pages with `discover_pagination_type` and its 16 companions
+(`discover_response_attribute`, `discover_page_limit`, and so on), which mean what the
+collect settings of the same name mean (see "Pagination"). The collect pagination is
+never used for discover, and the next-page URL must be on the host and port of
+`discover_url`.
+
+**Items.** `discover_item_field` is a dotted path (`LogFile`, `log.file`) taken from
+each record as the item; blank, the record is the item. A record whose item is missing,
+`null`, an empty text or a list is skipped, and one `WARNING` per run says how many.
+Items that are identical are collected once. An item is text, a number or a boolean
+(a *scalar*), or an object. In the collect settings:
+
+* a scalar item is `${id}`;
+* an object item gives `${<field>}` for each of its top-level fields, and `${id}` is its
+  `id` field.
+
+Use `${id|urlencode}` for an item that goes in a URL path or query: an item is
+whatever the API sent, and `../` or `&` in it would otherwise change the request.
+It can only change which path on the host you typed, never the host. The URL needs
+`https://`, the host and the port typed out before the first placeholder, as always. A
+discovered value is never escaped for JSON: put one in a JSON body only if you trust it
+to hold no quotes.
+
+The names `earliest`, `latest`, `secret`, `token`, `state`, `username` and `password` always
+mean the built-in value, never a field of an item of the same name. A collect setting that
+uses a field an item does not have fails that item: `collect_url: uses ${region}, which this
+discovered item does not have`. A field that is present but `null` comes out empty. With
+`item_list` and `json_response` this is checked when the input is saved, for every item.
+
+**Fields in events.** The top-level fields of an object item are added to every event of
+that item's collect whose record is a JSON object, after the record's own fields: a field the
+record has keeps the record's own value. A scalar item adds nothing, and neither does a
+record that is not an object. `remove_discover_fields` lists the names (`*` matches any run
+of characters, names are case-sensitive, at most 100) that are not added; they can still be
+used in templates.
+
+**Limits.** A run collects at most **1000** items (after skipping and removing repeats),
+and each item is at most 65,536 characters as JSON; `discover_items` and
+`discover_result` are at most 262,144 characters. More than 1000 items fails the run
+before any collect, with the count and the cap:
+`discover failed: found 1001 items, more than the 1000 a run can collect; nothing was collected.`
+(For a paged discover the count is `at least` and discover stops asking for pages.) An item over the size
+limit fails discover and says to take one value with `discover_item_field`.
+
+**One after another.** The collect tasks run in order, one at a time; every task shares
+the run's `${earliest}` and `${latest}`, every event's time is `${latest}`, and the collect
+pagination applies to each item on its own (its own `page_limit`).
+
+**When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
+range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
+does not stop the others: it logs one `ERROR` naming the item and the cause,
+`collector orders: item 2 of 3 (id b): failed: the server answered HTTP 500` (the label is the
+item's `${id}` when it has a plain one, printable ASCII, at most 64 characters, secrets masked;
+otherwise only its number). Authentication that is refused, or an output that cannot be written,
+ends the run instead, because every item would fail the same way. At the end:
+
+| Outcome | Log line |
+| --- | --- |
+| Every item collected | `INFO collector orders: GET 6 records from 3 discovered items in 1.4 s` (`, 9 pages` before `in` when collect pages) |
+| Some failed | `ERROR collector orders: 2 of 3 discovered items collected, 1 failed; 4 records; the time range was not moved, so the next run covers it again for every item` |
+| No items | `INFO collector orders: discover found no items; nothing to collect` (the run succeeded and the range moves on) |
+
+When any item fails the range does **not** move, so the next run covers the same window again
+for every item, including the ones that worked: a window may be repeated but is never
+lost. Only the first 50 failed items are listed; the summary says so.
+
+Examples:
+
+```
+# Items from an API, one collect per item:
+discover_type = http_request
+discover_url = https://api.example.com/v1/logs
+discover_data_field = files
+discover_item_field = name
+collect_url = https://api.example.com/v1/logs/${id|urlencode}/entries
+
+# Objects from a fixed list; ${region} reaches the URL and, as a field, every event:
+discover_type = item_list
+discover_items = [{"region": "eu"}, {"region": "us"}]
+collect_url = https://api.example.com/v1/${region}/orders
+```
+
 ## Authentication
 
 Every secret is kept in Splunk's `storage/passwords` under this app, with the
@@ -369,12 +489,16 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   place. A POST is never repeated on a redirect: a 307 or 308 is refused, and a 301, 302 or
   303 becomes a GET without the body. Only the first few KiB of a redirect's own body are read.
   A 304 or another 3xx that is not a redirect is reported as that HTTP status.
-* **Calls go only to the URL you configure**, redirects from it, and the next-page
-  URLs it names on the same host and port (see "Pagination").
+* **Calls go only to the URLs you configure** (`collect_url`, `discover_url`, `login_url`),
+  redirects from them, and the next-page URLs they name on the same host and port (see
+  "Pagination"). A discovered item can change which path of the host you typed is called, never
+  the host or the scheme: both are typed before the first placeholder and checked again after it
+  is replaced.
 * **Logging.** `restcollector.log` (searchable as
   `index=_internal source=*restcollector.log`) holds the collector name, method,
   record and page counts, durations and failures. It never holds any part of the URL, a
-  parameter, a header, a cursor or a body, and an error is described by what went wrong,
+  parameter, a header, a cursor or a body (the one value from a response it holds is the label of
+  a failed discovered item, see "Discover"), and an error is described by what went wrong,
   not by the library's own text (which can hold the host name).
 * Writes to the app's objects need `admin` or `sc_admin`.
 

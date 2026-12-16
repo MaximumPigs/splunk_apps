@@ -46,7 +46,8 @@ import restcollector_template_core as template
 
 MAX_URL_LENGTH = 8192
 MAX_BODY_LENGTH = 65536
-MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50}
+MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50,
+             "discover_params": 100, "discover_headers": 50}
 MAX_NAME_LENGTH = 256
 MAX_VALUE_LENGTH = 8192
 MAX_DATA_FIELD_LENGTH = 1024
@@ -92,10 +93,15 @@ USER_AGENT = "restcollector/1.0"
 DEFAULT_ACCEPT = "application/json, */*;q=0.5"
 
 # The roots a ${...} can name. earliest, latest and secret always exist and
-# token needs a type that signs in (TOKEN_TYPES). The others are part of the
-# grammar but need a feature that is not built yet, and say so rather than
-# being sent as empty text.
+# token needs a type that signs in (TOKEN_TYPES). With a discover type every
+# other name is a field of the discovered item (see compile_template). The
+# rest are part of the grammar but need a feature that is not built yet, and
+# say so rather than being sent as empty text.
 AVAILABLE_ROOTS = ("earliest", "latest", "secret")
+# Names that always mean the built-in value: a discovered item's field of the
+# same name never replaces one, or an API response could change which secret
+# or token is sent.
+RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
 TOKEN_TYPES = ("login",)
 AUTH_TYPES = ("none", "basic", "login")
 # Text values, never objects: a field after them would always come out empty.
@@ -104,7 +110,7 @@ LATER_ROOTS = {
     "token": "uses ${token}, which needs authentication = login",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
-    "id": "uses ${id}, which needs a discover step; this version has none yet",
+    "id": "uses ${id}, which needs discover_type (see the README's Discover)",
     "state": "uses ${state.<key>}, which needs saved state; this version has none yet",
 }
 
@@ -151,10 +157,13 @@ class RedirectRefused(Exception):
 
 # --------------------------------------------------------------- settings
 
+# ``prefix`` names the settings in messages: discover's request is one of these
+# too (``collect_url`` then holds discover_url), so a refusal names the setting
+# the admin typed. ``item_fields`` lets ${name} be a discovered item's field.
 Settings = namedtuple("Settings", [
     "collect_url", "method", "verb", "body", "params", "headers",
-    "timeout", "data_field", "interval", "authentication",
-], defaults=("none",))
+    "timeout", "data_field", "interval", "authentication", "prefix", "item_fields",
+], defaults=("none", "collect", False))
 
 PreparedRequest = namedtuple("PreparedRequest", ["method", "url", "headers", "body"])
 
@@ -225,12 +234,13 @@ def _check_text_chars(setting, text, what):
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
 
 
-def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS):
+def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
     Every root is checked here, not in the parser, so a later feature adds its
-    own without touching it.
+    own without touching it. With ``item_fields`` a name that is not a root is a
+    field of the discovered item; the reserved names keep their meaning.
     """
     prefix = where + ": " if where else ""
     try:
@@ -239,6 +249,8 @@ def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS):
         raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
     for root, position in parsed.root_uses:
         if root in roots:
+            continue
+        if item_fields and root not in RESERVED_ROOTS:
             continue
         reason = LATER_ROOTS.get(root)
         if reason is None:
@@ -265,7 +277,7 @@ def render_template(parsed, context, setting, where=""):
         raise SettingError(setting, "%sposition %d: %s" % (prefix, exc.position, exc.reason))
 
 
-def check_url_template(url, setting="collect_url", roots=AVAILABLE_ROOTS):
+def check_url_template(url, setting="collect_url", roots=AVAILABLE_ROOTS, item_fields=False):
     """The save-time URL check for a URL that holds placeholders.
 
     The shape is checked with each placeholder as ``x``, and the literal text
@@ -277,7 +289,7 @@ def check_url_template(url, setting="collect_url", roots=AVAILABLE_ROOTS):
     """
     if len(url) > MAX_URL_LENGTH:
         raise SettingError(setting, "must be at most %d characters" % MAX_URL_LENGTH)
-    parsed = compile_template(url, setting, roots=roots)
+    parsed = compile_template(url, setting, roots=roots, item_fields=item_fields)
     if parsed.has_placeholders and not _URL_AUTHORITY.match(parsed.literal_prefix()):
         raise SettingError(setting, "must spell out https://, the host name and any port, followed "
                                     "by / or ?, before the first placeholder; a placeholder cannot "
@@ -295,10 +307,10 @@ def _url_authority(url):
     return match.group(1).lower() if match else None
 
 
-HEADER_SETTINGS = ("collect_headers", "auth_request_headers")
+HEADER_SETTINGS = ("collect_headers", "auth_request_headers", "discover_headers")
 
 
-def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS):
+def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
     """Parse ``collect_params`` / ``collect_headers``: a JSON array of
     ``{"name": ..., "value": ...}`` objects, in order. Returns ``[(name, value)]``.
     """
@@ -344,7 +356,7 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS):
             # ${secret:...}, so no credential is typed into a plain input.
             if name.lower() in REFUSED_HEADERS and not (
                     name.lower() == "authorization" and "secret" in compile_template(
-                        value, setting, "%s: the value" % where, roots).roots):
+                        value, setting, "%s: the value" % where, roots, item_fields).roots):
                 raise SettingError(
                     setting, "%s: this header is not accepted (credentials do not belong in "
                     "a plain input: Authorization is accepted only with a ${secret:<name>} in its "
@@ -359,54 +371,76 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS):
         # Header names stay literal (the name check above refuses "{"); a
         # parameter name may hold placeholders.
         if not headers:
-            compile_template(name, setting, "%s: the name" % where, roots)
-        compile_template(value, setting, "%s: the value" % where, roots)
+            compile_template(name, setting, "%s: the name" % where, roots, item_fields)
+        compile_template(value, setting, "%s: the value" % where, roots, item_fields)
         pairs.append((name, value))
     return pairs
 
 
-def parse_settings(raw):
+def parse_data_field(raw, name):
+    """The dotted path in ``raw[name]`` (``data_field`` or ``discover_data_field``)."""
+    data_field = _text(raw, name)
+    if len(data_field) > MAX_DATA_FIELD_LENGTH:
+        raise SettingError(name, "must be at most %d characters" % MAX_DATA_FIELD_LENGTH)
+    if data_field:
+        if any(ord(c) < 32 or ord(c) == 127 for c in data_field):
+            raise SettingError(name, "must not contain control characters")
+        if any(not segment for segment in data_field.split(".")):
+            raise SettingError(name, "must be a dotted path such as data.items "
+                                     "with no empty part; leave it blank when the body "
+                                     "itself holds the records")
+    return data_field
+
+
+def parse_settings(raw, item_fields=False, prefix="collect"):
     """Validate every setting of one collector and return ``Settings``.
 
     ``raw`` maps setting names to the text Splunk holds. Raises
     ``SettingError`` naming the first setting that is wrong.
+
+    ``item_fields``: a discover type is set, so ${name} may be a field of the
+    discovered item. ``prefix="discover"`` reads the discover request's own
+    copy of each request setting (``discover_url``, ``discover_method``, ...);
+    the timeout, interval and authentication are the collector's.
     """
     authentication = _text(raw, "authentication").lower() or "none"
     if authentication not in AUTH_TYPES:
         raise SettingError("authentication", "must be one of %s" % ", ".join(AUTH_TYPES))
     roots = roots_for(authentication)
+    url_name, method_name, verb_name = prefix + "_url", prefix + "_method", prefix + "_verb"
+    body_name, params_name, headers_name = prefix + "_body", prefix + "_params", prefix + "_headers"
 
-    url = _text(raw, "collect_url")
-    check_url_template(url, "collect_url", roots)
+    url = _text(raw, url_name)
+    check_url_template(url, url_name, roots, item_fields)
 
-    method = _text(raw, "collect_method").lower() or DEFAULT_METHOD
+    method = _text(raw, method_name).lower() or DEFAULT_METHOD
     if method not in METHODS:
-        raise SettingError("collect_method", "must be one of %s" % ", ".join(METHODS))
+        raise SettingError(method_name, "must be one of %s" % ", ".join(METHODS))
 
-    verb = _text(raw, "collect_verb").upper()
+    verb = _text(raw, verb_name).upper()
     if method == "other":
         if not verb:
-            raise SettingError("collect_verb", "is required when collect_method is other; "
-                                               "use one of %s" % ", ".join(VERBS))
+            raise SettingError(verb_name, "is required when %s is other; "
+                                          "use one of %s" % (method_name, ", ".join(VERBS)))
         if verb not in VERBS:
-            raise SettingError("collect_verb", "must be one of %s" % ", ".join(VERBS))
+            raise SettingError(verb_name, "must be one of %s" % ", ".join(VERBS))
     else:
         # Left over from a form switched away from "other": harmless, so ignored.
         verb = ""
 
-    body = raw.get("collect_body")
+    body = raw.get(body_name)
     if body is None:
         body = ""
     if not isinstance(body, str):
-        raise SettingError("collect_body", "must be text")
+        raise SettingError(body_name, "must be text")
     if len(body) > MAX_BODY_LENGTH:
-        raise SettingError("collect_body", "must be at most %d characters" % MAX_BODY_LENGTH)
+        raise SettingError(body_name, "must be at most %d characters" % MAX_BODY_LENGTH)
     if "\x00" in body:
-        raise SettingError("collect_body", "must not contain a NUL character")
-    compile_template(body, "collect_body", roots=roots)
+        raise SettingError(body_name, "must not contain a NUL character")
+    compile_template(body, body_name, roots=roots, item_fields=item_fields)
 
-    params = parse_pairs(_text(raw, "collect_params"), "collect_params", roots)
-    headers = parse_pairs(_text(raw, "collect_headers"), "collect_headers", roots)
+    params = parse_pairs(_text(raw, params_name), params_name, roots, item_fields)
+    headers = parse_pairs(_text(raw, headers_name), headers_name, roots, item_fields)
 
     timeout_text = _text(raw, "request_timeout")
     if not timeout_text:
@@ -420,16 +454,7 @@ def parse_settings(raw):
         if not MIN_TIMEOUT <= timeout <= MAX_TIMEOUT:
             raise SettingError("request_timeout", timeout_message)
 
-    data_field = _text(raw, "data_field")
-    if len(data_field) > MAX_DATA_FIELD_LENGTH:
-        raise SettingError("data_field", "must be at most %d characters" % MAX_DATA_FIELD_LENGTH)
-    if data_field:
-        if any(ord(c) < 32 or ord(c) == 127 for c in data_field):
-            raise SettingError("data_field", "must not contain control characters")
-        if any(not segment for segment in data_field.split(".")):
-            raise SettingError("data_field", "must be a dotted path such as data.items "
-                                             "with no empty part; leave it blank when the body "
-                                             "itself holds the records")
+    data_field = parse_data_field(raw, "data_field" if prefix == "collect" else prefix + "_data_field")
 
     interval_text = _text(raw, "interval")
     if not interval_text:
@@ -444,7 +469,7 @@ def parse_settings(raw):
             raise SettingError("interval", interval_message)
 
     return Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
-                    authentication)
+                    authentication, prefix, item_fields)
 
 
 # ------------------------------------------------------------- time range
@@ -490,7 +515,7 @@ def _drop_query_names(query, names):
     return "&".join(kept)
 
 
-def build_request(settings, earliest, latest, page=None, extra_context=None):
+def build_request(settings, earliest, latest, page=None, extra_context=None, item=None):
     """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
@@ -503,18 +528,28 @@ def build_request(settings, earliest, latest, page=None, extra_context=None):
     would resend the URL's first-page value) and go wherever collect_params go.
     Its ``url`` is a next-page URL, used as given; the method, headers and
     body stay those of the first request.
+
+    ``item`` holds the fields of the discovered item. They go into the context
+    first, so earliest, latest and what authentication supplies (``token``,
+    ``secret``) always win over an item field of the same name.
     """
-    context = {"earliest": earliest, "latest": latest}
+    context = dict(item or {})
+    context.update({"earliest": earliest, "latest": latest})
     context.update(extra_context or {})
     roots = roots_for(settings.authentication)
-    url_template = compile_template(settings.collect_url, "collect_url", roots=roots)
-    url = render_template(url_template, context, "collect_url")
+    fields = settings.item_fields
+    url_name = settings.prefix + "_url"
+    params_name = settings.prefix + "_params"
+    headers_name = settings.prefix + "_headers"
+    body_name = settings.prefix + "_body"
+    url_template = compile_template(settings.collect_url, url_name, roots=roots, item_fields=fields)
+    url = render_template(url_template, context, url_name)
     # Checked again after rendering; nothing may turn the URL into a
     # non-https one, or send it to another host than the one typed.
-    check_https_url(url, "collect_url")
+    check_https_url(url, url_name)
     if url_template.has_placeholders and (
             _url_authority(url) != _url_authority(url_template.literal_prefix())):
-        raise SettingError("collect_url", "the host name or port changed when the placeholders "
+        raise SettingError(url_name, "the host name or port changed when the placeholders "
                                           "were replaced; type them out before the first placeholder")
     parts = urllib.parse.urlsplit(url)
     page_params = list(page.params) if page is not None and page.params else []
@@ -526,14 +561,14 @@ def build_request(settings, earliest, latest, page=None, extra_context=None):
     params = []
     for number, (name, value) in enumerate(settings.params, 1):
         where = "entry %d" % number
-        name_template = compile_template(name, "collect_params", where + ": the name", roots)
-        value_template = compile_template(value, "collect_params", where + ": the value", roots)
-        name = render_template(name_template, context, "collect_params", where + ": the name")
+        name_template = compile_template(name, params_name, where + ": the name", roots, fields)
+        value_template = compile_template(value, params_name, where + ": the value", roots, fields)
+        name = render_template(name_template, context, params_name, where + ": the name")
         if not name or name in url_names:
             continue
-        value = render_template(value_template, context, "collect_params", where + ": the value")
+        value = render_template(value_template, context, params_name, where + ": the value")
         if len(name) > MAX_NAME_LENGTH or len(value) > MAX_VALUE_LENGTH:
-            raise SettingError("collect_params", "%s: the name or value after replacement is too "
+            raise SettingError(params_name, "%s: the name or value after replacement is too "
                                "long (at most %d and %d characters)"
                                % (where, MAX_NAME_LENGTH, MAX_VALUE_LENGTH))
         if value == "" and value_template.has_placeholders:
@@ -544,9 +579,9 @@ def build_request(settings, earliest, latest, page=None, extra_context=None):
     headers = []
     for number, (name, value) in enumerate(settings.headers, 1):
         where = "entry %d" % number
-        value_template = compile_template(value, "collect_headers", where + ": the value", roots)
-        text = _header_value(render_template(value_template, context, "collect_headers",
-                                             where + ": the value"), where)
+        value_template = compile_template(value, headers_name, where + ": the value", roots, fields)
+        text = _header_value(render_template(value_template, context, headers_name,
+                                             where + ": the value"), where, headers_name)
         if text == "" and value_template.has_placeholders:
             continue
         headers.append((name, text))
@@ -565,10 +600,10 @@ def build_request(settings, earliest, latest, page=None, extra_context=None):
             url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
         if settings.method in ("post_with_body", "other") and (
                 settings.body or settings.method == "post_with_body"):
-            text = render_template(compile_template(settings.body, "collect_body", roots=roots), context,
-                                   "collect_body")
+            text = render_template(compile_template(settings.body, body_name, roots=roots,
+                                                    item_fields=fields), context, body_name)
             if len(text) > MAX_BODY_LENGTH:
-                raise SettingError("collect_body", "must be at most %d characters after "
+                raise SettingError(body_name, "must be at most %d characters after "
                                    "replacement" % MAX_BODY_LENGTH)
             body = text.encode("utf-8")
             default_type = ("application/json" if text.lstrip()[:1] in ("{", "[")
@@ -580,7 +615,7 @@ def build_request(settings, earliest, latest, page=None, extra_context=None):
     if "accept" not in present:
         headers.append(("Accept", DEFAULT_ACCEPT))
     if page is not None and page.url:
-        url = check_https_url(page.url, "collect_url")
+        url = check_https_url(page.url, url_name)
     return PreparedRequest(method, url, headers, body)
 
 
@@ -596,7 +631,7 @@ def clean_text(text):
     return XML_UNSAFE.sub(REPLACEMENT, text)
 
 
-def _walk(value, path):
+def _walk(value, path, setting="data_field"):
     """The value at a dotted ``path``; a number picks a list element."""
     for segment in path.split("."):
         if isinstance(value, dict) and segment in value:
@@ -604,27 +639,33 @@ def _walk(value, path):
         elif isinstance(value, list) and segment.isascii() and segment.isdigit() and int(segment) < len(value):
             value = value[int(segment)]
         else:
-            raise ResponseError("data_field was not found in the response; check the "
-                                "setting against the response's structure")
+            raise ResponseError("%s was not found in the response; check the "
+                                "setting against the response's structure" % setting)
     return value
 
 
 Parsed = namedtuple("Parsed", ["data", "is_json", "text"])
 
 
-def parse_body(body, content_type):
-    """Decode and parse a response body once. ``Parsed.data`` is the JSON
-    value (``is_json``); for anything else ``text`` is the decoded body."""
+def decode_body(body, content_type):
+    """The body as text, in the character set the Content-Type names (UTF-8
+    when it names none)."""
     charset = _charset(content_type)
     if charset.lower().replace("_", "-") in ("utf-8", "utf8"):
         charset = "utf-8-sig"
     try:
-        text = body.decode(charset)
+        return body.decode(charset)
     except LookupError:
         raise ResponseError("the response declares a character set that is not known")
     except UnicodeDecodeError:
         raise ResponseError("the response is not valid text in its character set (%s)"
                             % ("UTF-8" if charset == "utf-8-sig" else "the declared one"))
+
+
+def parse_body(body, content_type):
+    """Decode and parse a response body once. ``Parsed.data`` is the JSON
+    value (``is_json``); for anything else ``text`` is the decoded body."""
+    text = decode_body(body, content_type)
     try:
         return Parsed(json.loads(text), True, None)
     except (ValueError, RecursionError):
@@ -648,9 +689,13 @@ def iter_records(body, content_type, data_field):
     return iter_records_from(parse_body(body, content_type), data_field)
 
 
-def iter_records_from(parsed, data_field):
+def iter_records_from(parsed, data_field, add=None):
     """``iter_records`` for a body ``parse_body`` has already read, so a
-    paging run decodes and parses each page once."""
+    paging run decodes and parses each page once.
+
+    ``add(record)`` returns the record to write (discover adds the item's
+    fields to a JSON object); it must not change its argument.
+    """
     if not parsed.is_json:
         raw = parsed.text.strip()
         return iter([clean_text(raw)] if raw else [])
@@ -660,6 +705,8 @@ def iter_records_from(parsed, data_field):
     if data is None:
         return iter([])
     records = data if isinstance(data, list) else [data]
+    if add is not None:
+        records = (add(record) for record in records)
     return (clean_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
             for record in records)
 

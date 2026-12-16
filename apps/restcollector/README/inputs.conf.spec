@@ -171,3 +171,119 @@ zero_based_index = <boolean>
 
 stop_on_empty_results = <boolean>
 * Every type except none. Stop when a page holds no records. Default: true.
+
+# ---------------------------------------------------------------- discover
+#
+# Discover works out a list of items first, then runs one collect per item, one
+# after another. Each item is ${id} in the collect settings (a text or number
+# item) or gives ${<field>} for each top-level field (an object item). The names
+# earliest, latest, secret, token, state, username and password always mean the
+# built-in value. At most 1000 items per run. See the README's Discover.
+
+discover_type = none | item_list | json_response | http_request
+* Where the items come from. Default: none (one collect, as before). The settings
+* of a type that is not chosen are ignored.
+
+discover_items = <JSON array>
+* item_list. A JSON array of text, numbers or objects; one collect per entry.
+* Required for item_list. Up to 1000 entries and 262144 characters; an entry is at
+* most 65536 characters as JSON. Repeated entries are collected once.
+
+discover_result = <JSON>
+* json_response. A hard-coded JSON value that holds the items (see
+* discover_data_field). Required for json_response. Up to 262144 characters.
+
+discover_data_field = <string>
+* json_response and http_request. The dotted path of the items in the result or
+* response. Blank: the value itself is the array of items (or the one item).
+* Must be blank for ndjson and text.
+
+discover_item_field = <string>
+* json_response and http_request. A dotted path (for example LogFile) taken from each
+* discovered record as the item. Blank: the record itself is the item. A record whose
+* value is missing, null, empty or a list is skipped, and one WARNING per run says
+* how many. Must be blank for text.
+
+discover_url = <https URL>
+* http_request. The URL to call to find the items. Required for http_request. The
+* same rules as collect_url, except that item fields are not available: ${earliest},
+* ${latest}, ${secret:<name>} and ${token} are.
+
+discover_method = get | post | post_with_body | other
+* http_request. As collect_method. Default: get.
+
+discover_verb = GET | POST | PUT | PATCH | DELETE | OPTIONS
+* http_request. As collect_verb; required when discover_method is other.
+
+discover_body = <string>
+* http_request. As collect_body, for post_with_body and other.
+
+discover_params = <JSON array>
+* http_request. As collect_params, sent with the discover request.
+
+discover_headers = <JSON array>
+* http_request. As collect_headers, sent with the discover request.
+
+discover_response_format = json | ndjson | xml | text
+* http_request. How the response is read, checked against the body only (the
+* Content-Type gives the character set and nothing else). Default: json. A body that is
+* not in the format fails discover.
+
+remove_discover_fields = <string>
+* Comma-separated names of discovered item fields that are not added to events;
+* * matches any run of characters; names are case-sensitive. Up to 100 names of up to
+* 256 characters. The fields can still be used in templates.
+
+# discover's own pagination: the same types and rules as collect's, one setting each.
+# The discover request is paged with these and never with the collect ones.
+
+discover_pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
+* As pagination_type, for the discover request. Default: as pagination_type.
+
+discover_response_attribute = <string>
+* As response_attribute, for the discover request. Default: as response_attribute.
+
+discover_page_limit = <integer>
+* As page_limit, for the discover request. Default: as page_limit.
+
+discover_last_page_expression = <condition>
+* As last_page_expression, for the discover request. Default: as last_page_expression.
+
+discover_next_relation = <string>
+* As next_relation, for the discover request. Default: as next_relation.
+
+discover_current_relation = <string>
+* As current_relation, for the discover request. Default: as current_relation.
+
+discover_offset_field = <string>
+* As offset_field, for the discover request. Default: as offset_field.
+
+discover_starting_offset = <integer>
+* As starting_offset, for the discover request. Default: as starting_offset.
+
+discover_limit_field = <string>
+* As limit_field, for the discover request. Default: as limit_field.
+
+discover_record_limit = <integer>
+* As record_limit, for the discover request. Default: as record_limit.
+
+discover_total_record_field = <string>
+* As total_record_field, for the discover request. Default: as total_record_field.
+
+discover_page_field = <string>
+* As page_field, for the discover request. Default: as page_field.
+
+discover_starting_page = <integer>
+* As starting_page, for the discover request. Default: as starting_page.
+
+discover_size_field = <string>
+* As size_field, for the discover request. Default: as size_field.
+
+discover_total_page_field = <string>
+* As total_page_field, for the discover request. Default: as total_page_field.
+
+discover_zero_based_index = <boolean>
+* As zero_based_index, for the discover request. Default: as zero_based_index.
+
+discover_stop_on_empty_results = <boolean>
+* As stop_on_empty_results, for the discover request. Default: as stop_on_empty_results.

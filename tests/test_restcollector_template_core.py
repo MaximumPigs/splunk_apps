@@ -513,3 +513,26 @@ def test_a_chain_of_growing_filters_is_bounded():
     error = timed(lambda: big.render({"data": {"big": "\u00e9" * 20000}}))
     assert error is not None and "after this filter" in error.reason
     assert len(render("${'x'" + "|base64" * 30 + "}")) < 65536
+
+
+@pytest.mark.parametrize("text", ["${secret}", "${secret.x}", "a ${secret|urlencode} b"])
+def test_a_secret_without_a_name_is_refused_when_parsed(text):
+    with pytest.raises(t.TemplateError) as info:
+        t.parse_template(text)
+    assert "${secret:<name>}" in info.value.reason
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("secret == 'a'", True), ("secret.done == true", False), ("secret == null", False),
+])
+def test_secret_is_an_ordinary_body_field_in_a_standalone_condition(text, expected):
+    # last_page_expression is evaluated on the response body, where a field
+    # called secret is just a field: refusing it broke a saved collector.
+    body = {"secret": "a", "more": True}
+    assert t.parse_condition(text).evaluate(body) is expected
+
+
+def test_a_secret_without_a_name_is_refused_in_a_template_condition():
+    with pytest.raises(t.TemplateError) as info:
+        t.parse_template("${if secret == 'a' then 'x'}")
+    assert "${secret:<name>}" in info.value.reason

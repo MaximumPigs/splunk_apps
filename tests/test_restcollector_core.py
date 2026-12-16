@@ -543,7 +543,7 @@ def test_a_bad_template_names_the_entry_and_the_part():
 
 
 @pytest.mark.parametrize("root,needs", [
-    ("id", "a discover step"), ("state.cursor", "saved state"),
+    ("state.cursor", "saved state"),
 ])
 @pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
 def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
@@ -557,6 +557,21 @@ def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(roo
     }[where]
     error = refused(**raw)
     assert needs in str(error) and "this version has none yet" in str(error)
+    assert "position" in str(error)
+
+
+@pytest.mark.parametrize("where", ["collect_url", "collect_params", "collect_headers", "collect_body"])
+def test_id_without_a_discover_type_is_refused_naming_discover_type(where):
+    text = "${id}"
+    raw = {"collect_url": URL + ("?a=" + text if where == "collect_url" else ""),
+           "collect_params": pairs(("a", text)), "collect_headers": pairs(("X-A", text)),
+           "collect_method": "post_with_body", "collect_body": text}
+    keep = {"collect_url": raw["collect_url"], where: raw[where]}
+    if where == "collect_body":
+        keep["collect_method"] = "post_with_body"
+    error = refused(**keep)
+    assert str(error).startswith(where + ":")
+    assert "uses ${id}, which needs discover_type (see the README's Discover)" in str(error)
     assert "position" in str(error)
 
 

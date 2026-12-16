@@ -163,14 +163,22 @@ def _relation(raw, name, default):
     return text.lower()
 
 
-def parse_pagination(raw):
-    """Validate the pagination settings of one collector.
+def parse_pagination(raw, prefix=""):
+    """Validate the pagination settings of one collector, or (with
+    ``prefix="discover_"``) the copy discover has of each of them. Errors name
+    the prefixed setting.
 
     Only the settings of the chosen ``pagination_type`` are read; a setting
     left over from another type is ignored (as ``collect_verb`` is when the
     method is not other). Raises ``SettingError`` naming the setting, never
     its value.
     """
+    if prefix:
+        raw = {name: raw.get(prefix + name) for name in SETTING_NAMES}
+        try:
+            return parse_pagination(raw)
+        except SettingError as exc:
+            raise SettingError(prefix + exc.setting, exc.message)
     kind = _text(raw, "pagination_type").lower() or "none"
     if kind not in PAGINATION_TYPES:
         raise SettingError("pagination_type", "must be one of %s" % ", ".join(PAGINATION_TYPES))
@@ -369,8 +377,11 @@ def _whole_number(value):
 class Pager(object):
     """The pagination state of one run. One instance per run; not shared."""
 
-    def __init__(self, pagination, first_url, first_pairs=()):
+    def __init__(self, pagination, first_url, first_pairs=(), url_setting="collect_url", prefix=""):
         self.p = pagination
+        # Which settings the messages name: discover has its own copy of each.
+        self._url_setting = url_setting
+        self._prefix = prefix
         self.pages = 0
         self._origin = _origin(first_url)
         self._seen = {_digest("url", _normal(first_url))}
@@ -397,7 +408,7 @@ class Pager(object):
         limit = self.p.page_limit or MAX_PAGES_PER_RUN
         if self.pages < min(limit, MAX_PAGES_PER_RUN):
             return None
-        which = ("page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
+        which = (self._prefix + "page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
                  else "the %d-page ceiling per run" % MAX_PAGES_PER_RUN)
         return Stop("stopped after %d pages (%s); the API had more pages, which this run did "
                     "not collect" % (self.pages, which), True)
@@ -433,15 +444,14 @@ class Pager(object):
 
     # -- per type ------------------------------------------------------
 
-    @staticmethod
-    def _value_text(value):
+    def _value_text(self, value):
         """The next-page value as text, '' for none; refuses what is not
         text or a whole number rather than guessing what it means."""
         if value is None:
             return ""
         if isinstance(value, bool) or not isinstance(value, (str, int)):
-            raise PageRefused("response_attribute holds a value that is not text or a whole "
-                              "number; the run was stopped")
+            raise PageRefused("%sresponse_attribute holds a value that is not text or a whole "
+                              "number; the run was stopped" % self._prefix)
         text = template.to_text(value).strip()
         if len(text) > MAX_CURSOR_LENGTH:
             raise PageRefused("the next-page value is longer than %d characters; the run was "
@@ -542,7 +552,7 @@ class Pager(object):
             raise PageRefused("the next-page URL was refused: it is not a valid https:// URL")
         if not same:
             raise PageRefused("the next-page URL was refused: it is not on the host and port "
-                              "of collect_url")
+                              "of %s" % self._url_setting)
         digest = _digest("url", _normal(url))
         if digest in self._seen:
             return self._repeat()

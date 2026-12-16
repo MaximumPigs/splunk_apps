@@ -83,6 +83,22 @@ REFUSED = [
     ("token needs login", {"collect_url": "https://example.invalid/x",
                            "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
      "authentication = login"),
+    ("unknown discover type", {"collect_url": "https://example.invalid/x", "discover_type": "sideways"},
+     "discover_type", "must be one of"),
+    ("http_request without a discover url", {"collect_url": "https://example.invalid/x",
+                                             "discover_type": "http_request"}, "discover_url", "required"),
+    ("discover url over http", {"collect_url": "https://example.invalid/x", "discover_type": "http_request",
+                                "discover_url": "http://example.invalid/items"}, "discover_url", "https://"),
+    ("discover items that are not JSON", {"collect_url": "https://example.invalid/${id}",
+                                          "discover_type": "item_list", "discover_items": "[oops"},
+     "discover_items", "JSON array"),
+    ("id without a discover type", {"collect_url": "https://example.invalid/${id}"}, "collect_url",
+     "discover_type"),
+    ("secret without a name", {"collect_url": "https://example.invalid/x?a=${secret}"}, "collect_url",
+     "${secret:<name>}"),
+    ("data field for text", {"collect_url": "https://example.invalid/${id}", "discover_type": "http_request",
+                             "discover_url": "https://example.invalid/items", "discover_response_format": "text",
+                             "discover_data_field": "items"}, "discover_data_field", "must be blank"),
 ]
 
 
@@ -496,3 +512,116 @@ def test_a_role_that_can_list_passwords_but_is_not_admin_cannot_read_the_secrets
     assert info.value.status in (403, 404)
     listed = client.request("GET", "/servicesNS/-/restcollector/storage/passwords", {"count": 0})
     assert "role-check-value-0000" not in json.dumps(listed)
+
+
+# --------------------------------------------------------------- discover
+
+def wait_for_line(collector_log, collector, marker, timeout=180):
+    """The collector's log lines once one holds ``marker`` (the summary comes after the events)."""
+    deadline = time.time() + timeout
+    lines = []
+    while time.time() < deadline:
+        lines = collector_log(collector)
+        if any(marker in line for line in lines):
+            return lines
+        time.sleep(5)
+    pytest.fail("no log line with %r for %s within %d s; lines:\n%s" % (marker, collector.stanza, timeout,
+                                                                     "\n".join(lines)))
+
+
+def test_discover_by_http_request_collects_every_items_records(collector, events, collector_log, mock_url):
+    """Discover pages through /items (3 items, 2 per page), then one collect per item: every item's
+    records are indexed, the item's fields are added after the record's own, and the summary says so."""
+    c = collector(discover_type="http_request", discover_url="%s/items?count=3&limit=2" % mock_url,
+                  discover_data_field="items", discover_pagination_type="response_body",
+                  discover_response_attribute="next_url",
+                  collect_url="%s/records?total=2&wrap=none&group=${id|urlencode}" % mock_url)
+    rows = events(c, 6)
+    records = [json.loads(r["_raw"]) for r in rows]
+    assert sorted(r["group"] for r in records) == ["item-1"] * 2 + ["item-2"] * 2 + ["item-3"] * 2
+    assert sorted(r["id"] for r in records) == [1, 1, 1, 2, 2, 2], "the record's own id wins over the item's"
+    assert {r["LogFile"] for r in records if r["group"] == "item-2"} == {"/logs/item-2.log"}
+    lines = wait_for_line(collector_log, c, "discovered items")
+    assert any("INFO" in line and "6 records from 3 discovered items" in line for line in lines), lines
+    assert not [line for line in lines if "ERROR" in line or "WARNING" in line]
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in "\n".join(lines)
+
+
+FORMATS = [
+    ("ndjson", {"format": "ndjson"}, {"discover_response_format": "ndjson"}, "${id}"),
+    ("xml", {"format": "xml"}, {"discover_response_format": "xml", "discover_data_field": "item"}, "${id}"),
+    ("text", {"format": "text"}, {"discover_response_format": "text"}, "${id}"),
+]
+
+
+@pytest.mark.parametrize("label,query,settings,item", FORMATS, ids=[f[0] for f in FORMATS])
+def test_each_discover_response_format_gives_the_items(collector, events, mock_url, label, query, settings, item):
+    """ndjson, xml and text responses each give item-1 and item-2 (xml: the element's fields)."""
+    c = collector(discover_type="http_request", discover_url="%s/items?%s" % (mock_url, encode(count=2, **query)),
+                  collect_url="%s/records?total=1&wrap=none&group=%s" % (mock_url, item), **settings)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["item-1", "item-2"]
+
+
+def test_discover_item_field_takes_one_value_and_remove_discover_fields_leaves_fields_out(
+        collector, events, mock_url):
+    """discover_item_field=LogFile makes each record's LogFile the item; with object items,
+    remove_discover_fields=Log* keeps LogFile out of the events while ${LogFile} still works."""
+    c = collector(discover_type="http_request", discover_url="%s/items?count=2&format=ndjson" % mock_url,
+                  discover_response_format="ndjson", discover_item_field="LogFile",
+                  collect_url="%s/records?total=1&wrap=none&group=${id|urlencode}" % mock_url)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["/logs/item-1.log", "/logs/item-2.log"]
+    assert not any("LogFile" in r["_raw"] for r in rows), "a scalar item adds no fields"
+
+    c = collector(discover_type="http_request", discover_url="%s/items?count=2" % mock_url,
+                  discover_data_field="items", remove_discover_fields="Log*",
+                  collect_url="%s/records?total=1&wrap=none&group=${LogFile|urlencode}" % mock_url)
+    rows = events(c, 2)
+    records = [json.loads(r["_raw"]) for r in rows]
+    assert sorted(r["group"] for r in records) == ["/logs/item-1.log", "/logs/item-2.log"]
+    assert not any("LogFile" in r for r in records)
+    assert sorted(r["id"] for r in records) == [1, 1], "the record's own id still wins"
+
+
+STATIC = [
+    ("item_list", {"discover_type": "item_list", "discover_items": '["a", {"id": "b"}]'}),
+    ("json_response", {"discover_type": "json_response", "discover_data_field": "r",
+                       "discover_result": '{"r": [{"id": "a"}, {"id": "b"}]}'}),
+]
+
+
+@pytest.mark.parametrize("label,settings", STATIC, ids=[s[0] for s in STATIC])
+def test_a_fixed_list_of_items_collects_once_per_item(collector, events, mock_url, label, settings):
+    c = collector(collect_url="%s/records?total=1&wrap=none&group=${id|urlencode}" % mock_url, **settings)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["a", "b"]
+
+
+def test_one_failed_item_does_not_stop_the_others(collector, events, collector_log, mock_url):
+    """The middle item answers HTTP 500: items 1 and 3 are indexed, one ERROR names item 2 and the
+    status, the summary says the range was not moved, and no line holds the mock's address."""
+    c = collector(discover_type="item_list",
+                  discover_items='[{"code":"200","g":"a"},{"code":"500","g":"b"},{"code":"200","g":"c"}]',
+                  collect_url="%s/status/${code}?total=2&wrap=none&group=${g}" % mock_url)
+    rows = events(c, 4)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["a", "a", "c", "c"]
+    lines = wait_for_line(collector_log, c, "discovered items collected")
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 2, lines
+    assert "item 2 of 3: failed: the server answered HTTP 500" in errors[0]
+    assert ("2 of 3 discovered items collected, 1 failed; 4 records; the time range was not moved, "
+            "so the next run covers it again for every item") in errors[1]
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in "\n".join(lines)
+
+
+def test_discover_over_the_cap_fails_the_run_and_collects_nothing(collector, collector_log, mock_url, search, target):
+    """1001 discovered items is more than a run can collect: one ERROR with the count, no collect, no event."""
+    c = collector(discover_type="http_request", discover_url="%s/records?total=1001&wrap=none" % mock_url,
+                  collect_url="%s/records?total=1&wrap=none&group=${id}" % mock_url)
+    lines = wait_for_line(collector_log, c, "discover failed")
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1 and "discover failed: found 1001 items, more than the 1000 a run can collect" in errors[0]
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"

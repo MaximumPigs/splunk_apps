@@ -463,7 +463,15 @@ class _Parser:
             return _Literal(LITERAL_WORDS[word])
         if word in KEYWORDS:
             self.fail("this word is reserved and cannot be a name")
-        if word == "secret" and text[self.pos + 6:self.pos + 7] == ":":
+        named_secret = word == "secret" and text[self.pos + 6:self.pos + 7] == ":"
+        if word == "secret" and not named_secret and self.closing:
+            # Inside ${...} the root secret is always the secret resolver, so a
+            # bare ${secret} (or ${secret.x}) read the function as a value,
+            # which passed saving and failed every run. A standalone condition
+            # (last_page_expression) is evaluated on a response body, where
+            # secret is an ordinary field name and keeps working.
+            self.fail("a secret needs a name: write ${secret:<name>}", start)
+        if named_secret:
             if not allow_secret:
                 self.fail("a secret cannot be used in a condition")
             self.pos += 7
