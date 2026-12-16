@@ -11,6 +11,7 @@ Cloud vetting.
 | --- | --- | --- |
 | [`fillcontinuous`](apps/fillcontinuous/) | MaximumPigs fillcontinuous Add-on | Fills the missing time buckets that `timechart` and `makecontinuous` cannot, across any number of group-by fields. Registers `fillcontinuous` and the alias `fillgaps`. |
 | [`easyadmin`](apps/easyadmin/) | MaximumPigs Easy Admin App | An admin page for bulk-editing settings with the logged-in user's own permissions. Role management: every role's indexes, capabilities, inheritance and other settings in tabbed grids, saved in one submit. User management: every user against every role, with their other settings in a table, saved in one submit. App management: every app's knowledge objects in boxes, moved by drag and drop, re-permissioned or deleted in bulk, applied at once; and a btool-style view of which app's setting wins. |
+| [`restcollector`](apps/restcollector/) | MaximumPigs REST API Collector Add-on | A modular input that calls an HTTPS URL on a schedule and indexes one event per record of the response, with a time range, request and result settings validated where they are saved. HTTPS only, certificates always verified. |
 
 Splunkbase requires the display name to follow
 `(Company | Brand | Author) [solution] (App | Add-on | Connector)`, and to match

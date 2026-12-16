@@ -4,12 +4,20 @@
  * Renders the user model returned by the app's REST endpoint as two tabs:
  *
  *   Roles     a grid of checkboxes, users down the side and roles across
- *   Settings  one row per user: full name, email, time zone, default app, and
- *             two actions (unlock a locked-out account, require a new password
+ *   Settings  one row per user: full name, email, time zone, default app, the date of the
+ *             last sign-in (read-only), and two actions (unlock a locked-out account, require a new password
  *             at the next sign-in)
  *
+ * "Not signed in for N days" beside Filter users keeps only users who have gone that long without
+ * signing in (those who never have included); the Settings tab's Last sign-in column and its CSV
+ * column come from the same model. All of it is read-only: nothing about it is ever sent back.
+ *
+ * Clicking a user's name opens a read-only panel with what the user ends up with through all
+ * their roles (see "effective access panel" below); it follows the unsaved role ticks.
+ *
  * It tracks every cell the user has changed, on both tabs, and submits all of
- * them in one request. Either tab can also be exported to CSV, built in the
+ * them in one request. Save first opens a "Review changes" panel listing every staged change,
+ * each with its own x; its Apply button sends the request. Nothing is sent before that. Either tab can also be exported to CSV, built in the
  * page from the saved state.
  *
  * Rendering only: what a change means, validation and the writes themselves
@@ -80,8 +88,11 @@ require([
         data: null,            // last model from the server
         byName: newMap(),      // user name -> its row in data.users
         tabId: 'roles',
+        helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         filter: '',            // user filter text the grid shows
         filterDraft: '',       // what the Filter users field holds
+        inactiveDays: '',      // "Not signed in for N days" text the grid shows
+        inactiveDaysDraft: '', // what that field holds
         roleFilter: '',        // role filter text the grid shows (Roles tab only)
         roleFilterDraft: '',   // what the Filter roles field holds
         hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
@@ -94,9 +105,44 @@ require([
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
         exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
         busy: false,
-        message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
+        review: false,         // the Review changes panel is open (Save opens it, Apply sends)
+        focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
+        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
+        rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
+        panelUser: null        // the user whose effective access the open panel shows
     };
     var filterTimer = null;
+
+    // Role management links here with ?role=<name>: show the users who hold that role. The
+    // value only ever goes into the Filter roles field and is compared as text; it never reaches
+    // a request or the page's markup. Quotes make the filter an exact name (a plain "admin"
+    // would also match sc_admin, and the rows would not match the count that sent the person).
+    // The field and the box stay editable, and the address is left as it is, so a reload shows
+    // the same list. An empty or malformed value (urlParam gives null) is ignored.
+    (function applyRoleFromAddress() {
+        var wanted = (common.urlParam('role') || '').replace(/^\s+|\s+$/g, '');
+        if (!wanted) { return; }
+        state.tabId = 'roles';
+        state.roleFilter = state.roleFilterDraft = '"' + wanted + '"';
+        state.hideEmptyRows = true;
+    }());
+
+    // The name a quoted Filter roles asks for, else null (the text is a substring then).
+    function exactRoleFilter() {
+        var text = state.roleFilter;
+        if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+            return text.slice(1, -1).toLowerCase();
+        }
+        return null;
+    }
+
+    // Whether the role filter keeps this role's column. One rule for the grid, the review list
+    // and the export, so they cannot disagree.
+    function roleFilterMatches(name) {
+        var exact = exactRoleFilter();
+        if (exact !== null) { return name.toLowerCase() === exact; }
+        return name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) !== -1;
+    }
 
     // state.filter / state.roleFilter are what the grid shows; the drafts are
     // what the fields hold. Only the timer (or a full render, which rebuilds
@@ -109,6 +155,7 @@ require([
             filterTimer = null;
         }
         state.filter = state.filterDraft;
+        state.inactiveDays = state.inactiveDaysDraft;
         state.roleFilter = state.roleFilterDraft;
     }
 
@@ -117,8 +164,10 @@ require([
         filterTimer = window.setTimeout(function () {
             filterTimer = null;
             if (!state.data || (state.filter === state.filterDraft &&
+                    state.inactiveDays === state.inactiveDaysDraft &&
                     state.roleFilter === state.roleFilterDraft)) { return; }
             state.filter = state.filterDraft;
+            state.inactiveDays = state.inactiveDaysDraft;
             state.roleFilter = state.roleFilterDraft;
             renderBody();
         }, FILTER_DELAY_MS);
@@ -133,6 +182,8 @@ require([
     function indexUsers(data) {
         state.byName = newMap();
         state.explicit = newMap();
+        state.rolesByName = newMap();
+        $.each(data.roles, function (i, role) { state.rolesByName[role.name] = role; });
         $.each(data.users, function (i, user) {
             state.byName[user.name] = user;
             $.each(user.roles, function (j, role) {
@@ -195,6 +246,18 @@ require([
         }
     }
 
+    // A reload that no longer lists the user whose panel is open closes it, and says why.
+    function closeGonePanel() {
+        if (!state.panelUser || state.byName[state.panelUser]) { return; }
+        var line = state.panelUser + ' is no longer listed, so their access panel was closed.';
+        state.panelUser = null;
+        if (state.message) {
+            state.message.lines.push(line);
+        } else {
+            state.message = { kind: 'info', lines: [line] };
+        }
+    }
+
     function load() {
         state.busy = true;
         render();
@@ -208,6 +271,7 @@ require([
             state.data = data;
             indexUsers(data);
             pruneSatisfied();
+            closeGonePanel();
         }).fail(function (xhr) {
             state.message = { kind: 'error', lines: [errorText(xhr)] };
         }).always(function () {
@@ -269,7 +333,7 @@ require([
         return found || common.MAX_VALUE_LENGTH;
     }
 
-    // The line the confirmation adds when a value was held back for being too long: what is not
+    // The note the review adds when a value was held back for being too long: what is not
     // in this save, so nobody finds out afterwards that it was left out.
     function refusedNote() {
         var labels = newMap();
@@ -283,43 +347,220 @@ require([
         if (!names.length) { return ''; }
         var shown = names.slice(0, 5).join(', ');
         if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
-        return '\n\n' + names.length + (names.length === 1 ? ' setting is' : ' settings are') +
+        return names.length + (names.length === 1 ? ' setting is' : ' settings are') +
             ' too long to save and not included: ' + shown + '.';
     }
 
+    // Save opens the review. The size check stays here, before the panel: over the cap, nothing is
+    // asked or sent and every staged edit stays staged. Discarding lines can only make the request
+    // smaller, so Apply does not check again; the server enforces the same cap as the backstop.
     function save() {
         var changes = collectChanges();
         if (!changes.length) { return; }
 
         // The body is built once and the measured string is the one sent, so the size the page
-        // checks is the size the server counts. Over the cap, nothing is asked or sent and every
-        // staged edit stays staged; the server enforces the same cap as the backstop.
-        var body = JSON.stringify({ changes: changes });
+        // checks is the size the server counts.
+        var bytes = common.requestBytes(JSON.stringify({ changes: changes }));
         var limit = common.requestLimit();
-        var bytes = common.requestBytes(body);
         if (bytes > limit) {
             state.message = { kind: 'error', cap: true,
                 lines: ['Nothing was saved. ' + common.sizeRefusal(bytes, limit, 'save')] };
             $root.find('.ea-messages').replaceWith(renderMessage());
             return;
         }
+        // A filter waits for a pause in typing. Save pressed inside that pause applies it now, so the
+        // grid behind the review and the review's "hidden by filter" tags agree.
+        if (filterTimer) {
+            flushFilters();
+            renderBody();
+        }
+        // The effective-access panel uses the same slot on the right: one panel at a time.
+        if (state.panelUser) {
+            state.panelUser = null;
+            buildPanel();
+        }
+        state.review = true;
+        drawReview();
+    }
 
+    // Role edits take effect at once, so the size of the submit is explicit first.
+    function reviewSummary(changes) {
         var users = newMap();
         $.each(changes, function (i, change) { users[change.user] = true; });
+        return 'Apply ' + changes.length + ' change(s) to ' + size(users) + ' user(s)?';
+    }
 
-        // Role edits take effect at once, so make the size of the submit
-        // explicit first. Changing your own roles can remove your own access
-        // to this page and to Splunk administration, so say so; it is allowed.
-        var prompt = 'Apply ' + changes.length + ' change(s) to ' + size(users) + ' user(s)?';
+    // Changing your own roles can remove your own access to this page and to Splunk administration,
+    // so say so first, as an error; it is allowed.
+    function reviewNotes(changes) {
+        var notes = [];
         if (changesOwnRoles(changes)) {
-            prompt += '\n\nThis changes the roles of your own account (' + state.data.user_name +
-                '). Removing roles can lock you out of this page and of Splunk administration.';
+            notes.push({ error: true, text: 'This changes the roles of your own account (' +
+                state.data.user_name + '). Removing roles can lock you out of this page and of Splunk administration.' });
         }
-        prompt += refusedNote();
-        if (!window.confirm(prompt)) {
+        var refused = refusedNote();
+        if (refused) { notes.push({ text: refused }); }
+        return notes;
+    }
+
+    // What a value looks like in the list: an empty Default app takes the roles' default, any other
+    // empty value is just empty.
+    function settingText(field, value) {
+        return common.reviewValueText(value, field === 'defaultApp' ? '(role default)' : '(empty)');
+    }
+
+    var ACTION_LABELS = { unlock: 'Unlock', force_password_change: 'Require a new password' };
+    var ACTION_ORDER = ['unlock', 'force_password_change'];
+
+    // One line per staged change (their count is pendingCount, the Save button's). A user or role the
+    // name filters hide is tagged: the change is kept and saved, and the list is how it is seen. The
+    // hide boxes never hide a staged change, so they are not part of this.
+    function reviewLines() {
+        var lines = [];
+        var labels = newMap();
+        var order = newMap();
+        $.each(state.data.fields, function (i, field) {
+            labels[field.name] = field.label;
+            order[field.name] = i;
+        });
+        var inactive = inactiveFilter();
+        // The same rule as the grid and the export (userShown), so they cannot disagree.
+        var userHidden = function (name) {
+            var row = state.byName[name];
+            if (row) { return !userShown(row, inactive); }
+            return !!state.filter && name.toLowerCase().indexOf(state.filter.toLowerCase()) === -1;
+        };
+        // A user must keep one role (the grid disables the last ticked box; splunkd refuses none). Discarding
+        // the tick of the only role a user would hold leaves them none, so that line's x is locked, and the
+        // note names the unticks to discard first. One pass over the staged ticks, not one per line: a column
+        // box can stage a tick for every user at once.
+        var staged = newMap();   // user -> role -> staged tick
+        var stagedName;
+        for (stagedName in state.rolePending) {
+            var bits = stagedName.split(SEP);
+            if (!staged[bits[0]]) { staged[bits[0]] = newMap(); }
+            staged[bits[0]][bits[2]] = state.rolePending[stagedName];
+        }
+        var lastRoleNote = function (userName, role) {
+            var mine = staged[userName];
+            var row = state.byName[userName];
+            if (!mine || !mine[role] || !row) { return ''; }
+            var others = 0;
+            var unticked = [];
+            $.each(row.roles, function (i, held) {
+                if (held !== role && mine[held] !== false) { others += 1; }
+            });
+            $.each(mine, function (held, tick) {
+                if (held !== role && tick && $.inArray(held, row.roles) === -1) { others += 1; }
+                if (!tick) { unticked.push('"' + held + '"'); }
+            });
+            if (others) { return ''; }
+            unticked.sort();
+            return 'Kept: "' + userName + '" would have no role left. Discard the change to ' +
+                (unticked.length > 1 ? 'one of ' : '') + unticked.join(', ') + ' first.';
+        };
+        var name;
+        var parts;
+        for (name in state.rolePending) {
+            parts = name.split(SEP);
+            var keep = lastRoleNote(parts[0], parts[2]);
+            lines.push({ owner: parts[0], kind: 'tick', key: name, tab: 'roles', field: 'roles', item: parts[2],
+                tabIndex: 0, fieldIndex: 0, where: 'Roles',
+                from: state.explicit[name] === true ? 'ticked' : 'unticked',
+                to: state.rolePending[name] ? 'ticked' : 'unticked',
+                note: keep, locked: keep ? 'A user must keep at least one role.' : '',
+                hidden: userHidden(parts[0]) ||
+                    (!!state.roleFilter && !roleFilterMatches(parts[2])) });
+        }
+        for (name in state.settingPending) {
+            parts = name.split(SEP);
+            lines.push({ owner: parts[0], kind: 'setting', key: name, tab: 'settings', field: parts[1],
+                tabIndex: 1, fieldIndex: order[parts[1]] || 0, where: 'Settings / ' + (labels[parts[1]] || parts[1]),
+                from: settingText(parts[1], state.settingPending[name].previous),
+                to: settingText(parts[1], state.settingPending[name].value),
+                hidden: userHidden(parts[0]) });
+        }
+        for (name in state.actionPending) {
+            parts = name.split(SEP);
+            lines.push({ owner: parts[0], kind: 'action', key: name, tab: 'settings', field: parts[1],
+                tabIndex: 1, fieldIndex: state.data.fields.length + $.inArray(parts[1], ACTION_ORDER),
+                where: 'Settings / ' + (ACTION_LABELS[parts[1]] || parts[1]), hidden: userHidden(parts[0]) });
+        }
+        return lines;
+    }
+
+    function drawReview(focusIndex) {
+        var changes = state.data ? collectChanges() : [];
+        if (!state.review || !changes.length) {
+            state.review = false;
+            common.reviewPanel($root, null);
             return;
         }
+        common.reviewPanel($root, {
+            summary: reviewSummary(changes),
+            notes: reviewNotes(changes),
+            lines: reviewLines(),
+            applyLabel: 'Apply ' + pendingCount() + ' change(s)',
+            onApply: function () {
+                state.review = false;
+                common.reviewPanel($root, null);
+                applySave();
+            },
+            onKeep: function () { closeReview(); },
+            onDiscard: discardReviewLine,
+            focusIndex: focusIndex
+        });
+    }
 
+    // Focus goes to Save when it can take it (changes are still staged), else to the user filter.
+    function focusSaveOrFilter() {
+        var $save = $root.find('.ea-save');
+        ($save.length && !$save.prop('disabled') ? $save : $root.find('.ea-filter')).first().trigger('focus');
+    }
+
+    function closeReview() {
+        state.review = false;
+        common.reviewPanel($root, null);
+        focusSaveOrFilter();
+    }
+
+    // The x on a line undoes the change the way the grid's own controls do, then the grid, the tab
+    // counts and the Save count are brought up to date at once and the list is drawn again.
+    function discardReviewLine(line, index) {
+        if (state.busy || line.locked) { return; }
+        if (line.kind === 'tick') {
+            delete state.rolePending[line.key];
+        } else if (line.kind === 'setting') {
+            delete state.settingPending[line.key];
+        } else {
+            delete state.actionPending[line.key];
+        }
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        refreshTabCounts();
+        if (pendingCount()) {
+            drawReview(index);
+            return;
+        }
+        state.review = false;
+        common.reviewPanel($root, null);
+        state.message = { kind: 'info', lines: ['Nothing left to save: every change was discarded.'] };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        focusSaveOrFilter();
+    }
+
+    // What Apply sends: whatever is staged at that moment, built again so a line discarded in the
+    // review is not in it.
+    function applySave() {
+        var changes = collectChanges();
+        if (!changes.length) { return; }
+        var body = JSON.stringify({ changes: changes });
+
+        state.focusAfterApply = true;
         // What this request carries. Edits made while it is in flight are not
         // in it, so only these are cleared when it succeeds.
         var submitted = snapshotPending();
@@ -402,6 +643,41 @@ require([
         return $tabs;
     }
 
+    // "Not signed in for [ ] days" and the note beside it. The label wraps the box, so its visible
+    // words are the box's name. Typing updates the note and aria-invalid in place (the toolbar is
+    // not rebuilt, so the caret stays) and the grid after the usual pause.
+    function inactiveControl() {
+        var reported = state.data.last_login_reported;
+        var $note = el('span', 'ea-inactive-note').attr({ id: 'ea-inactive-note', 'aria-live': 'polite' });
+        var $input = el('input', 'ea-inactive-days').attr({
+            type: 'text', inputmode: 'numeric', autocomplete: 'off',
+            title: 'Shows only users who have not signed in for at least this many days, ' +
+                'including users who never have. Leave blank to show everyone.'
+        }).val(state.inactiveDaysDraft);
+        if (!reported) { $input.attr('disabled', 'disabled'); }
+        var showNote = function () {
+            var problem = reported ? inactiveFilterFor($input.val()).problem : DAYS_OFF_NOTE;
+            $note.text(problem);
+            if (problem) {
+                $input.attr('aria-describedby', 'ea-inactive-note');
+            } else {
+                $input.removeAttr('aria-describedby');
+            }
+            if (reported && problem) { $input.attr('aria-invalid', 'true'); } else { $input.removeAttr('aria-invalid'); }
+        };
+        $input.on('input', function () {
+            state.inactiveDaysDraft = $(this).val();
+            showNote();
+            filterSoon();
+        });
+        showNote();
+        return $([
+            el('label', 'ea-inactive').append(el('span', null, 'Not signed in for')).append($input)
+                .append(el('span', null, 'days'))[0],
+            $note[0]
+        ]);
+    }
+
     function renderToolbar() {
         var $bar = el('div', 'ea-toolbar');
         var canEdit = state.data.can_edit;
@@ -419,12 +695,14 @@ require([
             filterSoon();
         });
         $bar.append($filter);
+        $bar.append(inactiveControl());
         // Not class ea-filter: the tests (and the page) find "Filter users" by it.
         if (state.tabId === 'roles') {
             $bar.append(el('input', 'ea-role-filter')
                 .attr({
                     type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
-                    title: 'Shows only the role columns whose name contains the text'
+                    title: 'Shows only the role columns whose name contains the text. ' +
+                        'Put a name in double quotes to show only that role.'
                 })
                 .val(state.roleFilterDraft)
                 .on('input', function () {
@@ -486,14 +764,113 @@ require([
         return $box;
     }
 
-    function visibleUsers() {
-        var needle = state.filter.toLowerCase();
-        if (!needle) { return state.data.users; }
-        return $.grep(state.data.users, function (user) {
-            return user.name.toLowerCase().indexOf(needle) !== -1 ||
-                user.realname.toLowerCase().indexOf(needle) !== -1;
-        });
+    // ------------------------------------------------ last sign-in and the inactivity filter
+    //
+    // The model says per user when they last signed in (last_login, an epoch), what that means
+    // (last_login_status: signed_in, never, not_reported) and how many whole days ago it was on the
+    // server's clock (last_login_days). Here it is only shown, filtered on and exported; nothing
+    // about it is ever sent back.
+    var DAYS_MAX = 36500;
+    var DAYS_PROBLEM = 'Not applied: enter a whole number of days from 1 to 36,500, such as 90.';
+    var DAYS_OFF_NOTE = 'Splunk does not report when users last signed in, so this filter is off.';
+
+    // What a "Not signed in for" text asks for: {on, days, problem}. Blank is off, not a problem.
+    // Only digits are accepted (no sign, point or exponent) and the number is bounded, so nothing
+    // typed is used as anything but a count.
+    function inactiveFilterFor(text) {
+        var trimmed = String(text).replace(/^\s+|\s+$/g, '');
+        var off = { on: false, days: 0, problem: '' };
+        if (!trimmed || !state.data || !state.data.last_login_reported) { return off; }
+        if (/^[0-9]{1,6}$/.test(trimmed)) {
+            var days = parseInt(trimmed, 10);
+            if (days >= 1 && days <= DAYS_MAX) { return { on: true, days: days, problem: '' }; }
+        }
+        off.problem = DAYS_PROBLEM;
+        return off;
     }
+
+    function inactiveFilter() { return inactiveFilterFor(state.inactiveDays); }
+
+    function textMatches(user) {
+        var needle = state.filter.toLowerCase();
+        if (!needle) { return true; }
+        return user.name.toLowerCase().indexOf(needle) !== -1 ||
+            user.realname.toLowerCase().indexOf(needle) !== -1;
+    }
+
+    // Never signed in counts as inactive; a user whose sign-in Splunk does not report is neither
+    // (they are left out and counted in the Hidden: line).
+    function userInactive(user, days) {
+        return user.last_login_status === 'never' ||
+            (user.last_login_status === 'signed_in' && user.last_login_days >= days);
+    }
+
+    // The one rule for whether a user is shown: the grid, the review list and the export all use it.
+    function userShown(user, inactive) {
+        return textMatches(user) && (!inactive.on || userInactive(user, inactive.days));
+    }
+
+    function visibleUsers() {
+        var inactive = inactiveFilter();
+        if (!state.filter && !inactive.on) { return state.data.users; }
+        return $.grep(state.data.users, function (user) { return userShown(user, inactive); });
+    }
+
+    // Users the inactivity filter leaves out only because Splunk does not say when they signed in.
+    function unreportedLeftOut(inactive) {
+        if (!inactive.on) { return 0; }
+        return $.grep(state.data.users, function (user) {
+            return textMatches(user) && user.last_login_status === 'not_reported';
+        }).length;
+    }
+
+    function localDate(epoch) {
+        var d = new Date(epoch * 1000);
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+
+    function localDateTime(epoch) {
+        var d = new Date(epoch * 1000);
+        return localDate(epoch) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    function isoUtc(epoch) {
+        return new Date(epoch * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    // days counts whole 24-hour periods on the server's clock, not calendar days: a sign-in 20 hours
+    // ago can carry yesterday's date, so 0 is "less than a day ago", never "today".
+    function daysAgoText(days) {
+        if (days === 0) { return 'less than a day ago'; }
+        return days + (days === 1 ? ' day ago' : ' days ago');
+    }
+
+    // The Settings tab's Last sign-in cell. The date is the browser's local one; the hover text
+    // has the time and how long ago it was.
+    function lastLoginCell(user) {
+        var $td = el('td', 'ea-cell ea-setting-cell');
+        if (user.last_login_status === 'signed_in') {
+            return $td.append(el('time', 'ea-last-login', localDate(user.last_login)).attr({
+                datetime: isoUtc(user.last_login),
+                title: 'Last signed in ' + localDateTime(user.last_login) + ' (your time zone), ' +
+                    daysAgoText(user.last_login_days)
+            }));
+        }
+        if (user.last_login_status === 'never') {
+            return $td.append(el('span', 'ea-none', 'never').attr('title',
+                'This user has not signed in successfully.'));
+        }
+        return $td.append(el('span', 'ea-none', 'not reported').attr('title',
+            'Splunk does not report when this user last signed in.'));
+    }
+
+    // The words for the CSV: an ISO 8601 UTC time, never, or not reported.
+    function lastLoginCsv(user) {
+        if (user.last_login_status === 'signed_in') { return isoUtc(user.last_login); }
+        return user.last_login_status === 'never' ? 'never' : 'not reported';
+    }
+
+    function daysPhrase(days) { return days + ' days or more'; }
 
     // The first column: the user's name, and on a line under it the marks: "you"
     // on the signed-in account and, for an account that cannot be edited here, a
@@ -508,11 +885,19 @@ require([
         if (withBox) {
             $head.append(el('input', 'ea-select-row').attr({
                 type: 'checkbox',
+                // Arrow keys move between a grid's controls; only one is a tab stop (gridKeys).
+                tabindex: '-1',
                 'aria-label': 'Tick or untick every role shown for ' + user.name,
                 title: 'Tick or untick every role shown for ' + user.name
             }));
         }
-        $label.append(el('span', 'ea-user-name', user.name));
+        // A real button: the name opens the effective-access panel (keyboard and screen reader too).
+        var $open = el('button', 'ea-user-name ea-user-open btn-link', user.name).attr({
+            type: 'button', 'data-user': user.name, 'aria-haspopup': 'dialog',
+            title: 'Show the effective access of ' + user.name
+        });
+        if (withBox) { $open.attr('tabindex', '-1'); }
+        $label.append($open);
         if (user.name === state.data.user_name) {
             $tags.append(el('span', 'ea-badge ea-you', 'you'));
         }
@@ -572,11 +957,8 @@ require([
     }
 
     function visibleRoles() {
-        var needle = state.roleFilter.toLowerCase();
-        if (!needle) { return state.data.roles; }
-        return $.grep(state.data.roles, function (role) {
-            return role.name.toLowerCase().indexOf(needle) !== -1;
-        });
+        if (!state.roleFilter) { return state.data.roles; }
+        return $.grep(state.data.roles, function (role) { return roleFilterMatches(role.name); });
     }
 
     // For each user, how many roles they hold (saved or staged) in columns that
@@ -637,10 +1019,12 @@ require([
         return (state.grid && state.grid.outside[userName]) || 0;
     }
 
-    function hiddenNote(grid) {
+    // grid is null on the Settings tab, which has only the not-reported part.
+    function hiddenNote(grid, unreported) {
         var parts = [];
-        if (grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
-        if (grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        if (grid && grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
+        if (grid && grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        if (unreported) { parts.push(unreported + ' user(s) whose last sign-in Splunk does not report'); }
         return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
     }
 
@@ -652,8 +1036,10 @@ require([
     }
 
     function renderViewOptions() {
-        var $row = el('div', 'ea-view-options');
-        var options = [
+        // On the Settings tab the row holds only the note, and renderBody hides it while that is empty.
+        var onRoles = state.tabId === 'roles';
+        var $row = el('div', 'ea-view-options' + (onRoles ? '' : ' ea-note-only'));
+        var options = !onRoles ? [] : [
             { cls: 'ea-hide-empty-rows', prop: 'hideEmptyRows', label: 'Hide rows with no ticks',
                 title: 'Hides users with no tick in the roles shown. A user with an unsaved change stays.' },
             { cls: 'ea-hide-empty-columns', prop: 'hideEmptyColumns', label: 'Hide columns with no ticks',
@@ -673,16 +1059,19 @@ require([
     }
 
     function renderRoles($wrap, users, roles) {
-        var $table = el('table', 'ea-table');
-        var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'User').attr('scope', 'col'));
+        // role=grid: a screen reader passes the arrow keys to the page (see common.gridKeys).
+        var $table = el('table', 'ea-table').attr({ role: 'grid', 'aria-label': 'Roles of each user' });
+        $table.append(common.colGroup(roles.length));
+        var $head = el('tr').attr('data-row', '');
+        $head.append(el('th', 'ea-corner', 'User').attr({ scope: 'col', 'data-col': '' }));
         $.each(roles, function (i, role) {
-            var $th = el('th', 'ea-column').attr('scope', 'col');
+            var $th = el('th', 'ea-column').attr({ scope: 'col', 'data-col': role.name });
             $th.append(el('span', 'ea-column-label').append(el('span', 'ea-column-name', role.name)));
             var title = role.name;
             if (role.imported_roles.length) { title += ' inherits from: ' + role.imported_roles.join(', '); }
             $th.append(el('input', 'ea-select-column').attr({
                 type: 'checkbox',
+                tabindex: '-1',
                 'data-col-index': String(i),
                 'aria-label': 'Tick or untick ' + role.name + ' for every user shown',
                 title: 'Tick or untick ' + role.name + ' for every user shown'
@@ -695,13 +1084,14 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         $.each(users, function (j, user) {
-            var $tr = el('tr').append(userHeader(user, true));
+            var $tr = el('tr').attr('data-row', user.name).append(userHeader(user, true));
             $.each(roles, function (i, role) {
                 var cellKey = key(user.name, 'roles', role.name);
                 var reason = user.inherited[role.name];
                 var $td = el('td', 'ea-cell');
                 var $box = el('input').attr({
                     type: 'checkbox',
+                    tabindex: '-1',
                     'data-user': user.name,
                     'data-item': role.name,
                     'aria-label': user.name + ' / ' + role.name
@@ -717,6 +1107,7 @@ require([
         refreshSelectBoxes($table[0]);
         $wrap.append($table);
         fitColumnHeads($table[0]);
+        common.gridReady($table[0], 'roles');
     }
 
     // ------------------------------------------------- tick boxes in headers
@@ -837,6 +1228,8 @@ require([
             $th.append(el('div', 'ea-attr', field.name));
             $head.append($th);
         });
+        $head.append(el('th', 'ea-setting').append(el('div', null, 'Last sign-in'))
+            .append(el('div', 'ea-attr', 'last_successful_login')));
         $head.append(el('th', 'ea-setting', 'Locked out'));
         $head.append(el('th', 'ea-setting', 'Next sign-in'));
         $table.append(el('thead').append($head));
@@ -864,6 +1257,7 @@ require([
                 if (cellKey in state.settingRefused) { markLength($row.find('.ea-setting-input')); }
                 $tr.append($td);
             });
+            $tr.append(lastLoginCell(user));
             var $locked = el('td', 'ea-cell ea-setting-cell');
             // Splunk can only be told to unlock: locking an account does nothing.
             if (user.locked_out) {
@@ -885,12 +1279,26 @@ require([
         $wrap.append($table.append($body));
     }
 
+    // Why the grid is empty, in the words of the filters that are on.
+    function noUsersText(inactive) {
+        if (!inactive.on) { return 'No users match "' + state.filter + '".'; }
+        if (!state.filter) { return 'No user has gone ' + daysPhrase(inactive.days) + ' without signing in.'; }
+        return 'No users match "' + state.filter + '" and have gone ' + daysPhrase(inactive.days) +
+            ' without signing in.';
+    }
+
     // Redraws the grid only. Stamps the filter it was drawn with so a test
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter });
+        var inactive = inactiveFilter();
+        $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter,
+            'data-inactive': inactive.on ? String(inactive.days) : '' });
         state.grid = null;
+        var unreported = unreportedLeftOut(inactive);
+        var note = hiddenNote(null, unreported);
+        $root.find('.ea-hidden-note').text(note);
+        $root.find('.ea-note-only').toggleClass('ea-note-empty', !note);
         if (!state.data.users.length) {
             updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No users are visible to your account.'));
@@ -898,7 +1306,7 @@ require([
         }
         var users = visibleUsers();
         if (!users.length) {
-            $wrap.append(el('p', 'ea-empty', 'No users match "' + state.filter + '".'));
+            $wrap.append(el('p', 'ea-empty', noUsersText(inactive)));
             updateExportButton();
             return;
         }
@@ -906,9 +1314,11 @@ require([
             var grid = shownGrid(users);
             state.grid = grid;
             $wrap.attr('data-hide', hideStamp());
-            $root.find('.ea-hidden-note').text(hiddenNote(grid));
+            $root.find('.ea-hidden-note').text(hiddenNote(grid, unreported));
             if (!grid.namedRoles && state.roleFilter) {
-                $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
+                $wrap.append(el('p', 'ea-empty', exactRoleFilter() !== null ?
+                    'No role is called "' + state.roleFilter.slice(1, -1) + '".' :
+                    'No roles match "' + state.roleFilter + '".'));
             } else if (!grid.roles.length) {
                 // No role column left means no user has a tick either: name both boxes.
                 $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
@@ -950,7 +1360,7 @@ require([
     }
 
     function isFiltered() {
-        if (state.filter) { return true; }
+        if (state.filter || inactiveFilter().on) { return true; }
         if (state.tabId === 'roles' && state.roleFilter) { return true; }
         var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
         return !!(hidden && (hidden.rows || hidden.columns));
@@ -991,7 +1401,7 @@ require([
                 head.push('defaultApp (from roles)');
             }
         });
-        head.push('locked_out');
+        head.push('last_successful_login', 'locked_out');
         var rows = [head];
         $.each(users, function (i, user) {
             var row = [user.name];
@@ -1001,7 +1411,7 @@ require([
                     row.push(user.defaultAppEffective);
                 }
             });
-            row.push(user.locked_out ? 'Yes' : 'No');
+            row.push(lastLoginCsv(user), user.locked_out ? 'Yes' : 'No');
             rows.push(row);
         });
         return rows;
@@ -1054,8 +1464,19 @@ require([
         if (state.filter) {
             lines.push('Only the users matching "' + state.filter + '" were exported.');
         }
+        var inactive = inactiveFilter();
+        if (inactive.on) {
+            lines.push('Only users who have gone ' + daysPhrase(inactive.days) +
+                ' without signing in were exported.');
+            if (unreportedLeftOut(inactive)) {
+                lines.push(unreportedLeftOut(inactive) +
+                    ' user(s) whose last sign-in Splunk does not report were left out.');
+            }
+        }
         if (grid && state.roleFilter) {
-            lines.push('Only the role columns matching "' + state.roleFilter + '" were exported.');
+            lines.push(exactRoleFilter() !== null ?
+                'Only the role column ' + state.roleFilter + ' was exported.' :
+                'Only the role columns matching "' + state.roleFilter + '" were exported.');
         }
         if (grid && grid.hidden.rows) {
             lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
@@ -1071,24 +1492,416 @@ require([
         render();
     }
 
+    // ------------------------------------------------ effective access panel
+    //
+    // Click a user's name: a read-only side panel with what the user ends up with through all
+    // their roles (indexes, capabilities, search filter, limits, default app), each value with the
+    // role it comes from. It is computed in the page, from the roles' own values the endpoint
+    // sends (common.effectiveAccess, held to its Python twin by a unit test), so it follows the
+    // role ticks and the Default app that are staged and not yet saved. Only the panel is redrawn on a tick, and only
+    // one user's roles are merged. Same shape as App management's panel: non-modal, Close and
+    // Escape, focus to the title and back.
+
+    var ACCESS_DEFAULT_APP = 'launcher';
+    var ACCESS_HINT = 'Click a user\'s name to see what they can search and do through all their ' +
+        'roles, including unsaved role and default app changes.';
+
+    // The roles the user holds with the staged ticks applied: the rule of roleChecked, over every
+    // role (also the columns Filter roles hides).
+    function heldRoles(user) {
+        var held = newMap();
+        var name;
+        var names = [];
+        $.each(user.roles, function (i, role) { held[role] = true; });
+        for (name in state.rolePending) {
+            var parts = name.split(SEP);
+            if (parts[0] === user.name) { held[parts[2]] = state.rolePending[name]; }
+        }
+        for (name in held) {
+            if (held[name]) { names.push(name); }
+        }
+        return names.sort();
+    }
+
+    // The Default app the user would have after Save: the one staged on the Settings tab, else
+    // the saved one. A value the field refused (too long) is not staged, so it never reaches here.
+    function heldDefaultApp(user) {
+        var cellKey = key(user.name, 'defaultApp');
+        return cellKey in state.settingPending ? state.settingPending[cellKey].value : user.defaultApp;
+    }
+
+    // A space between two parts of a line, as a text node: jQuery parses a string given to
+    // append() as markup, so the page never passes it one (the page-script harness refuses it).
+    function gap() {
+        return document.createTextNode(' ');
+    }
+
+    function sourceText(sources) {
+        return 'from ' + $.map(sources, function (s) {
+            return s.via ? s.role + ' (through ' + s.via + ')' : s.role;
+        }).join(', ');
+    }
+
+    function oneSource(role, via) {
+        return sourceText([{ role: role, via: via }]);
+    }
+
+    // Rows for a list, marked against the saved state when the staged ticks change the roles:
+    // {item, status: 'same' | 'added' | 'removed'}.
+    function diffRows(now, saved, keyOf, sorted, changed) {
+        var rows = [];
+        var nowKeys = newMap();
+        var savedKeys = newMap();
+        $.each(saved, function (i, item) { savedKeys[keyOf(item)] = true; });
+        $.each(now, function (i, item) {
+            nowKeys[keyOf(item)] = true;
+            rows.push({ item: item, status: changed && !savedKeys[keyOf(item)] ? 'added' : 'same' });
+        });
+        if (changed) {
+            $.each(saved, function (i, item) {
+                if (!nowKeys[keyOf(item)]) { rows.push({ item: item, status: 'removed' }); }
+            });
+        }
+        if (sorted) {
+            rows.sort(function (a, b) {
+                var x = keyOf(a.item);
+                var y = keyOf(b.item);
+                return x < y ? -1 : (x > y ? 1 : 0);
+            });
+        }
+        return rows;
+    }
+
+    function byNameKey(item) { return item.name; }
+
+    // The limit as one line: the combined value and where it comes from.
+    function limitText(limit) {
+        if (limit.no_limit) { return 'No limit (0 on ' + limit.source.role + ')'; }
+        if (limit.value === null) { return 'Unset'; }
+        return limit.value + ', ' + oneSource(limit.source.role, limit.source.via);
+    }
+
+    function defaultAppInfo(user, access, changed) {
+        if (changed) { return access.default_app; }
+        // What Splunk reports for the roles as saved, not the page's own reading of them.
+        if (user.defaultApp) { return { kind: 'user', value: user.defaultApp, source: null }; }
+        if (user.defaultAppSource && user.defaultAppSource !== 'system') {
+            return { kind: 'role', value: user.defaultAppEffective, source: user.defaultAppSource };
+        }
+        return { kind: 'system', value: user.defaultAppEffective || ACCESS_DEFAULT_APP, source: null };
+    }
+
+    function defaultAppText(info) {
+        if (info.kind === 'user') { return info.value + ', set on the user (overrides the roles)'; }
+        if (info.kind === 'role') { return info.value + ', from ' + info.source; }
+        return 'Splunk\'s default (' + info.value + ')';
+    }
+
+    function accessItem(row, parts) {
+        var $li = el('li', 'ea-access-item');
+        $.each(parts, function (i, part) {
+            $li.append(part);
+        });
+        if (row.status === 'added') {
+            $li.append(gap()).append(el('span', 'ea-unsaved', '(unsaved)'));
+        } else if (row.status === 'removed') {
+            $li.addClass('ea-blocked').append(gap())
+                .append(el('span', 'ea-unsaved', '(removed by an unsaved change)'));
+        }
+        return $li;
+    }
+
+    function accessList(rows, emptyText, describe) {
+        if (!rows.length) { return el('p', 'ea-access-empty', emptyText); }
+        var $ul = el('ul', 'ea-access-list');
+        $.each(rows, function (i, row) { $ul.append(accessItem(row, describe(row.item))); });
+        return $ul;
+    }
+
+    function sourced(name, sources) {
+        return [el('span', 'ea-access-name', name), gap(), el('span', 'ea-source', sourceText(sources))];
+    }
+
+    function accessSection($panel, title, note) {
+        $panel.append(el('h3', null, title));
+        if (note) { $panel.append(el('p', 'ea-source', note)); }
+    }
+
+    function renderIndexes($panel, title, note, rows, blockedBy, emptyText) {
+        accessSection($panel, title, note);
+        $panel.append(accessList(rows, emptyText, function (entry) {
+            var parts = sourced(entry.name, entry.sources);
+            if (blockedBy[entry.name]) {
+                parts.push(gap());
+                parts.push(el('span', 'ea-blocked-note', 'not searchable: disallowed by ' +
+                    blockedBy[entry.name].join(', ')));
+            }
+            return parts;
+        }));
+    }
+
+    // The note's role sentence: which roles the staged ticks add and remove.
+    function roleChangeSentence(user, held) {
+        var savedSet = newMap();
+        var heldSet = newMap();
+        var added = [];
+        var removed = [];
+        var parts = [];
+        $.each(user.roles, function (i, role) { savedSet[role] = true; });
+        $.each(held, function (i, role) {
+            heldSet[role] = true;
+            if (!savedSet[role]) { added.push(role); }
+        });
+        $.each(user.roles.slice().sort(), function (i, role) {
+            if (!heldSet[role]) { removed.push(role); }
+        });
+        if (added.length) { parts.push('adds ' + added.join(', ')); }
+        if (removed.length) { parts.push('removes ' + removed.join(', ')); }
+        return 'Includes unsaved role changes: ' + parts.join('; ') + '.';
+    }
+
+    function buildPanel() {
+        var $old = $root.find('.ea-panel');
+        var scroll = $old.length ? $old[0].scrollTop : 0;
+        $old.remove();
+        var user = state.panelUser && state.data ? state.byName[state.panelUser] : null;
+        $root.toggleClass('ea-panel-open', !!user);
+        if (!user) { return; }
+
+        var held = heldRoles(user);
+        var changed = held.join(SEP) !== user.roles.slice().sort().join(SEP);
+        // changed is about the roles only: the role sections do not depend on the default app, so
+        // an app-only change marks nothing in them.
+        var app = heldDefaultApp(user);
+        var appChanged = (app || '') !== (user.defaultApp || '');
+        var now = common.effectiveAccess(held, state.rolesByName, app);
+        var saved = changed ? common.effectiveAccess(user.roles, state.rolesByName, user.defaultApp) : now;
+
+        var $panel = el('aside', 'ea-panel').attr({ role: 'dialog', 'aria-labelledby': 'ea-panel-title' });
+        $panel.append(el('button', 'btn btn-link ea-panel-close', 'Close').attr('type', 'button')
+            .on('click', closePanel));
+        $panel.append(el('h2', 'ea-panel-title', 'Effective access of ' + user.name)
+            .attr({ tabindex: '-1', id: 'ea-panel-title' }));
+        $panel.append(el('p', 'ea-source', 'Read-only. What ' + user.name + ' gets through all of ' +
+            'their roles, with the role each value comes from.'));
+        if (!state.data.limits) {
+            // The endpoint answered without the roles' access values: splunkd is still running
+            // the previous version of the app's handler (a persistent handler outlives an
+            // upgrade). Merging nothing would show "No capabilities", which is false, so say why.
+            $panel.append(el('p', 'ea-message ea-error ea-panel-warning',
+                'Splunk is still running the previous version of this app\'s endpoint, so ' +
+                user.name + '\'s effective access cannot be shown. Restart Splunk (needed once ' +
+                'after the app is upgraded), then click Reload.').attr('role', 'alert'));
+            $root.append($panel);
+            return;
+        }
+        if (now.unknown_roles.length) {
+            $panel.append(el('p', 'ea-message ea-info ea-panel-warning',
+                'Some of this user\'s roles are not visible to your account, so this view may be ' +
+                'incomplete.').attr('role', 'status'));
+        }
+        if (changed || appChanged) {
+            var sentences = [];
+            if (changed) { sentences.push(roleChangeSentence(user, held)); }
+            if (appChanged) {
+                // The app is quoted so a name that is an ordinary word ("search") reads as a name.
+                sentences.push('Includes an unsaved default app change: ' + (app ?
+                    'sets it to "' + app + '".' : 'clears the user\'s own, so their roles decide.'));
+            }
+            $panel.append(el('p', 'ea-unsaved-note', sentences.join(' ')));
+        }
+
+        // Roles: held first, then reached through imports; a role the account cannot see is named.
+        accessSection($panel, 'Roles');
+        var roleRows = diffRows(now.roles, saved.roles, byNameKey, false, changed);
+        $.each(now.unknown_roles, function (i, role) {
+            roleRows.push({ item: { name: role, via: null, unknown: true }, status: 'same' });
+        });
+        $panel.append(accessList(roleRows, 'No roles.', function (role) {
+            if (role.unknown) {
+                return [el('span', 'ea-access-name', role.name), gap(),
+                    el('span', 'ea-source', '(not visible to your account: its access is not included)')];
+            }
+            return [el('span', 'ea-access-name', role.name), gap(),
+                el('span', 'ea-source', role.via ? 'through ' + role.via : 'held directly')];
+        }));
+
+        var blockedNow = newMap();
+        $.each(now.blocked, function (i, b) { blockedNow[b.name] = b.by; });
+        renderIndexes($panel, 'Searchable indexes',
+            'Entries are shown as written on the roles. * does not cover indexes that start with ' +
+            'an underscore; _* does.',
+            diffRows(now.indexes_allowed, saved.indexes_allowed, byNameKey, true, changed),
+            blockedNow, 'No indexes are searchable.');
+        renderIndexes($panel, 'Default indexes', 'Searched when a search names no index.',
+            diffRows(now.indexes_default, saved.indexes_default, byNameKey, true, changed),
+            blockedNow, 'No default indexes.');
+        accessSection($panel, 'Not searchable', 'Indexes the user\'s roles disallow, whatever ' +
+            'another role allows.');
+        $panel.append(accessList(
+            diffRows(now.indexes_disallowed, saved.indexes_disallowed, byNameKey, true, changed),
+            'No role disallows an index.', function (entry) { return sourced(entry.name, entry.sources); }));
+
+        accessSection($panel, 'Capabilities (' + now.capabilities.length + ')');
+        $panel.append(accessList(
+            diffRows(now.capabilities, saved.capabilities, byNameKey, true, changed),
+            'No capabilities.', function (entry) { return sourced(entry.name, entry.sources); }));
+
+        accessSection($panel, 'Search filter');
+        if (now.filters.length) {
+            $panel.append(el('p', 'ea-source', 'Events matching any of these filters (Splunk ' +
+                'combines them with OR). A role with no filter does not lift them.'));
+        }
+        $panel.append(accessList(
+            diffRows(now.filters, saved.filters, function (f) {
+                return f.filter + SEP + f.source.role;
+            }, false, changed),
+            'No search filter: the user\'s searches are not restricted by one.', function (entry) {
+                return [el('code', 'ea-filter-text', entry.filter), gap(),
+                    el('span', 'ea-source', oneSource(entry.source.role, entry.source.via))];
+            }));
+
+        accessSection($panel, 'Limits', 'Where roles disagree, Splunk applies the highest value; ' +
+            '0 means no limit. Unset (-1) is ignored.');
+        var $limits = el('ul', 'ea-access-list');
+        $.each(state.data.limits || [], function (i, limit) {
+            if (!limit.combined) { return; }
+            var text = limitText(now.limits[limit.name]);
+            var $li = el('li', 'ea-access-item')
+                .append(el('span', 'ea-access-name', limit.label))
+                .append(gap()).append(el('span', 'ea-attr', limit.name))
+                .append(el('div', null, text));
+            if (changed && text !== limitText(saved.limits[limit.name])) {
+                $li.append(el('span', 'ea-unsaved', '(unsaved; was ' +
+                    limitText(saved.limits[limit.name]) + ')'));
+            }
+            $limits.append($li);
+        });
+        $panel.append($limits);
+        var perRole = $.grep(state.data.limits || [], function (limit) { return !limit.combined; });
+        if (perRole.length) {
+            $panel.append(el('h4', null, 'Per role'));
+            $panel.append(el('p', 'ea-source', 'How Splunk combines these across roles has not been ' +
+                'checked, so each role\'s value is shown.'));
+            $.each(perRole, function (i, limit) {
+                var $li = el('div', 'ea-access-item')
+                    .append(el('span', 'ea-access-name', limit.label))
+                    .append(gap()).append(el('span', 'ea-attr', limit.name));
+                var rows = diffRows(now.per_role[limit.name], saved.per_role[limit.name],
+                    function (v) { return v.role + SEP + v.value; }, false, changed);
+                $panel.append($li).append(accessList(rows, 'No role sets it.', function (v) {
+                    return [el('span', 'ea-access-name', String(v.value)), gap(),
+                        el('span', 'ea-source', oneSource(v.role, v.via))];
+                }));
+            });
+        }
+
+        accessSection($panel, 'Default app');
+        var info = defaultAppInfo(user, now, changed || appChanged);
+        var $app = el('p', 'ea-access-item', defaultAppText(info));
+        if ((changed || appChanged) &&
+                defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {
+            $app.append(gap()).append(el('span', 'ea-unsaved', '(unsaved; was ' +
+                defaultAppText(defaultAppInfo(user, saved, false)) + ')'));
+        }
+        $panel.append($app);
+
+        $root.append($panel);
+        $panel[0].scrollTop = scroll;
+    }
+
+    function openPanel(userName) {
+        state.panelUser = userName;
+        buildPanel();
+        $root.find('#ea-panel-title').trigger('focus');
+    }
+
+    function closePanel() {
+        var userName = state.panelUser;
+        state.panelUser = null;
+        buildPanel();
+        // The name may no longer be drawn (a filter hides the row): the filter field is next best.
+        var $name = $root.find('.ea-user-open').filter(function () {
+            return this.getAttribute('data-user') === userName;
+        });
+        ($name.length ? $name : $root.find('.ea-filter')).first().trigger('focus');
+    }
+
+    // Redraws the panel after a role tick, when it is the open user's (or a column box ticked
+    // several users).
+    function refreshPanel(userName) {
+        if (state.panelUser && (!userName || userName === state.panelUser)) { buildPanel(); }
+    }
+
+    $root.on('click', '.ea-user-open', function () {
+        openPanel(this.getAttribute('data-user'));
+    });
+
+    $(document).on('keydown.easyadmin-users', function (event) {
+        if (event.key === 'Escape' && state.panelUser) { closePanel(); }
+    });
+
+    // The wording behind "How this page works": everything the key above the grid does not show.
     function legend() {
         if (state.tabId === 'roles') {
-            return 'A tick means the user holds the role directly. A shaded cell is already ' +
+            return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
                 'effective through another of the user\'s roles (hover for the reason). ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
-                'Filter roles shows only the role columns whose name contains the text; an unsaved ' +
+                'Filter roles shows only the role columns whose name contains the text (put a name in ' +
+                'double quotes to show only that role); an unsaved ' +
                 'change on a role it hides is kept and still counted in Save. ' +
                 'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
-                'an unsaved change stays. ' +
+                'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
+                'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
+                'Space ticks, and Tab moves on past the grid. ' +
+                'Not signed in for N days shows only users who have gone that long without signing in, ' +
+                'users who never have included (leave it blank to show everyone); it works on both tabs. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
         }
-        return 'Each field is the value set on the user itself. An empty default app means the ' +
+        return ACCESS_HINT + ' Not signed in for N days shows only users who have gone that long without ' +
+            'signing in, users who never have included; leave it blank to show everyone. ' +
+            'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
+            'Last sign-in is the date Splunk last saw the user sign in successfully, in your time zone ' +
+            '(hover for the time); it is read-only and "never" means no successful sign-in. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
             'stays empty after a save.';
+    }
+
+    // The key above the grid: a sample of each look a cell can have on this tab, labelled in
+    // words. Only the looks that can occur: no unsaved change without edit rights or when every
+    // listed user is read-only, and no read-only sample when every listed user is editable.
+    function keyItems() {
+        var items = [];
+        var roles = state.tabId === 'roles';
+        var readOnly = $.grep(state.data.users, function (user) { return !user.editable; }).length;
+        if (roles) {
+            items.push({sample: common.keySample('', common.keyCheckbox(true)), label: 'Ticked: held directly'});
+            items.push({sample: common.keySample('ea-effective', common.keyCheckbox(false)),
+                label: 'Shaded: inherited'});
+        }
+        if (state.data.can_edit && readOnly < state.data.users.length) {
+            items.push({sample: common.keySample('ea-changed',
+                roles ? common.keyCheckbox(true) : el('span', 'ea-key-text', 'value')), label: 'Outlined: unsaved'});
+        }
+        if (readOnly) {
+            items.push({sample: common.keySample('ea-key-badge', el('span', 'ea-badge ea-readonly', 'read-only')),
+                label: 'Read-only: managed elsewhere'});
+        }
+        return items;
+    }
+
+    function renderLegend() {
+        var $legend = el('div', 'ea-legend');
+        var items = keyItems();
+        if (items.length) { $legend.append(common.keyList(items)); }
+        $legend.append(common.helpDisclosure(state.helpOpen, function (open) {
+            state.helpOpen = open;
+        }, legend()));
+        return $legend;
     }
 
     function render() {
@@ -1111,12 +1924,20 @@ require([
         }
         $root.append(renderTabs());
         $root.append(renderToolbar());
-        if (state.tabId === 'roles') { $root.append(renderViewOptions()); }
+        $root.append(renderViewOptions());
         $root.append(renderMessage());
-        $root.append(el('p', 'ea-legend', legend()));
+        $root.append(renderLegend());
         $root.append(el('div', 'ea-table-wrap'));
         renderBody();
         updateSaveButtons();
+        buildPanel();
+        drawReview();
+        if (state.focusAfterApply && !state.busy) {
+            // After a save the page is redrawn and focus would be lost: Save if failures kept
+            // changes staged, otherwise the filter.
+            state.focusAfterApply = false;
+            focusSaveOrFilter();
+        }
     }
 
     function refreshTabCounts() {
@@ -1148,6 +1969,7 @@ require([
         guardRow($(this).closest('tr'), state.byName[this.getAttribute('data-user')]);
         lineChanged(this);
         refreshTabCounts();
+        refreshPanel(this.getAttribute('data-user'));
     });
 
     function unticked(input) { return !input.checked; }
@@ -1215,6 +2037,7 @@ require([
         });
         refreshSelectBoxes(table);
         refreshTabCounts();
+        refreshPanel();
         // Only the message box is replaced: a full render would redraw a grid
         // of thousands of rows. A bulk tick that kept nothing also clears the
         // last "kept" note, which no longer describes the grid.
@@ -1249,6 +2072,8 @@ require([
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', cellKey in state.settingPending);
         markLength(this);
+        // Only the Default app is in the effective-access panel; no other setting needs a redraw.
+        if (field === 'defaultApp') { refreshPanel(userName); }
         // Add the x only if there is none: a recreated button would swallow the click that
         // caused this blur (change fires on mousedown, click on mouseup).
         var $row = $cell.find('.ea-setting-row');
@@ -1286,6 +2111,7 @@ require([
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
+        if (field === 'defaultApp') { refreshPanel(userName); }
         $input.trigger('focus');
     });
 
@@ -1308,6 +2134,9 @@ require([
         return undefined;
     });
 
+    common.columnHighlight($root);
+    // Last, after every page handler on the root: it reads the disabled state they set.
+    common.gridKeys($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it
@@ -1318,6 +2147,22 @@ require([
     require(['splunkjs/mvc/simplexml/ready!'], function () {
         var root = document.getElementById('easyadmin-users');
         if (!root) { return; }
+        // The shared splunkIsDark lives in the file that failed, so this repeats its rule: the
+        // first opaque background behind the panel, dark when its luminance is below 0.2. It
+        // runs before the alert is drawn so the message is never a pale box on a dark page.
+        var dark = false;
+        for (var node = root.parentNode; node && node.nodeType === 1; node = node.parentNode) {
+            var rgb = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/
+                .exec(window.getComputedStyle(node).backgroundColor || '');
+            if (!rgb || (rgb[4] !== undefined && parseFloat(rgb[4]) === 0)) { continue; }
+            var lin = function (v) {
+                var c = parseFloat(v) / 255;
+                return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+            };
+            dark = 0.2126 * lin(rgb[1]) + 0.7152 * lin(rgb[2]) + 0.0722 * lin(rgb[3]) < 0.2;
+            break;
+        }
+        root.classList.toggle('ea-dark', dark);
         var missing = (err && err.requireModules) || [];
         var message = document.createElement('div');
         message.className = 'ea-message ea-error';

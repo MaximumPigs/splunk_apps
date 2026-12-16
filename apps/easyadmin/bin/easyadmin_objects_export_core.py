@@ -51,7 +51,6 @@ query string; it changes nothing on the server.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
-import base64
 import io
 import logging
 import re
@@ -65,6 +64,7 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
 
 import easyadmin_apps_core as apps_core
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 import easyadmin_export_core as export_core
 from easyadmin_core import EasyAdminError, GatewayError, as_text
 
@@ -460,9 +460,13 @@ def build_zip(files):
 
 
 def _filename(objects):
+    # The app name is whatever splunkd listed; one the download header would
+    # refuse (core.FILENAME_RE) gives the plain name rather than a failed export.
     apps_in = set(obj[2] for obj in objects)
     if len(apps_in) == 1:
-        return "%s-knowledge-objects.zip" % next(iter(apps_in))
+        name = "%s-knowledge-objects.zip" % next(iter(apps_in))
+        if core.FILENAME_RE.match(name):
+            return name
     return "knowledge-objects.zip"
 
 
@@ -471,7 +475,7 @@ def _type_order(ref):
 
 
 def export_objects(gateway, document, user="unknown"):
-    """The JSON payload of one export (see the module docstring), or an error with its status."""
+    """One export as a core.FileResult (see the module docstring), or an error with its status."""
     if "admin_all_objects" not in gateway.caller_capabilities():
         raise EasyAdminError(NEEDS_CAPABILITY, status=403)
     refs, mode, file_mode, permissions = parse_export_request(document)
@@ -506,13 +510,14 @@ def export_objects(gateway, document, user="unknown"):
     total = sum(len(data) for data in files.values())
     if total > export_core.MAX_EXPORT_BYTES:
         raise EasyAdminError("The selection is %s, over the %s an export may hold."
-                             % (export_core._megabytes(total), export_core._megabytes(export_core.MAX_EXPORT_BYTES)),
+                             % (core.megabytes(total), core.megabytes(export_core.MAX_EXPORT_BYTES)),
                              status=413)
     archive = build_zip(files)
     logger.info("User %s exported knowledge objects: objects=%d mode=%s files=%s permissions=%s bytes=%d "
                 "from_default=%d not_exported=%d", user, len(exported), mode, file_mode, permissions, len(archive),
                 len(from_default), len(not_exported))
-    return {"filename": _filename(exported), "bytes": len(archive), "raw_bytes": total, "files": len(files),
-            "objects": len(exported), "mode": mode, "file_mode": file_mode, "permissions": permissions,
-            "from_default": from_default, "not_exported": not_exported,
-            "data": base64.b64encode(archive).decode("ascii")}
+    name = _filename(exported)
+    summary = {"filename": name, "bytes": len(archive), "raw_bytes": total, "files": len(files),
+               "objects": len(exported), "mode": mode, "file_mode": file_mode, "permissions": permissions,
+               "from_default": from_default, "not_exported": not_exported}
+    return core.FileResult(name, archive, "application/zip", summary)

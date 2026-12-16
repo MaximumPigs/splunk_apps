@@ -1,0 +1,343 @@
+"""Unit tests of restcollector_http with a scripted transport (no network)."""
+import email.message
+import io
+import ssl
+import urllib.error
+import urllib.request
+import urllib.response
+
+import pytest
+
+import restcollector_core as core
+import restcollector_http as http
+
+
+def prepared(url="https://a.example.test/x", method="GET", headers=(("X-Key", "secret-key"),), body=None):
+    return core.PreparedRequest(method, url, list(headers), body)
+
+
+def reply(code=200, body=b"[]", headers=None, url="https://a.example.test/x"):
+    message = email.message.Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    response = urllib.response.addinfourl(io.BytesIO(body), message, url, code)
+    response.msg = "scripted"
+    return response
+
+
+class ScriptedHTTPS(urllib.request.BaseHandler):
+    """Stands in for HTTPSHandler: answers each request from a script and records them."""
+
+    handler_order = 100
+
+    def __init__(self, script):
+        self.script = script  # url -> reply or exception, or a callable(request)
+        self.seen = []
+
+    def https_open(self, req):
+        self.seen.append(req)
+        answer = self.script[req.full_url]
+        if callable(answer):
+            answer = answer(req)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def opener_for(script):
+    scripted = ScriptedHTTPS(script)
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.UnknownHandler(), scripted, urllib.request.HTTPDefaultErrorHandler(),
+                    http.SafeRedirectHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener, scripted
+
+
+# ------------------------------------------------------------------ TLS
+
+def test_the_context_always_verifies():
+    context = http.make_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname is True
+    assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+
+
+def test_the_real_opener_has_no_plain_http_handler():
+    opener = http.make_opener()
+    names = {type(handler).__name__ for handler in opener.handlers}
+    assert "HTTPHandler" not in names
+    assert {"FTPHandler", "FileHandler", "DataHandler"}.isdisjoint(names)
+    https = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPSHandler)]
+    assert len(https) == 1
+    assert https[0]._context.verify_mode == ssl.CERT_REQUIRED
+    assert https[0]._context.check_hostname is True
+
+
+def test_plain_http_is_refused_before_anything_is_sent():
+    opener, scripted = opener_for({})
+    with pytest.raises(core.SettingError):
+        http.fetch(prepared(url="http://a.example.test/x"), 5, opener)
+    assert scripted.seen == []
+
+
+# ------------------------------------------------------------- the answer
+
+def test_a_2xx_answer_returns_status_type_and_body():
+    opener, scripted = opener_for({"https://a.example.test/x": reply(200, b'[{"a":1}]', {"Content-Type": "application/json"})})
+    result = http.fetch(prepared(), 5, opener)
+    assert (result.status, result.content_type, result.body) == (200, "application/json", b'[{"a":1}]')
+    sent = scripted.seen[0]
+    assert sent.get_header("X-key") == "secret-key"
+    assert sent.get_method() == "GET"
+
+
+def test_body_and_verb_are_sent():
+    opener, scripted = opener_for({"https://a.example.test/x": reply()})
+    http.fetch(prepared(method="PUT", body=b"abc", headers=[("Content-Type", "text/x")]), 5, opener)
+    assert scripted.seen[0].get_method() == "PUT"
+    assert scripted.seen[0].data == b"abc"
+
+
+@pytest.mark.parametrize("code", [400, 401, 404, 429, 500, 503])
+def test_a_non_2xx_answer_is_an_http_status_error_without_the_body(code):
+    answer = reply(code, b"SECRET BODY with token=abc")
+    opener, _ = opener_for({"https://a.example.test/x": answer})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener)
+    assert info.value.status == code
+    assert "SECRET" not in str(info.value)
+
+
+def test_transport_failures_pass_through_for_describe_error():
+    for failure in (TimeoutError("t"), ConnectionResetError("r"),
+                    urllib.error.URLError(ssl.SSLCertVerificationError("c"))):
+        opener, _ = opener_for({"https://a.example.test/x": failure})
+        with pytest.raises(type(failure)):
+            http.fetch(prepared(), 5, opener)
+
+
+# ------------------------------------------------------------ size cap
+
+class Stream:
+    def __init__(self, chunks, length=None, fail=None):
+        self.chunks = list(chunks)
+        self.headers = {"Content-Length": length} if length is not None else {}
+        self.fail = fail
+        self.reads = 0
+        self.closed = False
+        self.status = 200
+
+    def read(self, n=-1):
+        self.reads += 1
+        if not self.chunks:
+            if self.fail:
+                raise self.fail
+            return b""
+        return self.chunks.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+class OneShot:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def open(self, request, timeout=None):
+        return self.stream
+
+
+def test_a_declared_length_over_the_cap_is_refused_before_reading():
+    stream = Stream([b"x"], length="101")
+    with pytest.raises(core.ResponseTooLarge):
+        http.fetch(prepared(), 5, OneShot(stream), cap=100)
+    assert stream.reads == 0 and stream.closed
+
+
+def test_a_streamed_body_over_the_cap_is_refused():
+    stream = Stream([b"x" * 60, b"x" * 41])
+    with pytest.raises(core.ResponseTooLarge):
+        http.fetch(prepared(), 5, OneShot(stream), cap=100)
+    assert stream.closed
+
+
+def test_exactly_the_cap_is_accepted():
+    stream = Stream([b"x" * 60, b"x" * 40])
+    assert len(http.fetch(prepared(), 5, OneShot(stream), cap=100).body) == 100
+
+
+def test_the_real_cap_is_16_mib():
+    assert core.MAX_RESPONSE_BYTES == 16 * 1024 * 1024
+
+
+def test_a_reset_mid_read_is_raised_and_the_stream_closed():
+    stream = Stream([b"abc"], fail=ConnectionResetError("reset"))
+    with pytest.raises(ConnectionResetError):
+        http.fetch(prepared(), 5, OneShot(stream))
+    assert stream.closed
+
+
+def test_a_server_that_trickles_is_stopped_by_the_overall_deadline():
+    ticks = iter(range(0, 100000, 400))
+    stream = Stream([b"x"] * 50)
+    with pytest.raises(TimeoutError):
+        http.fetch(prepared(), 5, OneShot(stream), clock=lambda: next(ticks))
+
+
+# ------------------------------------------------------------- redirects
+
+START = "https://a.example.test/x"
+
+
+def test_a_redirect_to_https_on_the_same_host_keeps_the_headers():
+    opener, scripted = opener_for({
+        START: reply(302, b"", {"Location": "https://a.example.test/y"}),
+        "https://a.example.test/y": reply(200, b"[1]"),
+    })
+    assert http.fetch(prepared(), 5, opener).body == b"[1]"
+    assert scripted.seen[1].get_header("X-key") == "secret-key"
+
+
+def test_a_relative_redirect_is_followed():
+    opener, scripted = opener_for({
+        START: reply(301, b"", {"Location": "/z"}),
+        "https://a.example.test/z": reply(200, b"[2]"),
+    })
+    assert http.fetch(prepared(), 5, opener).body == b"[2]"
+
+
+def test_a_redirect_to_another_host_drops_the_configured_headers():
+    opener, scripted = opener_for({
+        START: reply(302, b"", {"Location": "https://b.example.test/y"}),
+        "https://b.example.test/y": reply(200, b"[3]"),
+    })
+    assert http.fetch(prepared(headers=[("X-Key", "secret-key"), ("User-Agent", "u")]), 5, opener).body == b"[3]"
+    assert scripted.seen[1].get_header("X-key") is None
+    assert scripted.seen[1].get_header("User-agent") is None
+
+
+def test_a_redirect_to_another_port_drops_the_configured_headers():
+    opener, scripted = opener_for({
+        START: reply(302, b"", {"Location": "https://a.example.test:8443/y"}),
+        "https://a.example.test:8443/y": reply(200, b"[3]"),
+    })
+    http.fetch(prepared(), 5, opener)
+    assert scripted.seen[1].get_header("X-key") is None
+
+
+@pytest.mark.parametrize("target", ["http://a.example.test/y", "ftp://a.example.test/y", "file:///etc/passwd",
+                                    "https://user:pw@a.example.test/y"])
+def test_a_redirect_to_anything_but_plain_https_is_refused(target):
+    opener, scripted = opener_for({START: reply(302, b"", {"Location": target})})
+    with pytest.raises((core.RedirectRefused, urllib.error.HTTPError)):
+        http.fetch(prepared(), 5, opener)
+    assert len(scripted.seen) == 1
+
+
+@pytest.mark.parametrize("code", [307, 308])
+@pytest.mark.parametrize("target", ["https://b.example.test/y", "https://a.example.test/y"])
+def test_a_307_or_308_post_is_never_replayed(code, target):
+    # urllib refuses to repeat a POST body for these codes; so does this module.
+    opener, scripted = opener_for({START: reply(code, b"", {"Location": target})})
+    with pytest.raises(core.RedirectRefused):
+        http.fetch(prepared(method="POST", body=b"payload"), 5, opener)
+    assert len(scripted.seen) == 1
+
+
+def test_a_303_post_becomes_a_get_without_a_body():
+    opener, scripted = opener_for({
+        START: reply(303, b"", {"Location": "https://a.example.test/y"}),
+        "https://a.example.test/y": reply(200, b"[]"),
+    })
+    http.fetch(prepared(method="POST", body=b"payload"), 5, opener)
+    assert scripted.seen[1].get_method() == "GET" and scripted.seen[1].data is None
+
+
+def test_a_redirect_loop_stops_after_the_limit():
+    opener, scripted = opener_for({START: reply(302, b"", {"Location": START})})
+    # Each hop needs a fresh reply: the scripted one is read once.
+    scripted.script[START] = lambda req: reply(302, b"", {"Location": START})
+    with pytest.raises(core.RedirectRefused):
+        http.fetch(prepared(), 5, opener)
+    assert len(scripted.seen) <= core.MAX_REDIRECTS + 1
+
+
+def test_a_redirect_with_no_location_is_a_refused_redirect():
+    opener, _ = opener_for({START: reply(302, b"")})
+    with pytest.raises(core.RedirectRefused):
+        http.fetch(prepared(), 5, opener)
+
+
+@pytest.mark.parametrize("code", [300, 304, 305])
+def test_a_3xx_that_is_not_a_redirect_is_reported_as_its_status(code):
+    # A 304 is an answer (Not Modified), not a redirect that went wrong: the
+    # log must say "HTTP 304", not blame a redirect target.
+    opener, _ = opener_for({START: reply(code, b"")})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener)
+    assert core.describe_error(info.value) == "the server answered HTTP %d" % code
+
+
+# ------------------------------------------------- review findings (security)
+
+class Endless:
+    """A body that must never be read without a limit."""
+
+    def __init__(self):
+        self.read_sizes = []
+
+    def read(self, n=-1):
+        assert n is not None and n >= 0, "unbounded read of a redirect body"
+        self.read_sizes.append(n)
+        return b"x" * n
+
+    def close(self):
+        pass
+
+
+def test_a_redirect_body_is_never_read_without_a_limit():
+    endless = Endless()
+    message = email.message.Message()
+    message["Location"] = "https://a.example.test/y"
+    redirect = urllib.response.addinfourl(endless, message, START, 302)
+    redirect.msg = "scripted"
+    opener, scripted = opener_for({START: redirect, "https://a.example.test/y": reply(200, b"[5]")})
+    assert http.fetch(prepared(), 5, opener).body == b"[5]"
+    assert endless.read_sizes and max(endless.read_sizes) <= 4096
+
+
+def test_a_real_socket_that_trickles_is_stopped_by_the_deadline(monkeypatch):
+    """read(n) on a real response waits for n bytes, each arriving inside the
+    socket timeout; the deadline must still fire."""
+    import http.client as httpclient
+    import socket
+    import threading
+    import time
+
+    ours, theirs = socket.socketpair()
+    stop = threading.Event()
+
+    def trickle():
+        theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nContent-Type: text/plain\r\n\r\n")
+        while not stop.is_set():
+            try:
+                theirs.sendall(b"x")
+            except OSError:
+                return
+            time.sleep(0.05)
+
+    worker = threading.Thread(target=trickle, daemon=True)
+    worker.start()
+    ours.settimeout(5)
+    response = httpclient.HTTPResponse(ours)
+    response.begin()
+    monkeypatch.setattr(http, "MAX_TOTAL_SECONDS", 1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            http.fetch(prepared(), 5, OneShot(response))
+        assert time.monotonic() - started < 4
+    finally:
+        stop.set()
+        ours.close()
+        theirs.close()

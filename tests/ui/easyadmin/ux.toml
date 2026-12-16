@@ -13,7 +13,7 @@ scope = "#easyadmin-roles"
 settle_ms = 1500
 
 # The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
-# cap so one ticked cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+# cap so one ticked cell exceeds it; the refusal comes before the review opens, so nothing is sent.
 [[views.role_management.states]]
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
@@ -23,6 +23,44 @@ click = [
 ]
 ready = "#easyadmin-roles .ea-message.ea-error"
 
+# The Review changes panel Save opens: one ticked cell staged, nothing is sent.
+[[views.role_management.states]]
+name = "review"
+click = [
+    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-roles .ea-save',
+]
+ready = "#easyadmin-roles .ea-review"
+
+# The inline form that stages a new role, open and empty.
+[[views.role_management.states]]
+name = "new-role-form"
+click = ['#easyadmin-roles .ea-new-role-open']
+ready = "#easyadmin-roles .ea-new-role input"
+
+# A role cloned from the first role listed, staged: its row, marked new, with the source's ticks.
+# Nothing is saved.
+[[views.role_management.states]]
+name = "staged-clone"
+click = [
+    '#easyadmin-roles .ea-clone',
+    '#easyadmin-roles .ea-new-role-stage',
+]
+ready = "#easyadmin-roles th.ea-role-new"
+
+# The column under the pointer lit: the click leaves the pointer and focus on one box, and stages
+# one tick that is never saved.
+[[views.role_management.states]]
+name = "column-highlight"
+click = ['#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)']
+ready = "#easyadmin-roles col.ea-col-hover"
+
+# "How this page works" opened: the wording the key above the grid leaves out.
+[[views.role_management.states]]
+name = "help-open"
+click = ['#easyadmin-roles .ea-legend summary']
+ready = "#easyadmin-roles details.ea-help[open]"
+
 [views.user_management]
 # The grid exists only once the user model has loaded and rendered.
 ready = "#easyadmin-users table.ea-table"
@@ -30,7 +68,7 @@ scope = "#easyadmin-users"
 settle_ms = 1500
 
 # The refusal shown when Save would send more than the page's cap. The page's test hook lowers the
-# cap so one ticked role cell exceeds it; the refusal comes before the confirmation, so nothing is sent.
+# cap so one ticked role cell exceeds it; the refusal comes before the review opens, so nothing is sent.
 [[views.user_management.states]]
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
@@ -39,6 +77,33 @@ click = [
     '#easyadmin-users .ea-save',
 ]
 ready = "#easyadmin-users .ea-message.ea-error"
+
+# The Review changes panel Save opens: one ticked role cell staged, nothing is sent.
+[[views.user_management.states]]
+name = "review"
+click = [
+    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-users .ea-save',
+]
+ready = "#easyadmin-users .ea-review"
+
+# The effective-access panel for the first user listed, open on the saved state.
+[[views.user_management.states]]
+name = "effective-access"
+click = ['#easyadmin-users .ea-user-open']
+ready = "#easyadmin-users .ea-panel"
+
+# The column under the pointer lit, as on Role management.
+[[views.user_management.states]]
+name = "column-highlight"
+click = ['#easyadmin-users td.ea-cell input[data-item]:not(:disabled)']
+ready = "#easyadmin-users col.ea-col-hover"
+
+# "How this page works" opened: the wording the key above the grid leaves out.
+[[views.user_management.states]]
+name = "help-open"
+click = ['#easyadmin-users .ea-legend summary']
+ready = "#easyadmin-users details.ea-help[open]"
 
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
@@ -78,6 +143,40 @@ click = [
 ]
 ready = "#easyadmin-apps .ea-panel .ea-export-choice"
 
+# The Table view of the same objects (built-in apps shown, so it is long enough to judge the
+# columns, the sort arrow and the sharing badges in both themes).
+[[views.app_management.states]]
+name = "table"
+click = [
+    '#easyadmin-apps input[data-fid="builtin"]',
+    '#easyadmin-apps button[data-fid="view:table"]',
+]
+ready = "#easyadmin-apps table.ea-objtable"
+
+# One object ticked in the Table view: the selection bar over the table, and the header's half-ticked box.
+[[views.app_management.states]]
+name = "table-ticked"
+click = [
+    '#easyadmin-apps input[data-fid="builtin"]',
+    '#easyadmin-apps button[data-fid="view:table"]',
+    '#easyadmin-apps table.ea-objtable tbody .ea-select',
+]
+ready = '#easyadmin-apps .ea-selection button[data-fid="delete-selected"]'
+
 # There is no state for a staged move (the struck "moving to" row): a state can only click, which
 # cannot choose a destination app, and the dev Splunk has no object that can be moved. The UI test
 # test_a_staged_move_stays_in_its_old_app_struck_through draws and checks that row in both themes.
+
+# "How this page works" opened: the wording the key above the boxes leaves out.
+[[views.app_management.states]]
+name = "help-open"
+click = ['#easyadmin-apps .ea-legend summary']
+ready = "#easyadmin-apps details.ea-help[open]"
+
+[views.recent_changes]
+# A Classic dashboard table: it holds a table element only once the search has returned rows.
+ready = "#ea_changes table"
+# The page's own panels (the table and the two explanations); the time picker and dropdowns are
+# Splunk's own controls and stay outside the scope.
+scope = "#ea_changes"
+settle_ms = 1500

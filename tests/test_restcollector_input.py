@@ -1,0 +1,366 @@
+"""Unit tests of the restcollector input script with a fake event writer and transport."""
+import io
+import json
+import logging
+import os
+import urllib.error
+import xml.etree.ElementTree as ET
+
+import pytest
+
+import restcollector as rc
+import restcollector_core as core
+
+STANZA = "restcollector://my_collector"
+HOST = "secret-host.example.test"
+URL = "https://%s/private/path-9f8e?token=abc123" % HOST
+NOW = 1_700_000_000
+
+
+class FakeWriter:
+    def __init__(self):
+        self.events = []
+
+    def write_event(self, event):
+        self.events.append(event)
+
+
+class Reply:
+    def __init__(self, body=b"[]", status=200, content_type="application/json"):
+        self.body = io.BytesIO(body)
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+
+    def read(self, n=-1):
+        return self.body.read(n)
+
+    def close(self):
+        pass
+
+
+class Transport:
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer.status >= 300:  # what the real opener's HTTPErrorProcessor does
+            # A body stream, as the real opener always supplies: on Python 3.9 an
+            # HTTPError built with fp=None raises KeyError from close().
+            raise urllib.error.HTTPError(
+                request.full_url, answer.status, "scripted", {}, io.BytesIO(b""))
+        return answer
+
+
+@pytest.fixture
+def env(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    rc.setup_logging(str(log_dir))
+    yield {"checkpoints": str(tmp_path / "ckpt"), "log": log_dir / "restcollector.log"}
+    rc.setup_logging(str(log_dir))  # closes the file handler before tmp_path goes
+    for handler in list(rc.log.handlers):
+        rc.log.removeHandler(handler)
+        handler.close()
+
+
+def run(env, transport, params=None, now=NOW, writer=None):
+    params = dict({"collect_url": URL, "interval": "60"}, **(params or {}))
+    writer = writer or FakeWriter()
+    ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
+                    flush=lambda: None)
+    return ok, writer
+
+
+def log_text(env):
+    for handler in rc.log.handlers:
+        handler.flush()
+    return env["log"].read_text(encoding="utf-8")
+
+
+def state_file(env):
+    return os.path.join(env["checkpoints"], core.checkpoint_name(STANZA))
+
+
+def test_one_event_per_record_with_the_run_time(env):
+    transport = Transport(Reply(b'[{"id":1},{"id":2},{"id":3}]'))
+    ok, writer = run(env, transport)
+    assert ok
+    assert [e.data for e in writer.events] == ['{"id":1}', '{"id":2}', '{"id":3}']
+    assert {e.stanza for e in writer.events} == {STANZA}
+    assert {e.time for e in writer.events} == {str(NOW)}
+    assert "3 records" in log_text(env)
+
+
+def test_an_event_is_written_as_a_complete_unbroken_event(env):
+    _, writer = run(env, Transport(Reply(b'[{"id":1}]')))
+    xml = io.StringIO()
+    writer.events[0].write_to(xml)
+    event = ET.fromstring(xml.getvalue())
+    assert event.get("unbroken") == "1" and event.find("done") is not None
+    assert event.find("time").text == str(NOW)
+    assert event.find("data").text == '{"id":1}'
+    assert event.get("stanza") == STANZA
+    assert event.find("sourcetype") is None and event.find("index") is None
+
+
+def test_the_first_run_covers_one_interval_and_the_range_is_saved(env):
+    transport = Transport(Reply())
+    run(env, transport, {"collect_params": json.dumps(
+        [{"name": "since", "value": "${earliest}"}, {"name": "until", "value": "${latest}"}])})
+    url = transport.requests[0][0].full_url
+    assert url.endswith("&since=%d&until=%d" % (NOW - 60, NOW))
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+
+
+def test_the_second_run_starts_where_the_first_ended(env):
+    params = {"collect_params": json.dumps([{"name": "since", "value": "${earliest}"}])}
+    run(env, Transport(Reply()), params, now=NOW)
+    transport = Transport(Reply())
+    run(env, transport, params, now=NOW + 75)
+    assert transport.requests[0][0].full_url.endswith("since=%d" % NOW)
+    assert core.decode_state(open(state_file(env)).read()) == NOW + 75
+
+
+def test_a_failed_run_writes_nothing_and_does_not_move_the_range(env):
+    run(env, Transport(Reply()), now=NOW)
+    ok, writer = run(env, Transport(Reply(b"nope", status=500)), now=NOW + 60)
+    assert not ok and writer.events == []
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+    assert "HTTP 500" in log_text(env)
+
+
+def test_a_first_failed_run_leaves_no_state(env):
+    ok, _ = run(env, Transport(TimeoutError("slow")))
+    assert not ok
+    assert not os.path.exists(state_file(env))
+    assert "request_timeout" in log_text(env)
+
+
+def test_the_range_is_saved_only_after_the_events_are_written(env):
+    order = []
+
+    class Writer(FakeWriter):
+        def write_event(self, event):
+            order.append("event")
+
+    def flush():
+        order.append("flush")
+
+    original = rc.save_state
+    rc.save_state = lambda path, latest: (order.append("save"), original(path, latest))
+    try:
+        rc.collect(STANZA, {"collect_url": URL}, env["checkpoints"], Writer(),
+                   opener=Transport(Reply(b"[1,2]")), now=NOW, flush=flush)
+    finally:
+        rc.save_state = original
+    assert order == ["event", "event", "flush", "save"]
+
+
+def test_each_record_is_written_before_the_next_is_serialised(env, monkeypatch):
+    order = []
+    real = core.json.dumps
+    monkeypatch.setattr(core.json, "dumps", lambda *a, **k: (order.append("dump"), real(*a, **k))[1])
+
+    class Writer(FakeWriter):
+        def write_event(self, event):
+            order.append("write")
+            FakeWriter.write_event(self, event)
+
+    ok, writer = run(env, Transport(Reply(b"[1,2,3]")), writer=Writer())
+    assert ok and [e.data for e in writer.events] == ["1", "2", "3"]
+    # (The saved range, written last, is one more json.dumps.)
+    assert order[:6] == ["dump", "write"] * 3
+    assert "3 records" in log_text(env)
+
+
+def test_a_write_failure_does_not_move_the_range(env):
+    class Broken(FakeWriter):
+        def write_event(self, event):
+            raise BrokenPipeError("gone")
+
+    ok, _ = run(env, Transport(Reply(b"[1]")), writer=Broken())
+    assert not ok and not os.path.exists(state_file(env))
+
+
+def test_an_empty_answer_succeeds_with_zero_records(env):
+    ok, writer = run(env, Transport(Reply(b"[]")))
+    assert ok and writer.events == []
+    assert "0 records" in log_text(env)
+    assert os.path.exists(state_file(env))
+
+
+def test_a_garbage_state_file_is_a_first_run(env):
+    os.makedirs(env["checkpoints"])
+    open(state_file(env), "w").write("not json")
+    transport = Transport(Reply())
+    run(env, transport, {"collect_params": json.dumps([{"name": "s", "value": "${earliest}"}])})
+    assert transport.requests[0][0].full_url.endswith("s=%d" % (NOW - 60))
+
+
+def test_a_state_in_the_future_is_ignored_with_a_warning(env):
+    os.makedirs(env["checkpoints"])
+    open(state_file(env), "w").write(core.encode_state(NOW + 5000))
+    transport = Transport(Reply())
+    run(env, transport, {"collect_params": json.dumps([{"name": "s", "value": "${earliest}"}])})
+    assert transport.requests[0][0].full_url.endswith("s=%d" % (NOW - 60))
+    assert "not usable" in log_text(env)
+
+
+def test_bad_settings_make_no_request_and_name_the_setting(env):
+    transport = Transport()
+    ok, writer = run(env, transport, {"request_timeout": "0"})
+    assert not ok and transport.requests == []
+    assert "request_timeout" in log_text(env)
+
+
+def test_plain_http_is_refused_at_run_time_too(env):
+    transport = Transport()
+    ok, _ = run(env, transport, {"collect_url": "http://%s/x" % HOST})
+    assert not ok and transport.requests == []
+    assert "https://" in log_text(env)
+
+
+def test_a_response_over_the_cap_indexes_nothing(env, monkeypatch):
+    import restcollector_http as http
+    original = http.fetch  # its default cap was bound at import, so pass a small one
+    monkeypatch.setattr(http, "fetch", lambda p, t, o=None: original(p, t, o, cap=10))
+    ok, writer = run(env, Transport(Reply(b'[{"a": 1}, {"a": 2}]')))
+    assert not ok and writer.events == []
+    assert "16 MiB" in log_text(env)
+
+
+def test_one_failing_stanza_does_not_stop_the_next(env):
+    class Inputs:
+        metadata = {"checkpoint_dir": env["checkpoints"]}
+        inputs = {
+            "restcollector://bad": {"collect_url": "http://nope.example.test/"},
+            "restcollector://good": {"collect_url": URL, "interval": "60"},
+        }
+
+    transport = Transport(Reply(b"[1]"))
+    writer = FakeWriter()
+    # stream_events uses the real transport; point it at the scripted one.
+    import restcollector_http as http
+    original = http.fetch
+    http.fetch = lambda p, t, o=None: original(p, t, transport)
+    try:
+        os.environ.setdefault("SPLUNK_HOME", os.path.dirname(env["checkpoints"]))
+        rc.RestCollector().stream_events(Inputs, writer)
+    finally:
+        http.fetch = original
+    assert [e.stanza for e in writer.events] == ["restcollector://good"]
+
+
+def test_nothing_in_the_log_holds_the_url_headers_params_or_body(env):
+    secrets = ["sk-live-777", "param-secret-555", "body-secret-444"]
+    params = {
+        "collect_headers": json.dumps([{"name": "X-Api-Key", "value": secrets[0]}]),
+        "collect_params": json.dumps([{"name": "key", "value": secrets[1]}]),
+        "collect_method": "post_with_body",
+        "collect_body": secrets[2],
+    }
+    failures = [Reply(b"x", status=500), TimeoutError(HOST), ConnectionResetError(HOST),
+                core.ResponseError("data_field was not found"), RuntimeError(URL),
+                Reply(b'{"a": "' + secrets[0].encode() + b'"}'),
+                OSError(URL)]
+    for failure in failures:
+        run(env, Transport(failure), params)
+    run(env, Transport(Reply(b"[]")), params)
+    text = log_text(env)
+    for forbidden in [HOST, "private", "path-9f8e", "abc123", "token"] + secrets:
+        assert forbidden not in text
+    assert text.count("ERROR") >= 5
+
+
+def test_every_log_line_names_the_collector(env):
+    run(env, Transport(Reply(b"[1]")))
+    run(env, Transport(Reply(b"x", status=404)))
+    for line in log_text(env).splitlines():
+        assert "collector my_collector:" in line
+
+
+# ----------------------------------------------------- validation and scheme
+
+class Definition:
+    def __init__(self, **parameters):
+        self.parameters = parameters
+        self.metadata = {"name": "my_collector"}
+
+
+def test_validate_input_passes_good_settings(env, monkeypatch):
+    monkeypatch.setenv("SPLUNK_HOME", str(env["log"].parent.parent))
+    rc.RestCollector().validate_input(Definition(collect_url=URL, request_timeout="30"))
+
+
+@pytest.mark.parametrize("parameters,setting", [
+    ({"collect_url": "http://x.example.test/"}, "collect_url"),
+    ({"collect_url": URL, "request_timeout": "301"}, "request_timeout"),
+    ({"collect_url": URL, "collect_method": "put"}, "collect_method"),
+    ({"collect_url": URL, "collect_params": "[oops"}, "collect_params"),
+    ({"collect_url": URL, "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers"),
+    ({"collect_url": URL, "interval": "*/5 * * * *"}, "interval"),
+    ({}, "collect_url"),
+])
+def test_validate_input_refuses_with_the_setting_named(env, monkeypatch, tmp_path, parameters, setting):
+    home = tmp_path / "home"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(Definition(**parameters))
+    assert str(info.value).startswith(setting + ":")
+    assert "abc123" not in str(info.value)
+    # The log line says which collector was refused, like every other line.
+    for handler in rc.log.handlers:
+        handler.flush()
+    logged = (home / "var" / "log" / "splunk" / "restcollector.log").read_text(encoding="utf-8")
+    assert "collector my_collector: validation refused it: %s:" % setting in logged
+    assert "abc123" not in logged
+
+
+def test_the_scheme_lists_every_setting_with_a_description():
+    xml = ET.fromstring(ET.tostring(rc.RestCollector().get_scheme().to_xml()))
+    args = {a.find("name").text if a.find("name") is not None else a.get("name"): a
+            for a in xml.iter("arg")}
+    expected = {"collect_url", "collect_method", "collect_verb", "collect_body",
+                "collect_params", "collect_headers", "request_timeout", "data_field"}
+    assert set(args) == expected
+    for name, node in args.items():
+        assert node.find("description").text
+        # Splunk's form shows the title; errors name the setting, so the title
+        # carries the setting's name too (UX W2).
+        assert node.find("title").text.endswith("(%s)" % name)
+    assert args["collect_url"].find("required_on_create").text.lower() in ("1", "true")
+    assert xml.find("use_external_validation").text.lower() in ("1", "true")
+    assert xml.find("use_single_instance").text.lower() in ("0", "false")
+
+
+def test_the_spec_and_the_scheme_agree():
+    spec = open(os.path.join(os.path.dirname(rc.__file__), "..", "README", "inputs.conf.spec"),
+                encoding="utf-8").read()
+    declared = {line.split("=")[0].strip() for line in spec.splitlines()
+                if "=" in line and not line.startswith(("*", "#", " "))}
+    scheme = {a.get("name") for a in ET.fromstring(
+        ET.tostring(rc.RestCollector().get_scheme().to_xml())).iter("arg")}
+    assert declared == scheme
+
+
+def test_logging_setup_does_not_stack_handlers(tmp_path):
+    for _ in range(3):
+        rc.setup_logging(str(tmp_path))
+    assert len(rc.log.handlers) == 1
+    for handler in list(rc.log.handlers):
+        rc.log.removeHandler(handler)
+        handler.close()
+
+
+def test_logging_falls_back_to_stderr_when_the_directory_is_missing(tmp_path):
+    rc.setup_logging(str(tmp_path / "missing"))
+    assert isinstance(rc.log.handlers[0], logging.StreamHandler)
+    for handler in list(rc.log.handlers):
+        rc.log.removeHandler(handler)
+        handler.close()

@@ -263,19 +263,25 @@ def test_apps_are_boxes_in_alphabetical_order_with_a_legend(open_view, shot, pag
     assert page_log(page).page_errors == []
 
 
-def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot):
+# Item 166: with easyadmin_common.js missing nothing reloads the page into the saved theme,
+# so ?theme= decides what Splunk draws and both palettes are checked in a real browser.
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(
+        open_view, page, shot, alert_follows_theme, theme):
     """Item 159: the page needs easyadmin_common.js. If it does not arrive (an interrupted
     download, a Splunk Web that ran the page script first), the panel says so and what to do,
     instead of "Loading apps..." for ever. Both of the file's URLs are refused: the script= one
     and the path RequireJS falls back to."""
     page.route("**/easyadmin_common.js*", lambda route: route.abort())
-    page = open_view(APP, VIEW, ready=ROOT + " .ea-message.ea-error")
-    shot(page, "app_management-shared-script-missing")
+    page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .ea-message.ea-error")
+    shot(page, "app_management-shared-script-missing-%s" % theme)
     alert = page.locator(ROOT + ' .ea-message.ea-error[role="alert"]')
     assert alert.count() == 1
     text = alert.inner_text()
     assert '"easyadmin_common"' in text
     assert "Reload the page" in text
+    # Item 166: the alert is in the palette of the theme Splunk drew (dark under dark).
+    assert alert_follows_theme(page, ROOT, ROOT + " .ea-message.ea-error") == theme
     assert "App management could not start" in text
     assert "Loading apps" not in page.locator(ROOT).inner_text()
 
@@ -1227,7 +1233,9 @@ def test_a_locked_object_with_local_changes_names_the_file_that_holds_them(open_
 def test_the_legend_says_how_local_changes_to_a_locked_object_go(open_view):
     """Visible text, since a badge's title is out of reach of the keyboard."""
     page = _open(open_view, builtin=False)
+    page.locator(ROOT + " .ea-help summary").click()
     legend = page.locator(ROOT + " .ea-legend").inner_text()
+    assert "An object with the lock ships in the app's default folder" in legend
     assert "Local changes to such an object can be removed only by editing its app's local file." in legend
 
 
@@ -2698,3 +2706,416 @@ def test_staged_rows_are_listed_first_in_their_boxes(open_view, macro, sandbox_c
     _object(page, "search", e).locator('.ea-discard-one[data-kind="del"]').click()
     assert _names_in(page, "search") == [b, c, a + "_clone1", a, d, e]
     shot(page, "app_management_staged_first")
+
+
+# ------------------------------------------- the Table view (item 187)
+
+TABLE = ROOT + " table.ea-objtable"
+VIEW_TABLE = ROOT + ' button[data-fid="view:table"]'
+VIEW_BOXES = ROOT + ' button[data-fid="view:boxes"]'
+
+
+def _to_table(page, wait=TABLE):
+    page.locator(VIEW_TABLE).click()
+    page.wait_for_selector(wait)
+
+
+def _row(page, name):
+    """The table row of the object called exactly ``name`` (never one whose badge holds the text)."""
+    return page.locator('%s tr.ea-row:has(.ea-object-name:text-is("%s"))' % (TABLE, name))
+
+
+def _row_names(page):
+    return page.locator(TABLE + " tr.ea-row .ea-object-name").all_inner_texts()
+
+
+def _app_label(page, app):
+    return page.locator('%s .ea-app[data-app="%s"] .ea-app-title' % (ROOT, app)).inner_text()
+
+
+def test_table_view_shows_an_object_with_its_columns_and_opens_its_panel(open_view, macro, sandbox_client, shot):
+    name = macro()
+    page = _open(open_view)
+    label = _app_label(page, "search")
+    _filter(page, name)
+    assert page.locator(VIEW_BOXES).get_attribute("aria-pressed") == "true"
+    _to_table(page)
+    assert page.locator(VIEW_TABLE).get_attribute("aria-pressed") == "true"
+    assert page.locator(VIEW_BOXES).get_attribute("aria-pressed") == "false"
+    assert page.locator(READY).count() == 0
+    row = _row(page, name)
+    assert row.count() == 1
+    cells = [c.strip() for c in row.locator("th, td").all_inner_texts()]
+    assert cells[0] == "", "the first cell is the tick box"
+    assert cells[1] == name and cells[2] == "Search macro"
+    assert cells[3].startswith(label)
+    acl = _acl(sandbox_client, "search", name)
+    assert cells[4] == acl["owner"]
+    assert cells[5] == {"user": "Private", "app": "This app", "global": "All apps"}[acl["sharing"]]
+    assert cells[6] == "default"
+    heads = [t.strip() for t in page.locator(TABLE + " thead th").all_inner_texts()]
+    assert [h.rstrip("\u25b2\u25bc").strip() for h in heads] == \
+        ["", "Name", "Type", "App", "Owner", "Sharing", "State"]
+    assert heads[1].endswith("\u25b2"), "the sorted column shows its direction"
+    assert page.locator(TABLE + " thead th").first.locator("button").count() == 0, "the tick column does not sort"
+    assert "Showing 1 app and 1 object" in _summary_sentence(page)
+    shot(page, "app_management_table")
+    row.locator(".ea-object-name").click()
+    page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
+    assert page.locator(ROOT + " #ea-panel-title").inner_text() == name
+    page.keyboard.press("Escape")
+    # Back to the boxes: the same object is a row of its app's box.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    assert _object(page, "search", name).count() == 1
+
+
+def test_table_sorts_by_owner_and_says_so_to_screen_readers(open_view, macro, sandbox_client):
+    first, second = macro(), macro()
+    # Made by the signed-in user; the second is handed to "nobody", which sorts after it.
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(second),
+                           {"sharing": "app", "owner": "nobody", "perms.read": "*", "perms.write": "admin"})
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    assert _row_names(page) == sorted([first, second])
+    sort_owner = page.locator(ROOT + ' button[data-fid="sort:owner"]')
+    sort_owner.click()
+    # The signed-in user's before "nobody": the re-owned one comes last, ascending.
+    assert _row_names(page) == [first, second]
+    assert page.locator(TABLE + " th[aria-sort]").count() == 1
+    assert page.locator(TABLE + " th[aria-sort]").get_attribute("aria-sort") == "ascending"
+    sort_owner.click()
+    assert _row_names(page) == [second, first]
+    assert page.locator(TABLE + " th[aria-sort]").get_attribute("aria-sort") == "descending"
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "sort:owner"
+    _wait_status(page, "Sorted by Owner, descending.")
+    # The sort survives a filter change, and another column starts ascending.
+    _filter(page, second)
+    assert _row_names(page) == [second]
+    page.locator(ROOT + ' button[data-fid="sort:name"]').click()
+    assert page.locator(TABLE).get_attribute("data-sort") == "name:asc"
+
+
+def test_table_shows_staged_badges_and_their_x_discards(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    _to_table(page)
+    row = _row(page, name)
+    assert "will be deleted" in row.inner_text()
+    assert "line-through" in row.locator(".ea-object-name").evaluate("n => getComputedStyle(n).textDecorationLine")
+    assert "ea-changed" in row.get_attribute("class")
+    # The selection made in Boxes stays, its bar still acts on it, and the row's tick shows it.
+    assert "1 object selected" in _bar_text(page)
+    assert row.locator(".ea-select").is_checked()
+    row.locator('.ea-discard-one[data-kind="del"]').click()
+    row = _row(page, name)
+    assert row.count() == 1 and "will be deleted" not in row.inner_text()
+    assert row.locator("td").last.inner_text().strip() == "default"
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == "open:" + \
+        row.locator(".ea-object-name").get_attribute("data-fid").split(":", 1)[1]
+    assert page.locator(ROOT + " .ea-apply").is_disabled()
+
+
+def test_table_shows_a_staged_move_at_its_destination_and_a_clone_as_its_own_row(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    _stage_move_to_launcher(page, name)
+    _filter(page, name)
+    _object(page, "launcher", name).locator(".ea-object-name").click()
+    page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+    page.keyboard.press("Escape")
+    launcher_label = _app_label(page, "launcher")   # read from the boxes, before the table replaces them
+    _to_table(page)
+    moved = _row(page, name)
+    assert moved.count() == 1, "a staged move is one row, in the app it is going to"
+    cells = [c.strip() for c in moved.locator("th, td").all_inner_texts()]
+    assert cells[3].startswith(launcher_label) and "moving from search" in cells[6]
+    clone = _row(page, name + "_clone1")
+    assert clone.count() == 1
+    cells = [c.strip() for c in clone.locator("th, td").all_inner_texts()]
+    assert cells[4] == "—" and cells[5] == "—" and cells[6].startswith("clone of " + name)
+    assert clone.locator("td").nth(3).get_attribute("title") == "Set by Splunk when the clone is made"
+    assert clone.locator(".ea-select").count() == 0 and cells[0] == "", "a clone is not an object yet: no tick"
+    assert "ea-ghost" in clone.get_attribute("class")
+    assert clone.locator(".ea-object-name").evaluate("n => getComputedStyle(n).fontStyle") == "italic"
+    # The clone's unknown owner and sharing sort after every known one, in both columns (its owner
+    # sorted first while its sharing sorted last).
+    for column in ("owner", "sharing"):
+        page.locator(ROOT + ' button[data-fid="sort:%s"]' % column).click()
+        page.wait_for_selector('%s[data-sort="%s:asc"]' % (TABLE, column))
+        assert _row_names(page) == [name, name + "_clone1"], column
+    clone.locator('.ea-discard-one[data-kind="clone"]').click()
+    assert _row(page, name + "_clone1").count() == 0
+    assert _row(page, name).count() == 1
+
+
+def test_table_ticks_select_rows_and_the_header_selects_what_is_shown(open_view, macro, shot):
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    header = page.locator(TABLE + " .ea-select-shown")
+    one = _row(page, first).locator(".ea-select")
+    two = _row(page, second).locator(".ea-select")
+    assert header.get_attribute("aria-label") == "Select all 2 objects shown"
+    assert header.evaluate("n => !n.checked && !n.indeterminate") is True
+    assert "Tick objects to move" in page.locator(ROOT + " .ea-selection").inner_text()
+    _watch_redraws(page)
+    one.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "1 object selected"
+    assert header.evaluate("n => n.indeterminate && !n.checked") is True
+    assert _same_focus(page, one), "a tick keeps the keyboard where it was"
+    # Keyboard: the header's box, ticked with Space, ticks the rest of the rows shown.
+    header.focus()
+    page.keyboard.press("Space")
+    assert _bar_text(page) == "2 objects selected"
+    assert one.is_checked() and two.is_checked()
+    assert header.evaluate("n => n.checked && !n.indeterminate") is True
+    assert _redraws(page)["grids"] == 0, "a tick redraws nothing but the bar"
+    shot(page, "app_management_table_ticked")
+    # The bar acts from the table: the panel for both, then a copy staged for both.
+    page.locator(ROOT + ' button[data-fid="bulk-acl"]').click()
+    assert page.locator(ROOT + " #ea-panel-title").inner_text() == "Permissions for 2 selected objects"
+    page.keyboard.press("Escape")
+    page.locator(ROOT + " .ea-move-target").select_option("launcher")
+    page.locator(ROOT + ' button[data-fid="copy-selected"]').click()
+    assert "copying to" in _row(page, first).inner_text() and "copying to" in _row(page, second).inner_text()
+    # Both ticks are still there, and the same selection is what Boxes shows.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    assert _object(page, "search", first).locator(".ea-select").is_checked()
+    assert page.locator(ROOT + ' .ea-app[data-app="search"] .ea-select-app').evaluate(
+        "n => n.checked && !n.indeterminate") is True
+    _to_table(page)
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
+    assert page.locator(TABLE + " .ea-select:checked").count() == 0
+    assert header.evaluate("n => !n.checked && !n.indeterminate") is True
+    # Cleared, then the header ticks only what the filter leaves on show.
+    _filter(page, second)
+    header.check()
+    assert _bar_text(page) == "1 object selected"
+    _filter(page, "easyadmin_ui_")
+    assert _row(page, second).locator(".ea-select").is_checked()
+    assert not _row(page, first).locator(".ea-select").is_checked()
+    assert header.evaluate("n => n.indeterminate && !n.checked") is True
+
+
+def test_table_keeps_the_filters_and_redraws_after_a_pause(open_view, macro):
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    assert _row_names(page) == sorted([first, second])
+    _watch_redraws(page)
+    field = page.locator(ROOT + " .ea-filter")
+    field.click()
+    page.keyboard.press("ControlOrMeta+a")   # replace what the field holds
+    field.press_sequentially(second, delay=40)
+    _wait_drawn(page, "data-filter", second)
+    assert _row_names(page) == [second]
+    assert page.locator(TABLE).count() == 1
+    classes, value, caret = _focus_state(page)
+    assert "ea-filter" in classes.split() and value == second and caret == len(second)
+    assert _redraws(page) == {"grids": 1, "bars": 0}
+    # Nothing matches: the page says so and draws no empty table.
+    _filter(page, "no_such_object_zz")
+    assert page.locator(TABLE).count() == 0
+    assert "No objects match the filter" in page.locator(ROOT + " .ea-grid-wrap").inner_text()
+
+
+def test_the_view_is_not_kept_across_page_loads(open_view):
+    page = _open(open_view)
+    _to_table(page)
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(VIEW_BOXES).get_attribute("aria-pressed") == "true"
+    assert page.locator(TABLE).count() == 0
+
+
+def test_table_hides_staged_changes_the_filters_hide_and_says_how_many(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    _filter(page, "no_such_object_zz")
+    _to_table(page, wait=ROOT + " .ea-table-wrap")   # the staged app stays on show, with no row to list
+    assert page.locator(TABLE).count() == 0
+    assert "1 staged deletion is hidden by the filters." in page.locator(ROOT + " .ea-grid-wrap").inner_text()
+
+
+def _check_table_theme(page, name):
+    row = _row(page, name)
+    # A checkbox has no text to measure: it must be on show, in both themes.
+    assert row.locator(".ea-select").is_visible()
+    assert page.locator(TABLE + " .ea-select-shown").is_visible()
+    for locator in (page.locator(TABLE + ' button[data-fid="sort:name"]'), row.locator(".ea-object-name"),
+                    row.locator("td").last.locator(".ea-muted, .ea-badge").first,
+                    row.locator(".ea-share")):
+        assert _contrast(locator) >= 4.5
+    # The sorted header's arrow is a character, not colour alone.
+    assert row.locator(".ea-share").inner_text() == "This app"
+
+
+def test_table_is_readable_in_both_themes(open_view, macro, shot):
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    _to_table(page)
+    _filter(page, "easyadmin_ui_")
+    # A staged row, and (after Discard) a plain one.
+    row = _row(page, name)
+    assert _contrast(row.locator(".ea-badge-changed").first) >= 4.5
+    assert _contrast(row.locator(".ea-object-name")) >= 4.5
+    shot(page, "app_management_table_staged")
+    row.locator('.ea-discard-one[data-kind="del"]').click()
+    _check_table_theme(page, name)
+    shot(page, "app_management_table_page_theme")
+    # The other theme: flip the class the page sets itself (the saved preference wins over ?theme=).
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    _check_table_theme(page, name)
+    shot(page, "app_management_table_other_theme")
+
+
+SCROLL = ROOT + " .ea-table-scroll"
+
+
+def test_table_rows_scroll_under_a_header_that_stays_in_view(open_view, shot):
+    # Every object of every app (built-in ones included): far more rows than one screen.
+    page = _open(open_view)
+    _to_table(page)
+    box = page.locator(SCROLL)
+    assert box.evaluate("e => e.scrollHeight > e.clientHeight + 200"), "the premise: the rows overflow the box"
+    box.evaluate("e => { e.scrollTop = 400; }")
+    # The header row is drawn at the top of the box, over the rows that scrolled under it.
+    gap = box.evaluate("e => e.querySelector('thead').getBoundingClientRect().top - e.getBoundingClientRect().top")
+    assert abs(gap) <= 2, gap
+    shot(page, "app_management_table_scrolled")
+    # A row below the header, opened and closed: the full redraw keeps the box where it was.
+    # A handle, not a selector: an object's key holds NUL separators, which a selector cannot.
+    name = box.evaluate_handle("""e => {
+        const head = e.querySelector('thead').getBoundingClientRect().bottom;
+        return [...e.querySelectorAll('tbody .ea-object-name')]
+            .find(n => n.getBoundingClientRect().top > head + 10);
+    }""").as_element()
+    fid = name.get_attribute("data-fid")
+    name.click()
+    page.locator(ROOT + " .ea-panel .ea-settings").first.wait_for()
+    page.keyboard.press("Escape")
+    page.wait_for_function("() => !document.querySelector('#easyadmin-apps .ea-panel .ea-settings')")
+    assert abs(box.evaluate("e => e.scrollTop") - 400) <= 2
+    assert page.evaluate("document.activeElement.getAttribute('data-fid')") == fid
+    # A new order starts at its first row.
+    page.locator(ROOT + ' button[data-fid="sort:owner"]').click()
+    page.wait_for_selector(TABLE + '[data-sort="owner:asc"]')
+    assert box.evaluate("e => e.scrollTop") == 0
+
+
+# ------------------------------------------- the legend: samples and "How this page works" (item 176)
+
+HELP = ROOT + " details.ea-help"
+
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(open_view, macro):
+    name = macro()
+    page = _open(open_view)
+    assert page.locator(HELP).count() == 1 and page.locator(HELP).get_attribute("open") is None
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts() == [
+        "Locked: ships in default", "Staged: not applied yet"]
+    assert page.locator(ROOT + " .ea-legend-types li").count() > 0
+    assert "Local changes to such an object" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(HELP + "[open]").wait_for()
+    # Ticking an object redraws the page: the help stays open and keeps the keyboard focus.
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    assert page.locator(HELP + "[open]").count() == 1
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Space")
+    page.locator(HELP + ":not([open])").wait_for()
+    assert page.evaluate("() => document.activeElement.tagName") == "SUMMARY"
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(HELP).get_attribute("open") is None
+
+
+# ------------------------------------------- Owner and Sharing filters (item 185)
+
+OWNER_MENU = ROOT + " select.ea-owner-filter"
+SHARING_MENU = ROOT + " select.ea-sharing-filter"
+
+
+def _choose(page, menu, value, attr, expected):
+    """Pick a value in a filter menu and wait for the grid drawn with it (data-owner-filter / data-sharing-filter)."""
+    page.locator(menu).select_option(value)
+    page.wait_for_function(
+        "([attr, text]) => { const w = document.querySelector('#easyadmin-apps .ea-grid-wrap');"
+        " return !!w && w.getAttribute(attr) === text; }", arg=[attr, expected])
+
+
+def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_view, macro, sandbox, sandbox_client):
+    """An object shared with its app whose owner was deleted is found by "Owner no longer exists"; an admin's
+    private object by Sharing "Private". Never makes a private object for the user it deletes: splunkd stops
+    listing it and it cannot be deleted through REST afterwards (observed)."""
+    orphan = macro()
+    user, _password = sandbox.create_user(roles=["user"], label="easyadmin_ui_orphan")
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(orphan),
+                           {"sharing": "app", "owner": user, "perms.read": "*", "perms.write": "admin"})
+    sandbox_client.request("DELETE", "/services/authentication/users/%s" % q(user))
+    # splunkd answers 400 (not 404) for a user that is gone, so the sandbox must not delete it again.
+    sandbox.created.remove(("user", user))
+    private = "easyadmin_ui_priv_%d" % int(time.time() * 1000)
+    sandbox_client.request("POST", "/servicesNS/admin/search/admin/macros",
+                           {"name": private, "definition": "index=_internal"})
+    try:
+        page = _open(open_view)
+        assert page.locator(OWNER_MENU + " option").first.inner_text() == "Any owner"
+        assert page.locator(OWNER_MENU + " option[value='missing']").inner_text() == "Owner no longer exists"
+        assert page.locator(OWNER_MENU + ' option[value="user:%s"]' % user).inner_text() == user + " (no longer exists)"
+        assert [o for o in page.locator(SHARING_MENU + " option").all_inner_texts()][:4] == [
+            "Any sharing", "Private", "This app", "All apps"]
+        _filter(page, "easyadmin_ui_")
+        assert _object(page, "search", orphan).count() == 1 and _object(page, "search", private).count() == 1
+
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        assert _object(page, "search", orphan).count() == 1
+        assert _object(page, "search", private).count() == 0
+        summary = page.locator(ROOT + " .ea-summary").inner_text()
+        sentence = re.match(r"^Showing .*?\)\.", summary).group(0)
+        assert sentence.startswith("Showing 1 app and 1 object (") and sentence.endswith(", owner no longer exists).")
+        _wait_status(page, sentence)
+        # The menu keeps focus-able state, and "Any owner" brings the private one back.
+        _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+        assert _object(page, "search", private).count() == 1
+
+        _choose(page, SHARING_MENU, "user", "data-sharing-filter", "user")
+        assert _object(page, "search", private).count() == 1 and _object(page, "search", orphan).count() == 0
+        # Both together: nothing is the orphan and private at once, and the page says what filters are on.
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        text = page.locator(ROOT).inner_text()
+        assert 'No objects match the filters: "easyadmin_ui_", owner no longer exists, sharing Private' in text
+        _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+        _choose(page, SHARING_MENU, "any", "data-sharing-filter", "any")
+
+        # A staged clone follows its source's owner: hidden (and counted) when the source is filtered out.
+        _object(page, "search", orphan).locator(".ea-object-name").click()
+        page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
+        assert _object(page, "search", orphan + "_clone1").count() == 1
+        _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
+        assert _object(page, "search", orphan + "_clone1").count() == 1
+        _choose(page, SHARING_MENU, "user", "data-sharing-filter", "user")
+        assert _object(page, "search", orphan + "_clone1").count() == 0
+        assert "1 staged clone is hidden by the filters." in page.locator(ROOT).inner_text()
+    finally:
+        try:
+            sandbox_client.request("DELETE", "/servicesNS/admin/search/admin/macros/%s" % q(private))
+        except SplunkError:
+            pass

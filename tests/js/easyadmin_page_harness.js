@@ -12,10 +12,22 @@
  *
  * Usage: node easyadmin_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
- *            model (the endpoint's GET answer), endpoint (its URL path), endpoint_status (200 or
+ *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
+ *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
+ *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
+ *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
- *            background (the colour the root's parent reports, an "rgb(...)" string).
- *   result:  errors, requests, reloads, root_text, root_classes, roles. It goes to a file, not
+ *            background (the colour the root's parent reports, an "rgb(...)" string),
+ *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
+ *            person does once the page has drawn: a list of {click: selector}, {check:
+ *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
+ *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
+ *            probe (optional): a list of selectors to report on once the steps have run.
+ *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
+ *            text of a file it built from strings), reloads, root_text,
+ *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs, disabled}]}
+ *            for every element the selector matches, in document order, so a test can read aria-sort,
+ *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
  *
  * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
@@ -40,7 +52,30 @@ var resultPath = process.argv[3];
 
 var errors = [];
 var requests = [];
+var downloads = [];
+
+// The text of each Blob a page builds from strings, by the object URL it got for it. A download
+// made from a fetched Blob (the app exports) has none: only its file name is noted.
+var blobText = new WeakMap();
+var objectText = {};
+class PageBlob extends Blob {
+    constructor(parts, options) {
+        super(parts, options);
+        if (Array.isArray(parts) && parts.every(function (part) { return typeof part === 'string'; })) {
+            blobText.set(this, parts.join(''));
+        }
+    }
+}
+class PageURL extends URL {
+    static createObjectURL(blob) {
+        var url = URL.createObjectURL(blob);
+        if (blobText.has(blob)) { objectText[url] = blobText.get(blob); }
+        return url;
+    }
+}
 var reloads = [];
+var confirms = [];   // the text of each confirm dialog the page opened
+var modelGets = 0;   // GETs of the page data so far: the first gets config.model, later ones later_models
 
 function note(err) {
     errors.push(err && err.stack ? String(err.stack) : String(err));
@@ -228,6 +263,13 @@ class Element {
         this.offsetLeft = 0;
         this.clientWidth = 0;
         this.clientHeight = 0;
+    }
+    // A native click is only used to start a download: note the file name the page asked for,
+    // and the text of a file the page built itself (a CSV export), so its content can be checked.
+    click() {
+        var download = { filename: this.download, href: String(this.href) };
+        if (Object.prototype.hasOwnProperty.call(objectText, download.href)) { download.text = objectText[download.href]; }
+        downloads.push(download);
     }
     get children() { return this.childNodes.filter(function (n) { return n.nodeType === 1; }); }
     get firstChild() { return this.childNodes[0] || null; }
@@ -492,6 +534,17 @@ class JQ {
     }
     empty() { this.each(function () { this.textContent = ''; }); return this; }
     remove() { this.each(function () { this.parentNode && this.parentNode.removeChild(this); }); return this; }
+    after() {
+        // jQuery's .after(node): inserts after the first match, as a following sibling.
+        var nodes = this.nodesOf(arguments);
+        var target = this[0];
+        if (target && target.parentNode) {
+            var parent = target.parentNode;
+            var next = parent.childNodes[parent.childNodes.indexOf(target) + 1] || null;
+            nodes.forEach(function (n) { parent.insertBefore(n, next); });
+        }
+        return this;
+    }
     replaceWith() {
         var nodes = this.nodesOf(arguments);
         this.each(function () {
@@ -532,7 +585,8 @@ class JQ {
             Object.keys(name).forEach(function (k) { self.prop(k, name[k]); });
             return this;
         }
-        if (value === undefined) { return this[0] ? this[0][name] : undefined; }
+        // jQuery tells a getter from a setter by the argument count: prop('disabled', undefined) sets.
+        if (arguments.length < 2) { return this[0] ? this[0][name] : undefined; }
         this.each(function () { this[name] = value; });
         return this;
     }
@@ -572,7 +626,12 @@ class JQ {
         return this;
     }
     trigger(type, extra) {
-        this.each(function () { dispatch(this, String(type).split('.')[0], extra); });
+        var name = String(type).split('.')[0];
+        this.each(function () {
+            // jQuery's trigger('focus') also moves focus, as the browser would.
+            if (name === 'focus' && this.focus) { this.focus(); }
+            dispatch(this, name, extra);
+        });
         return this;
     }
     focus() { this.each(function () { if (this.focus) { this.focus(); } }); return this; }
@@ -583,7 +642,8 @@ class JQ {
 Object.setPrototypeOf(JQ.prototype, new Proxy(Object.prototype, {
     get: function (target, name, receiver) {
         if (typeof name === 'symbol' || name in target) { return Reflect.get(target, name, receiver); }
-        if (name === 'then' || name === 'toJSON' || name === 'inspect') { return undefined; }
+        // An index past the end (an empty match's [0]) is undefined, as in jQuery.
+        if (name === 'then' || name === 'toJSON' || name === 'inspect' || /^\d+$/.test(name)) { return undefined; }
         throw new Error('the test\'s jQuery stub has no .' + name + '(); add it to tests/js/easyadmin_page_harness.js');
     }
 }));
@@ -631,7 +691,8 @@ function newContextValue(json) {
 function ajax(options) {
     var method = String(options.type || options.method || 'GET').toUpperCase();
     var url = String(options.url).split('?')[0];
-    requests.push({ method: method, url: String(options.url) });
+    requests.push({ method: method, url: String(options.url),
+        data: typeof options.data === 'string' ? options.data : null });
     var deferred = Deferred();
     var xhr = { status: 0, responseJSON: undefined, responseText: '' };
     later(function () {
@@ -642,14 +703,36 @@ function ajax(options) {
                 xhr.status = 500;
                 deferred.reject(xhr, 'error', 'Internal Server Error');
             }
+        } else if (method === 'GET' && config.get_answers && Object.prototype.hasOwnProperty.call(config.get_answers, url)) {
+            // Another page endpoint the page reads (the Delete panel asks App management's): {status, json}.
+            var other = config.get_answers[url];
+            xhr.status = other.status || 200;
+            if (other.pending) {
+                // Never answered: the page stays in its loading state.
+            } else if (xhr.status >= 400) {
+                xhr.responseJSON = other.json;
+                deferred.reject(xhr, 'error', 'error');
+            } else {
+                deferred.resolve(newContextValue(JSON.stringify(other.json)), 'success', xhr);
+            }
+        } else if (method === 'GET' && url === config.endpoint && config.details && options.data &&
+                typeof options.data === 'object' && options.data.type) {
+            xhr.status = 200;
+            deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
         } else if (method === 'GET' && url === config.endpoint) {
             if (config.endpoint_status === 200) {
                 xhr.status = 200;
-                deferred.resolve(newContextValue(JSON.stringify(config.model)), 'success', xhr);
+                var following = config.later_models || [];
+                var answer = modelGets && following.length ? following[Math.min(modelGets, following.length) - 1] : config.model;
+                modelGets += 1;
+                deferred.resolve(newContextValue(JSON.stringify(answer)), 'success', xhr);
             } else {
                 xhr.status = config.endpoint_status;
                 deferred.reject(xhr, 'error', 'error');
             }
+        } else if (method === 'POST' && url === config.endpoint && config.post_answer) {
+            xhr.status = 200;
+            deferred.resolve(newContextValue(JSON.stringify(config.post_answer)), 'success', xhr);
         } else {
             // Nothing is sent anywhere: an unexpected request is recorded and refused.
             xhr.status = 500;
@@ -657,6 +740,27 @@ function ajax(options) {
         }
     }, 0);
     return deferred;
+}
+
+// The two exports use fetch (a Blob cannot come out of $.ajax). Like ajax, it records the request and
+// refuses by default (HTTP 500); config.fetch is {status, headers, json, body}: the answer to give.
+function fetchStub(url, init) {
+    init = init || {};
+    var method = String(init.method || 'GET').toUpperCase();
+    requests.push({ method: method, url: String(url), data: typeof init.body === 'string' ? init.body : null,
+        headers: init.headers || {} });
+    var answer = config.fetch || { status: 500 };
+    if (answer.network_error) { return Promise.reject(new TypeError('Failed to fetch')); }
+    var headers = answer.headers || {};
+    return Promise.resolve({
+        ok: answer.status >= 200 && answer.status < 300,
+        status: answer.status,
+        headers: { get: function (name) { return Object.prototype.hasOwnProperty.call(headers, name) ? headers[name] : null; } },
+        json: function () {
+            return answer.json === undefined ? Promise.reject(new SyntaxError('no JSON')) : Promise.resolve(answer.json);
+        },
+        blob: function () { return Promise.resolve(new Blob([Buffer.from(answer.body || '', 'binary')])); }
+    });
 }
 
 function $(arg) {
@@ -779,24 +883,23 @@ var prefsUrl = '/en-US/splunkd/__raw/servicesNS/admin/user-prefs/data/user-prefs
 
 var windowObject = {
     document: document,
-    location: { search: '', pathname: '/en-US/app/easyadmin/view', hash: '', href: '',
+    location: { search: config.search || '', pathname: '/en-US/app/easyadmin/view', hash: '', href: '',
         replace: function (url) { reloads.push(String(url)); } },
     history: { replaceState: function () {} },
     navigator: { userAgent: 'easyadmin-page-harness' },
     getComputedStyle: function (el) {
         return { backgroundColor: el === document.body ? config.background : 'rgba(0, 0, 0, 0)' };
     },
-    confirm: function () { return true; },
+    confirm: function (text) { confirms.push(String(text)); return true; },
     setTimeout: function (fn, delay) { return later(fn, delay); },
     clearTimeout: function (id) { cancelled.add(id); },
     // An interval is registered but never fired: a smoke run must end, and nothing the page
     // draws at load depends on one.
     setInterval: function () { seq += 1; return seq; },
     clearInterval: function (id) { cancelled.add(id); },
-    atob: function (text) { return Buffer.from(String(text), 'base64').toString('binary'); },
-    btoa: function (text) { return Buffer.from(String(text), 'binary').toString('base64'); },
-    URL: URL,
-    Blob: Blob,
+    fetch: fetchStub,
+    URL: PageURL,
+    Blob: PageBlob,
     TextEncoder: TextEncoder,
     console: { log: function () {}, warn: function () {}, error: function () {}, info: function () {}, debug: function () {} },
     require: requireModules,
@@ -825,13 +928,36 @@ function writeResult() {
     descendants(root, []).forEach(function (el) {
         if (el.hasAttribute('role')) { roles.push({ role: el.getAttribute('role'), text: el.textContent }); }
     });
+    // Each button's text, title and disabled state: a disabled control must say why (UX S5).
+    var buttons = descendants(root, []).filter(function (el) {
+        return el.tagName.toLowerCase() === 'button';
+    }).map(function (el) {
+        return { text: el.textContent, title: el.getAttribute('title'), disabled: !!el.disabled };
+    });
+    var probes = {};
+    (config.probe || []).forEach(function (selector) {
+        probes[selector] = document.querySelectorAll(selector).map(function (el) {
+            var attrs = {};
+            el.attrs.forEach(function (value, name) { attrs[name] = value; });
+            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled };
+        });
+    });
     fs.writeFileSync(resultPath, JSON.stringify({
         errors: errors,
         requests: requests,
+        confirms: confirms,
+        downloads: downloads,
         reloads: reloads,
         root_text: root.textContent,
         root_classes: root.classList.names(),
-        roles: roles
+        roles: roles,
+        buttons: buttons,
+        probes: probes,
+        active: document.activeElement ? {
+            tag: document.activeElement.tagName.toLowerCase(),
+            classes: document.activeElement.classList.names(),
+            attrs: Array.from(document.activeElement.attrs.entries()).reduce(function (o, e) { o[e[0]] = e[1]; return o; }, {})
+        } : null
     }));
 }
 
@@ -843,6 +969,72 @@ config.scripts.forEach(function (file) {
     }
 });
 drain();
+
+// What the person does once the page has drawn. An action runs the page's own handlers; a
+// failure is noted, never thrown, so the result still says what happened.
+var lastHover = null;   // the element the last hover step pointed at
+(config.steps || []).forEach(function (step) {
+    try {
+        if (step.key) {
+            // A key press on whatever has focus; it bubbles to the document like the browser's.
+            dispatch(document.activeElement || document.body, 'keydown',
+                { key: step.key, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
+            drain();
+            return;
+        }
+        if (step.leave || step.blur) {
+            // The pointer leaves the page's content, or focus goes to nothing (the body).
+            if (step.leave && lastHover) {
+                dispatch(lastHover, 'mouseout', { relatedTarget: document.body });
+                lastHover = null;
+            }
+            if (step.blur) {
+                var was = document.activeElement;
+                if (was && was !== document.body) { dispatch(was, 'focusout', { relatedTarget: null }); }
+                document.body.focus();
+            }
+            drain();
+            return;
+        }
+        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle
+            || step.hover || step.focus;
+        var target = document.querySelectorAll(selector)[step.nth || 0];
+        if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
+        if (step.check) { target.checked = true; dispatch(target, 'change'); }
+        else if (step.uncheck) { target.checked = false; dispatch(target, 'change'); }
+        else if (step.fill) {
+            target.value = step.value;
+            dispatch(target, 'input');
+            if (step.change) { dispatch(target, 'change'); }
+        }
+        else if (step.hover) {
+            // As the browser orders them: leave the old element (naming the new one), then enter.
+            if (lastHover && lastHover !== target) { dispatch(lastHover, 'mouseout', { relatedTarget: target }); }
+            lastHover = target;
+            dispatch(target, 'mouseover', { relatedTarget: null });
+        }
+        else if (step.focus) {
+            var current = document.activeElement;
+            if (current && current !== document.body && current !== target) {
+                dispatch(current, 'focusout', { relatedTarget: target });
+            }
+            target.focus();
+            dispatch(target, 'focusin', { relatedTarget: null });
+        }
+        else if (step.toggle) {
+            // A <details> opened or closed as the browser does it: the open attribute flips and
+            // toggle (which does not bubble) fires on the element. Clicking its summary does not.
+            if (target.hasAttribute('open')) { target.removeAttribute('open'); } else { target.setAttribute('open', ''); }
+            target.open = target.hasAttribute('open');
+            dispatch(target, 'toggle');
+        }
+        else { dispatch(target, 'click'); }
+    } catch (err) {
+        note(err);
+    }
+    // drain: false leaves queued timers (a filter's pause) for the next step, as a quick person would.
+    if (step.drain !== false) { drain(); }
+});
 
 // The result is written only once nothing is left to run. Microtasks (promise callbacks) run
 // after each synchronous drain, so an error in one, or a timer one queued, would otherwise be

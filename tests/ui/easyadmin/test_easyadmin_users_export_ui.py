@@ -88,14 +88,15 @@ def test_settings_csv_has_a_row_per_user_and_the_roles_default_app(sandbox, open
     file_name, rows = _export(page)
     assert re.match(r"^easyadmin-users-settings-\d{4}-\d{2}-\d{2}\.csv$", file_name)
     assert rows[0] == ["user", "realname", "email", "tz", "defaultApp", "defaultApp (from roles)",
-                       "locked_out"]
+                       "last_successful_login", "locked_out"]
     assert _cell_of(rows, name, "defaultApp") == ""
     assert _cell_of(rows, name, "defaultApp (from roles)") != ""
     assert _cell_of(rows, name, "locked_out") == "No"
 
     page.locator(INHERIT).uncheck()
     _, rows = _export(page)
-    assert rows[0] == ["user", "realname", "email", "tz", "defaultApp", "locked_out"]
+    assert rows[0] == ["user", "realname", "email", "tz", "defaultApp", "last_successful_login",
+                       "locked_out"]
 
 
 def test_export_follows_the_filter_and_says_so(sandbox, open_view):
@@ -201,3 +202,15 @@ def test_export_follows_filter_roles_and_says_so(sandbox, open_view):
         "() => document.querySelector('#easyadmin-users .ea-table-wrap')"
         ".getAttribute('data-role-filter') === ''")
     assert button.inner_text().strip() == "Export CSV"
+
+
+def test_settings_csv_has_each_users_last_sign_in_as_utc_or_never(sandbox, open_view):
+    """A user who signed in has an ISO 8601 UTC time; one who never did says never (item 183)."""
+    seen, password = sandbox.create_user(roles=["user"], label="easyadmin_uexs")
+    never, _p = sandbox.create_user(roles=["user"], label="easyadmin_uexn")
+    sandbox.client.as_user(seen, password)  # a REST sign-in sets the time
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _, rows = _export(page)
+    assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", _cell_of(rows, seen, "last_successful_login"))
+    assert _cell_of(rows, never, "last_successful_login") == "never"

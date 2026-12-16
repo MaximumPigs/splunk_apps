@@ -49,7 +49,7 @@ def test_role_grid_renders(open_view, shot, page_log):
     """The page loads the role model and draws one row per role, including admin."""
     page = open_view(APP, VIEW, ready=READY)
     shot(page, "role_management")
-    roles = [name.strip() for name in page.locator(ROOT + " th.ea-role").all_inner_texts()]
+    roles = [name.strip() for name in page.locator(ROOT + " th.ea-role .ea-role-name").all_inner_texts()]
     assert "admin" in roles
     # The same areas as Splunk Web's own role editor, and nothing more.
     labels = [t.strip() for t in page.locator(ROOT + " .ea-tab").all_inner_texts()]
@@ -148,17 +148,23 @@ def test_page_loads_when_the_theme_preference_cannot_be_read(open_view, page, pa
     assert page_log(page).page_errors == []
 
 
-def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot):
+# Item 166: with easyadmin_common.js missing nothing reloads the page into the saved theme,
+# so ?theme= decides what Splunk draws and both palettes are checked in a real browser.
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(
+        open_view, page, shot, alert_follows_theme, theme):
     """Item 155: the page needs easyadmin_common.js. If it does not arrive (an interrupted
     download, a Splunk Web that ran the page script first), the panel says so and what to do,
     instead of "Loading roles..." for ever. Both of the file's URLs are refused: the script=
     one and the path RequireJS falls back to."""
     page.route("**/easyadmin_common.js*", lambda route: route.abort())
-    page = open_view(APP, VIEW, ready=ROOT + " .ea-message.ea-error")
-    shot(page, "role_management-shared-script-missing")
+    page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .ea-message.ea-error")
+    shot(page, "role_management-shared-script-missing-%s" % theme)
     alert = page.locator(ROOT + ' .ea-message.ea-error[role="alert"]')
     assert alert.count() == 1
     text = alert.inner_text()
     assert '"easyadmin_common"' in text
     assert "Reload the page" in text
+    # Item 166: the alert is in the palette of the theme Splunk drew (dark under dark).
+    assert alert_follows_theme(page, ROOT, ROOT + " .ea-message.ea-error") == theme
     assert "Loading roles" not in page.locator(ROOT).inner_text()

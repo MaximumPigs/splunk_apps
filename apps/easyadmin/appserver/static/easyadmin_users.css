@@ -38,8 +38,11 @@
     --ea-error-bg: #fdecea;
     --ea-error-edge: #c0392b;
     --ea-danger: #b0281b;
+    --ea-backdrop: #000000;
     --ea-success-bg: #e8f5e9;
     --ea-success-edge: #2e7d32;
+    --ea-shadow: #8a96a3;
+    --ea-changed-bg: #fdf0dc;
     /* Lets the browser draw checkboxes and scrollbars to match the palette. */
     color-scheme: light;
 }
@@ -67,8 +70,11 @@
     --ea-error-bg: #4a1f1c;
     --ea-error-edge: #e5534b;
     --ea-danger: #ff8a80;
+    --ea-backdrop: #000000;
     --ea-success-bg: #1e3a24;
     --ea-success-edge: #4caf50;
+    --ea-shadow: #000000;
+    --ea-changed-bg: #4a3512;
     color-scheme: dark;
 }
 
@@ -165,7 +171,6 @@
     background: var(--ea-success-bg);
 }
 
-#easyadmin-users .ea-legend,
 #easyadmin-users .ea-empty {
     font-size: 12px;
     color: var(--ea-muted);
@@ -199,8 +204,19 @@
     border-right: 1px solid var(--ea-grid);
     border-bottom: 1px solid var(--ea-grid);
     padding: 4px 8px;
-    background: var(--ea-bg);
     color: var(--ea-fg);
+}
+
+/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
+   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
+   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
+   rules below must still win. */
+#easyadmin-users .ea-table th {
+    background: var(--ea-bg);
+}
+
+#easyadmin-users .ea-table td {
+    background: transparent;
 }
 
 /*
@@ -324,11 +340,13 @@
     margin: 0;
 }
 
-#easyadmin-users .ea-table td.ea-effective {
+#easyadmin-users .ea-table td.ea-effective,
+#easyadmin-users .ea-key-sample.ea-effective {
     background: var(--ea-effective);
 }
 
-#easyadmin-users .ea-table td.ea-changed {
+#easyadmin-users .ea-table td.ea-changed,
+#easyadmin-users .ea-key-sample.ea-changed {
     box-shadow: inset 0 0 0 2px var(--ea-changed);
 }
 
@@ -338,6 +356,33 @@
 
 #easyadmin-users .ea-table tbody tr:hover td.ea-effective {
     background: var(--ea-effective-hover);
+}
+
+/*
+ * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
+ * does not have to trace the angled names down the page: a cross-hair with the row hover above.
+ * The script marks one <col> (O(1): its background is painted under every transparent cell
+ * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
+ * only the header and the shaded or amber cells, which have their own hover shades so
+ * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
+ * The name is also underlined: the header colour and the hover colour differ by a contrast of
+ * about 1.04, and forced-colours mode drops backgrounds altogether.
+ */
+#easyadmin-users .ea-table col.ea-col-hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-table tbody td.ea-effective.ea-col-hover {
+    background: var(--ea-effective-hover);
+}
+
+#easyadmin-users .ea-table thead th.ea-column.ea-col-hover,
+#easyadmin-users .ea-table thead th.ea-column.ea-col-hover::before {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-table thead th.ea-col-hover .ea-column-name {
+    text-decoration: underline;
 }
 
 /* Tabs: one per area of role configuration. */
@@ -483,6 +528,30 @@
     overflow-wrap: anywhere;
 }
 
+/* The name is a button that opens the access panel: it reads as the plain name, underlined on
+   hover and focus, with a visible focus ring. */
+#easyadmin-users button.ea-user-name {
+    padding: 0;
+    margin: 0;
+    border: 0;
+    background: none;
+    font: inherit;
+    font-weight: inherit;
+    color: var(--ea-fg);
+    text-align: left;
+    cursor: pointer;
+}
+
+#easyadmin-users button.ea-user-name:hover,
+#easyadmin-users button.ea-user-name:focus-visible {
+    text-decoration: underline;
+}
+
+#easyadmin-users button.ea-user-name:focus-visible {
+    outline: 2px solid var(--ea-changed);
+    outline-offset: 2px;
+}
+
 #easyadmin-users .ea-user-tags {
     display: flex;
     flex-wrap: wrap;
@@ -495,6 +564,7 @@
 }
 
 #easyadmin-users .ea-user .ea-readonly,
+#easyadmin-users .ea-key-sample .ea-readonly,
 #easyadmin-users .ea-user .ea-signin {
     cursor: help;
     white-space: nowrap;
@@ -597,4 +667,423 @@
 #easyadmin-users .ea-hidden-note {
     font-size: 12px;
     color: var(--ea-muted);
+}
+
+/* "Not signed in for [ ] days" in the toolbar: the label wraps the box, so its words are the box's
+   name. The note (an invalid number, or the filter being off) takes the problem colour and wraps. */
+#easyadmin-users .ea-inactive {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    color: var(--ea-fg);
+    white-space: nowrap;
+}
+
+#easyadmin-users .ea-toolbar input.ea-inactive-days[type="text"] {
+    width: 7ch;
+    min-width: 64px;
+}
+
+#easyadmin-users .ea-inactive-note {
+    color: var(--ea-danger);
+    font-size: 12px;
+}
+
+#easyadmin-users .ea-inactive-note:empty {
+    display: none;
+}
+
+#easyadmin-users .ea-toolbar input.ea-inactive-days[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+/* The Settings tab's row under the toolbar holds only the Hidden: note; no blank strip without one. */
+#easyadmin-users .ea-view-options.ea-note-empty {
+    display: none;
+}
+
+#easyadmin-users .ea-last-login {
+    white-space: nowrap;
+}
+
+/* Effective access panel: slides over the right of the page; the toolbar keeps clear of it
+   (the same rules as App management's panel). */
+#easyadmin-users .ea-panel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 440px;
+    max-width: 100%;
+    z-index: 1000;
+    overflow-y: auto;
+    padding: 16px;
+    box-sizing: border-box;
+    background: var(--ea-bg);
+    color: var(--ea-fg);
+    border-left: 1px solid var(--ea-border);
+    box-shadow: -4px 0 16px var(--ea-shadow);
+}
+
+/* Below 700px the window cannot hold the toolbar and the panel side by side, so nothing is
+   reserved and the panel must be closed (Close or Escape) to reach the buttons. Plain px values:
+   a variable here would be read as a palette colour by the asset tests. */
+@media (min-width: 700px) {
+    #easyadmin-users.ea-panel-open .ea-toolbar,
+    #easyadmin-users.ea-panel-open .ea-view-options,
+    #easyadmin-users.ea-panel-open .ea-messages,
+    #easyadmin-users.ea-panel-open .ea-legend {
+        padding-right: 456px;
+    }
+}
+
+#easyadmin-users .ea-panel-close {
+    float: right;
+}
+
+#easyadmin-users .ea-panel-title {
+    font-size: 18px;
+    margin: 0 0 4px 0;
+    word-break: break-all;
+}
+
+#easyadmin-users .ea-panel h3 {
+    font-size: 14px;
+    margin: 16px 0 6px 0;
+}
+
+#easyadmin-users .ea-panel h4 {
+    font-size: 13px;
+    margin: 12px 0 4px 0;
+}
+
+#easyadmin-users .ea-panel p {
+    margin: 0 0 6px 0;
+}
+
+#easyadmin-users .ea-source {
+    color: var(--ea-muted);
+    font-size: 12px;
+}
+
+#easyadmin-users .ea-access-list {
+    list-style: none;
+    margin: 0 0 6px 0;
+    padding: 0;
+}
+
+#easyadmin-users .ea-access-item {
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-users .ea-access-empty {
+    color: var(--ea-muted);
+}
+
+/* Splunk Web styles <code> in red for its light theme; the filter is the page's own text. */
+#easyadmin-users .ea-filter-text {
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--ea-fg);
+    background: var(--ea-head);
+    border: 1px solid var(--ea-grid);
+    padding: 0 4px;
+}
+
+/* Marks are words as well as colour: "unsaved" and "not searchable" are never colour alone. */
+#easyadmin-users .ea-unsaved {
+    display: inline-block;
+    padding: 0 4px;
+    border-radius: 2px;
+    font-size: 12px;
+    color: var(--ea-fg);
+    background: var(--ea-changed-bg);
+    box-shadow: inset 0 0 0 1px var(--ea-changed);
+}
+
+#easyadmin-users .ea-unsaved-note {
+    padding: 4px 8px;
+    border-radius: 2px;
+    color: var(--ea-fg);
+    background: var(--ea-changed-bg);
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+}
+
+#easyadmin-users .ea-blocked,
+#easyadmin-users .ea-blocked .ea-access-name {
+    text-decoration: line-through;
+}
+
+#easyadmin-users .ea-blocked-note {
+    color: var(--ea-danger);
+    font-size: 12px;
+}
+
+#easyadmin-users .ea-panel-warning {
+    margin: 8px 0;
+}
+
+/* Review changes: Save opens this panel over the right of the page, with a dimmed backdrop. It is
+   appended to the page root, outside the settings table, so it inherits the page's font size (the
+   settings table fixes its own). Colours come from the palette; the backdrop is the palette's
+   --ea-backdrop at partial opacity, because a literal colour is not allowed outside the palettes. */
+#easyadmin-users .ea-review-backdrop {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 1100;
+    background: var(--ea-backdrop);
+    opacity: 0.45;
+}
+
+#easyadmin-users .ea-review {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 440px;
+    max-width: 100%;
+    z-index: 1101;
+    display: flex;
+    flex-direction: column;
+    padding: 16px;
+    box-sizing: border-box;
+    background: var(--ea-bg);
+    color: var(--ea-fg);
+    border-left: 1px solid var(--ea-border);
+    box-shadow: -4px 0 16px var(--ea-shadow);
+}
+
+#easyadmin-users .ea-review-title {
+    font-size: 18px;
+    color: var(--ea-fg);
+    margin: 0 0 4px 0;
+}
+
+#easyadmin-users .ea-review-title:focus {
+    outline: none;
+}
+
+#easyadmin-users .ea-review-summary {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+}
+
+#easyadmin-users .ea-review-note {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+    padding: 6px 8px;
+    border-left: 4px solid var(--ea-info-edge);
+    background: var(--ea-info-bg);
+}
+
+#easyadmin-users .ea-review-note-error {
+    border-left-color: var(--ea-error-edge);
+    background: var(--ea-error-bg);
+}
+
+#easyadmin-users .ea-review-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 4px 0 8px 0;
+    border-top: 1px solid var(--ea-grid);
+}
+
+#easyadmin-users .ea-review-owner {
+    font-size: 14px;
+    color: var(--ea-fg);
+    margin: 12px 0 4px 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-users .ea-review-lines {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+#easyadmin-users .ea-review-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 3px 0;
+    border-bottom: 1px solid var(--ea-grid);
+}
+
+#easyadmin-users .ea-review-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-users .ea-review-where {
+    color: var(--ea-muted);
+    margin-right: 6px;
+}
+
+#easyadmin-users .ea-review-item {
+    font-weight: 600;
+    margin-right: 6px;
+}
+
+#easyadmin-users .ea-review-line-note {
+    display: block;
+    color: var(--ea-muted);
+    font-size: 12px;
+}
+
+#easyadmin-users .ea-review-hidden {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    background: var(--ea-badge-bg);
+    color: var(--ea-badge-fg);
+}
+
+/* A long value is one line with an ellipsis; hovering or focusing it (it is a tab stop) shows all of it,
+   wrapped and capped in height so a 4,096-character value cannot push the rest of the list away. */
+#easyadmin-users .ea-review-cut {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: bottom;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#easyadmin-users .ea-review-cut:hover,
+#easyadmin-users .ea-review-cut:focus {
+    white-space: normal;
+    overflow-y: auto;
+    max-height: 8em;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+}
+
+#easyadmin-users .ea-review-discard {
+    flex: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-users .ea-review-discard:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-review .btn:focus-visible,
+#easyadmin-users .ea-review-discard:focus-visible,
+#easyadmin-users .ea-review-cut:focus {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-users .ea-review-actions {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+#easyadmin-users .ea-review-line[data-kind="tick"] .ea-review-change {
+    white-space: nowrap;
+}
+
+/*
+ * The key above the grid: a row of samples of the cell looks, each with a label. A sample takes
+ * the grid's own state classes and shares the grid's rules (see the rules for ea-effective
+ * and ea-changed above), so it cannot drift from the real cell. It is for the eye
+ * only: it ignores the pointer, and the page also hides it from assistive technology.
+ */
+#easyadmin-users .ea-legend {
+    margin: 0 0 8px 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-users .ea-key {
+    list-style: none;
+    margin: 0 0 4px 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+}
+
+#easyadmin-users .ea-key li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+}
+
+#easyadmin-users .ea-key-sample {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 28px;
+    height: 22px;
+    padding: 0 4px;
+    border: 1px solid var(--ea-grid);
+    background: var(--ea-bg);
+    pointer-events: none;
+}
+
+#easyadmin-users .ea-key-sample input[type="checkbox"] {
+    margin: 0;
+}
+
+#easyadmin-users .ea-key-sample.ea-key-badge {
+    border: 0;
+    background: none;
+    padding: 0;
+}
+
+#easyadmin-users .ea-key-sample .ea-badge {
+    margin-left: 0;
+}
+
+#easyadmin-users .ea-key-sample .ea-key-text {
+    min-width: 5em;
+    text-align: left;
+    color: var(--ea-muted);
+}
+
+#easyadmin-users .ea-key-sample .ea-imported {
+    margin-top: 0;
+}
+
+#easyadmin-users .ea-legend-note,
+#easyadmin-users .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
+}
+
+#easyadmin-users .ea-help {
+    margin: 4px 0 0 0;
+}
+
+#easyadmin-users .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-users .ea-help summary:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
 }

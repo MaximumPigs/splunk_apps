@@ -30,6 +30,7 @@ shared gateway is therefore imported as a module, never by class name.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
+import base64
 import binascii
 import io
 import json
@@ -261,6 +262,13 @@ class AppsGateway(roles_rest.SplunkdGateway):
             quote(ns, safe=""), quote(app, safe=""), conf, quote(stanza, safe="")),
             method="POST", postargs=dict(postargs))
 
+    def set_enabled(self, path, disabled):
+        # Only splunkd's own <object>/disable and /enable actions, with an
+        # empty body. Never POST ``disabled=`` to the object itself: it needs
+        # every required argument, and on a lookup definition it answered 404
+        # and rewrote the stanza with only ``disabled = 1``, destroying it.
+        self._request(path + ("/disable" if disabled else "/enable"), method="POST", postargs={})
+
     def delete_object(self, path):
         self._request(path, method="DELETE")
 
@@ -343,6 +351,18 @@ class AppsHandler(PersistentServerConnectionApplication):
             logger.exception("Unhandled error in app management endpoint")
             status, payload = 500, core.error_payload(
                 "Easy Admin hit an unexpected error. See easyadmin.log on the search head.")
+        if isinstance(payload, core.FileResult):
+            try:
+                headers, body = core.file_response(payload)
+            except core.EasyAdminError as error:
+                logger.exception("Export could not be sent as a file")
+                status, payload = error.status, core.error_payload(str(error))
+            else:
+                # splunkd's persistent-handler protocol is JSON, so bytes travel as
+                # payload_base64, which splunkd decodes before it answers: the browser
+                # gets the archive itself, with these headers (observed on 10.6.1).
+                return {"status": status, "payload_base64": base64.b64encode(body).decode("ascii"),
+                        "headers": headers}
         return {
             "status": status,
             "payload": json.dumps(payload),

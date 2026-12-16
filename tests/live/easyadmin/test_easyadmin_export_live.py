@@ -8,8 +8,8 @@ second macro is private to a sandbox user: it lives in etc/users, so it must
 never be in the package.
 """
 
-import base64
 import io
+import json
 import tarfile
 import time
 import urllib.parse
@@ -17,6 +17,8 @@ import urllib.parse
 import pytest
 
 from splk.rest import SplunkError
+
+import easyadmin_live_support as support
 
 ENDPOINT = "/services/easyadmin/apps"
 APP = "launcher"
@@ -26,10 +28,13 @@ def q(name):
     return urllib.parse.quote(name, safe="")
 
 
-def files_of(body):
-    raw = base64.b64decode(body["data"])
-    assert body["bytes"] == len(raw)
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+def export(splunk, params, **kw):
+    """One export, sent as the file itself (item 174): the summary dict, with the archive as ``.data``."""
+    return support.export_file(splunk, "GET", ENDPOINT, params, **kw)
+
+
+def files_of(result):
+    with tarfile.open(fileobj=io.BytesIO(result.data), mode="r:gz") as tar:
         return {m.name: tar.extractfile(m).read().decode("utf-8", "replace") for m in tar.getmembers() if m.isfile()}
 
 
@@ -58,7 +63,7 @@ def macros(splunk, sandbox):
 
 def test_merged_export_folds_local_into_default(splunk, macros):
     shared, private = macros
-    body = splunk.request("GET", ENDPOINT, {"export": APP, "merge": "1"})
+    body = export(splunk, {"export": APP, "merge": "1"})
     # launcher's app.conf sets no version on 10.6.1, so its package is named for the app alone.
     version = splunk.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["content"].get("version")
     assert body["filename"] == ("%s-%s.spl" % (APP, version) if version else "%s.spl" % APP)
@@ -72,7 +77,7 @@ def test_merged_export_folds_local_into_default(splunk, macros):
 
 def test_unmerged_export_keeps_local_as_its_own_folder(splunk, macros):
     shared, private = macros
-    body = splunk.request("GET", ENDPOINT, {"export": APP, "merge": "0"})
+    body = export(splunk, {"export": APP, "merge": "0"})
     files = files_of(body)
     assert body["merged"] is False
     assert "[%s]" % shared in files["%s/local/macros.conf" % APP]
@@ -82,11 +87,32 @@ def test_unmerged_export_keeps_local_as_its_own_folder(splunk, macros):
 
 def test_the_package_is_named_for_the_version_splunkd_reports(splunk):
     version = splunk.request("GET", "/services/apps/local/easyadmin")["entry"][0]["content"]["version"]
-    body = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1"})
+    body = export(splunk, {"export": "easyadmin", "merge": "1"})
     assert body["filename"] == "easyadmin-%s.spl" % version
     files = files_of(body)
     assert "easyadmin/default/app.conf" in files and "easyadmin/bin/easyadmin_export_core.py" in files
     assert not [n for n in files if n.startswith("easyadmin/local/")]
+
+
+def test_the_export_is_the_archive_itself_with_download_headers_and_errors_stay_json(splunk):
+    """Item 174: not base64 in JSON (what a browser's malware heuristics flag), the file with its headers."""
+    status, headers, body = support.request_file(splunk, "GET", ENDPOINT, {"export": "easyadmin", "merge": "1"})
+    assert status == 200 and body[:2] == b"\x1f\x8b", body[:40]
+    version = splunk.request("GET", "/services/apps/local/easyadmin")["entry"][0]["content"]["version"]
+    assert headers["content-type"].split(";")[0] == "application/gzip"
+    assert headers["content-disposition"] == 'attachment; filename="easyadmin-%s.spl"' % version
+    assert "no-store" in headers["cache-control"].split(", ") and headers["x-content-type-options"] == "nosniff"
+    summary = json.loads(headers["x-easyadmin-export"])
+    assert summary["bytes"] == len(body) and "data" not in summary and summary["excluded_compiled"] >= 0
+    # A refusal is still JSON, with no download headers (SplunkError carries the answer's headers).
+    with pytest.raises(SplunkError) as caught:
+        support.request_file(splunk, "GET", ENDPOINT, {"export": "easyadmin_no_such_app"})
+    assert caught.value.status == 404
+    # The headers really arrived (an empty mapping would make the absence checks pass vacuously).
+    assert caught.value.headers.get("content-type", "").split(";")[0] == "application/json"
+    assert caught.value.headers.get("content-disposition") is None
+    assert caught.value.headers.get("x-easyadmin-export") is None
+    assert json.loads(caught.value.body)["messages"][0]["text"].startswith("No app named")
 
 
 def test_an_app_that_is_not_listed_or_a_bad_request_is_refused(splunk):
@@ -112,7 +138,7 @@ def test_the_search_app_exports_or_is_refused_cleanly_by_size(splunk):
     """The largest built-in app: either a valid package or a clean 413, never a crash."""
     started = time.time()
     try:
-        body = splunk.request("GET", ENDPOINT, {"export": "search", "merge": "1"}, timeout=300)
+        body = export(splunk, {"export": "search", "merge": "1"}, timeout=300)
     except SplunkError as error:
         assert error.status == 413
         print("search export refused: %s" % error)
@@ -129,11 +155,11 @@ def test_config_only_export_holds_only_configuration_folders(splunk):
     """The search app has lookups/ (CSV and .kmz): they come along, bin/ and appserver/ do not."""
     params = {"export": "search", "merge": "0"}
     try:
-        full = files_of(splunk.request("GET", ENDPOINT, dict(params, contents="all"), timeout=300))
+        full = files_of(export(splunk, dict(params, contents="all"), timeout=300))
     except SplunkError as error:
         assert error.status == 413
         full = None
-    body = splunk.request("GET", ENDPOINT, dict(params, contents="config"), timeout=300)
+    body = export(splunk, dict(params, contents="config"), timeout=300)
     assert body["contents"] == "config" and body["format"] == "spl"
     config = files_of(body)
     assert "search/lookups/geo_attr_us_states.csv" in config and "search/default/app.conf" in config
@@ -145,7 +171,7 @@ def test_config_only_export_holds_only_configuration_folders(splunk):
 
 
 def test_config_only_export_of_easyadmin_has_no_scripts(splunk):
-    body = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "contents": "config"})
+    body = export(splunk, {"export": "easyadmin", "merge": "1", "contents": "config"})
     assert body["contents"] == "config"
     files = files_of(body)
     assert "easyadmin/default/app.conf" in files and "easyadmin/metadata/default.meta" in files
@@ -156,11 +182,11 @@ def test_config_only_export_of_easyadmin_has_no_scripts(splunk):
 
 def test_tgz_format_is_the_same_package_named_tgz(splunk):
     version = splunk.request("GET", "/services/apps/local/easyadmin")["entry"][0]["content"]["version"]
-    tgz = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "format": "tgz"})
-    spl = splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1", "format": "spl"})
+    tgz = export(splunk, {"export": "easyadmin", "merge": "1", "format": "tgz"})
+    spl = export(splunk, {"export": "easyadmin", "merge": "1", "format": "spl"})
     assert tgz["filename"] == "easyadmin-%s.tgz" % version and tgz["format"] == "tgz"
     assert spl["filename"] == "easyadmin-%s.spl" % version
-    assert tgz["data"] == spl["data"]
+    assert tgz.data == spl.data
     assert "easyadmin/default/app.conf" in files_of(tgz)
 
 
@@ -189,8 +215,8 @@ def configured_app(splunk):
 
 def test_merged_export_drops_the_install_state_of_this_instance(splunk, configured_app):
     # A local is_configured = true merged into default would fail AppInspect's check_that_setup_has_not_been_performed.
-    unmerged = files_of(splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "0"}))
-    merged = files_of(splunk.request("GET", ENDPOINT, {"export": "easyadmin", "merge": "1"}))
+    unmerged = files_of(export(splunk, {"export": "easyadmin", "merge": "0"}))
+    merged = files_of(export(splunk, {"export": "easyadmin", "merge": "1"}))
     assert install_section(unmerged["easyadmin/local/app.conf"]).get("is_configured") == "1", "precondition"
     shipped = install_section(unmerged["easyadmin/default/app.conf"])
     packaged = install_section(merged["easyadmin/default/app.conf"])

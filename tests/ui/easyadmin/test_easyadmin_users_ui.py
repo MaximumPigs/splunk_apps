@@ -57,30 +57,41 @@ def _classes(locator):
     return (locator.get_attribute("class") or "").split()
 
 
+def _open_help(page):
+    """Open "How this page works" (closed at first) unless it is already open."""
+    if page.locator(ROOT + " details.ea-help[open]").count() == 0:
+        page.locator(ROOT + " .ea-help summary").click()
+    page.locator(ROOT + " details.ea-help[open]").wait_for()
+
+
 def _open_tab(page, label):
     page.locator(ROOT + " .ea-tab:text-is('%s')" % label).click()
     page.wait_for_selector(READY)
 
 
-def _save(page, accept=True):
-    """Click Save; answer the confirmation. Returns the confirmation's text."""
-    seen = {}
+def _review_text(page):
+    """What the Review changes panel says: its summary, then each note, as the old confirmation did."""
+    summary = page.locator(ROOT + " .ea-review-summary").inner_text()
+    notes = page.locator(ROOT + " .ea-review-note").all_inner_texts()
+    return "\n\n".join([summary] + notes)
 
-    def answer(dialog):
-        seen["message"] = dialog.message
-        if accept:
-            dialog.accept()
-        else:
-            dialog.dismiss()
-    page.once("dialog", answer)
+
+def _save(page, accept=True):
+    """Click Save; read the review; Apply (or Keep editing). Returns the review's text."""
     page.locator(ROOT + " .ea-save").click()
-    if accept:
-        page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
-        # The message shows while the old model is still drawn; wait for the
-        # reload ("Working...") to finish so the new model is what is on show.
-        page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
-        page.wait_for_selector(READY)
-    return seen.get("message")
+    page.wait_for_selector(ROOT + " .ea-review")
+    message = _review_text(page)
+    if not accept:
+        page.locator(ROOT + " .ea-review-keep").click()
+        page.locator(ROOT + " .ea-review").wait_for(state="detached")
+        return message
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    # The message shows while the old model is still drawn; wait for the
+    # reload ("Working...") to finish so the new model is what is on show.
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    return message
 
 
 def _content(splunk, user):
@@ -159,8 +170,8 @@ def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_pa
     _open_tab(page, "Settings")
     shot(page, "user_management-settings")
     heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
-    assert heads == ["User", "Full name", "Email", "Time zone", "Default app", "Locked out",
-                     "Next sign-in"]
+    assert heads == ["User", "Full name", "Email", "Time zone", "Default app",
+                     "Last sign-in", "Locked out", "Next sign-in"]
     assert _input(page, user, "realname").count() == 1
     assert _input(page, user, "defaultApp").evaluate("e => e.tagName") == "SELECT"
     # Nobody is locked out, so there is no Unlock box on this row.
@@ -499,6 +510,9 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(p
     assert header.locator(".ea-sr-only").text_content() == reason
     assert header.locator(".ea-readonly").inner_text() == "read-only"
     assert header.locator(".ea-readonly").get_attribute("title") == reason
+    # The key shows a read-only sample; the full sentence is in "How this page works".
+    assert "Read-only: managed elsewhere" in page.locator(ROOT + " .ea-key").inner_text()
+    _open_help(page)
     assert ("is read-only and tagged with how it signs in (such as SAML); hover the tag for why."
             in page.locator(ROOT + " .ea-legend").inner_text())
     _open_tab(page, "Settings")
@@ -687,9 +701,13 @@ def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
     _hide(page, "rows", True)
     assert _user_rows(page) == [name]
     _open_tab(page, "Settings")
-    assert page.locator(ROOT + " .ea-view-options").count() == 0
+    # The Settings tab has no hide boxes. Its row under the toolbar holds only the Hidden: note
+    # (item 183) and is not shown while that is empty, so there is no blank strip.
+    assert page.locator(ROOT + " .ea-view-options input").count() == 0
+    assert not page.locator(ROOT + " .ea-view-options").is_visible()
     _open_tab(page, "Roles")
-    assert page.locator(ROOT + " .ea-view-options").count() == 1
+    assert page.locator(ROOT + " .ea-view-options input").count() == 2
+    assert page.locator(ROOT + " .ea-view-options").is_visible()
 
 
 def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
@@ -1001,17 +1019,23 @@ def test_typing_more_then_discarding_a_user_setting_drops_it(users_page, user):
     assert page.locator(ROOT + " .ea-save").is_disabled()
 
 
-def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot):
+# Item 166: with easyadmin_common.js missing nothing reloads the page into the saved theme,
+# so ?theme= decides what Splunk draws and both palettes are checked in a real browser.
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_shared_script_that_does_not_load_is_reported_not_left_loading(
+        open_view, page, shot, alert_follows_theme, theme):
     """Item 155: the page needs easyadmin_common.js. If it does not arrive, the panel says so
     and what to do, instead of "Loading users..." for ever."""
     page.route("**/easyadmin_common.js*", lambda route: route.abort())
-    page = open_view(APP, VIEW, ready=ROOT + " .ea-message.ea-error")
-    shot(page, "user_management-shared-script-missing")
+    page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .ea-message.ea-error")
+    shot(page, "user_management-shared-script-missing-%s" % theme)
     alert = page.locator(ROOT + ' .ea-message.ea-error[role="alert"]')
     assert alert.count() == 1
     text = alert.inner_text()
     assert '"easyadmin_common"' in text
     assert "Reload the page" in text
+    # Item 166: the alert is in the palette of the theme Splunk drew (dark under dark).
+    assert alert_follows_theme(page, ROOT, ROOT + " .ea-message.ea-error") == theme
     assert "Loading users" not in page.locator(ROOT).inner_text()
 
 
@@ -1038,6 +1062,10 @@ def _click_save_recording_dialogs(page):
         dialog.dismiss()
     page.on("dialog", refuse)
     page.locator(ROOT + " .ea-save").click()
+    page.wait_for_timeout(300)
+    if page.locator(ROOT + " .ea-review").count():
+        dialogs.append(_review_text(page))
+        page.locator(ROOT + " .ea-review-keep").click()
     page.remove_listener("dialog", refuse)
     return dialogs
 
@@ -1048,7 +1076,7 @@ def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
     box = _box(page, user, role)
     box.check()
     dialogs = _click_save_recording_dialogs(page)
-    assert dialogs == []  # nothing was asked: the page refused before the confirmation
+    assert dialogs == []  # nothing was asked: the page refused before the review opened
     message = page.locator(ROOT + " .ea-message.ea-error")
     assert message.get_attribute("role") == "alert"
     text = message.inner_text()
@@ -1095,14 +1123,7 @@ def test_the_test_hook_cannot_raise_the_cap_or_turn_it_off(sandbox, web, page, u
     _open_capped(web, page, cap)
     assert _limit_in_force(page) == 16 * 1024 * 1024
     _box(page, user, role).check()
-    seen = {}
-
-    def answer(dialog):
-        seen["message"] = dialog.message
-        dialog.dismiss()
-    page.once("dialog", answer)
-    page.locator(ROOT + " .ea-save").click()
-    assert seen["message"] == "Apply 1 change(s) to 1 user(s)?"  # it fits: the confirmation is asked
+    assert _save(page, accept=False) == "Apply 1 change(s) to 1 user(s)?"  # it fits: the review is opened
     assert page.locator(ROOT + " .ea-message.ea-error").count() == 0
 
 
@@ -1146,6 +1167,24 @@ def _save_label(page):
     return page.locator(ROOT + " .ea-save").inner_text().strip()
 
 
+# The note's colour in each palette (--ea-danger in easyadmin_users.css).
+DANGER = {"light": "rgb(176, 40, 27)", "dark": "rgb(255, 138, 128)"}
+
+
+def _draw_palette(page, theme):
+    """Draw the page's own content in ``theme`` by setting the class the page sets itself.
+
+    ?theme= alone does not do it: the page follows the signed-in user's saved theme, so on a box
+    whose user prefers dark a "light" screenshot came out dark. Splunk's chrome around the panel
+    keeps its theme; any render() puts the page's own theme back."""
+    page.evaluate("([root, dark]) => root.classList.toggle('ea-dark', dark)",
+                  [page.locator(ROOT).element_handle(), theme == "dark"])
+
+
+def _colour(locator):
+    return locator.evaluate("node => getComputedStyle(node).color")
+
+
 def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
         web, open_view, page, user, shot):
     page = open_view(APP, VIEW, theme="light", ready=READY)
@@ -1161,6 +1200,8 @@ def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
     assert page.locator(ROOT + " .ea-save").is_disabled()
     assert "ea-changed" not in _classes(_cell(field))
     assert field.input_value() == "A" * 5000
+    _draw_palette(page, "light")
+    assert _colour(_note(page, user, "realname")) == DANGER["light"]
     shot(page, "user_management-setting-too-long-light")
     # A redraw (tab switch) keeps what was typed and the mark.
     _open_tab(page, "Roles")
@@ -1178,6 +1219,8 @@ def test_a_setting_over_1023_characters_is_marked_as_typed_and_not_staged(
     _open_tab(page, "Settings")
     _input(page, user, "email").fill("B" * 1100)
     assert _note(page, user, "email").inner_text() == _limit_note(1100)
+    _draw_palette(page, "dark")
+    assert _colour(_note(page, user, "email")) == DANGER["dark"]
     shot(page, "user_management-setting-too-long-dark")
 
 
@@ -1258,3 +1301,357 @@ def test_saving_other_changes_says_the_long_value_is_left_out(splunk, users_page
     assert _input(page, user, "realname").input_value() == "A" * 5000
     assert _marked(page, user, "realname")
     assert _note(page, user, "realname").inner_text() == _limit_note(5000)
+
+
+# ------------------------------------------------- effective access (item 184)
+#
+# Clicking a user's name opens a read-only panel with what the user ends up with through all
+# their roles. The merge itself is held to its Python twin by the unit tests and its rules to
+# Splunk's behaviour by the live tests; these show what a browser draws and does with it.
+
+PANEL = ROOT + " .ea-panel"
+# A filter splunkd accepts that holds markup: it must reach the page as text.
+MARKUP_FILTER = 'source="<b>x</b>"'
+
+
+def _name_button(page, user):
+    return page.locator('%s button.ea-user-open[data-user="%s"]' % (ROOT, user))
+
+
+def _panel_text(page):
+    return page.locator(PANEL).inner_text()
+
+
+def _panel_item(page, text):
+    """The list item of the panel that names ``text`` (exact name element, never a substring)."""
+    return page.locator(PANEL + ' .ea-access-item:has(.ea-access-name:text-is("%s"))' % text)
+
+
+def _focused_id(page):
+    return page.evaluate("document.activeElement && document.activeElement.id")
+
+
+@pytest.fixture
+def access_roles(sandbox):
+    """Two roles with different indexes, capabilities and filters, the second with markup in it."""
+    first = sandbox.create_role(label="easyadmin_uia", capabilities=["search"],
+                                srchIndexesAllowed="_internal", srchFilter="sourcetype=splunkd",
+                                srchJobsQuota=2, defaultApp="search")
+    second = sandbox.create_role(label="easyadmin_uia", capabilities=["search", "list_inputs"],
+                                 srchIndexesAllowed="_audit", srchFilter=MARKUP_FILTER,
+                                 srchJobsQuota=5)
+    name, _password = sandbox.create_user(roles=[first], label="easyadmin_uia")
+    return {"first": first, "second": second, "user": name}
+
+
+@pytest.fixture
+def access_page(open_view, access_roles):
+    return open_view(APP, VIEW, ready=READY)
+
+
+def test_a_name_opens_the_panel_with_each_value_and_the_role_it_comes_from(
+        access_page, access_roles, page_log, shot):
+    page = access_page
+    user, first = access_roles["user"], access_roles["first"]
+    assert page.locator(PANEL).count() == 0
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    shot(page, "user_management-access")
+    assert page.locator(PANEL + " .ea-panel-title").inner_text() == "Effective access of " + user
+    headings = [h.strip() for h in page.locator(PANEL + " h3").all_inner_texts()]
+    assert headings[:3] == ["Roles", "Searchable indexes", "Default indexes"]
+    assert "Search filter" in headings and "Limits" in headings and "Default app" in headings
+    assert any(h.startswith("Capabilities (") for h in headings)
+    assert _focused_id(page) == "ea-panel-title"
+    assert first in _panel_item(page, first).inner_text()
+    assert "from " + first in _panel_item(page, "_internal").inner_text()
+    assert "from " + first in _panel_item(page, "search").inner_text()
+    assert page.locator(PANEL + " .ea-filter-text").all_inner_texts() == ["sourcetype=splunkd"]
+    text = _panel_text(page)
+    assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
+    assert "2, from " + first in text                          # the user job limit, from its role
+    assert "search, from " + first in text                     # the default app
+    assert page_log(page).page_errors == []
+
+
+def test_the_panel_opens_from_the_keyboard_and_gives_focus_back(access_page, access_roles):
+    page = access_page
+    user = access_roles["user"]
+    _name_button(page, user).focus()
+    page.keyboard.press("Enter")
+    page.locator(PANEL).wait_for()
+    assert _focused_id(page) == "ea-panel-title"
+    page.keyboard.press("Escape")
+    page.locator(PANEL).wait_for(state="detached")
+    assert page.evaluate("document.activeElement.getAttribute('data-user')") == user
+    assert "ea-panel-open" not in (page.locator(ROOT).get_attribute("class") or "")
+    # Close does the same.
+    _name_button(page, user).click()
+    page.locator(PANEL + " .ea-panel-close").click()
+    page.locator(PANEL).wait_for(state="detached")
+    assert page.evaluate("document.activeElement.getAttribute('data-user')") == user
+
+
+def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
+        access_page, access_roles, splunk, shot):
+    page = access_page
+    user, first, second = access_roles["user"], access_roles["first"], access_roles["second"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    assert _panel_item(page, "_audit").count() == 0
+
+    _box(page, user, second).check()
+    note = page.locator(PANEL + " .ea-unsaved-note")
+    assert note.inner_text() == "Includes unsaved role changes: adds %s." % second
+    shot(page, "user_management-access-unsaved")
+    assert "(unsaved)" in _panel_item(page, "_audit").inner_text()
+    assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
+    # The higher job limit now comes from the added role, and the panel says what it was.
+    text = _panel_text(page)
+    assert "5, from %s" % second in text and "was 2, from %s" % first in text
+    # Markup in a filter is text.
+    assert MARKUP_FILTER in page.locator(PANEL + " .ea-filter-text").all_inner_texts()
+    assert page.locator(PANEL + " b").count() == 0
+    assert _roles(splunk, user) == {first}                      # nothing was saved
+
+    _box(page, user, second).uncheck()
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert _panel_item(page, "_audit").count() == 0
+    assert "(unsaved)" not in _panel_text(page)
+
+    # Removing the role the user holds shows what goes, struck through and in words.
+    _box(page, user, "user").check()
+    _box(page, user, first).uncheck()
+    assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
+        "Includes unsaved role changes: adds user; removes %s." % first
+    removed = _panel_item(page, "_internal")
+    assert "removed by an unsaved change" in removed.inner_text()
+    assert "ea-blocked" in _classes(removed)
+
+
+def test_a_column_box_updates_the_open_panel_and_discard_returns_it_to_the_saved_state(
+        access_page, access_roles):
+    page = access_page
+    user, second = access_roles["user"], access_roles["second"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    page.locator('%s .ea-select-column[aria-label="Tick or untick %s for every user shown"]'
+                 % (ROOT, second)).check()
+    assert second in page.locator(PANEL + " .ea-unsaved-note").inner_text()
+    page.locator(ROOT + " .ea-discard").click()
+    page.locator(PANEL).wait_for()
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert _panel_item(page, "_audit").count() == 0
+    # A reload keeps the panel too, on the saved state.
+    page.locator(ROOT + " button:text-is('Reload')").click()
+    page.wait_for_selector(READY)
+    page.locator(PANEL).wait_for()
+    assert page.locator(PANEL + " .ea-panel-title").inner_text() == "Effective access of " + user
+
+
+def test_the_panel_does_not_cover_the_toolbar_and_matches_the_page_background(
+        access_page, access_roles):
+    page = access_page
+    page.set_viewport_size({"width": 1280, "height": 800})
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    panel = page.locator(PANEL).bounding_box()
+    for label in ("Reload", "Export CSV"):
+        box = page.locator("%s .ea-toolbar button:text-is('%s')" % (ROOT, label)).bounding_box()
+        assert box["x"] + box["width"] <= panel["x"], "%s is under the panel" % label
+    save = page.locator(ROOT + " .ea-save").bounding_box()
+    assert save["x"] + save["width"] <= panel["x"]
+    colours = page.evaluate("""() => [
+        getComputedStyle(document.querySelector('%s')).backgroundColor,
+        getComputedStyle(document.querySelector('%s')).backgroundColor]""" % (PANEL, ROOT))
+    assert colours[0] == colours[1] and colours[0] != "rgba(0, 0, 0, 0)"
+
+
+def test_a_user_who_is_gone_after_a_reload_closes_the_panel_and_says_so(
+        access_page, access_roles, splunk, sandbox):
+    page = access_page
+    user = access_roles["user"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    splunk.request("DELETE", "/services/authentication/users/%s" % user)
+    # Already gone: the sandbox's own cleanup would be refused (splunkd answers 400, not 404).
+    sandbox.created.remove(("user", user))
+    page.locator(ROOT + " button:text-is('Reload')").click()
+    page.locator(PANEL).wait_for(state="detached")
+    assert (user + " is no longer listed, so their access panel was closed.") in \
+        page.locator(ROOT + " .ea-messages").inner_text()
+
+
+def _panel_app_line(page):
+    """The Default app line of the panel: the paragraph right after the Default app heading."""
+    return page.locator(PANEL + " h3:text-is('Default app') + p")
+
+
+def test_a_staged_default_app_shows_in_the_panel_before_it_is_saved(
+        access_page, access_roles, splunk, shot, page_log):
+    page = access_page
+    user, first = access_roles["user"], access_roles["first"]
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    saved = "search, from %s" % first
+    assert _panel_app_line(page).inner_text() == saved
+    before = _content(splunk, user).get("defaultAppIsUserOverride")
+
+    # The panel stays open across the tab switch and follows the app picked on Settings.
+    _open_tab(page, "Settings")
+    page.locator(PANEL).wait_for()
+    _input(page, user, "defaultApp").focus()     # select_option does not focus it
+    _input(page, user, "defaultApp").select_option("launcher")
+    staged = "launcher, set on the user (overrides the roles) (unsaved; was %s)" % saved
+    assert _panel_app_line(page).inner_text() == staged
+    assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
+        'Includes an unsaved default app change: sets it to "launcher".'
+    assert "(unsaved)" not in _panel_text(page)       # no role section is marked
+    # The redraw leaves the keyboard where it was: on the select.
+    assert page.evaluate("document.activeElement && document.activeElement.getAttribute('data-field')") \
+        == "defaultApp"
+    shot(page, "user_management-access-app-unsaved")
+    assert _content(splunk, user).get("defaultAppIsUserOverride") == before     # nothing was saved
+
+    _discard(page, user, "defaultApp").click()
+    assert _panel_app_line(page).inner_text() == saved
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+
+    _input(page, user, "defaultApp").select_option("launcher")
+    assert _panel_app_line(page).inner_text() == staged
+    page.locator(ROOT + " .ea-discard").click()
+    page.locator(PANEL).wait_for()
+    assert _panel_app_line(page).inner_text() == saved
+    assert page.locator(PANEL + " .ea-unsaved-note").count() == 0
+    assert page_log(page).page_errors == []
+
+
+def test_the_settings_tab_opens_the_panel_too(access_page, access_roles):
+    page = access_page
+    _open_tab(page, "Settings")
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    assert access_roles["first"] in _panel_text(page)
+    _open_help(page)
+    assert "Click a user's name" in page.locator(ROOT + " .ea-legend").inner_text()
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(users_page):
+    page = users_page
+    help_ = page.locator(ROOT + " details.ea-help")
+    assert help_.count() == 1 and help_.get_attribute("open") is None
+    labels = page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts()
+    assert labels[:3] == ["Ticked: held directly", "Shaded: inherited", "Outlined: unsaved"]
+    assert "Click a user's name" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(ROOT + " .ea-help summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(ROOT + " details.ea-help[open]").wait_for()
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " details.ea-help[open]").count() == 1
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts()[0] == "Outlined: unsaved"
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(ROOT + " details.ea-help").get_attribute("open") is None
+
+
+def test_a_sample_checkbox_cannot_stage_a_change(users_page):
+    page = users_page
+    before = page.locator(ROOT + " .ea-save").inner_text()
+    sample = page.locator(ROOT + " .ea-key-sample input[type=checkbox]").first
+    was = sample.is_checked()
+    sample.click(force=True, no_wait_after=True)
+    assert sample.is_checked() == was
+    assert page.locator(ROOT + " .ea-save").inner_text() == before
+
+
+def test_the_open_help_keeps_clear_of_the_access_panel(access_page, access_roles):
+    page = access_page
+    _name_button(page, access_roles["user"]).click()
+    page.locator(PANEL).wait_for()
+    page.locator(ROOT + " .ea-help summary").click()
+    # The legend's box spans the page and reserves the panel's width as padding: what it holds
+    # (the key and the opened wording) must end where the panel starts.
+    panel = page.locator(PANEL).bounding_box()
+    for inner in (" .ea-key", " .ea-help p"):
+        box = page.locator(ROOT + inner).bounding_box()
+        assert box["x"] + box["width"] <= panel["x"] + 1, (inner, box, panel)
+
+
+# ------------------------------------------------------------- last sign-in (item 183)
+
+DAYS = ROOT + " .ea-inactive-days"
+
+
+def _settle_days(page, days):
+    """Type into the days box and wait for the redraw that names it."""
+    page.locator(DAYS).fill(days)
+    page.wait_for_selector('%s .ea-table-wrap[data-inactive="%s"]' % (ROOT, days if days.isdigit() else ""))
+
+
+def _two_users(sandbox):
+    """One user who signed in just now (a REST sign-in sets the time) and one who never has."""
+    seen, password = sandbox.create_user(roles=["user"], label="easyadmin_uls")
+    never, _p = sandbox.create_user(roles=["user"], label="easyadmin_uln")
+    sandbox.client.as_user(seen, password)
+    return seen, never
+
+
+def _login_cell(page, user):
+    row = page.locator('%s tr:has(th.ea-user .ea-user-name:text-is("%s"))' % (ROOT, user))
+    return row.locator("td").nth(4)  # full name, email, time zone, default app, then Last sign-in
+
+
+def test_the_settings_tab_shows_the_browsers_date_of_the_last_sign_in_and_never(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    expected = page.evaluate(
+        "() => { const d = new Date(); const p = n => (n < 10 ? '0' : '') + n;"
+        " return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }")
+    shown = _login_cell(page, seen).locator("time.ea-last-login")
+    # A test that runs across midnight could see the next day's date; allow for it.
+    assert shown.inner_text().strip() in (expected, page.evaluate(
+        "() => { const d = new Date(Date.now() + 120000); const p = n => (n < 10 ? '0' : '') + n;"
+        " return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); }"))
+    assert shown.get_attribute("title").endswith("less than a day ago")
+    assert _login_cell(page, never).inner_text().strip() == "never"
+    shot(page, "user_management-last-sign-in")
+
+
+def test_not_signed_in_for_days_keeps_users_who_never_signed_in_and_drops_recent_ones(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, "splktest")  # only this suite's throwaway users
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+    _settle_days(page, "1")
+    assert _name_cell(page, seen).count() == 0
+    assert _name_cell(page, never).count() == 1
+    shot(page, "user_management-not-signed-in-for")
+    _open_tab(page, "Roles")  # the filter works on both tabs and is kept
+    assert page.locator(DAYS).input_value() == "1"
+    assert _name_cell(page, seen).count() == 0 and _name_cell(page, never).count() == 1
+    _open_tab(page, "Settings")
+    page.locator(DAYS).fill("")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive=""]')
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+
+
+def test_a_days_value_that_is_not_a_number_is_not_applied_and_says_why(sandbox, open_view, shot):
+    seen, never = _two_users(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, "splktest")
+    page.locator(DAYS).fill("abc")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive=""]')
+    assert page.locator(DAYS).get_attribute("aria-invalid") == "true"
+    assert page.locator(ROOT + " .ea-inactive-note").inner_text() == \
+        "Not applied: enter a whole number of days from 1 to 36,500, such as 90."
+    assert _name_cell(page, seen).count() == 1 and _name_cell(page, never).count() == 1
+    shot(page, "user_management-not-signed-in-for-invalid")
+    page.locator(DAYS).fill("30")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive="30"]')
+    assert page.locator(DAYS).get_attribute("aria-invalid") is None
+    assert page.locator(ROOT + " .ea-inactive-note").inner_text() == ""

@@ -1,0 +1,174 @@
+<!--
+  Recent changes: what was changed through Easy Admin, read from easyadmin.log in
+  _internal with the signed-in user's own search permissions (no saved search, no
+  elevation). Simple XML because the owner chose a Classic dashboard for this page
+  (the pages beside it are Classic too). version="1.1" selects the current jQuery.
+  The script only makes the page follow the user's light/dark theme (a Classic
+  dashboard would otherwise draw light); easyadmin_common.js must come first.
+  ASCII only, and no XML declaration (both break dark mode).
+
+  The fields user, action, object and result come from default/props.conf. Every
+  token below is used only through |s (a quoted, escaped string) and compared in
+  where: never pasted into the search. The access check has no panel; it sets
+  ea_access when the user can search the index, else ea_no_access, which shows the
+  explanation instead of an empty table. The search sorts by time itself: a job
+  does not return events newest first on its own (observed: the first rows were
+  50 minutes old), and "sort 0" has no 10,000-row limit.
+-->
+<form version="1.1" script="easyadmin_common.js, easyadmin_changes.js" stylesheet="easyadmin_changes.css" hideEdit="true">
+  <label>Recent changes</label>
+  <description>Changes made through Easy Admin, newest first: who made each one, on which page, and whether Splunk applied it.</description>
+  <search id="ea_access_check">
+    <query>| eventcount summarize=false `easyadmin_audit_index`</query>
+    <earliest>-15m</earliest>
+    <latest>now</latest>
+    <done>
+      <condition match="'job.resultCount' &gt; 0">
+        <set token="ea_access">1</set>
+        <unset token="ea_no_access"></unset>
+      </condition>
+      <condition>
+        <set token="ea_no_access">1</set>
+        <unset token="ea_access"></unset>
+      </condition>
+    </done>
+    <!-- A dispatch splunkd refuses raises error, a job that dies raises fail: either way
+         the page would otherwise stay on "Checking..." with nothing else drawn. -->
+    <error>
+      <set token="ea_check_failed">1</set>
+    </error>
+    <fail>
+      <set token="ea_check_failed">1</set>
+    </fail>
+  </search>
+  <fieldset submitButton="false">
+    <input type="time" token="ea_time" searchWhenChanged="true" depends="$ea_access$">
+      <label>Time range</label>
+      <default>
+        <earliest>-7d@h</earliest>
+        <latest>now</latest>
+      </default>
+    </input>
+    <input type="dropdown" token="ea_user" searchWhenChanged="true" depends="$ea_access$">
+      <label>User</label>
+      <choice value="*">All users</choice>
+      <default>*</default>
+      <fieldForLabel>user</fieldForLabel>
+      <fieldForValue>user</fieldForValue>
+      <search>
+        <query>`easyadmin_audit` | where isnotnull(action) AND action!="conf_precedence" | stats count by user | sort user | fields user</query>
+        <earliest>$ea_time.earliest$</earliest>
+        <latest>$ea_time.latest$</latest>
+      </search>
+    </input>
+    <input type="dropdown" token="ea_action" searchWhenChanged="true" depends="$ea_access$">
+      <label>Action</label>
+      <choice value="*">All actions</choice>
+      <choice value="edit_role">Edit role</choice>
+      <choice value="create_role">Create role</choice>
+      <choice value="delete_role">Delete role</choice>
+      <choice value="edit_user">Edit user</choice>
+      <choice value="move">Move object</choice>
+      <choice value="copy">Copy object</choice>
+      <choice value="clone">Clone object</choice>
+      <choice value="acl">Change object permissions</choice>
+      <choice value="settings">Change object settings</choice>
+      <choice value="delete">Delete object</choice>
+      <choice value="disable">Disable object</choice>
+      <choice value="enable">Enable object</choice>
+      <choice value="change">Change object (refused)</choice>
+      <choice value="create_app">Create app</choice>
+      <choice value="app_acl">Change app permissions</choice>
+      <choice value="export_app">Export app</choice>
+      <choice value="export_objects">Export objects</choice>
+      <choice value="save">Save (too large)</choice>
+      <choice value="apply">Apply (too large)</choice>
+      <choice value="export">Export (too large)</choice>
+      <default>*</default>
+    </input>
+  </fieldset>
+  <row rejects="$ea_access$,$ea_no_access$,$ea_check_failed$">
+    <panel>
+      <html>
+        <p>Checking whether you can search the index that holds the change log...</p>
+      </html>
+    </panel>
+  </row>
+  <row depends="$ea_check_failed$">
+    <panel>
+      <html>
+        <h3>Could not check whether you can search the index that holds this log</h3>
+        <p>Splunk could not run the check, so Recent changes cannot show anything yet.</p>
+        <p>Reload the page. If it happens again, ask an administrator: your roles may have reached their limit of searches at once, or may not be allowed to run searches.</p>
+      </html>
+    </panel>
+  </row>
+  <row depends="$ea_no_access$">
+    <panel>
+      <html>
+        <h3>You cannot search the index that holds this log</h3>
+        <p>Recent changes reads easyadmin.log, which Splunk keeps in the _internal index, and it shows only what your own account may search. Your roles cannot search _internal, so there is nothing to show you.</p>
+        <p>To see this page, ask an administrator to add _internal to the searchable indexes of one of your roles (Settings &gt; Roles, or the Indexes tab of Role management).</p>
+      </html>
+    </panel>
+  </row>
+  <row depends="$ea_empty$" rejects="$ea_no_access$">
+    <panel>
+      <html>
+        <p>No changes made through Easy Admin match these filters in this time range. Widen the time range, or choose All users and All actions.</p>
+      </html>
+    </panel>
+  </row>
+  <row depends="$ea_count_text$" rejects="$ea_empty$,$ea_no_access$">
+    <panel>
+      <html>
+        <p>$ea_count_text$ in this time range, newest first. Applied means Splunk accepted the change; Not applied means Splunk refused it or only part of it was made.</p>
+      </html>
+    </panel>
+  </row>
+  <row depends="$ea_access$">
+    <panel>
+      <table id="ea_changes">
+        <search>
+          <query>`easyadmin_audit`
+| where action IN ("edit_role","create_role","delete_role","edit_user","move","copy","clone","acl","settings","delete","disable","enable","change","create_app","app_acl","export_app","export_objects","save","apply","export")
+| where $ea_user|s$="*" OR user=$ea_user|s$
+| where $ea_action|s$="*" OR action=$ea_action|s$
+| sort 0 - _time
+| rex "^\S+ \S+ [A-Z]+ user=\S+ action=\S+ type=(?&lt;ea_type&gt;\S+) app=(?&lt;ea_app&gt;\S+) (?:to=(?&lt;ea_to&gt;\S+) )?"
+| rex "^\S+ \S+ [A-Z]+ User \S+ exported knowledge objects: objects=(?&lt;ea_n&gt;\d+)"
+| rex "^\S+ \S+ [A-Z]+ user=\S+ action=\S+ page=(?&lt;ea_page&gt;[a-z]+) "
+| eval ea_rest=replace(_raw, "(?s)^\S+ \S+ [A-Z]+ (?:user=\S+ |User \S+ exported )", "")
+| eval ea_rest=replace(ea_rest, "^action=\S+ page=[a-z]+ ", "")
+| eval ea_rest=replace(ea_rest, "^(?:action=\S+ |role=\S+ |target=\S+ |app [^\s:]+: |knowledge objects: )", "")
+| eval ea_rest=replace(ea_rest, "^(?:type=\S+ app=\S+ (?:to=\S+ )?owner_ns=\S+ name=\"(?:[^\"\\\\]|\\\\.)*\" ?|app=\"(?:[^\"\\\\]|\\\\.)*\" ?|object=\"(?:[^\"\\\\]|\\\\.)*\" ?)", "")
+| eval Page=case(action IN ("edit_role","create_role","delete_role"),"Role management", action="edit_user","User management", action="save",case(ea_page="roles","Role management", ea_page="users","User management", true(),"Role or User management"), true(),"App management")
+| eval Action=case(action="edit_role","Edit role", action="create_role","Create role", action="delete_role","Delete role", action="edit_user","Edit user", action="move","Move object", action="copy","Copy object", action="clone","Clone object", action="acl","Change object permissions", action="settings","Change object settings", action="delete","Delete object", action="disable","Disable object", action="enable","Enable object", action="change","Change object (refused)", action="create_app","Create app", action="app_acl","Change app permissions", action="export_app","Export app", action="export_objects","Export objects", action="save","Save (too large)", action="apply","Apply (too large)", action="export","Export (too large)", true(),action)
+| eval ea_name=replace(object, "\\\\([\"\\\\\\\\])", "\\1")
+| eval Changed=case(isnotnull(ea_type) AND isnotnull(ea_name), ea_type." \"".ea_name."\" in ".ea_app.if(isnotnull(ea_to) AND action!="clone", " to ".ea_to, ""), isnotnull(ea_name), ea_name, isnotnull(ea_n), ea_n.if(ea_n=1, " object", " objects"), true(), "The whole request")
+| eval Details=if(len(ea_rest)&gt;300, substr(ea_rest, 1, 300)."...", ea_rest)
+| eval Time=strftime(_time, "%Y-%m-%d %H:%M:%S")
+| rename user AS User, result AS Result
+| table Time User Page Action Changed Result Details</query>
+          <earliest>$ea_time.earliest$</earliest>
+          <latest>$ea_time.latest$</latest>
+          <done>
+            <condition match="'job.resultCount' == 0">
+              <set token="ea_empty">1</set>
+              <unset token="ea_count_text"></unset>
+            </condition>
+            <condition>
+              <unset token="ea_empty"></unset>
+              <eval token="ea_count_text">if($job.resultCount$==1, "1 change", tostring($job.resultCount$, "commas")." changes")</eval>
+            </condition>
+          </done>
+        </search>
+        <option name="count">50</option>
+        <option name="drilldown">none</option>
+        <option name="wrap">true</option>
+        <option name="rowNumbers">false</option>
+        <option name="refresh.display">progressbar</option>
+      </table>
+    </panel>
+  </row>
+</form>

@@ -50,6 +50,24 @@ USERS_CONTRAST_PAIRS = CONTRAST_PAIRS + [
     ("--ea-danger", "--ea-input-bg", 3.0),
 ]
 
+# The roles page marks a too-long setting the same way as the users page.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-danger", "--ea-bg", 4.5),
+    ("--ea-danger", "--ea-hover", 4.5),
+    ("--ea-danger", "--ea-input-bg", 3.0),
+]
+
+# The New role / Clone form is drawn on the info background: its help text and its note.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-muted", "--ea-info-bg", 4.5),
+    ("--ea-danger", "--ea-info-bg", 4.5),
+]
+
+# The user count after a role's name is a link on the sticky row header.
+ROLES_ONLY_CONTRAST_PAIRS += [
+    ("--ea-link", "--ea-head", 4.5),
+]
+
 APPS_CONTRAST_PAIRS = [
     ("--ea-fg", "--ea-bg", 4.5),
     ("--ea-fg", "--ea-head", 4.5),
@@ -341,6 +359,15 @@ def test_management_pages_load_the_shared_script_first(page, view):
     assert [name.strip() for name in scripts.split(",")] == ["easyadmin_common.js", "easyadmin_%s.js" % page]
 
 
+
+def test_the_app_management_description_names_every_bulk_action():
+    """Item 186: the line under the page title lists what the page does; Disable came in 1.34.0."""
+    path = os.path.join(os.path.dirname(STATIC), "..", "default", "data", "ui", "views", "app_management.xml")
+    with open(path, encoding="utf-8") as handle:
+        description = re.search(r"<description>([^<]*)</description>", handle.read()).group(1)
+    for action in ("Move or copy", "permissions", "disable", "delete"):
+        assert action in description
+
 def _top_level_functions(source):
     """name -> text of each function declared at four spaces of indentation (the module body)."""
     found = {}
@@ -382,17 +409,177 @@ def test_the_shared_script_mirrors_the_value_length_limit():
         source = handle.read()
     assert easyadmin_core.MAX_VALUE_LENGTH == 4096
     assert "var MAX_VALUE_LENGTH = 4096;" in source
+    assert easyadmin_core.MAX_LIST_VALUES == 1000
+    assert "var MAX_LIST_VALUES = 1000;" in source
+
+
+def test_the_role_page_checks_a_setting_with_the_shared_helpers():
+    """Item 165: the role page uses the shared length check and list parser, and keeps no
+    private (slower, quadratic) copy of parseList."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "common.settingProblem(" in source
+    assert "common.parseList" in source
+    assert "function parseList" not in source
+
+
+def test_the_role_page_gives_a_whole_number_field_its_range_from_the_model():
+    """Item 173: the page keeps no copy of the whole-number limits: each field is drawn with the
+    minimum and maximum the endpoint's model sends, and the check is the shared one."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert "'data-minimum': field.minimum" in source
+    assert "'data-maximum': field.maximum" in source
+    assert "markLength" not in source and "function markProblem(" in source
+    assert "9007199254740991" not in source
 
 
 @pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
 def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
-    shared sentence, and send the string they measured (a second JSON.stringify could differ in
-    size from the one checked)."""
+    shared sentence, before the review opens (item 175). What Apply sends is built again from what is
+    still staged, so it can only be smaller than what was measured; it is never an inline
+    JSON.stringify in the request."""
     with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
         source = handle.read()
-    assert "common.requestBytes(body)" in source
+    assert "common.requestBytes(JSON.stringify(" in source
+    assert source.index("common.requestBytes(") < source.index("function drawReview")
     assert "common.requestLimit()" in source
     assert "common.sizeRefusal(" in source
     assert "data: body," in source
     assert "data: JSON.stringify" not in source
+
+
+def test_the_apps_page_mirrors_the_object_export_limit():
+    """Item 171: App management refuses an export of more objects than one holds before sending it.
+    The page keeps its own copy of the number; this keeps it equal to the server's."""
+    import easyadmin_objects_export_core as objects_export_core
+    with open(os.path.join(STATIC, "easyadmin_apps.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert objects_export_core.MAX_EXPORT_OBJECTS == 2000
+    assert "var MAX_CHANGES = %d;" % objects_export_core.MAX_EXPORT_OBJECTS in source
+    assert "var MAX_EXPORT_OBJECTS = MAX_CHANGES;" in source
+
+
+def test_the_role_page_mirrors_the_new_role_rules():
+    """Item 181: the page checks a new role's name as it is typed, with its own copy of the
+    server's rule. This keeps the copies equal."""
+    import easyadmin_core
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    # Python's \Z and JavaScript's $ both mean "end of text" here: the page tests one line.
+    assert easyadmin_core.ROLE_NAME_RE.pattern.replace("\\Z", "$") == \
+        re.search(r"var ROLE_NAME_RE = /(.*)/;", source).group(1)
+    assert easyadmin_core.MAX_ROLE_NAME == 100
+    assert "var ROLE_NAME_MAX = 100;" in source
+    assert easyadmin_core.MAX_NEW_ROLES == 100
+    assert "var MAX_NEW_ROLES = 100;" in source
+
+
+def test_the_role_page_puts_names_in_the_page_as_text_only():
+    """Item 181: the form and the new row take a typed name; none of it goes in as markup."""
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert ".html(" not in source and "innerHTML" not in source
+
+
+@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js"])
+def test_the_review_is_drawn_as_text_only(script):
+    """Item 175: the review lists role and user names and setting values an admin typed; none of it
+    goes in as markup (the roles page is covered by the test above)."""
+    with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
+        source = handle.read()
+    assert ".html(" not in source and "innerHTML" not in source
+
+
+def test_save_no_longer_asks_with_a_browser_confirm_box():
+    """Item 175: the confirmation is the review panel. Only the new-role x keeps a native confirm
+    (it asks whether to take staged imports of that role with it)."""
+    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0)):
+        with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
+            source = handle.read()
+        assert source.count("window.confirm(") == confirms, script
+        assert "confirm(prompt" not in source
+    with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert source.index("window.confirm(") > source.index("function dropNewRoleConfirmed")
+    assert source.index("window.confirm(") < source.index("$root.on('click', '.ea-discard-role'")
+
+
+# ---------------------------------------------------------------- the legend (item 176)
+
+@pytest.mark.parametrize("css, page, states", [
+    ("easyadmin_roles.css", "#easyadmin-roles", ["ea-effective", "ea-changed", "ea-added"]),
+    ("easyadmin_users.css", "#easyadmin-users", ["ea-effective", "ea-changed"]),
+])
+def test_legend_samples_share_the_grid_cell_rules(css, page, states):
+    """A sample is the grid's own look: the rule that colours a cell lists the sample in its
+    selector, so a copy cannot drift when the cell's look is changed."""
+    for state in states:
+        cell = "%s .ea-table td.%s" % (page, state)
+        sample = "%s .ea-key-sample.%s" % (page, state)
+        shared = [sel for sel, _ in _blocks(css) if cell in [s.strip() for s in sel.split(",")]]
+        assert shared, "no rule colours " + cell
+        assert all(sample in [s.strip() for s in sel.split(",")] for sel in shared), (cell, shared)
+
+
+@pytest.mark.parametrize("css, page", [
+    ("easyadmin_roles.css", "#easyadmin-roles"),
+    ("easyadmin_users.css", "#easyadmin-users"),
+    ("easyadmin_apps.css", "#easyadmin-apps"),
+])
+def test_the_legend_is_not_small_grey_text(css, page):
+    """The legend used to be 12px in the muted colour, the smallest and palest text on the page."""
+    for sel, body in _blocks(css):
+        names = [s.strip() for s in sel.split(",")]
+        if any(re.match(re.escape(page) + r" \.ea-(legend|key|help)\b(?!-types)", name) for name in names):
+            assert not re.search(r"font-size\s*:\s*1[0-3]px", body), (sel, body)
+            assert "var(--ea-muted)" not in body or ".ea-key-text" in sel, (sel, body)
+
+
+@pytest.mark.parametrize("css", SHEET_IDS)
+def test_the_help_summary_has_a_visible_focus_ring(css):
+    focus = [body for sel, body in _blocks(css) if ".ea-help summary:focus-visible" in sel or
+             "summary:focus-visible" in sel]
+    assert focus and any("outline" in body for body in focus)
+
+
+def _background(css, selector):
+    """The palette names a selector's rules paint with (every rule that lists that selector)."""
+    found = []
+    for sel, body in _blocks(css):
+        if selector in [s.strip() for s in sel.split(",")]:
+            found.extend(re.findall(r"background\s*:\s*([^;]+);", body))
+    return [value.strip() for value in found]
+
+
+def _declared(css, selector, prop):
+    return [value.strip() for sel, body in _blocks(css) if selector in [s.strip() for s in sel.split(",")]
+            for value in re.findall(r"(?<![-\w)])%s\s*:\s*([^;]+);" % re.escape(prop), body)]
+
+
+@pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
+def test_the_column_under_the_pointer_is_tinted_like_the_row(css, page):
+    """Item 177: the column of the box under the pointer or focus takes the row-hover colour.
+    A plain cell shows it through its (transparent) <col>; a shaded or amber cell has its own
+    hover shade; the header and its slanted strip match."""
+    root = "#easyadmin-%s .ea-table" % page
+    assert _background(css, root + " col.ea-col-hover") == ["var(--ea-hover)"]
+    assert _background(css, root + " tbody td.ea-effective.ea-col-hover") == ["var(--ea-effective-hover)"]
+    assert _background(css, root + " thead th.ea-column.ea-col-hover") == ["var(--ea-hover)"]
+    assert _background(css, root + " thead th.ea-column.ea-col-hover::before") == ["var(--ea-hover)"]
+    # Not the colour alone: forced-colours mode drops backgrounds and the header barely differs.
+    assert _declared(css, root + " thead th.ea-col-hover .ea-column-name", "text-decoration") == ["underline"]
+    # A cell must let its column's colour through; the headers stay opaque (sticky) and so does the wrap.
+    assert _background(css, root + " td") == ["transparent"]
+    assert _background(css, root + " th") == ["var(--ea-bg)"]
+    assert _background(css, "#easyadmin-%s .ea-table-wrap" % page) == ["var(--ea-bg)"]
+
+
+def test_an_added_column_keeps_its_amber_under_the_column_highlight():
+    root = "#easyadmin-roles .ea-table"
+    assert _background("easyadmin_roles.css", root + " tbody td.ea-added.ea-col-hover") == ["var(--ea-added-hover)"]
+    assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover") \
+        == ["var(--ea-added-hover)"]
+    assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover::before") \
+        == ["var(--ea-added-hover)"]

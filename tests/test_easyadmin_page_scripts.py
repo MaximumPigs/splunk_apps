@@ -15,7 +15,10 @@ module skips, so a machine without Node can still run the suite; under CI (``CI`
 instead, so the check can never silently skip there.
 """
 
+import csv
+import datetime
 import glob
+import io
 import json
 import os
 import shutil
@@ -113,6 +116,18 @@ class RolesGateway(GatewayBase):
     def list_capabilities(self):
         return ["admin_all_objects", "schedule_search", "search"]
 
+    def list_users(self):
+        # alice holds user; bob holds power and user directly; admin is held by nobody.
+        return [{"name": "alice", "content": {"roles": ["user"]}},
+                {"name": "bob", "content": {"roles": ["power", "user"]}}]
+
+    def default_role_names(self):
+        # The roles a default authorize.conf defines: none of these three can be deleted here.
+        return {"admin", "power", "user"}
+
+    def list_apps(self):
+        return [{"name": name, "content": {}} for name in ("search", "launcher", "Search_Helper")]
+
 
 class UsersGateway(GatewayBase):
     def list_users(self):
@@ -145,7 +160,7 @@ def knowledge_object(type_id, name, app):
         "acl": {"app": app, "owner": "nobody", "sharing": "app", "perms": {"read": ["*"], "write": ["admin"]},
                 "can_change_perms": True, "can_share_app": True, "can_share_global": True,
                 "removable": True, "can_write": True},
-        "links": {"edit": "x", "list": "x", "move": "x", "remove": "x"},
+        "links": {"edit": "x", "list": "x", "move": "x", "remove": "x", "disable": "x"},
         "fields": {},
         "content": {"disabled": False},
     }
@@ -160,8 +175,13 @@ class AppsGateway(GatewayBase):
         self.objects = {
             "saved/searches": [knowledge_object("savedsearch", "Errors per hour", "search"),
                                knowledge_object("savedsearch", "Slow requests", "myapp")],
-            "data/macros": [knowledge_object("macro", "errors_only", "search")],
+            "admin/macros": [knowledge_object("macro", "errors_only", "search")],
         }
+
+    def current_context(self):
+        # admin_all_objects is what shows the Export button on the page.
+        context = super().current_context()
+        return dict(context, capabilities=context["capabilities"] + ["admin_all_objects"])
 
     def list_apps(self):
         return [{"name": name, "acl": dict(self.DEFAULT_ACL),
@@ -189,6 +209,19 @@ class AppsGateway(GatewayBase):
 
     def restart_required(self):
         return False
+
+
+def test_every_fixture_type_of_the_apps_gateway_reaches_the_model():
+    # A fixture keyed by an endpoint the object lister never reads is silently dropped, and every
+    # test that thinks it covers that object covers nothing (item 191: "data/macros" for "admin/macros").
+    gateway = AppsGateway()
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    listed = {t["endpoint"]: t["id"] for t in apps_core.TYPES.values()}
+    unknown = sorted(key for key in gateway.objects if key not in listed)
+    assert not unknown, "fixture keys that are no object type's endpoint: %s" % unknown
+    in_model = {o["type"] for o in model["objects"]}
+    missing = sorted(key for key, objs in gateway.objects.items() if objs and listed.get(key) not in in_model)
+    assert not missing, "fixture types absent from the model: %s" % missing
 
 
 def _ok(result):
@@ -318,6 +351,19 @@ def test_page_says_which_script_did_not_load(node, tmp_path, view):
 
 
 @pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("background,dark", [(DARK, True), (LIGHT, False)], ids=["dark", "light"])
+def test_could_not_start_alert_follows_the_theme(node, tmp_path, view, background, dark):
+    """Item 166: the alert is drawn when the shared script is missing, so it cannot use the
+    shared theme check; it carries its own. Dark under a dark page, never dark on a light one."""
+    listed = read_view(view)[0]
+    without_common = [p for p in listed if not p.endswith("easyadmin_common.js")]
+    page = run_page(node, tmp_path, view, scripts=without_common, background=background)
+    assert page["errors"] == [], failures(page)
+    assert [r["role"] for r in page["roles"]] == ["alert"]
+    assert ("ea-dark" in page["root_classes"]) is dark, page["root_classes"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_page_draws_dark_on_a_dark_background(node, tmp_path, view):
     page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=DARK)
     assert page["errors"] == [], failures(page)
@@ -387,11 +433,81 @@ def test_the_harness_stops_timers_that_never_settle(node, tmp_path):
     assert any("timers never settled" in e for e in page["errors"]), page["errors"]
 
 
+# ---------------------------------------------------------------- the object export's size check
+
+EXPORT_STEPS = [{"check": '.ea-object .ea-select'},
+                {"click": 'button[data-fid="export-selected"]'},
+                {"click": 'button[data-fid="objexport-download"]'}]
+
+
+def export_posts(page):
+    return [r for r in page["requests"] if r["method"] == "POST"]
+
+
+def export_alerts(page):
+    return [r["text"] for r in page["roles"] if r["role"] == "alert" and r["text"]]
+
+
+def run_export(node, tmp_path, limit):
+    """Tick an object on App management, open Export and press Download under a request cap of
+    ``limit`` bytes (the page's ?ea_max_request_bytes test hook, which can only lower it)."""
+    return run_page(node, tmp_path, "app_management", search="?ea_max_request_bytes=%d" % limit,
+                    steps=EXPORT_STEPS)
+
+
+def test_the_object_export_is_sent_when_its_body_is_exactly_the_cap(node, tmp_path):
+    # The premise: the body's size, read from a request the cap did not touch.
+    probe = run_export(node, tmp_path, 1000000)
+    assert probe["errors"] == [], failures(probe)
+    assert len(export_posts(probe)) == 1, probe["requests"]
+    size = len(export_posts(probe)[0]["data"].encode("utf-8"))
+    assert 0 < size < 1000000
+
+    page = run_export(node, tmp_path, size)
+    assert page["errors"] == [], failures(page)
+    assert len(export_posts(page)) == 1, "a body exactly at the cap is sent"
+    assert not any("Nothing was exported" in text for text in export_alerts(page))
+
+
+def test_the_object_export_over_the_cap_is_refused_before_it_is_sent(node, tmp_path):
+    probe = run_export(node, tmp_path, 1000000)
+    size = len(export_posts(probe)[0]["data"].encode("utf-8"))
+
+    page = run_export(node, tmp_path, size - 1)
+    assert page["errors"] == [], failures(page)
+    assert export_posts(page) == [], "nothing is uploaded when the body is over the cap"
+    assert export_alerts(page) == [
+        "Nothing was exported. This export is %d bytes, and one export can send at most %d bytes. "
+        "Export fewer objects at a time." % (size, size - 1)], export_alerts(page)
+    # The panel stays open with the person's choices, and Download works again.
+    assert "Export 1 selected object" in page["root_text"]
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_refusal_goes_when_the_selection_changes(node, tmp_path):
+    # The refusal states the size of the selection it measured; once the selection is cleared
+    # beside the open panel, that size is wrong, so the refusal must not stay.
+    steps = EXPORT_STEPS + [{"click": 'button[data-fid="clear-selection"]'}]
+    page = run_page(node, tmp_path, "app_management", search="?ea_max_request_bytes=100", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert export_posts(page) == []
+    assert "Export 0 selected objects" in page["root_text"]
+    assert not any("Nothing was exported" in text for text in export_alerts(page)), export_alerts(page)
+    assert "Nothing was exported" not in page["root_text"]
+
+
+# Views whose script cannot run in this harness, which loads one root <div> and one model
+# endpoint. recent_changes holds only Splunk's own dashboard controls; its script just hands the
+# theme to common.start (checked in test_easyadmin_recent_changes.py), and the UI test
+# test_the_page_follows_the_users_theme proves it in a browser.
+NOT_SMOKE_TESTED = {"recent_changes"}
+
+
 def test_every_view_with_a_script_is_smoke_tested():
     missing = []
     for path in sorted(glob.glob(os.path.join(VIEWS_DIR, "*.xml"))):
         view = os.path.splitext(os.path.basename(path))[0]
-        if ET.parse(path).getroot().get("script") and view not in PAGES:
+        if ET.parse(path).getroot().get("script") and view not in PAGES and view not in NOT_SMOKE_TESTED:
             missing.append(view)
     assert missing == [], "add these views to PAGES in tests/test_easyadmin_page_scripts.py: %s" % missing
 
@@ -416,3 +532,2836 @@ def test_without_node_the_gate_fails_in_ci(monkeypatch):
 def test_with_node_the_gate_gives_its_path(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node")
     assert runtime_gate({"CI": "true"}) == ("path", "/usr/bin/node")
+
+
+# ---------------------------------------------------------------- the object export's count check
+
+class BigAppsGateway(AppsGateway):
+    """``search`` holds ``extra`` more macros than the base gateway, under the endpoint the
+    object lister really reads (``admin/macros``, the same key the base fixture lists its macro under)."""
+    extra = 2000
+
+    def __init__(self):
+        super().__init__()
+        self.objects["admin/macros"] = [knowledge_object("macro", "m%04d" % i, "search")
+                                        for i in range(self.extra)]
+
+
+def big_model(extra):
+    gateway = type("Gateway", (BigAppsGateway,), {"extra": extra})()
+    return _ok(apps_core.handle_request("GET", None, None, gateway))
+
+
+SELECT_SEARCH = {"check": '.ea-select-app[data-app="search"]'}
+OPEN_EXPORT = {"click": 'button[data-fid="export-selected"]'}
+LIMIT_TEXT = ("One export can hold at most 2000 objects: %d are selected. "
+              "Export fewer objects at a time.")
+
+
+def test_the_object_export_over_2000_objects_is_refused_before_it_is_sent(node, tmp_path):
+    # 2000 macros and the saved search in `search`: 2001 references.
+    page = run_page(node, tmp_path, "app_management", model=big_model(2000),
+                    steps=[SELECT_SEARCH, OPEN_EXPORT, {"click": 'button[data-fid="objexport-download"]'}])
+    assert page["errors"] == [], failures(page)
+    assert "Export 2001 selected objects" in page["root_text"], page["root_text"]
+    assert export_posts(page) == [], "nothing is uploaded when too many objects are selected"
+    assert export_alerts(page) == [LIMIT_TEXT % 2001], export_alerts(page)
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_of_exactly_2000_objects_is_sent(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=big_model(1999),
+                    steps=[SELECT_SEARCH, OPEN_EXPORT, {"click": 'button[data-fid="objexport-download"]'}])
+    assert page["errors"] == [], failures(page)
+    posts = export_posts(page)
+    assert len(posts) == 1, page["requests"]
+    assert len(json.loads(posts[0]["data"])["export_objects"]) == 2000
+    assert not any("One export can hold" in text for text in export_alerts(page)), export_alerts(page)
+
+
+def test_the_object_export_panel_follows_the_selection(node, tmp_path):
+    # One object (in myapp) is ticked and the panel opened; then the `search` app (2001 objects) is ticked beside the open panel.
+    page = run_page(node, tmp_path, "app_management", model=big_model(2000),
+                    steps=[{"check": '.ea-object .ea-select'}, OPEN_EXPORT, SELECT_SEARCH])
+    assert page["errors"] == [], failures(page)
+    assert "Export 2002 selected objects" in page["root_text"], page["root_text"]
+    assert export_alerts(page) == [LIMIT_TEXT % 2002], export_alerts(page)
+    assert export_posts(page) == []
+
+
+# ---------------------------------------------------------------- the exports arrive as files (item 174)
+
+APP_EXPORT_STEPS = [{"click": 'button.ea-export'}, {"click": 'button[data-fid="export-download"]'}]
+OBJECT_EXPORT_SUMMARY = {"filename": "search-knowledge-objects.zip", "bytes": 2048, "files": 1, "objects": 1,
+                         "from_default": [], "not_exported": []}
+
+
+def export_fetch(summary, status=200, **extra):
+    answer = {"status": status, "headers": {"X-EasyAdmin-Export": json.dumps(summary)}, "body": "PK\x03\x04\xff"}
+    answer.update(extra)
+    return answer
+
+
+def test_the_app_export_is_fetched_and_saved_as_the_file_received(node, tmp_path):
+    summary = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+               "format": "spl", "excluded": ["local/passwords.conf"], "excluded_compiled": 3}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    gets = [r for r in page["requests"] if r["method"] == "GET" and "export=" in r["url"]]
+    assert len(gets) == 1 and "merge=1" in gets[0]["url"] and "format=spl" in gets[0]["url"], page["requests"]
+    assert [d["filename"] for d in page["downloads"]] == ["myapp-1.0.spl"]
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: local/passwords.conf, "
+                      "3 compiled Python files."], status
+
+
+def test_a_cut_list_of_left_out_files_says_how_many_more(node, tmp_path):
+    summary = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+               "format": "spl", "excluded": ["a"], "excluded_more": 120}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(summary))
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: a, and 120 more."], status
+
+
+@pytest.mark.parametrize("answer,expected", [
+    ({"status": 403, "json": {"messages": [{"type": "ERROR", "text": "Exporting an app needs the admin_all_objects capability."}]}},
+     "Exporting an app needs the admin_all_objects capability."),
+    ({"status": 502}, "Request failed with HTTP 502. Reload to try again; if it keeps failing, see easyadmin.log on the search head."),
+    ({"status": 200, "network_error": True}, "Could not reach Splunk."),
+    ({"status": 200, "headers": {}, "body": "x"}, "The package arrived but the browser could not save it."),
+])
+def test_an_app_export_that_fails_says_why_and_saves_nothing(node, tmp_path, answer, expected):
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=answer)
+    assert page["errors"] == [], failures(page)
+    assert page["downloads"] == []
+    assert export_alerts(page) == [expected], export_alerts(page)
+    assert "Preparing..." not in page["root_text"]
+
+
+def test_the_object_export_is_posted_with_the_form_key_and_saved_as_received(node, tmp_path):
+    summary = dict(OBJECT_EXPORT_SUMMARY, from_default=[{"type": "macro", "name": "m1", "app": "search"}],
+                   from_default_more=2, not_exported=[{"type": "macro", "name": "m2", "app": "search", "reason": "Gone."}])
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    posts = export_posts(page)
+    assert len(posts) == 1 and posts[0]["headers"]["X-Splunk-Form-Key"] == "form-key"
+    assert [d["filename"] for d in page["downloads"]] == ["search-knowledge-objects.zip"]
+    assert "Downloaded search-knowledge-objects.zip (1 object, 1 file, 2 KB)." in page["root_text"]
+    assert "No local settings were found for 3 objects" in page["root_text"] and "and 2 more" in page["root_text"]
+    assert "was not exported: Gone." in page["root_text"]
+
+
+def test_a_summary_cut_to_nothing_still_says_what_was_left_out(node, tmp_path):
+    # Review of item 174: the server can cut a list to empty (one entry longer than the header cap); the page
+    # must still warn rather than report a clean export.
+    summary = dict(OBJECT_EXPORT_SUMMARY, from_default=[], from_default_more=2, not_exported=[], not_exported_more=1)
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch=export_fetch(summary))
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "No local settings were found for 2 objects, so their default settings were exported." in text, text
+    assert "1 object was not exported; the list is too long to show here." in text, text
+    app = {"filename": "myapp-1.0.spl", "bytes": 4096, "files": 7, "merged": True, "contents": "all",
+           "format": "spl", "excluded": [], "excluded_more": 3}
+    page = run_page(node, tmp_path, "app_management", steps=APP_EXPORT_STEPS, fetch=export_fetch(app))
+    status = [r["text"] for r in page["roles"] if r["role"] == "status" and r["text"]]
+    assert status == ["Downloaded myapp-1.0.spl (7 files, 4 KB). Left out: 3 files."], status
+
+
+def test_an_object_export_that_fails_says_why_and_saves_nothing(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS,
+                    fetch={"status": 413, "json": {"messages": [{"type": "ERROR", "text": "Too much."}]}})
+    assert page["errors"] == [], failures(page)
+    assert page["downloads"] == [] and export_alerts(page) == ["Too much."]
+    page = run_page(node, tmp_path, "app_management", steps=EXPORT_STEPS, fetch={"status": 200, "network_error": True})
+    assert export_alerts(page) == ["Could not reach Splunk."]
+
+
+# ---------------------------------------------------- new and cloned roles (item 181)
+
+def posted(page):
+    """The JSON bodies the page POSTed."""
+    return [json.loads(r["data"]) for r in page["requests"] if r["method"] == "POST"]
+
+
+NEW_ROLE_STEPS = [
+    {"click": ".ea-new-role-open"},
+    {"fill": ".ea-new-role-name", "value": "splktest_x"},
+    {"click": ".ea-new-role-stage"},
+]
+SAVE = [{"click": ".ea-save"}, {"click": ".ea-review-apply"}]
+
+
+def test_a_new_role_is_staged_and_saved_as_a_create(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS + SAVE)
+    assert page["errors"] == [], failures(page)
+    bodies = posted(page)
+    assert len(bodies) == 1
+    assert bodies[0]["new_roles"] == [{"name": "splktest_x", "clone_of": None}]
+    assert bodies[0]["changes"] == []
+
+
+def test_a_new_role_row_is_drawn_marked_new_with_the_count_in_save(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS)
+    assert page["errors"] == [], failures(page)
+    assert "splktest_x" in page["root_text"]
+    assert "Staged a new role \"splktest_x\". Save to create it." in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    assert posted(page) == []   # staged, nothing sent
+
+
+def test_a_bad_name_is_refused_as_typed_and_nothing_is_staged(node, tmp_path):
+    steps = [{"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "Power Users"},
+             {"click": ".ea-new-role-stage"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Use lower case: Splunk saves role names in lower case." in page["root_text"]
+    assert "Staged a new role" not in page["root_text"]
+    # A name that exists is refused too.
+    steps[1]["value"] = "power"
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert 'A role named "power" already exists.' in page["root_text"]
+
+
+def test_a_clone_stages_the_sources_own_ticks_and_every_setting(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}] + SAVE
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    assert body["new_roles"] == [{"name": "power_copy", "clone_of": "power"}]
+    grants = sorted((c["field"], c["item"]) for c in body["changes"] if "grant" in c)
+    assert grants == [("capabilities", "schedule_search"), ("imported_roles", "user"),
+                      ("srchIndexesAllowed", "main")]
+    assert all(c["grant"] is True and c["role"] == "power_copy" for c in body["changes"] if "grant" in c)
+    values = dict((c["field"], c["value"]) for c in body["changes"] if "value" in c)
+    # An emptied list means none for a clone; nothing is sent for an empty text or number.
+    assert values == {"srchFederatedProvidersAllowed": [], "srchFederatedProvidersDefault": []}
+
+
+def test_the_row_cross_discards_a_staged_role(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [{"click": ".ea-discard-role"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert 'Discarded the new role "splktest_x".' in page["root_text"]
+    assert "Save changes" in page["root_text"]
+
+
+def test_the_clone_form_says_the_sources_unsaved_changes_are_not_copied(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-role="power"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=clone)
+    assert page["errors"] == [], failures(page)
+    assert "unsaved change(s) to power" not in page["root_text"]
+    tick = [{"check": '.ea-cell input[data-role="power"][data-item="web"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=tick + clone + [{"click": ".ea-new-role-stage"}] + SAVE)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    clone_grants = [c for c in body["changes"] if c["role"] == "power_copy" and "grant" in c]
+    assert ("srchIndexesAllowed", "web") not in [(c["field"], c["item"]) for c in clone_grants]
+    page = run_page(node, tmp_path, "role_management", steps=tick + clone)
+    assert page["errors"] == [], failures(page)
+    assert "The 1 unsaved change(s) to power are not copied: the clone starts from what is saved." \
+        in page["root_text"]
+
+
+# ------------------------------------------- the Default app choice (item 192)
+
+class DefaultAppGateway(RolesGateway):
+    """power has a default app that is listed, user one that is not."""
+
+    def list_roles(self):
+        roles = super(DefaultAppGateway, self).list_roles()
+        roles[1]["content"]["defaultApp"] = "search"
+        roles[2]["content"]["defaultApp"] = "gone_app"
+        return roles
+
+
+RESOURCES = {"click": ".ea-tab", "nth": 5}  # the Resources tab (asserted below)
+POWER_APP = 'select.ea-setting-input[data-role="power"][data-field="defaultApp"]'
+USER_APP = 'select.ea-setting-input[data-role="user"][data-field="defaultApp"]'
+
+
+def default_app_page(node, tmp_path, steps=(), probe=(), **overrides):
+    model = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    assert tab_index(model, "resources") == RESOURCES["nth"]
+    return run_page(node, tmp_path, "role_management", steps=[RESOURCES] + list(steps), model=model,
+                    probe=list(probe), **overrides)
+
+
+def test_the_default_app_is_a_choice_of_the_apps_the_account_can_see(node, tmp_path):
+    page = default_app_page(node, tmp_path, probe=[POWER_APP, POWER_APP + " option"])
+    assert page["errors"] == [], failures(page)
+    select = probe(page, POWER_APP)[0]
+    assert select["attrs"]["data-kind"] == "app"
+    assert select["attrs"]["aria-label"] == "power / Default app"
+    options = probe(page, POWER_APP + " option")
+    assert [o["text"] for o in options] == ["(not set)", "launcher", "search", "Search_Helper"]
+    assert [o["attrs"]["value"] for o in options] == ["", "launcher", "search", "Search_Helper"]
+
+
+def test_picking_another_default_app_stages_one_change_and_picking_back_undoes_it(node, tmp_path):
+    pick = {"fill": POWER_APP, "value": "launcher", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick] + SAVE_ONLY, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert "Save 1 change(s)" in page["root_text"]
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 launcher"]
+    back = {"fill": POWER_APP, "value": "search", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick, back], probe=[".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert "Save changes" in page["root_text"] and probe(page, ".ea-discard-one") == []
+
+
+def test_clearing_a_default_app_stages_an_empty_value(node, tmp_path):
+    clear = {"fill": POWER_APP, "value": "", "change": True}
+    page = default_app_page(node, tmp_path, steps=[clear] + SAVE)
+    assert page["errors"] == [], failures(page)
+    assert [c for c in posted(page)[0]["changes"]] == [
+        {"role": "power", "field": "defaultApp", "value": "", "previous": "search"}]
+
+
+def test_the_review_calls_a_cleared_default_app_not_set_as_the_choice_does(node, tmp_path):
+    """The choice's empty option reads (not set); the review list says the same, not (empty)."""
+    clear = {"fill": POWER_APP, "value": "", "change": True}
+    page = default_app_page(node, tmp_path, steps=[clear] + SAVE_ONLY, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 (not set)"]
+
+
+def test_the_cross_puts_the_saved_default_app_back(node, tmp_path):
+    steps = [{"fill": POWER_APP, "value": "launcher", "change": True}, {"click": ".ea-discard-one"}]
+    page = default_app_page(node, tmp_path, steps=steps, probe=[POWER_APP, ".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, POWER_APP)[0]["attrs"].get("data-kind") == "app"
+    assert probe(page, ".ea-discard-one") == []
+    assert "Save changes" in page["root_text"]
+
+
+def test_a_default_app_that_is_not_listed_is_shown_as_not_found_and_left_alone(node, tmp_path):
+    page = default_app_page(node, tmp_path, probe=[USER_APP + " option", ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert [o["text"] for o in probe(page, USER_APP + " option")][-1] == "gone_app (not found)"
+    notes = probe(page, ".ea-setting-note")
+    assert [n["text"] for n in notes] == [
+        "Not an app your account can see: it is not installed, or its permissions hide it. "
+        "Pick another to change it."]
+    assert "Save changes" in page["root_text"]
+    # Choosing another app changes it, and the not-found choice can be picked back.
+    pick = {"fill": USER_APP, "value": "launcher", "change": True}
+    back = {"fill": USER_APP, "value": "gone_app", "change": True}
+    page = default_app_page(node, tmp_path, steps=[pick], probe=[".ea-review-change"])
+    assert "Save 1 change(s)" in page["root_text"]
+    page = default_app_page(node, tmp_path, steps=[pick, back])
+    assert "Save changes" in page["root_text"]
+
+
+def test_a_clone_leaves_behind_a_default_app_the_account_cannot_see(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="user"]'}, {"click": ".ea-new-role-stage"}]
+    page = default_app_page(node, tmp_path, steps=steps + SAVE)
+    assert page["errors"] == [], failures(page)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == []
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert "Its default app, gone_app, is not an app your account can see, so it is not copied." \
+        in page["root_text"]
+    # One that is listed is copied, as before.
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
+    page = default_app_page(node, tmp_path, steps=steps + SAVE)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == [
+        {"role": "power_copy", "field": "defaultApp", "value": "search", "previous": ""}]
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert "is not copied" not in page["root_text"]
+
+
+def test_a_new_role_starts_with_the_default_app_not_set(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [{"fill": 'select.ea-setting-input[data-role="splktest_x"]'
+                                       '[data-field="defaultApp"]', "value": "search", "change": True}] + SAVE
+    page = default_app_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert {"role": "splktest_x", "field": "defaultApp", "value": "search", "previous": ""} \
+        in posted(page)[0]["changes"]
+
+
+def test_a_default_app_choice_is_disabled_without_the_right_to_edit(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    model["can_edit"] = False
+    page = run_page(node, tmp_path, "role_management", steps=[RESOURCES], model=model,
+                    probe=[POWER_APP, ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, POWER_APP)[0]["disabled"] is True
+    # The choice cannot be used, so the note does not say to pick another.
+    assert [n["text"] for n in probe(page, ".ea-setting-note")] == [
+        "Not an app your account can see: it is not installed, or its permissions hide it."]
+
+
+class AppsNotListedGateway(DefaultAppGateway):
+    def list_apps(self):
+        raise core.GatewayError("splunkd is busy", status=503)
+
+
+def test_when_the_apps_cannot_be_listed_the_page_says_so_and_calls_nothing_not_found(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, AppsNotListedGateway()))
+    page = run_page(node, tmp_path, "role_management", steps=[RESOURCES], model=model,
+                    probe=[USER_APP + " option", ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    assert "Default app offers only each role's saved value: Splunk did not list the apps " \
+        "(splunkd is busy). Reload the page to choose another." in page["root_text"]
+    assert [o["text"] for o in probe(page, USER_APP + " option")] == ["(not set)", "gone_app"]
+    assert probe(page, ".ea-setting-note") == []
+    # A clone copies the saved value: the server lists the apps again when the save is sent.
+    steps = [RESOURCES, {"click": '.ea-clone[data-role="user"]'}, {"click": ".ea-new-role-stage"}] + SAVE
+    page = run_page(node, tmp_path, "role_management", steps=steps, model=model)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == [
+        {"role": "user_copy", "field": "defaultApp", "value": "gone_app", "previous": ""}]
+
+
+def test_a_disabled_stage_button_says_why(node, tmp_path):
+    """UX S5: Stage role is disabled until the name is usable, and its title says why."""
+    def stage(page):
+        return [b for b in page["buttons"] if b["text"] == "Stage role"]
+    page = run_page(node, tmp_path, "role_management", steps=[{"click": ".ea-new-role-open"}])
+    assert page["errors"] == [], failures(page)
+    assert stage(page) == [{"text": "Stage role", "title": "Enter a role name first.", "disabled": True}]
+    page = run_page(node, tmp_path, "role_management", steps=[
+        {"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "power"}])
+    assert stage(page) == [{"text": "Stage role", "title": 'A role named "power" already exists.',
+                            "disabled": True}]
+    page = run_page(node, tmp_path, "role_management", steps=NEW_ROLE_STEPS[:2])
+    assert stage(page) == [{"text": "Stage role", "title": "Stage the role; it is created when you save.",
+                            "disabled": False}]
+
+
+# ------------------------------------------------------------ deleting roles (item 189)
+
+class DeleteGateway(RolesGateway):
+    """Local roles to delete, and the users and importers that make a panel worth reading.
+
+    analyst: held by carol (with user), imported by lead, named in a macro's permissions.
+    solo: held by erin alone. mine: the caller's own. many: 25 holders and 25 importers.
+    """
+
+    def __init__(self, caps=("edit_roles", "edit_user")):
+        self.caps = list(caps)
+
+    def current_context(self):
+        return {"username": "admin", "capabilities": self.caps, "roles": ["admin", "mine"]}
+
+    def list_roles(self):
+        roles = super().list_roles()
+        roles.append({"name": "analyst", "content": {"capabilities": ["search"], "srchIndexesAllowed": ["main"]}})
+        roles.append({"name": "lead", "content": {"imported_roles": ["analyst"]}})
+        roles.append({"name": "solo", "content": {}})
+        roles.append({"name": "mine", "content": {}})
+        roles.append({"name": "many", "content": {}})
+        for number in range(25):
+            roles.append({"name": "importer%02d" % number, "content": {"imported_roles": ["many"]}})
+        return roles
+
+    def list_users(self):
+        users = super().list_users()
+        users.append({"name": "carol", "content": {"roles": ["analyst", "user"]}})
+        users.append({"name": "erin", "content": {"roles": ["solo"]}})
+        users.append({"name": "admin", "content": {"roles": ["admin", "mine"]}})
+        for number in range(25):
+            users.append({"name": "holder%02d" % number, "content": {"roles": ["many", "user"]}})
+        return users
+
+
+def delete_model(caps=("edit_roles", "edit_user")):
+    return _ok(core.handle_request("GET", None, DeleteGateway(caps)))
+
+
+def apps_answer():
+    """App management's model, with a macro whose permissions name analyst (and one that only has *)."""
+    gateway = AppsGateway()
+    named = knowledge_object("macro", "analyst_only", "search")
+    named["acl"]["perms"] = {"read": ["admin", "analyst"], "write": ["analyst"]}
+    open_to_all = knowledge_object("macro", "for_everyone", "search")
+    open_to_all["acl"]["perms"] = {"read": ["*"], "write": ["admin"]}
+    gateway.objects["admin/macros"] = [named, open_to_all]
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    # An app whose read permission names analyst, so the panel's app line is drawn too.
+    for app in model["apps"]:
+        if app["name"] == "myapp":
+            app["read"] = ["analyst"]
+    return {"status": 200, "json": model}
+
+
+APPS_URL = "/en-US/splunkd/__raw/services/easyadmin/apps"
+
+
+def delete_page(node, tmp_path, steps=(), apps=None, **overrides):
+    overrides.setdefault("model", delete_model())
+    overrides.setdefault("get_answers", {APPS_URL: apps or apps_answer()})
+    return run_page(node, tmp_path, "role_management", steps=list(steps), **overrides)
+
+
+def delete_buttons(page):
+    found = page["probes"][".ea-delete"]
+    return dict((b["attrs"]["data-role"], b["attrs"].get("aria-disabled")) for b in found)
+
+
+def open_delete(name):
+    return {"click": '.ea-delete[data-role="%s"]' % name}
+
+
+STAGE_DELETE = {"click": ".ea-delete-stage"}
+
+
+def test_only_local_roles_have_a_delete_button_and_a_refused_one_is_aria_disabled(node, tmp_path):
+    page = delete_page(node, tmp_path, probe=[".ea-delete"])
+    assert page["errors"] == [], failures(page)
+    buttons = delete_buttons(page)
+    assert "admin" not in buttons and "power" not in buttons and "user" not in buttons
+    assert buttons["analyst"] is None and buttons["lead"] is None and buttons["many"] is None
+    assert buttons["solo"] == "true" and buttons["mine"] == "true"
+    titles = dict((b["attrs"]["data-role"], b["attrs"]["title"]) for b in page["probes"][".ea-delete"])
+    assert titles["solo"].startswith("1 user holds only solo (erin).")
+    assert titles["mine"] == "You hold mine yourself. Deleting it could lock you out."
+    # The reason is in the accessible name too, not only the hover text.
+    labels = dict((b["attrs"]["data-role"], b["attrs"]["aria-label"]) for b in page["probes"][".ea-delete"])
+    assert labels["mine"].endswith("You hold mine yourself. Deleting it could lock you out.")
+    assert labels["analyst"] == "Delete analyst"
+
+
+def test_a_read_only_page_has_no_delete_button(node, tmp_path):
+    page = delete_page(node, tmp_path, model=delete_model(caps=("edit_user",)), probe=[".ea-delete"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-delete"] == []
+
+
+def test_the_delete_panel_lists_who_holds_it_who_imports_it_and_what_names_it(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Delete role analyst?" in text
+    assert "Users who hold it directly (1):carol" in text
+    assert "They lose analyst at Save and keep their other roles." in text
+    assert "Roles that import it (1):lead" in text
+    assert "They stop inheriting from analyst at Save." in text
+    # Object and app names quoted, as App management writes them (UX W4).
+    assert 'Search macro "analyst_only" in "search" (read, write)' in text
+    assert 'App "myapp" (read)' in text
+    assert "for_everyone" not in text            # * is not the name
+    assert "Splunk does not remove the name from their permissions" in text
+    assert "Only objects your account can see are listed." in text
+    assert posted(page) == []                    # opening asks Splunk for nothing but reads
+    assert page["active"]["classes"] == ["ea-delete-title"]   # focus moved into the panel
+
+
+def test_the_panel_says_so_when_nobody_holds_or_imports_or_names_the_role(node, tmp_path):
+    empty = {"status": 200, "json": dict(apps_answer()["json"], objects=[])}
+    page = delete_page(node, tmp_path, steps=[open_delete("mine" if False else "lead")], apps=empty)
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "No user holds it directly." in text and "No role imports it." in text
+    assert "No object or app you can see names it in its permissions." in text
+
+
+def test_the_panel_shows_a_loading_line_and_an_error_when_the_lookup_fails(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")],
+                       get_answers={APPS_URL: {"pending": True}}, probe=[".ea-delete-refs"])
+    assert page["errors"] == [], failures(page)
+    assert "Looking for objects whose permissions name analyst..." in page["root_text"]
+    # A status region from the first paint, so the lookup's result is announced when it ends.
+    assert page["probes"][".ea-delete-refs"][0]["attrs"]["role"] == "status"
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst")],
+                       get_answers={APPS_URL: {"status": 403, "json": {"messages": [{"type": "ERROR", "text": "No way."}]}}})
+    assert "Could not check the objects' permissions: No way." in page["root_text"]
+    assert "Looking for" not in page["root_text"]
+    # Staging is still allowed after a failed lookup.
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE],
+                       get_answers={APPS_URL: {"status": 403, "json": {}}})
+    assert "will be deleted" in page["root_text"]
+
+
+def test_each_list_in_the_panel_is_cut_at_twenty_and_counts_the_rest(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("many")])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Users who hold it directly (25):" in text
+    assert "holder19, and 5 more" in text and "holder20" not in text
+    assert "Roles that import it (25):" in text
+    assert "importer19, and 5 more" in text and "importer20," not in text
+
+
+def test_a_lookup_that_ends_after_the_panel_closed_changes_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), {"click": ".ea-delete-cancel"}])
+    assert page["errors"] == [], failures(page)
+    assert "Delete role analyst?" not in page["root_text"] and "analyst_only" not in page["root_text"]
+    assert page["active"]["attrs"].get("data-role") == "analyst"   # focus is back on its Delete
+    assert "ea-delete" in page["active"]["classes"]
+
+
+def test_escape_closes_the_panel_and_stages_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), {"focus": ".ea-delete-stage"},
+                                              {"key": "Escape"}])
+    assert page["errors"] == [], failures(page)
+    assert "Delete role analyst?" not in page["root_text"] and "will be deleted" not in page["root_text"]
+    assert "Save changes" in page["root_text"]
+
+
+def test_staging_a_deletion_marks_the_row_counts_in_save_and_sends_it_last(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE], probe=[
+        "th.ea-role-deleting .ea-role-name", ".ea-badge-delete", ".ea-discard-delete",
+        '.ea-cell input[data-role="analyst"]'])
+    assert page["errors"] == [], failures(page)
+    assert [p["text"] for p in page["probes"]["th.ea-role-deleting .ea-role-name"]] == ["analyst"]
+    assert [p["text"] for p in page["probes"][".ea-badge-delete"]] == ["will be deleted"]
+    assert page["probes"][".ea-discard-delete"][0]["attrs"]["aria-label"] == "Undo the deletion of analyst"
+    assert all(p["disabled"] for p in page["probes"]['.ea-cell input[data-role="analyst"]'])
+    assert 'Staged the deletion of "analyst". Save to delete it.' in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    assert posted(page) == []
+    answer = {"results": [{"role": "analyst", "status": "deleted", "message": ""}], "created": 0,
+              "updated": 0, "deleted": 1, "unchanged": 0, "failed": 0}
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert posted(page) == [{"changes": [], "delete_roles": ["analyst"]}]
+    assert "Deleted 1 role(s)." in page["root_text"]
+    assert "Updated 0 role(s)" not in page["root_text"]
+
+
+def test_staging_drops_the_roles_own_unsaved_changes_and_the_ticks_that_import_it(node, tmp_path):
+    tabs = [t["id"] for t in delete_model()["tabs"]]
+    inheritance = tabs.index("inheritance")
+    steps = [{"check": '.ea-cell input[data-role="analyst"][data-item="web"]'},
+             {"click": ".ea-tab", "nth": inheritance},
+             {"check": '.ea-cell input[data-role="solo"][data-item="analyst"]'},
+             open_delete("analyst")]
+    page = delete_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Staging the deletion discards 1 unsaved change to analyst and 1 unsaved tick that makes " \
+        "another role import it." in page["root_text"]
+    page = delete_page(node, tmp_path, steps=steps + [STAGE_DELETE])
+    # Its own change and the other role's tick are counted apart, not both as "its" changes.
+    assert 'Staged the deletion of "analyst". Save to delete it. Discarded 1 unsaved change to it and ' \
+        '1 unsaved tick that imports it.' in page["root_text"]
+    assert "Save 1 change(s)" in page["root_text"]
+    answer = {"results": [{"role": "analyst", "status": "deleted", "message": ""}], "created": 0,
+              "updated": 0, "deleted": 1, "unchanged": 0, "failed": 0}
+    page = delete_page(node, tmp_path, steps=steps + [STAGE_DELETE] + SAVE, post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert posted(page) == [{"changes": [], "delete_roles": ["analyst"]}]
+
+
+def test_a_staged_role_cannot_be_ticked_for_another_role_to_import(node, tmp_path):
+    tabs = [t["id"] for t in delete_model()["tabs"]]
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"click": ".ea-tab", "nth": tabs.index("inheritance")}],
+        probe=['.ea-cell input[data-role="solo"][data-item="analyst"]',
+               '.ea-cell input[data-role="solo"][data-item="lead"]'])
+    assert page["errors"] == [], failures(page)
+    locked = page["probes"]['.ea-cell input[data-role="solo"][data-item="analyst"]'][0]
+    free = page["probes"]['.ea-cell input[data-role="solo"][data-item="lead"]'][0]
+    assert locked["disabled"] and not free["disabled"]
+
+
+def test_the_review_lists_the_deletion_with_its_counts_and_its_x_undoes_it(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"}])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Delete 1 role(s)?" in text
+    assert "Delete role" in text
+    assert "Held by 1 user directly; imported by 1 role; named in the permissions of 2 objects." in text
+    assert "Apply 1 change(s)" in text
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"},
+                                              {"click": ".ea-review-discard"}])
+    assert "will be deleted" not in page["root_text"]
+    assert "Nothing left to save: every change was discarded." in page["root_text"]
+
+
+def test_the_review_tags_a_deletion_the_role_filter_hides(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"fill": ".ea-role-filter", "value": "lead"},
+        {"click": ".ea-save"}])
+    assert page["errors"] == [], failures(page)
+    assert "hidden by filter" in page["root_text"]
+
+
+def test_the_summary_names_creates_edits_and_deletes_together(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-role="lead"][data-item="web"]'}] + NEW_ROLE_STEPS + [
+        open_delete("analyst"), STAGE_DELETE, {"click": ".ea-save"}]
+    page = delete_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "Create 1 new role(s), apply 1 change(s) to 1 role(s) and delete 1 role(s)?" in page["root_text"]
+
+
+def test_activating_a_refused_delete_says_why_and_stages_nothing(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("solo")])
+    assert page["errors"] == [], failures(page)
+    assert "1 user holds only solo (erin). Splunk deletes a user whose last role is deleted" in page["root_text"]
+    assert "Delete role solo?" not in page["root_text"] and "Save changes" in page["root_text"]
+    page = delete_page(node, tmp_path, steps=[open_delete("mine")])
+    assert "You hold mine yourself. Deleting it could lock you out." in page["root_text"]
+
+
+def test_discard_changes_and_the_row_x_undo_a_staged_deletion(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-discard-delete"}])
+    assert page["errors"] == [], failures(page)
+    assert "will be deleted" not in page["root_text"] and 'Undid the deletion of "analyst".' in page["root_text"]
+    assert page["active"]["attrs"].get("data-role") == "analyst"
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-discard"}])
+    assert "will be deleted" not in page["root_text"] and "Save changes" in page["root_text"]
+
+
+def test_the_page_script_keeps_a_staged_deletion_out_of_a_csv_and_says_so(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE, {"click": ".ea-export"}])
+    assert page["errors"] == [], failures(page)
+    assert "1 unsaved change(s) were left out" in page["root_text"]
+
+
+def test_a_refused_delete_keeps_it_staged_and_a_vanished_role_drops_it_with_a_line(node, tmp_path):
+    refused = {"results": [{"role": "analyst", "status": "error",
+                            "message": "Not deleted: Splunk has no role named analyst; it may have been deleted elsewhere."}],
+               "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 1}
+    gone = dict(delete_model())
+    gone["roles"] = [r for r in gone["roles"] if r["name"] != "analyst"]
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=refused, later_models=[gone])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "analyst: Not deleted: Splunk has no role named analyst" in text
+    assert "1 could not be saved and still show as unsaved:" in text
+    assert 'The role "analyst" no longer exists, so its staged deletion was dropped.' in text
+    assert "will be deleted" not in text
+    # A refusal that leaves the role there keeps the deletion staged.
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=dict(refused, results=[dict(refused["results"][0], message="Not deleted: no")]))
+    assert "analyst: Not deleted: no" in page["root_text"] and "will be deleted" in page["root_text"]
+
+
+def test_a_reload_drops_a_deletion_that_is_no_longer_allowed_and_says_why(node, tmp_path):
+    refused = {"results": [{"role": "analyst", "status": "error", "message": "Not deleted: x"}],
+               "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 1}
+    later = delete_model()
+    for role in later["roles"]:
+        if role["name"] == "analyst":
+            role["delete"] = {"allowed": False, "reason": "1 user holds only analyst (carol)."}
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE,
+                       post_answer=refused, later_models=[later])
+    assert 'The staged deletion of "analyst" was dropped: 1 user holds only analyst (carol).' in page["root_text"]
+
+
+def test_clone_does_not_stage_an_import_of_a_role_staged_for_deletion(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), STAGE_DELETE, {"click": '.ea-clone[data-role="lead"]'},
+        {"click": ".ea-new-role-stage"}] + SAVE)
+    assert page["errors"] == [], failures(page)
+    body = posted(page)[0]
+    assert body["delete_roles"] == ["analyst"]
+    assert not [c for c in body["changes"] if c.get("item") == "analyst"]
+
+
+# ---------------------------------------------------- effective access panel (item 184)
+
+class AccessGateway(UsersGateway):
+    """Roles with access values, one of them a filter holding markup."""
+    def list_roles(self):
+        return [
+            {"name": "user", "content": {"capabilities": ["search"], "srchIndexesAllowed": ["main"],
+                                         "srchFilter": "<b>x</b>", "srchJobsQuota": 3}},
+            {"name": "power", "content": {"capabilities": ["schedule_search"], "srchJobsQuota": 10,
+                                          "imported_roles": ["user"]}},
+            {"name": "admin", "content": {}},
+        ]
+
+
+def access_model():
+    return _ok(users_core.handle_request("GET", None, AccessGateway()))
+
+
+OPEN_ALICE = [{"click": '.ea-user-open[data-user="alice"]'}]
+
+
+def panel_text(page):
+    start = page["root_text"].find("Effective access of alice")
+    assert start >= 0, page["root_text"][-500:]
+    return page["root_text"][start:]
+
+
+def test_a_users_name_opens_their_effective_access(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=access_model())
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "search from user" in text and "main from user" in text
+    assert "<b>x</b>" in text                      # the filter's markup is text (the stub parses none)
+    assert "3, from user" in text and "Includes unsaved role changes" not in text
+
+
+def test_a_staged_tick_shows_in_the_open_panel(node, tmp_path):
+    tick = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'}]
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE + tick, model=access_model())
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "Includes unsaved role changes: adds power." in text
+    assert "schedule_search from power (unsaved)" in text
+    assert "10, from power(unsaved; was 3, from user)" in text
+
+
+def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_path):
+    """A persistent handler can outlive an upgrade: roles without access values must not be
+    shown as a user with no capabilities."""
+    model = access_model()
+    del model["limits"]
+    for role in model["roles"]:
+        del role["access"]
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=model)
+    assert page["errors"] == [], failures(page)
+    text = panel_text(page)
+    assert "Splunk is still running the previous version of this app's endpoint, so alice's " \
+        "effective access cannot be shown. Restart Splunk (needed once after the app is " \
+        "upgraded), then click Reload." in text
+    assert "No capabilities." not in text and "Searchable indexes" not in text
+
+
+# ------------------------- the panel follows a Default app staged on the Settings tab (item 196)
+
+class AccessAppGateway(AccessGateway):
+    """AccessGateway where the power role sets a default app: alice has none of her own and
+    Splunk's default applies; bob holds power and has his own, search."""
+    def list_roles(self):
+        roles = AccessGateway.list_roles(self)
+        roles[1]["content"]["defaultApp"] = "launcher"
+        return roles
+
+
+def access_app_model():
+    return _ok(users_core.handle_request("GET", None, AccessAppGateway()))
+
+
+SETTINGS = {"click": ".ea-tab", "nth": 1}
+OPEN_BOB = [{"click": '.ea-user-open[data-user="bob"]'}]
+
+
+def pick_app(user, value):
+    return {"fill": 'select.ea-setting-input[data-user="%s"][data-field="defaultApp"]' % user,
+            "value": value, "change": True}
+
+
+def panel_of(page, user):
+    start = page["root_text"].find("Effective access of " + user)
+    assert start >= 0, page["root_text"][-500:]
+    return page["root_text"][start:]
+
+
+def test_a_staged_default_app_shows_in_the_open_panel(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "search, set on the user (overrides the roles) (unsaved; was Splunk's default (launcher))" in text
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+    # Only the Default app line moves: nothing in the role sections is marked.
+    assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
+
+
+def test_clearing_a_users_own_default_app_shows_what_the_roles_give(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_BOB + [SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "bob")
+    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+    assert "Includes an unsaved default app change: clears the user's own, so their roles decide." in text
+
+
+def test_the_panel_reads_a_default_app_staged_before_it_opened(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=[SETTINGS, pick_app("alice", "search")] + OPEN_ALICE)
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "search, set on the user (overrides the roles) (unsaved; was Splunk's default (launcher))" in text
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+
+
+def test_undoing_a_staged_default_app_returns_the_panel_to_the_saved_state(node, tmp_path):
+    staged = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                      steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")])
+    assert "(unsaved; was" in panel_of(staged, "alice"), "the premise: the change shows before it is undone"
+    x = {"click": '.ea-setting-cell .ea-discard-one[data-user="alice"][data-field="defaultApp"]'}
+    for undo in ([x], [pick_app("alice", "")], [{"click": ".ea-discard"}]):
+        page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                        steps=OPEN_ALICE + [SETTINGS, pick_app("alice", "search")] + undo)
+        assert page["errors"] == [], failures(page)
+        text = panel_of(page, "alice")
+        assert "Splunk's default (launcher)" in text and "(unsaved" not in text, undo
+        assert "Includes an unsaved" not in text, undo
+
+
+def test_a_role_tick_and_a_default_app_change_share_the_note(node, tmp_path):
+    tick = {"check": '.ea-cell input[data-user="bob"][data-item="admin"]'}
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_BOB + [tick, SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "bob")
+    assert "Includes unsaved role changes: adds admin. Includes an unsaved default app change: " \
+        "clears the user's own, so their roles decide." in text
+    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+
+
+def test_a_default_app_staged_for_another_user_leaves_the_open_panel_alone(node, tmp_path):
+    """The panel is alice's: bob's staged app is not hers, so it neither changes her Default app
+    line nor adds a note."""
+    page = run_page(node, tmp_path, "user_management", model=access_app_model(),
+                    steps=OPEN_ALICE + [SETTINGS, pick_app("bob", "")])
+    assert page["errors"] == [], failures(page)
+    text = panel_of(page, "alice")
+    assert "Splunk's default (launcher)" in text and "Includes an unsaved" not in text
+
+
+# ------------------------------------------- the Table view of App management (item 187)
+
+TO_TABLE = {"click": 'button[data-fid="view:table"]'}
+TABLE_ROWS = "tr.ea-row"
+ROW_NAMES = "tr.ea-row .ea-object-name"
+
+
+def names(page, selector=ROW_NAMES):
+    return [probe["text"] for probe in page["probes"][selector]]
+
+
+def attr_of(page, selector, attribute):
+    return [probe["attrs"].get(attribute) for probe in page["probes"][selector]]
+
+
+def test_the_harness_probe_reports_every_match_and_nothing_for_a_missing_selector(node, tmp_path):
+    # Not a failing-first test: the probe did not exist before this item.
+    page = run_page(node, tmp_path, "app_management", probe=[".ea-object-name", ".no-such-class"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".no-such-class"] == []
+    found = page["probes"][".ea-object-name"]
+    assert [p["text"] for p in found] == ["Slow requests", "Errors per hour", "errors_only"]   # Myapp's box, then Search's
+    assert found[0]["attrs"]["type"] == "button" and found[0]["attrs"]["data-fid"].startswith("open:")
+
+
+def test_the_page_opens_in_boxes_with_the_view_buttons(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management",
+                    probe=['button[data-fid="view:boxes"]', 'button[data-fid="view:table"]', ".ea-grid", "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, 'button[data-fid="view:boxes"]', "aria-pressed") == ["true"]
+    assert attr_of(page, 'button[data-fid="view:table"]', "aria-pressed") == ["false"]
+    assert len(page["probes"][".ea-grid"]) == 1 and page["probes"]["table.ea-objtable"] == []
+
+
+def test_the_table_view_lists_each_object_with_its_columns(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE],
+                    probe=['button[data-fid="view:boxes"]', 'button[data-fid="view:table"]', ".ea-grid",
+                           "table.ea-objtable", TABLE_ROWS, "th[scope=\"col\"]"])
+    assert page["errors"] == [], failures(page)
+    probes = page["probes"]
+    assert attr_of(page, 'button[data-fid="view:table"]', "aria-pressed") == ["true"]
+    assert attr_of(page, 'button[data-fid="view:boxes"]', "aria-pressed") == ["false"]
+    assert probes[".ea-grid"] == [] and len(probes["table.ea-objtable"]) == 1
+    # The sorted column's arrow (aria-hidden) follows its name.
+    assert [p["text"].rstrip("▲▼") for p in probes['th[scope="col"]']] == \
+        ["", "Name", "Type", "App", "Owner", "Sharing", "State"]
+    rows = [p["text"] for p in probes[TABLE_ROWS]]
+    assert len(rows) == 3
+    first = rows[0]
+    for text in ("Errors per hour", "Report or alert", "Search", "nobody", "This app", "default"):
+        assert text in first, (text, first)
+    assert "errors_only" in rows[1] and "Search macro" in rows[1]
+    assert "Slow requests" in rows[2] and "Myapp" in rows[2]
+
+
+def test_the_table_sorts_by_name_and_reverses_on_a_second_click(node, tmp_path):
+    sort_name = {"click": 'button[data-sort="name"]'}
+    probe = [ROW_NAMES, "table.ea-objtable", 'th[aria-sort]']
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=probe)
+    assert names(page) == ["Errors per hour", "errors_only", "Slow requests"], "Name ascending is the default"
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:asc"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, sort_name], probe=probe)
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "errors_only", "Errors per hour"]
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:desc"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["descending"]
+    assert "Sorted by Name, descending." in page["root_text"]
+
+
+def test_the_table_sorts_by_app_label_and_a_new_column_starts_ascending(node, tmp_path):
+    # Slow requests is in "myapp" (label Myapp), Errors per hour and errors_only in "search" (label Search).
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}], probe=[ROW_NAMES, "th[aria-sort]"])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "Errors per hour", "errors_only"]
+    assert attr_of(page, "th[aria-sort]", "aria-sort") == ["ascending"]
+    assert "Sorted by App, ascending." in page["root_text"]
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"click": 'button[data-sort="app"]'}, {"click": 'button[data-sort="app"]'}],
+                    probe=[ROW_NAMES])
+    assert names(page) == ["Errors per hour", "errors_only", "Slow requests"]
+
+
+def test_the_table_puts_staged_rows_first_when_sorted_by_state(node, tmp_path):
+    # Slow requests is staged for deletion through the boxes; it sorts after Errors per hour by
+    # name, so only a State sort can bring it first.
+    keys = run_page(node, tmp_path, "app_management", probe=['.ea-select'])["probes"][".ea-select"]
+    slow = [k["attrs"]["data-fid"] for k in keys if "Slow requests" in k["attrs"]["aria-label"]]
+    assert len(slow) == 1, keys
+    steps = [{"check": '.ea-select[data-fid="%s"]' % slow[0]}, {"click": 'button[data-fid="delete-selected"]'},
+             TO_TABLE, {"click": 'button[data-sort="state"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[ROW_NAMES, TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["Slow requests", "Errors per hour", "errors_only"]
+    assert "will be deleted" in page["probes"][TABLE_ROWS][0]["text"]
+    assert "default" in page["probes"][TABLE_ROWS][1]["text"]
+
+
+def test_the_table_draws_at_most_1000_rows_and_says_so(node, tmp_path):
+    model = big_model(1200)
+    total = len([o for o in model["objects"] if o["type"] in ("macro", "savedsearch")])
+    assert total == len(model["objects"]) and total > 1000, "the premise: every object is on show"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE], probe=[TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][TABLE_ROWS]) == 1000
+    assert "Showing the first 1000 of %d objects; narrow them with the filters." % total in page["root_text"]
+
+
+def test_a_table_of_fewer_than_1000_rows_has_no_cap_message(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[TABLE_ROWS])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][TABLE_ROWS]) == 3
+    assert "Showing the first" not in page["root_text"]
+
+
+def test_the_selection_hint_in_the_table_says_to_tick_rows(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE])
+    assert page["errors"] == [], failures(page)
+    assert "Tick objects to move, copy, re-permission, disable or delete several at once, " \
+        "or click an object's name to see and change it." in page["root_text"]
+    assert "drag an object" not in page["root_text"] and "switch to Boxes" not in page["root_text"]
+    boxes = run_page(node, tmp_path, "app_management")
+    assert "drag an object" in boxes["root_text"] and "switch to Boxes" not in boxes["root_text"]
+
+
+def test_switching_back_to_boxes_restores_the_grid_and_keeps_the_sort(node, tmp_path):
+    steps = [TO_TABLE, {"click": 'button[data-sort="name"]'}, {"click": 'button[data-fid="view:boxes"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[".ea-grid", "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-grid"]) == 1 and page["probes"]["table.ea-objtable"] == []
+    page = run_page(node, tmp_path, "app_management", steps=steps + [TO_TABLE],
+                    probe=["table.ea-objtable"])
+    assert attr_of(page, "table.ea-objtable", "data-sort") == ["name:desc"]
+
+
+def test_a_table_with_no_matching_object_says_so_and_draws_no_empty_table(node, tmp_path):
+    steps = [TO_TABLE, {"fill": ".ea-filter", "value": "zzz-no-such-object"}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=["table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["table.ea-objtable"] == []
+    assert "zzz-no-such-object" in page["root_text"]
+
+
+def test_a_name_with_markup_is_text_in_the_table(node, tmp_path):
+    model = apps_model()
+    model["objects"][0]["name"] = "<img src=x onerror=alert(1)>"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE],
+                    probe=["img", "tr.ea-row .ea-object-name"])
+    assert page["errors"] == [], failures(page)
+    assert "<img src=x onerror=alert(1)>" in names(page)
+    assert page["probes"]["img"] == []
+
+
+def select_fid(node, tmp_path, name, **overrides):
+    """The data-fid of the tick box of the object called ``name`` (read from the Boxes view)."""
+    boxes = run_page(node, tmp_path, "app_management", probe=[".ea-select"], **overrides)["probes"][".ea-select"]
+    found = [b["attrs"]["data-fid"] for b in boxes if b["attrs"]["aria-label"].endswith(" " + name)]
+    assert len(found) == 1, (name, found)
+    return found[0]
+
+
+def test_names_sort_character_by_character_ignoring_case(node, tmp_path):
+    model = apps_model()
+    searches = [o for o in model["objects"] if o["type"] == "savedsearch"]
+    assert len(searches) == 2, "the premise: the model's two saved searches"
+    searches[0]["name"], searches[1]["name"] = "A2", "a10"
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE], probe=[ROW_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert names(page) == ["a10", "A2", "errors_only"]
+
+
+TABLE_TICKS = "tr.ea-row .ea-select"
+TABLE_TICKED = "tr.ea-row .ea-select:checked"
+SHOWN_TICK = 'th[scope="col"] .ea-select-shown'
+BAR_DELETE = 'button[data-fid="delete-selected"]'
+
+
+def test_a_selection_carries_between_boxes_and_table_both_ways(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[{"check": ".ea-object .ea-select"}, TO_TABLE],
+                    probe=[".ea-selected-mark", TABLE_TICKED, TABLE_TICKS])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-selected-mark"] == [], "the stop-gap badge is gone"
+    assert len(page["probes"][TABLE_TICKS]) == 3 and len(page["probes"][TABLE_TICKED]) == 1
+    assert "1 object selected" in page["root_text"]
+    back = {"click": 'button[data-fid="view:boxes"]'}
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, {"check": TABLE_TICKS}, back],
+                    probe=[".ea-object .ea-select:checked", ".ea-select-app:checked", ".ea-select-app"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-object .ea-select:checked"]) == 1
+    assert "1 object selected" in page["root_text"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE], probe=[TABLE_TICKED])
+    assert page["probes"][TABLE_TICKED] == []
+
+
+def test_each_table_row_has_a_tick_box_named_for_its_object(node, tmp_path):
+    boxes = run_page(node, tmp_path, "app_management", probe=[".ea-object .ea-select"])["probes"][".ea-object .ea-select"]
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE],
+                    probe=[TABLE_TICKS, SHOWN_TICK, "tr.ea-row .ea-col-tick", "tr.ea-row[draggable]"])
+    assert page["errors"] == [], failures(page)
+    ticks = page["probes"][TABLE_TICKS]
+    assert sorted(t["attrs"]["aria-label"] for t in ticks) == sorted(b["attrs"]["aria-label"] for b in boxes)
+    assert sorted(t["attrs"]["data-fid"] for t in ticks) == sorted(b["attrs"]["data-fid"] for b in boxes)
+    assert all(t["attrs"]["type"] == "checkbox" for t in ticks)
+    assert len(page["probes"]["tr.ea-row .ea-col-tick"]) == 3, "each row has a tick cell"
+    assert page["probes"]["tr.ea-row[draggable]"] == [], "there is no drag in the table"
+    shown = page["probes"][SHOWN_TICK]
+    assert [s["attrs"]["aria-label"] for s in shown] == ["Select all 3 objects shown"]
+    assert shown[0]["attrs"]["title"] == "Select all objects shown in the table"
+
+
+def test_ticking_a_table_row_selects_it_and_the_bar_acts_from_the_table(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, {"check": TABLE_TICKS}],
+                    probe=[TABLE_TICKED, BAR_DELETE, "table.ea-objtable"])
+    assert page["errors"] == [], failures(page)
+    assert "1 object selected" in page["root_text"]
+    assert len(page["probes"][TABLE_TICKED]) == 1 and len(page["probes"][BAR_DELETE]) == 1
+    assert len(page["probes"]["table.ea-objtable"]) == 1
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"check": TABLE_TICKS}, {"click": BAR_DELETE}], probe=[TABLE_ROWS])
+    assert "will be deleted" in page["probes"][TABLE_ROWS][0]["text"], page["probes"][TABLE_ROWS][0]["text"]
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"check": TABLE_TICKS}, {"uncheck": TABLE_TICKS}], probe=[TABLE_TICKED])
+    assert "1 object selected" not in page["root_text"] and page["probes"][TABLE_TICKED] == []
+    assert "Tick objects to move" in page["root_text"]
+
+
+def test_the_table_header_tick_selects_every_row_shown_and_only_those(node, tmp_path):
+    both = [TO_TABLE, {"check": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", steps=both, probe=[TABLE_TICKED, SHOWN_TICK + ":checked"])
+    assert page["errors"] == [], failures(page)
+    assert "3 objects selected" in page["root_text"]
+    assert len(page["probes"][TABLE_TICKED]) == 3 and len(page["probes"][SHOWN_TICK + ":checked"]) == 1
+    # A filter leaving one of the two: the header takes that one only.
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, narrow, {"check": SHOWN_TICK}],
+                    probe=[TABLE_TICKED, SHOWN_TICK])
+    assert "1 object selected" in page["root_text"], page["root_text"]
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 1 object shown"]
+    # Widening the filter again: the other row is not ticked, and the header is not ticked.
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, narrow, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": ""}],
+                    probe=[TABLE_TICKED, SHOWN_TICK + ":checked"])
+    assert len(page["probes"][TABLE_TICKED]) == 1 and page["probes"][SHOWN_TICK + ":checked"] == []
+    # Unticking the header clears only what is shown.
+    page = run_page(node, tmp_path, "app_management", steps=both + [{"uncheck": SHOWN_TICK}], probe=[TABLE_TICKED])
+    assert page["probes"][TABLE_TICKED] == [] and "selected" not in page["root_text"].replace("Selected objects", "")
+
+
+def test_a_ticked_object_a_filter_hides_stays_selected(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "Slow"}, {"uncheck": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[TABLE_TICKED])
+    assert page["errors"] == [], failures(page)
+    assert "2 objects selected" in page["root_text"], "the hidden ones are still counted, as in Boxes"
+
+
+def test_a_staged_clone_row_has_no_tick_box(node, tmp_path):
+    clone = [{"click": ".ea-object-name"}, {"click": 'button[data-fid="panel-clone"]'}]
+    page = run_page(node, tmp_path, "app_management", steps=clone + [TO_TABLE], details=PANEL_DETAILS,
+                    probe=["tr.ea-ghost", "tr.ea-ghost .ea-select", "tr.ea-ghost .ea-col-tick", TABLE_TICKS, SHOWN_TICK])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"]["tr.ea-ghost"]) == 1, "premise: the clone has a row of its own"
+    assert page["probes"]["tr.ea-ghost .ea-select"] == []
+    assert [p["text"] for p in page["probes"]["tr.ea-ghost .ea-col-tick"]] == [""]
+    assert len(page["probes"][TABLE_TICKS]) == 3
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 3 objects shown"]
+
+
+def test_the_header_tick_acts_on_the_1000_rows_drawn(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=big_model(1200),
+                    steps=[TO_TABLE, {"check": SHOWN_TICK}], probe=[SHOWN_TICK])
+    assert page["errors"] == [], failures(page)
+    assert "1000 objects selected" in page["root_text"]
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 1000 objects shown"]
+
+
+def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):
+    model = big_model(1200)
+    slow = select_fid(node, tmp_path, "Slow requests", model=model)
+    stage = [{"check": '.ea-select[data-fid="%s"]' % slow}, {"click": 'button[data-fid="delete-selected"]'}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=stage, probe=[ROW_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert "Slow requests" not in names(page), "it sorts after m1199, past the cap"
+    assert "1 row with a staged change is not shown; sort by State to see them." in page["root_text"]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=stage + [{"click": 'button[data-sort="state"]'}], probe=[ROW_NAMES])
+    assert names(page)[0] == "Slow requests"
+    assert "not shown; sort by State" not in page["root_text"]
+
+
+def test_the_table_scrolls_in_its_own_box_under_the_cap_message(node, tmp_path):
+    # The header row stays in view only while the rows scroll inside a box (the stylesheet makes
+    # its thead sticky); the cap message stays above that box, seen without scrolling.
+    page = run_page(node, tmp_path, "app_management", model=big_model(1200), steps=[TO_TABLE],
+                    probe=[".ea-table-scroll table.ea-objtable", ".ea-table-wrap .ea-message", ".ea-table-scroll .ea-message"])
+    assert page["errors"] == [], failures(page)
+    probes = page["probes"]
+    assert len(probes[".ea-table-scroll table.ea-objtable"]) == 1
+    assert [p["text"][:26] for p in probes[".ea-table-wrap .ea-message"]] == ["Showing the first 1000 of "]
+    assert probes[".ea-table-scroll .ea-message"] == []
+
+
+# ---------------------------------------------------- review the staged changes before saving (item 175)
+
+SAVE_ONLY = [{"click": ".ea-save"}]
+TICK_POWER_WEB = {"check": '.ea-cell input[data-role="power"][data-field="srchIndexesAllowed"][data-item="web"]'}
+TICK_USER_WEB = {"check": '.ea-cell input[data-role="user"][data-field="srchIndexesAllowed"][data-item="web"]'}
+
+
+def probe(page, selector):
+    return page["probes"][selector]
+
+
+def lines(page):
+    """Each review line as {attrs, text} (the where/item/change texts are read by their own probes)."""
+    return probe(page, ".ea-review-line")
+
+
+def test_save_opens_the_review_and_sends_nothing(node, tmp_path):
+    for view, step in (("role_management", TICK_POWER_WEB),
+                       ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'})):
+        page = run_page(node, tmp_path, view, steps=[step] + SAVE_ONLY, probe=[".ea-review", ".ea-review-title"])
+        assert page["errors"] == [], failures(page)
+        assert posted(page) == [], view
+        assert len(probe(page, ".ea-review")) == 1, view
+        dialog = probe(page, ".ea-review")[0]["attrs"]
+        assert dialog["role"] == "dialog" and dialog["aria-modal"] == "true"
+        assert page["active"]["classes"] == ["ea-review-title"], page["active"]
+
+
+def test_the_review_lists_each_change_grouped_by_role_in_tab_order(node, tmp_path):
+    steps = [
+        {"click": ".ea-tab", "nth": 1},
+        {"check": '.ea-cell input[data-role="power"][data-field="capabilities"][data-item="search"]'},
+        {"click": ".ea-tab", "nth": 0},
+        TICK_POWER_WEB,
+        TICK_USER_WEB,
+        {"click": ".ea-new-role-open"},
+        {"fill": ".ea-new-role-name", "value": "alpha"},
+        {"click": ".ea-new-role-stage"},
+    ] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=[".ea-review-group", ".ea-review-line", ".ea-review-where", ".ea-review-item",
+                           ".ea-review-change", ".ea-review-summary", ".ea-review-apply"])
+    assert page["errors"] == [], failures(page)
+    assert [g["attrs"]["data-owner"] for g in probe(page, ".ea-review-group")] == ["alpha", "power", "user"]
+    # power's lines follow the tab order (Indexes before Capabilities), whatever order they were staged in.
+    assert [(l["attrs"]["data-owner"], l["attrs"]["data-kind"]) for l in lines(page)] == [
+        ("alpha", "new"), ("power", "tick"), ("power", "tick"), ("user", "tick")]
+    # The capabilities tab's attribute label equals the tab's, so it is not said twice.
+    assert [w["text"] for w in probe(page, ".ea-review-where")] == [
+        "Indexes / Included", "Capabilities", "Indexes / Included"]
+    assert [i["text"] for i in probe(page, ".ea-review-item")] == ["web", "search", "web"]
+    changes = [c["text"] for c in probe(page, ".ea-review-change")]
+    assert changes[0].startswith("Create role")
+    assert changes[1:] == ["unticked \u2192 ticked"] * 3
+    assert probe(page, ".ea-review-summary")[0]["text"] == "Create 1 new role(s) and apply 3 change(s) to 2 role(s)?"
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 4 change(s)"
+
+
+def test_a_lines_x_discards_it_and_apply_sends_the_rest(node, tmp_path):
+    steps = [TICK_POWER_WEB, TICK_USER_WEB] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="power"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=[".ea-review-line", ".ea-review-apply", ".ea-save"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-owner"] for l in lines(page)] == ["user"]
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 1 change(s)"
+    assert probe(page, ".ea-save")[0]["text"] == "Save 1 change(s)"   # the page behind dropped at once
+    assert posted(page) == []
+    page = run_page(node, tmp_path, "role_management", steps=steps + [{"click": ".ea-review-apply"}])
+    assert page["errors"] == [], failures(page)
+    assert [(c["role"], c["item"]) for c in posted(page)[0]["changes"]] == [("user", "web")]
+
+
+def test_discarding_the_last_line_closes_the_review_and_sends_nothing(node, tmp_path):
+    for view, step, filt in (("role_management", TICK_POWER_WEB, "ea-role-filter"),
+                             ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+                              "ea-filter")):
+        page = run_page(node, tmp_path, view, steps=[step] + SAVE_ONLY + [{"click": ".ea-review-discard"}],
+                        probe=[".ea-review", ".ea-save"])
+        assert page["errors"] == [], failures(page)
+        assert probe(page, ".ea-review") == [], view
+        assert posted(page) == []
+        assert "Nothing left to save: every change was discarded." in page["root_text"]
+        assert filt in page["active"]["classes"], page["active"]
+
+
+def test_keep_editing_and_escape_keep_everything_staged(node, tmp_path):
+    for close in ([{"click": ".ea-review-keep"}], [{"key": "Escape"}]):
+        page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + close,
+                        probe=[".ea-review", ".ea-save"])
+        assert page["errors"] == [], failures(page)
+        assert probe(page, ".ea-review") == []
+        assert probe(page, ".ea-save")[0]["text"] == "Save 1 change(s)"
+        assert posted(page) == []
+        assert "ea-save" in page["active"]["classes"], page["active"]
+
+
+def test_a_change_hidden_by_a_filter_is_tagged(node, tmp_path):
+    steps = [TICK_POWER_WEB, {"fill": ".ea-role-filter", "value": "user"}, TICK_USER_WEB] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review-line", ".ea-review-hidden"])
+    assert page["errors"] == [], failures(page)
+    tagged = [l["attrs"]["data-owner"] for l in lines(page) if "hidden by filter" in l["text"]]
+    assert tagged == ["power"], lines(page)
+    assert len(probe(page, ".ea-review-hidden")) == 1
+
+
+def test_a_filter_typed_just_before_save_is_applied_before_the_review_is_drawn(node, tmp_path):
+    """A filter applies after a pause in typing. Save pressed inside that pause applies it first, so the
+    grid behind the review and the review's "hidden by filter" tags agree (they disagreed before)."""
+    for view, tick, filt, text, hidden in (
+            ("role_management", TICK_POWER_WEB, ".ea-role-filter", "user", "power"),
+            ("user_management", {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+             ".ea-filter", "bob", "alice")):
+        steps = [tick, {"fill": filt, "value": text, "drain": False}] + SAVE_ONLY
+        page = run_page(node, tmp_path, view, steps=steps, probe=[".ea-review-line"])
+        assert page["errors"] == [], failures(page)
+        tagged = [l["attrs"]["data-owner"] for l in lines(page) if "hidden by filter" in l["text"]]
+        assert tagged == [hidden], (view, lines(page))
+
+
+def test_the_review_shows_unlock_and_settings_lines(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"fill": 'input.ea-setting-input[data-user="bob"][data-field="realname"]', "value": "Bob B",
+              "change": True},
+             {"check": 'input.ea-action[data-user="bob"][data-action="unlock"]'},
+             {"check": 'input.ea-action[data-user="alice"][data-action="force_password_change"]'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps,
+                    probe=[".ea-review-line", ".ea-review-change", ".ea-review-where", ".ea-review-summary"])
+    assert page["errors"] == [], failures(page)
+    assert [(l["attrs"]["data-owner"], l["attrs"]["data-kind"]) for l in lines(page)] == [
+        ("alice", "action"), ("bob", "setting"), ("bob", "action")]
+    assert [w["text"] for w in probe(page, ".ea-review-where")] == [
+        "Settings / Require a new password", "Settings / Full name", "Settings / Unlock"]
+    # The two actions carry no old and new value; only the setting does (bob's full name is empty).
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["(empty) \u2192 Bob B"]
+    assert probe(page, ".ea-review-summary")[0]["text"] == "Apply 3 change(s) to 2 user(s)?"
+
+
+def test_an_empty_default_app_reads_as_the_role_default(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"fill": 'select.ea-setting-input[data-user="bob"][data-field="defaultApp"]', "value": "",
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps, probe=[".ea-review-change"])
+    assert page["errors"] == [], failures(page)
+    assert [c["text"] for c in probe(page, ".ea-review-change")] == ["search \u2192 (role default)"]
+
+
+def test_a_long_value_is_cut_with_the_full_value_on_hover_and_focus(node, tmp_path):
+    long_value = "x" * 4096
+    steps = [{"click": ".ea-tab", "nth": 4},
+             {"fill": 'input.ea-setting-input[data-role="admin"][data-field="srchFilter"]', "value": long_value,
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review-value", ".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    values = probe(page, ".ea-review-value")
+    assert len(values) == 2, values            # the old value (empty) and the new one
+    new = values[1]
+    assert "ea-review-cut" in new["attrs"]["class"].split()
+    assert new["attrs"]["tabindex"] == "0" and new["attrs"]["title"] == long_value
+    assert new["text"] == "x" * 60 + "\u2026"
+    # Short values are not cut and need no stop in the tab order.
+    assert "ea-review-cut" not in values[0]["attrs"]["class"].split()
+    assert "tabindex" not in values[0]["attrs"]
+
+
+def test_markup_in_a_name_and_a_value_is_listed_as_text(node, tmp_path):
+    markup = "<b>x</b><img src=x onerror=alert(1)>"
+    steps = [{"click": ".ea-tab", "nth": 4},
+             {"fill": 'input.ea-setting-input[data-role="admin"][data-field="srchFilter"]', "value": markup,
+              "change": True}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-review b", ".ea-review img"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, ".ea-review b") == [] and probe(page, ".ea-review img") == []
+    assert markup in page["root_text"]
+
+
+def test_a_users_last_role_cannot_be_discarded_from_the_review(node, tmp_path):
+    """alice holds only user. Tick admin, untick user, Save: the x on the admin line would leave her with
+    no role, which the grid never allows (its last ticked box is disabled) and splunkd refuses. So that x
+    is disabled and says why, a click on it changes nothing, and the untick's own x still works."""
+    swap = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+            {"uncheck": '.ea-cell input[data-user="alice"][data-item="user"]'}] + SAVE_ONLY
+    admin_x = '.ea-review-line[data-item="admin"] .ea-review-discard'
+    page = run_page(node, tmp_path, "user_management", steps=swap + [{"click": admin_x}],
+                    probe=[".ea-review-line", ".ea-review-line-note", ".ea-review-apply"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-item"] for l in lines(page)] == ["admin", "user"]   # nothing was discarded
+    assert probe(page, ".ea-review-apply")[0]["text"] == "Apply 2 change(s)"
+    xs = [b for b in page["buttons"] if b["text"] == "\u00d7" and b["title"] and "role" in b["title"]]
+    assert xs == [{"text": "\u00d7", "title": "A user must keep at least one role.", "disabled": True}], \
+        page["buttons"]
+    assert [n["text"] for n in probe(page, ".ea-review-line-note")] == [
+        'Kept: "alice" would have no role left. Discard the change to "user" first.']
+    page = run_page(node, tmp_path, "user_management", steps=swap + [
+        {"click": '.ea-review-line[data-item="user"] .ea-review-discard'}],
+        probe=[".ea-review-line", ".ea-review-line-note"])
+    assert page["errors"] == [], failures(page)
+    assert [l["attrs"]["data-item"] for l in lines(page)] == ["admin"]
+    assert probe(page, ".ea-review-line-note") == []   # alice keeps user now, so admin may go
+    assert not any(b["disabled"] for b in page["buttons"] if b["text"] == "\u00d7")
+
+
+def test_a_locked_x_names_every_untick_to_discard_first(node, tmp_path):
+    """bob holds power and user. Tick admin and untick both: admin's x is locked and names both unticks;
+    the two unticks stay discardable (either gives bob a second role back)."""
+    steps = [{"check": '.ea-cell input[data-user="bob"][data-item="admin"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="power"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="user"]'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", steps=steps, probe=[".ea-review-line-note"])
+    assert page["errors"] == [], failures(page)
+    assert [n["text"] for n in probe(page, ".ea-review-line-note")] == [
+        'Kept: "bob" would have no role left. Discard the change to one of "power", "user" first.']
+    assert [b["disabled"] for b in page["buttons"] if b["text"] == "\u00d7"] == [True, False, False]
+
+
+def test_a_discard_moves_focus_past_a_locked_x(node, tmp_path):
+    """A disabled x cannot take focus: after a discard, focus goes to the next x that can be used."""
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'},
+             {"check": '.ea-cell input[data-user="bob"][data-item="admin"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="power"]'},
+             {"uncheck": '.ea-cell input[data-user="bob"][data-item="user"]'}] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="alice"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "user_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert page["active"]["attrs"]["aria-label"].startswith("Discard: bob: Roles, power"), page["active"]
+
+
+def test_a_discard_moves_focus_to_the_next_x(node, tmp_path):
+    steps = [TICK_POWER_WEB, TICK_USER_WEB] + SAVE_ONLY + [
+        {"click": '.ea-review-line[data-owner="power"] .ea-review-discard'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert "ea-review-discard" in page["active"]["classes"], page["active"]
+    assert page["active"]["attrs"]["aria-label"].startswith("Discard: user: "), page["active"]
+
+
+def test_tab_stays_inside_the_review(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + [
+        {"key": "Tab", "shift": True}])
+    assert page["errors"] == [], failures(page)
+    assert "ea-review-apply" in page["active"]["classes"], page["active"]
+    page = run_page(node, tmp_path, "role_management", steps=[TICK_POWER_WEB] + SAVE_ONLY + [
+        {"key": "Tab", "shift": True}, {"key": "Tab"}])
+    assert "ea-review-discard" in page["active"]["classes"], page["active"]
+
+
+def test_editing_a_role_you_hold_is_warned_about_in_the_review(node, tmp_path):
+    steps = [{"click": ".ea-tab", "nth": 1},
+             {"check": '.ea-cell input[data-role="admin"][data-field="capabilities"][data-item="search"]'}]
+    page = run_page(node, tmp_path, "role_management", steps=steps + SAVE_ONLY, probe=[".ea-review-note"])
+    assert page["errors"] == [], failures(page)
+    notes = probe(page, ".ea-review-note")
+    assert len(notes) == 1 and "you hold yourself (admin)" in notes[0]["text"], notes
+    assert notes[0]["attrs"]["role"] == "alert"
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+KEY_LABELS = ".ea-legend .ea-key .ea-key-label"
+KEY_SAMPLES = ".ea-legend .ea-key .ea-key-sample"
+HELP = ".ea-legend details.ea-help"
+HELP_SUMMARY = ".ea-legend details.ea-help summary"
+LEGEND_NOTE = ".ea-legend .ea-legend-note"
+LEGEND_PROBES = [KEY_LABELS, KEY_SAMPLES, HELP, HELP_SUMMARY, LEGEND_NOTE, ".ea-legend .ea-key"]
+
+MATRIX_KEY = ["Ticked: on the role", "Shaded: inherited", "Outlined: unsaved", "Amber: added here"]
+
+
+def legend_page(node, tmp_path, view, model=None, steps=(), probe=()):
+    overrides = {"model": model} if model is not None else {}
+    page = run_page(node, tmp_path, view, steps=list(steps), probe=LEGEND_PROBES + list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def tab_index(model, tab_id):
+    return [tab["id"] for tab in model["tabs"]].index(tab_id)
+
+
+def test_role_matrix_key_shows_four_sample_cells_and_a_closed_help(node, tmp_path):
+    page = legend_page(node, tmp_path, "role_management")
+    assert names(page, KEY_LABELS) == MATRIX_KEY
+    assert attr_of(page, ".ea-legend .ea-key", "aria-label") == ["Key"]
+    # Every sample is decoration: hidden from screen readers, inert, and never a grid cell.
+    samples = page["probes"][KEY_SAMPLES]
+    assert len(samples) == 4
+    for sample in samples:
+        assert sample["attrs"].get("aria-hidden") == "true", sample
+        assert "inert" in sample["attrs"], sample
+        assert "ea-cell" not in sample["attrs"].get("class", "").split(), sample
+        assert not [name for name in sample["attrs"] if name.startswith("data-")], sample
+    # The samples carry the grid's own state classes, so they look like the cells.
+    classes = [sample["attrs"].get("class", "") for sample in samples]
+    assert "ea-effective" in classes[1] and "ea-changed" in classes[2] and "ea-added" in classes[3], classes
+    assert len(page["probes"][HELP]) == 1
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+
+
+def test_role_key_without_edit_rights_shows_only_ticked_and_shaded(node, tmp_path):
+    model = roles_model()
+    model["can_edit"] = False
+    page = legend_page(node, tmp_path, "role_management", model=model)
+    assert names(page, KEY_LABELS) == MATRIX_KEY[:2]
+
+
+def test_role_settings_tab_key_and_value_note_stay_visible(node, tmp_path):
+    model = roles_model()
+    resources = tab_index(model, "resources")
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"click": ".ea-tab", "nth": resources}])
+    assert names(page, KEY_LABELS) == ["Imported: from imported roles", "Outlined: unsaved"]
+    # The tab's value note is read without opening anything: it is not inside the disclosure.
+    assert names(page, LEGEND_NOTE) == ["A search job limit of 0 means no limit. A time limit of -1 is unset."]
+    assert "A search job limit of 0" not in names(page, HELP)[0]
+
+
+def test_the_help_stays_open_when_the_page_redraws_and_starts_closed(node, tmp_path):
+    model = roles_model()
+    other = tab_index(model, "capabilities")
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"toggle": HELP}, {"click": ".ea-tab", "nth": other}])
+    assert "open" in page["probes"][HELP][0]["attrs"], "a redraw closed the open help"
+    page = legend_page(node, tmp_path, "role_management", model=model,
+                       steps=[{"toggle": HELP}, {"toggle": HELP}, {"click": ".ea-tab", "nth": other}])
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+
+
+def test_users_roles_key_shows_read_only_only_when_a_user_is_read_only(node, tmp_path):
+    page = legend_page(node, tmp_path, "user_management")
+    assert names(page, KEY_LABELS) == ["Ticked: held directly", "Shaded: inherited", "Outlined: unsaved"]
+    model = users_model()
+    model["users"][0]["editable"] = False
+    model["users"][0]["reason"] = "Signs in with SAML."
+    page = legend_page(node, tmp_path, "user_management", model=model)
+    assert names(page, KEY_LABELS)[-1] == "Read-only: managed elsewhere"
+    assert len(names(page, KEY_LABELS)) == 4
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+
+
+def test_users_key_has_no_unsaved_sample_when_no_listed_user_can_be_edited(node, tmp_path):
+    # Edit rights, but every listed user is read-only: no change can be staged, so no sample says one can.
+    model = users_model()
+    assert model["can_edit"] and model["users"]
+    for user in model["users"]:
+        user["editable"] = False
+        user["reason"] = "Signs in with SAML."
+    page = legend_page(node, tmp_path, "user_management", model=model)
+    assert names(page, KEY_LABELS) == ["Ticked: held directly", "Shaded: inherited", "Read-only: managed elsewhere"]
+    page = legend_page(node, tmp_path, "user_management", model=model, steps=[{"click": ".ea-tab", "nth": 1}])
+    assert names(page, KEY_LABELS) == ["Read-only: managed elsewhere"]
+
+
+def test_users_settings_tab_key_and_help_open_state(node, tmp_path):
+    model = users_model()
+    page = legend_page(node, tmp_path, "user_management", model=model,
+                       steps=[{"toggle": HELP}, {"click": ".ea-tab", "nth": 1}])
+    assert names(page, KEY_LABELS) == ["Outlined: unsaved"]
+    assert "open" in page["probes"][HELP][0]["attrs"]
+
+
+def test_apps_legend_keeps_types_and_adds_lock_and_staged_samples(node, tmp_path):
+    page = legend_page(node, tmp_path, "app_management", probe=[".ea-legend-types li"])
+    assert len(page["probes"][".ea-legend-types li"]) == len(apps_model()["types"])
+    assert names(page, KEY_LABELS) == ["Locked: ships in default", "Staged: not applied yet"]
+    assert "open" not in page["probes"][HELP][0]["attrs"]
+    assert names(page, HELP_SUMMARY) == ["How this page works"]
+    # The old sentence started mid-thought ("[lock] ships in...") and is not drawn outside the help.
+    assert "An object with the lock ships in the app's default folder" in names(page, HELP)[0]
+
+
+def test_apps_help_stays_open_across_a_redraw(node, tmp_path):
+    page = legend_page(node, tmp_path, "app_management",
+                       steps=[{"toggle": HELP}, {"check": ".ea-object .ea-select"}])
+    assert "open" in page["probes"][HELP][0]["attrs"], "ticking an object closed the open help"
+
+
+FORMER_SENTENCES = {
+    "role_management": ["Click an outlined cell again to undo that change.",
+                        "A row marked \"new\" is a role staged with New role or Clone"],
+    "user_management": ["Click a user's name to see what they can search and do",
+                        "but a user always keeps at least one role."],
+    "app_management": ["Local changes to such an object can be removed only by editing its app's local file.",
+                       "Staged changes are outlined and labelled until you apply them."],
+}
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_help_keeps_every_former_sentence(node, tmp_path, view):
+    # textContent includes a closed <details>: nothing the old paragraph said was dropped.
+    page = run_page(node, tmp_path, view)
+    for sentence in FORMER_SENTENCES[view]:
+        assert sentence in page["root_text"], sentence
+
+
+# ------------------------------- the column under the pointer or focus (item 177)
+
+GRID_COLS = "table.ea-table colgroup col"
+GRID_HEADS = "table.ea-table thead th"
+GRID_CELLS = "table.ea-table tbody td"
+GRID_NAMES = ".ea-table thead th .ea-column-name"
+CROSSHAIR = [GRID_COLS, GRID_HEADS, GRID_CELLS]
+MARK = "ea-col-hover"
+
+
+def marked(page, selector):
+    """Positions of the elements a selector matched that carry the highlight class."""
+    return [i for i, e in enumerate(page["probes"][selector])
+            if MARK in e["attrs"].get("class", "").split()]
+
+
+def column_page(node, tmp_path, view, steps, model=None):
+    kwargs = {"model": model} if model is not None else {}
+    page = run_page(node, tmp_path, view, steps=steps, probe=CROSSHAIR + [GRID_NAMES], **kwargs)
+    assert page["errors"] == [], failures(page)
+    # The premise: a grid was drawn, so "nothing marked" cannot mean "no grid".
+    assert page["probes"][GRID_HEADS] and page["probes"][GRID_CELLS]
+    return page
+
+
+def widths(page):
+    """The grid's columns (not counting the row header), from the header row."""
+    return len(page["probes"][GRID_HEADS]) - 1
+
+
+# role_management: the first grid cell of the first row is `.ea-cell`; a row header is `.ea-role`.
+GRID = {
+    "role_management": {"box": ".ea-cell input[data-item]", "name": ".ea-column-name",
+                        "rowhead": "th.ea-role", "filter": ".ea-role-filter"},
+    "user_management": {"box": ".ea-cell input[data-item]", "name": ".ea-column-name",
+                        "rowhead": "th.ea-role", "filter": None},
+}
+MATRIX_VIEWS = sorted(GRID)
+# The index of the first settings tab among each page's tabs (the matrix tabs come first).
+SETTINGS_TAB = {"role_management": 3, "user_management": 1}
+
+
+def box(column):
+    """Selector and index of the first row's box in a column (document order: row 0 first)."""
+    return {"selector": ".ea-cell input[data-item]", "nth": column}
+
+
+def hover(column):
+    return {"hover": box(column)["selector"], "nth": column}
+
+
+def focus(column):
+    return {"focus": box(column)["selector"], "nth": column}
+
+
+def test_the_harness_hover_step_reaches_a_delegated_mouseover_handler(node, tmp_path):
+    script = tmp_path / "listens.js"
+    script.write_text(
+        "require(['jquery'], function ($) { $('body').on('mouseover', 'td', function (e) {"
+        " $(this).attr('data-seen', e.type); });"
+        " $('body').on('mouseout', 'td', function (e) { $(this).attr('data-left', 'yes'); }); });",
+        encoding="utf-8")
+    page = run_page(node, tmp_path, "role_management", scripts=[str(script), *read_view("role_management")[0]],
+                    steps=[{"hover": ".ea-table td", "nth": 0}, {"hover": ".ea-table td", "nth": 1}],
+                    probe=[".ea-table td[data-seen]", ".ea-table td[data-left]"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-table td[data-seen]"]) == 2
+    assert len(page["probes"][".ea-table td[data-left]"]) == 1   # moving off the first one
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_pointing_at_a_box_highlights_its_column_and_header(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [hover(1)])
+    n = widths(page)
+    assert n >= 2
+    # One col per column plus one for the row headers, so a col index is a cell index.
+    assert len(page["probes"][GRID_COLS]) == n + 1
+    assert marked(page, GRID_COLS) == [2]
+    assert marked(page, GRID_HEADS) == [2]
+    # Only state cells (shaded or amber) carry the class themselves: a plain cell shows its col.
+    cells = page["probes"][GRID_CELLS]
+    for i in marked(page, GRID_CELLS):
+        assert i % n == 1, "a cell outside the column was marked"   # th.ea-role is not a td
+        classes = cells[i]["attrs"]["class"].split()
+        assert "ea-effective" in classes or "ea-added" in classes
+
+
+def test_a_shaded_cell_in_the_column_is_marked_too(node, tmp_path):
+    # On Inheritance, admin gets `user` through power: that cell is shaded.
+    steps = [{"click": ".ea-tab", "nth": 2}, {"hover": '.ea-cell input[data-role="power"][data-item="user"]'}]
+    page = column_page(node, tmp_path, "role_management", steps)
+    n = widths(page)
+    cells = page["probes"][GRID_CELLS]
+    column = marked(page, GRID_COLS)
+    assert len(column) == 1
+    shaded = [i for i, c in enumerate(cells)
+              if "ea-effective" in c["attrs"]["class"].split() and i % n == column[0] - 1]
+    assert shaded, "premise: the column holds a shaded cell"
+    assert marked(page, GRID_CELLS) == shaded
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_highlight_follows_the_pointer_and_goes_when_it_leaves(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [hover(0), hover(1)])
+    assert marked(page, GRID_COLS) == [2] and marked(page, GRID_HEADS) == [2]
+    # A row header, the corner: no column is under the pointer.
+    page = column_page(node, tmp_path, view, [hover(1), {"hover": GRID[view]["rowhead"]}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    page = column_page(node, tmp_path, view, [hover(1), {"hover": "th.ea-corner"}])
+    assert marked(page, GRID_COLS) == []
+    page = column_page(node, tmp_path, view, [hover(1), {"leave": True}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    assert [i for i in marked(page, GRID_CELLS)] == []
+    # And it comes back on the next hover.
+    page = column_page(node, tmp_path, view, [hover(1), {"leave": True}, hover(0)])
+    assert marked(page, GRID_COLS) == [1]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_name_over_another_column_highlights_its_own_column(node, tmp_path, view):
+    # The angled name is drawn over later columns, but belongs to (and lights) its own column.
+    page = column_page(node, tmp_path, view, [{"hover": GRID_NAMES, "nth": 1}])
+    assert marked(page, GRID_COLS) == [2]
+    assert marked(page, GRID_HEADS) == [2]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_keyboard_focus_highlights_the_column(node, tmp_path, view):
+    page = column_page(node, tmp_path, view, [focus(0)])
+    assert marked(page, GRID_COLS) == [1] and marked(page, GRID_HEADS) == [1]
+    page = column_page(node, tmp_path, view, [focus(0), {"blur": True}])
+    assert marked(page, GRID_COLS) == [] and marked(page, GRID_HEADS) == []
+    # The header's own box counts as being in its column.
+    page = column_page(node, tmp_path, view, [{"focus": ".ea-select-column", "nth": 1}])
+    assert marked(page, GRID_COLS) == [2]
+    # Focus moving from one box to the next moves the column.
+    page = column_page(node, tmp_path, view, [focus(0), focus(1)])
+    assert marked(page, GRID_COLS) == [2]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_pointer_wins_over_focus_until_it_leaves(node, tmp_path, view):
+    steps = [focus(0), hover(1)]
+    page = column_page(node, tmp_path, view, steps)
+    assert marked(page, GRID_COLS) == [2]
+    page = column_page(node, tmp_path, view, steps + [{"leave": True}])
+    assert marked(page, GRID_COLS) == [1]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_settings_tab_is_never_highlighted(node, tmp_path, view):
+    steps = [{"click": ".ea-tab", "nth": SETTINGS_TAB[view]}]
+    page = run_page(node, tmp_path, view, steps=steps + [
+        {"hover": ".ea-table.ea-settings td"}, {"focus": ".ea-table.ea-settings input"}],
+        probe=[".ea-table.ea-settings", ".ea-col-hover"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-table.ea-settings"], "premise: a settings table is drawn"
+    assert page["probes"][".ea-col-hover"] == []
+
+
+def test_a_redraw_leaves_no_highlight_behind(node, tmp_path):
+    steps = [hover(1), {"fill": ".ea-role-filter", "value": "power"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-col-hover"] + CROSSHAIR)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][GRID_CELLS], "premise: the grid is drawn again"
+    assert page["probes"][".ea-col-hover"] == []
+    page = run_page(node, tmp_path, "role_management", steps=steps + [hover(0)],
+                    probe=CROSSHAIR)
+    assert page["errors"] == [], failures(page)
+    assert marked(page, GRID_COLS) == [1]
+
+
+# ------------------------------- arrow keys in the checkbox grids (item 178)
+
+ALL_CONTROLS = ".ea-table input, .ea-table button"
+BOXES = ".ea-cell input"
+
+
+def key_page(node, tmp_path, view, steps, probe=(), **overrides):
+    page = run_page(node, tmp_path, view, steps=steps, probe=[ALL_CONTROLS, BOXES] + list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][BOXES], "premise: a grid was drawn"
+    return page
+
+
+def label_of(page, index):
+    return page["probes"][BOXES][index]["attrs"]["aria-label"]
+
+
+def active_label(page):
+    return page["active"]["attrs"].get("aria-label")
+
+
+def press(name, ctrl=False):
+    return {"key": name, "ctrl": ctrl}
+
+
+def columns_of(page):
+    """How many boxes a row holds, from the first row's labels (they share the row's name)."""
+    first = label_of(page, 0).split(" / ")[0] + " / "
+    return len([e for e in page["probes"][BOXES] if e["attrs"]["aria-label"].startswith(first)])
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_drawn_grid_is_one_tab_stop_on_its_first_cell(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [])
+    stops = [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert len(stops) == 1, stops
+    assert stops[0]["attrs"]["aria-label"] == label_of(page, 0)
+    # Every other control is out of the Tab order but still focusable by script.
+    assert all(e["attrs"].get("tabindex") in ("0", "-1") for e in page["probes"][ALL_CONTROLS]), "all set"
+
+
+def test_a_read_only_grid_draws_with_no_tab_stop_on_a_box_that_cannot_be_used(node, tmp_path):
+    """Without edit rights every box is disabled (a browser cannot focus one) and there is no Clone...:
+    the grid draws, no box is made the tab stop, and the keys have nothing to act on."""
+    model = roles_model()
+    model["can_edit"] = False
+    page = key_page(node, tmp_path, "role_management", [], model=model)
+    assert not [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert all(e["attrs"].get("tabindex") == "-1" for e in page["probes"][BOXES])
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_grid_is_a_labelled_grid(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [], probe=["table.ea-table"])
+    table = page["probes"]["table.ea-table"][0]["attrs"]
+    assert table["role"] == "grid"
+    assert table["aria-label"] == {"role_management": "Indexes for each role",
+                                   "user_management": "Roles of each user"}[view]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_arrow_keys_move_between_cells_and_the_tab_stop_follows(node, tmp_path, view):
+    steps = [focus(0), press("ArrowRight")]
+    page = key_page(node, tmp_path, view, steps)
+    assert active_label(page) == label_of(page, 1)
+    stops = [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert [e["attrs"]["aria-label"] for e in stops] == [label_of(page, 1)]
+    width = columns_of(page)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown")])
+    assert active_label(page) == label_of(page, width + 1)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown"), press("ArrowLeft")])
+    assert active_label(page) == label_of(page, width)
+    page = key_page(node, tmp_path, view, steps + [press("ArrowDown"), press("ArrowUp"), press("ArrowLeft")])
+    assert active_label(page) == label_of(page, 0)
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_left_of_the_first_cell_is_the_rows_header_controls_and_then_the_edge(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft")])
+    assert active_label(page) is None or "Tick or untick" not in active_label(page)
+    assert page["active"]["tag"] == "button", page["active"]       # Clone... / the user's name
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft"), press("ArrowLeft")])
+    assert "ea-select-row" in page["active"]["classes"]
+    again = key_page(node, tmp_path, view, [focus(0), press("ArrowLeft"), press("ArrowLeft"), press("ArrowLeft")])
+    assert again["active"] == page["active"]                       # the edge: no wrap, no move
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_up_from_the_first_row_is_the_columns_tick_all_box_and_then_the_edge(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(1), press("ArrowUp")])
+    assert "ea-select-column" in page["active"]["classes"]
+    head = page["active"]
+    page = key_page(node, tmp_path, view, [focus(1), press("ArrowUp"), press("ArrowUp")])
+    assert page["active"] == head
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_home_end_and_ctrl_home_end(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(1), press("Home")])
+    assert "ea-select-row" in page["active"]["classes"]
+    width = columns_of(page)
+    page = key_page(node, tmp_path, view, [focus(1), press("End")])
+    # User management: alice holds one role, whose box is disabled (a user keeps one role), so End
+    # stops at the last box that can take focus.
+    assert active_label(page) == label_of(page, width - (2 if view == "user_management" else 1))
+    page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True)])
+    assert page["active"]["tag"] == "input" and "ea-select-column" not in page["active"]["classes"]
+    page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True), press("Home", ctrl=True)])
+    assert active_label(page) == label_of(page, 0)
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_key_with_alt_meta_shift_or_ctrl_is_left_to_the_browser(node, tmp_path, view):
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowRight", ctrl=True)])
+    assert active_label(page) == label_of(page, 0)
+    page = key_page(node, tmp_path, view, [{"key": "ArrowRight", "shift": True}], probe=[])
+    assert page["active"]["tag"] == "body"
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_settings_table_keeps_its_own_tab_order_and_keys(node, tmp_path, view):
+    steps = [{"click": ".ea-tab", "nth": SETTINGS_TAB[view]}, {"focus": ".ea-table.ea-settings input"},
+             press("ArrowRight"), press("ArrowDown")]
+    page = run_page(node, tmp_path, view, steps=steps, probe=[".ea-table.ea-settings input, .ea-table.ea-settings button",
+                                                               ".ea-table.ea-settings"])
+    assert page["errors"] == [], failures(page)
+    controls = page["probes"][".ea-table.ea-settings input, .ea-table.ea-settings button"]
+    assert controls, "premise: a settings table is drawn"
+    assert all("tabindex" not in e["attrs"] for e in controls)
+    assert "role" not in page["probes"][".ea-table.ea-settings"][0]["attrs"]
+    first = run_page(node, tmp_path, view, steps=steps[:2], probe=[])
+    assert page["active"] == first["active"]
+
+
+def test_a_redraw_keeps_the_place_when_the_role_is_still_shown(node, tmp_path):
+    # Find a role other than the first and park the tab stop on it, then filter to it.
+    page = key_page(node, tmp_path, "role_management", [])
+    role = [e["attrs"]["aria-label"].split(" / ")[0] for e in page["probes"][BOXES]]
+    other = sorted(set(role), key=role.index)[1]
+    steps = [{"focus": ".ea-cell input", "nth": 0}, press("ArrowDown"), press("ArrowRight"),
+             {"fill": ".ea-role-filter", "value": other, "change": True}]
+    page = key_page(node, tmp_path, "role_management", steps)
+    stops = [e["attrs"]["aria-label"] for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert stops == [other + " / " + label_of(page, 1).split(" / ")[1]], stops
+    # Filtered to a role that does not hold the place: the first cell.
+    steps = [{"focus": ".ea-cell input", "nth": 0}, press("ArrowDown"),
+             {"fill": ".ea-role-filter", "value": role[0], "change": True}]
+    page = key_page(node, tmp_path, "role_management", steps)
+    stops = [e["attrs"]["aria-label"] for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+    assert stops == [label_of(page, 0)], stops
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_help_names_the_keys(node, tmp_path, view):
+    page = run_page(node, tmp_path, view)
+    for words in ("arrow keys move between boxes", "Ctrl+Home and Ctrl+End", "Tab moves on past the grid"):
+        assert words in page["root_text"], words
+
+
+# ------------------------------------- how many users hold each role (item 182)
+
+ROLE_USERS = ".ea-role-users"
+ROLE_NAMES = "th.ea-role .ea-role-name"
+
+
+class OddNamesGateway(RolesGateway):
+    """A role whose name is markup and URL syntax, held by two users, and one held by sixty."""
+
+    def list_roles(self):
+        return super(OddNamesGateway, self).list_roles() + [
+            {"name": "a&b c/<i>", "content": {}}, {"name": "crowd", "content": {}}]
+
+    def list_users(self):
+        users = super(OddNamesGateway, self).list_users()
+        users += [{"name": "odd%d" % n, "content": {"roles": ["a&b c/<i>"]}} for n in range(2)]
+        users += [{"name": "u%02d" % n, "content": {"roles": ["crowd"]}} for n in range(60)]
+        return users
+
+
+class NoListGateway(RolesGateway):
+    """A caller without edit_user: splunkd would list only themselves, so the page must not ask."""
+
+    def current_context(self):
+        return {"username": "carol", "capabilities": ["edit_roles"], "roles": ["admin"]}
+
+    def list_users(self):
+        raise AssertionError("the users must not be listed without edit_user")
+
+
+def counts_page(node, tmp_path, gateway=None, steps=(), view="role_management", **overrides):
+    model = _ok(core.handle_request("GET", None, gateway or RolesGateway()))
+    page = run_page(node, tmp_path, view, model=model, steps=list(steps),
+                    probe=[ROLE_USERS, ROLE_NAMES, ".ea-message"], **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def by_role(page):
+    """role name -> the element after it (one tab is drawn, so one per role)."""
+    return dict(zip([p["text"] for p in page["probes"][ROLE_NAMES]], page["probes"][ROLE_USERS]))
+
+
+def test_a_count_follows_each_role_name_and_a_nonzero_one_is_a_link(node, tmp_path):
+    page = counts_page(node, tmp_path)
+    shown = by_role(page)
+    assert shown["user"]["text"] == "2 users" and shown["power"]["text"] == "1 user"
+    assert shown["admin"]["text"] == "0 users"
+    link = shown["user"]["attrs"]
+    assert link["href"] == "user_management?role=user"
+    assert link["title"] == "Users holding user directly: alice, bob"
+    assert link["aria-label"] == "2 users hold user directly. Open them in User management."
+    assert link["tabindex"] == "-1"   # a grid stop: reached by the arrow keys, not Tab
+    assert shown["power"]["attrs"]["aria-label"] == "1 user holds power directly. Open it in User management."
+    # 0 is plain text, with its reason.
+    assert "href" not in shown["admin"]["attrs"]
+    assert shown["admin"]["attrs"]["title"] == "No user holds admin directly."
+
+
+def test_a_role_name_with_markup_and_url_syntax_round_trips_as_text(node, tmp_path):
+    page = counts_page(node, tmp_path, OddNamesGateway())
+    shown = by_role(page)
+    assert shown["a&b c/<i>"]["attrs"]["href"] == "user_management?role=a%26b%20c%2F%3Ci%3E"
+    assert shown["a&b c/<i>"]["attrs"]["title"] == "Users holding a&b c/<i> directly: odd0, odd1"
+    assert "a&b c/<i>" in page["root_text"]
+
+
+def test_a_role_held_by_sixty_users_says_so_and_lists_fifty(node, tmp_path):
+    shown = by_role(counts_page(node, tmp_path, OddNamesGateway()))
+    assert shown["crowd"]["text"] == "60 users"
+    title = shown["crowd"]["attrs"]["title"]
+    assert title.endswith("u49, and 10 more") and "u50" not in title
+
+
+def test_without_edit_user_the_count_is_not_shown_and_says_why(node, tmp_path):
+    page = counts_page(node, tmp_path, NoListGateway())
+    shown = by_role(page)
+    assert set(p["text"] for p in shown.values()) == {"users not shown"}
+    assert "href" not in shown["user"]["attrs"]
+    assert "needs the edit_user capability" in shown["user"]["attrs"]["title"]
+
+
+def test_a_failed_users_request_still_draws_the_page_with_one_info_line(node, tmp_path):
+    class Refused(RolesGateway):
+        def list_users(self):
+            raise core.GatewayError("Client is not authorized to perform requested action", status=403)
+    page = counts_page(node, tmp_path, Refused())
+    shown = by_role(page)
+    assert set(p["text"] for p in shown.values()) == {"users not shown"}
+    assert page["root_text"].count("User counts are not shown: Splunk did not list the users") == 1
+    assert "(Client is not authorized to perform requested action)" in shown["user"]["attrs"]["title"]
+
+
+def test_a_staged_clone_has_no_count_until_it_is_saved(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
+    page = counts_page(node, tmp_path, steps=steps)
+    names = [p["text"] for p in page["probes"][ROLE_NAMES]]
+    assert "power_copy" in names
+    assert len(page["probes"][ROLE_USERS]) == len(names) - 1
+
+
+def test_the_arrow_keys_reach_the_count_link_and_it_is_not_a_tab_stop(node, tmp_path):
+    # Rows are admin (0 users: no link), power, user. power's tick-all box, then one Arrow Right.
+    steps = [{"focus": ".ea-select-row", "nth": 1}, {"key": "ArrowRight"}]
+    page = counts_page(node, tmp_path, steps=steps)
+    assert page["active"]["tag"] == "a" and "ea-role-users" in page["active"]["classes"]
+    assert page["active"]["attrs"]["href"] == "user_management?role=power"
+    # Roving tab stop: the link now holds the grid's one stop, so Tab will not visit every row's.
+    stops = [p["attrs"]["href"] for p in page["probes"][ROLE_USERS] if p["attrs"].get("tabindex") == "0"]
+    assert stops == ["user_management?role=power"]
+
+
+def test_on_a_settings_tab_the_link_is_an_ordinary_tab_stop(node, tmp_path):
+    steps = [{"click": 'button[role="tab"]', "nth": 3}]
+    page = counts_page(node, tmp_path, steps=steps)
+    links = [p for p in page["probes"][ROLE_USERS] if p["attrs"].get("href")]
+    assert links and all("tabindex" not in p["attrs"] for p in links)
+
+
+def csv_rows(download):
+    """The rows of a CSV the page built (the harness keeps its text), without the byte order mark."""
+    text = download["text"]
+    assert text.startswith("\ufeff"), text[:20]
+    return list(csv.reader(io.StringIO(text[1:], newline="")))
+
+
+def test_the_csv_has_a_user_count_column_after_the_role_on_every_kind_of_tab(node, tmp_path):
+    for steps in ([], [{"click": 'button[role="tab"]', "nth": 3}]):
+        page = counts_page(node, tmp_path, steps=steps + [{"click": "button.ea-export"}])
+        assert len(page["downloads"]) == 1, page["downloads"]
+        rows = csv_rows(page["downloads"][0])
+        assert rows[0][:2] == ["role", "user count"], rows[0]
+        assert dict((row[0], row[1]) for row in rows[1:]) == {"admin": "0", "power": "1", "user": "2"}
+
+
+def test_without_edit_user_the_csv_says_not_shown_instead_of_a_count(node, tmp_path):
+    page = counts_page(node, tmp_path, NoListGateway(), steps=[{"click": "button.ea-export"}])
+    rows = csv_rows(page["downloads"][0])
+    assert rows[0][:2] == ["role", "user count"]
+    assert set(row[1] for row in rows[1:]) == {"not shown"}, rows
+
+
+# ---- User management opened from the link
+
+def users_page(node, tmp_path, search):
+    model = users_model()
+    page = run_page(node, tmp_path, "user_management", model=model, search=search,
+                    probe=[".ea-table th.ea-user .ea-user-name", ".ea-table thead th.ea-column",
+                           ".ea-role-filter", ".ea-hide-empty-rows input", ".ea-table-wrap"])
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def drawn_users(page):
+    return [p["text"] for p in page["probes"][".ea-table th.ea-user .ea-user-name"]]
+
+
+def test_user_management_opens_on_one_role_with_rows_without_it_hidden(node, tmp_path):
+    page = users_page(node, tmp_path, "?role=power")
+    wrap = page["probes"][".ea-table-wrap"][0]["attrs"]
+    assert wrap["data-role-filter"] == '"power"'
+    assert drawn_users(page) == ["bob"]
+    assert "power" in page["root_text"] and "No role" not in page["root_text"]
+
+
+def test_an_exact_role_filter_does_not_match_a_longer_role_name(node, tmp_path):
+    # "user" is also the start of nothing here, so give the page a role that contains it.
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    page = run_page(node, tmp_path, "user_management", model=model, search="?role=power",
+                    probe=[".ea-table thead th.ea-column"])
+    assert page["errors"] == [], failures(page)
+    heads = [p["text"] for p in page["probes"][".ea-table thead th.ea-column"]]
+    assert not [h for h in heads if "power_user" in h], heads
+
+
+def test_a_role_that_does_not_exist_says_so(node, tmp_path):
+    page = users_page(node, tmp_path, "?role=nosuch")
+    assert 'No role is called "nosuch".' in page["root_text"]
+
+
+def test_a_quoted_role_filter_tags_only_the_other_roles_changes_as_hidden_in_the_review(node, tmp_path):
+    # A plain "power" filter would keep power_user too, and the quoted text as a substring would
+    # match no role at all: only the exact match keeps power's change in view and hides the other.
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'},
+             {"check": '.ea-cell input[data-user="alice"][data-item="power_user"]'},
+             {"fill": ".ea-role-filter", "value": '"power"'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=[".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    hidden = dict((line["attrs"]["data-item"], "hidden by filter" in line["text"]) for line in lines(page))
+    assert hidden == {"power": False, "power_user": True}, lines(page)
+
+
+def test_the_user_csv_from_the_link_holds_the_one_role_and_says_so(node, tmp_path):
+    model = users_model()
+    model["roles"].append({"name": "power_user", "imported_roles": [], "access": {}})
+    page = run_page(node, tmp_path, "user_management", model=model, search="?role=power",
+                    steps=[{"click": "button.ea-export"}])
+    assert page["errors"] == [], failures(page)
+    rows = csv_rows(page["downloads"][0])
+    assert "power" in rows[0] and not [c for c in rows[0] if c.startswith("power_user")], rows[0]
+    assert [row[0] for row in rows[1:]] == ["bob"], rows
+    assert 'Only the role column "power" was exported.' in page["root_text"]
+
+
+@pytest.mark.parametrize("search", ["", "?role=", "?role=%20%20", "?role=%E0%A4%A", "?theme=%"])
+def test_an_empty_or_malformed_role_in_the_address_is_ignored(node, tmp_path, search):
+    page = users_page(node, tmp_path, search)
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-role-filter"] == ""
+    assert sorted(drawn_users(page)) == ["alice", "bob"]
+
+
+@pytest.mark.parametrize("view", ["role_management", "user_management"])
+def test_a_malformed_theme_in_the_address_no_longer_stops_the_page(node, tmp_path, view):
+    # The theme is read only when the preference asks for one the page is not drawn in.
+    page = run_page(node, tmp_path, view, search="?theme=%E0%A4%A", prefs={"theme": "dark"})
+    assert page["errors"] == [], failures(page)
+    assert len(page["reloads"]) == 1, page["reloads"]   # it reloads into the preferred theme
+
+
+# ------------------------------------- last sign-in and the inactivity filter (item 183)
+
+LOGIN_NOW = 1797260000
+LOGIN_DAY = 86400
+ALICE_AT = LOGIN_NOW - 5 * LOGIN_DAY
+BOB_AT = LOGIN_NOW - 40 * LOGIN_DAY
+INACTIVE = ".ea-inactive-days"
+INACTIVE_NOTE = ".ea-inactive-note"
+USER_NAMES = ".ea-table th.ea-user .ea-user-name"
+HIDDEN_NOTE = ".ea-hidden-note"
+LOGIN_PROBES = [USER_NAMES, INACTIVE, INACTIVE_NOTE, HIDDEN_NOTE, ".ea-table-wrap", ".ea-table thead th.ea-setting",
+                ".ea-last-login", ".ea-setting-cell .ea-none", ".ea-empty", ".ea-view-options", ".ea-review-line"]
+
+
+def login_users(reported=True):
+    """alice 5 days ago, bob 40, carol (native) never, dave (SAML) not reported."""
+    def user(name, **extra):
+        content = {"type": "Splunk", "roles": ["user"], "realname": "", "email": "", "tz": "",
+                   "defaultApp": "launcher", "defaultAppIsUserOverride": False,
+                   "defaultAppSourceRole": "system", "locked-out": False}
+        content.update(extra)
+        return {"name": name, "content": content}
+    users = [user("alice", last_successful_login=ALICE_AT, realname="Alice Example"),
+             user("bob", last_successful_login=str(BOB_AT)), user("carol"), user("dave", type="SAML")]
+    if not reported:
+        for entry in users:
+            entry["content"].pop("last_successful_login", None)
+    return users
+
+
+def login_model(reported=True):
+    entries = login_users(reported)
+    return users_core.build_model(entries, [{"name": n, "content": {}} for n in ("user", "power", "admin")],
+                                  ["search"], {"username": "admin", "capabilities": ["edit_user"],
+                                               "roles": ["admin"]}, now=LOGIN_NOW)
+
+
+def login_page(node, tmp_path, steps=(), reported=True, tab=None):
+    steps = ([{"click": ".ea-tab", "nth": 1}] if tab != "roles" else []) + list(steps)
+    page = run_page(node, tmp_path, "user_management", model=login_model(reported), steps=steps,
+                    probe=LOGIN_PROBES)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def local_date(epoch):
+    return datetime.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d")
+
+
+def test_settings_draws_a_last_sign_in_column_with_a_date_never_and_not_reported(node, tmp_path):
+    page = login_page(node, tmp_path)
+    heads = names(page, ".ea-table thead th.ea-setting")
+    # Between Default app and Locked out.
+    assert heads[-4].startswith("Default app") and heads[-3].startswith("Last sign-in"), heads
+    assert heads[-2] == "Locked out", heads
+    assert names(page, ".ea-last-login") == [local_date(ALICE_AT), local_date(BOB_AT)]
+    assert attr_of(page, ".ea-last-login", "datetime") == [
+        datetime.datetime.fromtimestamp(ALICE_AT, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        datetime.datetime.fromtimestamp(BOB_AT, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
+    title = attr_of(page, ".ea-last-login", "title")[0]
+    assert title.startswith("Last signed in %s " % local_date(ALICE_AT)) and title.endswith("5 days ago"), title
+    assert "never" in names(page, ".ea-setting-cell .ea-none")
+    assert "not reported" in names(page, ".ea-setting-cell .ea-none")
+
+
+def test_a_sign_in_under_a_day_ago_is_less_than_a_day_ago_not_today(node, tmp_path):
+    # Days are whole 24-hour periods on the server's clock: 23 hours ago is 0 days, yet usually
+    # another calendar date, so the hover text must not say "today" beside yesterday's date.
+    entries = login_users()
+    entries[0]["content"]["last_successful_login"] = LOGIN_NOW - 23 * 3600
+    model = users_core.build_model(entries, [{"name": "user", "content": {}}], ["search"],
+                                   {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]},
+                                   now=LOGIN_NOW)
+    page = run_page(node, tmp_path, "user_management", model=model, steps=[{"click": ".ea-tab", "nth": 1}],
+                    probe=LOGIN_PROBES)
+    assert page["errors"] == [], failures(page)
+    title = attr_of(page, ".ea-last-login", "title")[0]
+    assert title.endswith(", less than a day ago"), title
+    assert "today" not in title, title
+
+
+def test_a_30_day_filter_keeps_the_stale_and_never_users_on_both_tabs_and_counts_the_rest(node, tmp_path):
+    for tab in ("settings", "roles"):
+        page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}], tab=tab)
+        assert sorted(names(page, USER_NAMES)) == ["bob", "carol"], (tab, names(page, USER_NAMES))
+        assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-inactive"] == "30"
+        assert names(page, HIDDEN_NOTE) == ["Hidden: 1 user(s) whose last sign-in Splunk does not report."]
+        assert not attr_of(page, INACTIVE, "aria-invalid")[0]
+
+
+def test_the_inactivity_filter_and_filter_users_must_both_match(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "1"}, {"fill": ".ea-filter", "value": "alice"}])
+    assert names(page, USER_NAMES) == ["alice"]
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "alice"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "alice" and have gone 30 days or more without signing in.'
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "9000"}])
+    assert names(page, USER_NAMES) == ["carol"]
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "dave"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "dave" and have gone 30 days or more without signing in.'
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"fill": ".ea-filter", "value": "zzz"}])
+    assert page["probes"][".ea-empty"][0]["text"] == \
+        'No users match "zzz" and have gone 30 days or more without signing in.'
+
+
+@pytest.mark.parametrize("text", ["abc", "0", "-3", "1.5", "36501", "1e3", "1234567", " 3x"])
+def test_an_invalid_number_of_days_is_not_applied_and_says_why(node, tmp_path, text):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": text}])
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol", "dave"]
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-inactive"] == ""
+    assert attr_of(page, INACTIVE, "aria-invalid") == ["true"]
+    assert names(page, INACTIVE_NOTE) == [
+        "Not applied: enter a whole number of days from 1 to 36,500, such as 90."]
+    assert names(page, HIDDEN_NOTE) in ([], [""])
+
+
+def test_clearing_the_days_box_removes_the_filter_and_the_note(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "abc"}, {"fill": INACTIVE, "value": ""}])
+    assert len(names(page, USER_NAMES)) == 4
+    assert not attr_of(page, INACTIVE, "aria-invalid")[0]
+    assert names(page, INACTIVE_NOTE) == [""]
+
+
+def test_the_days_text_is_kept_across_tabs(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"click": ".ea-tab", "nth": 0}])
+    assert sorted(names(page, USER_NAMES)) == ["bob", "carol"]
+
+
+def test_when_splunk_reports_no_sign_in_times_the_filter_is_off_and_every_cell_says_so(node, tmp_path):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}], reported=False)
+    assert len(names(page, USER_NAMES)) == 4
+    assert names(page, ".ea-setting-cell .ea-none").count("not reported") == 4
+    assert "disabled" in page["probes"][INACTIVE][0]["attrs"]
+    assert names(page, INACTIVE_NOTE) == ["Splunk does not report when users last signed in, so this filter is off."]
+
+
+def test_the_settings_csv_has_the_sign_in_column(node, tmp_path):
+    page = login_page(node, tmp_path, [{"click": "button.ea-export"}])
+    rows = csv_rows(page["downloads"][0])
+    head = rows[0]
+    assert head.index("last_successful_login") == head.index("locked_out") - 1
+    got = dict((row[0], row[head.index("last_successful_login")]) for row in rows[1:])
+    utc = lambda epoch: datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert got == {"alice": utc(ALICE_AT), "bob": utc(BOB_AT), "carol": "never", "dave": "not reported"}
+
+
+@pytest.mark.parametrize("tab", ["settings", "roles"])
+def test_the_export_follows_the_inactivity_filter_and_says_so(node, tmp_path, tab):
+    page = login_page(node, tmp_path, [{"fill": INACTIVE, "value": "30"}, {"click": "button.ea-export"}], tab=tab)
+    rows = csv_rows(page["downloads"][0])
+    assert sorted(row[0] for row in rows[1:]) == ["bob", "carol"]
+    assert "Only users who have gone 30 days or more without signing in were exported." in page["root_text"]
+    assert "1 user(s) whose last sign-in Splunk does not report were left out." in page["root_text"]
+
+
+def test_a_change_the_inactivity_filter_hides_is_still_staged_and_tagged_in_the_review(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'},
+             {"fill": INACTIVE, "value": "30"}, {"click": ".ea-save"}]
+    page = login_page(node, tmp_path, steps, tab="roles")
+    assert [("hidden by filter" in line["text"]) for line in page["probes"][".ea-review-line"]] == [True]
+
+
+def test_a_save_never_names_the_sign_in_time(node, tmp_path):
+    # Characterisation: the page sends only what was edited.
+    steps = [{"fill": 'input.ea-setting-input[data-user="alice"][data-field="email"]', "value": "a@example.com",
+              "change": True}] + SAVE
+    page = login_page(node, tmp_path, steps)
+    posts = [r for r in page["requests"] if r["method"] == "POST"]
+    assert len(posts) == 1 and "a@example.com" in posts[0]["data"], page["requests"]
+    assert "last_successful_login" not in posts[0]["data"]
+
+
+# ---------------------------------------------- owner and sharing filters on App management (item 185)
+
+OWNER_MENU = "select.ea-owner-filter"
+SHARING_MENU = "select.ea-sharing-filter"
+BOX_NAMES = ".ea-objects .ea-object-name"
+
+
+def owned_model(owners=("alice", "bob"), sharing=("user", "app"), users=None, complete=True):
+    """The apps model with its two saved searches given owners and sharing levels; the macro is
+    owned and shared like the second search, so it adds no owner or level to the menus."""
+    model = apps_model()
+    assert model["users_complete"] is True, "the premise: the fake caller holds edit_user and admin_all_objects"
+    searches = [o for o in model["objects"] if o["type"] == "savedsearch"]
+    macros = [o for o in model["objects"] if o["type"] == "macro"]
+    assert len(searches) == 2 and len(macros) == 1 and len(model["objects"]) == 3, "the premise: two saved searches and a macro"
+    for obj, owner, level in zip(searches + macros, owners + owners[-1:], sharing + sharing[-1:]):
+        obj["owner"], obj["sharing"] = owner, level
+    if users is not None:
+        model["users"] = list(users)
+    model["users_complete"] = complete
+    return model
+
+
+def pick(menu, value):
+    return {"fill": menu, "value": value, "change": True}
+
+
+def options(page, menu=OWNER_MENU):
+    return [(o["attrs"].get("value"), o["text"]) for o in page["probes"][menu + " option"]]
+
+
+def test_the_owner_menu_lists_any_then_missing_then_each_owner_ignoring_case(node, tmp_path):
+    model = owned_model(owners=("Alice", "alice"), users=["admin", "alice"])
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "2", name="Third", owner="gone"))
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page) == [("any", "Any owner"), ("missing", "Owner no longer exists"),
+                             ("user:Alice", "Alice"), ("user:gone", "gone (no longer exists)")]
+    assert page["probes"][OWNER_MENU][0]["attrs"]["aria-label"] == "Filter objects by owner"
+    assert "not among the users Splunk lists" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_nobody_is_an_owner_in_the_menu_and_never_missing(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("nobody", "alice"), users=["admin"]),
+                    probe=[OWNER_MENU + " option"])
+    assert ("user:nobody", "nobody") in options(page), options(page)
+    assert ("user:alice", "alice (no longer exists)") in options(page), options(page)
+
+
+def test_choosing_an_owner_narrows_the_boxes_and_the_table_and_says_so(node, tmp_path):
+    steps = [pick(OWNER_MENU, "user:alice")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps,
+                    probe=[BOX_NAMES, ".ea-grid-wrap", ".ea-summary", ".ea-grid-wrap .ea-grid"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)   # alice owns the first, bob the second
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["user:alice"]
+    summary = names(page, ".ea-summary")[0]
+    assert summary.startswith("Showing 1 app and 1 object (") and summary.split(").")[0].endswith(", owner alice"), summary
+    table = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[TO_TABLE] + steps,
+                     probe=[ROW_NAMES])
+    assert names(table) == ["Slow requests"], names(table)
+
+
+def test_owner_no_longer_exists_matches_an_owner_the_list_lacks_and_nothing_else(node, tmp_path):
+    model = owned_model(owners=("gone", "ADMIN"), users=["admin", "alice"])
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "n", name="By nobody", owner="nobody"))
+    model["objects"].append(dict(model["objects"][1], key=model["objects"][1]["key"] + "s", name="By system",
+                                 owner="splunk-system-user"))
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[pick(OWNER_MENU, "missing")],
+                    probe=[BOX_NAMES, ".ea-summary"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+    assert "owner no longer exists" in names(page, ".ea-summary")[0]
+
+
+@pytest.mark.parametrize("users", [["admin", "alice"], ["admin"], []])
+def test_without_a_complete_users_list_there_is_no_missing_option_and_no_suffix(node, tmp_path, users):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("gone", "bob"), users=users, complete=False),
+                    probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page) == [("any", "Any owner"), ("user:bob", "bob"), ("user:gone", "gone")], options(page)
+    assert "edit_user and admin_all_objects" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_the_sharing_menu_offers_the_page_labels_and_system_only_when_listed(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[SHARING_MENU + " option", SHARING_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page, SHARING_MENU) == [("any", "Any sharing"), ("user", "Private"), ("app", "This app"),
+                                           ("global", "All apps")]
+    assert page["probes"][SHARING_MENU][0]["attrs"]["aria-label"] == "Filter objects by sharing"
+    page = run_page(node, tmp_path, "app_management", model=owned_model(sharing=("system", "app")),
+                    probe=[SHARING_MENU + " option"])
+    assert options(page, SHARING_MENU)[-1] == ("system", "System")
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[pick(SHARING_MENU, "user")],
+                    probe=[BOX_NAMES, ".ea-grid-wrap"])
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+    assert attr_of(page, ".ea-grid-wrap", "data-sharing-filter") == ["user"]
+
+
+def test_owner_sharing_and_name_combine_and_an_empty_result_names_them(node, tmp_path):
+    steps = [pick(OWNER_MENU, "user:alice"), pick(SHARING_MENU, "user")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[BOX_NAMES])
+    assert names(page, BOX_NAMES) == ["Slow requests"], "alice's private object is shown by Owner and Sharing together"
+    steps.append({"fill": ".ea-filter", "value": "errors"})
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[".ea-info"])
+    assert page["errors"] == [], failures(page)
+    assert [i["text"] for i in page["probes"][".ea-info"] if "match" in i["text"]] == [
+        'No objects match the filters: "errors", owner alice, sharing Private in the apps shown. Some types are hidden; '
+        'choose "All" under "Types" to search every type.'], page["probes"][".ea-info"]
+    table = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[TO_TABLE] + steps,
+                     probe=["table.ea-objtable", ".ea-empty"])
+    assert table["probes"]["table.ea-objtable"] == []
+    # A name filter alone keeps its old sentence.
+    only = run_page(node, tmp_path, "app_management", model=owned_model(), steps=[{"fill": ".ea-filter", "value": "zzz"}],
+                    probe=[".ea-info"])
+    assert [i["text"] for i in only["probes"][".ea-info"] if "match" in i["text"]] == [
+        'No objects match the filter "zzz" in the apps shown. Some types are hidden; '
+        'choose "All" under "Types" to search every type.']
+
+
+def test_with_both_menus_on_any_the_count_text_is_what_it_was(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[".ea-summary"])
+    assert names(page, ".ea-summary")[0].startswith("Showing 2 apps and 3 objects (")
+    assert names(page, ".ea-summary")[0].split(").")[0].endswith("types") or "all types" in names(page, ".ea-summary")[0]
+    assert "owner" not in names(page, ".ea-summary")[0] and "sharing" not in names(page, ".ea-summary")[0]
+
+
+def test_a_staged_deletion_the_owner_filter_hides_is_counted_as_hidden(node, tmp_path):
+    steps = [{"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, "Slow requests", model=owned_model())},
+             {"click": 'button[data-fid="delete-selected"]'}, pick(OWNER_MENU, "user:bob")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("alice", "bob")), steps=steps,
+                    probe=[BOX_NAMES, ".ea-hidden-staged-line", ".ea-hidden-staged"])
+    assert page["errors"] == [], failures(page)
+    assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_a_staged_owner_change_does_not_hide_the_row_the_filter_is_on(node, tmp_path):
+    key = select_fid(node, tmp_path, "Slow requests", model=owned_model())
+    steps = [{"check": '.ea-select[data-fid="%s"]' % key}, {"click": 'button[data-fid="bulk-acl"]'},
+             {"fill": 'input[data-fid="bulk-owner"]', "value": "bob"}, {"click": 'button[data-fid="bulk-stage"]'},
+             pick(OWNER_MENU, "user:alice")]
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), steps=steps, probe=[BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)   # still alice's until Apply
+    assert "permissions changed" in page["root_text"]
+
+
+def test_an_owner_name_with_markup_is_text_in_the_menu(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("<img src=x onerror=alert(1)>", "bob")),
+                    probe=["img", OWNER_MENU + " option"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["img"] == []
+    assert "<img src=x onerror=alert(1)>" in [t for _v, t in options(page)] or \
+        "<img src=x onerror=alert(1)> (no longer exists)" in [t for _v, t in options(page)]
+
+
+def test_changing_an_owner_leaves_the_toolbar_alone_and_keeps_focus_on_the_menu(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(),
+                    steps=[{"focus": OWNER_MENU}, pick(OWNER_MENU, "user:alice")], probe=[".ea-toolbar"])
+    assert page["errors"] == [], failures(page)
+    assert "ea-owner-filter" in page["active"]["classes"], page["active"]
+
+
+RELOAD = {"click": 'button[data-fid="reload"]'}
+
+
+def test_a_reload_keeps_an_owner_who_now_owns_nothing_and_says_nothing_matches(node, tmp_path):
+    # Everything alice owned was re-owned elsewhere: the menu keeps her, so the person sees the empty result.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("bob", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:alice"), RELOAD], probe=[OWNER_MENU + " option", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert options(page)[-1] == ("user:alice", "alice"), options(page)
+    assert ("user:bob", "bob") in options(page)
+    assert names(page, BOX_NAMES) == []
+    assert "No app has objects matching the filters: owner alice." in page["root_text"], page["root_text"]
+
+
+def test_a_reload_keeps_the_sharing_choice_and_owner_no_longer_exists(node, tmp_path):
+    model = owned_model(owners=("gone", "bob"), sharing=("app", "app"), users=["admin", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, later_models=[model],
+                    steps=[pick(OWNER_MENU, "missing"), pick(SHARING_MENU, "app"), RELOAD],
+                    probe=[".ea-grid-wrap", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["missing"]
+    assert attr_of(page, ".ea-grid-wrap", "data-sharing-filter") == ["app"]
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+
+
+def test_owner_no_longer_exists_is_dropped_when_a_reload_brings_an_incomplete_users_list(node, tmp_path):
+    # The choice cannot stay on once the option is gone: every other person's objects would read as orphaned.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("gone", "bob"), users=["admin", "bob"]),
+                    later_models=[owned_model(owners=("gone", "bob"), users=["admin"], complete=False)],
+                    steps=[pick(OWNER_MENU, "missing"), RELOAD], probe=[".ea-grid-wrap", OWNER_MENU + " option", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, ".ea-grid-wrap", "data-owner-filter") == ["any"]
+    assert "missing" not in [v for v, _t in options(page)]
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "Slow requests", "errors_only"], names(page, BOX_NAMES)
+
+
+def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(), probe=[OWNER_MENU])
+    assert "nobody or splunk-system-user are never counted" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+# ------------------------------------------------------ disable and enable
+
+DISABLE = 'button[data-fid="disable-selected"]'
+ENABLE = 'button[data-fid="enable-selected"]'
+APPLY = 'button[data-fid="apply"]'
+BADGES = ".ea-object .ea-badge-changed"
+
+
+def toggle_model(**states):
+    """The apps model with named objects changed: ``name=dict(disabled=..., toggleable=..., toggle_reason=...)``."""
+    model = apps_model()
+    found = {o["name"]: o for o in model["objects"]}
+    assert set(found) == {"Errors per hour", "Slow requests", "errors_only"}, "the premise: the three objects"
+    assert all(o["toggleable"] for o in found.values()), "the premise: the fake objects list a disable link"
+    for name, changes in states.items():
+        found[name].update(changes)
+    return model
+
+
+def tick(node, tmp_path, name, **overrides):
+    overrides.setdefault("model", toggle_model())
+    return {"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, name, **overrides)}
+
+
+PANEL_DETAILS = {"settings": [], "editable": False, "edit_note": None, "explicit_note": None}
+
+
+def open_panel(key):
+    return {"click": 'button[data-fid="open:%s"]' % key}
+
+
+def key_of(model, name):
+    return [o["key"] for o in model["objects"] if o["name"] == name][0]
+
+
+def test_disable_stages_the_selected_objects_and_apply_posts_disabled_true(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "Errors per hour"), tick(node, tmp_path, "errors_only"), {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES, ".ea-apply"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES).count("will be disabled\u00d7") == 2, names(page, BADGES)
+    assert "Staged 2 objects to be disabled. Apply to disable them." in page["root_text"]
+    assert names(page, ".ea-apply") == ["Apply changes to 2 objects"]
+    answer = {"apps": [], "app_acls": [], "applied": 2, "failed": 0, "restart_required": False, "results": [
+        {"key": key_of(model, n), "status": "applied", "message": 'Disabled "%s".' % n}
+        for n in ("Errors per hour", "errors_only")]}
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}], post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == ["Apply changes to 2 objects: disable 2 objects?"]
+    posts = [r for r in page["requests"] if r["method"] == "POST"]
+    assert len(posts) == 1
+    changes = json.loads(posts[0]["data"])["changes"]
+    assert sorted(c["name"] for c in changes) == ["Errors per hour", "errors_only"]
+    assert all(c["disabled"] is True and "delete" not in c and "move_to" not in c for c in changes), changes
+
+
+def test_enable_stages_disabled_objects_and_apply_posts_disabled_false(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True}, "errors_only": {"disabled": True}})
+    steps = [tick(node, tmp_path, "Errors per hour", model=model), tick(node, tmp_path, "errors_only", model=model),
+             {"click": ENABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}],
+                    probe=[BADGES], post_answer={"apps": [], "app_acls": [], "results": [], "applied": 0, "failed": 0})
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == ["Apply changes to 2 objects: enable 2 objects?"]
+    changes = json.loads([r for r in page["requests"] if r["method"] == "POST"][0]["data"])["changes"]
+    assert [c["disabled"] for c in changes] == [False, False]
+    shown = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert names(shown, BADGES).count("will be enabled\u00d7") == 2
+    assert "Staged 2 objects to be enabled. Apply to enable them." in shown["root_text"]
+
+
+def test_a_mixed_selection_stages_what_it_can_and_counts_the_rest(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True},
+                            "Slow requests": {"toggleable": False, "toggle_reason": "not_offered"}})
+    steps = [tick(node, tmp_path, n, model=model) for n in ("Errors per hour", "Slow requests", "errors_only")]
+    # A fourth, staged for deletion, is left alone: it was staged before.
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": DISABLE}], probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    text = page["root_text"]
+    assert "Staged 1 object to be disabled. Apply to disable it." in text
+    assert "1 was already disabled." in text
+    # Navigation menus never reach this reason (their type is refused first), so it names dashboards only.
+    assert ("1 object cannot be disabled here: Splunk does not offer to disable it (some objects that ship in "
+            "an app's default folder, such as dashboards, are like this).") in text
+    assert names(page, BADGES) == ["will be disabled\u00d7"]
+
+
+def test_objects_that_cannot_be_toggled_say_why_for_each_reason(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"toggleable": False, "toggle_reason": "type"},
+                            "Slow requests": {"toggleable": False, "toggle_reason": "no_write"}})
+    steps = [tick(node, tmp_path, n, model=model) for n in ("Errors per hour", "Slow requests")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": DISABLE}], probe=[BADGES])
+    text = page["root_text"]
+    assert ("1 object cannot be disabled here: its type cannot be disabled or enabled through Splunk's REST API "
+            "(field extractions, data models and some others).") in text
+    assert "1 object cannot be disabled here: your account cannot change it." in text
+    assert page["probes"][BADGES] == [] and "Staged 1 object" not in text
+
+
+def test_a_staged_deletion_is_left_alone_and_named_in_the_message(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"click": 'button[data-fid="delete-selected"]'}, {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert "1 object staged for deletion was left alone." in page["root_text"]
+    assert names(page, BADGES) == ["will be deleted\u00d7"]
+
+
+
+def test_staging_a_deletion_drops_a_staged_disable(node, tmp_path):
+    # The README says a deletion replaces a staged disable; Apply must not send both.
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE},
+             {"click": 'button[data-fid="delete-selected"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES) == ["will be deleted\u00d7"]
+
+def test_the_badge_cross_unstages_a_disable_and_focus_returns_to_the_name(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    probe=['button[data-fid="discard:toggle:%s"]' % key])
+    cross = page["probes"]['button[data-fid="discard:toggle:%s"]' % key]
+    assert [c["attrs"]["aria-label"] for c in cross] == ["Discard staged change: will be disabled (errors_only)"]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=steps + [{"click": 'button[data-fid="discard:toggle:%s"]' % key}], probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][BADGES] == []
+    assert page["active"]["attrs"]["data-fid"] == "open:" + key
+    assert 'Discarded the staged change "will be disabled" for "errors_only".' in page["root_text"]
+
+
+def test_the_panel_button_stages_and_unstages_and_the_label_follows_the_state(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True}})
+    macro, report = key_of(model, "errors_only"), key_of(model, "Errors per hour")
+
+    def buttons(page):
+        return {b["text"]: b["disabled"] for b in page["buttons"]}
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[open_panel(macro)], details=PANEL_DETAILS)
+    assert buttons(page)["Disable object"] is False and "Enable object" not in buttons(page)
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[open_panel(report)], details=PANEL_DETAILS)
+    assert buttons(page)["Enable object"] is False and "Disable object" not in buttons(page)
+    staged = [open_panel(macro), {"click": 'button[data-fid="panel-toggle"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=staged, probe=[BADGES, ".ea-panel-state"],
+                    details=PANEL_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert "Keep enabled" in buttons(page) and "Disable object" not in buttons(page)
+    assert names(page, ".ea-panel-state") == ["Staged: will be disabled. Apply to make the change."]
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=staged + [{"click": 'button[data-fid="panel-untoggle"]'}], probe=[BADGES],
+                    details=PANEL_DETAILS)
+    assert page["probes"][BADGES] == [] and "Disable object" in buttons(page)
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"toggleable": False, "toggle_reason": "type"}, "Splunk cannot disable or enable objects of this type"),
+    ({"toggleable": False, "toggle_reason": "not_offered"}, "Splunk does not offer to disable or enable this object. "
+     "Some objects that ship in an app's default folder, such as dashboards, are like this."),
+    ({"toggleable": False, "toggle_reason": "no_write"}, "Your account cannot change this object."),
+])
+def test_the_panel_button_is_disabled_with_its_reason_in_view(node, tmp_path, change, reason):
+    model = toggle_model(errors_only=change)
+    key = key_of(model, "errors_only")
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=[open_panel(key)], probe=[".ea-toggle-reason"], details=PANEL_DETAILS)
+    assert {b["text"]: b["disabled"] for b in page["buttons"]}["Disable object"] is True
+    assert reason in names(page, ".ea-toggle-reason")[0]
+
+
+def test_the_panel_button_waits_while_a_deletion_is_staged(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    steps = [open_panel(key), {"click": 'button[data-fid="panel-delete"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[".ea-toggle-reason"],
+                    details=PANEL_DETAILS)
+    assert {b["text"]: b["disabled"] for b in page["buttons"]}["Disable object"] is True
+    assert names(page, ".ea-toggle-reason") == ["This object is staged for deletion."]
+
+
+def test_staging_a_copy_replaces_a_staged_disable_and_the_reverse(node, tmp_path):
+    model = toggle_model()
+    copy = [{"fill": "select.ea-move-target", "value": "launcher", "change": True}, {"click": 'button[data-fid="copy-selected"]'}]
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}] + copy
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert "This replaced 1 staged disable or enable: a copy cannot be disabled or enabled in the same Apply." \
+        in page["root_text"]
+    assert not [t for t in names(page, BADGES) if "disabled" in t]
+    reverse = [tick(node, tmp_path, "errors_only")] + copy + [{"click": DISABLE}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=reverse, probe=[BADGES])
+    assert "This replaced 1 staged copy: a copy cannot be disabled or enabled in the same Apply." in page["root_text"]
+    assert names(page, BADGES) == ["will be disabled\u00d7"]
+
+
+def test_a_disable_can_be_staged_with_a_move(node, tmp_path):
+    model = toggle_model()
+    steps = [tick(node, tmp_path, "errors_only"), {"fill": "select.ea-move-target", "value": "myapp", "change": True},
+             {"click": 'button[data-fid="move-selected"]'}, {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    post_answer={"apps": [], "app_acls": [], "results": [], "applied": 0, "failed": 0})
+    assert page["confirms"] == ["Apply changes to 1 object: move 1 object, disable 1 object?"]
+    change = json.loads([r for r in page["requests"] if r["method"] == "POST"][0]["data"])["changes"][0]
+    assert change["move_to"] == "myapp" and change["disabled"] is True
+
+
+def test_a_staged_disable_the_filter_hides_is_counted_as_hidden(node, tmp_path):
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"fill": ".ea-filter", "value": "zzz"}]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps)
+    assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_the_table_counts_a_hidden_staged_disable_and_a_hidden_deletion_in_the_singular(node, tmp_path):
+    # The table sums the hidden counts itself: a count it did not know made the total NaN and the
+    # line read "1 staged deletion are hidden".
+    hide = {"fill": ".ea-filter", "value": "zzz"}
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(),
+                    steps=[tick(node, tmp_path, "errors_only"), {"click": DISABLE}, hide, TO_TABLE])
+    assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(),
+                    steps=[tick(node, tmp_path, "errors_only"), {"click": 'button[data-fid="delete-selected"]'},
+                           hide, TO_TABLE])
+    assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_the_table_shows_the_badge_and_does_not_strike_the_row_through(node, tmp_path):
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps,
+                    probe=[TABLE_ROWS, "tr.ea-deleted"])
+    assert any("will be disabled" in r["text"] for r in page["probes"][TABLE_ROWS])
+    assert page["probes"]["tr.ea-deleted"] == []
+
+
+def test_a_skipped_result_is_told_not_counted_and_leaves_nothing_staged(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    answer = {"apps": [], "app_acls": [], "applied": 0, "failed": 0, "restart_required": False, "results": [
+        {"key": key, "status": "skipped", "message": 'Search macro "errors_only" was already disabled; nothing was changed.'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES, ".ea-apply"],
+                    post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert "Nothing needed to change:" in page["root_text"]
+    assert 'Search macro "errors_only" was already disabled; nothing was changed.' in page["root_text"]
+    assert "Applied changes to 0 objects" not in page["root_text"]
+    assert page["probes"][BADGES] == []
+
+
+def test_a_disable_refused_after_a_move_stays_staged_at_the_new_key_without_the_move(node, tmp_path):
+    model = toggle_model()
+    key = key_of(model, "errors_only")
+    moved = apps_core.object_key("macro", "nobody", "myapp", "errors_only")
+    after = toggle_model()
+    for o in after["objects"]:
+        if o["name"] == "errors_only":
+            o.update(app="myapp", key=moved)
+    answer = {"apps": [], "app_acls": [], "applied": 0, "failed": 1, "restart_required": False, "results": [
+        {"key": key, "status": "error", "moved_to": "myapp", "now_key": moved, "acl_applied": True,
+         "message": 'Moved to "myapp" and its permissions were changed, but it was not disabled: refused.'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"fill": "select.ea-move-target", "value": "myapp", "change": True},
+             {"click": 'button[data-fid="move-selected"]'}, {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, later_models=[after],
+                    probe=[BADGES], post_answer=answer)
+    assert page["errors"] == [], failures(page)
+    assert names(page, BADGES) == ["will be disabled\u00d7"], page["root_text"]
+    assert "but it was not disabled: refused." in page["root_text"]
+    again = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"click": APPLY}],
+                     later_models=[after], post_answer=answer)
+    posts = [json.loads(r["data"])["changes"] for r in again["requests"] if r["method"] == "POST"]
+    assert len(posts) == 2
+    assert posts[1] == [{"type": "macro", "ns": "nobody", "app": "myapp", "name": "errors_only", "disabled": True}]
+
+
+def test_the_legend_help_explains_disable_and_enable(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", steps=[{"toggle": ".ea-legend details"}])
+    assert "Disabling an object stops it (a report stops running, a macro stops expanding) without deleting it, " \
+        "and can be undone with Enable." in page["root_text"]
+
+
+# ---------------------------------------- a staged clone's inherited cells (item 195)
+
+CLONE_SHADED = 'tr[data-row="admin_copy"] td.ea-effective'
+SAVED_SHADED = 'tr[data-row="admin"] td.ea-effective'
+INHERITANCE_TAB = {"click": ".ea-tab", "nth": 2}   # admin gets `user` through power (asserted below)
+
+
+def test_a_staged_clone_row_is_shaded_like_its_sources(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    saved = page["probes"][SAVED_SHADED]
+    assert len(saved) == 1, "premise: admin has one inherited import (user, through power)"
+    clone = page["probes"][CLONE_SHADED]
+    assert [p["attrs"]["title"] for p in clone] == [p["attrs"]["title"] for p in saved]
+    assert clone[0]["attrs"]["title"], "the hover reason is the source's"
+
+
+def test_a_staged_clone_is_shaded_on_a_tab_other_than_inheritance(node, tmp_path):
+    class Gateway(RolesGateway):
+        def list_roles(self):
+            roles = RolesGateway.list_roles(self)
+            roles[0]["content"]["imported_capabilities"] = ["schedule_search"]   # what admin gets through power
+            return roles
+
+    model = _ok(core.handle_request("GET", None, Gateway()))
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, {"click": ".ea-tab", "nth": 1}]
+    page = run_page(node, tmp_path, "role_management", model=model, steps=steps,
+                    probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][SAVED_SHADED]) == 1, "premise: admin has an inherited capability"
+    assert len(page["probes"][CLONE_SHADED]) == 1
+
+
+def test_a_new_role_that_is_not_a_clone_has_no_shaded_cells(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [INHERITANCE_TAB]
+    page = run_page(node, tmp_path, "role_management", steps=steps,
+                    probe=['tr[data-row="splktest_x"] td.ea-effective', 'tr[data-row="splktest_x"]'])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"]['tr[data-row="splktest_x"]']) == 1, "premise: the new role has a row"
+    assert page["probes"]['tr[data-row="splktest_x"] td.ea-effective'] == []
+
+
+def test_a_staged_clone_keeps_the_sources_shading_when_its_imports_change(node, tmp_path):
+    # As for a saved role, the shading is what was saved, not what is staged.
+    untick = {"click": '.ea-cell input[data-role="admin_copy"][data-item="power"]'}
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB, untick]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][CLONE_SHADED]) == len(page["probes"][SAVED_SHADED]) == 1

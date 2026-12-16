@@ -114,6 +114,182 @@ def test_the_shared_script_holds_the_servers_limits(node, tmp_path):
     assert one(node, tmp_path, "MAX_REQUEST_BYTES") == core.MAX_REQUEST_BYTES
 
 
+# ---------------------------------------------------------------- setting length (item 165)
+
+def sent(text, kind):
+    """The value the role page would send for what was typed: a list is split, trimmed and
+    de-duplicated (the page's own parseList, in Python), anything else is trimmed."""
+    if kind != "list":
+        return text.strip()
+    items = []
+    for part in text.split(","):
+        part = part.strip()
+        if part and part not in items:
+            items.append(part)
+    return items
+
+
+def server_refuses(text, kind, field="field"):
+    try:
+        core._clean_setting(sent(text, kind), kind, field, 1)
+    except core.EasyAdminError as err:
+        assert any(words in str(err) for words in (
+            "longer than", "at most", "at least", "0 or more", "whole number", "non-empty")), str(err)
+        return True
+    return False
+
+
+def range_of(field):
+    """The range the page is given for a whole-number field: what the model sends."""
+    minimum, maximum = core.whole_number_range(field)
+    return {"minimum": minimum, "maximum": maximum}
+
+
+def distinct(count):
+    return ",".join("v%d" % n for n in range(count))
+
+
+LIST_PARSE_CASES = [
+    "", " , ,", "a, b, a", " a ,b,,c ", EMOJI + "," + EMOJI + ", x", "a", ",,,", "b,a,b,a,c",
+    distinct(40000),
+]
+
+
+def test_the_shared_script_holds_the_servers_list_limit(node, tmp_path):
+    assert one(node, tmp_path, "MAX_LIST_VALUES") == core.MAX_LIST_VALUES
+
+
+def test_parseList_keeps_first_seen_order_trimmed_without_repeats_or_empties(node, tmp_path):
+    got = call(node, tmp_path, [("parseList", [text]) for text in LIST_PARSE_CASES])
+    assert got == [sent(text, "list") for text in LIST_PARSE_CASES]
+
+
+def test_parseList_treats_a_key_called_constructor_as_a_value(node, tmp_path):
+    assert one(node, tmp_path, "parseList", "constructor, __proto__, constructor") == \
+        ["constructor", "__proto__"]
+
+
+def test_parseList_gives_what_the_server_accepts_unchanged(node, tmp_path):
+    text = " a ,b,,c , a"
+    (got,) = call(node, tmp_path, [("parseList", [text])])
+    assert core._clean_setting(got, "list", "field", 1) == got == ["a", "b", "c"]
+
+
+SETTING_CASES = [
+    ("text", "a" * (core.MAX_VALUE_LENGTH - 1)),
+    ("text", "a" * core.MAX_VALUE_LENGTH),
+    ("text", "a" * (core.MAX_VALUE_LENGTH + 1)),
+    ("text", EMOJI * core.MAX_VALUE_LENGTH),
+    ("text", EMOJI * (core.MAX_VALUE_LENGTH + 1)),
+    ("text", "  " + "a" * core.MAX_VALUE_LENGTH + "  "),
+    ("text", ""),
+    ("int", "1" * 5000),
+    ("list", distinct(core.MAX_LIST_VALUES)),
+    ("list", distinct(core.MAX_LIST_VALUES + 1)),
+    ("list", distinct(core.MAX_LIST_VALUES) + ",v0"),
+    ("list", distinct(core.MAX_LIST_VALUES) + ",v0,v1,v2"),
+    ("list", ",".join(["", "a"] * 1000)),
+    ("list", ",".join(["", "a"] * 3000)),
+    ("list", "a" * core.MAX_VALUE_LENGTH),
+    ("list", "ok, " + "a" * (core.MAX_VALUE_LENGTH + 1)),
+    ("list", EMOJI * core.MAX_VALUE_LENGTH),
+    ("list", EMOJI * (core.MAX_VALUE_LENGTH + 1)),
+    # The edge of the fast path: at most 1,999 characters cannot hold 1,001 values.
+    ("list", ",".join(["a"] * 1000)),
+    ("list", ",".join(["a"] * 1001)),
+    ("list", "a," * 999 + "a"),
+    ("list", "a," * 1000 + "a"),
+    ("list", ""),
+]
+
+
+@pytest.mark.parametrize("kind", ["text", "list"])
+def test_settingProblem_is_set_exactly_when_the_server_refuses_what_would_be_sent(node, tmp_path, kind):
+    cases = [text for k, text in SETTING_CASES if k == kind]
+    got = call(node, tmp_path, [("settingProblem", [text, kind]) for text in cases])
+    assert [bool(problem) for problem in got] == [server_refuses(text, kind) for text in cases]
+
+
+INT_CASES = [
+    "", " ", "-", "-0", "-1", "0", "007", " 5 ", "+5", "1.5", "1e3", "abc", "10 20", "- 1",
+    "9007199254740991", "9007199254740992", "-9007199254740991", "-9007199254740992",
+    "9" * 400, "0" * 4000 + "7", "1" * core.MAX_VALUE_LENGTH, "1" * (core.MAX_VALUE_LENGTH + 1),
+    "\u0663",   # an Arabic-Indic digit: Python's int() would read it, the server's regex does not
+]
+
+
+@pytest.mark.parametrize("field", ["srchJobsQuota", "srchTimeWin"])
+def test_settingProblem_for_a_whole_number_is_set_exactly_when_the_server_refuses(
+        node, tmp_path, field):
+    # The range is the one the endpoint's model sends for the field, not a copy.
+    call_args = [[text, "int", range_of(field)] for text in INT_CASES]
+    got = call(node, tmp_path, [("settingProblem", args) for args in call_args])
+    assert [bool(problem) for problem in got] == \
+        [server_refuses(text, "int", field) for text in INT_CASES]
+
+
+def test_settingProblem_says_which_whole_number_rule_is_broken(node, tmp_path):
+    limit = range_of("srchJobsQuota")
+    time = range_of("srchTimeWin")
+
+    def say(text, rng):
+        return one(node, tmp_path, "settingProblem", text, "int", rng)
+
+    assert say("-1", limit) == "Cannot be negative. Enter 0 or more."
+    assert say("-0", limit) == "Cannot be negative. Enter 0 or more."
+    for text in ("abc", "1.5", "1e3", "+5", "10 20", ""):
+        assert say(text, limit) == "Not a whole number. Enter digits only, such as 10."
+        assert say(text, time) == ("Not a whole number. Enter digits, with a minus sign if "
+                                   "negative, such as 3600 or -1.")
+    assert say("9007199254740992", limit) == \
+        "Too large to save. Easy Admin saves at most 9,007,199,254,740,991."
+    assert say("-9007199254740992", time) == \
+        "Too small to save. Easy Admin saves at least -9,007,199,254,740,991."
+    assert say("9007199254740991", limit) == ""
+    assert say("-1", time) == "" and say(" -3600 ", time) == "" and say("007", limit) == ""
+    # Length is checked first, as the server does.
+    assert say("1" * 5000, limit) == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+
+
+def test_settingProblem_for_a_whole_number_without_a_range_checks_the_format_only(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", "-1", "int") == ""
+    assert one(node, tmp_path, "settingProblem", "9" * 400, "int") == ""
+    assert one(node, tmp_path, "settingProblem", "abc", "int").startswith("Not a whole number")
+
+
+def test_settingProblem_says_how_long_the_value_is_and_what_the_limit_is(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", "a" * 5000, "text") == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+    # Characters, not UTF-16 units: 4,097 emoji are 8,194 units.
+    assert one(node, tmp_path, "settingProblem", EMOJI * 4097, "text") == \
+        "Too long to save: 4,097 characters. Easy Admin saves at most 4,096."
+    assert one(node, tmp_path, "settingProblem", "1" * 5000, "int", range_of("srchJobsQuota")) == \
+        "Too long to save: 5,000 characters. Easy Admin saves at most 4,096."
+
+
+def test_settingProblem_names_the_count_of_a_long_list_and_the_longest_value_of_a_wide_one(node, tmp_path):
+    assert one(node, tmp_path, "settingProblem", distinct(1001), "list") == \
+        "Too many values to save: 1,001. Easy Admin saves at most 1,000."
+    assert one(node, tmp_path, "settingProblem", "ok, " + "a" * 5000, "list") == \
+        "Too long to save: one value is 5,000 characters. Easy Admin saves at most 4,096 per value."
+    # The longest of several is named.
+    assert one(node, tmp_path, "settingProblem",
+               "a" * 4100 + "," + "b" * 6000 + "," + "c" * 4200, "list") == \
+        "Too long to save: one value is 6,000 characters. Easy Admin saves at most 4,096 per value."
+    # Both rules fail: the count wins, as the server checks it first.
+    both = distinct(1001) + "," + "z" * 5000
+    assert one(node, tmp_path, "settingProblem", both, "list") == \
+        "Too many values to save: 1,002. Easy Admin saves at most 1,000."
+
+
+def test_settingProblem_is_fast_on_a_huge_paste(node, tmp_path):
+    import time
+    start = time.time()
+    assert one(node, tmp_path, "settingProblem", distinct(200000), "list").startswith("Too many")
+    assert time.time() - start < 5
+
+
 # ---------------------------------------------------------------- sizes
 
 SIZES = sorted(set([
@@ -242,3 +418,231 @@ def test_csvText_is_a_byte_order_mark_then_crlf_rows_python_reads_back(node, tmp
     assert text.endswith("\r\n")
     back = list(csv.reader(io.StringIO(text[1:], newline="")))
     assert back == [[formula_guarded(cell) for cell in row] for row in rows]
+
+
+# ---------------------------------------------------------------- effective access (item 184)
+
+import time  # noqa: E402
+
+import easyadmin_users_core as users_core  # noqa: E402
+from easyadmin_access_cases import CASES, roles_by_name  # noqa: E402
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_effectiveAccess_gives_what_the_python_merge_gives(node, tmp_path, case):
+    names, contents, own_default = CASES[case]
+    lookup = roles_by_name(contents)
+    expected = json.loads(json.dumps(users_core.effective_access(names, lookup, own_default)))
+    assert one(node, tmp_path, "effectiveAccess", names, lookup, own_default) == expected
+
+
+GLOB_PATTERNS = ["*", "_*", "main", "ma*", "*n", "m*n", "*a*i*", "**", "a**b", "*_audit", "_a*t", "",
+                 "ma*in", "*main*", "_", "_*_", "x*y*z", "*x"]
+GLOB_NAMES = ["main", "_audit", "_internal", "", "mmain", "ain", "xyz", "xaybz", "_", "__", "a b",
+              "audit_", "mainn", "Main"]
+
+
+def test_globMatch_equals_pattern_matches(node, tmp_path):
+    pairs = [(p, n) for p in GLOB_PATTERNS for n in GLOB_NAMES]
+    got = call(node, tmp_path, [("globMatch", [p, n]) for p, n in pairs])
+    assert got == [core.pattern_matches(p, n) for p, n in pairs]
+    assert any(got) and not all(got)
+
+
+def test_globMatch_of_a_hostile_pattern_returns_at_once(node, tmp_path):
+    began = time.time()
+    got = call(node, tmp_path, [("globMatch", ["*a" * 2000, "a" * 3999 + "b"]),
+                                ("globMatch", ["_" + "*a" * 2000, "_" + "a" * 4000])])
+    assert got == [False, True]
+    assert time.time() - began < 5   # includes starting node; a backtracking RegExp takes minutes
+
+
+def test_effectiveAccess_of_many_roles_is_quick(node, tmp_path):
+    contents = dict(("role%03d" % i, {"capabilities": ["cap%d" % n for n in range(200)],
+                                      "srchJobsQuota": i, "imported_roles": ["role%03d" % (i + 1)]})
+                    for i in range(500))
+    lookup = roles_by_name(contents)
+    names = ["role%03d" % i for i in range(0, 500, 10)]
+    got = one(node, tmp_path, "effectiveAccess", names, lookup, "")
+    assert len(got["roles"]) == 500 and len(got["capabilities"]) == 200
+
+
+# ---------------------------------------------------------------- the review before saving (item 175)
+
+def test_reviewGroups_orders_owners_without_case_then_tab_attribute_and_item(node, tmp_path):
+    lines = [
+        {"owner": "power", "tabIndex": 1, "fieldIndex": 0, "item": "b"},
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 1, "item": "z"},
+        {"owner": "power", "tabIndex": 0, "fieldIndex": 1, "item": "a"},
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 0, "item": "y"},
+        {"owner": "power", "tabIndex": -1, "fieldIndex": -1},          # a new role comes first in its group
+        {"owner": "Admin", "tabIndex": 0, "fieldIndex": 0, "item": "x"},
+        {"owner": "alpha", "tabIndex": 0, "fieldIndex": 0, "item": "q"},
+    ]
+    groups = one(node, tmp_path, "reviewGroups", lines)
+    assert [g["owner"] for g in groups] == ["Admin", "alpha", "power"]
+    assert [[line.get("item") for line in g["lines"]] for g in groups] == [
+        ["x", "y", "z"], ["q"], [None, "a", "b"]]
+
+
+def test_reviewGroups_keeps_the_order_of_equal_lines_and_handles_none(node, tmp_path):
+    same = [{"owner": "a", "tabIndex": 0, "fieldIndex": 0, "item": "i", "n": n} for n in range(5)]
+    assert [line["n"] for line in one(node, tmp_path, "reviewGroups", same)[0]["lines"]] == [0, 1, 2, 3, 4]
+    assert one(node, tmp_path, "reviewGroups", []) == []
+
+
+def test_reviewValueText_joins_lists_and_names_an_empty_value(node, tmp_path):
+    got = call(node, tmp_path, [
+        ("reviewValueText", [["a", "b"]]), ("reviewValueText", [[]]), ("reviewValueText", [""]),
+        ("reviewValueText", [None]), ("reviewValueText", [None, "(role default)"]),
+        ("reviewValueText", ["x"]), ("reviewValueText", [0]), ("reviewValueText", [-1])])
+    assert got == ["a, b", "(empty)", "(empty)", "(empty)", "(role default)", "x", "0", "-1"]
+
+
+def test_reviewIsLong_cuts_after_sixty_characters(node, tmp_path):
+    assert one(node, tmp_path, "reviewIsLong", "x" * 60) is False
+    assert one(node, tmp_path, "reviewIsLong", "x" * 61) is True
+    assert one(node, tmp_path, "reviewIsLong", "") is False
+
+
+# ---------------------------------------------------------------- arrow keys in a grid (item 178)
+#
+# A grid is rows of cells of controls: shape[row][cell] = [(kind, enabled), ...]. Row 0 is the header
+# row. The drawing below is a Role management grid with two roles and three columns.
+
+I, B = "input", "button"
+
+
+def ctl(kind=I, enabled=True):
+    return {"kind": kind, "enabled": enabled}
+
+
+def shape(rows):
+    return [[[ctl(*c) if isinstance(c, tuple) else ctl(c) for c in cell] for cell in row] for row in rows]
+
+
+def grid():
+    #            corner   col a        col b          col c
+    return shape([
+        [[], [I], [(B), I], [I]],                          # header: column b is an added column (x, box)
+        [[I, B], [I], [I], [I]],                           # role 1: row box, Clone, three cells
+        [[I, B], [I], [I], [I]],                           # role 2
+    ])
+
+
+def go(node, tmp_path, rows, row, cell, stop, key, ctrl=False):
+    return one(node, tmp_path, "gridTargetIn", rows, {"row": row, "cell": cell, "stop": stop},
+               {"key": key, "ctrl": ctrl})
+
+
+def at(row, cell, stop):
+    return {"row": row, "cell": cell, "stop": stop}
+
+
+def test_gridTarget_is_there_to_call(node, tmp_path):
+    # A new function: this fails (it is not found) until the helper exists.
+    assert go(node, tmp_path, grid(), 1, 1, 0, "ArrowRight") is not None
+
+
+def test_gridTarget_right_and_left_walk_the_row_through_the_header_controls(node, tmp_path):
+    g = grid()
+    # row box -> Clone -> cell a -> cell b -> cell c, and back.
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowRight") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") == at(1, 1, 0)
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowRight") == at(1, 3, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "ArrowLeft") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowLeft") == at(1, 0, 0)
+    # The header row: the x (button) then the box of a column.
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowRight") == at(0, 2, 1)
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowLeft") == at(0, 2, 0)
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowLeft") == at(0, 1, 0)   # the corner has no control
+
+
+def test_gridTarget_stops_at_the_edges_and_does_not_wrap(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 3, 0, "ArrowRight") is None
+    assert go(node, tmp_path, g, 2, 0, 0, "ArrowLeft") is None
+    assert go(node, tmp_path, g, 0, 1, 0, "ArrowLeft") is None          # the corner holds nothing
+    assert go(node, tmp_path, g, 0, 1, 0, "ArrowUp") is None
+    assert go(node, tmp_path, g, 2, 1, 0, "ArrowDown") is None
+
+
+def test_gridTarget_up_and_down_keep_the_column_and_reach_the_header_box(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowDown") == at(2, 2, 0)
+    assert go(node, tmp_path, g, 2, 2, 0, "ArrowUp") == at(1, 2, 0)
+    # From the first body row up to the column's box, not its x.
+    assert go(node, tmp_path, g, 1, 2, 0, "ArrowUp") == at(0, 2, 1)
+    assert go(node, tmp_path, g, 1, 1, 0, "ArrowUp") == at(0, 1, 0)
+    # Down from the x goes to the cell below; down from the header box too.
+    assert go(node, tmp_path, g, 0, 2, 0, "ArrowDown") == at(1, 2, 0)
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowDown") == at(1, 2, 0)
+
+
+def test_gridTarget_a_row_box_goes_to_the_row_box_and_a_button_to_the_button(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowDown") == at(2, 0, 0)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowDown") == at(2, 0, 1)
+    assert go(node, tmp_path, g, 2, 0, 1, "ArrowUp") == at(1, 0, 1)
+    # The header's corner holds nothing: there is nowhere up from the row's own controls.
+    assert go(node, tmp_path, g, 1, 0, 0, "ArrowUp") is None
+    # A row without the button (no edit rights on that row) gives the box instead.
+    odd = grid()
+    odd[2][0] = [ctl(I)]
+    assert go(node, tmp_path, odd, 1, 0, 1, "ArrowDown") == at(2, 0, 0)
+
+
+def test_gridTarget_skips_disabled_controls_in_the_direction_of_travel(node, tmp_path):
+    g = grid()
+    g[1][2] = [ctl(I, False)]
+    g[1][1] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 3, 0, "ArrowLeft") == at(1, 0, 1)
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") == at(1, 3, 0)
+    # Down over a row whose box is disabled lands on the next one that is enabled.
+    g[2][2] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 0, 2, 1, "ArrowDown") is None
+    assert go(node, tmp_path, g, 0, 3, 0, "ArrowDown") == at(1, 3, 0)
+    # Nothing enabled that way: no move.
+    for cell in (1, 2, 3):
+        g[1][cell] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 0, 1, "ArrowRight") is None
+
+
+def test_gridTarget_home_and_end_go_to_the_ends_of_the_row(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 1, 2, 0, "Home") == at(1, 0, 0)
+    assert go(node, tmp_path, g, 1, 2, 0, "End") == at(1, 3, 0)
+    assert go(node, tmp_path, g, 0, 2, 1, "Home") == at(0, 1, 0)
+    assert go(node, tmp_path, g, 0, 2, 0, "End") == at(0, 3, 0)
+    g[1][3] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 1, 1, 0, "End") == at(1, 2, 0)
+
+
+def test_gridTarget_ctrl_home_and_end_go_to_the_first_and_last_box_never_a_header_box(node, tmp_path):
+    g = grid()
+    assert go(node, tmp_path, g, 2, 3, 0, "Home", ctrl=True) == at(1, 1, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "End", ctrl=True) == at(2, 3, 0)
+    # A first and last box that are disabled (a read-only user) are skipped.
+    g[1][1] = [ctl(I, False)]
+    g[2][3] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 2, 2, 0, "Home", ctrl=True) == at(1, 2, 0)
+    assert go(node, tmp_path, g, 1, 1, 0, "End", ctrl=True) == at(2, 2, 0)
+    # A first row that is disabled whole.
+    for cell in (1, 2, 3):
+        g[1][cell] = [ctl(I, False)]
+    assert go(node, tmp_path, g, 2, 2, 0, "Home", ctrl=True) == at(2, 1, 0)
+
+
+def test_gridTarget_a_grid_of_one_box_and_a_grid_with_no_enabled_box(node, tmp_path):
+    one_box = shape([[[], [I]], [[I], [I]]])
+    for key in ("ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"):
+        assert go(node, tmp_path, one_box, 1, 1, 0, key) in (None, at(0, 1, 0), at(1, 0, 0))
+    assert go(node, tmp_path, one_box, 1, 1, 0, "ArrowRight") is None
+    assert go(node, tmp_path, one_box, 1, 1, 0, "ArrowDown") is None
+    none = shape([[[], [(I, False)]], [[(I, False)], [(I, False)]]])
+    assert go(node, tmp_path, none, 1, 1, 0, "Home", ctrl=True) is None
+
+
+def test_gridTarget_ignores_a_key_that_is_not_a_movement(node, tmp_path):
+    for key in ("a", "Tab", "Enter", " ", "PageDown", "Escape"):
+        assert go(node, tmp_path, grid(), 1, 1, 0, key) is None

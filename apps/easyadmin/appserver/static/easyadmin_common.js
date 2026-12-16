@@ -63,7 +63,14 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Value of a query-string parameter in the page URL, or null.
     function urlParam(name) {
         var match = new RegExp('[?&]' + name + '=([^&#]*)').exec(window.location.search);
-        return match ? decodeURIComponent(match[1].replace(/\+/g, ' ')) : null;
+        if (!match) { return null; }
+        try {
+            return decodeURIComponent(match[1].replace(/\+/g, ' '));
+        } catch (error) {
+            // A malformed escape (?role=%E0%A4%A) is a value nobody meant: treat it as absent
+            // rather than let a URIError stop the page from starting.
+            return null;
+        }
     }
 
     // Classic dashboards take their theme from the dashboard itself or the
@@ -352,6 +359,90 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     }
 
+    // The most values a list setting may hold; mirrors easyadmin_core.MAX_LIST_VALUES, which
+    // counts the list as sent (a unit test keeps the two equal).
+    var MAX_LIST_VALUES = 1000;
+
+    // A comma-separated list as the page sends it: trimmed, empty entries dropped, repeats
+    // dropped, first-seen order kept. De-duplicated with a map, not a search of the list so
+    // far: that was quadratic (40,000 values took 1.5 s, against 17 ms) and this runs on every
+    // keystroke of a paste.
+    function parseList(text) {
+        var seen = newMap();
+        var items = [];
+        var parts = String(text).split(',');
+        var i;
+        for (i = 0; i < parts.length; i += 1) {
+            var part = parts[i].trim();
+            if (part && !seen[part]) {
+                seen[part] = true;
+                items.push(part);
+            }
+        }
+        return items;
+    }
+
+    // Why a whole number would be refused, as a sentence, or ''. ``value`` is the trimmed text,
+    // already known to fit the length limit; ``range`` is the field's {minimum, maximum}, as the
+    // endpoint's model sends them. The sign is read from the text: Number('-0') < 0 is false, yet
+    // splunkd refuses '-0' for a field that may not be negative.
+    function wholeNumberProblem(value, range) {
+        var signed = !!range && range.minimum < 0;
+        if (range && range.minimum >= 0 && value.charAt(0) === '-') {
+            return 'Cannot be negative. Enter 0 or more.';
+        }
+        if (!/^-?[0-9]+$/.test(value)) {
+            return signed ?
+                'Not a whole number. Enter digits, with a minus sign if negative, such as 3600 or -1.' :
+                'Not a whole number. Enter digits only, such as 10.';
+        }
+        if (!range) { return ''; }
+        // Number() rounds, but rounding is monotonic and the limits are exact in a double
+        // (2^53 - 1), so a rounded value is over the maximum exactly when the integer is.
+        var number = Number(value);
+        if (number > range.maximum) {
+            return 'Too large to save. Easy Admin saves at most ' + grouped(range.maximum) + '.';
+        }
+        if (number < range.minimum) {
+            return 'Too small to save. Easy Admin saves at least ' + grouped(range.minimum) + '.';
+        }
+        return '';
+    }
+
+    // Why the server would refuse what the person typed into a setting field, as a sentence, or
+    // '' when it would not. ``kind`` is 'list', 'int' or anything else (text); ``range`` is the
+    // {minimum, maximum} of a whole-number field (without it only the format is checked). The
+    // server is the authority; this only says so before the save. A list is judged as the page
+    // sends it (see parseList): the count first, as the server checks it first, then each value.
+    function settingProblem(text, kind, range) {
+        var limit = grouped(MAX_VALUE_LENGTH);
+        var value;
+        if (kind !== 'list') {
+            value = String(text).trim();
+            if (tooLong(value)) {
+                return 'Too long to save: ' + grouped(valueLength(value)) +
+                    ' characters. Easy Admin saves at most ' + limit + '.';
+            }
+            return kind === 'int' ? wholeNumberProblem(value, range) : '';
+        }
+        // Under 2 * MAX_LIST_VALUES characters there cannot be more than MAX_LIST_VALUES values
+        // (each needs a comma), and no value can be over the limit: the common case costs nothing.
+        if (String(text).length <= 2 * MAX_LIST_VALUES - 1) { return ''; }
+        var values = parseList(text);
+        if (values.length > MAX_LIST_VALUES) {
+            return 'Too many values to save: ' + grouped(values.length) +
+                '. Easy Admin saves at most ' + grouped(MAX_LIST_VALUES) + '.';
+        }
+        var longest = 0;
+        var i;
+        for (i = 0; i < values.length; i += 1) {
+            if (tooLong(values[i])) { longest = Math.max(longest, valueLength(values[i])); }
+        }
+        if (!longest) { return ''; }
+        return 'Too long to save: one value is ' + grouped(longest) +
+            ' characters. Easy Admin saves at most ' + limit + ' per value.';
+    }
+
     // ---------------------------------------------------------------- export
 
     // Spreadsheet programs run a cell that starts with one of these as a
@@ -375,6 +466,1013 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return '\uFEFF' + $.map(rows, function (row) {
             return $.map(row, csvCell).join(',') + '\r\n';
         }).join('');
+    }
+
+    // ------------------------------------------------------ effective access
+    //
+    // What a user ends up with across all their roles, for the panel on User management. The
+    // twin of easyadmin_users_core.effective_access: same keys, same order, same values (a shared
+    // test runs both over the same cases). The rules are the ones observed on Splunk 10.6.1,
+    // listed above that function; the merge runs here because staged role ticks exist only in the
+    // browser, and it costs only the one user's roles, so it can run on every tick.
+
+    var COMBINED_LIMITS = ['srchJobsQuota', 'rtSrchJobsQuota', 'srchTimeWin', 'srchTimeEarliest'];
+    var PER_ROLE_LIMITS = ['srchDiskQuota', 'cumulativeSrchJobsQuota', 'cumulativeRTSrchJobsQuota'];
+    var SYSTEM_DEFAULT_APP = 'launcher';
+
+    function hasOwn(map, name) {
+        return Object.prototype.hasOwnProperty.call(map, name);
+    }
+
+    // Code-unit order, as Python's sorted() on the ASCII names splunkd stores.
+    function byText(a, b) {
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+
+    function sortedUnique(names) {
+        var seen = newMap();
+        var out = [];
+        var i;
+        for (i = 0; i < names.length; i += 1) {
+            if (names[i] !== '' && !seen[names[i]]) {
+                seen[names[i]] = true;
+                out.push(names[i]);
+            }
+        }
+        return out.sort(byText);
+    }
+
+    // Does an index entry cover a name? '*' is the only wildcard, and an entry that does not start
+    // with an underscore never matches an internal index (easyadmin_core.pattern_matches). A
+    // linear walk with one backtrack point, not a RegExp: a role's entry is admin-typed text and a
+    // pattern of many '*' must not make the page hang.
+    function globMatch(pattern, name) {
+        if (pattern.indexOf('*') < 0) { return pattern === name; }
+        if (name.charAt(0) === '_' && pattern.charAt(0) !== '_') { return false; }
+        var p = 0;
+        var n = 0;
+        var star = -1;
+        var resume = 0;
+        while (n < name.length) {
+            if (p < pattern.length && pattern.charAt(p) === '*') {
+                star = p;
+                resume = n;
+                p += 1;
+            } else if (p < pattern.length && pattern.charAt(p) === name.charAt(n)) {
+                p += 1;
+                n += 1;
+            } else if (star >= 0) {
+                resume += 1;
+                n = resume;
+                p = star + 1;
+            } else {
+                return false;
+            }
+        }
+        while (p < pattern.length && pattern.charAt(p) === '*') { p += 1; }
+        return p === pattern.length;
+    }
+
+    function globCovers(pattern, name) {
+        return pattern === name || (name.indexOf('*') < 0 && globMatch(pattern, name));
+    }
+
+    function listOf(value) {
+        var out = [];
+        var i;
+        if (typeof value === 'string') { return value === '' ? [] : [value]; }
+        if (!value || typeof value.length !== 'number') { return out; }
+        for (i = 0; i < value.length; i += 1) {
+            if (value[i] !== null && value[i] !== undefined && String(value[i]) !== '') {
+                out.push(String(value[i]));
+            }
+        }
+        return out;
+    }
+
+    function textOf(value) {
+        return value === null || value === undefined ? '' : String(value);
+    }
+
+    // The held roles, the roles reached through their imports (each with the held role it comes
+    // through) and the names the model does not hold. A cycle cannot loop.
+    function reachedRoles(roleNames, rolesByName) {
+        var held = sortedUnique(roleNames);
+        var direct = [];
+        var unknown = [];
+        var seen = newMap();
+        var imported = newMap();
+        var importedNames = [];
+        var i;
+        for (i = 0; i < held.length; i += 1) {
+            seen[held[i]] = true;
+            (hasOwn(rolesByName, held[i]) ? direct : unknown).push(held[i]);
+        }
+        for (i = 0; i < direct.length; i += 1) {
+            var stack = listOf(rolesByName[direct[i]].imported_roles);
+            while (stack.length) {
+                var current = stack.pop();
+                if (seen[current]) { continue; }
+                seen[current] = true;
+                if (!hasOwn(rolesByName, current)) {
+                    unknown.push(current);
+                    continue;
+                }
+                imported[current] = direct[i];
+                importedNames.push(current);
+                stack = stack.concat(listOf(rolesByName[current].imported_roles));
+            }
+        }
+        return {direct: direct, imported: imported, importedNames: importedNames.sort(byText),
+                unknown: unknown.sort(byText)};
+    }
+
+    function combineLimit(reached, field) {
+        var best = null;
+        var zero = null;
+        var i;
+        for (i = 0; i < reached.length; i += 1) {
+            var value = reached[i].access[field];
+            if (typeof value !== 'number' || value < 0) { continue; }
+            if (value === 0) {
+                if (!zero) { zero = reached[i]; }
+            } else if (!best || value > best.access[field]) {
+                best = reached[i];   // strictly greater: a tie goes to the role first by name
+            }
+        }
+        var winner = zero || best;
+        if (!winner) { return {value: null, source: null, no_limit: false}; }
+        return {value: zero ? 0 : winner.access[field],
+                source: {role: winner.role, via: winner.via}, no_limit: !!zero};
+    }
+
+    function effectiveAccess(roleNames, rolesByName, userDefaultApp) {
+        var found = reachedRoles(listOf(roleNames), rolesByName);
+        var roles = [];
+        var reached = [];
+        var i;
+        for (i = 0; i < found.direct.length; i += 1) {
+            roles.push({name: found.direct[i], via: null});
+        }
+        for (i = 0; i < found.importedNames.length; i += 1) {
+            roles.push({name: found.importedNames[i], via: found.imported[found.importedNames[i]]});
+        }
+        for (i = 0; i < roles.length; i += 1) {
+            reached.push({role: roles[i].name, via: roles[i].via,
+                          access: rolesByName[roles[i].name].access || {}});
+        }
+        reached.sort(function (a, b) { return byText(a.role, b.role); });
+
+        function collect(field) {
+            var sources = newMap();
+            var names = [];
+            var r;
+            var j;
+            for (r = 0; r < reached.length; r += 1) {
+                var list = listOf(reached[r].access[field]);
+                for (j = 0; j < list.length; j += 1) {
+                    if (!sources[list[j]]) {
+                        sources[list[j]] = [];
+                        names.push(list[j]);
+                    }
+                    sources[list[j]].push({role: reached[r].role, via: reached[r].via});
+                }
+            }
+            return $.map(names.sort(byText), function (name) {
+                return {name: name, sources: sources[name]};
+            });
+        }
+
+        var allowed = collect('srchIndexesAllowed');
+        var dflt = collect('srchIndexesDefault');
+        var disallowed = collect('srchIndexesDisallowed');
+        var blocked = [];
+        var entries = sortedUnique($.map(allowed.concat(dflt), function (e) { return e.name; }));
+        for (i = 0; i < entries.length; i += 1) {
+            var by = [];
+            var d;
+            for (d = 0; d < disallowed.length; d += 1) {
+                if (globCovers(disallowed[d].name, entries[i])) {
+                    var s;
+                    for (s = 0; s < disallowed[d].sources.length; s += 1) {
+                        by.push(disallowed[d].sources[s].role);
+                    }
+                }
+            }
+            if (by.length) { blocked.push({name: entries[i], by: sortedUnique(by)}); }
+        }
+
+        var filters = [];
+        for (i = 0; i < reached.length; i += 1) {
+            var filter = textOf(reached[i].access.srchFilter);
+            if (filter.trim() !== '') {
+                filters.push({filter: filter, source: {role: reached[i].role, via: reached[i].via}});
+            }
+        }
+
+        var defaultApp = {value: SYSTEM_DEFAULT_APP, source: null, kind: 'system'};
+        if (textOf(userDefaultApp) !== '') {
+            defaultApp = {value: textOf(userDefaultApp), source: null, kind: 'user'};
+        } else {
+            for (i = 0; i < found.direct.length; i += 1) {
+                var app = textOf((rolesByName[found.direct[i]].access || {}).defaultApp);
+                if (app !== '') {
+                    defaultApp = {value: app, source: found.direct[i], kind: 'role'};
+                    break;
+                }
+            }
+        }
+
+        var limits = {};
+        var perRole = {};
+        for (i = 0; i < COMBINED_LIMITS.length; i += 1) {
+            limits[COMBINED_LIMITS[i]] = combineLimit(reached, COMBINED_LIMITS[i]);
+        }
+        for (i = 0; i < PER_ROLE_LIMITS.length; i += 1) {
+            var field = PER_ROLE_LIMITS[i];
+            perRole[field] = [];
+            var k;
+            for (k = 0; k < reached.length; k += 1) {
+                var value = reached[k].access[field];
+                if (typeof value === 'number') {
+                    perRole[field].push({role: reached[k].role, via: reached[k].via, value: value});
+                }
+            }
+        }
+
+        return {
+            roles: roles,
+            unknown_roles: found.unknown,
+            indexes_allowed: allowed,
+            indexes_default: dflt,
+            indexes_disallowed: disallowed,
+            blocked: blocked,
+            capabilities: collect('capabilities'),
+            filters: filters,
+            limits: limits,
+            per_role: perRole,
+            default_app: defaultApp
+        };
+    }
+
+    // ------------------------------------------------------ review before saving
+    //
+    // Save on the two management pages opens this panel instead of a browser confirm box: every
+    // staged change as a line, grouped by role or user, each with its own x. The pages work out the
+    // lines from their staged state (what a line means differs per page); the drawing, the order and
+    // the keyboard handling live here once. Everything drawn goes in with textContent and
+    // setAttribute: names and values come from the server and from what an admin typed.
+
+    // A value longer than this is cut with an ellipsis; the full text shows on hover and on focus.
+    var REVIEW_CUT = 60;
+    var REVIEW_ARROW = ' → ';
+    var REVIEW_ELLIPSIS = '…';
+
+    function reviewIsLong(text) {
+        return String(text).length > REVIEW_CUT;
+    }
+
+    // A staged value as one line of text: a list joined with ", ", nothing as ``emptyText``.
+    function reviewValueText(value, emptyText) {
+        var text;
+        if (value === null || value === undefined) {
+            text = '';
+        } else if (typeof value === 'object' && typeof value.length === 'number') {
+            text = Array.prototype.join.call(value, ', ');
+        } else {
+            text = String(value);
+        }
+        return text === '' ? (emptyText === undefined ? '(empty)' : emptyText) : text;
+    }
+
+    // [{owner, ...}] -> [{owner, lines}]: owners by name regardless of case, each one's lines by tab,
+    // then attribute, then item. A stable order, so the list does not jump about as lines are discarded.
+    function reviewGroups(lines) {
+        var order = [];
+        var i;
+        for (i = 0; i < lines.length; i += 1) { order.push({ line: lines[i], at: i }); }
+        var low = function (text) { return String(text).toLowerCase(); };
+        order.sort(function (a, b) {
+            var x = a.line;
+            var y = b.line;
+            return byText(low(x.owner), low(y.owner)) || byText(x.owner, y.owner) ||
+                (x.tabIndex - y.tabIndex) || (x.fieldIndex - y.fieldIndex) ||
+                byText(String(x.item || ''), String(y.item || '')) || (a.at - b.at);
+        });
+        var groups = [];
+        for (i = 0; i < order.length; i += 1) {
+            var last = groups[groups.length - 1];
+            if (!last || last.owner !== order[i].line.owner) {
+                last = { owner: order[i].line.owner, lines: [] };
+                groups.push(last);
+            }
+            last.lines.push(order[i].line);
+        }
+        return groups;
+    }
+
+    function reviewNode(tag, className, text) {
+        var node = document.createElement(tag);
+        if (className) { node.className = className; }
+        if (text !== undefined && text !== null) { node.textContent = text; }
+        return node;
+    }
+
+    // A value in a line: cut when long, and then a stop in the tab order carrying the whole text.
+    function reviewValueNode(text) {
+        var node = reviewNode('span', 'ea-review-value');
+        if (reviewIsLong(text)) {
+            node.className += ' ea-review-cut';
+            node.setAttribute('tabindex', '0');
+            node.setAttribute('title', text);
+            node.textContent = text.slice(0, REVIEW_CUT) + REVIEW_ELLIPSIS;
+        } else {
+            node.textContent = text;
+        }
+        return node;
+    }
+
+    // The words of a line, for the x's label.
+    function reviewLineText(line) {
+        var parts = [];
+        if (line.where) { parts.push(line.where); }
+        if (line.item) { parts.push(line.item); }
+        var what = line.change || (line.to !== undefined ? line.from + REVIEW_ARROW + line.to : '');
+        return line.owner + ': ' + parts.concat(what ? [what] : []).join(', ');
+    }
+
+    function reviewLineNode(line, onDiscard) {
+        var li = reviewNode('li', 'ea-review-line');
+        li.setAttribute('data-owner', line.owner);
+        li.setAttribute('data-kind', line.kind);
+        if (line.tab) { li.setAttribute('data-tab', line.tab); }
+        if (line.field) { li.setAttribute('data-field', line.field); }
+        if (line.item) { li.setAttribute('data-item', line.item); }
+        var text = reviewNode('span', 'ea-review-text');
+        if (line.where) { text.appendChild(reviewNode('span', 'ea-review-where', line.where)); }
+        if (line.item) { text.appendChild(reviewNode('span', 'ea-review-item', line.item)); }
+        if (line.change || line.to !== undefined) {
+            var change = reviewNode('span', 'ea-review-change');
+            if (line.change) {
+                change.textContent = line.change;
+            } else {
+                change.appendChild(reviewValueNode(line.from));
+                change.appendChild(document.createTextNode(REVIEW_ARROW));
+                change.appendChild(reviewValueNode(line.to));
+            }
+            text.appendChild(change);
+        }
+        if (line.note) { text.appendChild(reviewNode('span', 'ea-review-line-note', line.note)); }
+        if (line.hidden) {
+            var badge = reviewNode('span', 'ea-badge ea-review-hidden', 'hidden by filter');
+            badge.setAttribute('title', 'A filter hides this on the page. It is still saved.');
+            text.appendChild(badge);
+        }
+        li.appendChild(text);
+        var x = reviewNode('button', 'ea-discard-one ea-review-discard', '×');
+        x.setAttribute('type', 'button');
+        x.setAttribute('aria-label', 'Discard: ' + reviewLineText(line));
+        // A line the page cannot discard (it would undo into a state the grid refuses) keeps a disabled
+        // x that says why, as the grid's own locked box does; the line's note says what to do instead.
+        if (line.locked) {
+            x.disabled = true;
+            x.setAttribute('title', line.locked);
+        } else {
+            x.setAttribute('title', 'Discard this change');
+        }
+        $(x).on('click', function () {
+            if (!x.disabled) { onDiscard(line); }
+        });
+        li.appendChild(x);
+        return li;
+    }
+
+    var REVIEW_KEYS = 'keydown.easyadmin-review';
+
+    // Draws the review panel into ``$root`` (replacing one already there), or removes it when ``opts``
+    // is null. opts: {summary, notes: [{text, error}], lines, applyLabel, onApply, onKeep,
+    // onDiscard(line, index), focusIndex}. A line with ``locked`` (the reason, as text) has a disabled x.
+    // ``index`` is the line's place in the list as drawn; the page gives it back as focusIndex after a
+    // discard so focus moves to the next x that can be used (else the one before, else the heading).
+    // Without it focus lands on the heading.
+    function reviewPanel($root, opts) {
+        var old = $root.find('.ea-review');
+        var scroll = old.length ? (old.find('.ea-review-list')[0] || {}).scrollTop || 0 : 0;
+        old.remove();
+        $root.find('.ea-review-backdrop').remove();
+        $(document).off(REVIEW_KEYS);
+        if (!opts) { return; }
+
+        var backdrop = reviewNode('div', 'ea-review-backdrop');
+        $(backdrop).on('click', function () { opts.onKeep(); });
+        var panel = reviewNode('aside', 'ea-review');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-labelledby', 'ea-review-title');
+        var title = reviewNode('h2', 'ea-review-title', 'Review changes');
+        title.setAttribute('id', 'ea-review-title');
+        title.setAttribute('tabindex', '-1');
+        panel.appendChild(title);
+        panel.appendChild(reviewNode('p', 'ea-review-summary', opts.summary));
+        var i;
+        for (i = 0; i < opts.notes.length; i += 1) {
+            var note = reviewNode('p', 'ea-review-note' + (opts.notes[i].error ? ' ea-review-note-error' : ''),
+                opts.notes[i].text);
+            if (opts.notes[i].error) { note.setAttribute('role', 'alert'); }
+            panel.appendChild(note);
+        }
+
+        var list = reviewNode('div', 'ea-review-list');
+        var flat = [];
+        var groups = reviewGroups(opts.lines);
+        var discard = function (line) { opts.onDiscard(line, flat.indexOf(line)); };
+        var g;
+        for (g = 0; g < groups.length; g += 1) {
+            var section = reviewNode('section', 'ea-review-group');
+            section.setAttribute('data-owner', groups[g].owner);
+            section.appendChild(reviewNode('h3', 'ea-review-owner', groups[g].owner));
+            var ul = reviewNode('ul', 'ea-review-lines');
+            var j;
+            for (j = 0; j < groups[g].lines.length; j += 1) {
+                flat.push(groups[g].lines[j]);
+                ul.appendChild(reviewLineNode(groups[g].lines[j], discard));
+            }
+            section.appendChild(ul);
+            list.appendChild(section);
+        }
+        panel.appendChild(list);
+
+        var actions = reviewNode('div', 'ea-review-actions');
+        var keep = reviewNode('button', 'btn ea-review-keep', 'Keep editing');
+        keep.setAttribute('type', 'button');
+        $(keep).on('click', function () { opts.onKeep(); });
+        var apply = reviewNode('button', 'btn btn-primary ea-review-apply', opts.applyLabel);
+        apply.setAttribute('type', 'button');
+        $(apply).on('click', function () { opts.onApply(); });
+        actions.appendChild(keep);
+        actions.appendChild(apply);
+        panel.appendChild(actions);
+
+        $root.append($(backdrop)).append($(panel));
+        list.scrollTop = scroll;
+
+        // Escape closes, and Tab stays inside while the panel is open (it is modal). On the document,
+        // not the panel: after a click on plain text focus is on the body, and Escape must still work.
+        $(document).on(REVIEW_KEYS, function (event) {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                opts.onKeep();
+                return;
+            }
+            if (event.key !== 'Tab') { return; }
+            var stops = $.grep(panel.querySelectorAll('button, [tabindex="0"]'), function (node) {
+                return !node.disabled;
+            });
+            var first = stops[0];
+            var last = stops[stops.length - 1];
+            var at = document.activeElement;
+            var inside = panel.contains(at);
+            if (event.shiftKey && (!inside || at === first || at === title)) {
+                event.preventDefault();
+                last.focus();
+            } else if (!event.shiftKey && (!inside || at === last)) {
+                event.preventDefault();
+                first.focus();
+            }
+        });
+
+        // A disabled button cannot take focus, so it would be lost to the page behind the panel.
+        var buttons = panel.querySelectorAll('.ea-review-discard');
+        var target = title;
+        if (typeof opts.focusIndex === 'number') {
+            var k;
+            for (k = Math.min(opts.focusIndex, buttons.length - 1); k >= 0 && target === title; k -= 1) {
+                if (!buttons[k].disabled) { target = buttons[k]; }
+            }
+            for (k = opts.focusIndex; k < buttons.length && target === title; k += 1) {
+                if (!buttons[k].disabled) { target = buttons[k]; }
+            }
+        }
+        target.focus();
+    }
+
+    // ---------------------------------------------------------------- legend
+    //
+    // The key above a grid: a row of sample cells, each with a short label that names the look
+    // in words (colour is never the only cue). A sample is decoration for the eye: hidden from
+    // assistive technology, inert (not focusable, not clickable) and carrying no data-* attribute
+    // or cell class, so none of the grid's delegated handlers can ever see it. The page gives it
+    // the grid's own state classes, and the stylesheet shares the grid's rules with it.
+    function keySample(className, $inner) {
+        var $sample = el('span', 'ea-key-sample' + (className ? ' ' + className : ''))
+            .attr({'aria-hidden': 'true', inert: ''});
+        if ($inner) { $sample.append($inner); }
+        // A browser without inert still must not toggle a sample or let the click out.
+        $sample.on('click', function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        return $sample;
+    }
+
+    function keyCheckbox(checked) {
+        return el('input').attr({type: 'checkbox', tabindex: '-1'}).prop('checked', !!checked);
+    }
+
+    // items: [{sample: $node, label: text}] in the order shown.
+    function keyList(items) {
+        var $list = el('ul', 'ea-key').attr('aria-label', 'Key');
+        $.each(items, function (i, item) {
+            $list.append(el('li').append(item.sample, el('span', 'ea-key-label', item.label)));
+        });
+        return $list;
+    }
+
+    // The wording that explains the page, behind a native disclosure (keyboard and screen readers
+    // for free). Built closed; the page keeps the open state in memory (not stored) and passes it
+    // back in, because the page is redrawn on most actions and a fresh element is closed.
+    function helpDisclosure(isOpen, onToggle, text) {
+        var $help = el('details', 'ea-help');
+        if (isOpen) { $help.attr('open', ''); }
+        $help.append(el('summary', null, 'How this page works').attr('data-fid', 'help'));
+        $help.append(el('p', null, text));
+        $help.on('toggle', function () { onToggle(this.open); });
+        return $help;
+    }
+
+    // ------------------------------------------------ the column under the pointer
+    //
+    // On a checkbox grid the cell under the pointer (or holding keyboard focus) lights its whole
+    // column as the row already is lit, so the eye does not have to trace an angled name down the
+    // page. The styles are in each page's stylesheet ("the column under the pointer").
+    //
+    // Cost: the grid has one <col> per column (colGroup), and lighting a column puts a class on
+    // that <col> only (one element; the browser paints its background under every transparent
+    // cell), on the column's header, and on the shaded or amber cells (they have their own hover
+    // shades, so a <col> cannot show through them). A class on every cell of a 5000-row grid took
+    // about 47 ms per move; this takes about 16 ms (median, headless Chromium, real stylesheet).
+
+    var COLUMN_CLASS = 'ea-col-hover';
+
+    // The <colgroup> of a matrix grid: one <col> for the row headers and one per column.
+    function colGroup(count) {
+        var $group = el('colgroup');
+        var i;
+        for (i = 0; i <= count; i += 1) { $group.append(el('col')); }
+        return $group;
+    }
+
+    function tagIs(node, tag) {
+        return !!node && node.nodeType === 1 && node.tagName.toLowerCase() === tag;
+    }
+
+    // Binds the delegated handlers once on the page root (never on grid elements: a redraw
+    // replaces the whole table). A settings table, a row header and the corner light nothing.
+    function columnHighlight($root) {
+        var root = $root[0];
+        var pointer = null;   // {table, index} under the pointer
+        var focused = null;   // {table, index} holding keyboard focus
+        var shown = null;     // {table, index} drawn as lit
+        var marked = [];      // the elements carrying the class, so clearing needs no search
+
+        function tableOf(node) {
+            while (node && !tagIs(node, 'table')) { node = node.parentNode; }
+            return node && node.classList.contains('ea-table') && !node.classList.contains('ea-settings') &&
+                root.contains(node) ? node : null;
+        }
+
+        // The column a node is in, or null for a row header, the corner or anything not in a grid.
+        function columnOf(node) {
+            while (node && !tagIs(node, 'td') && !tagIs(node, 'th')) { node = node.parentNode; }
+            if (!node || !(node.classList.contains('ea-cell') || node.classList.contains('ea-column'))) {
+                return null;
+            }
+            var table = tableOf(node);
+            return table ? { table: table, index: node.cellIndex } : null;
+        }
+
+        function same(a, b) {
+            return (!a && !b) || (!!a && !!b && a.table === b.table && a.index === b.index);
+        }
+
+        function mark(node) {
+            if (node) {
+                node.classList.add(COLUMN_CLASS);
+                marked.push(node);
+            }
+        }
+
+        function clear() {
+            var i;
+            for (i = 0; i < marked.length; i += 1) { marked[i].classList.remove(COLUMN_CLASS); }
+            marked = [];
+        }
+
+        function show() {
+            // The pointer is what the person is looking at, so it wins; focus comes back when it leaves.
+            var want = pointer || focused;
+            // A grid that was redrawn is no longer in the page: nothing to light until the next move.
+            if (want && !root.contains(want.table)) { want = null; }
+            if (same(want, shown)) { return; }
+            clear();
+            shown = want;
+            if (!want) { return; }
+            var table = want.table;
+            var i;
+            for (i = 0; i < table.children.length; i += 1) {
+                if (tagIs(table.children[i], 'colgroup')) { mark(table.children[i].children[want.index]); }
+            }
+            if (table.tHead && table.tHead.rows[0]) { mark(table.tHead.rows[0].cells[want.index]); }
+            var rows = table.tBodies.length ? table.tBodies[0].rows : [];
+            for (i = 0; i < rows.length; i += 1) {
+                var cell = rows[i].cells[want.index];
+                if (cell && (cell.classList.contains('ea-effective') || cell.classList.contains('ea-added'))) {
+                    mark(cell);
+                }
+            }
+        }
+
+        $root.on('mouseover', function (event) {
+            pointer = columnOf(event.target);
+            show();
+        });
+        // Moving between cells, or onto a cell's own box, stays inside the table: the mouseover
+        // that follows says where. Only leaving the table clears the pointer.
+        $root.on('mouseout', function (event) {
+            var table = tableOf(event.target);
+            if (table && !(event.relatedTarget && table.contains(event.relatedTarget))) {
+                pointer = null;
+                show();
+            }
+        });
+        $root.on('focusin', function (event) {
+            focused = columnOf(event.target);
+            show();
+        });
+        // Focus passing to another box is followed by its focusin: use where it goes, so the
+        // column is not cleared and drawn again in between.
+        $root.on('focusout', function (event) {
+            focused = event.relatedTarget ? columnOf(event.relatedTarget) : null;
+            show();
+        });
+    }
+
+    // ------------------------------------------------ arrow keys in a checkbox grid
+    //
+    // A checkbox grid is one tab stop (a roving tabindex): the arrow keys move between its
+    // controls, Home and End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last
+    // box, and Tab leaves the grid. The controls are the boxes (row header, column header, cells)
+    // and the buttons in the headers (Clone..., the x on a new role or an added column, a user's
+    // name). Only the tab stop has tabindex 0; the page sets -1 on every other one while it
+    // builds the grid (one pass, no second walk over tens of thousands of boxes).
+    //
+    // gridTarget is pure: it works on an accessor, so the rules are unit-tested in Node. Row 0 is
+    // the header row. A position is {row, cell, stop}: the control `stop` of cell number `cell`
+    // (its index in the row) in row `row`.
+
+    // The first enabled control from a position in one direction along a row, the position
+    // itself included. Omit cell and stop to start at the row's end.
+    function scanRow(grid, row, dir, cell, stop) {
+        var count = grid.cells(row);
+        var c = cell === undefined ? (dir > 0 ? 0 : count - 1) : cell;
+        var first = stop !== undefined;
+        while (c >= 0 && c < count) {
+            var stops = grid.stops(row, c);
+            var s = first ? stop : (dir > 0 ? 0 : stops.length - 1);
+            first = false;
+            for (; s >= 0 && s < stops.length; s += dir) {
+                if (stops[s].enabled) { return { row: row, cell: c, stop: s }; }
+            }
+            c += dir;
+        }
+        return null;
+    }
+
+    // A control of the cell for a move that arrives from another row: the same kind as the one
+    // left (a box to a box, a button to a button) and else the other kind, enabled either way.
+    function pickStop(stops, kind) {
+        var other = -1;
+        var i;
+        for (i = 0; i < stops.length; i += 1) {
+            if (!stops[i].enabled) { continue; }
+            if (stops[i].kind === kind) { return i; }
+            if (other < 0) { other = i; }
+        }
+        return other;
+    }
+
+    // The first (dir 1) or last (dir -1) box of a body cell: the first role's first column, or
+    // the last role's last. Never a header box, so Space there cannot discard an added column.
+    function gridEdge(grid, dir) {
+        var rows = grid.rows;
+        var r = dir > 0 ? 1 : rows - 1;
+        for (; r >= 1 && r < rows; r += dir) {
+            var count = grid.cells(r);
+            var c = dir > 0 ? 1 : count - 1;
+            for (; c >= 1 && c < count; c += dir) {
+                var stops = grid.stops(r, c);
+                var s = dir > 0 ? 0 : stops.length - 1;
+                for (; s >= 0 && s < stops.length; s += dir) {
+                    if (stops[s].enabled && stops[s].kind === 'input') { return { row: r, cell: c, stop: s }; }
+                }
+            }
+        }
+        return null;
+    }
+
+    // Where the tab stop goes when the grid has none: the first cell, else (no enabled box in
+    // a body cell: a read-only grid) the first enabled control anywhere.
+    function gridStart(grid) {
+        var found = gridEdge(grid, 1);
+        var r;
+        for (r = 1; !found && r < grid.rows; r += 1) { found = scanRow(grid, r, 1); }
+        return found || (grid.rows ? scanRow(grid, 0, 1) : null);
+    }
+
+    // The control a key moves to, or null (an edge, nothing enabled that way, a key that is not
+    // ours). key: {key: 'ArrowUp', ctrl: bool}.
+    function gridTarget(grid, from, key) {
+        var name = key.key;
+        var dir;
+        if (name === 'ArrowRight') { return scanRow(grid, from.row, 1, from.cell, from.stop + 1); }
+        if (name === 'ArrowLeft') { return scanRow(grid, from.row, -1, from.cell, from.stop - 1); }
+        if (name === 'Home' || name === 'End') {
+            dir = name === 'Home' ? 1 : -1;
+            return key.ctrl ? gridEdge(grid, dir) : scanRow(grid, from.row, dir);
+        }
+        if (name === 'ArrowUp' || name === 'ArrowDown') {
+            dir = name === 'ArrowDown' ? 1 : -1;
+            var kind = grid.stops(from.row, from.cell)[from.stop].kind;
+            var r;
+            for (r = from.row + dir; r >= 0 && r < grid.rows; r += dir) {
+                if (from.cell >= grid.cells(r)) { continue; }
+                var stops = grid.stops(r, from.cell);
+                var at = pickStop(stops, kind);
+                if (at >= 0) { return { row: r, cell: from.cell, stop: at }; }
+            }
+        }
+        return null;
+    }
+
+    // The same on a plain nested array, shape[row][cell] = [{kind, enabled}], for the Node tests.
+    function gridTargetIn(shape, from, key) {
+        return gridTarget({
+            rows: shape.length,
+            cells: function (r) { return shape[r].length; },
+            stops: function (r, c) { return shape[r][c]; }
+        }, from, key);
+    }
+
+    // ---- the DOM side
+
+    var gridMemory = newMap();   // grid id -> the control last held: {row, col, kind, index}
+    // Whether focus was in a grid and on what; pointer: a mouse button went down in this turn.
+    var gridFocus = { inside: false, last: null, pointer: false };
+
+    // A link is a control too: Role management's row header holds a user-count link, and an
+    // extra Tab stop on every row would undo the grid's single one.
+    var CONTROLS = 'input, button, a[href]';
+    var STOPPED = 'input[tabindex="0"], button[tabindex="0"], a[tabindex="0"]';
+
+    function gridStops(cell) {
+        return Array.prototype.slice.call(cell.querySelectorAll(CONTROLS));
+    }
+
+    function rowNumber(table, tr) {
+        return typeof tr.rowIndex === 'number' ? tr.rowIndex : Array.prototype.indexOf.call(table.rows, tr);
+    }
+
+    function gridAccessor(table) {
+        return {
+            rows: table.rows.length,
+            cells: function (r) { return table.rows[r].cells.length; },
+            stops: function (r, c) {
+                return gridStops(table.rows[r].cells[c]).map(function (node) {
+                    return { kind: node.tagName.toLowerCase(), enabled: !node.disabled };
+                });
+            }
+        };
+    }
+
+    function gridOf(node) {
+        var table = node && node.closest ? node.closest('table') : null;
+        return table && table.getAttribute('role') === 'grid' ? table : null;
+    }
+
+    function isControl(node) {
+        return !!node && node.nodeType === 1 && (tagIs(node, 'input') || tagIs(node, 'button') ||
+        (tagIs(node, 'a') && node.hasAttribute('href')));
+    }
+
+    function positionOf(table, node) {
+        var cell = node.closest('td, th');
+        if (!cell) { return null; }
+        return {
+            row: rowNumber(table, cell.parentNode),
+            cell: cell.cellIndex,
+            stop: gridStops(cell).indexOf(node)
+        };
+    }
+
+    function controlAt(table, pos) {
+        return pos ? gridStops(table.rows[pos.row].cells[pos.cell])[pos.stop] : null;
+    }
+
+    // Makes this control the grid's one tab stop.
+    function setStop(table, node) {
+        var current = table.querySelectorAll(STOPPED);
+        var i;
+        for (i = 0; i < current.length; i += 1) {
+            if (current[i] !== node) { current[i].setAttribute('tabindex', '-1'); }
+        }
+        node.setAttribute('tabindex', '0');
+        var id = table.getAttribute('data-grid');
+        var pos = positionOf(table, node);
+        if (id && pos) {
+            var head = table.rows[0].cells[pos.cell];
+            var same = gridStops(node.closest('td, th')).filter(function (other) {
+                return other.tagName === node.tagName;
+            });
+            gridMemory[id] = {
+                row: table.rows[pos.row].getAttribute('data-row') || '',
+                col: head ? head.getAttribute('data-col') || '' : '',
+                kind: node.tagName.toLowerCase(),
+                index: same.indexOf(node)
+            };
+        }
+    }
+
+    // The remembered control, if its row and column are still drawn. Rows and columns are found
+    // by comparing attributes in script, never with a selector built from a name.
+    function recall(table, memory) {
+        var head = table.rows[0].cells;
+        var column = -1;
+        var r;
+        var c;
+        for (c = 0; c < head.length; c += 1) {
+            if ((head[c].getAttribute('data-col') || '') === memory.col) { column = c; break; }
+        }
+        if (column < 0) { return null; }
+        for (r = 0; r < table.rows.length; r += 1) {
+            if ((table.rows[r].getAttribute('data-row') || '') !== memory.row) { continue; }
+            var cell = table.rows[r].cells[column];
+            var same = cell ? gridStops(cell).filter(function (node) {
+                return node.tagName.toLowerCase() === memory.kind && !node.disabled;
+            }) : [];
+            return same[memory.index] || same[0] || null;
+        }
+        return null;
+    }
+
+    // Keeps the tab stop on an enabled control: when its box became disabled (a user's last
+    // role), it moves to the nearest enabled one in its row, else the grid's first.
+    function ensureStop(table) {
+        var current = table.querySelector(STOPPED);
+        if (current && !current.disabled) { return; }
+        var grid = gridAccessor(table);
+        var pos = current ? positionOf(table, current) : null;
+        var target = null;
+        if (pos) {
+            target = scanRow(grid, pos.row, 1, pos.cell, pos.stop + 1) ||
+                scanRow(grid, pos.row, -1, pos.cell, pos.stop - 1);
+        }
+        target = target || gridStart(grid);
+        if (current) { current.setAttribute('tabindex', '-1'); }
+        if (target) { controlAt(table, target).setAttribute('tabindex', '0'); }
+    }
+
+    // Scrolls the grid's own box so the cell is not under the sticky header row or the sticky
+    // row header, then lets the page scroll if the grid itself is off screen. Without layout
+    // (the Node harness) there is nothing to do.
+    function reveal(node) {
+        var cell = node.closest ? node.closest('td, th') : null;
+        var wrap = cell ? cell.closest('.ea-table-wrap') : null;
+        if (!cell || !cell.getBoundingClientRect) { return; }
+        if (wrap) {
+            var box = wrap.getBoundingClientRect();
+            var at = cell.getBoundingClientRect();
+            var row = cell.parentNode;
+            var inHead = !!row.parentNode && tagIs(row.parentNode, 'thead');
+            var table = cell.closest('table');
+            var top = box.top + wrap.clientTop;
+            var left = box.left + wrap.clientLeft;
+            if (!inHead && table.tHead) { top += table.tHead.getBoundingClientRect().height; }
+            if (cell.cellIndex > 0) { left += row.cells[0].getBoundingClientRect().width; }
+            var bottom = box.top + wrap.clientTop + wrap.clientHeight;
+            var right = box.left + wrap.clientLeft + wrap.clientWidth;
+            if (!inHead) {
+                if (at.top < top) { wrap.scrollTop -= top - at.top; }
+                else if (at.bottom > bottom) { wrap.scrollTop += at.bottom - bottom; }
+            }
+            if (cell.cellIndex > 0) {
+                if (at.left < left) { wrap.scrollLeft -= left - at.left; }
+                else if (at.right > right) { wrap.scrollLeft += at.right - right; }
+            }
+        }
+        if (cell.scrollIntoView) { cell.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+    }
+
+    function focusControl(node) {
+        node.focus({ preventScroll: true });
+        reveal(node);
+    }
+
+    function anyEnabled(table) {
+        var controls = table.querySelectorAll(CONTROLS);
+        var i;
+        for (i = 0; i < controls.length; i += 1) {
+            if (!controls[i].disabled) { return true; }
+        }
+        return false;
+    }
+
+    // Called by a page after each grid it draws is in the document: the tab stop goes back to
+    // the control last held (same row and column, when still drawn), else the first cell. Focus
+    // is moved only when it was in the grid before the redraw took the element away.
+    function gridReady(table, gridId) {
+        table.setAttribute('data-grid', gridId);
+        var target = gridMemory[gridId] ? recall(table, gridMemory[gridId]) : null;
+        // A read-only grid has no enabled control at all, and gridStart would walk every cell to
+        // find that out (about 170 ms on 100,000 boxes, on every redraw): one flat pass says so.
+        if (!target && anyEnabled(table)) {
+            var start = gridStart(gridAccessor(table));
+            target = controlAt(table, start);
+        }
+        if (target) {
+            setStop(table, target);
+            ensureStop(table);
+        }
+        var doc = table.ownerDocument;
+        var lost = gridFocus.inside && gridFocus.last && !doc.documentElement.contains(gridFocus.last) &&
+            (!doc.activeElement || doc.activeElement === doc.body);
+        if (lost) {
+            var stop = table.querySelector(STOPPED);
+            if (stop) { focusControl(stop); gridFocus.last = stop; }
+        }
+    }
+
+    var GRID_KEYS = { ArrowUp: 1, ArrowDown: 1, ArrowLeft: 1, ArrowRight: 1, Home: 1, End: 1 };
+
+    // Binds the delegated handlers once on the page root. Call it after the page's own change
+    // handlers, so the tab stop sees the boxes' disabled state they set.
+    function gridKeys($root) {
+        var root = $root[0];
+
+        $root.on('keydown', function (event) {
+            var native = event.originalEvent || event;
+            var name = native.key;
+            var node = event.target;
+            if (!GRID_KEYS[name] || native.altKey || native.metaKey || native.shiftKey) { return; }
+            if (native.ctrlKey && name !== 'Home' && name !== 'End') { return; }
+            var table = isControl(node) ? gridOf(node) : null;
+            if (!table || !root.contains(table)) { return; }
+            var pos = positionOf(table, node);
+            if (!pos || pos.stop < 0) { return; }
+            event.preventDefault();   // at an edge too: the page must not scroll
+            var to = gridTarget(gridAccessor(table), pos, { key: name, ctrl: !!native.ctrlKey });
+            var next = controlAt(table, to);
+            if (!next) { return; }
+            setStop(table, next);
+            gridFocus.inside = true;
+            gridFocus.last = next;
+            focusControl(next);
+        });
+        $root.on('focusin', function (event) {
+            var node = event.target;
+            var table = isControl(node) ? gridOf(node) : null;
+            if (table && root.contains(table) && positionOf(table, node)) {
+                setStop(table, node);
+                gridFocus.inside = true;
+                gridFocus.last = node;
+                // Tab (or Shift+Tab) back into the grid lands on the box last held, which the
+                // grid's own scrolling may since have put under the sticky header row or role
+                // column: a browser only brings a focused element inside the scroll box, so it
+                // would stay hidden (WCAG 2.4.11). Not on a click: scrolling between mousedown and
+                // mouseup would move the box out from under the pointer and lose the click.
+                if (!gridFocus.pointer) { reveal(node); }
+            } else {
+                gridFocus.inside = false;
+                gridFocus.last = null;
+            }
+        });
+        // A click on bare page, or on a button a browser does not focus on click, is the person
+        // leaving the grid: a later redraw must not take them back. (Not focusout: a browser sends
+        // that, with nothing as the next target, just before it removes a focused element in a
+        // redraw, which is exactly when focus has to be put back.)
+        $(root.ownerDocument).on('mousedown', function (event) {
+            var node = event.target;
+            // The focus a click gives is moved before this turn ends; anything later is not it.
+            gridFocus.pointer = true;
+            setTimeout(function () { gridFocus.pointer = false; }, 0);
+            if (!(isControl(node) && gridOf(node))) {
+                gridFocus.inside = false;
+                gridFocus.last = null;
+            }
+        });
+        $root.on('change', function (event) {
+            var table = gridOf(event.target);
+            if (table && root.contains(table)) { ensureStop(table); }
+        });
     }
 
     function pad(number) {
@@ -409,6 +1507,21 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         csvCell: csvCell,
         csvText: csvText,
         pad: pad,
+        keySample: keySample,
+        keyCheckbox: keyCheckbox,
+        keyList: keyList,
+        helpDisclosure: helpDisclosure,
+        colGroup: colGroup,
+        columnHighlight: columnHighlight,
+        gridTarget: gridTarget,
+        gridTargetIn: gridTargetIn,
+        gridKeys: gridKeys,
+        gridReady: gridReady,
+        REVIEW_CUT: REVIEW_CUT,
+        reviewIsLong: reviewIsLong,
+        reviewValueText: reviewValueText,
+        reviewGroups: reviewGroups,
+        reviewPanel: reviewPanel,
         MAX_REQUEST_BYTES: MAX_REQUEST_BYTES,
         requestBytes: requestBytes,
         requestLimit: requestLimit,
@@ -418,6 +1531,11 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         MAX_VALUE_LENGTH: MAX_VALUE_LENGTH,
         valueLength: valueLength,
         tooLong: tooLong,
-        grouped: grouped
+        grouped: grouped,
+        MAX_LIST_VALUES: MAX_LIST_VALUES,
+        parseList: parseList,
+        settingProblem: settingProblem,
+        globMatch: globMatch,
+        effectiveAccess: effectiveAccess
     };
 });

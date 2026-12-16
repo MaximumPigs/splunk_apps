@@ -43,8 +43,14 @@ def test_merged_download_is_named_for_the_version_and_has_no_local_folder(open_v
     assert panel.locator('input[data-fid="export-all"]').is_checked()
     assert panel.locator('input[data-fid="export-spl"]').is_checked()
     shot(page, "app_management_export_panel")
+    # Item 174: the endpoint sends the file itself as an attachment (no base64 decoded in the page).
+    answers = []
+    page.on("response", lambda r: answers.append(r) if "export=" in r.url else None)
     name, names = _download(page, merge=True)
     assert re.fullmatch(r"easyadmin-\d+\.\d+\.\d+\.spl", name)
+    assert len(answers) == 1, [a.url for a in answers]
+    assert answers[0].headers["content-disposition"] == 'attachment; filename="%s"' % name
+    assert "no-store" in answers[0].headers["cache-control"]
     assert "easyadmin/default/app.conf" in names
     assert not [n for n in names if n.startswith("easyadmin/local")]
     status = page.locator(PANEL + ' [data-fid="export-status"]')

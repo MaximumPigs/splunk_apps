@@ -7,7 +7,6 @@ deleted. The shipped view ``easyadmin:app_management`` (default folder only,
 nothing local) stands in for "an object with no local settings".
 """
 
-import base64
 import io
 import time
 import urllib.parse
@@ -16,6 +15,7 @@ import zipfile
 import pytest
 
 import easyadmin_conf_core as conf_core
+import easyadmin_live_support as support
 from splk.rest import SplunkError
 
 ENDPOINT = "/services/easyadmin/apps"
@@ -34,10 +34,11 @@ def ref(client, type_id, name, app=APP):
 
 
 def export(client, refs, mode="local", files="bundle", permissions=False):
-    body = client.request("POST", ENDPOINT, json_body={
+    # The zip is the response itself (item 174): support checks its download headers.
+    body = support.export_file(client, "POST", ENDPOINT, json_body={
         "export_objects": refs, "mode": mode, "files": files, "permissions": permissions})
-    archive = zipfile.ZipFile(io.BytesIO(base64.b64decode(body["data"])))
-    assert body["bytes"] == len(base64.b64decode(body["data"]))
+    archive = zipfile.ZipFile(io.BytesIO(body.data))
+    assert archive.testzip() is None
     return body, {name: archive.read(name) for name in archive.namelist()}
 
 
@@ -190,3 +191,18 @@ def test_a_shipped_tag_is_found_under_the_stanza_name_splunk_stores(splunk):
     assert body["not_exported"] == []
     (path,) = [p for p in files if p.endswith("tags.conf")]
     assert [urllib.parse.unquote(s) for s in stanzas(files, path)] == [tag["name"]]
+
+
+def test_an_export_request_over_16_mb_is_refused_with_the_export_wording(splunk):
+    # The size check runs before anything is read, so a literal ref is enough. The page refuses
+    # first; this is the server's backstop for a client that skips the page.
+    body = {"export_objects": [{"type": "macro", "ns": "nobody", "app": APP, "name": "none"}],
+            "pad": "x" * (16 * 1024 * 1024 + 1024)}
+    with pytest.raises(SplunkError) as caught:
+        splunk.request("POST", ENDPOINT, json_body=body)
+    assert caught.value.status == 413
+    text = str(caught.value)
+    assert "Nothing was exported." in text
+    assert "one export can send at most 16 MB" in text
+    assert "Export fewer objects at a time." in text
+    assert "Apply" not in text

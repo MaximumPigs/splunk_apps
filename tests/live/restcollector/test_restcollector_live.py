@@ -1,0 +1,158 @@
+"""Live tests for restcollector on the dev Splunk.
+
+The unit suite proves the logic; these prove the packaged input is registered,
+runs under splunkd's Python, validates when a stanza is saved and indexes what
+the README promises. The tests that call an API use the owner's mock (see
+conftest.py); the requests come from Splunk, so a test reads only what was
+indexed (``/echo`` shows what the collector sent). Stanzas are created through
+``sandbox`` and deleted afterwards.
+"""
+import json
+import urllib.parse
+
+import pytest
+
+from splk.rest import SplunkError
+
+SCHEME = "restcollector"
+
+LOCAL_TIME_RANGE = '[{"name":"group","value":"param"},{"name":"since","value":"${earliest}"},{"name":"until","value":"${latest}"}]'
+
+
+def encode(**query):
+    return urllib.parse.urlencode(query)
+
+
+# ------------------------------------------------------------ validation
+
+REFUSED = [
+    ("plain http", {"collect_url": "http://example.invalid/x"}, "collect_url", "https://"),
+    ("user info", {"collect_url": "https://user:pw@example.invalid/x"}, "collect_url", "user name"),
+    ("not a url", {"collect_url": "example.invalid/x"}, "collect_url", "https://"),
+    ("timeout zero", {"collect_url": "https://example.invalid/x", "request_timeout": "0"}, "request_timeout", "1 to 300"),
+    ("timeout too high", {"collect_url": "https://example.invalid/x", "request_timeout": "301"}, "request_timeout", "1 to 300"),
+    ("timeout text", {"collect_url": "https://example.invalid/x", "request_timeout": "abc"}, "request_timeout", "1 to 300"),
+    ("unknown method", {"collect_url": "https://example.invalid/x", "collect_method": "put"}, "collect_method", "post_with_body"),
+    ("other without verb", {"collect_url": "https://example.invalid/x", "collect_method": "other"}, "collect_verb", "required"),
+    ("malformed params", {"collect_url": "https://example.invalid/x", "collect_params": "[oops"}, "collect_params", "JSON array"),
+    ("refused header", {"collect_url": "https://example.invalid/x",
+                        "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers", "not accepted"),
+    ("cron interval", {"collect_url": "https://example.invalid/x", "interval": "*/5 * * * *"}, "interval", "cron"),
+]
+
+
+@pytest.mark.parametrize("label,settings,setting,words", REFUSED, ids=[r[0] for r in REFUSED])
+def test_a_bad_setting_is_refused_naming_it_and_no_stanza_is_created(sandbox, target, splunk, scheme_registered,
+                                                                       label, settings, setting, words):
+    """Saving a collector with a wrong setting fails with a message that names the setting."""
+    settings = dict(settings, index=target.test_index)
+    settings.setdefault("interval", "3600")
+    stanza = None
+    with pytest.raises(SplunkError) as info:
+        stanza = sandbox.create_modinput("restcollector", SCHEME, label="bad", **settings)
+    text = info.value.body or str(info.value)
+    assert setting in text, text
+    assert words in text, text
+    assert "example.invalid" not in text and "user:pw" not in text, text
+    found = splunk.request("GET", "/servicesNS/-/-/data/inputs/%s" % SCHEME, {"count": 0})
+    assert [e["name"] for e in found.get("entry", []) if e["name"].startswith("splktest_")] == []
+    assert stanza is None
+
+
+def test_an_unresolvable_host_is_logged_once_per_run_without_the_address(collector, collector_log):
+    """A collector whose host does not exist logs one clear ERROR line and never the URL.
+    (.invalid is reserved and never resolves, so no traffic leaves the dev Splunk.)"""
+    c = collector(collect_url="https://no-such-host.example.invalid/private/path?token=abc123")
+    lines = collector_log(c, wait=150)
+    assert lines, "no restcollector.log line for %s within 150 s" % c.stanza
+    first = lines[0]
+    assert "ERROR" in first and "failed: the host name could not be resolved" in first
+    for secret in ("no-such-host", "example.invalid", "private", "abc123", "token"):
+        assert secret not in "\n".join(lines)
+
+
+# ------------------------------------------------------- against the mock
+
+def test_one_event_per_record_with_fields_extracted(collector, events, mock_url):
+    """A bare-array response is one JSON event per record, with the stanza's source and sourcetype."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=5, group="g1", wrap="none")))
+    rows = events(c, 5, fields=("id", "name", "group", "epoch", "value"))
+    assert len(rows) == 5
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3, 4, 5]
+    assert {r["group"] for r in rows} == {"g1"}
+    assert {r["sourcetype"] for r in rows} == {"restcollector"}
+    assert {r["source"] for r in rows} == {c.source}
+    assert {r["name"] for r in rows} == {"record-%05d" % n for n in range(1, 6)}
+    assert sorted(int(r["epoch"]) for r in rows)[0] == sorted(int(r["epoch"]) for r in rows)[-1], \
+        "every event of a run carries the run's time"
+
+
+def test_data_field_selects_the_records_inside_a_wrapped_response(collector, events, mock_url):
+    """data_field = items turns the wrapped page into one event per record, not one event for the page."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=3, group="g2")), data_field="items")
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    assert all(json.loads(r["_raw"])["group"] == "g2" for r in rows)
+    assert not any("total_pages" in r["_raw"] for r in rows)
+
+
+def test_first_run_covers_one_interval_and_the_url_wins(collector, events, mock_url):
+    """The first run covers one interval ending now, the URL's own group beats the parameter,
+    and the event's time is the end of the range."""
+    c = collector(collect_url="%s/echo?group=url" % mock_url, collect_params=LOCAL_TIME_RANGE,
+                  data_field="query", interval="3600")
+    (row,) = events(c, 1, fields=("group", "since", "until"))
+    assert row["group"] == "url"
+    assert int(row["until"]) - int(row["since"]) == 3600
+    assert int(float(row["epoch"])) == int(row["until"])
+
+
+def test_each_run_starts_where_the_last_ended(collector, events, mock_url):
+    """The second run's earliest is the first run's latest, so no window is skipped or repeated."""
+    c = collector(collect_url="%s/echo" % mock_url, collect_params=LOCAL_TIME_RANGE,
+                  data_field="query", interval="60")
+    first, second = events(c, 2, timeout=300, fields=("since", "until"))[:2]
+    assert second["since"] == first["until"]
+    assert int(second["until"]) > int(first["until"])
+
+
+def test_a_templated_header_is_sent_with_the_run_time(collector, events, mock_url):
+    """${latest} in a header value is replaced by a whole-number epoch."""
+    c = collector(collect_url="%s/echo" % mock_url, data_field="headers.x-rc-test",
+                  collect_headers='[{"name":"X-Rc-Test","value":"${latest}"}]')
+    (row,) = events(c, 1)
+    assert json.loads(row["_raw"]) == str(int(float(row["epoch"])))
+
+
+def test_post_with_body_sends_the_substituted_body(collector, events, mock_url):
+    """post_with_body POSTs collect_body with the placeholders replaced."""
+    c = collector(collect_url="%s/echo" % mock_url, collect_method="post_with_body",
+                  collect_body='{"from": ${earliest}, "to": ${latest}}', interval="600")
+    (row,) = events(c, 1)
+    # The echo returns the whole request; read just what the README promises.
+    echoed = json.loads(row["_raw"])
+    assert echoed["method"] == "POST"
+    body = json.loads(echoed["body"])
+    assert body["to"] - body["from"] == 600
+    assert echoed["headers"]["content-type"].startswith("application/json")
+
+
+def test_a_response_that_is_not_json_is_one_raw_event(collector, events, mock_url):
+    """A plain-text response is indexed as a single event holding the text."""
+    c = collector(collect_url="%s/items?%s" % (mock_url, encode(format="text", count=3)))
+    (row,) = events(c, 1)
+    assert row["_raw"].splitlines() == ["item-1", "item-2", "item-3"]
+
+
+def test_an_error_status_indexes_nothing_and_logs_one_line_without_the_address(collector, collector_log, events, mock_url, search, target):
+    """HTTP 500 logs an ERROR line naming the collector and the status, never the URL or query values."""
+    c = collector(collect_url="%s/status/500?%s" % (mock_url, encode(marker="q-secret-31337")))
+    lines = collector_log(c, wait=150)
+    assert lines, "no log line for %s within 150 s" % c.stanza
+    assert "ERROR" in lines[0] and "HTTP 500" in lines[0]
+    joined = "\n".join(lines)
+    assert "q-secret-31337" not in joined and "/status" not in joined
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in joined
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"

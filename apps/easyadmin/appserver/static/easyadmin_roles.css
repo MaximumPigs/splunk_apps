@@ -20,6 +20,7 @@
     --ea-muted: #55606e;
     --ea-bg: #ffffff;
     --ea-head: #f2f4f5;
+    --ea-link: #0b5cad;
     --ea-hover: #f7f9fa;
     --ea-border: #c3cbd4;
     --ea-grid: #e1e6eb;
@@ -41,6 +42,9 @@
     --ea-error-edge: #c0392b;
     --ea-success-bg: #e8f5e9;
     --ea-success-edge: #2e7d32;
+    --ea-danger: #b0281b;
+    --ea-backdrop: #000000;
+    --ea-shadow: #8a96a3;
     /* Lets the browser draw checkboxes and scrollbars to match the palette. */
     color-scheme: light;
 }
@@ -50,6 +54,7 @@
     --ea-muted: #a7b0bb;
     --ea-bg: #1e2228;
     --ea-head: #2a2f37;
+    --ea-link: #8cc4ff;
     --ea-hover: #262b33;
     --ea-border: #4b5360;
     --ea-grid: #333944;
@@ -71,6 +76,9 @@
     --ea-error-edge: #e5534b;
     --ea-success-bg: #1e3a24;
     --ea-success-edge: #4caf50;
+    --ea-danger: #ff8a80;
+    --ea-backdrop: #000000;
+    --ea-shadow: #000000;
     color-scheme: dark;
 }
 
@@ -170,7 +178,6 @@
     background: var(--ea-success-bg);
 }
 
-#easyadmin-roles .ea-legend,
 #easyadmin-roles .ea-empty {
     font-size: 12px;
     color: var(--ea-muted);
@@ -204,8 +211,19 @@
     border-right: 1px solid var(--ea-grid);
     border-bottom: 1px solid var(--ea-grid);
     padding: 4px 8px;
-    background: var(--ea-bg);
     color: var(--ea-fg);
+}
+
+/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
+   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
+   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
+   rules below must still win. */
+#easyadmin-roles .ea-table th {
+    background: var(--ea-bg);
+}
+
+#easyadmin-roles .ea-table td {
+    background: transparent;
 }
 
 /*
@@ -343,11 +361,13 @@
     margin: 0;
 }
 
-#easyadmin-roles .ea-table td.ea-effective {
+#easyadmin-roles .ea-table td.ea-effective,
+#easyadmin-roles .ea-key-sample.ea-effective {
     background: var(--ea-effective);
 }
 
-#easyadmin-roles .ea-table td.ea-changed {
+#easyadmin-roles .ea-table td.ea-changed,
+#easyadmin-roles .ea-key-sample.ea-changed {
     box-shadow: inset 0 0 0 2px var(--ea-changed);
 }
 
@@ -357,6 +377,33 @@
 
 #easyadmin-roles .ea-table tbody tr:hover td.ea-effective {
     background: var(--ea-effective-hover);
+}
+
+/*
+ * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
+ * does not have to trace the angled names down the page: a cross-hair with the row hover above.
+ * The script marks one <col> (O(1): its background is painted under every transparent cell
+ * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
+ * only the header and the shaded or amber cells, which have their own hover shades so
+ * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
+ * The name is also underlined: the header colour and the hover colour differ by a contrast of
+ * about 1.04, and forced-colours mode drops backgrounds altogether.
+ */
+#easyadmin-roles .ea-table col.ea-col-hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-roles .ea-table tbody td.ea-effective.ea-col-hover {
+    background: var(--ea-effective-hover);
+}
+
+#easyadmin-roles .ea-table thead th.ea-column.ea-col-hover,
+#easyadmin-roles .ea-table thead th.ea-column.ea-col-hover::before {
+    background: var(--ea-hover);
+}
+
+#easyadmin-roles .ea-table thead th.ea-col-hover .ea-column-name {
+    text-decoration: underline;
 }
 
 /*
@@ -377,11 +424,22 @@
     background: var(--ea-added-bg);
 }
 
-#easyadmin-roles .ea-table td.ea-added {
+#easyadmin-roles .ea-table td.ea-added,
+#easyadmin-roles .ea-key-sample.ea-added {
     background: var(--ea-added-bg);
 }
 
 #easyadmin-roles .ea-table tbody tr:hover td.ea-added {
+    background: var(--ea-added-hover);
+}
+
+/* An added column keeps its amber under the column highlight, after its own rules above. */
+#easyadmin-roles .ea-table tbody td.ea-added.ea-col-hover {
+    background: var(--ea-added-hover);
+}
+
+#easyadmin-roles .ea-table thead th.ea-column-added.ea-col-hover,
+#easyadmin-roles .ea-table thead th.ea-column-added.ea-col-hover::before {
     background: var(--ea-added-hover);
 }
 
@@ -448,12 +506,27 @@
     gap: 4px;
 }
 
-#easyadmin-roles .ea-setting-cell input[type="text"] {
+#easyadmin-roles .ea-setting-cell input[type="text"],
+#easyadmin-roles .ea-setting-cell select {
     margin: 0;
     flex: 1 1 auto;
     width: 100%;
     min-width: 120px;
     box-sizing: border-box;
+}
+
+#easyadmin-roles .ea-setting-cell select:disabled {
+    opacity: 0.6;
+}
+
+/* Why a saved default app is shown as not found: plain muted words, not an alert. */
+#easyadmin-roles .ea-setting-note {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--ea-muted);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 260px;
 }
 
 /* The x beside a staged change: discards that one change. 24 x 24 px is the
@@ -478,6 +551,22 @@
 #easyadmin-roles .ea-discard-one:disabled {
     cursor: not-allowed;
     opacity: 0.6;
+}
+
+/* A value over the length limit: a thicker border (not colour alone) and a note in words. The
+   note wraps inside the cell however long a word is, and is capped so it does not widen the
+   column. */
+#easyadmin-roles .ea-setting-cell input[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-roles .ea-setting-problem {
+    margin-top: 2px;
+    color: var(--ea-danger);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 260px;
 }
 
 #easyadmin-roles .ea-imported {
@@ -529,4 +618,464 @@
 #easyadmin-roles .ea-hidden-note {
     font-size: 12px;
     color: var(--ea-muted);
+}
+
+/* New role and Clone (item 181). Palette variables only, so both themes follow. */
+
+/* Clone... beside a saved role's name: small, so a header stays one line. */
+#easyadmin-roles .ea-table th.ea-role .ea-clone {
+    margin: 0 0 0 8px;
+    padding: 0 6px;
+    min-height: 24px;
+    font-size: 11px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+
+/* A staged role is drawn with a dashed outline, the same amber as every other unsaved change,
+   and a text badge: not colour alone. The inset keeps it inside the sticky header's box. */
+#easyadmin-roles .ea-table th.ea-role-new {
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+    outline: 2px dashed var(--ea-changed);
+    outline-offset: -4px;
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-badge-new {
+    border: 1px dashed var(--ea-changed);
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-discard-role {
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* Delete role (item 189). Delete... sits beside Clone... and is as small. A refused one stays on the
+   page: dimmed and not-allowed, but never `disabled`, so the arrow keys reach it and it can say why. */
+#easyadmin-roles .ea-table th.ea-role .ea-delete {
+    margin: 0 0 0 4px;
+    padding: 0 6px;
+    min-height: 24px;
+    font-size: 11px;
+    line-height: 22px;
+    vertical-align: middle;
+}
+
+#easyadmin-roles .ea-delete[aria-disabled="true"] {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* A role staged for deletion: struck through, plus a text badge with a solid border (the strike-through
+   and the colour are never the only cue). */
+#easyadmin-roles .ea-table th.ea-role-deleting .ea-role-name {
+    text-decoration: line-through;
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-badge-delete {
+    border: 1px solid var(--ea-danger);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-table th.ea-role .ea-discard-delete {
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* The Delete panel: the New role form's place and shape, with a solid edge in the danger colour. */
+#easyadmin-roles .ea-delete-panel {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--ea-danger);
+    background: var(--ea-info-bg);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-help,
+#easyadmin-roles .ea-delete-panel .ea-delete-after,
+#easyadmin-roles .ea-delete-panel .ea-delete-note {
+    margin: 0 0 8px;
+    color: var(--ea-muted);
+    overflow-wrap: anywhere;
+}
+
+/* Colour set on every text element: left alone they take Splunk Web's own paragraph colour, which is
+   unreadable on the panel's background in the other theme (seen in the light palette on a dark page). */
+#easyadmin-roles .ea-delete-panel .ea-delete-heading {
+    margin: 0 0 2px;
+    font-weight: 600;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-users,
+#easyadmin-roles .ea-delete-panel .ea-delete-importers,
+#easyadmin-roles .ea-delete-panel .ea-delete-loading,
+#easyadmin-roles .ea-delete-panel .ea-delete-none,
+#easyadmin-roles .ea-delete-panel .ea-delete-unsaved {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-error {
+    margin: 0 0 4px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-list {
+    margin: 0 0 4px 18px;
+    padding: 0;
+    overflow-wrap: anywhere;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-delete-panel .ea-delete-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+/* The inline form. */
+#easyadmin-roles .ea-new-role {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px dashed var(--ea-changed);
+    background: var(--ea-info-bg);
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-help {
+    margin: 0 0 8px;
+    color: var(--ea-muted);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+#easyadmin-roles .ea-new-role input.ea-new-role-name {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+    width: 320px;
+    max-width: 100%;
+    background: var(--ea-input-bg);
+    color: var(--ea-input-fg);
+    border: 1px solid var(--ea-input-border);
+}
+
+#easyadmin-roles .ea-new-role input.ea-new-role-name[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-roles .ea-new-role .ea-new-role-note {
+    margin-top: 6px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}
+
+/* Review changes: Save opens this panel over the right of the page, with a dimmed backdrop. It is
+   appended to the page root, outside the settings table, so it inherits the page's font size (the
+   settings table fixes its own). Colours come from the palette; the backdrop is the palette's
+   --ea-backdrop at partial opacity, because a literal colour is not allowed outside the palettes. */
+#easyadmin-roles .ea-review-backdrop {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 1100;
+    background: var(--ea-backdrop);
+    opacity: 0.45;
+}
+
+#easyadmin-roles .ea-review {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 440px;
+    max-width: 100%;
+    z-index: 1101;
+    display: flex;
+    flex-direction: column;
+    padding: 16px;
+    box-sizing: border-box;
+    background: var(--ea-bg);
+    color: var(--ea-fg);
+    border-left: 1px solid var(--ea-border);
+    box-shadow: -4px 0 16px var(--ea-shadow);
+}
+
+#easyadmin-roles .ea-review-title {
+    font-size: 18px;
+    color: var(--ea-fg);
+    margin: 0 0 4px 0;
+}
+
+#easyadmin-roles .ea-review-title:focus {
+    outline: none;
+}
+
+#easyadmin-roles .ea-review-summary {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+}
+
+#easyadmin-roles .ea-review-note {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+    padding: 6px 8px;
+    border-left: 4px solid var(--ea-info-edge);
+    background: var(--ea-info-bg);
+}
+
+#easyadmin-roles .ea-review-note-error {
+    border-left-color: var(--ea-error-edge);
+    background: var(--ea-error-bg);
+}
+
+#easyadmin-roles .ea-review-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 4px 0 8px 0;
+    border-top: 1px solid var(--ea-grid);
+}
+
+#easyadmin-roles .ea-review-owner {
+    font-size: 14px;
+    color: var(--ea-fg);
+    margin: 12px 0 4px 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-review-lines {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+#easyadmin-roles .ea-review-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 3px 0;
+    border-bottom: 1px solid var(--ea-grid);
+}
+
+#easyadmin-roles .ea-review-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-roles .ea-review-where {
+    color: var(--ea-muted);
+    margin-right: 6px;
+}
+
+#easyadmin-roles .ea-review-item {
+    font-weight: 600;
+    margin-right: 6px;
+}
+
+#easyadmin-roles .ea-review-line-note {
+    display: block;
+    color: var(--ea-muted);
+    font-size: 12px;
+}
+
+#easyadmin-roles .ea-review-hidden {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    background: var(--ea-badge-bg);
+    color: var(--ea-badge-fg);
+}
+
+/* A long value is one line with an ellipsis; hovering or focusing it (it is a tab stop) shows all of it,
+   wrapped and capped in height so a 4,096-character value cannot push the rest of the list away. */
+#easyadmin-roles .ea-review-cut {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: bottom;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#easyadmin-roles .ea-review-cut:hover,
+#easyadmin-roles .ea-review-cut:focus {
+    white-space: normal;
+    overflow-y: auto;
+    max-height: 8em;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+}
+
+#easyadmin-roles .ea-review-discard {
+    flex: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-roles .ea-review-discard:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-roles .ea-review .btn:focus-visible,
+#easyadmin-roles .ea-review-discard:focus-visible,
+#easyadmin-roles .ea-review-cut:focus {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-roles .ea-review-actions {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+#easyadmin-roles .ea-review-line[data-kind="tick"] .ea-review-change {
+    white-space: nowrap;
+}
+
+/*
+ * The key above the grid: a row of samples of the cell looks, each with a label. A sample takes
+ * the grid's own state classes and shares the grid's rules (see the rules for ea-effective,
+ * ea-changed and ea-added above), so it cannot drift from the real cell. It is for the eye
+ * only: it ignores the pointer, and the page also hides it from assistive technology.
+ */
+#easyadmin-roles .ea-legend {
+    margin: 0 0 8px 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-key {
+    list-style: none;
+    margin: 0 0 4px 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+}
+
+#easyadmin-roles .ea-key li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+}
+
+#easyadmin-roles .ea-key-sample {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 28px;
+    height: 22px;
+    padding: 0 4px;
+    border: 1px solid var(--ea-grid);
+    background: var(--ea-bg);
+    pointer-events: none;
+}
+
+#easyadmin-roles .ea-key-sample input[type="checkbox"] {
+    margin: 0;
+}
+
+#easyadmin-roles .ea-key-sample.ea-key-badge {
+    border: 0;
+    background: none;
+    padding: 0;
+}
+
+#easyadmin-roles .ea-key-sample .ea-badge {
+    margin-left: 0;
+}
+
+#easyadmin-roles .ea-key-sample .ea-key-text {
+    min-width: 5em;
+    text-align: left;
+    color: var(--ea-muted);
+}
+
+#easyadmin-roles .ea-key-sample .ea-imported {
+    margin-top: 0;
+}
+
+#easyadmin-roles .ea-legend-note,
+#easyadmin-roles .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
+}
+
+#easyadmin-roles .ea-help {
+    margin: 4px 0 0 0;
+}
+
+#easyadmin-roles .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-roles .ea-help summary:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
+}
+
+/* How many users hold a role (item 182), after the name. Small and muted like the Clone button's
+   text, so a header stays one line. The count is a link: the colour is not the only cue, it is
+   underlined on hover and focus, and a 0 or "not shown" is plain text, never a link. */
+#easyadmin-roles .ea-table th.ea-role .ea-role-users {
+    margin: 0 0 0 8px;
+    font-size: 11px;
+    color: var(--ea-muted);
+    vertical-align: middle;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users {
+    color: var(--ea-link);
+    text-decoration: none;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:hover,
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:focus-visible {
+    text-decoration: underline;
+}
+
+#easyadmin-roles .ea-table th.ea-role a.ea-role-users:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
 }

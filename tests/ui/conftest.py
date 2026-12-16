@@ -134,3 +134,44 @@ def shot(web, artifacts):
 def page_log(web):
     """Console errors and uncaught exceptions for a tab: ``page_log(tab).page_errors``."""
     return web.page_log
+
+
+# What the page drew behind the panel, and what the alert drew: the first opaque ancestor
+# background (the page's own rule: dark when its relative luminance is below 0.2) and the
+# alert's computed background and class on the root.
+_ALERT_THEME_JS = """([rootSel, alertSel]) => {
+    const root = document.querySelector(rootSel);
+    const alert = document.querySelector(alertSel);
+    const lin = (v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    let behind = null;
+    for (let n = root.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+        const m = /rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,\\s/]+([\\d.]+%?))?/
+            .exec(getComputedStyle(n).backgroundColor || '');
+        if (!m || (m[4] !== undefined && parseFloat(m[4]) === 0)) { continue; }
+        behind = 0.2126 * lin(+m[1]) + 0.7152 * lin(+m[2]) + 0.0722 * lin(+m[3]);
+        break;
+    }
+    return {pageDark: behind !== null && behind < 0.2, rootDark: root.classList.contains('ea-dark'),
+            alertBg: getComputedStyle(alert).backgroundColor};
+}"""
+
+# --ea-error-bg in the two palettes of the three stylesheets (#4a1f1c and #fdecea).
+ALERT_BG = {"dark": "rgb(74, 31, 28)", "light": "rgb(253, 236, 234)"}
+
+
+@pytest.fixture
+def alert_follows_theme():
+    """Assert the 'could not start' alert is drawn in the palette of the theme the page is in.
+
+    Returns the theme Splunk drew ("dark" or "light"). On a working page the saved user theme
+    wins over ``?theme=``, but the reload that enforces it lives in easyadmin_common.js, the
+    file missing in this state, so ``open_view(..., theme=...)`` decides; callers assert the
+    returned theme is the one they asked for, so neither branch passes by default.
+    """
+    def check(page, root, alert):
+        seen = page.evaluate(_ALERT_THEME_JS, [root, alert])
+        theme = "dark" if seen["pageDark"] else "light"
+        assert seen["rootDark"] == seen["pageDark"], seen
+        assert seen["alertBg"] == ALERT_BG[theme], (theme, seen)
+        return theme
+    return check

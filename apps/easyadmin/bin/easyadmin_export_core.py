@@ -52,7 +52,6 @@ they are never in the package.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
-import base64
 import gzip
 import io
 import logging
@@ -60,12 +59,13 @@ import re
 import tarfile
 
 import easyadmin_conf_core as conf_core
+import easyadmin_core as core
 from easyadmin_core import EasyAdminError
 
 logger = logging.getLogger("easyadmin")
 
 # Bounds on what one request reads and packs. The package is held in memory
-# three times (raw files, gzip, base64), so these keep a request to a few
+# three times (raw files, gzip, the response), so these keep a request to a few
 # hundred MB at worst. The reader stops at cap + 1 rather than trusting sizes.
 MAX_EXPORT_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_FILES = 20000
@@ -98,11 +98,6 @@ FIXED_MTIME = 1577836800
 # What a .meta file calls its app-wide stanza. parse_conf reads "[]" as the
 # default stanza, which would write back as "[default]": a different thing.
 _META_ROOT = "__easyadmin_meta_root__"
-
-
-def _megabytes(count):
-    value = round(count / (1024.0 * 1024.0), 1)
-    return ("%d MB" % value) if value == int(value) else ("%.1f MB" % value)
 
 
 # ------------------------------------------------------------------ conf text
@@ -178,6 +173,11 @@ def _clean_path(path):
     if not path or path.startswith("/") or "\\" in path or "" in parts or "." in parts or ".." in parts:
         raise EasyAdminError("The app has a file name that cannot be packed: %s" % path[:80], status=500)
     return parts
+
+
+def _is_compiled(path):
+    """Compiled Python, which the summary counts instead of naming."""
+    return "__pycache__" in path.split("/")[:-1] or path.endswith(".pyc") or path.endswith(".pyo")
 
 
 def _left_out(path):
@@ -269,7 +269,7 @@ def check_caps(entries):
     total = sum(len(data) for _path, data, _mode in entries)
     if total > MAX_EXPORT_BYTES:
         raise EasyAdminError("The app is %s, over the %s an export may hold."
-                             % (_megabytes(total), _megabytes(MAX_EXPORT_BYTES)), status=413)
+                             % (core.megabytes(total), core.megabytes(MAX_EXPORT_BYTES)), status=413)
 
 
 def _info(path, mode, size=0, directory=False):
@@ -335,7 +335,7 @@ def parse_export_query(query):
 
 
 def export_app(gateway, query, user="unknown"):
-    """The JSON payload for one export, or an error with its status.
+    """The archive for one export as a core.FileResult, or an error with its status.
 
     Refused without admin_all_objects: the files are read from disk, which
     bypasses splunkd's per-object permissions, and ``local`` can hold any
@@ -351,5 +351,11 @@ def export_app(gateway, query, user="unknown"):
     contents = "config" if config_only else "all"
     logger.info("User %s exported app %s: merged=%s contents=%s format=%s files=%d bytes=%d left_out=%d",
                 user, app, info["merged"], contents, fmt, info["files"], len(package), len(info["excluded"]))
-    return {"filename": name, "bytes": len(package), "files": info["files"], "merged": info["merged"],
-            "contents": contents, "format": fmt, "excluded": info["excluded"], "data": base64.b64encode(package).decode("ascii")}
+    # Compiled Python is only counted: an installed app has dozens, and the
+    # summary travels in a response header.
+    compiled = [path for path in info["excluded"] if _is_compiled(path)]
+    summary = {"filename": name, "bytes": len(package), "files": info["files"], "merged": info["merged"],
+               "contents": contents, "format": fmt,
+               "excluded": [path for path in info["excluded"] if not _is_compiled(path)],
+               "excluded_compiled": len(compiled)}
+    return core.FileResult(name, package, "application/gzip", summary)

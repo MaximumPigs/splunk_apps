@@ -3,14 +3,17 @@
 New code, so before it existed these tests failed with an AttributeError.
 """
 
+import base64
 import importlib
 import io
+import json
 import os
 import sys
 import types
 
 import pytest
 
+import easyadmin_core as core
 import easyadmin_export_core as export
 from easyadmin_core import EasyAdminError, GatewayError
 
@@ -280,6 +283,16 @@ def test_an_object_file_over_the_cap_is_a_413_not_a_missing_file(conf_reader, mo
     assert caught.value.status == 413
 
 
+def test_the_readers_413_wording_is_the_shared_megabytes(conf_reader, monkeypatch):
+    """The conf reader's 413 names the cap through easyadmin_core.megabytes, not a copy of it."""
+    import easyadmin_core as core
+    monkeypatch.setattr(core, "megabytes", lambda count: "<%d bytes>" % count)
+    monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 3)
+    with pytest.raises(GatewayError) as caught:
+        conf_reader.read_object_file("demo", None, "views", "v.xml")
+    assert str(caught.value) == "The selected files are over the <3 bytes> an export may hold."
+
+
 def test_the_reader_keeps_one_budget_across_files(conf_reader, monkeypatch):
     monkeypatch.setattr(export, "MAX_EXPORT_BYTES", 8)
     conf_reader.read_object_file("demo", None, "views", "v.xml")
@@ -378,3 +391,49 @@ def test_the_gateway_has_the_new_readers(apps_rest, etc, monkeypatch):
     assert gateway.read_object_file("demo", None, "views", "v.xml")["local"] == b"<l/>"
     assert gateway.read_lookup_file("demo", None, "x.csv") == b"a\n"
     assert "local" in gateway.read_own_meta("demo", None)
+
+
+def _answer(apps_rest, monkeypatch, result):
+    """AppsHandler.handle's answer when the core returns ``result`` as ``(status, payload)``."""
+    monkeypatch.setattr(apps_rest.apps_core, "handle_request", lambda *args, **kwargs: result)
+    request = {"method": "GET", "query": [["export", "demo"]], "session": {"user": "admin", "authtoken": "t"}}
+    return apps_rest.AppsHandler("", "").handle(json.dumps(request))
+
+
+def test_a_refused_export_is_json_with_no_download_headers(apps_rest, monkeypatch):
+    # The live test checks the same through splunkd; this pins the handler's own answer.
+    answer = _answer(apps_rest, monkeypatch, (404, core.error_payload("No app named x.")))
+    assert answer["status"] == 404
+    assert answer["headers"] == {"Content-Type": "application/json"}
+    assert "payload_base64" not in answer
+    assert json.loads(answer["payload"])["messages"][0]["text"] == "No app named x."
+
+
+def test_an_export_is_the_file_itself_with_download_headers(apps_rest, monkeypatch):
+    summary = {"filename": "demo-1.0.spl", "bytes": 4, "excluded": []}
+    result = core.FileResult("demo-1.0.spl", b"\x1f\x8b\x00\xff", "application/gzip", summary)
+    answer = _answer(apps_rest, monkeypatch, (200, result))
+    assert answer["status"] == 200 and "payload" not in answer
+    assert base64.b64decode(answer["payload_base64"]) == b"\x1f\x8b\x00\xff"
+    assert answer["headers"]["Content-Disposition"] == 'attachment; filename="demo-1.0.spl"'
+    assert json.loads(answer["headers"]["X-EasyAdmin-Export"])["filename"] == "demo-1.0.spl"
+
+
+def test_an_export_that_cannot_be_named_is_a_json_refusal(apps_rest, monkeypatch):
+    result = core.FileResult("../evil", b"x", "application/gzip", {"bytes": 1})
+    answer = _answer(apps_rest, monkeypatch, (200, result))
+    assert answer["status"] == 500 and answer["headers"] == {"Content-Type": "application/json"}
+    assert "payload_base64" not in answer
+    assert json.loads(answer["payload"])["messages"][0]["text"] == "Easy Admin could not name the download."
+
+
+def test_an_unexpected_error_is_a_json_500_that_tells_nothing_about_the_cause(apps_rest, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("token=secret-value in /opt/splunk/etc/apps")
+
+    monkeypatch.setattr(apps_rest.apps_core, "handle_request", boom)
+    request = {"method": "GET", "query": [["export", "demo"]], "session": {"user": "admin", "authtoken": "t"}}
+    answer = apps_rest.AppsHandler("", "").handle(json.dumps(request))
+    assert answer["status"] == 500 and answer["headers"] == {"Content-Type": "application/json"}
+    assert "secret-value" not in answer["payload"] and "/opt/splunk" not in answer["payload"]
+    assert json.loads(answer["payload"])["messages"][0]["text"].startswith("Easy Admin hit an unexpected error.")

@@ -272,3 +272,110 @@ def test_malformed_submit_is_rejected_with_400(splunk, scratch_role):
     assert caught.value.status == 400
     assert "not a role attribute this app edits" in str(caught.value)
     assert _values(splunk, scratch_role) == {"main"}
+
+
+def test_a_setting_over_4096_characters_is_refused_whole_and_4096_emoji_are_stored(splunk, scratch_role):
+    """Item 165: the endpoint counts characters, not UTF-16 units, and refuses the whole save
+    for one value over the limit. The role page marks such a value before it is sent."""
+    before = _text(splunk, scratch_role, "srchFilter")
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchFilter", "A" * 4097, before),
+                         _grant(scratch_role, "_internal")])
+    assert caught.value.status == 400
+    assert "longer than 4096" in str(caught.value)
+    assert _text(splunk, scratch_role, "srchFilter") == before
+    assert _values(splunk, scratch_role) == {"main"}
+
+    emoji = "\U0001F600" * 4096
+    summary = _submit(splunk, [_setting(scratch_role, "srchFilter", emoji, before)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "srchFilter") == emoji
+
+
+def test_a_negative_limit_is_refused_whole_and_a_negative_time_is_written(splunk, scratch_role):
+    """Item 173: splunkd refuses a negative job limit (even -0) for that role's whole update, so
+    the endpoint refuses it first, before any write; a time field takes -1."""
+    before = _text(splunk, scratch_role, "srchJobsQuota")
+    for text in ("-1", "-0"):
+        with pytest.raises(SplunkError) as caught:
+            _submit(splunk, [_grant(scratch_role, "_internal"),
+                             _setting(scratch_role, "srchJobsQuota", text, before)])
+        assert caught.value.status == 400
+        assert "srchJobsQuota must be 0 or more" in str(caught.value)
+        assert _text(splunk, scratch_role, "srchJobsQuota") == before
+        assert _values(splunk, scratch_role) == {"main"}
+    previous = _text(splunk, scratch_role, "srchTimeWin")
+    # -7, not -1: a new role may already hold -1, which would be "unchanged", not written.
+    summary = _submit(splunk, [_setting(scratch_role, "srchTimeWin", "-7", previous)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "srchTimeWin") == "-7"
+
+
+def test_whole_numbers_are_capped_where_splunkd_still_reads_them_back_exactly(splunk, scratch_role):
+    """Item 173: the cap is the premise (2^53 - 1 reads back as written), so a Splunk that
+    changes it fails here."""
+    before = _text(splunk, scratch_role, "srchDiskQuota")
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchDiskQuota", "9007199254740992", before)])
+    assert caught.value.status == 400
+    assert "srchDiskQuota must be at most 9007199254740991" in str(caught.value)
+    assert _text(splunk, scratch_role, "srchDiskQuota") == before
+    summary = _submit(splunk, [_setting(scratch_role, "srchDiskQuota", "9007199254740991", before)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "srchDiskQuota") == "9007199254740991"
+    previous = _text(splunk, scratch_role, "srchTimeWin")
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchTimeWin", "-9007199254740992", previous)])
+    assert "srchTimeWin must be at least -9007199254740991" in str(caught.value)
+
+
+def test_the_resources_model_carries_each_whole_number_range(splunk, scratch_role):
+    fields = {f["name"]: f for f in _tab(splunk.request("GET", ENDPOINT), "resources")["fields"]}
+    for name in ("cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+                 "rtSrchJobsQuota", "srchDiskQuota"):
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (0, 9007199254740991)
+    for name in ("srchTimeWin", "srchTimeEarliest"):
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (-9007199254740991, 9007199254740991)
+    assert "minimum" not in fields["defaultApp"]
+
+
+def test_the_default_app_is_a_choice_of_the_apps_the_account_can_see(splunk, scratch_role):
+    """Item 192: the model offers the installed apps (the same list User management reads)."""
+    model = splunk.request("GET", ENDPOINT)
+    fields = {f["name"]: f for f in _tab(model, "resources")["fields"]}
+    assert fields["defaultApp"]["kind"] == "app"
+    assert "search" in model["apps"]
+    assert model["apps"] == sorted(set(model["apps"]), key=lambda n: (n.lower(), n))
+
+
+def test_an_unknown_default_app_is_refused_whole_and_a_known_or_empty_one_is_written(splunk, scratch_role):
+    """Item 192: splunkd refuses an unknown default app for that role alone, which lost the role's
+    other changes while other roles were written; the endpoint refuses it first, before any write.
+    The match is exact (splunkd's is: 'Search' is not 'search')."""
+    before = _text(splunk, scratch_role, "defaultApp")
+    for name in ("splktest_nosuchapp", "Search"):
+        with pytest.raises(SplunkError) as caught:
+            _submit(splunk, [_grant(scratch_role, "_internal"),
+                             _setting(scratch_role, "defaultApp", name, before)])
+        assert caught.value.status == 400
+        assert ('Change 2: default app "%s" for role %s is not an app your account can see.'
+                % (name, scratch_role)) in str(caught.value)
+        assert _text(splunk, scratch_role, "defaultApp") == before
+        assert _values(splunk, scratch_role) == {"main"}
+    summary = _submit(splunk, [_grant(scratch_role, "_internal"),
+                               _setting(scratch_role, "defaultApp", "search", before)])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "defaultApp") == "search"
+    summary = _submit(splunk, [_setting(scratch_role, "defaultApp", "", "search")])
+    assert summary["updated"] == 1
+    assert _text(splunk, scratch_role, "defaultApp") == ""
+
+
+def test_a_list_of_1001_provider_values_is_refused(splunk, scratch_role):
+    before = _values(splunk, scratch_role, "srchFederatedProvidersAllowed")
+    values = ["splktest_%d" % n for n in range(1001)]
+    with pytest.raises(SplunkError) as caught:
+        _submit(splunk, [_setting(scratch_role, "srchFederatedProvidersAllowed", values, sorted(before))])
+    assert caught.value.status == 400
+    assert "at most 1000" in str(caught.value)
+    assert _values(splunk, scratch_role, "srchFederatedProvidersAllowed") == before

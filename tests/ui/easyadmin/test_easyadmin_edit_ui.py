@@ -104,27 +104,31 @@ def _open_tab(page, label):
     page.wait_for_selector(READY)
 
 
-def _save(page, accept=True):
-    """Click Save; answer the confirmation. Returns the confirmation's text."""
-    seen = {}
+def _review_text(page):
+    """What the Review changes panel says: its summary, then each note, as the old confirmation did."""
+    summary = page.locator(ROOT + " .ea-review-summary").inner_text()
+    notes = page.locator(ROOT + " .ea-review-note").all_inner_texts()
+    return "\n\n".join([summary] + notes)
 
-    def answer(dialog):
-        seen["message"] = dialog.message
-        if accept:
-            dialog.accept()
-        else:
-            dialog.dismiss()
-    page.once("dialog", answer)
+
+def _save(page, accept=True):
+    """Click Save; read the review; Apply (or Keep editing). Returns the review's text."""
     page.locator(ROOT + " .ea-save").click()
-    if accept:
-        page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
-        # After a save the page shows its message, then calls load(), which
-        # first re-renders the OLD model with "Working..." and only later the
-        # new one. The message alone appears during that intermediate render,
-        # so also wait for "Working..." to go: only then is the new model shown.
-        page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
-        page.wait_for_selector(READY)
-    return seen.get("message")
+    page.wait_for_selector(ROOT + " .ea-review")
+    message = _review_text(page)
+    if not accept:
+        page.locator(ROOT + " .ea-review-keep").click()
+        page.locator(ROOT + " .ea-review").wait_for(state="detached")
+        return message
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    # After a save the page shows its message, then calls load(), which
+    # first re-renders the OLD model with "Working..." and only later the
+    # new one. The message alone appears during that intermediate render,
+    # so also wait for "Working..." to go: only then is the new model shown.
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    return message
 
 
 def _role(splunk_client, role):
@@ -502,11 +506,16 @@ def test_imported_value_is_shown_under_a_setting(open_view, sandbox, shot):
         _open_tab(page, label)
         shot(page, "tab-" + label.lower())
     legend = page.locator(ROOT + " .ea-legend")
+    # The wording is behind "How this page works"; open it so every word is read.
+    legend.locator("summary").click()
     # Only a tab with list fields explains lists.
     assert "comma-separated" not in legend.inner_text()
     _open_tab(page, "Resources")
     shot(page, "tab-resources")
-    assert "A search job limit of 0 means no limit. A time limit of -1 is unset." in legend.inner_text()
+    # The value note is in view without opening anything: it is not inside the disclosure.
+    assert page.locator(ROOT + " .ea-legend-note").inner_text() == \
+        "A search job limit of 0 means no limit. A time limit of -1 is unset."
+    assert page.locator(ROOT + " .ea-help .ea-legend-note").count() == 0
     assert "comma-separated" not in legend.inner_text()
     cell = _cell(_setting(page, child, "srchJobsQuota"))
     assert re.match(r"^imported: \d+$", cell.locator(".ea-imported").inner_text().strip())
@@ -537,7 +546,7 @@ def _column_filter(page, text):
 
 def _rows(page):
     """The role names drawn, exactly (never has_text: names share prefixes)."""
-    return [n.strip() for n in page.locator(ROOT + " th.ea-role").all_inner_texts()]
+    return [n.strip() for n in page.locator(ROOT + " th.ea-role .ea-role-name").all_inner_texts()]
 
 
 def _empty(page):
@@ -1175,7 +1184,8 @@ def _open_capped(web, page, cap):
 
 
 def _click_save_recording(page):
-    """Click Save and return every dialog and every request to the endpoint it caused."""
+    """Click Save and return what it asked (the review's text, or a native dialog's) and every request
+    to the endpoint it caused. An open review is answered with Keep editing, so nothing is sent."""
     dialogs = []
     posts = []
 
@@ -1190,6 +1200,9 @@ def _click_save_recording(page):
     page.on("request", seen)
     page.locator(ROOT + " .ea-save").click()
     page.wait_for_timeout(300)  # a request that was going to be sent has been by now
+    if page.locator(ROOT + " .ea-review").count():
+        dialogs.append(_review_text(page))
+        page.locator(ROOT + " .ea-review-keep").click()
     page.remove_listener("dialog", refuse)
     page.remove_listener("request", seen)
     return dialogs, posts
@@ -1201,7 +1214,7 @@ def test_a_save_over_the_cap_is_refused_before_it_is_sent_and_keeps_every_edit(
     box = _box(page, role, "_internal")
     box.check()
     dialogs, posts = _click_save_recording(page)
-    assert dialogs == []   # nothing was asked: the page refused before the confirmation
+    assert dialogs == []   # nothing was asked: the page refused before the review opened
     assert posts == []     # and nothing was sent
     message = page.locator(ERROR)
     assert message.get_attribute("role") == "alert"
@@ -1295,3 +1308,520 @@ def test_a_column_box_reload_and_an_added_columns_x_each_end_the_refusal(web, pa
     assert page.locator(ERROR).count() == 0
     assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip().startswith(
         'Discarded the added column "splktest_added_cap"')
+
+
+# ------------- a setting value the server would refuse, marked as it is typed (item 165)
+
+SEARCH_FILTER = "srchFilter"
+PROVIDERS = "srchFederatedProvidersAllowed"
+QUOTA = "srchJobsQuota"
+EMOJI = "\U0001f600"
+
+
+def _long_note(count):
+    return "Too long to save: {:,} characters. Easy Admin saves at most 4,096.".format(count)
+
+
+def _problem(page, role, field):
+    return _cell(_setting(page, role, field)).locator(".ea-setting-problem")
+
+
+def _marked(page, role, field):
+    return _setting(page, role, field).get_attribute("aria-invalid") == "true"
+
+
+def _save_label(page):
+    return page.locator(ROOT + " .ea-save").inner_text().strip()
+
+
+def _distinct(count):
+    return ",".join("v%d" % n for n in range(count))
+
+
+# The note's colour in each palette (--ea-danger in easyadmin_roles.css).
+DANGER = {"light": "rgb(176, 40, 27)", "dark": "rgb(255, 138, 128)"}
+
+
+def _draw_palette(page, theme):
+    """Draw the page's own content in ``theme`` by setting the class the page sets itself.
+
+    ?theme= alone does not do it: the page follows the signed-in user's saved theme, so on a box
+    whose user prefers dark a "light" screenshot came out dark. Splunk's chrome around the panel
+    keeps its theme; any render() puts the page's own theme back."""
+    page.evaluate("([root, dark]) => root.classList.toggle('ea-dark', dark)",
+                  [page.locator(ROOT).element_handle(), theme == "dark"])
+
+
+def _colour(locator):
+    return locator.evaluate("node => getComputedStyle(node).color")
+
+
+def test_a_setting_over_4096_characters_is_marked_as_typed_and_not_staged(open_view, role, shot):
+    page = open_view(APP, VIEW, theme="light", ready=READY)
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)                       # no blur: the mark comes while typing
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    assert _problem(page, role, SEARCH_FILTER).get_attribute("role") == "alert"
+    assert field.get_attribute("aria-describedby") == \
+        _problem(page, role, SEARCH_FILTER).get_attribute("id")
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    assert page.locator(ROOT + " .ea-save").is_disabled()
+    assert "ea-changed" not in _classes(_cell(field))
+    assert page.locator(ROOT + " .ea-tab-count").count() == 0
+    assert field.input_value() == "A" * 5000
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    _draw_palette(page, "light")
+    assert _colour(_problem(page, role, SEARCH_FILTER)) == DANGER["light"]
+    shot(page, "role_management-setting-too-long-light")
+    # A redraw (tab switch) keeps what was typed and the mark.
+    _open_tab(page, "Resources")
+    _open_tab(page, "Restrictions")
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    # So does Reload, which draws the grid again from the server.
+    page.locator(ROOT + " .ea-actions button:text-is('Reload')").click()
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+    # The same in the dark theme.
+    page = open_view(APP, VIEW, theme="dark", ready=READY)
+    _open_tab(page, "Restrictions")
+    _setting(page, role, SEARCH_FILTER).fill("B" * 4100)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4100)
+    _draw_palette(page, "dark")
+    assert _colour(_problem(page, role, SEARCH_FILTER)) == DANGER["dark"]
+    shot(page, "role_management-setting-too-long-dark")
+
+
+def test_4096_characters_are_accepted_and_counted_as_characters(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 4097)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4097)
+    field.fill("A" * 4096)
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _save_label(page) == "Save 1 change(s)"
+    # 4,096 emoji are 8,192 UTF-16 units but 4,096 characters, as the server counts them.
+    field.fill(EMOJI * 4096)
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill(EMOJI * 4097)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(4097)
+    # Spaces around the text do not count: the page saves it trimmed.
+    field.fill("  " + "A" * 4096 + "  ")
+    assert not _marked(page, role, SEARCH_FILTER)
+
+
+def test_a_whole_number_field_is_marked_the_same_way(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    field.fill("1" * 5000)
+    assert _problem(page, role, QUOTA).inner_text() == _long_note(5000)
+    field.blur()
+    assert _save_label(page) == "Save changes"
+
+
+# ------------- a whole number the server would refuse, marked as it is typed (item 173)
+
+TIME_WIN = "srchTimeWin"
+STANDARD_USER_LIMIT = "Standard user search limit"
+NEGATIVE = "Cannot be negative. Enter 0 or more."
+NOT_WHOLE_LIMIT = "Not a whole number. Enter digits only, such as 10."
+NOT_WHOLE_TIME = ("Not a whole number. Enter digits, with a minus sign if negative, "
+                  "such as 3600 or -1.")
+TOO_LARGE = "Too large to save. Easy Admin saves at most 9,007,199,254,740,991."
+TOO_SMALL = "Too small to save. Easy Admin saves at least -9,007,199,254,740,991."
+LIMIT_FIELDS = ("cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+                "rtSrchJobsQuota", "srchDiskQuota")
+
+
+@pytest.fixture
+def time_role(sandbox):
+    """A role whose search time window is 0, so -1 is a change."""
+    return sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", srchTimeWin="0")
+
+
+def test_a_negative_limit_is_marked_as_typed_and_not_staged(roles_page, role, shot):
+    page = roles_page
+    _open_tab(page, "Resources")
+    for field_name in LIMIT_FIELDS:
+        field = _setting(page, role, field_name)
+        field.fill("-1")                          # no blur: the mark comes while typing
+        assert _marked(page, role, field_name), field_name
+        assert _problem(page, role, field_name).inner_text() == NEGATIVE
+        assert _problem(page, role, field_name).get_attribute("role") == "alert"
+        assert field.get_attribute("aria-describedby") == \
+            _problem(page, role, field_name).get_attribute("id")
+        field.fill("-0")
+        assert _problem(page, role, field_name).inner_text() == NEGATIVE
+        field.blur()
+        assert _save_label(page) == "Save changes"
+        assert page.locator(ROOT + " .ea-save").is_disabled()
+        assert "ea-changed" not in _classes(_cell(field))
+        assert page.locator(ROOT + " .ea-tab-count").count() == 0
+        assert field.input_value() == "-0"
+        assert _discard(page, role, field_name).count() == 1
+    field = _setting(page, role, QUOTA)
+    field.fill("-1")
+    _draw_palette(page, "light")
+    assert _colour(_problem(page, role, QUOTA)) == DANGER["light"]
+    shot(page, "role_management-setting-negative-light")
+    _draw_palette(page, "dark")
+    assert _colour(_problem(page, role, QUOTA)) == DANGER["dark"]
+    shot(page, "role_management-setting-negative-dark")
+
+
+def test_text_that_is_not_a_whole_number_is_marked_and_an_emptied_field_is_judged_on_leaving(
+        roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    for text in ("abc", "1.5", "1e3", "+5", "10 20"):
+        field.fill(text)
+        assert _problem(page, role, QUOTA).inner_text() == NOT_WHOLE_LIMIT, text
+    time = _setting(page, role, TIME_WIN)
+    time.fill("abc")
+    assert _problem(page, role, TIME_WIN).inner_text() == NOT_WHOLE_TIME
+    # Emptied: not judged while typing, judged on leaving.
+    field.fill("")
+    assert _problem(page, role, QUOTA).count() == 0 and not _marked(page, role, QUOTA)
+    field.blur()
+    assert _problem(page, role, QUOTA).inner_text() == NOT_WHOLE_LIMIT
+    assert _save_label(page) == "Save changes"
+    assert _discard(page, role, QUOTA).count() == 1
+
+
+def test_an_unfinished_minus_sign_is_not_marked_and_a_time_field_takes_a_negative_number(
+        open_view, time_role, sandbox_client):
+    # Opened here, not through roles_page: the role must exist before the page lists the roles.
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    role = time_role
+    _open_tab(page, "Resources")
+    field = _setting(page, role, TIME_WIN)
+    assert field.input_value() == "0"
+    field.fill("")
+    field.press_sequentially("-")
+    assert _problem(page, role, TIME_WIN).count() == 0 and not _marked(page, role, TIME_WIN)
+    field.press_sequentially("1")
+    assert _problem(page, role, TIME_WIN).count() == 0 and not _marked(page, role, TIME_WIN)
+    field.blur()
+    assert not _marked(page, role, TIME_WIN)
+    assert _save_label(page) == "Save 1 change(s)"
+    assert "ea-changed" in _classes(_cell(field))
+    _save(page)
+    assert str(_role(sandbox_client, role)[TIME_WIN]) == "-1"   # splunkd gives a number
+
+
+def test_the_largest_whole_number_is_accepted_and_one_more_is_marked(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    field.fill("9007199254740992")
+    assert _problem(page, role, QUOTA).inner_text() == TOO_LARGE
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    field.fill("9007199254740991")
+    field.blur()
+    assert not _marked(page, role, QUOTA)
+    assert _save_label(page) == "Save 1 change(s)"
+    time = _setting(page, role, TIME_WIN)
+    time.fill("-9007199254740992")
+    assert _problem(page, role, TIME_WIN).inner_text() == TOO_SMALL
+    time.fill("-9007199254740991")
+    assert not _marked(page, role, TIME_WIN)
+    # Leading zeros and spaces are accepted; the page saves the text trimmed.
+    field.fill("  007 ")
+    assert not _marked(page, role, QUOTA)
+
+
+def test_returning_a_whole_number_to_the_loaded_value_leaves_it_unmarked_and_unstaged(
+        roles_page, role):
+    page = roles_page
+    _open_tab(page, "Resources")
+    field = _setting(page, role, QUOTA)
+    loaded = field.input_value()
+    field.fill("-1")
+    field.blur()
+    assert _discard(page, role, QUOTA).count() == 1
+    field.fill(" " + loaded + " ")
+    field.blur()
+    assert not _marked(page, role, QUOTA)
+    assert _problem(page, role, QUOTA).count() == 0
+    assert _save_label(page) == "Save changes"
+    assert "ea-changed" not in _classes(_cell(field))
+    assert _discard(page, role, QUOTA).count() == 0
+
+
+def test_a_refused_whole_number_survives_a_tab_change_and_is_named_when_other_changes_are_saved(
+        roles_page, role, sandbox_client):
+    page = roles_page
+    _box(page, role, "_internal").check()
+    _open_tab(page, "Resources")
+    before = _role(sandbox_client, role).get(QUOTA)
+    field = _setting(page, role, QUOTA)
+    field.fill("-1")
+    field.blur()
+    _open_tab(page, "Restrictions")
+    _open_tab(page, "Resources")
+    assert _setting(page, role, QUOTA).input_value() == "-1"
+    assert _problem(page, role, QUOTA).inner_text() == NEGATIVE
+    message = _save(page)
+    assert message.startswith("Apply 1 change(s) to 1 role(s)?")
+    assert message.endswith(
+        "\n\n1 setting cannot be saved as typed and is not included: %s / %s."
+        % (role, STANDARD_USER_LIMIT))
+    content = _role(sandbox_client, role)
+    assert "_internal" in _as_set(content["srchIndexesAllowed"])
+    assert content.get(QUOTA) == before
+    assert _setting(page, role, QUOTA).input_value() == "-1"
+    assert _problem(page, role, QUOTA).inner_text() == NEGATIVE
+
+
+def test_a_held_back_value_the_server_now_holds_is_dropped_on_reload(roles_page, role, sandbox):
+    """Review of item 173: text equal to the loaded value is neither marked nor held back, and
+    Reload applies the same rule when someone else saved that very text (splunkd stores a
+    4,097-character search filter). Before, the field lost its mark but kept its x, Discard
+    changes stayed on, and a save named it as left out."""
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    text = "A" * 4097
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill(text)
+    field.blur()
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    sandbox.update("role", role, srchFilter=text)        # "someone else", after load
+    page.locator(ROOT + " .ea-actions button:text-is('Reload')").click()
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == text
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _discard(page, role, SEARCH_FILTER).count() == 0
+    assert page.locator(ROOT + " .ea-discard").is_disabled()
+    assert _save_label(page) == "Save changes"
+
+
+def test_a_list_is_refused_for_too_many_values_or_one_long_value(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Providers")
+    field = _setting(page, role, PROVIDERS)
+    many = "Too many values to save: 1,001. Easy Admin saves at most 1,000."
+    field.fill(_distinct(1001))
+    assert _problem(page, role, PROVIDERS).inner_text() == many
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    # 1,001 entries of which two are the same are 1,000 values: the page sends them de-duplicated.
+    field.fill(_distinct(1000) + ",v0")
+    field.blur()
+    assert not _marked(page, role, PROVIDERS)
+    assert _save_label(page) == "Save 1 change(s)"
+    # Empty entries are not values.
+    field.fill("a,,b, ,")
+    assert not _marked(page, role, PROVIDERS)
+    # One value over the limit is named by its own length, not the list's.
+    field.fill("ok, " + "A" * 5000)
+    assert _problem(page, role, PROVIDERS).inner_text() == (
+        "Too long to save: one value is 5,000 characters. Easy Admin saves at most 4,096 per value.")
+    field.fill("A" * 4100 + "," + "B" * 6000)
+    assert "one value is 6,000 characters" in _problem(page, role, PROVIDERS).inner_text()
+    field.blur()
+    assert _save_label(page) == "Save changes"
+    # Both rules fail: the count wins, as the server checks it first.
+    field.fill(_distinct(1001) + "," + "A" * 5000)
+    assert _problem(page, role, PROVIDERS).inner_text().startswith("Too many values to save: 1,002.")
+
+
+def test_the_x_a_shorter_value_and_discard_changes_each_end_the_refusal(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    field = _setting(page, role, SEARCH_FILTER)
+    before = field.input_value()
+    field.fill("sourcetype=splktest")
+    field.blur()
+    assert _save_label(page) == "Save 1 change(s)"
+    field.fill("A" * 5000)
+    field.blur()
+    # The staged edit is gone with the text that replaced it; the x stays to put the value back.
+    assert _save_label(page) == "Save changes"
+    assert _discard(page, role, SEARCH_FILTER).count() == 1
+    _discard(page, role, SEARCH_FILTER).click()
+    assert field.input_value() == before
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _is_focused(field)
+    assert _discard(page, role, SEARCH_FILTER).count() == 0
+    # Not only the screen: a redraw must not bring the refused text back.
+    _open_tab(page, "Resources")
+    _open_tab(page, "Restrictions")
+    assert _setting(page, role, SEARCH_FILTER).input_value() == before
+    assert not _marked(page, role, SEARCH_FILTER)
+
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)
+    field.blur()
+    field.fill("sourcetype=splktest")
+    field.blur()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).count() == 0
+    assert _save_label(page) == "Save 1 change(s)"
+
+    field.fill("A" * 5000)
+    field.blur()
+    page.locator(ROOT + " .ea-discard").click()       # discard what is staged, then the refusal
+    page.locator(ROOT + " .ea-discard").wait_for(state="visible")
+    field = _setting(page, role, SEARCH_FILTER)
+    field.fill("A" * 5000)
+    field.blur()
+    assert page.locator(ROOT + " .ea-discard").is_enabled()   # only a refused value exists
+    page.locator(ROOT + " .ea-discard").click()
+    assert not _marked(page, role, SEARCH_FILTER)
+    assert _setting(page, role, SEARCH_FILTER).input_value() == before
+
+
+def test_saving_other_changes_says_the_long_value_is_left_out(
+        roles_page, role, sandbox_client):
+    page = roles_page
+    _box(page, role, "_internal").check()
+    _open_tab(page, "Restrictions")
+    before = _role(sandbox_client, role).get(SEARCH_FILTER)
+    _setting(page, role, SEARCH_FILTER).fill("A" * 5000)
+    _setting(page, role, SEARCH_FILTER).blur()
+    message = _save(page)
+    assert message.startswith("Apply 1 change(s) to 1 role(s)?")
+    assert message.endswith(
+        "\n\n1 setting cannot be saved as typed and is not included: %s / Search filter." % role)
+    content = _role(sandbox_client, role)
+    assert "_internal" in _as_set(content["srchIndexesAllowed"])
+    assert content.get(SEARCH_FILTER) == before
+    assert _setting(page, role, SEARCH_FILTER).input_value() == "A" * 5000
+    assert _marked(page, role, SEARCH_FILTER)
+    assert _problem(page, role, SEARCH_FILTER).inner_text() == _long_note(5000)
+
+
+def test_leaving_with_only_a_refused_value_asks_first(roles_page, role):
+    page = roles_page
+    _open_tab(page, "Restrictions")
+    _setting(page, role, SEARCH_FILTER).fill("A" * 5000)
+    _setting(page, role, SEARCH_FILTER).blur()
+    seen = []
+
+    def answer(dialog):
+        seen.append(dialog.type)
+        dialog.accept()
+    page.on("dialog", answer)
+    page.close(run_before_unload=True)
+    page.wait_for_event("close")
+    assert seen == ["beforeunload"]
+
+
+# ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
+
+HELP = ROOT + " details.ea-help"
+
+
+def test_the_help_is_closed_at_first_opens_from_the_keyboard_and_survives_a_redraw(open_view, role):
+    page = open_view(APP, VIEW, ready=READY)
+    assert page.locator(HELP).count() == 1
+    assert page.locator(HELP).get_attribute("open") is None
+    assert page.locator(ROOT + " .ea-key .ea-key-label").all_inner_texts() == [
+        "Ticked: on the role", "Shaded: inherited", "Outlined: unsaved", "Amber: added here"]
+    # Closed: the wording is not on screen.
+    assert "Click an outlined cell again" not in page.locator(ROOT + " .ea-legend").inner_text()
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Enter")
+    page.locator(HELP + "[open]").wait_for()
+    assert "Click an outlined cell again to undo that change." in page.locator(HELP).inner_text()
+    # A redraw (switching tab) keeps it open, and the page's next visit starts closed.
+    _open_tab(page, "Capabilities")
+    assert page.locator(HELP + "[open]").count() == 1
+    page.reload()
+    page.wait_for_selector(READY)
+    assert page.locator(HELP).get_attribute("open") is None
+    # Space closes it again.
+    page.locator(HELP + " summary").focus()
+    page.keyboard.press("Space")
+    page.locator(HELP + "[open]").wait_for()
+    page.keyboard.press("Space")
+    page.locator(HELP + ":not([open])").wait_for()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_sample_cells_look_like_the_grid_cells(open_view, sandbox, theme, shot):
+    child = sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", imported_roles="user")
+    page = open_view(APP, VIEW, theme=theme, ready=READY)
+    _open_tab(page, "Capabilities")
+    _draw_palette(page, theme)
+    _add_column(page, "splktest_added_column")
+    real_inherited = _cell(_box(page, child, "change_own_password", field="capabilities"))
+    real_added = page.locator(ROOT + " td.ea-added").first
+    ticked = _box(page, child, "search", field="capabilities")
+    if not ticked.is_checked():
+        ticked.check()
+    real_changed = _cell(ticked)
+    page.mouse.move(0, 0)
+    sample = lambda state: page.locator(ROOT + " .ea-key-sample.ea-" + state)
+    assert _background(sample("effective")) == _background(real_inherited)
+    assert _background(sample("added")) == _background(real_added)
+    shadow = "el => getComputedStyle(el).boxShadow"
+    assert sample("changed").evaluate(shadow) == real_changed.evaluate(shadow)
+    shot(page, "legend-key-" + theme)
+
+
+def test_a_sample_checkbox_cannot_be_ticked_or_stage_anything(open_view, role):
+    page = open_view(APP, VIEW, ready=READY)
+    before = page.locator(ROOT + " .ea-save").inner_text()
+    sample = page.locator(ROOT + " .ea-key-sample input[type=checkbox]").first
+    was = sample.is_checked()
+    # Inert and pointer-less: a real click lands on whatever is under the sample, and a forced
+    # one does nothing.
+    sample.click(force=True, no_wait_after=True)
+    assert sample.is_checked() == was
+    assert page.locator(ROOT + " .ea-save").inner_text() == before
+    assert page.locator(ROOT + " .ea-key-sample [data-item]").count() == 0
+
+
+# ------------------------------------------------- the Default app choice (item 192)
+
+@pytest.fixture
+def app_role(sandbox):
+    """A throwaway role whose default app is search, created before the page opens."""
+    return sandbox.create_role(label="easyadmin_ui", srchIndexesAllowed="main", defaultApp="search")
+
+
+def test_the_default_app_is_a_choice_that_stages_and_saves(open_view, app_role, sandbox_client, shot):
+    """The cell is a list of apps, not free text: picking one stages it, the x puts the saved app
+    back, and Save writes the pick (read back through splunkd)."""
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _open_tab(page, "Resources")
+    select = _setting(page, app_role, "defaultApp")
+    assert select.evaluate("el => el.tagName") == "SELECT"
+    assert select.input_value() == "search"
+    options = select.locator("option").all_inner_texts()
+    assert options[0] == "(not set)"
+    assert "launcher" in options and options.count("search") == 1
+
+    select.select_option("launcher")
+    select.blur()
+    assert "ea-changed" in _classes(_cell(select))
+    assert _discard(page, app_role, "defaultApp").count() == 1
+    assert _save_label(page) == "Save 1 change(s)"
+    shot(page, "edit-default-app-staged")
+
+    _discard(page, app_role, "defaultApp").click()
+    assert select.input_value() == "search"
+    assert _discard(page, app_role, "defaultApp").count() == 0
+
+    select.select_option("launcher")
+    select.blur()
+    _save(page)
+    assert _role(sandbox_client, app_role)["defaultApp"] == "launcher"

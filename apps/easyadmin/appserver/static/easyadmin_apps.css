@@ -219,11 +219,11 @@
 
 /* Legend: every type's icon with its name, so the icons can be learned. */
 #easyadmin-apps .ea-legend {
-    font-size: 12px;
     margin-bottom: 8px;
 }
 
 #easyadmin-apps .ea-legend-types {
+    font-size: 12px;
     list-style: none;
     margin: 0 0 4px 0;
     padding: 0;
@@ -233,7 +233,7 @@
 }
 
 #easyadmin-apps .ea-legend-types li,
-#easyadmin-apps .ea-legend p {
+#easyadmin-apps .ea-sharing-key {
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -746,6 +746,7 @@
 }
 
 #easyadmin-apps .ea-sharing-key {
+    font-size: 12px;
     display: flex;
     align-items: center;
     gap: 4px;
@@ -754,6 +755,13 @@
 
 #easyadmin-apps .ea-toolbar .ea-app-filter {
     width: 200px;
+}
+
+/* Owner names come from users and can be long: cap the menu rather than let it push the toolbar. */
+#easyadmin-apps .ea-toolbar .ea-owner-filter,
+#easyadmin-apps .ea-toolbar .ea-sharing-filter {
+    max-width: 200px;
+    text-overflow: ellipsis;
 }
 
 /* Type menu: a drop-down of checkboxes under its button. */
@@ -1038,8 +1046,14 @@
     font-weight: normal;
 }
 
-#easyadmin-apps .ea-show-all {
+#easyadmin-apps .ea-show-all,
+#easyadmin-apps .ea-show-precedence {
     padding-left: 0;
+}
+
+#easyadmin-apps .ea-show-precedence {
+    display: block;
+    margin-bottom: 8px;
 }
 
 /* Creating and cloning apps: the pending box, its buttons, the restart notice. */
@@ -1263,4 +1277,232 @@
 #easyadmin-apps .ea-panel-warning {
     display: block;
     padding: 4px 8px;
+}
+
+/*
+ * The Boxes | Table switch. The current choice is bold, edged and filled (and says
+ * aria-pressed), so it is not shown by colour alone.
+ */
+#easyadmin-apps .ea-view {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+#easyadmin-apps .ea-view .ea-view-button {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+}
+
+#easyadmin-apps .ea-view .ea-view-button.ea-view-current {
+    font-weight: 700;
+    color: var(--ea-fg);
+    background: var(--ea-drop-bg);
+    border: 2px solid var(--ea-focus);
+}
+
+/*
+ * The table view: the same objects, one per row. Plain borders and the page's own
+ * palette. The name column wraps a long name; the others stay on one line, and the
+ * badges of the State column wrap under each other rather than widening the table.
+ */
+/*
+ * Up to 1000 rows scroll inside this box, under a header row that stays in view, as the
+ * roles and users grids do. Separate borders: a collapsed border does not travel with a
+ * sticky header.
+ */
+#easyadmin-apps .ea-table-scroll {
+    max-height: 70vh;
+    overflow: auto;
+    border: 1px solid var(--ea-border);
+}
+
+#easyadmin-apps .ea-objtable thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
+#easyadmin-apps .ea-objtable {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 13px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-objtable th,
+#easyadmin-apps .ea-objtable td {
+    text-align: left;
+    vertical-align: middle;
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--ea-grid);
+    color: var(--ea-fg);
+    font-weight: normal;
+}
+
+#easyadmin-apps .ea-objtable thead th {
+    background: var(--ea-head);
+    border-bottom: 1px solid var(--ea-border);
+    padding: 0;
+}
+
+#easyadmin-apps .ea-objtable .ea-sort {
+    display: block;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    background: none;
+    color: var(--ea-fg);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+}
+
+#easyadmin-apps .ea-objtable .ea-sort:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-apps .ea-objtable .ea-sort-arrow {
+    margin-left: 4px;
+    font-size: 10px;
+}
+
+#easyadmin-apps .ea-objtable tbody tr:hover {
+    background: var(--ea-hover);
+}
+
+/* The tick box is the first, narrow column; the header's thead th has no padding of its own
+   (the sort buttons supply it), so this one does. */
+#easyadmin-apps .ea-objtable .ea-col-tick {
+    width: 1%;
+    white-space: nowrap;
+    text-align: center;
+}
+
+#easyadmin-apps .ea-objtable thead th.ea-col-tick {
+    padding: 6px 8px;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-tick .ea-select,
+#easyadmin-apps .ea-objtable .ea-select-shown {
+    margin: 0;
+    vertical-align: middle;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-name {
+    min-width: 160px;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-type,
+#easyadmin-apps .ea-objtable .ea-col-app,
+#easyadmin-apps .ea-objtable .ea-col-owner,
+#easyadmin-apps .ea-objtable .ea-col-sharing {
+    white-space: nowrap;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-type .ea-icon {
+    vertical-align: text-bottom;
+}
+
+#easyadmin-apps .ea-objtable .ea-app-dir {
+    display: block;
+    font-size: 11px;
+}
+
+#easyadmin-apps .ea-objtable .ea-col-state .ea-badge {
+    margin: 1px 4px 1px 0;
+}
+
+/* The name is a text button here, not a flex item of a box's row. */
+#easyadmin-apps .ea-objtable .ea-object-name {
+    display: inline;
+    padding: 0;
+    text-align: left;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-apps .ea-objtable .ea-locked {
+    margin-left: 6px;
+    color: var(--ea-muted);
+    vertical-align: text-bottom;
+}
+
+/* A staged row: an edge and a tint, plus its badge in words, never colour alone. */
+#easyadmin-apps .ea-objtable tr.ea-row.ea-changed {
+    background: var(--ea-changed-bg);
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-changed > :first-child {
+    box-shadow: inset 3px 0 0 var(--ea-changed);
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-deleted .ea-object-name {
+    text-decoration: line-through;
+}
+
+#easyadmin-apps .ea-objtable tr.ea-row.ea-ghost .ea-object-name {
+    font-style: italic;
+}
+
+#easyadmin-apps .ea-hidden-staged-line {
+    margin: 6px 0 0 0;
+    font-style: italic;
+}
+
+/* The scroll box draws the bottom edge; the last row's own border would double it. */
+#easyadmin-apps .ea-objtable tbody tr:last-child > * {
+    border-bottom: none;
+}
+
+/*
+ * The key under the icons: samples of the two object looks the icons and swatches do not show
+ * (the lock, a staged change), drawn with the badges the objects themselves carry. Below it,
+ * the wording behind "How this page works". Both are in the page's own size and colour.
+ */
+#easyadmin-apps .ea-key {
+    list-style: none;
+    margin: 0 0 4px 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-key li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+}
+
+#easyadmin-apps .ea-key-sample {
+    display: inline-flex;
+    align-items: center;
+    pointer-events: none;
+}
+
+#easyadmin-apps .ea-key-sample .ea-badge {
+    margin-left: 0;
+}
+
+#easyadmin-apps .ea-help {
+    margin: 4px 0 0 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-apps .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-apps .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
 }

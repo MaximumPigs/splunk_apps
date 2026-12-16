@@ -15,13 +15,18 @@ class FakeGateway(object):
     """An in-memory stand-in for easyadmin_rest.SplunkdGateway."""
 
     def __init__(self, roles=None, indexes=None, capabilities=(),
-                 user_capabilities=("edit_roles",), user_roles=("admin",), refuse=()):
+                 user_capabilities=("edit_roles",), user_roles=("admin",), refuse=(),
+                 default_roles=(), apps=("search", "launcher"), apps_error=None):
         self.roles = {name: dict(content) for name, content in (roles or {}).items()}
         self.indexes = list(indexes or [])
         self.capabilities = list(capabilities)
         self.context = {"capabilities": list(user_capabilities), "roles": list(user_roles)}
         self.refuse = set(refuse)  # role names splunkd will not let us write
         self.writes = []
+        self.default_roles = set(default_roles)  # roles a default authorize.conf defines
+        self.apps = list(apps)
+        self.apps_error = apps_error
+        self.list_apps_calls = 0
 
     def list_roles(self):
         return [{"name": name, "content": content} for name, content in self.roles.items()]
@@ -33,6 +38,12 @@ class FakeGateway(object):
     def list_capabilities(self):
         return self.capabilities
 
+    def list_apps(self):
+        self.list_apps_calls += 1
+        if self.apps_error:
+            raise self.apps_error
+        return [{"name": name, "content": {}} for name in self.apps]
+
     def current_context(self):
         return self.context
 
@@ -40,6 +51,9 @@ class FakeGateway(object):
         if name not in self.roles:
             raise core.GatewayError("Role %s was not found." % name, status=404)
         return self.roles[name]
+
+    def default_role_names(self):
+        return set(self.default_roles)
 
     def update_role(self, name, fields):
         if name in self.refuse:
@@ -226,7 +240,7 @@ def test_settings_tab_reports_value_and_imported_value():
     values = t["values"]["power"]
     assert values["srchJobsQuota"] == {"value": "10", "imported": "3"}
     assert values["defaultApp"] == {"value": "", "imported": None}
-    assert {f["name"]: f["kind"] for f in t["fields"]}["defaultApp"] == "text"
+    assert {f["name"]: f["kind"] for f in t["fields"]}["defaultApp"] == "app"
     restrictions = tab(model({"power": {"srchFilter": ""}}), "restrictions")
     assert restrictions["values"]["power"]["srchFilter"] == {"value": "", "imported": None}
 
@@ -406,7 +420,7 @@ def test_post_over_the_cap_is_refused_before_parsing_and_touches_nothing():
 
 
 ROLE_REFUSAL = "This save is 17.2 MB, and one save can send at most 16 MB. Save the changes in smaller batches."
-ROLE_REFUSAL_LOG = "user=alice action=save refused: request is 18035507 bytes, over the 16777216 byte limit"
+ROLE_REFUSAL_LOG = "user=alice action=save page=roles refused: request is 18035507 bytes, over the 16777216 byte limit"
 
 
 def test_the_role_refusal_message_and_log_line_are_exact(caplog):
@@ -425,9 +439,24 @@ def test_check_request_size_defaults_to_the_role_wording(caplog):
     body = _padded_body(int(17.2 * 1024 * 1024))
     with caplog.at_level("WARNING", logger="easyadmin"):
         with pytest.raises(core.EasyAdminError) as caught:
-            core.check_request_size(body, user="alice")
+            core.check_request_size(body, user="alice", page="roles")
     assert str(caught.value) == ROLE_REFUSAL and caught.value.status == 413
     assert [record.getMessage() for record in caplog.records] == [ROLE_REFUSAL_LOG]
+
+
+def test_the_page_goes_into_the_log_line_only_never_into_the_message(caplog):
+    # Item 197: Recent changes could not tell which page a refused save came from. The key is
+    # log-only because the person reads "This save is ..." and "save roles" would change it.
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        with pytest.raises(core.EasyAdminError) as with_page:
+            core.check_request_size(body, user="alice", page="users")
+        with pytest.raises(core.EasyAdminError) as without:
+            core.check_request_size(body, user="alice")
+    assert str(with_page.value) == str(without.value) == ROLE_REFUSAL
+    assert [record.getMessage() for record in caplog.records] == [
+        ROLE_REFUSAL_LOG.replace("page=roles", "page=users"),
+        ROLE_REFUSAL_LOG.replace("page=roles", "page=unknown")]
     assert core.check_request_size("{}") == 2
 
 
@@ -439,7 +468,20 @@ def test_check_request_size_takes_the_action_word_as_written(caplog):
     assert str(caught.value) == ("This Apply is 17.2 MB, and one Apply can send at most 16 MB. "
                                  "Apply the changes in smaller batches.")
     assert [record.getMessage() for record in caplog.records] == [
-        ROLE_REFUSAL_LOG.replace("action=save", "action=apply")]
+        ROLE_REFUSAL_LOG.replace("action=save page=roles", "action=apply page=unknown")]
+
+
+def test_check_request_size_takes_a_lead_and_closing_advice(caplog):
+    body = _padded_body(int(17.2 * 1024 * 1024))
+    with caplog.at_level("WARNING", logger="easyadmin"):
+        with pytest.raises(core.EasyAdminError) as caught:
+            core.check_request_size(body, user="alice", action="export", lead="Nothing was exported. ",
+                                    advice="Export fewer objects at a time.")
+    assert str(caught.value) == ("Nothing was exported. This export is 17.2 MB, and one export can send at "
+                                 "most 16 MB. Export fewer objects at a time.")
+    assert caught.value.status == 413
+    assert [record.getMessage() for record in caplog.records] == [
+        ROLE_REFUSAL_LOG.replace("action=save page=roles", "action=export page=unknown")]
 
 
 def test_query_dict_keeps_the_last_value_and_skips_malformed_pairs():
@@ -510,6 +552,99 @@ def test_submit_refuses_a_setting_changed_since_the_page_loaded():
     assert "Changed elsewhere since the page loaded: srchJobsQuota" in summary["results"][0]["message"]
 
 
+def test_an_unknown_default_app_is_refused_before_anything_is_written():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}, "power": {"srchIndexesAllowed": []}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [
+            grant("power", "main"),
+            setting("user", "defaultApp", "nosuchapp", "search"),
+        ])
+    assert caught.value.status == 400
+    assert str(caught.value) == ('Change 2: default app "nosuchapp" for role user is not an app '
+                                 'your account can see.')
+    assert gateway.writes == []
+
+
+def test_a_default_app_is_matched_exactly():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}})
+    with pytest.raises(core.EasyAdminError):
+        core.submit_changes(gateway, [setting("user", "defaultApp", "Search", "search")])
+    assert gateway.writes == []
+
+
+def test_a_known_or_empty_default_app_is_written():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}, "power": {"defaultApp": "search"}})
+    summary = core.submit_changes(gateway, [
+        setting("user", "defaultApp", "launcher", "search"),
+        setting("power", "defaultApp", "", "search"),
+    ])
+    assert summary["updated"] == 2
+    assert gateway.writes == [("user", {"defaultApp": "launcher"}), ("power", {"defaultApp": ""})]
+    assert gateway.list_apps_calls == 1  # asked once for both
+
+
+def test_a_default_app_equal_to_the_loaded_value_is_not_checked():
+    gateway = FakeGateway({"user": {"defaultApp": "gone"}})
+    summary = core.submit_changes(gateway, [setting("user", "defaultApp", "gone", "gone")])
+    assert summary["unchanged"] == 1
+    assert gateway.writes == []
+    assert gateway.list_apps_calls == 0
+
+
+def test_a_save_without_a_default_app_change_does_not_list_apps():
+    gateway = FakeGateway({"user": {"srchJobsQuota": "3"}})
+    core.submit_changes(gateway, [setting("user", "srchJobsQuota", "4", "3")])
+    assert gateway.list_apps_calls == 0
+
+
+def test_a_save_is_refused_when_the_apps_cannot_be_listed():
+    gateway = FakeGateway({"user": {"defaultApp": "search"}},
+                          apps_error=core.GatewayError("splunkd is busy", status=503))
+    with pytest.raises(core.GatewayError):
+        core.submit_changes(gateway, [setting("user", "defaultApp", "launcher", "search")])
+    assert gateway.writes == []
+
+
+def test_a_new_role_with_an_unknown_default_app_is_not_created():
+    gateway = FakeGateway({})
+    with pytest.raises(core.EasyAdminError):
+        core.submit_changes(gateway, [setting("fresh", "defaultApp", "nosuchapp", "")],
+                            raw_new_roles=[{"name": "fresh"}])
+    assert gateway.writes == []
+    assert "fresh" not in gateway.roles
+
+
+def test_a_new_role_cannot_skip_the_default_app_check_by_claiming_it_was_loaded():
+    """A new role has no loaded value (its previous is ignored when it is created), so a
+    hand-crafted previous equal to the value must not let an unknown app through: splunkd would
+    refuse the create, and every role importing it would go unwritten too."""
+    gateway = FakeGateway({"user": {}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [setting("fresh", "defaultApp", "nosuchapp", "nosuchapp"),
+                                      grant("user", "fresh", field="imported_roles")],
+                            raw_new_roles=[{"name": "fresh"}])
+    assert "not an app your account can see" in str(caught.value)
+    assert gateway.writes == []
+    assert "fresh" not in gateway.roles
+
+
+def test_the_page_still_loads_when_the_apps_cannot_be_listed():
+    m = model({"user": {"defaultApp": "search"}},
+              apps_error=core.GatewayError("splunkd is busy", status=503))
+    assert m["apps"] == []
+    assert tab(m, "resources")["values"]["user"]["defaultApp"]["value"] == "search"
+    # Said, or every saved default app would read as not found.
+    assert m["apps_shown"] is False
+    assert m["apps_note"] == ("Default app offers only each role's saved value: Splunk did not "
+                              "list the apps (splunkd is busy). Reload the page to choose another.")
+
+
+def test_the_model_lists_the_apps_sorted_without_case_and_without_repeats():
+    m = model({"user": {}}, apps=("search", "Zeta", "alpha", "search", ""))
+    assert m["apps"] == ["alpha", "search", "Zeta"]
+    assert m["apps_shown"] is True and m["apps_note"] is None
+
+
 def test_submit_compares_list_settings_as_sets():
     """splunkd stores lists sorted; a reordered previous value is not a conflict."""
     gateway = FakeGateway({"user": {"srchFederatedProvidersAllowed": ["a", "b"]}})
@@ -554,6 +689,82 @@ def test_submit_with_invalid_payload_writes_nothing():
     with pytest.raises(core.EasyAdminError):
         core.submit_changes(gateway, [grant("user", "main"), {"role": "user"}])
     assert gateway.writes == []
+
+
+# ------------------------------------------------------- whole numbers (item 173)
+
+NON_NEGATIVE = ("cumulativeSrchJobsQuota", "cumulativeRTSrchJobsQuota", "srchJobsQuota",
+                "rtSrchJobsQuota", "srchDiskQuota")
+SIGNED = ("srchTimeWin", "srchTimeEarliest")
+BIGGEST = 9007199254740991
+
+
+@pytest.mark.parametrize("field", NON_NEGATIVE)
+@pytest.mark.parametrize("text", ["-1", "-0", "-100"])
+def test_a_negative_whole_number_is_refused_for_a_limit_field(field, text):
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, text, "5")])
+    assert "%s must be 0 or more." % field in str(caught.value)
+    assert text not in str(caught.value).replace(field, "")  # never echoes the value
+    assert caught.value.status == 400
+
+
+@pytest.mark.parametrize("field", SIGNED)
+@pytest.mark.parametrize("text", ["-1", "-0", "-3600"])
+def test_a_time_field_still_takes_a_negative_number(field, text):
+    assert core.parse_changes([setting("r", field, text, "0")])["r"]["settings"] == {
+        field: (text, "0")}
+
+
+@pytest.mark.parametrize("field", NON_NEGATIVE + SIGNED)
+def test_a_whole_number_is_capped_at_what_splunkd_reads_back_exactly(field):
+    ok = core.parse_changes([setting("r", field, str(BIGGEST), "0")])
+    assert ok["r"]["settings"][field][0] == str(BIGGEST)
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, str(BIGGEST + 1), "0")])
+    assert "%s must be at most %d." % (field, BIGGEST) in str(caught.value)
+
+
+@pytest.mark.parametrize("field", SIGNED)
+def test_a_time_field_is_floored_at_minus_the_cap(field):
+    core.parse_changes([setting("r", field, str(-BIGGEST), "0")])
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", field, str(-BIGGEST - 1), "0")])
+    assert "%s must be at least %d." % (field, -BIGGEST) in str(caught.value)
+
+
+def test_leading_zeros_and_a_plus_sign():
+    assert core.parse_changes([setting("r", "srchJobsQuota", "0" * 20 + "7", "5")])[
+        "r"]["settings"]["srchJobsQuota"][0] == "0" * 20 + "7"
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.parse_changes([setting("r", "srchJobsQuota", "+5", "5")])
+    assert "must be a whole number." in str(caught.value)
+
+
+def test_the_non_negative_fields_are_whole_number_fields():
+    assert set(NON_NEGATIVE) == set(core.NON_NEGATIVE_FIELDS)
+    assert all(core.SETTING_KINDS[name] == "int" for name in core.NON_NEGATIVE_FIELDS)
+    assert core.whole_number_range("srchJobsQuota") == (0, BIGGEST)
+    assert core.whole_number_range("srchTimeWin") == (-BIGGEST, BIGGEST)
+
+
+def test_a_negative_limit_writes_nothing_not_even_the_other_changes():
+    gateway = FakeGateway({"a": {"srchIndexesAllowed": []}, "b": {"srchJobsQuota": "3"}})
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.submit_changes(gateway, [grant("a", "main"), setting("b", "srchJobsQuota", "-1", "3")])
+    assert "Change 2: srchJobsQuota must be 0 or more." in str(caught.value)
+    assert gateway.writes == []
+
+
+def test_the_resources_tab_tells_the_page_each_whole_number_range():
+    fields = {f["name"]: f for f in tab(model({"user": {}}), "resources")["fields"]}
+    for name in NON_NEGATIVE:
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (0, BIGGEST)
+    for name in SIGNED:
+        assert (fields[name]["minimum"], fields[name]["maximum"]) == (-BIGGEST, BIGGEST)
+    assert "minimum" not in fields["defaultApp"] and "maximum" not in fields["defaultApp"]
+    lists = tab(model({"user": {}}), "providers")["fields"]
+    assert all("minimum" not in f and "maximum" not in f for f in lists)
 
 
 # ------------------------------------------------------------------ routing
@@ -611,3 +822,54 @@ def test_handle_request_maps_errors_to_status_and_splunk_style_messages():
     status, payload = core.handle_request("GET", None, Forbidden())
     assert status == 403
     assert payload["messages"][0]["text"] == "insufficient permission"
+
+
+# ------------------------------------------------------------ file responses
+# A download is sent as the file itself, not as base64 inside JSON (item 174).
+
+def _result(**kw):
+    values = {"filename": "demo-1.0.spl", "data": b"\x1f\x8b\x00\xff", "content_type": "application/gzip",
+              "summary": {"filename": "demo-1.0.spl", "bytes": 4, "excluded": []}}
+    values.update(kw)
+    return core.FileResult(values["filename"], values["data"], values["content_type"], values["summary"])
+
+
+def test_file_response_sends_the_bytes_with_download_headers():
+    headers, body = core.file_response(_result())
+    assert body == b"\x1f\x8b\x00\xff"
+    assert headers["Content-Type"] == "application/gzip"
+    assert headers["Content-Disposition"] == 'attachment; filename="demo-1.0.spl"'
+    assert headers["Cache-Control"] == "no-store"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert json.loads(headers["X-EasyAdmin-Export"])["filename"] == "demo-1.0.spl"
+
+
+@pytest.mark.parametrize("name", ['a\r\nX: y', 'a"b', "", "../x", "a b", "a;b", ".hidden", "x" * 200])
+def test_file_response_refuses_a_filename_that_could_alter_a_header(name):
+    with pytest.raises(core.EasyAdminError) as caught:
+        core.file_response(_result(filename=name))
+    assert caught.value.status == 500
+
+
+def test_the_summary_header_is_ascii_json():
+    headers, _ = core.file_response(_result(summary={"filename": "a.spl", "not_exported": [{"name": u"café ☃"}]}))
+    headers["X-EasyAdmin-Export"].encode("ascii")
+    assert json.loads(headers["X-EasyAdmin-Export"])["not_exported"][0]["name"] == u"café ☃"
+
+
+def test_a_long_summary_list_is_cut_to_the_header_cap_and_counted():
+    summary = {"filename": "a.spl", "excluded": ["local/file-%05d.conf" % n for n in range(2000)],
+               "from_default": [{"name": "n%d" % n} for n in range(10)]}
+    headers, _ = core.file_response(_result(summary=summary))
+    text = headers["X-EasyAdmin-Export"]
+    assert len(text.encode("ascii")) <= core.MAX_SUMMARY_HEADER
+    sent = json.loads(text)
+    assert sent["excluded_more"] + len(sent["excluded"]) == 2000
+    assert sent["excluded_more"] > 0 and sent["excluded"][0] == "local/file-00000.conf"
+    assert "from_default_more" not in sent and len(sent["from_default"]) == 10
+    assert len(summary["excluded"]) == 2000   # the caller's summary is not changed
+
+
+def test_a_short_summary_is_sent_whole():
+    sent = json.loads(core.file_response(_result(summary={"filename": "a.spl", "excluded": ["x"]}))[0]["X-EasyAdmin-Export"])
+    assert sent == {"filename": "a.spl", "excluded": ["x"]}

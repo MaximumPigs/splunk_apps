@@ -74,7 +74,11 @@ Restrictions and Resources tabs hold the federated providers, the search
 filter, the default app, search job limits, time windows and disk quota as
 editable fields. Change as many cells as you need, on as many tabs as you
 need, and submit them together. A tick box on each row and column header ticks or
-unticks the whole row or column shown.
+unticks the whole row or column shown. A role can be created, or cloned from
+an existing one, or deleted, in the same way: it is staged with the other
+changes and created or deleted when you save. Deleting says first who holds the
+role, which roles import it and which objects name it in their permissions, and
+is refused where it would lock you out or leave a user without a role.
 
 The grids are honest about what they show. A tick means the item is listed on
 the role itself. Where a role has an item some other way - through a role it
@@ -99,7 +103,8 @@ the settings written.
 User management does the same for users. It has one grid of users against
 roles, and a table of each user's full name, email, time zone and default app,
 with an action to unlock a locked-out account and one to require a new password
-at the next sign-in. Everything staged is saved at once. Users whose roles come
+at the next sign-in. It shows each user's last sign-in, and a filter keeps the users who have
+not signed in for a number of days. Everything staged is saved at once. Users whose roles come
 from LDAP or SAML are listed read-only. Passwords are never typed into the page.
 
 It runs on the search head only, collects no data, and needs no configuration.
@@ -127,7 +132,9 @@ DETAILS  (Markdown)
 
 **Easy Admin** is an administration page for Splunk. Its **Role management**
 page shows every role's configuration in one place, split into tabs, and lets
-you change any number of settings in one save.
+you change any number of settings in one save. A **Recent changes** page lists
+what was changed through the app, newest first, with who made each change and
+whether Splunk applied it.
 
 ### The tabs
 
@@ -156,7 +163,7 @@ Open **Easy Admin > Role management**.
 | **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
-| **Save N change(s)** | Submits every pending change, on every tab, in one request, after a confirmation. |
+| **Save N change(s)** | Opens a list of every pending change, on every tab, each with its own x. Apply there submits them all in one request. |
 | **Show inheritance in CSV** | Whether the CSV marks what a role gets from an imported role or a wildcard. On by default; kept while the page is open. |
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use. See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes. |
@@ -166,7 +173,7 @@ Open **Easy Admin > Role management**.
 The app follows the light or dark theme chosen in your Splunk account
 preferences.
 
-The confirmation warns you when a save changes a role you hold yourself.
+The review warns you when a save changes a role you hold yourself.
 
 ### User management
 
@@ -176,6 +183,9 @@ time zone and default app, an **Unlock** box on locked-out users and a
 **Require a new password** box. It needs the `edit_user` capability to save,
 cannot create or delete users or set passwords, and lists any user that is not a
 native Splunk user read-only.
+
+Click a user's name to see what they can search and do through all their roles, including
+unsaved role changes.
 
 **Export CSV** on either tab saves it as `easyadmin-users-` followed by the tab
 name and the date, with one row per user. It is built in the page, holds the
@@ -264,7 +274,8 @@ index=_internal source=*easyadmin.log
 
 - The index list is what the search head knows. Where indexes are defined only
   on indexers, add columns by name.
-- Roles cannot be created or deleted here.
+- Roles Splunk ships (any role in a default authorize.conf) cannot be deleted
+  here; deletion was tried on Splunk Enterprise 10.6.1 only.
 - Role attributes the role editor does not offer, such as
   `srchIndexesDisallowed` or the KV store deny lists, are not edited here.
 
