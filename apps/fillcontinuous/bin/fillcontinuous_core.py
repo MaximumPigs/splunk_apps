@@ -26,8 +26,10 @@ fields, so every series gets its own row in every bucket.
 The bucket grid is anchored on the timestamps actually present in the data:
 synthetic buckets are only inserted *between* consecutive observed times, never
 computed from a fabricated origin. That keeps generated rows aligned with
-whatever binning produced the input, including day and week boundaries that are
-not a constant number of seconds apart across a daylight-saving transition.
+whatever binning produced the input. Day and week boundaries are not a constant
+number of seconds apart across a daylight-saving transition, so a gap of one
+span plus or minus the clock shift is counted by rounding: no bucket is ever
+added within the shift of a real one.
 
 Nothing here imports splunklib, so the logic is unit testable without a Splunk
 install or the vendored SDK on sys.path.
@@ -87,6 +89,17 @@ _UNIT_SECONDS = {
 # comparing timestamps. Keeps an exact multiple such as 300/100 from flooring to
 # 2 because the division landed on 2.9999999996.
 _QUOTIENT_EPSILON = 1e-9
+
+# Splunk bins day and week spans (and multiples) in the local midnight of the
+# user's timezone; shorter spans stay on fixed epoch boundaries (observed on the
+# dev Splunk: 1h to 12h buckets kept exactly their span across a clock change).
+# So only spans of a day or more can meet a day that is not 24 hours long.
+_DAY_SECONDS = 86400
+
+# The largest daylight-saving shift in the tz database is two hours
+# (Antarctica/Troll); it is one hour almost everywhere. Well under half a day, so
+# rounding a gap to a whole number of spans is never ambiguous.
+_MAX_CLOCK_SHIFT = 7200
 
 _CALENDAR_UNITS = frozenset([
     "mon", "month", "months",
@@ -202,6 +215,38 @@ def infer_span(times):
     return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
 
 
+def _interior_buckets(earlier, later, span, tolerance):
+    """Yield the synthetic buckets between two consecutive observed times.
+
+    A generator, so the caller's bucket guard trips before a huge gap is built.
+    """
+    gap = later - earlier
+    if span >= _DAY_SECONDS - tolerance:
+        # A day or week bucket across a clock change is 23 or 25 hours (167 or
+        # 169 for a week) long. Count the buckets by rounding, so a gap that is
+        # one span plus or minus the shift holds none, and never place one
+        # within the shift of a real row.
+        count = int(round(gap / span))
+        shift = gap - count * span
+        if count >= 1 and tolerance < abs(shift) <= _MAX_CLOCK_SHIFT + tolerance:
+            for i in range(1, count):
+                # The results cannot show on which day of a multi-day gap the
+                # clocks changed. Stepping from the nearer real row is right
+                # more often than anchoring every bucket on one end.
+                if 2 * i < count:
+                    yield earlier + i * span
+                else:
+                    yield later - (count - i) * span
+            return
+
+    step = 1
+    # Multiply from the anchor rather than accumulating, so a long run of
+    # synthetic buckets cannot drift by repeated float addition.
+    while earlier + step * span < later - tolerance:
+        yield earlier + step * span
+        step += 1
+
+
 def build_grid(times, span, range_start=None, range_end=None,
                max_buckets=DEFAULT_MAX_BUCKETS):
     """Return the ordered bucket timestamps covering ``times``.
@@ -267,13 +312,9 @@ def build_grid(times, span, range_start=None, range_end=None,
 
     grid.append(first)
     for earlier, later in zip(ordered, ordered[1:]):
-        step = 1
-        # Multiply from the anchor rather than accumulating, so a long run of
-        # synthetic buckets cannot drift by repeated float addition.
-        while earlier + step * span < later - tolerance:
-            grid.append(earlier + step * span)
+        for bucket in _interior_buckets(earlier, later, span, tolerance):
+            grid.append(bucket)
             guard()
-            step += 1
         grid.append(later)
         guard()
 

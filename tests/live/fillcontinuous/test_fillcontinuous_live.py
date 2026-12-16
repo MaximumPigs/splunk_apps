@@ -163,6 +163,53 @@ def test_power_user_cannot_write_the_commands(splunk, sandbox):
 
 
 # ---------------------------------------------------------------------------
+# Daylight saving
+# ---------------------------------------------------------------------------
+
+# Europe/London leaves summer time on 2026-10-25, so that local day is 25 hours.
+# Local midnights, as `bin _time span=1d` returned them for a London user:
+# 24 Oct 1792796400 (+0100), 25 Oct 1792882800 (+0100), 26 Oct 1792972800 (+0000),
+# 27 Oct 1793059200 (+0000).
+LONDON_DAYS = {24: 1792796400, 25: 1792882800, 26: 1792972800, 27: 1793059200}
+
+
+def test_a_25_hour_day_gets_no_extra_row_and_the_next_missing_day_lands_on_local_midnight(
+        splunk, sandbox):
+    """No row an hour before a real day, and a missing day sits on local midnight.
+
+    Nothing has data on the 26th. The binning timezone is the signed-in user's,
+    so the user's tz is set rather than relying on the server's (UTC on the dev box).
+    """
+    user, password = sandbox.create_user(
+        roles=["user"], label="fillcontinuous_tz", tz="Europe/London")
+    as_london = splunk.as_user(user, password)
+
+    # (day, host): web01 on 24, 25 and 27; web02 on 24 and 27. Noon, so bin has work to do.
+    points = [(24, "web01"), (25, "web01"), (27, "web01"), (24, "web02"), (27, "web02")]
+    cases = ", ".join('n==%d, %d' % (i + 1, LONDON_DAYS[day] + 12 * 3600)
+                      for i, (day, _) in enumerate(points))
+    hosts = ", ".join('n==%d, "%s"' % (i + 1, host) for i, (_, host) in enumerate(points))
+    spl = (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=case(%s), host=case(%s) "
+        "| bin _time span=1d | stats count by _time, host "
+        "| fillcontinuous span=1d by host "
+        '| eval epoch=_time, local=strftime(_time, "%%H:%%M") '
+        "| table epoch host count local" % (len(points), cases, hosts)
+    )
+    rows = as_london.oneshot(spl, earliest="0", latest="+10y")
+
+    grid = _grid(rows)
+    assert len(rows) == 8, rows          # 4 local days x 2 hosts, nothing extra
+    assert {epoch for epoch, _ in grid} == set(LONDON_DAYS.values())
+    assert {row["local"] for row in rows} == {"00:00"}
+    assert grid[(LONDON_DAYS[26], "web01")]["count"] == "0"
+    assert grid[(LONDON_DAYS[25], "web02")]["count"] == "0"
+    assert grid[(LONDON_DAYS[26], "web02")]["count"] == "0"
+    assert grid[(LONDON_DAYS[25], "web01")]["count"] == "1"
+
+
+# ---------------------------------------------------------------------------
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 

@@ -111,6 +111,79 @@ def test_build_grid_preserves_irregular_real_boundaries():
     assert build_grid(times, day) == times
 
 
+DAY = 86400.0
+WEEK = 604800.0
+
+
+def test_build_grid_adds_no_bucket_beside_a_25_hour_day():
+    # Europe/London leaves summer time on 2026-10-25: the day is 25 hours, so the
+    # next local midnight is 90000s on, not 86400s. 1792796400 / 1792882800 /
+    # 1792972800 are the real bucket times Splunk returned for 24, 25 and 26 Oct.
+    assert build_grid([0, DAY, DAY + 25 * HOUR], DAY) == [0, DAY, DAY + 25 * HOUR]
+    real = [1792796400, 1792882800, 1792972800]
+    assert build_grid(real, DAY) == real
+
+
+def test_build_grid_places_a_missing_day_after_a_25_hour_day_on_local_midnight():
+    # The 26th has no data: its bucket is the local midnight, 1792972800, not
+    # 24 hours after the 25th (1792969200, the evening before).
+    times = [1792796400, 1792882800, 1793059200]
+    assert build_grid(times, DAY) == [1792796400, 1792882800, 1792972800, 1793059200]
+    assert build_grid([0, DAY, 262800], DAY) == [0, DAY, 176400, 262800]
+
+
+def test_build_grid_counts_a_missing_day_across_a_23_hour_day():
+    # Spring: the day is 23 hours, so one missing day sits 82800s on, not 86400s.
+    assert build_grid([0, 169200], DAY) == [0, 82800, 169200]
+
+
+def test_build_grid_places_a_run_of_missing_days_from_the_nearer_real_row():
+    # The results cannot show on which day of the run the clocks changed, so
+    # the first half steps on from the earlier row and the rest back from the
+    # later one (README: at most half the filled rows an hour off).
+    assert build_grid([0, 4 * DAY + HOUR], DAY) == [
+        0, DAY, 2 * DAY + HOUR, 3 * DAY + HOUR, 4 * DAY + HOUR]
+    assert build_grid([0, 4 * DAY - HOUR], DAY) == [
+        0, DAY, 2 * DAY - HOUR, 3 * DAY - HOUR, 4 * DAY - HOUR]
+    # A single missing day is placed from the later row: right when the day
+    # with data was the 25-hour one, an hour off when the missing day was.
+    assert build_grid([0, 2 * DAY + HOUR], DAY) == [0, DAY + HOUR, 2 * DAY + HOUR]
+
+
+def test_build_grid_handles_a_169_hour_week():
+    assert build_grid([0, 608400], WEEK) == [0, 608400]
+    assert build_grid([0, 1213200], WEEK) == [0, 608400, 1213200]
+
+
+def test_build_grid_sub_day_spans_keep_stepping_forward():
+    # Sub-day spans are not aligned to local time, so they never get the rule.
+    assert build_grid([0, 250], 100) == [0, 100, 200, 250]
+    assert build_grid([0, 9000], HOUR) == [0, 3600, 7200, 9000]
+
+
+def test_build_grid_day_gap_beyond_a_clock_shift_steps_forward():
+    # 28 hours is off a whole day by four hours, more than any clock change.
+    assert build_grid([0, 100800], DAY) == [0, 86400, 100800]
+
+
+def test_build_grid_clock_shift_gap_still_trips_the_bucket_guard():
+    with pytest.raises(FillContinuousError):
+        build_grid([0, DAY * 200000 + HOUR], DAY)
+
+
+def test_fill_adds_no_row_beside_a_25_hour_day():
+    records = [
+        _record(0, "A", "x", 1), _record(0, "B", "x", 2),
+        _record(86400, "A", "x", 3), _record(86400, "B", "x", 4),
+        _record(176400, "A", "x", 5), _record(176400, "B", "x", 6),
+    ]
+    result = fill(records, ["host", "sourcetype"], span=DAY)
+    assert result.bucket_count == 3
+    assert result.filled_count == 0
+    assert not [r for r in result.records if r["_time"] == "172800"]
+    assert len(result.records) == 6
+
+
 def test_build_grid_fills_partial_gaps_without_overshooting():
     # A 250s gap at span 100 fits two synthetic buckets; the third would land
     # on or past the real timestamp, so it is not emitted.

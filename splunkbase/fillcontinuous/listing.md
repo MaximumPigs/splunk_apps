@@ -232,10 +232,14 @@ index=web
   synthetic buckets inserted only between consecutive observed times - never
   computed from a fabricated origin. Real rows are therefore never moved,
   duplicated or misaligned.
-- **Daylight saving is handled by that anchoring.** Splunk bins d and w spans
-  in the server's local timezone, so the day containing a transition is 23 or
-  25 hours, not 24. Stepping a fixed 86400 seconds from a start time would
-  drift out of alignment after it; anchoring on observed timestamps cannot.
+- **Daylight saving is handled by anchoring and counting.** Splunk bins d and w
+  spans in the timezone of the user running the search, so the day containing a
+  transition is 23 or 25 hours, not 24. Stepping a fixed 86400 seconds from a
+  start time would drift out of alignment after it. Missing buckets in such a
+  gap are counted by rounding, so a 25-hour day gets no extra row. When several
+  days are missing, or the missing day is the day of the change, the results do
+  not show when the clocks changed, so some filled rows (at most half of them)
+  may be an hour from local midnight.
 - **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
   raise a clear error, because months and years have no constant length and
   stepping them as seconds would silently misalign the buckets.
