@@ -82,7 +82,8 @@ treated as one.
 
 ```
 fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
-               [start=<epoch>] [end=<epoch>] [maxbuckets=<int>]
+               [start=<epoch>] [end=<epoch>]
+               [maxbuckets=<int>] [maxrows=<int>]
                [by] <field>, ...
 ```
 
@@ -224,11 +225,18 @@ want the field genuinely empty.
 
 ## AppInspect
 
-Passes `splunk-appinspect inspect --included-tags cloud` with **0 failures and
-0 errors**. Three warnings remain, none actionable: a generic Splunk 8.0
-Python 2/3 migration notice, and two checks that only run on Linux or macOS
-(`check_idx_binary_compatibility`, `check_symlink_outside_app`) — CI covers
-those.
+Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
+which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
+no manual checks** (version 1.1.9: 80 passed, 2 warnings). Both warnings are
+deliberate:
+
+- `check_for_python_script_existence` is a generic notice that Python files
+  should work on Python 2 and 3 for Splunk 8.0. The app targets Splunk 9.3 and
+  later, where Python 3 is the only runtime it supports.
+- `check_for_updates_disabled` advises setting `check_for_updates = false` for
+  apps that are not on Splunkbase. This one is, and Splunkbase rejects an upload
+  that disables it, so the setting is left out on purpose (see the comment in
+  `default/app.conf`).
 
 ## Installation
 

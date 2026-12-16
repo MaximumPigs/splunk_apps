@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.1.
+Last reviewed against app version 1.1.9.
 
 
 ===============================================================================
@@ -254,10 +254,13 @@ index=web
   added where a series has no row in a bucket.
 - A group-by field absent from the real rows stays absent on added rows, rather
   than being invented as an empty string.
+- A group-by field holding several values is one series made of all its values
+  in their order, so `a` then `b` and `b` then `a` are two series. Use
+  `eval host=mvsort(host)` first to treat them as one.
 - Aggregate fields are collected across all rows, so a field present on only
   some rows still gets a fill value everywhere and the columns stay consistent.
-- Every successful run reports how many rows it added, across how many buckets
-  and series.
+- Every run over rows with a numeric `_time` reports how many rows it added,
+  across how many buckets and series.
 
 ### Resource limits
 
@@ -390,6 +393,6 @@ the platform selects the highest available. Check
 **Getting more detail**
 
 Errors appear in the job inspector and in
-`$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every successful run writes an INFO
-message saying how many rows were added, across how many buckets and series - a
-quick way to confirm the command did what you expected.
+`$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every run over rows with a numeric
+`_time` writes an INFO message saying how many rows were added, across how many
+buckets and series - a quick way to confirm the command did what you expected.

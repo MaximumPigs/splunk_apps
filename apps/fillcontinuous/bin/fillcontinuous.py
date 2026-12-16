@@ -61,7 +61,8 @@ class FillContinuousCommand(EventingCommand):
 
     .. code-block::
         fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
-                       [start=<epoch>] [end=<epoch>] [maxbuckets=<int>]
+                       [start=<epoch>] [end=<epoch>]
+                       [maxbuckets=<int>] [maxrows=<int>]
                        [by] <field>, ...
 
     ##Description
