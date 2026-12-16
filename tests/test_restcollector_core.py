@@ -715,3 +715,59 @@ def test_a_field_after_earliest_or_latest_is_refused_not_sent_empty(raw):
     assert "position" in str(error)
     assert str(error).endswith("earliest and latest are numbers and have no fields; "
                                "remove the part after the dot")
+
+
+# ------------------------------------------------------------ paging requests
+
+class Page:
+    def __init__(self, url=None, params=()):
+        self.url, self.params = url, list(params)
+
+
+def test_paging_parameters_replace_the_urls_and_collect_params_same_named_values_for_get():
+    params = json.dumps([{"name": "page", "value": "9"}, {"name": "q", "value": "x y"}])
+    request = core.build_request(
+        settings(collect_url=URL + "?page=7&keep=a%20b&size=1", collect_params=params), 100, 160,
+        Page(params=[("page", "2"), ("size", "5")]))
+    query = urllib.parse.urlsplit(request.url).query
+    assert query == "keep=a%20b&q=x+y&page=2&size=5"
+
+
+def test_paging_parameters_go_in_the_form_body_for_post():
+    params = json.dumps([{"name": "page", "value": "9"}, {"name": "q", "value": "x"}])
+    request = core.build_request(settings(collect_method="post", collect_params=params), 100, 160,
+                                 Page(params=[("page", "2")]))
+    assert request.url == URL
+    assert request.body == b"q=x&page=2"
+
+
+def test_a_cursor_value_is_url_encoded_never_spliced_into_the_url():
+    request = core.build_request(settings(), 100, 160, Page(params=[("next", "a&b=c#d /e")]))
+    assert request.url == URL + "?next=a%26b%3Dc%23d+%2Fe"
+
+
+def test_a_followed_url_is_used_as_given_and_keeps_method_headers_and_body():
+    s = settings(collect_method="post_with_body", collect_body='{"a":1}', collect_params=json.dumps(
+        [{"name": "since", "value": "${earliest}"}]),
+        collect_headers=json.dumps([{"name": "X-Key", "value": "k"}]))
+    request = core.build_request(s, 100, 160, Page(url="https://api.example.test/v1/records?c=5"))
+    assert request.url == "https://api.example.test/v1/records?c=5"
+    assert request.method == "POST" and request.body == b'{"a":1}'
+    assert ("X-Key", "k") in request.headers
+
+
+def test_a_followed_url_must_still_be_https():
+    with pytest.raises(core.SettingError):
+        core.build_request(settings(), 100, 160, Page(url="http://api.example.test/x"))
+
+
+def test_no_page_changes_nothing():
+    assert core.build_request(settings(), 100, 160, None) == core.build_request(settings(), 100, 160)
+
+
+def test_parse_body_once_serves_the_records_and_the_pager():
+    parsed = core.parse_body(b'{"items":[1,2],"next":"x"}', "application/json")
+    assert parsed.is_json and parsed.data["next"] == "x"
+    assert list(core.iter_records_from(parsed, "items")) == ["1", "2"]
+    raw = core.parse_body(b" plain text ", "text/plain")
+    assert not raw.is_json and list(core.iter_records_from(raw, "items")) == ["plain text"]

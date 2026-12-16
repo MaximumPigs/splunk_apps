@@ -10,6 +10,7 @@ import pytest
 
 import restcollector as rc
 import restcollector_core as core
+import restcollector_paginationcore as pagination
 
 STANZA = "restcollector://my_collector"
 HOST = "secret-host.example.test"
@@ -351,6 +352,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
             for a in xml.iter("arg")}
     expected = {"collect_url", "collect_method", "collect_verb", "collect_body",
                 "collect_params", "collect_headers", "request_timeout", "data_field"}
+    expected |= set(pagination.SETTING_NAMES)
     assert set(args) == expected
     for name, node in args.items():
         assert node.find("description").text
@@ -387,3 +389,227 @@ def test_logging_falls_back_to_stderr_when_the_directory_is_missing(tmp_path):
     for handler in list(rc.log.handlers):
         rc.log.removeHandler(handler)
         handler.close()
+
+
+# ------------------------------------------------------------ pagination
+
+API = "https://%s/records" % HOST
+
+
+def page_reply(records, next_url=None, headers=None):
+    reply = Reply(json.dumps({"items": records, "next_url": next_url}).encode())
+    reply.headers.update(headers or {})
+    return reply
+
+
+def paged(env, transport, params=None, writer=None, **kwargs):
+    base = {"collect_url": API, "data_field": "items", "pagination_type": "response_body",
+            "response_attribute": "next_url"}
+    base.update(params or {})
+    writer = writer or FakeWriter()
+    ok = rc.collect(STANZA, base, env["checkpoints"], writer, opener=transport, now=NOW,
+                    flush=kwargs.get("flush", lambda: None))
+    return ok, writer
+
+
+def three_pages():
+    return Transport(
+        page_reply([1, 2], "https://%s/records?cursor=2" % HOST),
+        page_reply([3, 4], "/records?cursor=4"),
+        page_reply([5], None))
+
+
+def test_every_page_is_collected_once_and_the_range_is_saved_once(env):
+    transport = three_pages()
+    ok, writer = paged(env, transport)
+    assert ok
+    assert [e.data for e in writer.events] == ["1", "2", "3", "4", "5"]
+    assert [r[0].full_url for r in transport.requests] == [
+        API, "https://%s/records?cursor=2" % HOST, "https://%s/records?cursor=4" % HOST]
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+    assert "5 records, 3 pages in" in log_text(env)
+
+
+def test_without_a_pagination_type_there_is_one_request_and_the_log_is_unchanged(env):
+    transport = Transport(page_reply([1], "https://%s/records?cursor=1" % HOST))
+    ok, writer = run(env, transport, {"data_field": "items"})
+    assert ok and len(transport.requests) == 1 and len(writer.events) == 1
+    assert "1 records in" in log_text(env) and "pages" not in log_text(env)
+
+
+def test_page_one_is_written_and_flushed_before_page_two_is_requested(env):
+    order = []
+
+    class Ordered(Transport):
+        def open(self, request, timeout=None):
+            order.append("request")
+            return Transport.open(self, request, timeout)
+
+    class Writer(FakeWriter):
+        def write_event(self, event):
+            order.append("event")
+
+    transport = Ordered(page_reply([1, 2], "/records?cursor=2"), page_reply([3], None))
+    ok, _ = paged(env, transport, writer=Writer(), flush=lambda: order.append("flush"))
+    assert ok
+    assert order == ["request", "event", "event", "flush", "request", "event", "flush"]
+
+
+def test_a_failure_on_page_two_keeps_page_one_and_does_not_move_the_range(env):
+    transport = Transport(page_reply([1, 2], "/records?cursor=2"), Reply(b"no", status=500))
+    ok, writer = paged(env, transport)
+    assert not ok
+    assert [e.data for e in writer.events] == ["1", "2"]
+    assert not os.path.exists(state_file(env))
+    lines = [l for l in log_text(env).splitlines() if "ERROR" in l]
+    assert len(lines) == 1 and "failed on page 2: the server answered HTTP 500" in lines[0]
+
+
+def test_a_failure_on_page_one_of_a_paged_run_names_the_page(env):
+    ok, _ = paged(env, Transport(Reply(b"no", status=500)))
+    assert not ok and "failed on page 1: the server answered HTTP 500" in log_text(env)
+
+
+def test_a_next_url_on_another_host_stops_the_run_and_nothing_more_is_requested(env):
+    transport = Transport(page_reply([1], "https://evil.example.test/x?token=s3cr3t"),
+                          page_reply([2], None))
+    ok, writer = paged(env, transport)
+    assert not ok and len(transport.requests) == 1 and len(writer.events) == 1
+    assert not os.path.exists(state_file(env))
+    text = log_text(env)
+    assert "failed on page 1: the next-page URL was refused" in text
+    assert "evil" not in text and "s3cr3t" not in text
+
+
+def test_a_plain_http_next_url_is_refused(env):
+    transport = Transport(page_reply([1], "http://%s/records?c=1" % HOST), page_reply([2], None))
+    ok, _ = paged(env, transport)
+    assert not ok and len(transport.requests) == 1
+    assert "not an https:// URL" in log_text(env)
+
+
+def test_a_repeated_next_value_stops_with_a_warning_and_the_run_succeeds(env):
+    transport = Transport(page_reply([1], "/records?c=1"), page_reply([2], "/records?c=1"),
+                          page_reply([3], None))
+    ok, writer = paged(env, transport)
+    assert ok and len(transport.requests) == 2
+    assert [e.data for e in writer.events] == ["1", "2"]
+    assert os.path.exists(state_file(env))
+    text = log_text(env)
+    assert "WARNING collector my_collector: the next-page value repeated one already requested" in text
+
+
+def test_the_page_limit_warns_that_pages_were_left_and_the_run_succeeds(env):
+    transport = Transport(page_reply([1], "/records?c=1"), page_reply([2], "/records?c=2"),
+                          page_reply([3], None))
+    ok, writer = paged(env, transport, {"page_limit": "2"})
+    assert ok and len(transport.requests) == 2 and len(writer.events) == 2
+    assert os.path.exists(state_file(env))
+    assert "WARNING collector my_collector: stopped after 2 pages (page_limit)" in log_text(env)
+
+
+def test_an_empty_page_stops_the_run_without_a_warning(env):
+    transport = Transport(page_reply([1], "/records?c=1"), page_reply([], "/records?c=2"),
+                          page_reply([3], None))
+    ok, writer = paged(env, transport)
+    assert ok and len(transport.requests) == 2 and len(writer.events) == 1
+    assert "WARNING" not in log_text(env)
+
+
+def test_a_cursor_attribute_adds_a_parameter_to_the_first_request(env):
+    def reply(records, cursor):
+        return Reply(json.dumps({"items": records, "meta": {"paging": {"next": cursor}}}).encode())
+
+    transport = Transport(reply([1], "abc"), reply([2], None))
+    ok, _ = paged(env, transport, {"response_attribute": "meta.paging.next",
+                                   "collect_url": API + "?next=old&keep=1"})
+    assert ok
+    first, second = (r[0].full_url for r in transport.requests)
+    assert first == API + "?next=old&keep=1"
+    assert second == API + "?keep=1&next=abc"
+
+
+def test_the_header_type_reads_the_response_headers(env):
+    first = page_reply([1], None, {"X-Next-Url": "/records?c=1"})
+    transport = Transport(first, page_reply([2], None))
+    ok, writer = paged(env, transport, {"pagination_type": "response_header",
+                                        "response_attribute": "x-next-url"})
+    assert ok and [e.data for e in writer.events] == ["1", "2"]
+
+
+def test_offset_and_page_parameters_are_sent_on_every_page_including_the_first(env):
+    def records(*ids):
+        return Reply(json.dumps({"items": list(ids)}).encode())
+
+    transport = Transport(records(1, 2), records(3, 4), records(5))
+    ok, writer = paged(env, transport, {"pagination_type": "offset_limit", "record_limit": "2",
+                                        "collect_url": API + "?offset=99"})
+    assert ok and len(writer.events) == 5
+    queries = [urllib.parse.parse_qs(urllib.parse.urlsplit(r[0].full_url).query)
+               for r in transport.requests]
+    assert queries == [{"offset": ["1"], "limit": ["2"]}, {"offset": ["3"], "limit": ["2"]},
+                       {"offset": ["5"], "limit": ["2"]}]
+
+
+def test_a_post_collector_sends_the_paging_parameters_in_the_body(env):
+    def records(*ids):
+        return Reply(json.dumps({"items": list(ids)}).encode())
+
+    transport = Transport(records(1, 2), records(3))
+    ok, _ = paged(env, transport, {"pagination_type": "page_size", "record_limit": "2",
+                                   "collect_method": "post",
+                                   "collect_params": json.dumps([{"name": "page", "value": "9"},
+                                                                 {"name": "q", "value": "x"}])})
+    assert ok
+    bodies = [urllib.parse.parse_qs(r[0].data.decode()) for r in transport.requests]
+    assert bodies == [{"q": ["x"], "page": ["1"], "size": ["2"]},
+                      {"q": ["x"], "page": ["2"], "size": ["2"]}]
+
+
+def test_a_followed_url_keeps_the_method_headers_and_body(env):
+    headers = json.dumps([{"name": "X-Api-Key", "value": "k1"}])
+    transport = Transport(page_reply([1], "/records?c=1"), page_reply([2], None))
+    ok, _ = paged(env, transport, {"collect_method": "post_with_body", "collect_body": '{"a":1}',
+                                   "collect_headers": headers})
+    assert ok
+    for request, _ in transport.requests:
+        assert request.get_method() == "POST" and request.data == b'{"a":1}'
+        assert request.get_header("X-api-key") == "k1"
+
+
+def test_no_log_line_holds_a_next_url_or_cursor(env):
+    transport = Transport(page_reply([1], "/records?token=s3cr3t-cursor"), Reply(b"x", status=502))
+    paged(env, transport)
+    assert "s3cr3t" not in log_text(env) and "token" not in log_text(env)
+
+
+def test_the_hard_ceiling_applies_with_page_limit_zero(env):
+    class Endless(Transport):
+        def open(self, request, timeout=None):
+            self.requests.append((request, timeout))
+            return page_reply([len(self.requests)], "/records?c=%d" % len(self.requests))
+
+    transport = Endless()
+    ok, writer = paged(env, transport, {"page_limit": "0"})
+    assert ok and len(transport.requests) == 1000 and len(writer.events) == 1000
+    assert "stopped after 1000 pages (the 1000-page ceiling per run)" in log_text(env)
+
+
+@pytest.mark.parametrize("parameters,setting", [
+    ({"pagination_type": "sideways"}, "pagination_type"),
+    ({"pagination_type": "response_body"}, "response_attribute"),
+    ({"pagination_type": "rfc5988", "page_limit": "1001"}, "page_limit"),
+])
+def test_validate_input_refuses_bad_pagination_naming_the_setting(env, monkeypatch, tmp_path,
+                                                                  parameters, setting):
+    monkeypatch.setenv("SPLUNK_HOME", str(tmp_path))
+    (tmp_path / "var" / "log" / "splunk").mkdir(parents=True)
+
+    class Definition:
+        metadata = {"name": "restcollector://x"}
+
+    definition = Definition()
+    definition.parameters = dict({"collect_url": URL}, **parameters)
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(definition)
+    assert str(info.value).startswith(setting + ":")

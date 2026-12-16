@@ -1,15 +1,16 @@
 # MaximumPigs REST API Collector Add-on
 
 App ID `restcollector`. Provides the `restcollector` modular input: it calls one
-HTTPS URL on a schedule and indexes the response, one event per record.
+HTTPS URL on a schedule, follows the API's pages, and indexes the response, one
+event per record.
 
 One collector is one input. Create it under **Settings > Data inputs > REST API
 collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
 (in another app's `local/`; this app ships no stanza and nothing runs until you
 create one).
 
-This is the first release: one URL per collector, no authentication yet, no
-paging, no retries. See "Out of scope" for what the app will not do at all.
+This release has no authentication yet and no retries. See "Out of scope" for
+what the app will not do at all.
 
 ## Settings
 
@@ -30,6 +31,21 @@ of seconds from 1 to 300` points at the field to correct.
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
+| `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
+| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
+| `page_limit` | `50` | The most pages one run collects, 0 to 1000; `0` means every page up to the ceiling of 1000. Every type except `none`. |
+| `last_page_expression` | blank | `response_body` only: a condition on the response body; when true the page is the last. |
+| `next_relation` | `next` | `rfc5988` only: the `Link` relation to follow. |
+| `current_relation` | blank | `rfc5988` only: the `Link` relation that names the page just fetched (`self`); a next link equal to it stops the run. |
+| `offset_field` / `limit_field` | `offset` / `limit` | `offset_limit` only: the parameters that carry the offset and the page size. |
+| `starting_offset` | `1` (`0` with `zero_based_index`) | `offset_limit` only: the first offset, 0 to 10^12. |
+| `page_field` / `size_field` | `page` / `size` | `page_size` only: the parameters that carry the page number and the page size. |
+| `starting_page` | `1` (`0` with `zero_based_index`) | `page_size` only: the first page, 0 to 10^12. |
+| `record_limit` | `50` | `offset_limit` and `page_size`: records asked for per page, 1 to 100000. A shorter page is the last. |
+| `total_record_field` | blank | `offset_limit` and `page_size`: dotted path of the total record count in the body. |
+| `total_page_field` | blank | `page_size` only: dotted path of the total page count in the body. |
+| `zero_based_index` | `false` | `offset_limit` and `page_size`: the API counts from 0. Accepts `1 0 true false yes no t f on off` in any case. |
+| `stop_on_empty_results` | `true` | Every type except `none`: stop when a page holds no records. |
 
 Example `inputs.conf` stanza:
 
@@ -128,6 +144,102 @@ In a URL, `https://`, the host name and any port are typed out, followed by
 A header value that renders with a line break or a non-ASCII
 character fails the run and nothing is sent.
 
+## Pagination
+
+`pagination_type` says how the next page is found. With `none` (the default) a
+run is one request. Every other type collects pages until a stop rule below
+applies. A setting that belongs to a type other than the one chosen is ignored.
+
+| Type | The next request is |
+| --- | --- |
+| `response_body` | built from the value at `response_attribute` in the response body |
+| `response_header` | built from the response header named `response_attribute` (the name is matched without regard to case) |
+| `rfc5988` | the `Link` header's `rel="next"` link (`next_relation`), as RFC 8288 describes it |
+| `offset_limit` | the same request with `offset_field` and `limit_field` set: `starting_offset`, then plus `record_limit` for each page |
+| `page_size` | the same request with `page_field` and `size_field` set: `starting_page`, then plus 1 for each page |
+
+Example stanzas:
+
+```
+[restcollector://orders_by_link]
+collect_url = https://api.example.com/v1/orders?limit=100
+data_field = items
+pagination_type = rfc5988
+
+[restcollector://orders_by_cursor]
+collect_url = https://api.example.com/v1/orders
+data_field = data
+pagination_type = response_body
+response_attribute = meta.paging.next
+last_page_expression = meta.paging.has_more == false
+
+[restcollector://orders_by_offset]
+collect_url = https://api.example.com/v1/orders
+data_field = items
+pagination_type = offset_limit
+zero_based_index = true
+record_limit = 100
+total_record_field = total
+```
+
+**A cursor or a URL.** For `response_body` and `response_header`, a value that is a
+full URL (it starts with a scheme and `://`), or that starts with `/` or `?`, is
+followed as a link; a relative one is resolved against the URL just requested.
+This means an opaque cursor that itself starts with `/` or `?` cannot be used.
+Any other value is a cursor: it is sent as a URL-encoded parameter named after the
+last part of `response_attribute` (`meta.paging.next` sends `next=<value>`; a
+header named `X-Next-Cursor` sends `X-Next-Cursor=<value>`), replacing a parameter
+of that name in `collect_url` and `collect_params`. A cursor goes wherever
+`collect_params` go for the method (the form body for `post`). A text or whole
+number is accepted; a value that is `true`/`false`, a fraction, an object or a list,
+or a cursor over 8192 characters, fails the run. The paging parameters of
+`offset_limit` and `page_size` also replace same-named parameters, and are sent on
+the first request too. A followed URL is used as given: the method, headers and
+body stay those of the first request.
+
+**When paging stops.** The run succeeds and the time range moves on when:
+
+* the attribute (or the header, or the `next` link) is missing, `null` or empty. A
+  page that is not JSON, or an error object, has no attribute, so it ends the run
+  as the last page (its records, if any, are indexed);
+* `last_page_expression` is true. It is a condition in the app's language (see
+  "Templates and conditions"), evaluated against the parsed response body, whose
+  top-level fields are the names: `more == false`, `meta.paging.next == null`. A
+  body that is not a JSON object makes every name `null`. It is checked when the
+  input is saved, with the position of a mistake;
+* a page holds no records (`stop_on_empty_results`, on by default);
+* for `offset_limit` and `page_size`, a page holds fewer than `record_limit`
+  records, or `total_record_field` / `total_page_field` says the last record or page
+  was asked for. Set `record_limit` to what the API really returns: if it caps pages
+  below `record_limit`, the first page looks short and the run stops there.
+
+**Limits.** `page_limit` (default 50) caps the pages of one run; `0` means all pages
+up to a hard ceiling of **1000 pages per run**, which no setting raises. When a
+run stops at either while the API still had more pages, `restcollector.log` gets
+a `WARNING` (`stopped after 50 pages (page_limit); the API had more pages, which
+this run did not collect`); the run still succeeds, and the range moves on, so
+those pages are not collected later.
+
+**Loops.** Every URL and cursor a run sends is remembered. A next-page value that
+was already sent in the run (including `A, B, A`, and the first request's own value
+of the cursor parameter) stops the run with a `WARNING` and the run succeeds, so the
+same pages are not indexed again on every interval. For `rfc5988`, a next link equal to
+the current request, or to the link named by `current_relation`, is a repeat too.
+
+**Next-page URLs are checked.** A followed URL must be `https://` and on the same host
+and port as the first request, so a response cannot send your configured headers (an
+API key, say) anywhere else. Any other URL fails the run with an `ERROR` that
+says which rule refused it and never shows the URL; nothing more is requested.
+
+**Page by page.** Events are written, and flushed to Splunk, after each page, and
+only one page is held in memory at a time. If a request fails part-way (an HTTP
+error, a timeout, a refused URL, a response that cannot be read), the pages already
+indexed stay, the log has one `ERROR` that says which page failed (`failed on page
+2: ...`), and the time range does **not** move: the next run starts the same window
+again, so those records are indexed again, on every interval for as long as the
+failure lasts. A window may be repeated but is never lost. The end-of-run line gives the page count: `collector orders: GET 12 records,
+3 pages in 1.2 s`.
+
 ## Results
 
 * The response is parsed as JSON. With `data_field` set, the value at that path
@@ -156,11 +268,12 @@ character fails the run and nothing is sent.
   place. A POST is never repeated on a redirect: a 307 or 308 is refused, and a 301, 302 or
   303 becomes a GET without the body. Only the first few KiB of a redirect's own body are read.
   A 304 or another 3xx that is not a redirect is reported as that HTTP status.
-* **Calls go only to the URL you configure** and redirects from it.
+* **Calls go only to the URL you configure**, redirects from it, and the next-page
+  URLs it names on the same host and port (see "Pagination").
 * **Logging.** `restcollector.log` (searchable as
   `index=_internal source=*restcollector.log`) holds the collector name, method,
-  record counts, durations and failures. It never holds any part of the URL, a
-  parameter, a header or a body, and an error is described by what went wrong,
+  record and page counts, durations and failures. It never holds any part of the URL, a
+  parameter, a header, a cursor or a body, and an error is described by what went wrong,
   not by the library's own text (which can hold the host name).
 * Writes to the app's objects need `admin` or `sc_admin`.
 

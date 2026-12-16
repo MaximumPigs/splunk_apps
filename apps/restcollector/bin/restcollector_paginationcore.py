@@ -1,0 +1,555 @@
+# coding=utf-8
+#
+# Copyright 2026 MaximumPigs - https://github.com/maximumpigs
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
+"""Pure pagination logic of the restcollector input: the settings, and what
+the next request is (or why paging stops) given the last response.
+
+Nothing here imports splunklib or performs I/O. Python 3.9 as well as 3.13.
+
+A response now steers the next request, so this module treats every value in
+one as untrusted input:
+
+* a next-page URL must be https:// and on the host and port of the first
+  request, so the configured headers (which may hold an API key) can never be
+  sent to a place an admin did not configure;
+* every URL and cursor sent in a run is remembered (as a digest), so an API
+  that hands the same value back cannot loop the run;
+* a run is bounded by ``page_limit`` and by the hard ceiling
+  ``MAX_PAGES_PER_RUN``;
+* no message, error or log line holds a URL, a cursor, a header or a body.
+"""
+
+import hashlib
+import math
+import re
+import urllib.parse
+from collections import namedtuple
+
+import restcollector_core as core
+import restcollector_template_core as template
+from restcollector_core import SettingError
+
+# ---------------------------------------------------------------- limits
+
+PAGINATION_TYPES = ("none", "response_body", "response_header", "rfc5988",
+                    "offset_limit", "page_size")
+DEFAULT_PAGE_LIMIT = 50
+# The most pages one run fetches, even with page_limit = 0 ("all pages").
+MAX_PAGES_PER_RUN = 1000
+DEFAULT_RECORD_LIMIT = 50
+MAX_RECORD_LIMIT = 100000
+MAX_START = 10 ** 12
+MAX_CURSOR_LENGTH = 8192
+MAX_FIELD_NAME_LENGTH = 256
+MAX_EXPRESSION_LENGTH = 4096
+# A Link header is parsed in one pass, but the parse is still bounded.
+MAX_LINK_HEADER_BYTES = 64 * 1024
+
+DEFAULT_NEXT_RELATION = "next"
+
+SETTING_NAMES = (
+    "pagination_type", "response_attribute", "page_limit", "last_page_expression",
+    "next_relation", "current_relation", "offset_field", "starting_offset",
+    "limit_field", "record_limit", "total_record_field", "page_field",
+    "starting_page", "size_field", "total_page_field", "zero_based_index",
+    "stop_on_empty_results",
+)
+
+# Same words everywhere a flag is read, any case.
+_TRUE = ("1", "true", "yes", "t", "on")
+_FALSE = ("0", "false", "no", "f", "off")
+_RELATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,63}")
+_URL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://|[/?]")
+
+
+class PageRefused(core.ResponseError):
+    """A next-page value was refused. ``str()`` is fixed text, safe to log."""
+
+
+Pagination = namedtuple("Pagination", [
+    "type", "response_attribute", "page_limit", "condition", "next_relation",
+    "current_relation", "offset_field", "starting_offset", "limit_field",
+    "record_limit", "total_record_field", "page_field", "starting_page",
+    "size_field", "total_page_field", "zero_based_index", "stop_on_empty",
+])
+
+# ``url`` set: follow this URL. ``params``: paging parameters that replace
+# same-named ones in the URL's query and in collect_params.
+PageRequest = namedtuple("PageRequest", ["url", "params"])
+# ``warning`` is True when pages the API still had were not collected.
+Stop = namedtuple("Stop", ["reason", "warning"])
+
+
+# ------------------------------------------------------------- settings
+
+def _text(raw, name):
+    return core._text(raw, name)
+
+
+def _whole(raw, name, low, high, default):
+    text = _text(raw, name)
+    if not text:
+        return default
+    message = "must be a whole number from %d to %d" % (low, high)
+    if not re.fullmatch(r"[0-9]{1,13}", text):
+        raise SettingError(name, message)
+    number = int(text)
+    if not low <= number <= high:
+        raise SettingError(name, message)
+    return number
+
+
+def _flag(raw, name, default):
+    text = _text(raw, name).lower()
+    if not text:
+        return default
+    if text in _TRUE:
+        return True
+    if text in _FALSE:
+        return False
+    raise SettingError(name, "must be true or false (1, 0, true, false, yes, no, t, f, on or off)")
+
+
+def _check_chars(name, text):
+    if any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise SettingError(name, "must not contain control characters")
+
+
+def _field(raw, name, default):
+    """A parameter or response-field name: text, no control characters."""
+    text = _text(raw, name)
+    if not text:
+        return default
+    if len(text) > MAX_FIELD_NAME_LENGTH:
+        raise SettingError(name, "must be at most %d characters" % MAX_FIELD_NAME_LENGTH)
+    _check_chars(name, text)
+    return text
+
+
+def _dotted(raw, name, required):
+    text = _text(raw, name)
+    if not text:
+        if required:
+            raise SettingError(name, "is required for this pagination_type")
+        return ""
+    if len(text) > core.MAX_DATA_FIELD_LENGTH:
+        raise SettingError(name, "must be at most %d characters" % core.MAX_DATA_FIELD_LENGTH)
+    _check_chars(name, text)
+    if any(not part for part in text.split(".")):
+        raise SettingError(name, "must be a dotted path such as meta.paging.next with no empty part")
+    return text
+
+
+def _relation(raw, name, default):
+    text = _text(raw, name)
+    if not text:
+        return default
+    if not _RELATION.fullmatch(text):
+        raise SettingError(name, "must be a link relation such as next: letters, digits, "
+                                 "dots and hyphens, up to 64 characters")
+    return text.lower()
+
+
+def parse_pagination(raw):
+    """Validate the pagination settings of one collector.
+
+    Only the settings of the chosen ``pagination_type`` are read; a setting
+    left over from another type is ignored (as ``collect_verb`` is when the
+    method is not other). Raises ``SettingError`` naming the setting, never
+    its value.
+    """
+    kind = _text(raw, "pagination_type").lower() or "none"
+    if kind not in PAGINATION_TYPES:
+        raise SettingError("pagination_type", "must be one of %s" % ", ".join(PAGINATION_TYPES))
+
+    values = dict(
+        response_attribute="", page_limit=DEFAULT_PAGE_LIMIT, condition=None,
+        next_relation=DEFAULT_NEXT_RELATION, current_relation="", offset_field="offset",
+        starting_offset=1, limit_field="limit", record_limit=DEFAULT_RECORD_LIMIT,
+        total_record_field="", page_field="page", starting_page=1, size_field="size",
+        total_page_field="", zero_based_index=False, stop_on_empty=True)
+    if kind == "none":
+        return Pagination(kind, **values)
+
+    values["page_limit"] = _whole(raw, "page_limit", 0, MAX_PAGES_PER_RUN, DEFAULT_PAGE_LIMIT)
+    values["stop_on_empty"] = _flag(raw, "stop_on_empty_results", True)
+
+    if kind == "response_body":
+        values["response_attribute"] = _dotted(raw, "response_attribute", True)
+        expression = _text(raw, "last_page_expression")
+        if expression:
+            if len(expression) > MAX_EXPRESSION_LENGTH:
+                raise SettingError("last_page_expression",
+                                   "must be at most %d characters" % MAX_EXPRESSION_LENGTH)
+            try:
+                values["condition"] = template.parse_condition(expression)
+            except template.TemplateError as exc:
+                raise SettingError("last_page_expression",
+                                   "position %d: %s" % (exc.position, exc.reason))
+    elif kind == "response_header":
+        name = _text(raw, "response_attribute")
+        if not name:
+            raise SettingError("response_attribute", "is required for this pagination_type")
+        if len(name) > MAX_FIELD_NAME_LENGTH or not core.HEADER_NAME.fullmatch(name):
+            raise SettingError("response_attribute", "must be a response header name such as "
+                                                     "X-Next-Page")
+        values["response_attribute"] = name
+    elif kind == "rfc5988":
+        values["next_relation"] = _relation(raw, "next_relation", DEFAULT_NEXT_RELATION)
+        values["current_relation"] = _relation(raw, "current_relation", "")
+    else:
+        zero_based = _flag(raw, "zero_based_index", False)
+        values["zero_based_index"] = zero_based
+        start_default = 0 if zero_based else 1
+        values["record_limit"] = _whole(raw, "record_limit", 1, MAX_RECORD_LIMIT,
+                                        DEFAULT_RECORD_LIMIT)
+        values["total_record_field"] = _dotted(raw, "total_record_field", False)
+        if kind == "offset_limit":
+            values["offset_field"] = _field(raw, "offset_field", "offset")
+            values["limit_field"] = _field(raw, "limit_field", "limit")
+            if values["offset_field"] == values["limit_field"]:
+                raise SettingError("limit_field", "must differ from offset_field")
+            values["starting_offset"] = _whole(raw, "starting_offset", 0, MAX_START, start_default)
+        else:
+            values["page_field"] = _field(raw, "page_field", "page")
+            values["size_field"] = _field(raw, "size_field", "size")
+            if values["page_field"] == values["size_field"]:
+                raise SettingError("size_field", "must differ from page_field")
+            values["starting_page"] = _whole(raw, "starting_page", 0, MAX_START, start_default)
+            values["total_page_field"] = _dotted(raw, "total_page_field", False)
+    return Pagination(kind, **values)
+
+
+# ------------------------------------------------------- headers, links
+
+def header_value(headers, name):
+    """The value of a response header, matched without regard to case; a header
+    sent more than once is joined with ", " (RFC 9110). ``None`` if absent."""
+    wanted = name.lower()
+    found = [value for key, value in headers if key.lower() == wanted]
+    return ", ".join(found) if found else None
+
+
+def _split_outside(text, separator, angles):
+    """Split on ``separator`` outside quoted strings (and, for a Link header's
+    elements, outside ``<...>``), in one pass."""
+    parts, start, quoted, bracketed, escaped = [], 0, False, False, False
+    for index, char in enumerate(text):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif bracketed:
+            if char == ">":
+                bracketed = False
+        elif char == '"':
+            quoted = True
+        elif angles and char == "<":
+            bracketed = True
+        elif char == separator:
+            parts.append(text[start:index])
+            start = index + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return re.sub(r"\\(.)", r"\1", value[1:-1])
+    return value
+
+
+def parse_links(text):
+    """``[(reference, {relation, ...})]`` from a Link header (RFC 8288).
+
+    Malformed entries are skipped. Relation types are compared in lower case.
+    """
+    if len(text.encode("utf-8", "replace")) > MAX_LINK_HEADER_BYTES:
+        raise core.ResponseError("the Link header is larger than %d KiB"
+                                 % (MAX_LINK_HEADER_BYTES // 1024))
+    links = []
+    for element in _split_outside(text, ",", True):
+        element = element.strip()
+        if not element.startswith("<"):
+            continue
+        end = element.find(">")
+        if end < 0:
+            continue
+        reference = element[1:end].strip()
+        relations = None
+        for parameter in _split_outside(element[end + 1:], ";", False):
+            name, equals, value = parameter.partition("=")
+            if equals and name.strip().lower() == "rel":
+                # The first rel counts; later ones are ignored (RFC 8288).
+                relations = {item.lower() for item in _unquote(value).split()}
+                break
+        if reference and relations:
+            links.append((reference, relations))
+    return links
+
+
+def _link(links, relation):
+    for reference, relations in links:
+        if relation in relations:
+            return reference
+    return None
+
+
+# ---------------------------------------------------------------- pager
+
+def first_page(pagination):
+    """The paging parameters of the first request (offset and page types)."""
+    p = pagination
+    if p.type == "offset_limit":
+        return PageRequest(None, [(p.offset_field, str(p.starting_offset)),
+                                  (p.limit_field, str(p.record_limit))])
+    if p.type == "page_size":
+        return PageRequest(None, [(p.page_field, str(p.starting_page)),
+                                  (p.size_field, str(p.record_limit))])
+    return None
+
+
+def _digest(*parts):
+    h = hashlib.sha256()
+    for part in parts:
+        h.update(part.encode("utf-8", "replace"))
+        h.update(b"\x00")
+    return h.digest()
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return (parts.hostname or "").lower(), parts.port or 443
+
+
+def _normal(url):
+    """The URL with the spellings that mean the same thing folded together
+    (host case, the default port, the fragment), for the repeat guard."""
+    parts = urllib.parse.urlsplit(url)
+    host, port = _origin(url)
+    netloc = host if port == 443 else "%s:%d" % (host, port)
+    if ":" in host:
+        netloc = "[%s]%s" % (host, "" if port == 443 else ":%d" % port)
+    return urllib.parse.urlunsplit(("https", netloc, parts.path, parts.query, ""))
+
+
+def _whole_number(value):
+    """A total read from a response: a whole number, or None when absent or
+    not one (the other stop rules still apply)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    # json.loads accepts Infinity, NaN and 1e400 (infinity); int() of those
+    # raises, which would fail the run on a total it should only ignore.
+    if isinstance(value, float) and math.isfinite(value) and value == int(value):
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,15}", value.strip()):
+        return int(value.strip())
+    return None
+
+
+class Pager(object):
+    """The pagination state of one run. One instance per run; not shared."""
+
+    def __init__(self, pagination, first_url, first_pairs=()):
+        self.p = pagination
+        self.pages = 0
+        self._origin = _origin(first_url)
+        self._seen = {_digest("url", _normal(first_url))}
+        self._cursor_name = self._name_of_cursor()
+        # What the first request already sent under the cursor's own name
+        # counts as a value used: an API that hands it back would loop.
+        for name, value in first_pairs:
+            if name == self._cursor_name:
+                self._seen.add(_digest("cursor", name, value))
+        self._position = (pagination.starting_offset if pagination.type == "offset_limit"
+                          else pagination.starting_page)
+
+    def _name_of_cursor(self):
+        p = self.p
+        if p.type == "response_body":
+            return p.response_attribute.split(".")[-1]
+        if p.type == "response_header":
+            return p.response_attribute
+        return None
+
+    # -- the stop rules ------------------------------------------------
+
+    def _limit_reached(self):
+        limit = self.p.page_limit or MAX_PAGES_PER_RUN
+        if self.pages < min(limit, MAX_PAGES_PER_RUN):
+            return None
+        which = ("page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
+                 else "the %d-page ceiling per run" % MAX_PAGES_PER_RUN)
+        return Stop("stopped after %d pages (%s); the API had more pages, which this run did "
+                    "not collect" % (self.pages, which), True)
+
+    @staticmethod
+    def _last():
+        return Stop("last page reached", False)
+
+    def advance(self, request_url, data, headers, record_count):
+        """What follows the page just collected: a ``PageRequest`` or a ``Stop``.
+
+        ``data`` is the parsed JSON body (``None`` when it was not JSON),
+        ``headers`` a list of ``(name, value)``, ``record_count`` the number of
+        records the page held. Raises ``core.ResponseError`` (``PageRefused``)
+        for a value that must fail the run.
+        """
+        p = self.p
+        self.pages += 1
+        if p.stop_on_empty and record_count == 0:
+            return self._last()
+        if p.type == "response_body":
+            context = data if isinstance(data, dict) else {}
+            if p.condition is not None and p.condition.evaluate(context) is True:
+                return self._last()
+            candidate = template.lookup(context, p.response_attribute.split("."))
+            return self._follow_value(request_url, self._value_text(candidate))
+        if p.type == "response_header":
+            found = header_value(headers, p.response_attribute)
+            return self._follow_value(request_url, self._value_text(found))
+        if p.type == "rfc5988":
+            return self._follow_link(request_url, headers)
+        return self._follow_count(data, record_count)
+
+    # -- per type ------------------------------------------------------
+
+    @staticmethod
+    def _value_text(value):
+        """The next-page value as text, '' for none; refuses what is not
+        text or a whole number rather than guessing what it means."""
+        if value is None:
+            return ""
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise PageRefused("response_attribute holds a value that is not text or a whole "
+                              "number; the run was stopped")
+        text = template.to_text(value).strip()
+        if len(text) > MAX_CURSOR_LENGTH:
+            raise PageRefused("the next-page value is longer than %d characters; the run was "
+                              "stopped" % MAX_CURSOR_LENGTH)
+        return text
+
+    def _follow_value(self, request_url, text):
+        if not text:
+            return self._last()
+        limited = self._limit_reached()
+        if limited:
+            return limited
+        if _URL_LIKE.match(text):
+            return self._follow_url(request_url, text)
+        digest = _digest("cursor", self._cursor_name, text)
+        if digest in self._seen:
+            return self._repeat()
+        self._seen.add(digest)
+        return PageRequest(None, [(self._cursor_name, text)])
+
+    def _follow_link(self, request_url, headers):
+        value = header_value(headers, "Link")
+        links = parse_links(value) if value else []
+        target = _link(links, self.p.next_relation)
+        if not target:
+            return self._last()
+        limited = self._limit_reached()
+        if limited:
+            return limited
+        if self.p.current_relation:
+            current = _link(links, self.p.current_relation)
+            if current and self._same_page(request_url, current, target):
+                return self._repeat()
+        return self._follow_url(request_url, target)
+
+    def _same_page(self, request_url, current, target):
+        """True when the current and next links name the same page. A link
+        that is not a valid URL (a port that is not a number, say) names no
+        page here; the next link still goes through every check in
+        ``_follow_url``, which refuses it with a fixed message."""
+        try:
+            return _normal(self._resolve(request_url, current)) == _normal(
+                self._resolve(request_url, target))
+        except (ValueError, PageRefused):
+            return False
+
+    def _follow_count(self, data, record_count):
+        p = self.p
+        if record_count < p.record_limit:
+            return self._last()
+        body = data if isinstance(data, dict) else {}
+        total = _whole_number(template.lookup(body, p.total_record_field.split("."))) \
+            if p.total_record_field else None
+        if p.type == "offset_limit":
+            covered = self._position - p.starting_offset + p.record_limit
+            step = p.record_limit
+        else:
+            done = self._position - p.starting_page + 1
+            covered = done * p.record_limit
+            step = 1
+            total_pages = _whole_number(template.lookup(body, p.total_page_field.split("."))) \
+                if p.total_page_field else None
+            if total_pages is not None and done >= total_pages:
+                return self._last()
+        if total is not None and covered >= total:
+            return self._last()
+        limited = self._limit_reached()
+        if limited:
+            return limited
+        self._position += step
+        if p.type == "offset_limit":
+            return PageRequest(None, [(p.offset_field, str(self._position)),
+                                      (p.limit_field, str(p.record_limit))])
+        return PageRequest(None, [(p.page_field, str(self._position)),
+                                  (p.size_field, str(p.record_limit))])
+
+    # -- URLs ----------------------------------------------------------
+
+    @staticmethod
+    def _resolve(request_url, reference):
+        try:
+            return urllib.parse.urldefrag(urllib.parse.urljoin(request_url, reference))[0]
+        except ValueError:
+            raise PageRefused("the next-page URL was refused: it is not a valid URL")
+
+    def _follow_url(self, request_url, reference):
+        url = self._resolve(request_url, reference)
+        try:
+            scheme = urllib.parse.urlsplit(url).scheme.lower()
+        except ValueError:
+            raise PageRefused("the next-page URL was refused: it is not a valid URL")
+        if scheme != "https":
+            raise PageRefused("the next-page URL was refused: it is not an https:// URL")
+        try:
+            core.check_https_url(url, "next-page URL")
+            same = _origin(url) == self._origin
+        except SettingError:
+            raise PageRefused("the next-page URL was refused: it is not a valid https:// URL")
+        if not same:
+            raise PageRefused("the next-page URL was refused: it is not on the host and port "
+                              "of collect_url")
+        digest = _digest("url", _normal(url))
+        if digest in self._seen:
+            return self._repeat()
+        self._seen.add(digest)
+        return PageRequest(url, [])
+
+    @staticmethod
+    def _repeat():
+        return Stop("the next-page value repeated one already requested; stopped to avoid a "
+                    "loop", True)

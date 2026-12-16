@@ -47,6 +47,19 @@ REFUSED = [
      "collect_url", "no fields"),
     ("placeholder in the host", {"collect_url": "https://example.invalid${latest}/x"},
      "collect_url", "before the first placeholder"),
+    ("unknown pagination type", {"collect_url": "https://example.invalid/x", "pagination_type": "sideways"},
+     "pagination_type", "must be one of"),
+    ("body paging without an attribute", {"collect_url": "https://example.invalid/x",
+                                          "pagination_type": "response_body"},
+     "response_attribute", "required"),
+    ("page limit over the ceiling", {"collect_url": "https://example.invalid/x",
+                                     "pagination_type": "rfc5988", "page_limit": "1001"},
+     "page_limit", "0 to 1000"),
+    ("last page expression that does not parse", {"collect_url": "https://example.invalid/x",
+                                                  "pagination_type": "response_body",
+                                                  "response_attribute": "next",
+                                                  "last_page_expression": "more = false"},
+     "last_page_expression", "position"),
     ("token not built yet", {"collect_url": "https://example.invalid/x",
                              "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
      "authentication"),
@@ -208,3 +221,99 @@ def test_filters_in_headers_and_an_empty_header_is_not_sent(collector, events, m
     assert echoed["x-rc-default"] == "fallback"
     assert echoed["x-rc-literal"] == "${earliest}"
     assert "x-rc-gone" not in echoed
+
+
+# ------------------------------------------------------------ pagination
+
+def run_summary(collector_log, c, wait=240):
+    """The end-of-run INFO line of a collector, once it is logged, and every line so far."""
+    deadline = time.time() + wait
+    lines = []
+    while time.time() < deadline:
+        lines = collector_log(c)
+        done = [line for line in lines if " INFO " in line and " records" in line]
+        if done:
+            return done[0], lines
+        time.sleep(5)
+    pytest.fail("%s: no end-of-run line within %d s; the lines were:\n%s" % (c.stanza, wait, "\n".join(lines)))
+
+
+def indexed_ids(search, target, c):
+    rows = search('search index=%s source="%s" | spath id | table id' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    return sorted(int(r["id"]) for r in rows)
+
+
+PAGED = {"total": 12, "limit": 5}
+
+PAGING_CASES = [
+    ("body, next url", dict(pagination_type="response_body", response_attribute="next_url"), PAGED, 12, 3),
+    ("header, next url", dict(pagination_type="response_header", response_attribute="X-Next-Url"), PAGED, 12, 3),
+    ("rfc5988", dict(pagination_type="rfc5988"), PAGED, 12, 3),
+    ("offset and limit", dict(pagination_type="offset_limit", zero_based_index="true", record_limit="5",
+                              total_record_field="total"), {"total": 12}, 12, 3),
+    ("page and size", dict(pagination_type="page_size", record_limit="5", total_page_field="total_pages"),
+     {"total": 12}, 12, 3),
+    ("offset and limit, no total, short last page", dict(pagination_type="offset_limit",
+                                                         zero_based_index="true", record_limit="5"),
+     {"total": 12}, 12, 3),
+]
+
+
+@pytest.mark.parametrize("label,settings,query,count,pages", PAGING_CASES, ids=[c[0] for c in PAGING_CASES])
+def test_every_record_of_every_page_is_indexed_once(collector, collector_log, search, target, mock_url,
+                                                    label, settings, query, count, pages):
+    """Each pagination type pages through the mock's /records: ids 1..N, each once, in `pages` requests."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(**query)), data_field="items", **settings)
+    summary, lines = run_summary(collector_log, c)
+    assert "%d records, %d pages" % (count, pages) in summary, lines
+    assert indexed_ids(search, target, c) == list(range(1, count + 1))
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
+
+
+def test_stop_on_empty_results_ends_an_api_that_never_says_it_is_done(collector, collector_log, search,
+                                                                      target, mock_url):
+    """endless=1: the API always claims another page. Two full pages, one short, one empty: the run stops."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=7, limit=5, endless=1)),
+                  data_field="items", pagination_type="response_body", response_attribute="next_url")
+    summary, lines = run_summary(collector_log, c)
+    assert "7 records, 3 pages" in summary
+    assert indexed_ids(search, target, c) == list(range(1, 8))
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
+
+
+def test_page_limit_stops_the_run_with_a_warning_and_keeps_what_was_collected(collector, collector_log,
+                                                                              search, target, mock_url):
+    """page_limit = 2 of 3 pages: 10 events, a WARNING that pages were left, and no address in the log."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(**PAGED)), data_field="items",
+                  pagination_type="response_body", response_attribute="next_url", page_limit="2")
+    summary, lines = run_summary(collector_log, c)
+    assert "10 records, 2 pages" in summary
+    warnings = [line for line in lines if "WARNING" in line]
+    assert len(warnings) == 1 and "stopped after 2 pages (page_limit)" in warnings[0]
+    assert indexed_ids(search, target, c) == list(range(1, 11))
+    assert mock_url.split("//", 1)[1] not in "\n".join(lines)
+
+
+def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, collector_log, search,
+                                                                 target, mock_url):
+    """repeat_cursor=1: the API's next link is the page just fetched. The run stops with a WARNING
+    after the second page instead of looping, and the range moves on."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5, repeat_cursor=1)),
+                  data_field="items", pagination_type="rfc5988", current_relation="self")
+    summary, lines = run_summary(collector_log, c)
+    assert "10 records, 2 pages" in summary
+    assert any("WARNING" in line and "repeated one already requested" in line for line in lines)
+    assert len(indexed_ids(search, target, c)) == 10
+
+
+def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, search, target,
+                                                             mock_url):
+    """An attribute the response does not have means the first page is the last: its records are
+    indexed, the run succeeds and nothing is logged as a problem."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5)), data_field="items",
+                  pagination_type="response_body", response_attribute="no.such.attribute")
+    summary, lines = run_summary(collector_log, c)
+    assert "5 records, 1 page in" in summary
+    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line]

@@ -341,3 +341,19 @@ def test_a_real_socket_that_trickles_is_stopped_by_the_deadline(monkeypatch):
         stop.set()
         ours.close()
         theirs.close()
+
+
+def test_fetch_returns_the_response_headers_in_order_including_repeats():
+    opener, _ = opener_for({"https://a.example.test/x": reply(
+        headers={"Content-Type": "application/json", "X-Next-Url": "/p2"})})
+    response = http.fetch(prepared(), 5, opener)
+    assert ("X-Next-Url", "/p2") in response.headers
+    assert ("Content-Type", "application/json") in response.headers
+    message = email.message.Message()
+    message["Link"] = "<a>; rel=next"
+    message["Link"] = "<b>; rel=prev"
+    answer = urllib.response.addinfourl(io.BytesIO(b"[]"), message, "https://a.example.test/x", 200)
+    answer.msg = "scripted"
+    opener, _ = opener_for({"https://a.example.test/x": answer})
+    links = [value for name, value in http.fetch(prepared(), 5, opener).headers if name == "Link"]
+    assert links == ["<a>; rel=next", "<b>; rel=prev"]

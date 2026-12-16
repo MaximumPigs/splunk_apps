@@ -49,7 +49,8 @@ from restcollector_core import (
 MAX_TOTAL_SECONDS = 600
 CHUNK = 64 * 1024
 
-Response = namedtuple("Response", ["status", "content_type", "body"])
+# headers: [(name, value)], kept for the paging types that read one. Never logged.
+Response = namedtuple("Response", ["status", "content_type", "body", "headers"])
 
 
 def make_context():
@@ -182,6 +183,7 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
         status = getattr(resp, "status", None) or resp.getcode()
         body = _read_capped(resp, cap, clock)
         content_type = resp.headers.get("Content-Type") if resp.headers is not None else None
+        headers = list(resp.headers.items()) if resp.headers is not None else []
     finally:
         resp.close()
-    return Response(status, content_type, body)
+    return Response(status, content_type, body, headers)

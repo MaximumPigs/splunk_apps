@@ -458,12 +458,27 @@ def _header_value(text, where):
     return text
 
 
-def build_request(settings, earliest, latest):
+def _drop_query_names(query, names):
+    """``query`` without the parameters called ``names``, the others exactly
+    as they were written (no re-encoding)."""
+    kept = [piece for piece in query.split("&")
+            if piece and urllib.parse.unquote_plus(piece.split("=", 1)[0]) not in names]
+    return "&".join(kept)
+
+
+def build_request(settings, earliest, latest, page=None):
     """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
     so the URL's value wins. A parameter or header whose value holds a
     placeholder and comes out empty is not sent; a literal empty value is.
+
+    ``page`` (from restcollector_paginationcore) changes one page's request.
+    Its ``params`` are paging parameters: they replace same-named ones in the
+    URL's query and in collect_params (the URL does not win here, or page 2
+    would resend the URL's first-page value) and go wherever collect_params go.
+    Its ``url`` is a next-page URL, used as given; the method, headers and
+    body stay those of the first request.
     """
     context = {"earliest": earliest, "latest": latest}
     url_template = compile_template(settings.collect_url, "collect_url")
@@ -476,6 +491,11 @@ def build_request(settings, earliest, latest):
         raise SettingError("collect_url", "the host name or port changed when the placeholders "
                                           "were replaced; type them out before the first placeholder")
     parts = urllib.parse.urlsplit(url)
+    page_params = list(page.params) if page is not None and page.params else []
+    page_names = {name for name, _ in page_params}
+    if page_names:
+        parts = parts._replace(query=_drop_query_names(parts.query, page_names))
+        url = urllib.parse.urlunsplit(parts)
     url_names = {name for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
     params = []
     for number, (name, value) in enumerate(settings.params, 1):
@@ -493,6 +513,7 @@ def build_request(settings, earliest, latest):
         if value == "" and value_template.has_placeholders:
             continue
         params.append((name, value))
+    params = [pair for pair in params if pair[0] not in page_names] + page_params
 
     headers = []
     for number, (name, value) in enumerate(settings.headers, 1):
@@ -532,6 +553,8 @@ def build_request(settings, earliest, latest):
         headers.append(("User-Agent", USER_AGENT))
     if "accept" not in present:
         headers.append(("Accept", DEFAULT_ACCEPT))
+    if page is not None and page.url:
+        url = check_https_url(page.url, "collect_url")
     return PreparedRequest(method, url, headers, body)
 
 
@@ -560,6 +583,28 @@ def _walk(value, path):
     return value
 
 
+Parsed = namedtuple("Parsed", ["data", "is_json", "text"])
+
+
+def parse_body(body, content_type):
+    """Decode and parse a response body once. ``Parsed.data`` is the JSON
+    value (``is_json``); for anything else ``text`` is the decoded body."""
+    charset = _charset(content_type)
+    if charset.lower().replace("_", "-") in ("utf-8", "utf8"):
+        charset = "utf-8-sig"
+    try:
+        text = body.decode(charset)
+    except LookupError:
+        raise ResponseError("the response declares a character set that is not known")
+    except UnicodeDecodeError:
+        raise ResponseError("the response is not valid text in its character set (%s)"
+                            % ("UTF-8" if charset == "utf-8-sig" else "the declared one"))
+    try:
+        return Parsed(json.loads(text), True, None)
+    except (ValueError, RecursionError):
+        return Parsed(None, False, text)
+
+
 def iter_records(body, content_type, data_field):
     """Event texts for one response body (bytes), as an iterator.
 
@@ -574,21 +619,16 @@ def iter_records(body, content_type, data_field):
     tiny records parses to millions of objects, and holding every serialised
     copy at once as well took the peak from about 450 MiB to 750 MiB.
     """
-    charset = _charset(content_type)
-    if charset.lower().replace("_", "-") in ("utf-8", "utf8"):
-        charset = "utf-8-sig"
-    try:
-        text = body.decode(charset)
-    except LookupError:
-        raise ResponseError("the response declares a character set that is not known")
-    except UnicodeDecodeError:
-        raise ResponseError("the response is not valid text in its character set (%s)"
-                            % ("UTF-8" if charset == "utf-8-sig" else "the declared one"))
-    try:
-        data = json.loads(text)
-    except (ValueError, RecursionError):
-        raw = text.strip()
+    return iter_records_from(parse_body(body, content_type), data_field)
+
+
+def iter_records_from(parsed, data_field):
+    """``iter_records`` for a body ``parse_body`` has already read, so a
+    paging run decodes and parses each page once."""
+    if not parsed.is_json:
+        raw = parsed.text.strip()
         return iter([clean_text(raw)] if raw else [])
+    data = parsed.data
     if data_field:
         data = _walk(data, data_field)
     if data is None:
