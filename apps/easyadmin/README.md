@@ -3,7 +3,7 @@
 App ID `easyadmin`. An administration page for Splunk Enterprise and Splunk
 Cloud Platform that makes bulk changes to settings quick and visible.
 
-It has four pages:
+It has five pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
@@ -14,6 +14,10 @@ It has four pages:
   with an unlock and a require-a-new-password action for each user. Change
   any number of cells, then save them all at once. See
   [User management](#user-management).
+- **Index management** lists every index with its type, app, size, event count and
+  event times, and lets you change six of its settings (retention, total, home and
+  cold size limits, bucket size, hot buckets) in bulk: change any number of fields,
+  review them, then save them all at once. See [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy, clone,
   re-permission or delete them, then apply all the changes at once. Create a
@@ -778,6 +782,72 @@ the server, and read-only users can use it too.
   before anything is written.
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
+
+## Index management
+
+**Index management** is a single table with a row per index the signed-in account can see,
+sorted by name. It sits between User management and App management in the app's menu. The six
+settings you can change come straight after the name, and what Splunk reports about the index
+follows them. Like the
+other pages it changes nothing until you have reviewed it: type a new value, then **Save** opens
+the review, and **Apply** sends it.
+
+| Column | Holds | Editable |
+| --- | --- | --- |
+| **Index** | The name, with a **Disabled** badge for an index Splunk is not indexing into, and a **read-only** badge for one your account may not change. | No |
+| **Retention (seconds)** | `frozenTimePeriodInSecs`, with "about N days" under the field. | Yes: a whole number, 1 or more |
+| **Max total size (MB)** | `maxTotalDataSizeMB`. | Yes: a whole number, 1 or more |
+| **Max home size (MB)**, **Max cold size (MB)** | `homePath.maxDataSizeMB` and `coldPath.maxDataSizeMB`. 0 means no limit. | Yes: a whole number, 0 or more |
+| **Max bucket size** | `maxDataSize`. | Yes: `auto`, `auto_high_volume`, or 1 to 1,048,576 (MB) |
+| **Max hot buckets** | `maxHotBuckets`. | Yes: `auto`, or a whole number, 1 or more |
+| **Type** | **Events** or **Metrics**. | No |
+| **App** | The app that defines the index. A change is saved in that app (see below). | No |
+| **Size (MB)**, **Events** | `currentDBSizeMB` and `totalEventCount`, as Splunk reports them. | No |
+| **Earliest event**, **Latest event** | Your local time, or **No events** for an empty index. | No |
+| **Home path**, **Cold path** | `homePath` and `coldPath`, as Splunk reports them. | No |
+
+**What Splunk does with them** (observed on 10.6.1 with the live tests, on an index made for
+them): each of the six settings is applied at once. The write is answered, the next read shows the new
+value, and Splunk does not ask for a restart. The page keeps to what Splunk itself accepts:
+`maxDataSize` takes `auto`, `auto_high_volume` or a number up to 1,048,576, and `maxHotBuckets`
+takes `auto` or a number above 0 (Splunk's own messages). It refuses 0 for **Retention** and
+**Max total size** even though it was not tried on Splunk, and a negative number, a decimal or text
+for any field. A leading zero is dropped (`007` is saved as `7`). Each refusal is shown under the field as you
+type and **Save** stays disabled until it is fixed; the server checks every value again and refuses the
+whole request, naming the index and the setting, if one is wrong.
+
+**Where a change is saved.** Splunk refuses a write to an index through any app but the one that
+defines it (HTTP 404, "The sourceApp=... doesn't equal callerApp=..." when tried), so the page saves
+into that app: the **App** column. The app is read from Splunk at the moment of the save and is never
+taken from the page.
+
+**Lowering a limit can delete data.** When a change lowers **Retention**, **Max total size** or
+**Max cold size** (setting a cold limit where there was none counts as lowering), its line in the review says: "Lower
+than now: Splunk may freeze older data at its next check, and freezing deletes it unless the index has a
+frozen archive." The save is not blocked; the note is there so the cost is seen before **Apply**.
+
+**What the page does not do.** It does not create, clone, delete or disable an index, and it does not
+edit paths or the data type: those need a restart or destroy data, so use **Settings > Indexes**.
+
+**Filtering.** **Filter indexes** keeps the indexes whose name contains the text (put a name in double
+quotes to show only that one), after a short pause in typing. **Hide internal indexes** is ticked
+when the page opens, and hides indexes whose name starts with an underscore or that Splunk marks as
+internal; it is not remembered between visits, and an index with an unsaved change stays on show. A line under
+it says how many are hidden. **Export CSV** (**Export filtered CSV** while a filter or the box hides
+rows) saves the saved values of the rows shown, one column for every column above, as
+`easyadmin-indexes-<date>.csv`. Times in the file are UTC.
+
+**Who can change what.** Saving needs `indexes_edit`, which Splunk checks on every write; without it
+the page lists the indexes read-only and says why ("You can see indexes but not change them: your roles
+do not have the `indexes_edit` capability."). The page also asks Splunk, as you, whether you may write each
+index and checks again when you save. A value someone else changed since the page loaded is refused for
+that index ("Changed elsewhere since the page loaded") and the other indexes still save. A save is one
+line per index in `easyadmin.log`, and appears in [Recent changes](#recent-changes) as **Edit index** on
+**Index management**, with the old and new value of each setting.
+
+The page changes the indexes of the Splunk instance it runs on. It was not tried on an indexer
+cluster's peers or on Splunk Cloud Platform, where Splunk may refuse an index edit; the page then shows
+Splunk's reason.
 
 ## Role management and User management side by side
 
@@ -1556,8 +1626,8 @@ Each row is one change:
 | --- | --- |
 | **Time** | When the change was logged, to the second. |
 | **User** | Who made it. |
-| **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** names the page it came from: Role management or User management. Refusals logged before version 1.41.0 did not record the page, so they still read **Role or User management**; they are not hidden. |
-| **Action** | What was done: Edit role, Create role, Delete role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
+| **Page** | **Role management**, **User management**, **Index management** or **App management**. A refused **Save (too large)** names the page it came from: Role management, User management or Index management. Refusals logged before version 1.41.0 did not record the page, so they still read **Role or User management**; they are not hidden. |
+| **Action** | What was done: Edit role, Create role, Delete role, Edit user, Edit index, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
 | **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
 | **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |
 | **Details** | What was written, as the log records it: the attributes of a role edit, the names (never the values) of the settings changed, the permissions set, or Splunk's reason for a refusal. Cut at 300 characters, with `...`. |
@@ -1643,6 +1713,11 @@ capabilities:
   page makes no request for users then, and shows `users not shown`. An editor
   whose list Splunk narrows sees counts of the users that account can see, which
   is the list the link opens.
+- Saving on Index management needs `indexes_edit`, and Splunk checks it, and your permission on each
+  index, on every write: the endpoint has no capability line of its own and adds no privilege (a plain
+  user's save was refused in the live test and changed nothing). Index names are checked against the
+  list Splunk gave you, setting names against the six the page edits, and values before anything is
+  written. The page talks only to the local Splunk.
 - The app is visible to `admin` and `sc_admin` by default. To open it to
   another role, change the app's read permission with **Permissions...** on the
   App management page, or in **Apps > Manage Apps**.
@@ -1664,7 +1739,7 @@ is handled.
 Exporting an app needs `admin_all_objects` as well, because the files are
 read from disk; a package never holds `passwords.conf`.
 
-Role edits, object moves, copies, permission changes, settings edits (the
+Index edits (the index, its app and the old and new value of each setting, which are not personal data), role edits, object moves, copies, permission changes, settings edits (the
 names of the settings, never their values) and deletions, app creations,
 changes to an app's own permissions and
 app exports (user, app, merged or not, contents, format, file count and size, never content)
@@ -1788,6 +1863,26 @@ one result per user with `status` of `updated`, `unchanged` or `error`, plus
 1023 characters in a `realname`, `email` or `tz` value (HTTP 400 otherwise; the
 model's `fields` give it as `max_length`) and at most 16 MB of request body; a
 larger body is refused with HTTP 413 before it is read, and nothing is written.
+
+### Index management
+
+```
+GET  /services/easyadmin/indexes
+POST /services/easyadmin/indexes
+```
+
+`GET` returns `can_edit` (the caller holds `indexes_edit`), `user_name`, `server_time`, `fields` (the
+six editable settings, each with `name`, `label`, `kind`, `minimum`, `maximum` and `words`) and
+`indexes`. Each index has `name`, `app`, `datatype` (`event` or `metric`), `internal`, `disabled`,
+`editable`, `reason` (why not, or null), `size_mb`, `events`, `earliest` and `latest` (epoch seconds, or
+null), `home_path`, `cold_path` and `values` (each editable setting as text).
+
+`POST` takes `{"changes": [{"index", "field", "value", "previous"}, ...]}` (or a form field `changes`
+holding that list as JSON). `previous` is the value the page loaded: an index whose value differs is
+refused. One bad value refuses the whole request with HTTP 400 and writes nothing. Otherwise the answer is
+`{results: [{index, status, message}], updated, unchanged, failed}`, `status` being `updated`, `unchanged` or
+`error` with Splunk's reason. An `updated` result carries a message only when Splunk took the write but
+could not be asked for the new value afterwards; the page shows it and a Reload shows what Splunk holds. A body over 16 MB is refused with HTTP 413 before it is read.
 
 ### Configuration precedence
 

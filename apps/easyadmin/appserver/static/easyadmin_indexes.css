@@ -1,0 +1,763 @@
+/*
+ * Easy Admin - index management page.
+ *
+ * Two palettes, light and dark, as custom properties on the page root. Every
+ * colour below refers to one of them; tests/test_easyadmin_assets.py fails if
+ * a literal colour appears outside the palette blocks, or if the two palettes
+ * stop defining the same names.
+ *
+ * Both palettes are explicit and opaque rather than inherited from the
+ * dashboard theme: sticky header cells must be opaque to hide the rows that
+ * scroll under them, and an inherited transparent background would not.
+ *
+ * The page script makes Splunk draw the dashboard in the user's theme, then
+ * adds .ea-dark to the root when the background Splunk drew behind the panel
+ * is dark, so the panel always matches.
+ */
+
+#easyadmin-indexes {
+    --ea-fg: #1a1c20;
+    --ea-muted: #55606e;
+    --ea-bg: #ffffff;
+    --ea-head: #f2f4f5;
+    --ea-hover: #f7f9fa;
+    --ea-border: #c3cbd4;
+    --ea-grid: #e1e6eb;
+    --ea-badge-bg: #dfe4ea;
+    --ea-badge-fg: #3c444d;
+    --ea-effective: #dcebf9;
+    --ea-effective-hover: #cfe2f5;
+    --ea-changed: #b86e00;
+    --ea-count-bg: #f0a030;
+    --ea-count-fg: #1a1c20;
+    --ea-input-bg: #ffffff;
+    --ea-input-fg: #1a1c20;
+    --ea-input-border: #a9b3be;
+    --ea-info-bg: #f2f4f5;
+    --ea-info-edge: #6b7785;
+    --ea-error-bg: #fdecea;
+    --ea-error-edge: #c0392b;
+    --ea-danger: #b0281b;
+    --ea-backdrop: #000000;
+    --ea-success-bg: #e8f5e9;
+    --ea-success-edge: #2e7d32;
+    --ea-shadow: #8a96a3;
+    --ea-changed-bg: #fdf0dc;
+    /* Lets the browser draw checkboxes and scrollbars to match the palette. */
+    color-scheme: light;
+}
+
+#easyadmin-indexes.ea-dark {
+    --ea-fg: #e6e9ed;
+    --ea-muted: #a7b0bb;
+    --ea-bg: #1e2228;
+    --ea-head: #2a2f37;
+    --ea-hover: #262b33;
+    --ea-border: #4b5360;
+    --ea-grid: #333944;
+    --ea-badge-bg: #3a414c;
+    --ea-badge-fg: #dfe4ea;
+    --ea-effective: #1f3a57;
+    --ea-effective-hover: #26476a;
+    --ea-changed: #f0a030;
+    --ea-count-bg: #f0a030;
+    --ea-count-fg: #1a1c20;
+    --ea-input-bg: #15181d;
+    --ea-input-fg: #e6e9ed;
+    --ea-input-border: #4b5360;
+    --ea-info-bg: #262b33;
+    --ea-info-edge: #7b8794;
+    --ea-error-bg: #4a1f1c;
+    --ea-error-edge: #e5534b;
+    --ea-danger: #ff8a80;
+    --ea-backdrop: #000000;
+    --ea-success-bg: #1e3a24;
+    --ea-success-edge: #4caf50;
+    --ea-shadow: #000000;
+    --ea-changed-bg: #4a3512;
+    color-scheme: dark;
+}
+
+#easyadmin-indexes {
+    color: var(--ea-fg);
+    background: var(--ea-bg);
+    padding: 12px;
+}
+
+/*
+ * Splunk Web's own form styles assume its light theme, so the page's fields
+ * and buttons take their colours from the palette explicitly.
+ */
+
+#easyadmin-indexes input[type="text"],
+#easyadmin-indexes select {
+    color: var(--ea-input-fg);
+    background: var(--ea-input-bg);
+    border: 1px solid var(--ea-input-border);
+}
+
+#easyadmin-indexes input[type="text"]::placeholder {
+    color: var(--ea-muted);
+}
+
+#easyadmin-indexes .btn:not(.btn-primary) {
+    color: var(--ea-fg);
+    background: var(--ea-head);
+    border: 1px solid var(--ea-border);
+}
+
+#easyadmin-indexes .ea-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+#easyadmin-indexes .ea-toolbar input[type="text"],
+#easyadmin-indexes .ea-toolbar select {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+}
+
+/* Splunk Web's form styles give a select a fixed width, which cut the Show
+ * options ("Included (srchIndexesAllowed)") short; size it to its options. */
+
+#easyadmin-indexes .ea-toolbar select.ea-field {
+    width: auto;
+    /* As a flex item it still shrank when the Save label grew. */
+    flex: none;
+}
+
+#easyadmin-indexes .ea-label {
+    margin: 0;
+    display: inline;
+    color: var(--ea-fg);
+}
+
+/* The export option sits beside the Export button: box and label on one line. */
+
+#easyadmin-indexes input.ea-export-inherit {
+    margin: 0 -4px 0 0;
+}
+
+#easyadmin-indexes .ea-export-inherit-label {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-message {
+    padding: 8px 12px;
+    margin-bottom: 8px;
+    color: var(--ea-fg);
+    border-left: 4px solid var(--ea-info-edge);
+    background: var(--ea-info-bg);
+}
+
+#easyadmin-indexes .ea-message.ea-error {
+    border-left-color: var(--ea-error-edge);
+    background: var(--ea-error-bg);
+}
+
+#easyadmin-indexes .ea-message.ea-success {
+    border-left-color: var(--ea-success-edge);
+    background: var(--ea-success-bg);
+}
+
+#easyadmin-indexes .ea-empty {
+    font-size: 12px;
+    color: var(--ea-muted);
+    margin: 0 0 8px 0;
+}
+
+/* The grid scrolls inside this box so the header row and role column can stay put. */
+
+#easyadmin-indexes .ea-table-wrap {
+    max-height: 70vh;
+    overflow: auto;
+    /*
+     * Room for overlay scrollbars (Windows 11, macOS), which appear on hover
+     * and are drawn over the content instead of beside it. Without this the
+     * horizontal bar covers part of the last row, and the vertical one the
+     * last column. Classic scrollbars take their own space, so this is just
+     * a small margin there.
+     */
+    padding: 0 16px 16px 0;
+    border: 1px solid var(--ea-border);
+    background: var(--ea-bg);
+}
+
+#easyadmin-indexes .ea-table {
+    border-collapse: separate;
+    border-spacing: 0;
+    width: auto;
+}
+
+#easyadmin-indexes .ea-table th,
+#easyadmin-indexes .ea-table td {
+    border-right: 1px solid var(--ea-grid);
+    border-bottom: 1px solid var(--ea-grid);
+    padding: 4px 8px;
+    color: var(--ea-fg);
+}
+
+/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
+   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
+   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
+   rules below must still win. */
+
+#easyadmin-indexes .ea-table th {
+    background: var(--ea-bg);
+}
+
+#easyadmin-indexes .ea-table td {
+    background: transparent;
+}
+
+/*
+ * The header row is the sticky element, not each cell: a sticky cell is its own
+ * stacking context, so the next column's background would paint over an angled
+ * name that reaches into it.
+ */
+
+#easyadmin-indexes .ea-table thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
+#easyadmin-indexes .ea-table thead th {
+    background: var(--ea-head);
+    vertical-align: bottom;
+    font-weight: 600;
+}
+
+#easyadmin-indexes .ea-table th.ea-corner {
+    z-index: 3;
+    font-weight: 600;
+}
+
+#easyadmin-indexes .ea-badge {
+    margin-left: 8px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11px;
+    background: var(--ea-badge-bg);
+    color: var(--ea-badge-fg);
+}
+
+#easyadmin-indexes .ea-cell {
+    text-align: center;
+}
+
+#easyadmin-indexes .ea-cell input[type="checkbox"] {
+    margin: 0;
+}
+
+#easyadmin-indexes .ea-table tbody tr:hover td {
+    background: var(--ea-hover);
+}
+
+/*
+ * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
+ * does not have to trace the angled names down the page: a cross-hair with the row hover above.
+ * The script marks one <col> (O(1): its background is painted under every transparent cell
+ * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
+ * only the header and the shaded or amber cells, which have their own hover shades so
+ * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
+ * The name is also underlined: the header colour and the hover colour differ by a contrast of
+ * about 1.04, and forced-colours mode drops backgrounds altogether.
+ */
+
+#easyadmin-indexes .ea-table col.ea-col-hover {
+    background: var(--ea-hover);
+}
+
+/* Settings tabs: headers read normally, cells hold a field each. */
+
+#easyadmin-indexes .ea-table thead th.ea-setting {
+    text-align: left;
+    white-space: normal;
+    min-width: 140px;
+    max-width: 220px;
+}
+
+#easyadmin-indexes .ea-attr {
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: normal;
+    color: var(--ea-muted);
+}
+
+#easyadmin-indexes .ea-setting-cell {
+    text-align: left;
+    vertical-align: top;
+}
+
+/* The field and, when the cell holds an unsaved change, the x that discards it. */
+
+#easyadmin-indexes .ea-setting-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+#easyadmin-indexes .ea-setting-cell input[type="text"] {
+    margin: 0;
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 120px;
+    box-sizing: border-box;
+}
+
+/* A value over the length limit: a thicker border (not colour alone) and a note in words. The
+   note takes the page's text size and wraps inside the cell however long a word is. */
+
+#easyadmin-indexes .ea-setting-cell input[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-indexes .ea-setting-problem {
+    margin-top: 2px;
+    color: var(--ea-danger);
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+/* The x beside a staged change: discards that one change. 24 x 24 px is the
+   smallest target WCAG 2.5.8 accepts without a spacing exception. */
+
+#easyadmin-indexes .ea-discard-one {
+    flex: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-indexes .ea-discard-one:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-indexes .ea-discard-one:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+/* User rows: the name, and on a line under it a mark on the signed-in account
+ * and, for an account that cannot be edited here, a "read-only" mark and a tag
+ * with how it signs in (the reason is their hover text). The marks have their
+ * own line so a long name never pushes them past the column's grid line. */
+
+#easyadmin-indexes .ea-table th.ea-user {
+    max-width: 280px;
+    white-space: normal;
+}
+
+#easyadmin-indexes .ea-user-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+#easyadmin-indexes .ea-user-label {
+    min-width: 0;
+}
+
+#easyadmin-indexes .ea-user-name {
+    display: block;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-indexes .ea-user-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+}
+
+#easyadmin-indexes .ea-user-tags .ea-badge {
+    margin-left: 0;
+}
+
+/* Read by screen readers, not drawn. */
+
+#easyadmin-indexes .ea-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+/* The settings table's selects and its two action columns. */
+
+#easyadmin-indexes .ea-setting-cell select {
+    margin: 0;
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 140px;
+    box-sizing: border-box;
+}
+
+#easyadmin-indexes .ea-setting-cell input:disabled,
+#easyadmin-indexes .ea-setting-cell select:disabled {
+    opacity: 0.6;
+}
+
+/* The roles grid: a checkbox that cannot change (a user's last role, or a
+ * read-only user) is drawn dimmer so it does not look like a plain "off". */
+
+#easyadmin-indexes .ea-cell input[type="checkbox"]:disabled {
+    opacity: 0.6;
+}
+
+/* The boxes that hide rows, columns and internal indexes, under the toolbar.
+ * Looks like the apps page's "Hide apps with no matching objects" box. */
+
+#easyadmin-indexes .ea-view-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    margin-bottom: 10px;
+}
+
+#easyadmin-indexes .ea-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-check input {
+    margin: 0;
+}
+
+#easyadmin-indexes .ea-hidden-note {
+    font-size: 12px;
+    color: var(--ea-muted);
+}
+
+/* The Settings tab's row under the toolbar holds only the Hidden: note; no blank strip without one. */
+
+#easyadmin-indexes .ea-view-options.ea-note-empty {
+    display: none;
+}
+
+/* Below 700px the window cannot hold the toolbar and the panel side by side, so nothing is
+   reserved and the panel must be closed (Close or Escape) to reach the buttons. Plain px values:
+   a variable here would be read as a palette colour by the asset tests. */
+
+@media (min-width: 700px) {
+    #easyadmin-indexes.ea-panel-open .ea-toolbar,
+    #easyadmin-indexes.ea-panel-open .ea-view-options,
+    #easyadmin-indexes.ea-panel-open .ea-messages,
+    #easyadmin-indexes.ea-panel-open .ea-legend {
+        padding-right: 456px;
+    }
+}
+
+/* Splunk Web styles <code> in red for its light theme; the filter is the page's own text. */
+
+#easyadmin-indexes .ea-filter-text {
+    white-space: pre-wrap;
+    word-break: break-all;
+    color: var(--ea-fg);
+    background: var(--ea-head);
+    border: 1px solid var(--ea-grid);
+    padding: 0 4px;
+}
+
+/* Marks are words as well as colour: "unsaved" and "not searchable" are never colour alone. */
+
+#easyadmin-indexes .ea-unsaved {
+    display: inline-block;
+    padding: 0 4px;
+    border-radius: 2px;
+    font-size: 12px;
+    color: var(--ea-fg);
+    background: var(--ea-changed-bg);
+    box-shadow: inset 0 0 0 1px var(--ea-changed);
+}
+
+#easyadmin-indexes .ea-unsaved-note {
+    padding: 4px 8px;
+    border-radius: 2px;
+    color: var(--ea-fg);
+    background: var(--ea-changed-bg);
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+}
+
+/* Review changes: Save opens this panel over the right of the page, with a dimmed backdrop. It is
+   appended to the page root, outside the settings table, so it inherits the page's font size (the
+   settings table fixes its own). Colours come from the palette; the backdrop is the palette's
+   --ea-backdrop at partial opacity, because a literal colour is not allowed outside the palettes. */
+
+#easyadmin-indexes .ea-review-backdrop {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 1100;
+    background: var(--ea-backdrop);
+    opacity: 0.45;
+}
+
+#easyadmin-indexes .ea-review {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 440px;
+    max-width: 100%;
+    z-index: 1101;
+    display: flex;
+    flex-direction: column;
+    padding: 16px;
+    box-sizing: border-box;
+    background: var(--ea-bg);
+    color: var(--ea-fg);
+    border-left: 1px solid var(--ea-border);
+    box-shadow: -4px 0 16px var(--ea-shadow);
+}
+
+#easyadmin-indexes .ea-review-title {
+    font-size: 18px;
+    color: var(--ea-fg);
+    margin: 0 0 4px 0;
+}
+
+#easyadmin-indexes .ea-review-title:focus {
+    outline: none;
+}
+
+#easyadmin-indexes .ea-review-summary {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+}
+
+#easyadmin-indexes .ea-review-note {
+    color: var(--ea-fg);
+    margin: 0 0 8px 0;
+    padding: 6px 8px;
+    border-left: 4px solid var(--ea-info-edge);
+    background: var(--ea-info-bg);
+}
+
+#easyadmin-indexes .ea-review-note-error {
+    border-left-color: var(--ea-error-edge);
+    background: var(--ea-error-bg);
+}
+
+#easyadmin-indexes .ea-review-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    margin: 4px 0 8px 0;
+    border-top: 1px solid var(--ea-grid);
+}
+
+#easyadmin-indexes .ea-review-owner {
+    font-size: 14px;
+    color: var(--ea-fg);
+    margin: 12px 0 4px 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-indexes .ea-review-lines {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+#easyadmin-indexes .ea-review-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 3px 0;
+    border-bottom: 1px solid var(--ea-grid);
+}
+
+#easyadmin-indexes .ea-review-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-indexes .ea-review-where {
+    color: var(--ea-muted);
+    margin-right: 6px;
+}
+
+#easyadmin-indexes .ea-review-item {
+    font-weight: 600;
+    margin-right: 6px;
+}
+
+#easyadmin-indexes .ea-review-line-note {
+    display: block;
+    color: var(--ea-muted);
+    font-size: 12px;
+}
+
+#easyadmin-indexes .ea-review-hidden {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11px;
+    white-space: nowrap;
+    background: var(--ea-badge-bg);
+    color: var(--ea-badge-fg);
+}
+
+/* A long value is one line with an ellipsis; hovering or focusing it (it is a tab stop) shows all of it,
+   wrapped and capped in height so a 4,096-character value cannot push the rest of the list away. */
+
+#easyadmin-indexes .ea-review-cut {
+    display: inline-block;
+    max-width: 100%;
+    vertical-align: bottom;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#easyadmin-indexes .ea-review-cut:hover,
+#easyadmin-indexes .ea-review-cut:focus {
+    white-space: normal;
+    overflow-y: auto;
+    max-height: 8em;
+    overflow-wrap: anywhere;
+    text-overflow: clip;
+}
+
+#easyadmin-indexes .ea-review-discard {
+    flex: none;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+}
+
+#easyadmin-indexes .ea-review-discard:hover {
+    background: var(--ea-hover);
+}
+
+#easyadmin-indexes .ea-review .btn:focus-visible,
+#easyadmin-indexes .ea-review-discard:focus-visible,
+#easyadmin-indexes .ea-review-cut:focus {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-indexes .ea-review-actions {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+#easyadmin-indexes .ea-review-line[data-kind="tick"] .ea-review-change {
+    white-space: nowrap;
+}
+
+/* The index name column stays put while the table scrolls sideways. */
+#easyadmin-indexes .ea-table th.ea-user,
+#easyadmin-indexes .ea-table th.ea-corner {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    text-align: left;
+    background: var(--ea-head);
+}
+
+#easyadmin-indexes .ea-table th.ea-user {
+    font-weight: normal;
+    min-width: 140px;
+}
+
+#easyadmin-indexes .ea-table th.ea-corner {
+    z-index: 3;
+    font-weight: 600;
+}
+
+#easyadmin-indexes .ea-user-name {
+    font-weight: 600;
+}
+
+/* Read-only columns: plain text, numbers to the right so digits line up. */
+#easyadmin-indexes .ea-fact {
+    vertical-align: top;
+    text-align: left;
+    white-space: nowrap;
+}
+
+#easyadmin-indexes .ea-fact.ea-number {
+    text-align: right;
+}
+
+#easyadmin-indexes .ea-fact.ea-path {
+    font-family: monospace;
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 280px;
+}
+
+#easyadmin-indexes .ea-setting-help {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--ea-muted);
+}
+
+#easyadmin-indexes .ea-setting-cell.ea-changed {
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+    background: var(--ea-changed-bg);
+}
+
+/* "How this page works": the wording the table leaves out, behind a native disclosure. */
+#easyadmin-indexes .ea-legend {
+    margin: 0 0 8px 0;
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-help p {
+    margin: 4px 0 0 0;
+    max-width: 80em;
+}
+
+#easyadmin-indexes .ea-help {
+    margin: 4px 0 0 0;
+}
+
+#easyadmin-indexes .ea-help summary {
+    display: list-item;
+    cursor: pointer;
+    width: fit-content;
+}
+
+#easyadmin-indexes .ea-help summary:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 2px;
+}

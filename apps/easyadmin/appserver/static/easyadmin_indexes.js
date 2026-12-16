@@ -1,0 +1,1031 @@
+/*
+ * Easy Admin - index management page.
+ *
+ * Renders the index model returned by the app's REST endpoint as one table, a row per index:
+ * what Splunk reports about it (type, app, size, events, earliest and latest event, paths: read
+ * only) and six settings that splunkd applies without a restart (retention, total, home and cold
+ * size limits, bucket size, hot buckets), each an editable field.
+ *
+ * It tracks every field the person has changed and submits all of them in one request. Save first
+ * opens a "Review changes" panel listing every staged change, each with its own x; its Apply
+ * button sends the request. Nothing is sent before that. The table can also be exported to CSV,
+ * built in the page from the saved state.
+ *
+ * Rendering only: which values are valid, what a change means and the writes themselves live
+ * server-side in bin/easyadmin_indexes_core.py, where they are unit tested. The page checks the
+ * same rules as a value is typed so a bad one is told at once, but the server decides.
+ *
+ * Every name and value shown here comes from the server and is inserted with text(), val() or
+ * attr(), never as HTML, so an index name or path with markup in it cannot inject script into an
+ * administrator's session.
+ *
+ * Plain ES5 on purpose: no build step, and it runs as shipped.
+ */
+require([
+    'jquery',
+    'splunk.util',
+    'easyadmin_common',
+    'splunkjs/mvc/simplexml/ready!'
+], function ($, splunkUtil, common) {
+    'use strict';
+
+    // Splunk Web's proxy to splunkd; default/web.conf exposes this endpoint.
+    var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/indexes');
+    var FILTER_DELAY_MS = 250;
+    var DAY_SECONDS = 86400;
+
+    var $root = $('#easyadmin-indexes');
+
+    var key = common.key;
+    var newMap = common.newMap;
+    var size = common.size;
+    var el = common.el;
+    var errorText = common.errorText;
+    var csvText = common.csvText;
+    var pad = common.pad;
+    var SEP = common.SEP;
+
+    // What each setting means, under its column name. Splunk's own words for the 0.
+    var HINTS = {
+        frozenTimePeriodInSecs: 'Older events are frozen (deleted unless archived)',
+        maxTotalDataSizeMB: 'Oldest buckets are frozen above this',
+        'homePath.maxDataSizeMB': '0 = no limit',
+        'coldPath.maxDataSizeMB': '0 = no limit',
+        maxDataSize: 'auto, auto_high_volume or MB',
+        maxHotBuckets: 'auto or a number'
+    };
+    // The settings a lower value of which can freeze, and so delete, data. The home limit is not one
+    // of them: it rolls the oldest buckets from home to cold, which keeps them.
+    var LIMITING = { frozenTimePeriodInSecs: true, maxTotalDataSizeMB: true,
+        'coldPath.maxDataSizeMB': true };
+    var LOWER_NOTE = 'Lower than now: Splunk may freeze older data at its next check, and freezing ' +
+        'deletes it unless the index has a frozen archive.';
+
+    var state = {
+        data: null,            // last model from the server
+        byName: newMap(),      // index name -> its row in data.indexes
+        fields: newMap(),      // setting name -> its record in data.fields
+        filter: '',            // index filter text the table shows
+        filterDraft: '',       // what the Filter indexes field holds
+        helpOpen: false,       // How this page works is open (kept for the visit, never stored)
+        hideInternal: true,    // Hide internal indexes (not remembered between visits)
+        pending: newMap(),     // index+field -> {value, previous}
+        invalid: newMap(),     // index+field -> the text typed, held back for being refused
+        busy: false,
+        review: false,         // the Review changes panel is open (Save opens it, Apply sends)
+        focusAfterApply: false,
+        message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
+    };
+    var filterTimer = null;
+    var problemSeq = 0;
+
+    function applyTheme() {
+        common.applyTheme($root);
+    }
+
+    // Reads the saved theme preference, reloads in that theme if Splunk drew the other one, and
+    // only then loads the data.
+    function start() {
+        common.start($root, function () {
+            state.busy = true;
+            render();
+        }, load);
+    }
+
+    // ---------------------------------------------------------------- the rules for a value
+    //
+    // The same rules as easyadmin_indexes_core.field_problem, so a value is refused as it is
+    // typed. The server sends each field's minimum, maximum and words with the model.
+
+    function leadingZerosOff(text) {
+        return text.replace(/^0+(?=[0-9])/, '');
+    }
+
+    // Digits compared as text, so a number past 2^53 is not rounded on the way.
+    function digitsOver(text, limit) {
+        var a = leadingZerosOff(text);
+        var b = String(limit);
+        return a.length > b.length || (a.length === b.length && a > b);
+    }
+
+    // Why the server would refuse ``text`` for ``field``, as a sentence, or ''.
+    function valueProblem(field, text) {
+        var value = String(text).trim();
+        var words = field.words || [];
+        var wordText = words.length ? ' or ' + words.join(' or ') : '';
+        var range = 'a whole number from ' + common.grouped(field.minimum) + ' to ' +
+            common.grouped(field.maximum) + wordText;
+        if (!value) { return 'Enter ' + range + '.'; }
+        if (common.tooLong(value)) {
+            return 'Too long to save: ' + common.grouped(common.valueLength(value)) +
+                ' characters. Easy Admin saves at most ' + common.grouped(common.MAX_VALUE_LENGTH) + '.';
+        }
+        if ($.inArray(value, words) !== -1) { return ''; }
+        if (/^-[0-9]+$/.test(value)) { return 'Cannot be negative. Enter ' + range + '.'; }
+        if (!/^[0-9]+$/.test(value)) { return 'Not a valid value. Enter ' + range + '.'; }
+        if (digitsOver(value, field.maximum)) {
+            return 'Too large to save. Easy Admin saves at most ' + common.grouped(field.maximum) + '.';
+        }
+        if (Number(value) < field.minimum) {
+            return 'Must be at least ' + common.grouped(field.minimum) + '.';
+        }
+        return '';
+    }
+
+    // The text splunkd reports for a valid value: leading zeros dropped, words as they are.
+    function canonical(text) {
+        return leadingZerosOff(String(text).trim());
+    }
+
+    function daysText(text) {
+        if (!/^[0-9]+$/.test(text)) { return ''; }
+        var days = Number(text) / DAY_SECONDS;
+        if (days < 1) { return 'less than a day'; }
+        if (days < 10 && days !== Math.floor(days)) { return 'about ' + days.toFixed(1) + ' days'; }
+        return 'about ' + common.grouped(Math.round(days)) + (Math.round(days) === 1 ? ' day' : ' days');
+    }
+
+    // Whether a staged value is lower than the saved one, in a setting where that can freeze data.
+    // For the cold size limit 0 means no limit, so any limit is lower than that.
+    function lowers(field, previous, value) {
+        if (!LIMITING[field] || !/^[0-9]+$/.test(previous) || !/^[0-9]+$/.test(value)) { return false; }
+        if (previous === '0') { return value !== '0'; }
+        if (value === '0') { return false; }
+        return Number(value) < Number(previous);
+    }
+
+    // ---------------------------------------------------------------- filters
+
+    // The name a quoted filter asks for, else null (the text is a substring then).
+    function exactFilter() {
+        var text = state.filter;
+        if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+            return text.slice(1, -1).toLowerCase();
+        }
+        return null;
+    }
+
+    function nameMatches(name) {
+        var exact = exactFilter();
+        var low = name.toLowerCase();
+        if (exact !== null) { return low === exact; }
+        return low.indexOf(state.filter.toLowerCase()) !== -1;
+    }
+
+    // state.filter is what the table shows; the draft is what the field holds. Only the timer (or a
+    // full render, which rebuilds the field from the draft) copies draft to shown, so a click during
+    // the pause acts on the table the person can see (pattern large-list-filter-debounce).
+    function flushFilters() {
+        if (filterTimer) {
+            window.clearTimeout(filterTimer);
+            filterTimer = null;
+        }
+        state.filter = state.filterDraft;
+    }
+
+    function filterSoon() {
+        if (filterTimer) { window.clearTimeout(filterTimer); }
+        filterTimer = window.setTimeout(function () {
+            filterTimer = null;
+            if (!state.data || state.filter === state.filterDraft) { return; }
+            state.filter = state.filterDraft;
+            renderBody();
+        }, FILTER_DELAY_MS);
+    }
+
+    function hasStaged(name) {
+        var cellKey;
+        for (cellKey in state.pending) {
+            if (cellKey.split(SEP)[0] === name) { return true; }
+        }
+        for (cellKey in state.invalid) {
+            if (cellKey.split(SEP)[0] === name) { return true; }
+        }
+        return false;
+    }
+
+    // The rows the filter box keeps, internal or not.
+    function matching() {
+        return $.grep(state.data.indexes, function (row) {
+            return !state.filter || nameMatches(row.name);
+        });
+    }
+
+    // The rows on show: a staged change is never hidden by the box (only by the filter text).
+    function shownRows() {
+        return $.grep(matching(), function (row) {
+            return !(state.hideInternal && row.internal) || hasStaged(row.name);
+        });
+    }
+
+    function hiddenInternal() {
+        return matching().length - shownRows().length;
+    }
+
+    function hiddenNote() {
+        var count = hiddenInternal();
+        if (!count) { return ''; }
+        return count + ' internal ' + (count === 1 ? 'index is' : 'indexes are') +
+            ' hidden. Untick "Hide internal indexes" to show ' + (count === 1 ? 'it.' : 'them.');
+    }
+
+    function isFiltered() {
+        return !!state.filter || hiddenInternal() > 0;
+    }
+
+    function pendingCount() {
+        return size(state.pending);
+    }
+
+    // ---------------------------------------------------------------- data
+
+    function indexData(data) {
+        state.byName = newMap();
+        state.fields = newMap();
+        $.each(data.fields, function (i, field) { state.fields[field.name] = field; });
+        $.each(data.indexes, function (i, row) { state.byName[row.name] = row; });
+    }
+
+    function loadedValue(name, field) {
+        var row = state.byName[name];
+        return row ? row.values[field] : null;
+    }
+
+    // Drops staged changes the reloaded state already satisfies (someone else made them, or the
+    // save applied them), and those for indexes that are gone or changed elsewhere since staged.
+    function pruneSatisfied() {
+        var dropped = [];
+        var cellKey;
+        var parts;
+        var row;
+        for (cellKey in state.pending) {
+            parts = cellKey.split(SEP);
+            row = state.byName[parts[0]];
+            if (!row || row.values[parts[1]] === state.pending[cellKey].value) {
+                delete state.pending[cellKey];
+            } else if (row.values[parts[1]] !== state.pending[cellKey].previous) {
+                dropped.push(parts[0] + ' / ' + (state.fields[parts[1]] || { label: parts[1] }).label);
+                delete state.pending[cellKey];
+            }
+        }
+        for (cellKey in state.invalid) {
+            if (!state.byName[cellKey.split(SEP)[0]]) { delete state.invalid[cellKey]; }
+        }
+        if (dropped.length) {
+            var line = 'These settings changed in Splunk since you staged them, so your edit was ' +
+                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.';
+            if (state.message) {
+                state.message.lines.push(line);
+            } else {
+                state.message = { kind: 'info', lines: [line] };
+            }
+        }
+    }
+
+    function load() {
+        state.busy = true;
+        render();
+        $.ajax({
+            url: ENDPOINT,
+            type: 'GET',
+            dataType: 'json',
+            data: { output_mode: 'json' },
+            cache: false
+        }).done(function (data) {
+            state.data = data;
+            indexData(data);
+            pruneSatisfied();
+        }).fail(function (xhr) {
+            if (state.message) {
+                // After a save: what it did is still true, and the table on show is the old one.
+                state.message.kind = 'error';
+                state.message.lines.push('The indexes could not be read again, so the table may show ' +
+                    'values from before the save: ' + errorText(xhr));
+            } else {
+                state.message = { kind: 'error', lines: [errorText(xhr)] };
+            }
+        }).always(function () {
+            state.busy = false;
+            render();
+        });
+    }
+
+    function collectChanges() {
+        var changes = [];
+        var cellKey;
+        var parts;
+        for (cellKey in state.pending) {
+            parts = cellKey.split(SEP);
+            changes.push({ index: parts[0], field: parts[1], value: state.pending[cellKey].value,
+                previous: state.pending[cellKey].previous });
+        }
+        return changes;
+    }
+
+    function snapshotPending() {
+        var list = [];
+        var cellKey;
+        for (cellKey in state.pending) {
+            list.push({ name: cellKey, value: JSON.stringify(state.pending[cellKey]) });
+        }
+        return list;
+    }
+
+    // ---------------------------------------------------------------- review and save
+
+    function reviewSummary(changes) {
+        var names = newMap();
+        $.each(changes, function (i, change) { names[change.index] = true; });
+        return 'Apply ' + changes.length + ' change(s) to ' + size(names) + ' index(es)?';
+    }
+
+    function reviewLines() {
+        var lines = [];
+        var order = newMap();
+        $.each(state.data.fields, function (i, field) { order[field.name] = i; });
+        var cellKey;
+        var parts;
+        for (cellKey in state.pending) {
+            parts = cellKey.split(SEP);
+            var staged = state.pending[cellKey];
+            var shown = !state.filter || nameMatches(parts[0]);
+            lines.push({
+                owner: parts[0], kind: 'setting', key: cellKey, tab: 'indexes', field: parts[1],
+                tabIndex: 0, fieldIndex: order[parts[1]] || 0,
+                where: (state.fields[parts[1]] || { label: parts[1] }).label,
+                from: staged.previous, to: staged.value,
+                note: lowers(parts[1], staged.previous, staged.value) ? LOWER_NOTE : '',
+                hidden: !shown
+            });
+        }
+        return lines;
+    }
+
+    // Save opens the review. The size check stays here, before the panel: over the cap, nothing is
+    // asked or sent and every staged edit stays staged.
+    function save() {
+        var changes = collectChanges();
+        if (!changes.length || size(state.invalid)) { return; }
+        var bytes = common.requestBytes(JSON.stringify({ changes: changes }));
+        var limit = common.requestLimit();
+        if (bytes > limit) {
+            state.message = { kind: 'error', cap: true,
+                lines: ['Nothing was saved. ' + common.sizeRefusal(bytes, limit, 'save')] };
+            $root.find('.ea-messages').replaceWith(renderMessage());
+            return;
+        }
+        // A filter waits for a pause in typing. Save pressed inside that pause applies it now, so the
+        // table behind the review and the review's "hidden by filter" tags agree.
+        if (filterTimer) {
+            flushFilters();
+            renderBody();
+        }
+        state.review = true;
+        drawReview();
+    }
+
+    function drawReview(focusIndex) {
+        var changes = state.data ? collectChanges() : [];
+        if (!state.review || !changes.length) {
+            state.review = false;
+            common.reviewPanel($root, null);
+            return;
+        }
+        common.reviewPanel($root, {
+            summary: reviewSummary(changes),
+            notes: [],
+            lines: reviewLines(),
+            applyLabel: 'Apply ' + pendingCount() + ' change(s)',
+            onApply: function () {
+                state.review = false;
+                common.reviewPanel($root, null);
+                applySave();
+            },
+            onKeep: function () { closeReview(); },
+            onDiscard: discardReviewLine,
+            focusIndex: focusIndex
+        });
+    }
+
+    function focusSaveOrFilter() {
+        var $save = $root.find('.ea-save');
+        ($save.length && !$save.prop('disabled') ? $save : $root.find('.ea-filter')).first().trigger('focus');
+    }
+
+    function closeReview() {
+        state.review = false;
+        common.reviewPanel($root, null);
+        focusSaveOrFilter();
+    }
+
+    // The x on a line undoes the change the way the table's own x does, then the table and the Save
+    // count are brought up to date at once and the list is drawn again.
+    function discardReviewLine(line, index) {
+        if (state.busy || line.locked) { return; }
+        delete state.pending[line.key];
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        updateSaveButtons();
+        if (pendingCount()) {
+            drawReview(index);
+            return;
+        }
+        state.review = false;
+        common.reviewPanel($root, null);
+        state.message = { kind: 'info', lines: ['Nothing left to save: every change was discarded.'] };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        focusSaveOrFilter();
+    }
+
+    // What Apply sends: whatever is staged at that moment, built again so a line discarded in the
+    // review is not in it.
+    function applySave() {
+        var changes = collectChanges();
+        if (!changes.length) { return; }
+        var body = JSON.stringify({ changes: changes });
+
+        state.focusAfterApply = true;
+        // What this request carries. Edits made while it is in flight are not in it, so only these
+        // are cleared when it succeeds.
+        var submitted = snapshotPending();
+        state.busy = true;
+        state.message = null;
+        render();
+        $.ajax({
+            url: ENDPOINT + '?output_mode=json',
+            type: 'POST',
+            contentType: 'application/json',
+            data: body,
+            dataType: 'json',
+            // Splunk Web rejects a state-changing request without its CSRF token.
+            headers: {
+                'X-Splunk-Form-Key': splunkUtil.getFormKey(),
+                'X-Requested-With': 'XMLHttpRequest'
+            }
+        }).done(function (reply) {
+            var failed = newMap();
+            var lines = [];
+            // A saved index can carry a note too: the write went through but Splunk could not be
+            // asked for the new value afterwards. It is said, so the person knows to reload.
+            var notes = [];
+            $.each(reply.results || [], function (i, result) {
+                if (result.status === 'error') {
+                    failed[result.index] = true;
+                    lines.push(result.index + ': ' + result.message);
+                } else if (result.status === 'updated' && result.message) {
+                    notes.push(result.index + ': ' + result.message);
+                }
+            });
+            // Keep the edits of indexes that were refused, so they can be corrected; everything
+            // else has been applied.
+            $.each(submitted, function (i, entry) {
+                if (!failed[entry.name.split(SEP)[0]] &&
+                        JSON.stringify(state.pending[entry.name]) === entry.value) {
+                    delete state.pending[entry.name];
+                }
+            });
+            if (reply.failed) {
+                lines.unshift('Updated ' + reply.updated + ' index(es); ' + reply.failed +
+                    ' could not be updated and still show as unsaved:');
+                state.message = { kind: 'error', lines: lines.concat(notes) };
+            } else if (notes.length) {
+                state.message = { kind: 'info', lines: ['Updated ' + reply.updated + ' index(es).'].concat(notes) };
+            } else {
+                var done = 'Updated ' + reply.updated + ' index(es).';
+                if (reply.unchanged) {
+                    done += ' ' + reply.unchanged + ' already matched what you asked for.';
+                }
+                state.message = { kind: 'success', lines: [done] };
+            }
+            load();
+        }).fail(function (xhr) {
+            state.busy = false;
+            state.message = { kind: 'error', lines: ['Nothing was saved. ' + errorText(xhr)] };
+            render();
+        });
+    }
+
+    // -------------------------------------------------------------- render
+
+    function updateSaveButtons() {
+        var count = pendingCount();
+        var blocked = size(state.invalid) > 0;
+        $root.find('.ea-save').prop('disabled', state.busy || !count || blocked)
+            .text(count ? 'Save ' + count + ' change(s)' : 'Save changes')
+            .attr('title', blocked ? 'Correct the values marked in the table first' : '');
+        $root.find('.ea-discard').prop('disabled', state.busy || !(count || blocked));
+    }
+
+    function renderToolbar() {
+        var $bar = el('div', 'ea-toolbar');
+        var $filter = el('input', 'ea-filter').attr({
+            type: 'text', placeholder: 'Filter indexes', 'aria-label': 'Filter indexes',
+            title: 'Shows only the indexes whose name contains the text. ' +
+                'Put a name in double quotes to show only that index.'
+        }).val(state.filterDraft);
+        // A site can have hundreds of indexes: wait for a pause in typing, and redraw only the
+        // table, not the toolbar the person is typing in.
+        $filter.on('input', function () {
+            state.filterDraft = $(this).val();
+            filterSoon();
+        });
+        $bar.append($filter);
+
+        var $actions = el('span', 'ea-actions');
+        // Export reads only saved data and changes nothing, so a read-only user gets it too.
+        $actions.append(el('button', 'btn ea-export', 'Export CSV')
+            .attr({ type: 'button', title: 'Saved values of the indexes shown, as a CSV file' })
+            .on('click', exportCsv));
+        $actions.append(el('button', 'btn ea-reload', 'Reload').attr('type', 'button')
+            .prop('disabled', state.busy).on('click', reload));
+        if (state.data.can_edit) {
+            $actions.append(el('button', 'btn ea-discard', 'Discard changes').attr('type', 'button')
+                .on('click', function () {
+                    state.pending = newMap();
+                    state.invalid = newMap();
+                    state.message = null;
+                    render();
+                }));
+            $actions.append(el('button', 'btn btn-primary ea-save', 'Save changes').attr('type', 'button')
+                .on('click', save));
+        }
+        $bar.append($actions);
+        return $bar;
+    }
+
+    // Reload keeps what is staged: a staged value Splunk now holds is dropped as satisfied, one
+    // Splunk changed since is dropped with a message, and every other stays (as on User management).
+    function reload() {
+        state.message = null;
+        load();
+    }
+
+    function renderViewOptions() {
+        var $row = el('div', 'ea-view-options');
+        var $input = el('input', 'ea-hide-internal').attr('type', 'checkbox')
+            .prop('checked', state.hideInternal).on('change', function () {
+                state.hideInternal = this.checked;
+                renderBody();
+            });
+        $row.append(el('label', 'ea-check').attr('title',
+            'Hides indexes whose name starts with an underscore or that Splunk marks as internal. ' +
+            'An index with an unsaved change stays.')
+            .append($input).append(el('span', null, 'Hide internal indexes')));
+        $row.append(el('span', 'ea-hidden-note'));
+        return $row;
+    }
+
+    function renderMessage() {
+        // role=status and role=alert make a screen reader announce the outcome of a save, an error
+        // and the read-only notice.
+        var $box = el('div', 'ea-messages').attr({ role: 'status', 'aria-live': 'polite' });
+        if (state.busy) {
+            $box.append(el('div', 'ea-message ea-info', 'Working...'));
+        }
+        if (state.message) {
+            var $message = el('div', 'ea-message ea-' + state.message.kind);
+            if (state.message.kind === 'error') { $message.attr('role', 'alert'); }
+            $.each(state.message.lines, function (i, line) {
+                $message.append(el('div', null, line));
+            });
+            $box.append($message);
+        }
+        if (state.data && !state.data.can_edit) {
+            $box.append(el('div', 'ea-message ea-info',
+                'You can see indexes but not change them: your roles do not have the indexes_edit capability.'));
+        }
+        return $box;
+    }
+
+    function localDateTime(epoch) {
+        var d = new Date(epoch * 1000);
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+            pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    function isoUtc(epoch) {
+        return new Date(epoch * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    }
+
+    function settingValue(row, field) {
+        var cellKey = key(row.name, field);
+        if (cellKey in state.invalid) { return state.invalid[cellKey]; }
+        return cellKey in state.pending ? state.pending[cellKey].value : row.values[field];
+    }
+
+    function helpFor(field, text) {
+        return field === 'frozenTimePeriodInSecs' ? daysText(String(text).trim()) : '';
+    }
+
+    // The x beside a staged setting: discards that one change. Names go in with attr() only.
+    function discardButton(row, field) {
+        return el('button', 'ea-discard-one', '×').prop('disabled', state.busy).attr({
+            type: 'button',
+            'data-index': row.name,
+            'data-field': field.name,
+            'aria-label': 'Discard the change to ' + field.label + ' of ' + row.name,
+            title: 'Discard this change'
+        });
+    }
+
+    // Marks a field whose text the server would refuse, or clears the mark: aria-invalid, and a
+    // note under the field in words. The note is created once and its text updated in place while
+    // the person keeps typing. Its id comes from a counter, never from an index name.
+    function markProblem(input) {
+        var $input = $(input);
+        var $cell = $input.closest('td');
+        var field = state.fields[$input.attr('data-field')];
+        var problem = valueProblem(field, $input.val());
+        var $note = $cell.find('.ea-setting-problem');
+        var $help = $cell.find('.ea-setting-help');
+        if (!problem) {
+            $input.removeAttr('aria-invalid aria-describedby');
+            $note.remove();
+            $help.text(helpFor(field.name, $input.val()));
+            return false;
+        }
+        if (!$note.length) {
+            problemSeq += 1;
+            $note = el('div', 'ea-setting-problem').attr({ role: 'alert', id: 'ea-setting-problem-' + problemSeq });
+            $cell.append($note);
+        }
+        $note.text(problem);
+        $help.text('');
+        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+        return true;
+    }
+
+    function textInput(row, field, canEdit) {
+        return el('input', 'ea-setting-input').attr({
+            type: 'text', spellcheck: 'false', autocomplete: 'off', inputmode: 'text',
+            'data-index': row.name, 'data-field': field.name, 'data-label': field.label,
+            'aria-label': field.label + ' for index ' + row.name
+        }).val(settingValue(row, field.name)).prop('disabled', !canEdit);
+    }
+
+    function nameCell(row) {
+        var $name = el('th', 'ea-user').attr('scope', 'row');
+        var $label = el('div', 'ea-user-label');
+        $label.append(el('span', 'ea-user-name', row.name));
+        var $tags = el('div', 'ea-user-tags');
+        if (row.disabled) {
+            $tags.append(el('span', 'ea-badge ea-disabled', 'Disabled')
+                .attr('title', 'Splunk is not indexing into this index'));
+        }
+        if (!row.editable && state.data.can_edit) {
+            $tags.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', row.reason));
+            $label.append(el('span', 'ea-sr-only', row.reason));
+        }
+        if ($tags.children().length) { $label.append($tags); }
+        return $name.append($label);
+    }
+
+    function fact(text, className) {
+        return el('td', 'ea-fact' + (className ? ' ' + className : ''), text);
+    }
+
+    function numberText(value) {
+        return value === null || value === undefined ? '' : common.grouped(value);
+    }
+
+    function timeText(epoch) {
+        return epoch ? localDateTime(epoch) : 'No events';
+    }
+
+    var FACT_HEADS = [
+        { label: 'Type' }, { label: 'App' }, { label: 'Size (MB)', attr: 'currentDBSizeMB' },
+        { label: 'Events', attr: 'totalEventCount' }, { label: 'Earliest event', attr: 'minTime' },
+        { label: 'Latest event', attr: 'maxTime' }
+    ];
+
+    function head(label, attr, hint) {
+        var $th = el('th', 'ea-setting');
+        $th.append(el('div', null, label));
+        if (attr) { $th.append(el('div', 'ea-attr', attr)); }
+        if (hint) { $th.append(el('div', 'ea-attr', hint)); }
+        return $th;
+    }
+
+    function renderTable($wrap, rows) {
+        var $table = el('table', 'ea-table ea-settings');
+        var $head = el('tr');
+        $head.append(el('th', 'ea-corner', 'Index'));
+        // The six settings are what the page is for, so they come straight after the name and are
+        // on screen when it opens (at 1280 px they were past six read-only columns); what Splunk
+        // reports about each index follows them.
+        $.each(state.data.fields, function (i, field) {
+            $head.append(head(field.label, field.name, HINTS[field.name]));
+        });
+        $.each(FACT_HEADS, function (i, h) { $head.append(head(h.label, h.attr)); });
+        $head.append(head('Home path', 'homePath'));
+        $head.append(head('Cold path', 'coldPath'));
+        $table.append(el('thead').append($head));
+
+        var $body = el('tbody');
+        $.each(rows, function (j, row) {
+            var $tr = el('tr').append(nameCell(row));
+            $.each(state.data.fields, function (i, field) {
+                var cellKey = key(row.name, field.name);
+                var $td = el('td', 'ea-cell ea-setting-cell');
+                var $row = el('div', 'ea-setting-row');
+                $row.append(textInput(row, field, row.editable));
+                if (cellKey in state.pending) { $td.addClass('ea-changed'); }
+                if (cellKey in state.pending || cellKey in state.invalid) {
+                    $row.append(discardButton(row, field));
+                }
+                $td.append($row);
+                $td.append(el('div', 'ea-setting-help', helpFor(field.name, settingValue(row, field.name))));
+                // A redraw keeps a refused value, so it keeps the mark and the note too.
+                if (cellKey in state.invalid) { markProblem($row.find('.ea-setting-input')); }
+                $tr.append($td);
+            });
+            $tr.append(fact(row.datatype === 'metric' ? 'Metrics' : 'Events'));
+            $tr.append(fact(row.app));
+            $tr.append(fact(numberText(row.size_mb), 'ea-number'));
+            $tr.append(fact(numberText(row.events), 'ea-number'));
+            $tr.append(fact(timeText(row.earliest)));
+            $tr.append(fact(timeText(row.latest)));
+            $tr.append(fact(row.home_path, 'ea-path'));
+            $tr.append(fact(row.cold_path, 'ea-path'));
+            $body.append($tr);
+        });
+        $wrap.append($table.append($body));
+    }
+
+    function noIndexesText() {
+        var kept = matching().length;
+        if (state.filter && !kept) {
+            return 'No indexes match these filters. Clear "' + state.filter + '" in Filter indexes to see them.';
+        }
+        return 'No indexes match these filters. Untick "Hide internal indexes" to see the ' +
+            'internal ones.';
+    }
+
+    // Redraws the table only. Stamps the filter it was drawn with so a test (or anything watching)
+    // can tell the debounced redraw has happened.
+    function renderBody() {
+        var $wrap = $root.find('.ea-table-wrap').empty();
+        $wrap.attr({ 'data-filter': state.filter, 'data-hide': state.hideInternal ? 'internal' : '' });
+        var note = hiddenNote();
+        $root.find('.ea-hidden-note').text(note);
+        if (!state.data.indexes.length) {
+            updateExportButton();
+            $wrap.append(el('p', 'ea-empty', 'No indexes to show: your account cannot see any index.'));
+            return;
+        }
+        var rows = shownRows();
+        if (!rows.length) {
+            updateExportButton();
+            $wrap.append(el('p', 'ea-empty', noIndexesText()));
+            return;
+        }
+        renderTable($wrap, rows);
+        updateExportButton();
+    }
+
+    // ---------------------------------------------------------------- CSV export
+    //
+    // Built here from the saved model (state.data), never from the pending map: the file is a
+    // record of what Splunk holds. Rows follow the filter and the hide box. Nothing goes to the
+    // server.
+
+    function updateExportButton() {
+        $root.find('.ea-export').text(isFiltered() ? 'Export filtered CSV' : 'Export CSV')
+            .prop('disabled', state.busy || !shownRows().length);
+    }
+
+    function exportRows(rows) {
+        var head = ['index', 'app', 'type', 'disabled', 'size_mb', 'events', 'earliest', 'latest'];
+        $.each(state.data.fields, function (i, field) { head.push(field.name); });
+        head.push('homePath', 'coldPath');
+        var out = [head];
+        $.each(rows, function (i, row) {
+            var line = [row.name, row.app, row.datatype === 'metric' ? 'Metrics' : 'Events',
+                row.disabled ? 'Yes' : 'No',
+                row.size_mb === null ? '' : row.size_mb, row.events === null ? '' : row.events,
+                row.earliest ? isoUtc(row.earliest) : '', row.latest ? isoUtc(row.latest) : ''];
+            $.each(state.data.fields, function (j, field) { line.push(row.values[field.name]); });
+            line.push(row.home_path, row.cold_path);
+            out.push(line);
+        });
+        return out;
+    }
+
+    function exportFileName() {
+        var now = new Date();
+        return 'easyadmin-indexes-' + now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' +
+            pad(now.getDate()) + '.csv';
+    }
+
+    function exportCsv() {
+        var rows = shownRows();
+        if (!rows.length) { return; }
+        var table = exportRows(rows);
+        var fileName = exportFileName();
+        var blob = new Blob([csvText(table)], { type: 'text/csv;charset=utf-8' });
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.href = url;
+        link.download = fileName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+
+        var lines = ['Exported ' + fileName + ': ' + rows.length + ' index(es), ' +
+            (table[0].length) + ' column(s).'];
+        if (state.filter) {
+            lines.push('Only the indexes matching "' + state.filter + '" were exported.');
+        }
+        if (hiddenInternal()) {
+            lines.push(hiddenInternal() + ' internal index(es) were left out.');
+        }
+        var left = 0;
+        var shown = newMap();
+        $.each(rows, function (i, row) { shown[row.name] = true; });
+        var cellKey;
+        for (cellKey in state.pending) {
+            if (shown[cellKey.split(SEP)[0]]) { left += 1; }
+        }
+        if (left) {
+            lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
+    }
+
+    // ---------------------------------------------------------------- the page
+
+    var HELP = 'Type a new value in a setting to stage it: its cell is outlined, and the \u00d7 beside it ' +
+        'discards that change. Save opens a review of every change before anything is sent. Splunk ' +
+        'applies these settings without a restart. A lower retention, total size or cold size limit can make Splunk ' +
+        'freeze older data at its next check, and freezing deletes it unless the index has a frozen ' +
+        'archive. 0 for a home or cold size limit means no limit. A change is saved in the app that ' +
+        'defines the index. Filter indexes shows only the indexes whose name contains the text (put a ' +
+        'name in double quotes to show only that index); an index with an unsaved change stays when ' +
+        'Hide internal indexes is ticked. Size, events and times are read-only and come from Splunk. ' +
+        'This page does not create, delete or disable an index.';
+
+    function renderLegend() {
+        return el('div', 'ea-legend').append(common.helpDisclosure(state.helpOpen, function (open) {
+            state.helpOpen = open;
+        }, HELP));
+    }
+
+    function render() {
+        flushFilters();
+        applyTheme();
+        $root.empty();
+        if (!state.data) {
+            $root.append(renderMessage());
+            if (!state.busy && !state.message) {
+                $root.append(el('p', null, 'Loading indexes...'));
+            }
+            if (!state.busy && state.message) {
+                // The first load failed: there is no toolbar yet, so offer a retry here.
+                $root.append(el('button', 'btn ea-retry', 'Try again').attr('type', 'button').on('click', function () {
+                    state.message = null;
+                    load();
+                }));
+            }
+            return;
+        }
+        $root.append(renderToolbar());
+        $root.append(renderViewOptions());
+        $root.append(renderMessage());
+        $root.append(renderLegend());
+        $root.append(el('div', 'ea-table-wrap'));
+        renderBody();
+        updateSaveButtons();
+        drawReview();
+        if (state.focusAfterApply && !state.busy) {
+            // After a save the page is redrawn and focus would be lost: Save if failures kept
+            // changes staged, otherwise the filter.
+            state.focusAfterApply = false;
+            focusSaveOrFilter();
+        }
+    }
+
+    // A size refusal described the staged set as it was: any change to it ends it.
+    function refreshCounts() {
+        if (state.message && state.message.cap) {
+            state.message = null;
+            $root.find('.ea-messages').replaceWith(renderMessage());
+        }
+        updateSaveButtons();
+    }
+
+    // One delegated handler for every field. "change" fires once editing is done, not on each
+    // keystroke. A value the server would refuse is not staged (a save would be refused whole): it
+    // is held in state.invalid so a redraw keeps what was typed, and any value staged earlier in
+    // this cell is dropped because the field no longer shows it.
+    $root.on('change', '.ea-setting-input', function () {
+        var name = this.getAttribute('data-index');
+        var field = this.getAttribute('data-field');
+        var cellKey = key(name, field);
+        var loaded = loadedValue(name, field);
+        var raw = $(this).val();
+        var problem = valueProblem(state.fields[field], raw);
+        if (problem) {
+            state.invalid[cellKey] = raw;
+            delete state.pending[cellKey];
+        } else {
+            delete state.invalid[cellKey];
+            var value = canonical(raw);
+            if (value === loaded) {
+                delete state.pending[cellKey];
+            } else {
+                state.pending[cellKey] = { value: value, previous: loaded };
+            }
+        }
+        var $cell = $(this).closest('td');
+        $cell.toggleClass('ea-changed', cellKey in state.pending);
+        markProblem(this);
+        // Add the x only if there is none: a recreated button would swallow the click that caused
+        // this blur (change fires on mousedown, click on mouseup).
+        var $row = $cell.find('.ea-setting-row');
+        var $button = $row.find('.ea-discard-one');
+        if (cellKey in state.pending || cellKey in state.invalid) {
+            if (!$button.length) {
+                $row.append(discardButton(state.byName[name], state.fields[field]));
+            }
+        } else {
+            $button.remove();
+        }
+        refreshCounts();
+    });
+
+    // While typing: only the note, so a bad value is told at once. Nothing is staged here; that
+    // waits for "change".
+    $root.on('input', 'input.ea-setting-input', function () {
+        markProblem(this);
+    });
+
+    // The x beside a staged setting. Updated in place, not with render(), so the table keeps its
+    // scroll position; focus goes back to the field.
+    $root.on('click', '.ea-setting-cell .ea-discard-one', function () {
+        if (state.busy) { return; }
+        var name = this.getAttribute('data-index');
+        var field = this.getAttribute('data-field');
+        var $cell = $(this).closest('td');
+        var $input = $cell.find('.ea-setting-input');
+        delete state.pending[key(name, field)];
+        delete state.invalid[key(name, field)];
+        $input.val(loadedValue(name, field) || '');
+        markProblem($input);
+        $cell.removeClass('ea-changed');
+        $(this).remove();
+        refreshCounts();
+        $input.trigger('focus');
+    });
+
+    // Leaving with unsaved changes silently discards them; let the browser ask.
+    $(window).on('beforeunload', function () {
+        if (pendingCount() || size(state.invalid)) {
+            return 'There are unsaved index changes.';
+        }
+        return undefined;
+    });
+
+    start();
+}, function (err) {
+    // A script this page needs did not load: most often easyadmin_common.js, the helpers the pages
+    // share (an interrupted download, or a Splunk Web that ran this script before that one).
+    // Without this the panel would say "Loading..." for ever. Plain DOM, because the shared
+    // helpers may be what is missing; the module names come from RequireJS, not from data, and go
+    // in as text.
+    require(['splunkjs/mvc/simplexml/ready!'], function () {
+        var root = document.getElementById('easyadmin-indexes');
+        if (!root) { return; }
+        // The shared splunkIsDark lives in the file that failed, so this repeats its rule: the
+        // first opaque background behind the panel, dark when its luminance is below 0.2. It
+        // runs before the alert is drawn so the message is never a pale box on a dark page.
+        var dark = false;
+        for (var node = root.parentNode; node && node.nodeType === 1; node = node.parentNode) {
+            var rgb = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?/
+                .exec(window.getComputedStyle(node).backgroundColor || '');
+            if (!rgb || (rgb[4] !== undefined && parseFloat(rgb[4]) === 0)) { continue; }
+            var lin = function (v) {
+                var c = parseFloat(v) / 255;
+                return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+            };
+            dark = 0.2126 * lin(rgb[1]) + 0.7152 * lin(rgb[2]) + 0.0722 * lin(rgb[3]) < 0.2;
+            break;
+        }
+        root.classList.toggle('ea-dark', dark);
+        var missing = (err && err.requireModules) || [];
+        var message = document.createElement('div');
+        message.className = 'ea-message ea-error';
+        message.setAttribute('role', 'alert');
+        message.textContent = 'Index management could not start: '
+            + (missing.length ? 'the script "' + missing.join('", "') + '" did not load. '
+                : 'a script it needs did not load. ')
+            + 'Reload the page. If this keeps happening, reinstall the Easy Admin app.';
+        root.textContent = '';
+        root.appendChild(message);
+    });
+});

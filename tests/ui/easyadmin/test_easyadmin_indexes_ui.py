@@ -1,0 +1,243 @@
+"""UI tests for easyadmin's index management page, in a real browser.
+
+The live tests prove the endpoint and its writes; these prove what only a browser shows: the table
+renders, internal indexes are hidden until asked for, staged changes are marked and counted, a bad
+value is told why and blocks Save, the review warns about lowering a limit, and a save lands in
+splunkd.
+
+The one index these tests change is ``splk_test`` (the sandbox does not track indexes), and only
+by RAISING a limit; a finaliser puts the six settings back and reads them to prove it. The row is
+found by its name cell with ``:text-is()``, never by a substring of the row.
+"""
+
+import csv
+import re
+import urllib.parse
+
+import pytest
+
+from splk import ui as splk_ui
+
+APP = "easyadmin"
+VIEW = "index_management"
+ROOT = "#easyadmin-indexes"
+READY = ROOT + " table.ea-table"
+INDEX = "splk_test"
+FIELDS = ("frozenTimePeriodInSecs", "maxTotalDataSizeMB", "homePath.maxDataSizeMB",
+          "coldPath.maxDataSizeMB", "maxDataSize", "maxHotBuckets")
+
+
+def _input(page, field, index=INDEX):
+    return page.locator('%s .ea-setting-input[data-index="%s"][data-field="%s"]' % (ROOT, index, field))
+
+
+def _name_cell(page, index):
+    return page.locator('%s th.ea-user .ea-user-name:text-is("%s")' % (ROOT, index))
+
+
+def _cell(locator):
+    return locator.locator("xpath=ancestor::td[1]")
+
+
+def _classes(locator):
+    return (locator.get_attribute("class") or "").split()
+
+
+def _stage(page, field, value, index=INDEX):
+    box = _input(page, field, index)
+    box.fill(value)
+    box.blur()
+
+
+def _save_button(page):
+    return page.locator(ROOT + " .ea-save")
+
+
+def _values(client):
+    path = "/services/data/indexes/%s" % urllib.parse.quote(INDEX, safe="")
+    content = client.request("GET", path)["entry"][0]["content"]
+    return {field: str(content[field]) for field in FIELDS}
+
+
+@pytest.fixture
+def splunk(sandbox):
+    return sandbox.client
+
+
+@pytest.fixture
+def restored(splunk):
+    """splk_test's six settings now; put back after the test and proven read back."""
+    path = "/services/data/indexes/%s" % urllib.parse.quote(INDEX, safe="")
+    entry = splunk.request("GET", path)["entry"][0]
+    app = entry["acl"]["app"]
+    original = _values(splunk)
+    yield original
+    splunk.request("POST", "/servicesNS/nobody/%s/data/indexes/%s" % (urllib.parse.quote(app, safe=""), INDEX), original)
+    assert _values(splunk) == original, "splk_test was not put back"
+
+
+@pytest.fixture
+def index_page(open_view, restored):
+    return open_view(APP, VIEW, ready=READY)
+
+
+def test_the_page_loads_with_no_errors_and_the_documented_columns(index_page, page_log, shot):
+    page = index_page
+    shot(page, "index_management")
+    assert _name_cell(page, INDEX).count() == 1
+    heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
+    # The editable settings first, after the name, so they are on screen when the page opens.
+    assert heads == ["Index", "Retention (seconds)", "Max total size (MB)", "Max home size (MB)",
+                     "Max cold size (MB)", "Max bucket size", "Max hot buckets", "Type", "App",
+                     "Size (MB)", "Events", "Earliest event", "Latest event", "Home path", "Cold path"]
+    assert page_log(page).page_errors == []
+
+
+def test_internal_indexes_are_hidden_until_the_box_is_unticked(index_page):
+    page = index_page
+    assert _name_cell(page, "_internal").count() == 0
+    assert "internal indexes are hidden" in page.locator(ROOT + " .ea-hidden-note").inner_text()
+    page.locator(ROOT + " .ea-hide-internal").uncheck()
+    assert _name_cell(page, "_internal").count() == 1
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text() == ""
+
+
+def test_the_filter_narrows_the_rows_and_a_quoted_name_is_exact(index_page):
+    page = index_page
+    page.locator(ROOT + " .ea-filter").fill("splk_te")
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="splk_te"]' % ROOT)
+    assert _name_cell(page, INDEX).count() == 1
+    assert page.locator(ROOT + " tbody tr").count() == len(
+        [n for n in page.locator(ROOT + " th.ea-user .ea-user-name").all_inner_texts() if "splk_te" in n])
+    page.locator(ROOT + " .ea-filter").fill("nosuchindexanywhere")
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="nosuchindexanywhere"]' % ROOT)
+    assert "No indexes match these filters" in page.locator(ROOT + " .ea-empty").inner_text()
+    page.locator(ROOT + " .ea-filter").fill('"%s"' % INDEX)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter=\'"%s"\']' % (ROOT, INDEX))
+    assert page.locator(ROOT + " tbody tr").count() == 1
+
+
+def test_typing_stages_a_change_counts_it_and_the_x_discards_it(index_page, restored):
+    page = index_page
+    assert _save_button(page).is_disabled()
+    _stage(page, "maxHotBuckets", "9" if restored["maxHotBuckets"] != "9" else "10")
+    assert "ea-changed" in _classes(_cell(_input(page, "maxHotBuckets")))
+    assert _save_button(page).inner_text().strip() == "Save 1 change(s)"
+    page.locator('%s .ea-discard-one[data-index="%s"][data-field="maxHotBuckets"]' % (ROOT, INDEX)).click()
+    assert _input(page, "maxHotBuckets").input_value() == restored["maxHotBuckets"]
+    assert "ea-changed" not in _classes(_cell(_input(page, "maxHotBuckets")))
+    assert _save_button(page).is_disabled()
+
+
+def test_typing_the_loaded_value_back_unstages_it(index_page, restored):
+    page = index_page
+    _stage(page, "maxHotBuckets", "11")
+    _stage(page, "maxHotBuckets", restored["maxHotBuckets"])
+    assert _save_button(page).is_disabled()
+
+
+def test_discard_changes_drops_everything_staged(index_page, restored):
+    page = index_page
+    _stage(page, "maxHotBuckets", "11")
+    _stage(page, "maxDataSize", "auto_high_volume" if restored["maxDataSize"] != "auto_high_volume" else "auto")
+    assert _save_button(page).inner_text().strip() == "Save 2 change(s)"
+    page.locator(ROOT + " .ea-discard").click()
+    assert _save_button(page).is_disabled()
+    assert _input(page, "maxHotBuckets").input_value() == restored["maxHotBuckets"]
+
+
+@pytest.mark.parametrize("value, reason", [
+    ("abc", "Not a valid value."),
+    ("-4", "Cannot be negative."),
+    ("0", "Must be at least 1."),
+])
+def test_a_bad_value_says_why_and_blocks_save(index_page, value, reason):
+    page = index_page
+    _stage(page, "maxHotBuckets", value)
+    box = _input(page, "maxHotBuckets")
+    assert box.get_attribute("aria-invalid") == "true"
+    note = _cell(box).locator(".ea-setting-problem")
+    assert note.inner_text().startswith(reason)
+    assert _save_button(page).is_disabled()
+    # Fixing it clears the note and the block.
+    _stage(page, "maxHotBuckets", "11")
+    assert _cell(box).locator(".ea-setting-problem").count() == 0
+    assert box.get_attribute("aria-invalid") is None
+    assert not _save_button(page).is_disabled()
+
+
+def test_retention_says_about_how_many_days(index_page):
+    page = index_page
+    _stage(page, "frozenTimePeriodInSecs", "864000")
+    assert _cell(_input(page, "frozenTimePeriodInSecs")).locator(".ea-setting-help").inner_text() == "about 10 days"
+
+
+def test_the_review_warns_when_a_limit_is_lowered_and_applies_nothing(index_page, restored, splunk, shot):
+    page = index_page
+    # Staged only: the review is closed with Keep editing, so no limit is ever lowered on the target.
+    _stage(page, "frozenTimePeriodInSecs", "100")
+    _save_button(page).click()
+    page.wait_for_selector(ROOT + " .ea-review")
+    shot(page, "index_management-review")
+    line = page.locator(ROOT + " .ea-review-line")
+    assert line.count() == 1
+    text = line.inner_text()
+    assert "Retention (seconds)" in text and restored["frozenTimePeriodInSecs"] in text and "100" in text
+    assert "Lower than now: Splunk may freeze older data at its next check" in text
+    page.locator(ROOT + " .ea-review-keep").click()
+    page.locator(ROOT + " .ea-review").wait_for(state="detached")
+    assert _values(splunk) == restored
+
+
+def test_a_raised_value_is_saved_and_the_reloaded_page_shows_it(index_page, restored, splunk, shot):
+    page = index_page
+    wanted = str(int(restored["maxTotalDataSizeMB"]) + 1000)
+    _stage(page, "maxTotalDataSizeMB", wanted)
+    _save_button(page).click()
+    page.wait_for_selector(ROOT + " .ea-review")
+    assert "Lower than now" not in page.locator(ROOT + " .ea-review").inner_text()
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    page.locator(ROOT + " .ea-message.ea-info", has_text="Working...").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    shot(page, "index_management-saved")
+    assert page.locator(ROOT + " .ea-message.ea-success").inner_text().strip() == "Updated 1 index(es)."
+    assert _values(splunk)["maxTotalDataSizeMB"] == wanted
+    assert _input(page, "maxTotalDataSizeMB").input_value() == wanted
+    assert _save_button(page).is_disabled()
+
+
+def test_export_downloads_one_row_per_shown_index(index_page, restored):
+    page = index_page
+    with page.expect_download() as info:
+        page.locator(ROOT + " button.ea-export").click()
+    download = info.value
+    assert re.match(r"^easyadmin-indexes-\d{4}-\d{2}-\d{2}\.csv$", download.suggested_filename)
+    with open(download.path(), encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[0][:8] == ["index", "app", "type", "disabled", "size_mb", "events", "earliest", "latest"]
+    assert rows[0][8:14] == list(FIELDS)
+    mine = [r for r in rows[1:] if r[0] == INDEX]
+    assert len(mine) == 1
+    assert [mine[0][8 + i] for i in range(6)] == [restored[f] for f in FIELDS]
+    assert not any(r[0].startswith("_") for r in rows[1:]), "internal indexes are hidden, so not exported"
+    assert "Exported easyadmin-indexes-" in page.locator(ROOT + " .ea-message.ea-info").inner_text()
+
+
+def test_a_user_without_indexes_edit_sees_the_page_read_only(sandbox, web, shot, restored):
+    viewer_role = sandbox.create_role(label="easyadmin_ixui_ro", imported_roles="user")
+    name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_ixui_ro")
+    # The app is visible to admin and sc_admin only; open it to this role.
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [viewer_role])
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Read-only session failed: %s" % exc)
+    shot(page, "index_management-read-only")
+    info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
+    assert "You can see indexes but not change them: your roles do not have the indexes_edit capability." in info
+    assert page.locator(ROOT + " .ea-save").count() == 0
+    assert _input(page, "maxHotBuckets").is_disabled()

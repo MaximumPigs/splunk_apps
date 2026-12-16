@@ -103,6 +103,7 @@ SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
     ("easyadmin_users.css", "#easyadmin-users", USERS_CONTRAST_PAIRS),
+    ("easyadmin_indexes.css", "#easyadmin-indexes", USERS_CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 
@@ -377,7 +378,7 @@ def _top_level_functions(source):
     return found
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js", "easyadmin_indexes.js"])
 def test_shared_helpers_are_not_copied_back(js):
     """Item 155: a helper in easyadmin_common.js must not be defined again, byte for byte, in a
     page script, or a fix made in one place misses the other. A thin wrapper that calls
@@ -434,7 +435,7 @@ def test_the_role_page_gives_a_whole_number_field_its_range_from_the_model():
     assert "9007199254740991" not in source
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_indexes.js"])
 def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
     shared sentence, before the review opens (item 175). What Apply sends is built again from what is
@@ -483,7 +484,7 @@ def test_the_role_page_puts_names_in_the_page_as_text_only():
     assert ".html(" not in source and "innerHTML" not in source
 
 
-@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js", "easyadmin_indexes.js"])
 def test_the_review_is_drawn_as_text_only(script):
     """Item 175: the review lists role and user names and setting values an admin typed; none of it
     goes in as markup (the roles page is covered by the test above)."""
@@ -495,7 +496,7 @@ def test_the_review_is_drawn_as_text_only(script):
 def test_save_no_longer_asks_with_a_browser_confirm_box():
     """Item 175: the confirmation is the review panel. Only the new-role x keeps a native confirm
     (it asks whether to take staged imports of that role with it)."""
-    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0)):
+    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0), ("easyadmin_indexes.js", 0)):
         with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
             source = handle.read()
         assert source.count("window.confirm(") == confirms, script
@@ -527,6 +528,7 @@ def test_legend_samples_share_the_grid_cell_rules(css, page, states):
     ("easyadmin_roles.css", "#easyadmin-roles"),
     ("easyadmin_users.css", "#easyadmin-users"),
     ("easyadmin_apps.css", "#easyadmin-apps"),
+    ("easyadmin_indexes.css", "#easyadmin-indexes"),
 ])
 def test_the_legend_is_not_small_grey_text(css, page):
     """The legend used to be 12px in the muted colour, the smallest and palest text on the page."""
