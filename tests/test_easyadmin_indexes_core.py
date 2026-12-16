@@ -32,8 +32,15 @@ def entry(name, app="search", can_write=True, **extra):
 class FakeGateway(object):
     """An in-memory stand-in for easyadmin_indexes_rest.IndexesGateway."""
 
-    def __init__(self, entries=None, capabilities=("indexes_edit",), refuse=(), ignore=()):
+    def __init__(self, entries=None, capabilities=("indexes_edit",), refuse=(), ignore=(), apps=None,
+                 refuse_create=None):
         entries = entries if entries is not None else [entry("splk_test", app="easyadmin"), entry("main", app="system")]
+        # apps: what /services/apps/local gives (name, content.label, content.disabled, acl.can_write)
+        self.apps = list(apps) if apps is not None else [
+            app_entry("search"), app_entry("easyadmin", label="Easy Admin"),
+            app_entry("dmc", disabled=True), app_entry("launcher", can_write=False)]
+        self.refuse_create = dict(refuse_create or {})   # index -> (status, message)
+        self.creates = []
         self.entries = dict((e["name"], e) for e in entries)
         self.context = {"username": "alice", "capabilities": list(capabilities), "roles": ["admin"]}
         self.refuse = dict(refuse) if not isinstance(refuse, dict) else refuse   # index -> message
@@ -53,6 +60,29 @@ class FakeGateway(object):
             raise core.GatewayError("Index %s was not found." % name, status=404)
         return self.entries[name]
 
+    def list_apps(self):
+        return [dict(a) for a in self.apps]
+
+    def create_index(self, app, postargs):
+        name = postargs["name"]
+        if name in self.refuse_create:
+            status, message = self.refuse_create[name]
+            raise core.GatewayError(message, status=status)
+        if name.lower() in [n.lower() for n in self.entries]:
+            raise core.GatewayError("An index with name=%s already exists" % name.lower(), status=409)
+        self.creates.append((app, dict(postargs)))
+        content = index_content(homePath="$SPLUNK_DB/%s/db" % name, coldPath="$SPLUNK_DB/%s/colddb" % name,
+                                frozenTimePeriodInSecs=188697600, maxTotalDataSizeMB=500000,
+                                maxHotBuckets="auto", maxDataSize="auto", totalEventCount=0,
+                                currentDBSizeMB="0", minTime="", maxTime="")
+        content["homePath.maxDataSizeMB"] = 0
+        content["coldPath.maxDataSizeMB"] = 0
+        for field, value in postargs.items():
+            if field != "name" and field not in self.ignore:
+                content[field] = int(value) if value.isdigit() and field in (
+                    "frozenTimePeriodInSecs", "maxTotalDataSizeMB") else value
+        self.entries[name] = {"name": name, "content": content, "acl": {"app": app, "can_write": True}}
+
     def update_index(self, app, name, postargs):
         if name in self.refuse:
             raise core.GatewayError(self.refuse[name], status=403)
@@ -60,6 +90,11 @@ class FakeGateway(object):
         for field, value in postargs.items():
             if field not in self.ignore:
                 self.entries[name]["content"][field] = value
+
+
+def app_entry(name, label=None, disabled=False, can_write=True):
+    return {"name": name, "content": {"label": label or name, "disabled": disabled},
+            "acl": {"can_write": can_write}}
 
 
 def change(index, field, value, previous):
@@ -480,3 +515,411 @@ def test_a_form_encoded_body_works_like_json():
     body = urlencode({"changes": json.dumps([change("main", "maxHotBuckets", "5", "3")])})
     status, payload = ic.handle_request("POST", body, gateway, user="alice")
     assert status == 200 and payload["updated"] == 1
+
+
+# ================================================================ create and clone (item 200)
+#
+# What splunkd does was observed on 10.6.1 while planning this item: a create takes effect at once
+# (no restart message), names are compared case-insensitively (409 for an existing one), `default`
+# is accepted and rewrites the defaults of every index in that app, `kvstore` is reserved, 255
+# characters are accepted and 256 refused, a disabled app answers 404.
+
+def new_index(name, **extra):
+    record = {"name": name, "datatype": "event", "app": "search", "clone_of": None, "values": {}}
+    record.update(extra)
+    return record
+
+
+def post_new(gateway, new_indexes, changes=None, user="alice"):
+    body = {"new_indexes": new_indexes}
+    if changes is not None:
+        body["changes"] = changes
+    return ic.handle_request("POST", json.dumps(body), gateway, user=user)
+
+
+def parse_new(raw, gateway=None):
+    gateway = gateway or FakeGateway()
+    return ic.parse_new_indexes(raw, gateway.list_indexes(), ic.creatable_apps(gateway.list_apps()))
+
+
+# ---------------------------------------------------------------- the model offers apps
+
+def test_the_model_offers_only_enabled_apps_the_caller_can_write_sorted_by_label():
+    apps = FakeGateway().list_apps()
+    model = ic.build_model([entry("a")], {"capabilities": ["indexes_edit"]}, apps=ic.creatable_apps(apps))
+    assert model["apps"] == [{"name": "easyadmin", "label": "Easy Admin"}, {"name": "search", "label": "search"}]
+    assert model["default_app"] == "search"
+    assert model["max_new"] == 100 and model["name_max"] == 100
+
+
+def test_an_app_with_no_can_write_is_not_offered_and_absence_fails_closed():
+    apps = [app_entry("a"), {"name": "b", "content": {"label": "b", "disabled": False}, "acl": {}},
+            {"name": "c", "content": {"label": "c"}}]
+    assert [a["name"] for a in ic.creatable_apps(apps)] == ["a"]
+
+
+def test_an_app_name_splunkd_could_not_have_given_is_not_offered():
+    assert ic.creatable_apps([app_entry("a b"), app_entry("../x"), app_entry("ok-1.2")]) == [
+        {"name": "ok-1.2", "label": "ok-1.2"}]
+
+
+def test_the_default_app_is_search_else_the_first_offered_else_none():
+    context = {"capabilities": ["indexes_edit"]}
+    only = ic.build_model([], context, apps=[{"name": "zeta", "label": "Zeta"}])
+    assert only["default_app"] == "zeta"
+    none = ic.build_model([], context, apps=[])
+    assert none["default_app"] is None and none["apps"] == []
+
+
+def test_a_caller_who_cannot_edit_is_offered_no_app():
+    model = ic.build_model([entry("a")], {"capabilities": ["search"]}, apps=[{"name": "search", "label": "s"}])
+    assert model["apps"] == [] and model["default_app"] is None
+
+
+def test_get_lists_apps_only_for_a_caller_who_can_edit():
+    status, payload = ic.handle_request("GET", None, FakeGateway())
+    assert status == 200 and [a["name"] for a in payload["apps"]] == ["easyadmin", "search"]
+    status, payload = ic.handle_request("GET", None, FakeGateway(capabilities=("search",)))
+    assert payload["apps"] == []
+
+
+def test_an_app_list_that_fails_leaves_the_page_working_with_a_reason():
+    gateway = FakeGateway()
+
+    def refuse():
+        raise core.GatewayError("denied by splunkd", status=403)
+    gateway.list_apps = refuse
+    status, payload = ic.handle_request("GET", None, gateway)
+    assert status == 200 and payload["apps"] == [] and payload["indexes"]
+    assert "denied by splunkd" in payload["apps_error"]
+
+
+# ---------------------------------------------------------------- the name rules
+
+@pytest.mark.parametrize("name", ["a", "0", "9lives", "my_index", "my-index", "a" * 100, "kvstore2", "xdefault",
+                                  "splktest_ab-1"])
+def test_names_splunkd_takes_are_accepted(name):
+    assert parse_new([new_index(name)])[0]["name"] == name
+
+
+@pytest.mark.parametrize("name, message", [
+    ("", "must be a non-empty string"),
+    ("a" * 101, "at most 100 characters"),
+    ("Main2", "lower case"),
+    ("MAIN", "lower case"),
+    ("_x", "start with"),
+    ("-x", "start with"),
+    ("x.y", "lower-case letters, digits"),
+    ("x y", "lower-case letters, digits"),
+    ("x/y", "lower-case letters, digits"),
+    ("x:y", "lower-case letters, digits"),
+    ("\u00e9t\u00e9", "lower-case letters, digits"),
+    ("x\n", "lower-case letters, digits"),
+    ("default", "reserved"),
+    ("kvstore", "reserved"),
+])
+def test_a_name_splunkd_refuses_or_would_misuse_is_refused_here(name, message):
+    gateway = FakeGateway([entry("splk_test", app="easyadmin"),
+                           entry("main", app="system", homePath="$SPLUNK_DB/defaultdb/db",
+                                 coldPath="$SPLUNK_DB/defaultdb/colddb")])
+    with pytest.raises(core.EasyAdminError) as caught:
+        parse_new([new_index(name)], gateway)
+    assert caught.value.status == 400 and message in str(caught.value)
+    assert str(caught.value).startswith("New index 1:")
+
+
+def test_a_name_in_use_is_that_indexs_refusal_not_the_requests():
+    gateway = FakeGateway([entry("splk_test", app="easyadmin"),
+                           entry("main", app="system", homePath="$SPLUNK_DB/defaultdb/db",
+                                 coldPath="$SPLUNK_DB/defaultdb/colddb"), entry("Mixed")])
+    parsed = parse_new([new_index("main"), new_index("fine"), new_index("mixed"), new_index("defaultdb")], gateway)
+    assert parsed[0]["refuse"] == 'An index named "main" already exists.'
+    assert "refuse" not in parsed[1]
+    assert parsed[2]["refuse"] == 'An index named "mixed" already exists.'   # whatever the case
+    assert parsed[3]["refuse"] == ('Splunk would keep this index in the folder $SPLUNK_DB/defaultdb, '
+                                   'which index "main" already uses.')
+
+
+def test_creating_a_name_in_use_fails_that_one_without_asking_splunkd_and_the_rest_are_created(caplog):
+    caplog.set_level(logging.INFO, logger="easyadmin")
+    gateway = FakeGateway()
+    status, body = post_new(gateway, [new_index("splk_test"), new_index("fresh")])
+    assert status == 200
+    assert body["results"][0] == {"index": "splk_test", "status": "error", "created": False,
+                                  "message": 'Not created: An index named "splk_test" already exists.'}
+    assert body["results"][1]["status"] == "created" and body["created"] == 1 and body["failed"] == 1
+    assert [c[1]["name"] for c in gateway.creates] == ["fresh"]
+    assert [lvl for lvl, _m in log_lines(caplog)] == [logging.WARNING, logging.INFO]
+
+
+@pytest.mark.parametrize("name", [[1], {"a": 1}, 5, None, True, 1.5])
+def test_a_name_that_is_not_text_is_a_400_not_a_crash(name):
+    with pytest.raises(core.EasyAdminError, match="non-empty string") as caught:
+        parse_new([new_index(name)])
+    assert caught.value.status == 400
+    status, body = post_new(FakeGateway(), [new_index(name)])
+    assert status == 400
+
+
+def test_a_name_twice_in_one_request_is_refused():
+    with pytest.raises(core.EasyAdminError, match="named twice"):
+        parse_new([new_index("one"), new_index("one")])
+
+
+def test_name_problem_is_empty_for_a_good_name():
+    assert ic.name_problem("fine", set(), []) == ""
+    assert "already exists" in ic.name_problem("fine", {"fine"}, [])
+
+
+def test_folder_owner_names_the_index_that_keeps_its_data_in_a_folder():
+    rows = [entry("main", homePath="$SPLUNK_DB/defaultdb/db", coldPath="$SPLUNK_DB/defaultdb/colddb"),
+            entry("other", homePath="$SPLUNK_DB/other/db", coldPath="/cold/audit/colddb")]
+    assert ic.folder_owner("defaultdb", rows) == "main"
+    assert ic.folder_owner("other2", rows) is None
+    assert ic.folder_owner("audit", rows) is None   # only $SPLUNK_DB folders are the default's
+
+
+# ---------------------------------------------------------------- the rest of a new index
+
+def test_a_clone_and_a_new_index_parse_to_the_same_shape():
+    parsed = parse_new([new_index("fresh", datatype="metric", app="easyadmin", values={"maxHotBuckets": "5"}),
+                    new_index("copy", datatype=None, clone_of="splk_test", values={"frozenTimePeriodInSecs": "0086400"})])
+    assert parsed[0] == {"name": "fresh", "datatype": "metric", "app": "easyadmin", "clone_of": None,
+                         "values": {"maxHotBuckets": "5"}}
+    assert parsed[1]["clone_of"] == "splk_test" and parsed[1]["datatype"] is None
+    assert parsed[1]["values"] == {"frozenTimePeriodInSecs": "86400"}
+
+
+def test_a_missing_list_is_no_new_indexes_and_a_malformed_one_is_refused():
+    assert ic.parse_new_indexes(None, [], []) == []
+    for raw in ("x", {"name": "a"}, [3], [None], ["a"]):
+        with pytest.raises(core.EasyAdminError):
+            ic.parse_new_indexes(raw, [], [])
+
+
+def test_more_than_the_limit_of_new_indexes_are_refused():
+    raw = [new_index("n%d" % i) for i in range(101)]
+    with pytest.raises(core.EasyAdminError, match="Too many new indexes"):
+        parse_new(raw)
+    assert len(parse_new(raw[:100])) == 100
+
+
+@pytest.mark.parametrize("extra, message", [
+    ({"datatype": "nonsense"}, "datatype"),
+    ({"datatype": None}, "datatype"),
+    ({"datatype": 5}, "datatype"),
+    ({"app": "dmc"}, "app"),            # disabled
+    ({"app": "launcher"}, "app"),       # the caller cannot write it
+    ({"app": "nosuch"}, "app"),
+    ({"app": "../search"}, "app"),
+    ({"app": None}, "app"),
+    ({"clone_of": "nosuch"}, "clone_of"),
+    ({"clone_of": 3}, "clone_of"),
+    ({"clone_of": "splk_test"}, "datatype"),         # a clone takes the source's datatype
+    ({"values": {"homePath": "/tmp/x"}}, "not an index setting"),
+    ({"values": {"coldPath": "/tmp/x"}}, "not an index setting"),
+    ({"values": {"maxHotBuckets": ""}}, "non-empty"),
+    ({"values": {"maxHotBuckets": "0"}}, "at least 1"),
+    ({"values": {"maxHotBuckets": "x"}}, "whole number"),
+    ({"values": {"frozenTimePeriodInSecs": "-1"}}, "negative"),
+    ({"values": {"frozenTimePeriodInSecs": "1\n2"}}, "control character"),
+    ({"values": {"frozenTimePeriodInSecs": 5}}, "string"),
+    ({"values": ["a"]}, "values"),
+    ({"surprise": 1}, "not a new index field"),
+])
+def test_every_other_field_of_a_new_index_is_validated(extra, message):
+    with pytest.raises(core.EasyAdminError, match=message) as caught:
+        parse_new([new_index("fresh", **extra)])
+    assert caught.value.status == 400
+
+
+def test_a_clone_may_not_send_a_datatype_but_a_new_index_must():
+    parse_new([new_index("copy", datatype=None, clone_of="splk_test")])
+    with pytest.raises(core.EasyAdminError, match="datatype"):
+        parse_new([new_index("fresh", datatype=None)])
+
+
+# ---------------------------------------------------------------- creating
+
+def test_a_new_index_is_created_with_its_datatype_and_settings_and_read_back(caplog):
+    caplog.set_level(logging.INFO, logger="easyadmin")
+    gateway = FakeGateway()
+    status, body = post_new(gateway, [new_index("fresh", datatype="metric", app="easyadmin",
+                                                values={"maxHotBuckets": "7", "frozenTimePeriodInSecs": "86400"})])
+    assert status == 200
+    assert body["created"] == 1 and body["failed"] == 0 and body["updated"] == 0
+    assert body["results"] == [{"index": "fresh", "status": "created", "created": True, "message": ""}]
+    app, postargs = gateway.creates[0]
+    assert app == "easyadmin"
+    assert postargs == {"name": "fresh", "datatype": "metric", "frozenTimePeriodInSecs": "86400", "maxHotBuckets": "7"}
+    assert gateway.entries["fresh"]["acl"]["app"] == "easyadmin"
+    assert log_lines(caplog) == [(logging.INFO,
+        'user=alice action=create_index app=easyadmin name="fresh" datatype=metric clone_of=null '
+        'values={"frozenTimePeriodInSecs": "86400", "maxHotBuckets": "7"}')]
+
+
+def test_a_new_index_with_no_settings_sends_none_so_splunk_uses_its_defaults():
+    gateway = FakeGateway()
+    post_new(gateway, [new_index("fresh")])
+    assert gateway.creates[0][1] == {"name": "fresh", "datatype": "event"}
+
+
+def test_creates_go_before_edits_and_both_are_counted():
+    gateway = FakeGateway()
+    order = []
+    create, update = gateway.create_index, gateway.update_index
+    gateway.create_index = lambda app, args: (order.append("create"), create(app, args))[1]
+    gateway.update_index = lambda app, name, args: (order.append("update"), update(app, name, args))[1]
+    status, body = post_new(gateway, [new_index("fresh")],
+                            changes=[change("main", "maxHotBuckets", "5", "3")])
+    assert order == ["create", "update"]
+    assert body["created"] == 1 and body["updated"] == 1 and body["failed"] == 0
+
+
+def test_a_save_of_new_indexes_alone_needs_no_changes_but_an_empty_save_is_still_refused():
+    status, body = post_new(FakeGateway(), [new_index("fresh")])
+    assert status == 200
+    status, body = ic.handle_request("POST", json.dumps({"changes": []}), FakeGateway())
+    assert status == 400 and "No changes" in body["messages"][0]["text"]
+
+
+def test_an_existing_name_found_at_save_time_fails_that_index_only():
+    # Made elsewhere after the page loaded: the list the request was checked against was fresh,
+    # so this is the race between that read and the write.
+    gateway = FakeGateway(refuse_create={"b": (409, "An index with name=b already exists")})
+    status, body = post_new(gateway, [new_index("a"), new_index("b"), new_index("c")])
+    assert status == 200
+    assert [r["status"] for r in body["results"]] == ["created", "error", "created"]
+    assert body["results"][1]["created"] is False
+    assert body["results"][1]["message"] == "Not created: An index with name=b already exists"
+    assert body["created"] == 2 and body["failed"] == 1
+    assert sorted(c[1]["name"] for c in gateway.creates) == ["a", "c"]
+
+
+def test_splunkds_refusal_is_passed_on_and_logged_as_a_warning_with_the_same_lead(caplog):
+    caplog.set_level(logging.INFO, logger="easyadmin")
+    gateway = FakeGateway(refuse_create={"b": (403, "You do not have permission\nuser=root action=delete_index")})
+    status, body = post_new(gateway, [new_index("b")])
+    assert body["results"][0]["message"].startswith("Not created: You do not have permission")
+    lines = log_lines(caplog)
+    assert len(lines) == 1 and lines[0][0] == logging.WARNING and "\n" not in lines[0][1]
+    assert lines[0][1].startswith('user=alice action=create_index app=search name="b" refused: ')
+
+
+def test_a_name_with_a_quote_cannot_break_the_create_line(caplog):
+    # A name like this is refused before it is logged; clone_of is an existing index and may carry one.
+    caplog.set_level(logging.INFO, logger="easyadmin")
+    nasty = 'a" action=delete "b\\'
+    gateway = FakeGateway([entry(nasty, app="easyadmin")])
+    post_new(gateway, [new_index("copy", datatype=None, clone_of=nasty)])
+    line = log_lines(caplog)[0][1]
+    assert line.startswith('user=alice action=create_index app=search name="copy" datatype=event '
+                           'clone_of="a\\" action=delete \\"b\\\\" values=')
+
+
+def test_a_clone_reads_its_source_at_save_time_and_takes_its_datatype():
+    gateway = FakeGateway([entry("src", app="easyadmin", datatype="metric"), entry("main", app="system")])
+    status, body = post_new(gateway, [new_index("src_copy", datatype=None, clone_of="src", app="easyadmin",
+                                                values={"maxHotBuckets": "4"})])
+    assert body["created"] == 1
+    assert gateway.creates[0][1] == {"name": "src_copy", "datatype": "metric", "maxHotBuckets": "4"}
+    assert "src" in gateway.reads
+
+
+def test_a_clone_whose_source_has_gone_is_not_created():
+    gateway = FakeGateway()
+    original = gateway.get_index
+
+    def gone(name):
+        if name == "splk_test":
+            raise core.GatewayError("Index splk_test was not found.", status=404)
+        return original(name)
+    gateway.get_index = gone
+    status, body = post_new(gateway, [new_index("splk_test_copy", datatype=None, clone_of="splk_test")])
+    assert body["failed"] == 1 and gateway.creates == []
+    assert body["results"][0]["message"] == 'Not created: the index it copies, "splk_test", was not found.'
+
+
+def test_a_setting_splunkd_accepts_and_does_not_apply_is_reported_though_the_index_exists(caplog):
+    caplog.set_level(logging.INFO, logger="easyadmin")
+    gateway = FakeGateway(ignore=("maxHotBuckets",))
+    status, body = post_new(gateway, [new_index("fresh", values={"maxHotBuckets": "7"})])
+    result = body["results"][0]
+    assert result["status"] == "error" and result["created"] is True
+    assert result["message"] == "Created, but Splunk did not apply maxHotBuckets as written."
+    assert "fresh" in gateway.entries
+    # The create itself is the audit line, so Recent changes shows it as applied.
+    assert log_lines(caplog)[0][1].startswith('user=alice action=create_index app=search name="fresh"')
+
+
+def test_a_read_back_that_fails_after_the_create_reports_it_as_created():
+    gateway = FakeGateway()
+    original = gateway.get_index
+
+    def fails_after_create(name):
+        if gateway.creates and name == "fresh":
+            raise core.GatewayError("splunkd returned HTTP 503", status=503)
+        return original(name)
+    gateway.get_index = fails_after_create
+    status, body = post_new(gateway, [new_index("fresh", values={"maxHotBuckets": "7"})])
+    result = body["results"][0]
+    assert result["status"] == "created" and result["created"] is True
+    assert "could not be asked" in result["message"] and "HTTP 503" in result["message"]
+    assert body["created"] == 1 and body["failed"] == 0
+
+
+def test_a_bad_new_index_refuses_the_whole_request_and_writes_nothing():
+    gateway = FakeGateway()
+    status, body = post_new(gateway, [new_index("good"), new_index("Bad")],
+                            changes=[change("main", "maxHotBuckets", "5", "3")])
+    assert status == 400 and gateway.creates == [] and gateway.writes == []
+    status, body = post_new(gateway, [new_index("good")], changes=[change("main", "maxHotBuckets", "x", "3")])
+    assert status == 400 and gateway.creates == [] and gateway.writes == []
+
+
+def test_the_apps_are_listed_once_and_only_when_something_is_created():
+    gateway = FakeGateway()
+    calls = []
+    original = gateway.list_apps
+    gateway.list_apps = lambda: (calls.append(1), original())[1]
+    post(gateway, [change("main", "maxHotBuckets", "5", "3")])
+    assert calls == []
+    post_new(gateway, [new_index("a"), new_index("b")])
+    assert calls == [1]
+
+
+def test_an_app_list_that_fails_at_save_time_refuses_the_request_not_a_guess():
+    gateway = FakeGateway()
+
+    def refuse():
+        raise core.GatewayError("denied", status=403)
+    gateway.list_apps = refuse
+    status, body = post_new(gateway, [new_index("a")])
+    assert status == 403 and gateway.creates == []
+
+
+def test_new_indexes_in_a_form_encoded_body_are_read_like_json():
+    from urllib.parse import urlencode
+    gateway = FakeGateway()
+    body = urlencode({"new_indexes": json.dumps([new_index("fresh")])})
+    status, payload = ic.handle_request("POST", body, gateway, user="alice")
+    assert status == 200 and payload["created"] == 1
+    body = urlencode({"new_indexes": json.dumps([new_index("fresh2")]),
+                      "changes": json.dumps([change("main", "maxHotBuckets", "5", "3")])})
+    status, payload = ic.handle_request("POST", body, gateway, user="alice")
+    assert payload["created"] == 1 and payload["updated"] == 1
+
+
+def test_a_body_with_neither_field_is_refused():
+    assert ic.handle_request("POST", "{}", FakeGateway())[0] == 400
+    assert ic.handle_request("POST", "a=b", FakeGateway())[0] == 400
+    assert ic.handle_request("POST", "", FakeGateway())[0] == 400
+
+
+@pytest.mark.parametrize("body", ['{"new_indexes": []}', "new_indexes=%5B%5D", '{"changes": [], "new_indexes": []}'])
+def test_a_save_with_nothing_to_create_or_change_says_so(body):
+    """An empty new_indexes list alone is an empty save, not a malformed 'changes'."""
+    gateway = FakeGateway()
+    assert ic.handle_request("POST", body, gateway, user="alice") == (
+        400, core.error_payload("No changes were submitted."))
+    assert gateway.creates == []

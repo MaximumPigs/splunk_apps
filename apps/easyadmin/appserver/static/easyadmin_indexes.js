@@ -11,6 +11,9 @@
  * button sends the request. Nothing is sent before that. The table can also be exported to CSV,
  * built in the page from the saved state.
  *
+ * New index and Clone... stage a new row (the name checked as it is typed, the type and app chosen);
+ * Save creates it, in the same review and Apply as the edits.
+ *
  * Rendering only: which values are valid, what a change means and the writes themselves live
  * server-side in bin/easyadmin_indexes_core.py, where they are unit tested. The page checks the
  * same rules as a value is typed so a bad one is told at once, but the server decides.
@@ -33,6 +36,11 @@ require([
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/indexes');
     var FILTER_DELAY_MS = 250;
     var DAY_SECONDS = 86400;
+    // The same rules as easyadmin_indexes_core (tests/test_easyadmin_assets.py keeps them equal).
+    var INDEX_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
+    var INDEX_NAME_MAX = 100;
+    var MAX_NEW_INDEXES = 100;
+    var RESERVED = ['default', 'kvstore'];
 
     var $root = $('#easyadmin-indexes');
 
@@ -71,6 +79,8 @@ require([
         hideInternal: true,    // Hide internal indexes (not remembered between visits)
         pending: newMap(),     // index+field -> {value, previous}
         invalid: newMap(),     // index+field -> the text typed, held back for being refused
+        newIndexes: newMap(),  // name -> {name, datatype, app, cloneOf, values, seq, error, row}: staged by New index or Clone
+        form: null,            // the open New index / Clone form: {cloneOf, name, touched, datatype, app, why}
         busy: false,
         review: false,         // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,
@@ -78,6 +88,8 @@ require([
     };
     var filterTimer = null;
     var problemSeq = 0;
+    var formSeq = 0;
+    var newSeq = 0;
 
     function applyTheme() {
         common.applyTheme($root);
@@ -211,15 +223,31 @@ require([
         });
     }
 
-    // The rows on show: a staged change is never hidden by the box (only by the filter text).
-    function shownRows() {
+    // The saved rows on show: a staged change is never hidden by the box (only by the filter text).
+    function shownSaved() {
         return $.grep(matching(), function (row) {
             return !(state.hideInternal && row.internal) || hasStaged(row.name);
         });
     }
 
+    // Staged new indexes, oldest first.
+    function newList() {
+        var list = [];
+        $.each(state.newIndexes, function (name, fresh) { list.push(fresh); });
+        return list.sort(function (a, b) { return a.seq - b.seq; });
+    }
+
+    // What the table draws: the staged new indexes first, so they are seen, then the saved rows. A
+    // new one follows the filter text and is never hidden by the internal box.
+    function shownRows() {
+        var fresh = $.grep(newList(), function (item) {
+            return !state.filter || nameMatches(item.name);
+        });
+        return $.map(fresh, function (item) { return item.row; }).concat(shownSaved());
+    }
+
     function hiddenInternal() {
-        return matching().length - shownRows().length;
+        return matching().length - shownSaved().length;
     }
 
     function hiddenNote() {
@@ -234,7 +262,7 @@ require([
     }
 
     function pendingCount() {
-        return size(state.pending);
+        return size(state.pending) + size(state.newIndexes);
     }
 
     // ---------------------------------------------------------------- data
@@ -246,7 +274,11 @@ require([
         $.each(data.indexes, function (i, row) { state.byName[row.name] = row; });
     }
 
+    // What a field held when it was last good: Splunk's value for a saved index, the last accepted
+    // text for a staged one.
     function loadedValue(name, field) {
+        var fresh = state.newIndexes[name];
+        if (fresh) { return fresh.values[field]; }
         var row = state.byName[name];
         return row ? row.values[field] : null;
     }
@@ -269,16 +301,34 @@ require([
             }
         }
         for (cellKey in state.invalid) {
-            if (!state.byName[cellKey.split(SEP)[0]]) { delete state.invalid[cellKey]; }
+            var owner = cellKey.split(SEP)[0];
+            if (!state.byName[owner] && !state.newIndexes[owner]) { delete state.invalid[cellKey]; }
+        }
+        // A staged name that exists after the reload (made elsewhere): creating it would be refused.
+        var existing = [];
+        $.each(newList(), function (i, fresh) {
+            if (state.byName[fresh.name]) {
+                existing.push(fresh.name);
+                dropNewIndex(fresh.name);
+            }
+        });
+        if (existing.length) {
+            addInfoLine('Splunk now has ' + (existing.length === 1 ? 'an index' : 'indexes') + ' named ' +
+                $.map(existing, function (name) { return '"' + name + '"'; }).join(', ') + ', so the new ' + (existing.length === 1 ? 'index' : 'indexes') +
+                ' you staged with ' + (existing.length === 1 ? 'that name was' : 'those names were') +
+                ' dropped.');
         }
         if (dropped.length) {
-            var line = 'These settings changed in Splunk since you staged them, so your edit was ' +
-                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.';
-            if (state.message) {
-                state.message.lines.push(line);
-            } else {
-                state.message = { kind: 'info', lines: [line] };
-            }
+            addInfoLine('These settings changed in Splunk since you staged them, so your edit was ' +
+                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.');
+        }
+    }
+
+    function addInfoLine(line) {
+        if (state.message) {
+            state.message.lines.push(line);
+        } else {
+            state.message = { kind: 'info', lines: [line] };
         }
     }
 
@@ -322,6 +372,31 @@ require([
         return changes;
     }
 
+    // What the request carries for each staged new index. A clone sends no datatype: the server
+    // copies the source's when it reads it. An empty setting is left out (Splunk's default).
+    function collectNewIndexes() {
+        return $.map(newList(), function (fresh) {
+            var values = {};
+            $.each(state.data.fields, function (i, field) {
+                if (fresh.values[field.name] !== '') { values[field.name] = fresh.values[field.name]; }
+            });
+            return [{ name: fresh.name, datatype: fresh.cloneOf ? null : fresh.datatype, app: fresh.app,
+                clone_of: fresh.cloneOf, values: values }];
+        });
+    }
+
+    function requestPayload(changes, newIndexes) {
+        var payload = { changes: changes };
+        if (newIndexes.length) { payload.new_indexes = newIndexes; }
+        return payload;
+    }
+
+    function snapshotNew() {
+        return $.map(newList(), function (fresh) {
+            return [{ name: fresh.name, value: JSON.stringify([fresh.datatype, fresh.app, fresh.cloneOf, fresh.values]) }];
+        });
+    }
+
     function snapshotPending() {
         var list = [];
         var cellKey;
@@ -333,10 +408,27 @@ require([
 
     // ---------------------------------------------------------------- review and save
 
-    function reviewSummary(changes) {
+    function reviewSummary(changes, newIndexes) {
         var names = newMap();
         $.each(changes, function (i, change) { names[change.index] = true; });
-        return 'Apply ' + changes.length + ' change(s) to ' + size(names) + ' index(es)?';
+        var edits = changes.length ? (newIndexes.length ? 'apply ' : 'Apply ') + changes.length +
+            ' change(s) to ' + size(names) + ' index(es)' : '';
+        if (!newIndexes.length) { return edits + '?'; }
+        return 'Create ' + newIndexes.length + ' new index(es)' + (edits ? ' and ' + edits : '') + '?';
+    }
+
+    function typeText(datatype) {
+        return datatype === 'metric' ? 'Metrics' : 'Events';
+    }
+
+    // The sentence under a staged index in the review: its type and app, and the settings it sets.
+    function newIndexNote(fresh) {
+        var sets = [];
+        $.each(state.data.fields, function (i, field) {
+            if (fresh.values[field.name] !== '') { sets.push(field.label + ' ' + fresh.values[field.name]); }
+        });
+        return typeText(fresh.datatype) + ' index in app ' + fresh.app + '. ' +
+            (sets.length ? 'Sets ' + sets.join(', ') + '.' : 'Splunk\'s defaults for every setting.');
     }
 
     function reviewLines() {
@@ -345,6 +437,13 @@ require([
         $.each(state.data.fields, function (i, field) { order[field.name] = i; });
         var cellKey;
         var parts;
+        $.each(newList(), function (i, fresh) {
+            lines.push({
+                owner: fresh.name, kind: 'new', key: fresh.name, tabIndex: -1, fieldIndex: -1,
+                change: fresh.cloneOf ? 'Create index, copy of ' + fresh.cloneOf : 'Create index',
+                note: newIndexNote(fresh), hidden: !!state.filter && !nameMatches(fresh.name)
+            });
+        });
         for (cellKey in state.pending) {
             parts = cellKey.split(SEP);
             var staged = state.pending[cellKey];
@@ -365,8 +464,9 @@ require([
     // asked or sent and every staged edit stays staged.
     function save() {
         var changes = collectChanges();
-        if (!changes.length || size(state.invalid)) { return; }
-        var bytes = common.requestBytes(JSON.stringify({ changes: changes }));
+        var newIndexes = collectNewIndexes();
+        if ((!changes.length && !newIndexes.length) || size(state.invalid)) { return; }
+        var bytes = common.requestBytes(JSON.stringify(requestPayload(changes, newIndexes)));
         var limit = common.requestLimit();
         if (bytes > limit) {
             state.message = { kind: 'error', cap: true,
@@ -386,14 +486,21 @@ require([
 
     function drawReview(focusIndex) {
         var changes = state.data ? collectChanges() : [];
-        if (!state.review || !changes.length) {
+        var newIndexes = state.data ? collectNewIndexes() : [];
+        if (!state.review || (!changes.length && !newIndexes.length)) {
             state.review = false;
             common.reviewPanel($root, null);
             return;
         }
+        var notes = [];
+        if (state.form && state.form.name) {
+            // Typed but not staged: Apply would leave it out, so say so before anyone finds out later.
+            notes.push({ text: 'The form for "' + state.form.name +
+                '" is still open: it is not staged, so it is not created.' });
+        }
         common.reviewPanel($root, {
-            summary: reviewSummary(changes),
-            notes: [],
+            summary: reviewSummary(changes, newIndexes),
+            notes: notes,
             lines: reviewLines(),
             applyLabel: 'Apply ' + pendingCount() + ' change(s)',
             onApply: function () {
@@ -422,7 +529,11 @@ require([
     // count are brought up to date at once and the list is drawn again.
     function discardReviewLine(line, index) {
         if (state.busy || line.locked) { return; }
-        delete state.pending[line.key];
+        if (line.kind === 'new') {
+            dropNewIndex(line.owner);
+        } else {
+            delete state.pending[line.key];
+        }
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
         var left = wrap ? wrap.scrollLeft : 0;
@@ -445,13 +556,16 @@ require([
     // review is not in it.
     function applySave() {
         var changes = collectChanges();
-        if (!changes.length) { return; }
-        var body = JSON.stringify({ changes: changes });
+        var newIndexes = collectNewIndexes();
+        if (!changes.length && !newIndexes.length) { return; }
+        var body = JSON.stringify(requestPayload(changes, newIndexes));
+        $.each(state.newIndexes, function (name, fresh) { fresh.error = ''; });
 
         state.focusAfterApply = true;
         // What this request carries. Edits made while it is in flight are not in it, so only these
         // are cleared when it succeeds.
         var submitted = snapshotPending();
+        var creating = newIndexes.length > 0;
         state.busy = true;
         state.message = null;
         render();
@@ -472,13 +586,26 @@ require([
             // A saved index can carry a note too: the write went through but Splunk could not be
             // asked for the new value afterwards. It is said, so the person knows to reload.
             var notes = [];
+            var refused = 0;
+            var anyError = false;
             $.each(reply.results || [], function (i, result) {
-                if (result.status === 'error') {
-                    failed[result.index] = true;
+                var fresh = state.newIndexes[result.index];
+                if (result.status === 'error') { anyError = true; }
+                if (result.status === 'error' && !result.created) {
+                    refused += 1;
                     lines.push(result.index + ': ' + result.message);
-                } else if (result.status === 'updated' && result.message) {
-                    notes.push(result.index + ': ' + result.message);
+                    if (fresh) {
+                        // Stays staged, with the reason under its name, so it can be corrected.
+                        fresh.error = result.message;
+                    } else {
+                        failed[result.index] = true;
+                    }
+                    return;
                 }
+                if (result.message) { notes.push(result.index + ': ' + result.message); }
+                // Created: the index exists now, so it is no longer staged (it shows as a saved
+                // row after the reload), even when Splunk did not apply one of its settings.
+                if (result.created && fresh) { dropNewIndex(result.index); }
             });
             // Keep the edits of indexes that were refused, so they can be corrected; everything
             // else has been applied.
@@ -488,18 +615,23 @@ require([
                     delete state.pending[entry.name];
                 }
             });
-            if (reply.failed) {
-                lines.unshift('Updated ' + reply.updated + ' index(es); ' + reply.failed +
-                    ' could not be updated and still show as unsaved:');
+            // Say what was asked for: a save of new indexes only is not "Updated 0 index(es)".
+            var done = [];
+            if (creating) { done.push('Created ' + (reply.created || 0) + ' index(es).'); }
+            if (changes.length || !creating) { done.push('Updated ' + (reply.updated || 0) + ' index(es).'); }
+            if (refused) {
+                var head = creating ? done.join(' ') + ' ' + refused + ' could not be saved and still show as unsaved:'
+                    : 'Updated ' + reply.updated + ' index(es); ' + refused +
+                        ' could not be updated and still show as unsaved:';
+                lines.unshift(head);
                 state.message = { kind: 'error', lines: lines.concat(notes) };
             } else if (notes.length) {
-                state.message = { kind: 'info', lines: ['Updated ' + reply.updated + ' index(es).'].concat(notes) };
+                state.message = { kind: anyError ? 'error' : 'info', lines: done.concat(notes) };
             } else {
-                var done = 'Updated ' + reply.updated + ' index(es).';
                 if (reply.unchanged) {
-                    done += ' ' + reply.unchanged + ' already matched what you asked for.';
+                    done.push(reply.unchanged + ' already matched what you asked for.');
                 }
-                state.message = { kind: 'success', lines: [done] };
+                state.message = { kind: 'success', lines: [done.join(' ')] };
             }
             load();
         }).fail(function (xhr) {
@@ -517,7 +649,7 @@ require([
         $root.find('.ea-save').prop('disabled', state.busy || !count || blocked)
             .text(count ? 'Save ' + count + ' change(s)' : 'Save changes')
             .attr('title', blocked ? 'Correct the values marked in the table first' : '');
-        $root.find('.ea-discard').prop('disabled', state.busy || !(count || blocked));
+        $root.find('.ea-discard').prop('disabled', state.busy || !(count || blocked || state.form));
     }
 
     function renderToolbar() {
@@ -543,10 +675,13 @@ require([
         $actions.append(el('button', 'btn ea-reload', 'Reload').attr('type', 'button')
             .prop('disabled', state.busy).on('click', reload));
         if (state.data.can_edit) {
+            $actions.append(newIndexButton());
             $actions.append(el('button', 'btn ea-discard', 'Discard changes').attr('type', 'button')
                 .on('click', function () {
                     state.pending = newMap();
                     state.invalid = newMap();
+                    state.newIndexes = newMap();
+                    state.form = null;
                     state.message = null;
                     render();
                 }));
@@ -639,7 +774,9 @@ require([
         var $input = $(input);
         var $cell = $input.closest('td');
         var field = state.fields[$input.attr('data-field')];
-        var problem = valueProblem(field, $input.val());
+        // An empty setting on a staged index means Splunk's default: it is not sent.
+        var problem = state.newIndexes[$input.attr('data-index')] && !$.trim($input.val()) ? '' :
+            valueProblem(field, $input.val());
         var $note = $cell.find('.ea-setting-problem');
         var $help = $cell.find('.ea-setting-help');
         if (!problem) {
@@ -660,15 +797,17 @@ require([
     }
 
     function textInput(row, field, canEdit) {
-        return el('input', 'ea-setting-input').attr({
+        var $input = el('input', 'ea-setting-input').attr({
             type: 'text', spellcheck: 'false', autocomplete: 'off', inputmode: 'text',
             'data-index': row.name, 'data-field': field.name, 'data-label': field.label,
             'aria-label': field.label + ' for index ' + row.name
         }).val(settingValue(row, field.name)).prop('disabled', !canEdit);
+        if (row.staged) { $input.attr('placeholder', 'Splunk default'); }
+        return $input;
     }
 
     function nameCell(row) {
-        var $name = el('th', 'ea-user').attr('scope', 'row');
+        var $name = el('th', 'ea-user' + (row.staged ? ' ea-row-new' : '')).attr('scope', 'row');
         var $label = el('div', 'ea-user-label');
         $label.append(el('span', 'ea-user-name', row.name));
         var $tags = el('div', 'ea-user-tags');
@@ -680,7 +819,29 @@ require([
             $tags.append(el('span', 'ea-badge ea-readonly', 'read-only').attr('title', row.reason));
             $label.append(el('span', 'ea-sr-only', row.reason));
         }
+        if (row.staged) {
+            var fresh = state.newIndexes[row.name];
+            $tags.append(el('span', 'ea-badge ea-badge-new', fresh.cloneOf ? 'new, copy of ' + fresh.cloneOf : 'new')
+                .attr('title', 'Not created yet: Save creates it'));
+            $tags.append(el('button', 'ea-discard-one ea-discard-new', '\u00d7').prop('disabled', state.busy).attr({
+                type: 'button', 'data-index': row.name,
+                'aria-label': 'Discard the new index ' + row.name,
+                title: 'Discard this new index'
+            }));
+        }
         if ($tags.children().length) { $label.append($tags); }
+        if (row.staged && state.newIndexes[row.name].error) {
+            $label.append(el('div', 'ea-new-index-error', state.newIndexes[row.name].error)
+                .attr('role', 'alert'));
+        }
+        if (!row.staged && state.data.can_edit) {
+            var unavailable = cannotCreate();
+            $label.append(el('button', 'btn ea-clone', 'Clone...').prop('disabled', state.busy || !!unavailable).attr({
+                type: 'button', 'data-index': row.name,
+                'aria-label': 'Clone ' + row.name,
+                title: unavailable || 'Stage a new index that starts from ' + row.name + '\'s type and settings'
+            }));
+        }
         return $name.append($label);
     }
 
@@ -727,7 +888,7 @@ require([
 
         var $body = el('tbody');
         $.each(rows, function (j, row) {
-            var $tr = el('tr').append(nameCell(row));
+            var $tr = el('tr', row.staged ? 'ea-tr-new' : null).append(nameCell(row));
             $.each(state.data.fields, function (i, field) {
                 var cellKey = key(row.name, field.name);
                 var $td = el('td', 'ea-cell ea-setting-cell');
@@ -749,8 +910,8 @@ require([
             $tr.append(fact(numberText(row.events), 'ea-number'));
             $tr.append(fact(timeText(row.earliest)));
             $tr.append(fact(timeText(row.latest)));
-            $tr.append(fact(row.home_path, 'ea-path'));
-            $tr.append(fact(row.cold_path, 'ea-path'));
+            $tr.append(fact(row.staged ? 'Splunk default' : row.home_path, 'ea-path'));
+            $tr.append(fact(row.staged ? 'Splunk default' : row.cold_path, 'ea-path'));
             $body.append($tr);
         });
         $wrap.append($table.append($body));
@@ -772,7 +933,7 @@ require([
         $wrap.attr({ 'data-filter': state.filter, 'data-hide': state.hideInternal ? 'internal' : '' });
         var note = hiddenNote();
         $root.find('.ea-hidden-note').text(note);
-        if (!state.data.indexes.length) {
+        if (!state.data.indexes.length && !size(state.newIndexes)) {
             updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No indexes to show: your account cannot see any index.'));
             return;
@@ -795,7 +956,7 @@ require([
 
     function updateExportButton() {
         $root.find('.ea-export').text(isFiltered() ? 'Export filtered CSV' : 'Export CSV')
-            .prop('disabled', state.busy || !shownRows().length);
+            .prop('disabled', state.busy || !shownSaved().length);
     }
 
     function exportRows(rows) {
@@ -822,7 +983,7 @@ require([
     }
 
     function exportCsv() {
-        var rows = shownRows();
+        var rows = shownSaved();
         if (!rows.length) { return; }
         var table = exportRows(rows);
         var fileName = exportFileName();
@@ -854,9 +1015,271 @@ require([
         if (left) {
             lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
         }
+        if (size(state.newIndexes)) {
+            lines.push(size(state.newIndexes) + ' staged new index(es) were left out: the file holds what ' +
+                'Splunk has saved.');
+        }
         state.message = { kind: 'info', lines: lines };
         render();
     }
+
+    // ------------------------------------------------- New index and Clone
+    //
+    // One inline form at a time. Its draft lives in state.form, so a redraw (a message, a reload)
+    // keeps what was typed. Staging puts the index in state.newIndexes; nothing reaches Splunk until
+    // Save, which creates new indexes before it writes any edit. The server checks everything again.
+
+    function cannotCreate() {
+        if (state.data.apps.length) { return ''; }
+        return state.data.apps_error ||
+            'Your account cannot write to any app, so there is no app to create an index in.';
+    }
+
+    function newIndexButton() {
+        var unavailable = cannotCreate();
+        return el('button', 'btn ea-new-index-open', 'New index...').attr({
+            type: 'button', title: unavailable || 'Stage a new index. It is created when you save.'
+        }).prop('disabled', state.busy || !!unavailable).on('click', function () { openForm(null); });
+    }
+
+    function indexNameTaken(name) {
+        var wanted = name.toLowerCase();
+        var found = false;
+        $.each(state.data.indexes, function (i, row) {
+            if (row.name.toLowerCase() === wanted) { found = true; }
+        });
+        return found;
+    }
+
+    // The index that keeps its data in the folder a new index of this name would get, else null.
+    function folderOwner(name) {
+        var prefix = '$SPLUNK_DB/' + name + '/';
+        var owner = null;
+        $.each(state.data.indexes, function (i, row) {
+            if (owner === null && (row.home_path.indexOf(prefix) === 0 || row.cold_path.indexOf(prefix) === 0)) {
+                owner = row.name;
+            }
+        });
+        return owner;
+    }
+
+    // Why the name cannot be used, as a sentence, in the order the server's check uses; or ''.
+    // ``touched`` is false for an empty field nobody has typed in yet: it is not valid, but it is
+    // not an error either.
+    function indexNameProblem(name, touched) {
+        if (!name) { return { valid: false, message: touched ? 'Enter an index name.' : '' }; }
+        var message = '';
+        var owner;
+        if (name.length > INDEX_NAME_MAX) {
+            message = 'An index name can be at most ' + INDEX_NAME_MAX + ' characters.';
+        } else if (name !== name.toLowerCase()) {
+            message = 'Use lower case: Splunk refuses capitals in index names.';
+        } else if (/^[_-]/.test(name)) {
+            message = 'Start with a lower-case letter or a digit: names starting with "_" or "-" are Splunk\'s own.';
+        } else if (!INDEX_NAME_RE.test(name)) {
+            message = 'Use lower-case letters, digits, "_" and "-" only.';
+        } else if ($.inArray(name, RESERVED) !== -1) {
+            message = '"' + name + '" is reserved by Splunk and cannot name an index.';
+        } else if (indexNameTaken(name)) {
+            message = 'An index named "' + name + '" already exists.';
+        } else if (state.newIndexes[name]) {
+            message = 'A new index named "' + name + '" is already staged.';
+        } else if ((owner = folderOwner(name)) !== null) {
+            message = 'Splunk would keep this index in the folder $SPLUNK_DB/' + name + ', which index "' +
+                owner + '" already uses.';
+        } else if (size(state.newIndexes) >= MAX_NEW_INDEXES) {
+            message = 'At most ' + MAX_NEW_INDEXES + ' new indexes can be staged at once. Save or discard some first.';
+        }
+        return { valid: !message, message: message };
+    }
+
+    function copyName(source) {
+        return common.copyName(source, INDEX_NAME_MAX, function (name) {
+            return indexNameTaken(name) || !!state.newIndexes[name] || $.inArray(name, RESERVED) !== -1;
+        });
+    }
+
+    function appOffered(name) {
+        var found = false;
+        $.each(state.data.apps, function (i, app) {
+            if (app.name === name) { found = true; }
+        });
+        return found;
+    }
+
+    // "Label (name)" when the two differ, so two apps with the same label can be told apart.
+    function appText(app) {
+        return app.label === app.name ? app.name : app.label + ' (' + app.name + ')';
+    }
+
+    function appTextOf(name) {
+        var text = name;
+        $.each(state.data.apps, function (i, app) {
+            if (app.name === name) { text = appText(app); }
+        });
+        return text;
+    }
+
+    function openForm(cloneOf) {
+        if (state.busy || cannotCreate()) { return; }
+        var source = cloneOf ? state.byName[cloneOf] : null;
+        var form = { cloneOf: cloneOf, name: cloneOf ? copyName(cloneOf) : '', touched: !!cloneOf,
+            datatype: source ? source.datatype : 'event', app: state.data.default_app, why: '' };
+        if (source) {
+            if (appOffered(source.app)) {
+                form.app = source.app;
+            } else {
+                form.why = '"' + cloneOf + '" is defined in ' + (source.app ? 'the app "' + source.app + '"' : 'an app') +
+                    ', which is not an app you can create indexes in, so the app starts as ' +
+                    appTextOf(form.app) + '. Choose another if you prefer.';
+            }
+        }
+        state.form = form;
+        render();
+        $root.find('.ea-new-index-name').trigger('focus');
+    }
+
+    function closeForm() {
+        var opener = state.form ? state.form.cloneOf : null;
+        state.form = null;
+        render();
+        var $back = $root.find('.ea-new-index-open');
+        if (opener) {
+            $back = $root.find('.ea-clone').filter(function () {
+                return this.getAttribute('data-index') === opener;
+            });
+        }
+        $back.first().trigger('focus');
+    }
+
+    function stageForm() {
+        var form = state.form;
+        var check = indexNameProblem(form.name, true);
+        if (!check.valid) {
+            form.touched = true;
+            renderFormNote(check);
+            return;
+        }
+        var source = form.cloneOf ? state.byName[form.cloneOf] : null;
+        var fresh = { name: form.name, datatype: source ? source.datatype : form.datatype, app: form.app,
+            cloneOf: form.cloneOf, values: {}, seq: ++newSeq, error: '' };
+        var notCopied = [];
+        $.each(state.data.fields, function (i, field) {
+            var value = source ? source.values[field.name] : '';
+            // A value of the source that the server would refuse for a new index (it cannot be
+            // saved, and would refuse the whole save) is left empty and said.
+            if (value !== '' && valueProblem(field, value)) {
+                notCopied.push(field.label + ' ' + value);
+                value = '';
+            }
+            fresh.values[field.name] = value;
+        });
+        fresh.row = { name: fresh.name, staged: true, editable: true, internal: false, disabled: false,
+            app: fresh.app, datatype: fresh.datatype, size_mb: null, events: null, earliest: null,
+            latest: null, home_path: '', cold_path: '', values: fresh.values };
+        state.newIndexes[fresh.name] = fresh;
+        state.form = null;
+        var lines = ['Staged a new index "' + fresh.name + '". Save to create it.'];
+        if (fresh.cloneOf) {
+            lines[0] += ' It starts with the type and retention and size settings of "' + fresh.cloneOf + '"; its ' +
+                'paths are Splunk\'s defaults for the new name, and no data is copied.';
+        }
+        if (notCopied.length) {
+            lines.push('Not copied, because Splunk would refuse the value for a new index: ' + notCopied.join(', ') + '.');
+        }
+        if (state.filter && !nameMatches(fresh.name)) {
+            lines.push('The filter "' + state.filter + '" hides it. Clear the filter to see it.');
+        }
+        state.message = { kind: 'info', lines: lines };
+        render();
+        $root.find('.ea-save').trigger('focus');
+    }
+
+    // Drops a staged index and the refused texts held for its settings.
+    function dropNewIndex(name) {
+        delete state.newIndexes[name];
+        var cellKey;
+        for (cellKey in state.invalid) {
+            if (cellKey.split(SEP)[0] === name) { delete state.invalid[cellKey]; }
+        }
+    }
+
+    function formHelp(form) {
+        if (!form.cloneOf) {
+            return 'Splunk keeps the new index in its default folders for the name, so it needs no restart. ' +
+                'A setting left empty uses Splunk\'s default. The type and app are chosen now.';
+        }
+        return 'The new index starts with the type and retention and size settings of "' + form.cloneOf + '", ' +
+            'shown as unsaved values you can edit first. Its paths are Splunk\'s defaults for the new name, ' +
+            'and no data is copied.' + (form.why ? ' ' + form.why : '');
+    }
+
+    function renderFormNote(check) {
+        common.nameFormNote($root, 'ea-new-index', check, {
+            busy: state.busy, validTitle: 'Stage the index; it is created when you save.',
+            emptyTitle: 'Enter an index name first.'
+        });
+    }
+
+    function renderForm() {
+        var form = state.form;
+        if (!form || !state.data.can_edit) { return null; }
+        formSeq += 1;
+        var extra = [];
+        if (form.cloneOf) {
+            extra.push(el('span', 'ea-new-index-fixed', typeText(form.datatype) + ', as ' + form.cloneOf));
+        } else {
+            var typeId = 'ea-new-index-type-' + formSeq;
+            var $type = el('select', 'ea-new-index-type').attr('id', typeId)
+                .append(el('option', null, 'Events').val('event'))
+                .append(el('option', null, 'Metrics').val('metric'))
+                .val(form.datatype).on('change', function () { form.datatype = $(this).val(); });
+            extra.push(el('label', 'ea-label', 'Type').attr('for', typeId), $type);
+        }
+        var appId = 'ea-new-index-app-' + formSeq;
+        var $app = el('select', 'ea-new-index-app').attr('id', appId);
+        $.each(state.data.apps, function (i, app) {
+            $app.append(el('option', null, appText(app)).val(app.name));
+        });
+        $app.val(form.app).on('change', function () { form.app = $(this).val(); });
+        extra.push(el('label', 'ea-label', 'App').attr('for', appId), $app);
+        // Drawn into the page before the note is judged, so renderFormNote can find the box.
+        return common.nameForm({
+            cls: 'ea-new-index',
+            heading: form.cloneOf ? 'Clone ' + form.cloneOf : 'New index',
+            help: formHelp(form),
+            label: 'Index name',
+            name: form.name,
+            stageLabel: form.cloneOf ? 'Stage clone' : 'Stage index',
+            extra: extra,
+            onInput: function (text) {
+                form.name = text;
+                form.touched = true;
+                renderFormNote(indexNameProblem(form.name, true));
+            },
+            onStage: stageForm,
+            onCancel: closeForm
+        });
+    }
+
+    $root.on('click', '.ea-clone', function () {
+        openForm(this.getAttribute('data-index'));
+    });
+
+    // The x on a staged index's name cell.
+    $root.on('click', '.ea-discard-new', function () {
+        if (state.busy) { return; }
+        var name = this.getAttribute('data-index');
+        dropNewIndex(name);
+        state.message = { kind: 'info', lines: ['Discarded the new index "' + name + '".'] };
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        render();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        $root.find('.ea-new-index-open').first().trigger('focus');
+    });
 
     // ---------------------------------------------------------------- the page
 
@@ -868,7 +1291,10 @@ require([
         'defines the index. Filter indexes shows only the indexes whose name contains the text (put a ' +
         'name in double quotes to show only that index); an index with an unsaved change stays when ' +
         'Hide internal indexes is ticked. Size, events and times are read-only and come from Splunk. ' +
-        'This page does not create, delete or disable an index.';
+        'New index... and Clone... stage a new index: its name is checked as you type, you choose its type ' +
+        'and app, and it is created when you save. Its paths are Splunk\'s defaults for the new name, and ' +
+        'a setting left empty uses Splunk\'s default. A staged index is outlined and badged "new"; its \u00d7 ' +
+        'discards it. This page does not delete, disable or move an index; use Settings > Indexes for those.';
 
     function renderLegend() {
         return el('div', 'ea-legend').append(common.helpDisclosure(state.helpOpen, function (open) {
@@ -895,6 +1321,11 @@ require([
             return;
         }
         $root.append(renderToolbar());
+        var $form = renderForm();
+        if ($form) {
+            $root.append($form);
+            renderFormNote(indexNameProblem(state.form.name, state.form.touched));
+        }
         $root.append(renderViewOptions());
         $root.append(renderMessage());
         $root.append(renderLegend());
@@ -929,8 +1360,19 @@ require([
         var cellKey = key(name, field);
         var loaded = loadedValue(name, field);
         var raw = $(this).val();
-        var problem = valueProblem(state.fields[field], raw);
-        if (problem) {
+        var fresh = state.newIndexes[name];
+        var problem = fresh && !$.trim(raw) ? '' : valueProblem(state.fields[field], raw);
+        if (fresh) {
+            // A staged index has no saved value to compare with: the text is the value, and empty
+            // is Splunk's default. A refused text is held back, as for a saved one.
+            if (problem) {
+                state.invalid[cellKey] = raw;
+            } else {
+                delete state.invalid[cellKey];
+                fresh.values[field] = $.trim(raw) ? canonical(raw) : '';
+                fresh.error = '';
+            }
+        } else if (problem) {
             state.invalid[cellKey] = raw;
             delete state.pending[cellKey];
         } else {
@@ -951,7 +1393,7 @@ require([
         var $button = $row.find('.ea-discard-one');
         if (cellKey in state.pending || cellKey in state.invalid) {
             if (!$button.length) {
-                $row.append(discardButton(state.byName[name], state.fields[field]));
+                $row.append(discardButton({ name: name }, state.fields[field]));
             }
         } else {
             $button.remove();

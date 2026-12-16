@@ -761,3 +761,111 @@
     outline: 2px solid var(--ea-fg);
     outline-offset: 2px;
 }
+
+/* New index and Clone (item 200). Palette variables only, so both themes follow. */
+
+/* Clone... under a saved index's name: small, so a row stays short. */
+#easyadmin-indexes .ea-table th.ea-user .ea-clone {
+    margin: 4px 0 0;
+    padding: 0 6px;
+    min-height: 24px;
+    font-size: 11px;
+    line-height: 22px;
+}
+
+/* A staged index is drawn with a dashed outline, the same amber as every other unsaved change,
+   and a text badge: not colour alone. The inset keeps it inside the sticky cell's box. */
+#easyadmin-indexes .ea-table th.ea-row-new {
+    box-shadow: inset 0 0 0 2px var(--ea-changed);
+    outline: 2px dashed var(--ea-changed);
+    outline-offset: -4px;
+}
+
+#easyadmin-indexes .ea-table th.ea-user .ea-badge-new {
+    border: 1px dashed var(--ea-changed);
+}
+
+#easyadmin-indexes .ea-table th.ea-user .ea-discard-new {
+    margin-left: 0;
+    vertical-align: middle;
+}
+
+#easyadmin-indexes .ea-table th.ea-user .ea-new-index-error {
+    margin-top: 4px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-indexes .ea-table td .ea-setting-input::placeholder {
+    color: var(--ea-muted);
+}
+
+/* The inline form. */
+#easyadmin-indexes .ea-new-index {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border: 1px dashed var(--ea-changed);
+    background: var(--ea-info-bg);
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-new-index .ea-new-index-title {
+    margin: 0 0 4px;
+    font-size: 15px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-new-index .ea-new-index-help {
+    margin: 0 0 8px;
+    color: var(--ea-muted);
+    overflow-wrap: anywhere;
+}
+
+#easyadmin-indexes .ea-new-index .ea-new-index-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+#easyadmin-indexes .ea-new-index input.ea-new-index-name {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+    width: 280px;
+    max-width: 100%;
+    background: var(--ea-input-bg);
+    color: var(--ea-input-fg);
+    border: 1px solid var(--ea-input-border);
+}
+
+#easyadmin-indexes .ea-new-index input.ea-new-index-name[aria-invalid="true"] {
+    border-color: var(--ea-danger);
+    box-shadow: inset 0 0 0 1px var(--ea-danger);
+}
+
+#easyadmin-indexes .ea-new-index select {
+    margin: 0;
+    height: 32px;
+    box-sizing: border-box;
+    width: auto;
+    max-width: 100%;
+    background: var(--ea-input-bg);
+    color: var(--ea-input-fg);
+    border: 1px solid var(--ea-input-border);
+}
+
+/* An app with a long label would widen the list until Cancel wraps away from Stage. */
+#easyadmin-indexes .ea-new-index select.ea-new-index-app {
+    max-width: 320px;
+}
+
+#easyadmin-indexes .ea-new-index .ea-new-index-fixed {
+    color: var(--ea-fg);
+}
+
+#easyadmin-indexes .ea-new-index .ea-new-index-note {
+    margin-top: 6px;
+    color: var(--ea-danger);
+    overflow-wrap: anywhere;
+}

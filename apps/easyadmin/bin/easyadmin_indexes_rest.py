@@ -87,6 +87,17 @@ class IndexesGateway(roles_rest.SplunkdGateway):
             raise core.GatewayError("Index %s was not found." % name, status=404)
         return entries[0]
 
+    def list_apps(self):
+        # The shared list drops acl, and which apps the caller can write (acl.can_write) is what
+        # decides where a new index may be created. count=0 lifts the page size of 30.
+        return self._index_entries(self._request("/services/apps/local", getargs={"count": 0}))
+
+    def create_index(self, app, postargs):
+        # The new index lives in the app in the path (its acl.app, observed). Quoted: an app name
+        # cannot climb out of its segment. postargs is a plain dict, as simpleRequest wants.
+        self._request("/servicesNS/nobody/%s/data/indexes" % quote(app, safe=""),
+                      method="POST", postargs=dict(postargs))
+
     def update_index(self, app, name, postargs):
         # splunkd refuses a write to an index through any app but the one that defines it
         # (404 "The sourceApp=... doesn't equal callerApp=...", observed), so the path names
@@ -97,7 +108,7 @@ class IndexesGateway(roles_rest.SplunkdGateway):
 
 
 class IndexesHandler(PersistentServerConnectionApplication):
-    """GET returns the index model; POST applies a list of changes."""
+    """GET returns the index model; POST creates new indexes and applies a list of changes."""
 
     def __init__(self, command_line, command_arg):
         PersistentServerConnectionApplication.__init__(self)

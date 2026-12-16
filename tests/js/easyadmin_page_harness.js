@@ -945,7 +945,8 @@ function writeResult() {
         probes[selector] = document.querySelectorAll(selector).map(function (el) {
             var attrs = {};
             el.attrs.forEach(function (value, name) { attrs[name] = value; });
-            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled };
+            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled,
+                value: typeof el.value === 'string' ? el.value : null };
         });
     });
     fs.writeFileSync(resultPath, JSON.stringify({

@@ -477,6 +477,20 @@ def test_the_role_page_mirrors_the_new_role_rules():
     assert "var MAX_NEW_ROLES = 100;" in source
 
 
+def test_the_index_page_mirrors_the_new_index_rules():
+    """Item 200: the page checks a new index's name as it is typed, with its own copy of the
+    server's rule. This keeps the copies equal (a new test: it cannot fail before the change)."""
+    import easyadmin_indexes_core as indexes_core
+    with open(os.path.join(STATIC, "easyadmin_indexes.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert indexes_core.INDEX_NAME_RE.pattern.replace("\\Z", "$") == \
+        re.search(r"var INDEX_NAME_RE = /(.*)/;", source).group(1)
+    assert "var INDEX_NAME_MAX = %d;" % indexes_core.MAX_INDEX_NAME in source
+    assert "var MAX_NEW_INDEXES = %d;" % indexes_core.MAX_NEW_INDEXES in source
+    reserved = re.search(r"var RESERVED = \[(.*?)\];", source).group(1)
+    assert re.findall(r"'([^']+)'", reserved) == list(indexes_core.RESERVED_INDEX_NAMES)
+
+
 def test_the_role_page_puts_names_in_the_page_as_text_only():
     """Item 181: the form and the new row take a typed name; none of it goes in as markup."""
     with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:

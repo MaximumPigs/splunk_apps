@@ -363,3 +363,20 @@ def test_a_refused_save_reads_as_the_page_it_came_from_and_older_lines_keep_the_
     assert '"Role or User management"' in page  # lines written before the key existed
     # The key is not part of what Details says: it has its own column.
     assert '"^action=\\S+ page=[a-z]+ "' in query
+
+
+def test_a_created_index_reads_as_create_index_on_index_management_and_names_the_index():
+    """Item 200: Create index is on the page (filter, list, Page and Action labels)."""
+    query = table_query()
+    assert "create_index" in choices() and choices()["create_index"] == "Create index"
+    assert 'action IN ("edit_index","create_index"),"Index management"' in query
+    line = ('2026-12-16 10:00:00,000 INFO user=admin action=create_index app=search name="splktest_x" '
+            'datatype=event clone_of=null values={"maxHotBuckets": "5"}')
+    assert read_action(line) == "create_index"
+    _stanza, values = props_stanza()
+    pattern = re.search(r'match\(_raw, "[^"]*action=\\S\+ \[\^\\"\]\*\? name=\\""\), replace\(_raw, "((?:[^"\\]|\\.)*)", "\\1"\)',
+                        values["EVAL-object"])
+    assert pattern, "props.conf no longer extracts name=\"...\" for action lines"
+    assert re.sub(spl_string(pattern.group(1)), "x", line, flags=re.S) != line
+    extracted = re.sub(spl_string(pattern.group(1)), r"\1", line, flags=re.S)
+    assert extracted == "splktest_x"

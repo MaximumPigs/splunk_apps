@@ -646,3 +646,37 @@ def test_gridTarget_a_grid_of_one_box_and_a_grid_with_no_enabled_box(node, tmp_p
 def test_gridTarget_ignores_a_key_that_is_not_a_movement(node, tmp_path):
     for key in ("a", "Tab", "Enter", " ", "PageDown", "Escape"):
         assert go(node, tmp_path, grid(), 1, 1, 0, key) is None
+
+
+# ---------------------------------------------------------------- copyName (item 200)
+#
+# The first free "<source>_copy", "_copy_2", ... shared by the role and index forms. A new helper, so
+# it cannot fail before the change.
+
+def test_copyName_takes_the_first_free_suffix(node, tmp_path):
+    runner = tmp_path / "copyname.js"
+    runner.write_text(
+        "var fs = require('fs'); var vm = require('vm');\n"
+        "var factory = null;\n"
+        "var sandbox = { window: { location: { search: '' } }, TextEncoder: TextEncoder,\n"
+        "  define: function (n, d, b) { factory = b; } };\n"
+        "vm.createContext(sandbox); vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), sandbox);\n"
+        "var stub = function () { throw new Error('no jQuery'); };\n"
+        "var api = factory(stub, { make_url: function (p) { return p; }, getConfigValue: function () { return 'a'; } });\n"
+        "var cases = JSON.parse(process.argv[3]);\n"
+        "var out = cases.map(function (c) {\n"
+        "  return api.copyName(c.source, c.max, function (name) { return c.taken.indexOf(name) !== -1; });\n"
+        "});\n"
+        "process.stdout.write(JSON.stringify(out));\n")
+    cases = [
+        {"source": "web", "max": 100, "taken": []},
+        {"source": "web", "max": 100, "taken": ["web_copy"]},
+        {"source": "web", "max": 100, "taken": ["web_copy", "web_copy_2", "web_copy_3"]},
+        {"source": "a" * 100, "max": 100, "taken": []},
+        {"source": "a" * 100, "max": 100, "taken": ["a" * 95 + "_copy"]},
+    ]
+    done = run_node(node, [str(runner), COMMON, json.dumps(cases)])
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout)
+    assert got == ["web_copy", "web_copy_2", "web_copy_4", "a" * 95 + "_copy", "a" * 93 + "_copy_2"]
+    assert all(len(name) <= 100 for name in got)

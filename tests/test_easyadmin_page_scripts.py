@@ -170,6 +170,15 @@ class IndexesGateway(GatewayBase):
                 {"name": "_internal", "content": content(isInternal=True),
                  "acl": {"app": "system", "can_write": True}}]
 
+    def list_apps(self):
+        # What /services/apps/local gives: one writable app, one the caller cannot write.
+        return [{"name": "search", "content": {"label": "Search & Reporting", "disabled": False},
+                 "acl": {"can_write": True}},
+                {"name": "easyadmin", "content": {"label": "Easy Admin", "disabled": False},
+                 "acl": {"can_write": True}},
+                {"name": "launcher", "content": {"label": "Home", "disabled": False},
+                 "acl": {"can_write": False}}]
+
 
 HOST = "https://127.0.0.1:8089"
 
@@ -3554,3 +3563,254 @@ def test_the_editable_settings_come_straight_after_the_index_name(node, tmp_path
     assert heads[0] == "Index"
     assert [h.startswith(f["label"]) for h, f in zip(heads[1:7], indexes_model()["fields"])] == [True] * 6, heads
     assert heads[7].startswith("Type") and heads[-1].startswith("Cold path"), heads
+
+
+# ---------------------------------------------------- create and clone indexes (item 200)
+
+NEW_INDEX = {"click": ".ea-new-index-open"}
+INDEX_NAME = ".ea-new-index-name"
+STAGE_INDEX = ".ea-new-index-stage"
+
+
+def new_index_steps(name="splktest_x"):
+    return [NEW_INDEX, {"fill": INDEX_NAME, "value": name}, {"click": STAGE_INDEX}]
+
+
+def created_reply(*names, **extra):
+    reply = {"results": [{"index": n, "status": "created", "created": True, "message": ""} for n in names],
+             "created": len(names), "updated": 0, "unchanged": 0, "failed": 0}
+    reply.update(extra)
+    return reply
+
+
+def test_new_index_opens_a_form_and_staging_puts_a_badged_row_first(node, tmp_path):
+    page = indexes_page(node, tmp_path, [NEW_INDEX], probe=[".ea-new-index", ".ea-new-index-type option",
+                                                              ".ea-new-index-app option", STAGE_INDEX])
+    assert [e["text"] for e in page["probes"][".ea-new-index-type option"]] == ["Events", "Metrics"]
+    assert [e["text"] for e in page["probes"][".ea-new-index-app option"]] == ["Easy Admin (easyadmin)",
+                                                                             "Search & Reporting (search)"]
+    assert page["probes"][STAGE_INDEX][0]["disabled"], "Stage waits for a name"
+    page = indexes_page(node, tmp_path, new_index_steps(), probe=["tbody tr th .ea-user-name", ".ea-badge-new",
+                                                                 ".ea-save", ".ea-new-index"])
+    assert [e["text"] for e in page["probes"]["tbody tr th .ea-user-name"]][:2] == ["splktest_x", "web"]
+    assert [e["text"] for e in page["probes"][".ea-badge-new"]] == ["new"]
+    assert page["probes"][".ea-new-index"] == [], "the form closes"
+    assert [e["text"] for e in page["probes"][".ea-save"]] == ["Save 1 change(s)"]
+    assert 'Staged a new index "splktest_x". Save to create it.' in page["root_text"]
+
+
+def test_a_new_index_is_saved_as_a_create_with_its_type_app_and_settings(node, tmp_path):
+    steps = [NEW_INDEX, {"fill": INDEX_NAME, "value": "splktest_m"},
+             {"fill": ".ea-new-index-type", "value": "metric", "change": True},
+             {"fill": ".ea-new-index-app", "value": "easyadmin", "change": True}, {"click": STAGE_INDEX},
+             type_value('input.ea-setting-input[data-index="splktest_m"][data-field="maxHotBuckets"]', "007")] + SAVE
+    page = indexes_page(node, tmp_path, steps, post_answer=created_reply("splktest_m"))
+    assert posted(page) == [{"changes": [], "new_indexes": [
+        {"name": "splktest_m", "datatype": "metric", "app": "easyadmin", "clone_of": None,
+         "values": {"maxHotBuckets": "7"}}]}]
+    assert "Created 1 index(es)." in page["root_text"]
+    assert "Updated" not in page["root_text"]
+
+
+def test_a_new_index_defaults_to_events_in_search_with_no_settings_sent(node, tmp_path):
+    page = indexes_page(node, tmp_path, new_index_steps() + SAVE, post_answer=created_reply("splktest_x"))
+    assert posted(page)[0]["new_indexes"] == [
+        {"name": "splktest_x", "datatype": "event", "app": "search", "clone_of": None, "values": {}}]
+
+
+@pytest.mark.parametrize("name, sentence", [
+    ("Main", "Use lower case: Splunk refuses capitals in index names."),
+    ("_x", 'Start with a lower-case letter or a digit: names starting with "_" or "-" are Splunk\'s own.'),
+    ("-x", 'Start with a lower-case letter or a digit'),
+    ("x.y", 'Use lower-case letters, digits, "_" and "-" only.'),
+    ("x y", 'Use lower-case letters, digits, "_" and "-" only.'),
+    ("default", '"default" is reserved by Splunk and cannot name an index.'),
+    ("kvstore", '"kvstore" is reserved by Splunk and cannot name an index.'),
+    ("web", 'An index named "web" already exists.'),
+    ("a" * 101, "An index name can be at most 100 characters."),
+])
+def test_a_bad_index_name_is_told_why_as_it_is_typed_and_cannot_be_staged(node, tmp_path, name, sentence):
+    page = indexes_page(node, tmp_path, [NEW_INDEX, {"fill": INDEX_NAME, "value": name}],
+                        probe=[".ea-new-index-note", STAGE_INDEX, INDEX_NAME])
+    assert page["probes"][".ea-new-index-note"][0]["text"].startswith(sentence)
+    assert page["probes"][STAGE_INDEX][0]["disabled"]
+    assert page["probes"][INDEX_NAME][0]["attrs"]["aria-invalid"] == "true"
+    page = indexes_page(node, tmp_path, [NEW_INDEX, {"fill": INDEX_NAME, "value": name}, {"click": STAGE_INDEX}])
+    assert posted(page) == [] and ".ea-badge-new" not in page["root_text"]
+
+
+def test_an_index_name_already_staged_is_refused_in_words(node, tmp_path):
+    steps = new_index_steps() + [NEW_INDEX, {"fill": INDEX_NAME, "value": "splktest_x"}]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-new-index-note"])
+    assert page["probes"][".ea-new-index-note"][0]["text"] == 'A new index named "splktest_x" is already staged.'
+
+
+def test_a_name_that_would_use_another_indexs_folder_is_refused(node, tmp_path):
+    model = indexes_model()
+    web = [row for row in model["indexes"] if row["name"] == "web"][0]
+    web["home_path"] = "$SPLUNK_DB/defaultdb/db"
+    page = indexes_page(node, tmp_path, [NEW_INDEX, {"fill": INDEX_NAME, "value": "defaultdb"}],
+                        model=model, probe=[".ea-new-index-note"])
+    assert page["probes"][".ea-new-index-note"][0]["text"] == (
+        'Splunk would keep this index in the folder $SPLUNK_DB/defaultdb, which index "web" already uses.')
+
+
+def test_clone_suggests_a_name_copies_type_and_settings_and_sends_no_datatype(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-index="web"]'}]
+    page = indexes_page(node, tmp_path, steps, probe=[INDEX_NAME, ".ea-new-index-title", ".ea-new-index-fixed",
+                                                       ".ea-new-index-app"])
+    assert page["probes"][INDEX_NAME][0]["value"] == "web_copy"
+    assert [e["text"] for e in page["probes"][".ea-new-index-title"]] == ["Clone web"]
+    assert [e["text"] for e in page["probes"][".ea-new-index-fixed"]] == ["Events, as web"]
+    steps = [{"click": '.ea-clone[data-index="web"]'}, {"click": STAGE_INDEX}] + SAVE
+    page = indexes_page(node, tmp_path, steps, post_answer=created_reply("web_copy"))
+    assert posted(page) == [{"changes": [], "new_indexes": [
+        {"name": "web_copy", "datatype": None, "app": "search", "clone_of": "web", "values": {
+            "frozenTimePeriodInSecs": "188697600", "maxTotalDataSizeMB": "500000", "homePath.maxDataSizeMB": "0",
+            "coldPath.maxDataSizeMB": "0", "maxDataSize": "auto", "maxHotBuckets": "3"}}]}]
+
+
+def test_a_clone_of_an_index_in_an_app_that_cannot_be_offered_says_why(node, tmp_path):
+    page = indexes_page(node, tmp_path, [{"uncheck": ".ea-hide-internal"}, {"click": '.ea-clone[data-index="_internal"]'}],
+                        probe=[".ea-new-index-help"])
+    text = page["probes"][".ea-new-index-help"][0]["text"]
+    assert '"_internal" is defined in the app "system", which is not an app you can create indexes in' in text
+    assert "so the app starts as Search & Reporting (search)" in text
+
+
+def test_a_clone_copy_name_skips_names_in_use_and_staged(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-index="web"]'}, {"click": STAGE_INDEX}, {"click": '.ea-clone[data-index="web"]'}]
+    page = indexes_page(node, tmp_path, steps, probe=[INDEX_NAME])
+    assert page["probes"][INDEX_NAME][0]["value"] == "web_copy_2"
+
+
+def test_a_refused_new_index_stays_staged_with_splunkds_reason_and_the_rest_go_on(node, tmp_path):
+    reply = {"results": [{"index": "splktest_a", "status": "created", "created": True, "message": ""},
+                         {"index": "splktest_b", "status": "error", "created": False,
+                          "message": "Not created: An index with name=splktest_b already exists"}],
+             "created": 1, "updated": 0, "unchanged": 0, "failed": 1}
+    steps = new_index_steps("splktest_a") + new_index_steps("splktest_b") + SAVE
+    page = indexes_page(node, tmp_path, steps, post_answer=reply, probe=[".ea-new-index-error", ".ea-badge-new"])
+    assert [e["text"] for e in page["probes"][".ea-new-index-error"]] == [
+        "Not created: An index with name=splktest_b already exists"]
+    assert [e["text"] for e in page["probes"][".ea-badge-new"]] == ["new"]
+    assert "Created 1 index(es). 1 could not be saved and still show as unsaved:" in page["root_text"]
+
+
+def test_a_created_index_whose_setting_was_not_applied_is_reported_but_no_longer_staged(node, tmp_path):
+    reply = {"results": [{"index": "splktest_a", "status": "error", "created": True,
+                          "message": "Created, but Splunk did not apply maxHotBuckets as written."}],
+             "created": 0, "updated": 0, "unchanged": 0, "failed": 1}
+    page = indexes_page(node, tmp_path, new_index_steps("splktest_a") + SAVE, post_answer=reply, probe=[".ea-badge-new"])
+    assert "splktest_a: Created, but Splunk did not apply maxHotBuckets as written." in page["root_text"]
+    assert page["probes"][".ea-badge-new"] == []
+
+
+def test_the_review_lists_each_new_index_and_counts_it_in_the_summary(node, tmp_path):
+    steps = new_index_steps("splktest_a") + [type_value(WEB_HOT, "5"), {"click": ".ea-save"}]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-review-summary", ".ea-review-line", ".ea-review-apply"])
+    assert page["probes"][".ea-review-summary"][0]["text"] == "Create 1 new index(es) and apply 1 change(s) to 1 index(es)?"
+    texts = [e["text"] for e in page["probes"][".ea-review-line"]]
+    assert any(t.startswith("Create index") and "Events index in app search. Splunk's defaults for every setting." in t
+               for t in texts), texts
+    assert page["probes"][".ea-review-apply"][0]["text"] == "Apply 2 change(s)"
+
+
+def test_the_review_x_discards_a_new_index(node, tmp_path):
+    steps = new_index_steps("splktest_a") + [{"click": ".ea-save"}, {"click": ".ea-review-discard"}]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-badge-new", ".ea-review"])
+    assert page["probes"][".ea-badge-new"] == [] and page["probes"][".ea-review"] == []
+    assert posted(page) == []
+
+
+def test_the_row_x_discards_a_new_index_and_the_discard_button_drops_all(node, tmp_path):
+    steps = new_index_steps("splktest_a") + [{"click": ".ea-discard-new"}]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-badge-new", ".ea-save"])
+    assert page["probes"][".ea-badge-new"] == []
+    assert 'Discarded the new index "splktest_a".' in page["root_text"]
+    steps = new_index_steps("splktest_a") + new_index_steps("splktest_b") + [{"click": ".ea-discard"}]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-badge-new"])
+    assert page["probes"][".ea-badge-new"] == []
+
+
+def test_cancel_and_escape_close_the_form_and_stage_nothing(node, tmp_path):
+    page = indexes_page(node, tmp_path, [NEW_INDEX, {"fill": INDEX_NAME, "value": "splktest_a"},
+                                         {"click": ".ea-new-index-cancel"}], probe=[".ea-new-index", ".ea-badge-new"])
+    assert page["probes"][".ea-new-index"] == [] and page["probes"][".ea-badge-new"] == []
+    assert "ea-new-index-open" in page["active"]["classes"]
+    page = indexes_page(node, tmp_path, [NEW_INDEX, {"focus": INDEX_NAME}, {"key": "Escape"}], probe=[".ea-new-index"])
+    assert page["probes"][".ea-new-index"] == []
+
+
+def test_a_staged_index_follows_the_filter_but_not_the_internal_box(node, tmp_path):
+    steps = new_index_steps("splktest_a") + [{"fill": ".ea-filter", "value": "web"}]
+    page = indexes_page(node, tmp_path, steps, probe=["tbody tr th .ea-user-name"])
+    assert [e["text"] for e in page["probes"]["tbody tr th .ea-user-name"]] == ["web"]
+    page = indexes_page(node, tmp_path, [{"fill": ".ea-filter", "value": "web"}] + new_index_steps("splktest_a"))
+    assert 'The filter "web" hides it. Clear the filter to see it.' in page["root_text"]
+    page = indexes_page(node, tmp_path, new_index_steps("splktest_a"), probe=["tbody tr th .ea-user-name"])
+    assert "splktest_a" in [e["text"] for e in page["probes"]["tbody tr th .ea-user-name"]]
+
+
+def test_export_leaves_a_staged_index_out_and_says_so(node, tmp_path):
+    page = indexes_page(node, tmp_path, new_index_steps("splktest_a") + [{"click": "button.ea-export"}])
+    assert "1 staged new index(es) were left out: the file holds what Splunk has saved." in page["root_text"]
+
+
+def test_an_empty_staged_setting_is_not_sent_and_a_bad_one_blocks_save(node, tmp_path):
+    field = 'input.ea-setting-input[data-index="splktest_a"][data-field="maxHotBuckets"]'
+    steps = new_index_steps("splktest_a") + [type_value(field, "0")]
+    page = indexes_page(node, tmp_path, steps, probe=[".ea-save", ".ea-setting-problem"])
+    assert page["probes"][".ea-save"][0]["disabled"]
+    assert page["probes"][".ea-setting-problem"][0]["text"].startswith("Must be at least 1.")
+    steps = new_index_steps("splktest_a") + [type_value(field, "5"), type_value(field, "")] + SAVE
+    page = indexes_page(node, tmp_path, steps, post_answer=created_reply("splktest_a"))
+    assert posted(page)[0]["new_indexes"][0]["values"] == {}
+
+
+def test_a_name_that_exists_after_the_reload_drops_the_staged_one_with_a_line(node, tmp_path):
+    reply = {"results": [{"index": "splktest_a", "status": "error", "created": False,
+                          "message": "Not created: An index with name=splktest_a already exists"}],
+             "created": 0, "updated": 0, "unchanged": 0, "failed": 1}
+    model = indexes_model()
+    # The reload (after the save) lists the name, as if it was made elsewhere meanwhile.
+    clone = dict(model["indexes"][0], name="splktest_a")
+    page = indexes_page(node, tmp_path, new_index_steps("splktest_a") + SAVE, post_answer=reply,
+                        later_models=[dict(model, indexes=model["indexes"] + [clone])], probe=[".ea-badge-new"])
+    assert 'Splunk now has an index named "splktest_a", so the new index you staged with that name was dropped.' \
+        in page["root_text"]
+    # Only creates were asked for, so the message does not report "Updated 0 index(es)".
+    assert "Created 0 index(es). 1 could not be saved and still show as unsaved:" in page["root_text"]
+    assert "Updated" not in page["root_text"]
+    assert page["probes"][".ea-badge-new"] == []
+
+
+def test_a_caller_without_the_capability_has_no_new_index_or_clone(node, tmp_path):
+    class ReadOnly(IndexesGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    model = _ok(indexes_core.handle_request("GET", None, ReadOnly()))
+    page = indexes_page(node, tmp_path, [], model=model, probe=[".ea-new-index-open", ".ea-clone"])
+    assert page["probes"][".ea-new-index-open"] == [] and page["probes"][".ea-clone"] == []
+
+
+def test_with_no_app_to_create_in_new_index_and_clone_are_disabled_and_say_why(node, tmp_path):
+    class NoApps(IndexesGateway):
+        def list_apps(self):
+            return []
+    model = _ok(indexes_core.handle_request("GET", None, NoApps()))
+    page = indexes_page(node, tmp_path, [], model=model, probe=[".ea-new-index-open", ".ea-clone"])
+    why = "Your account cannot write to any app, so there is no app to create an index in."
+    button = page["probes"][".ea-new-index-open"][0]
+    assert button["disabled"] and button["attrs"]["title"] == why
+    assert page["probes"][".ea-clone"][0]["disabled"]
+
+
+def test_an_app_list_that_failed_is_said_on_the_disabled_button(node, tmp_path):
+    class Failing(IndexesGateway):
+        def list_apps(self):
+            raise GatewayError("splunkd returned HTTP 503", status=503)
+    model = _ok(indexes_core.handle_request("GET", None, Failing()))
+    page = indexes_page(node, tmp_path, [], model=model, probe=[".ea-new-index-open"])
+    button = page["probes"][".ea-new-index-open"][0]
+    assert button["disabled"] and "splunkd returned HTTP 503" in button["attrs"]["title"]
