@@ -71,6 +71,29 @@ def test_marker_flags_only_synthesised_rows(search):
     assert sum(1 for v in flags.values() if v == "1") == 3
 
 
+def test_marker_naming_a_group_by_field_is_refused(splunk):
+    """marker=host used to turn every host into 0 or 1 and merge the series."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=host by host")
+    assert "marker=host" in text, text
+    assert "group-by" in text, text
+    assert "Traceback" not in text, text
+
+
+def test_marker_naming_an_existing_field_is_refused(splunk):
+    """marker=count used to replace every real count with 0."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=count by host")
+    assert "marker=count" in text, text
+    assert "already have" in text, text
+    assert "Traceback" not in text, text
+
+
+@pytest.mark.parametrize("name", ["_time", "_span", "__mv_host"])
+def test_marker_naming_a_field_the_command_or_sdk_uses_is_refused(splunk, name):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h marker=%s by host" % name)
+    assert "marker=" + name in text, text
+    assert "Traceback" not in text, text
+
+
 def test_real_rows_keep_internal_fields_when_a_filled_row_comes_first(search):
     """_raw and a user _ field survive when a synthesised row is written first.
 

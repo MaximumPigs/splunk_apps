@@ -45,6 +45,7 @@ __all__ = [
     "FillContinuousError",
     "FillResult",
     "build_grid",
+    "check_marker",
     "check_range_bound",
     "field_names",
     "fill",
@@ -152,6 +153,40 @@ def check_range_bound(name, value):
         "example %s=1767225600. Infinity, nan and values too large to "
         "represent, such as 1e400, are not accepted." % (name, name)
     )
+
+
+def check_marker(marker_field, group_fields):
+    """Return ``marker_field`` if it can name a new field, else raise.
+
+    The marker is written onto every row, so a name the command already uses
+    would be overwritten with 0 and 1: a group-by field would merge the series,
+    ``_time`` would break the ordering. ``__mv_`` is the SDK's prefix for the
+    values of a multivalue field, so a marker there writes a second column of
+    the same name. A field the results already carry is checked in ``fill``,
+    which is the only place that sees the rows.
+    """
+    if not marker_field:
+        return marker_field
+    suggestion = "Name a field the results do not have, for example marker=was_filled."
+    if marker_field in ("_time", "_span"):
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a field the command sets itself. "
+            "The marker is a new field, 1 on added rows and 0 on real ones. %s"
+            % (marker_field, suggestion)
+        )
+    if marker_field.startswith("__mv_"):
+        raise FillContinuousError(
+            "fillcontinuous marker=%s uses the __mv_ prefix, which Splunk "
+            "reserves for the values of multivalue fields. %s"
+            % (marker_field, suggestion)
+        )
+    if marker_field in group_fields:
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a group-by field, so it would "
+            "replace every %s value with 0 or 1 and merge the series. %s"
+            % (marker_field, marker_field, suggestion)
+        )
+    return marker_field
 
 
 def parse_span(text):
@@ -338,11 +373,18 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     Records without a numeric ``_time`` are passed through untouched rather than
     dropped, so nothing is silently lost. A multivalue group value (a list) is
     one series made of its values in order, and filled rows carry the same list.
+    ``marker_field`` must be a new field: one the rows already carry is refused
+    rather than overwritten.
     """
     if span is not None and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
     check_range_bound("start", range_start)
     check_range_bound("end", range_end)
+    # Materialised first: an iterator of group fields would otherwise be used
+    # up by the marker check, leaving no fields and merging every series.
+    group_fields = list(group_fields)
+    # Here as well as in the command, so the core is safe on its own.
+    check_marker(marker_field, group_fields)
 
     # Callers may hand through unset command options rather than omitting the
     # argument, so None means "use the default" rather than being an error.
@@ -363,10 +405,16 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     value_seen = set()
     span_field_present = False
 
-    group_fields = list(group_fields)
     group_lookup = set(group_fields)
 
+    marker_in_use = False
+
     for record in records:
+        # Key presence, not truthiness: an empty value is still the user's
+        # field. Passthrough rows count too, so the answer does not depend on
+        # whether _time parsed.
+        if marker_field and marker_field in record:
+            marker_in_use = True
         moment = _to_epoch(record.get("_time"))
         if moment is None:
             passthrough.append(record)
@@ -393,6 +441,14 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             elif field not in value_seen:
                 value_seen.add(field)
                 value_fields.append(field)
+
+    if marker_in_use:
+        raise FillContinuousError(
+            "fillcontinuous marker=%s names a field the results already have, "
+            "so marking rows would overwrite its values with 0 and 1. Name a "
+            "field the results do not have, for example marker=was_filled, or "
+            "rename the existing field before this command." % marker_field
+        )
 
     if not originals:
         return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough))

@@ -45,6 +45,7 @@ from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     FillContinuousError,
+    check_marker,
     check_range_bound,
     field_names,
     fill,
@@ -97,7 +98,8 @@ class FillContinuousCommand(EventingCommand):
     marker = Option(
         doc="""**Syntax:** **marker=***<field>*
         **Description:** Name of a field to add, set to 1 on synthesised rows
-        and 0 on real ones.""",
+        and 0 on real ones. Must be a field the results do not already have;
+        _time, _span and the group-by fields are refused.""",
         require=False,
         validate=validators.Fieldname(),
     )
@@ -180,6 +182,11 @@ class FillContinuousCommand(EventingCommand):
                 "fillcontinuous needs at least one group-by field, for example: "
                 "fillcontinuous span=1h by host, sourcetype"
             )
+
+        try:
+            check_marker(self.marker, self._group_fields)
+        except FillContinuousError as error:
+            self._fail(str(error))
 
         if self.span is not None:
             try:

@@ -9,6 +9,7 @@ from fillcontinuous_core import (
     DEFAULT_MAX_BUCKETS,
     FillContinuousError,
     build_grid,
+    check_marker,
     check_range_bound,
     field_names,
     fill,
@@ -701,3 +702,80 @@ def test_fill_reports_an_unreachable_range_start_as_the_bucket_limit():
 @pytest.mark.parametrize("value", [None, 0, 1767225600.5, -1.7e308])
 def test_check_range_bound_accepts_none_and_finite_values(value):
     assert check_range_bound("start", value) == value
+
+
+# ---------------------------------------------------------------------------
+# marker= must name a new field (item 248)
+# ---------------------------------------------------------------------------
+
+def test_a_marker_naming_a_group_by_field_is_refused():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="host")
+    assert "marker=host" in str(raised.value)
+    assert "group-by" in str(raised.value)
+
+
+@pytest.mark.parametrize("name", ["_time", "_span", "__mv_host"])
+def test_a_marker_the_command_or_sdk_uses_itself_is_refused(name):
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field=name)
+    assert "marker=" + name in str(raised.value)
+
+
+def test_a_marker_naming_an_aggregate_is_refused_and_nothing_is_overwritten():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="count")
+    assert "marker=count" in str(raised.value)
+    assert "already have" in str(raised.value)
+    assert records[0]["count"] == "1"
+
+
+@pytest.mark.parametrize("extra", [
+    {"was_filled": "kept"},
+    {"was_filled": ""},
+])
+def test_a_marker_present_on_only_one_row_is_still_refused(extra):
+    records = [_record(0, "a", "x", 1), dict(_record(7200, "a", "x", 2), **extra)]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(records, ["host"], span=3600, marker_field="was_filled")
+    assert "already have" in str(raised.value)
+
+
+def test_a_marker_present_only_on_a_row_without_a_time_is_still_refused():
+    records = [_record(0, "a", "x", 1), {"host": "a", "was_filled": "y"}]
+    with pytest.raises(FillContinuousError):
+        fill(records, ["host"], span=3600, marker_field="was_filled")
+
+
+def test_a_marker_that_differs_only_in_case_is_a_new_field():
+    records = [_record(0, "a", "x", 1), _record(7200, "a", "x", 2)]
+    result = fill(records, ["host"], span=3600, marker_field="Host")
+    assert {r["Host"] for r in result.records} == {"0", "1"}
+
+
+def test_group_fields_given_as_an_iterator_are_not_used_up_by_the_marker_check():
+    records = [_record(0, "a", "x", 1), _record(7200, "b", "x", 2)]
+    result = fill(records, iter(["host"]), span=3600, marker_field="was_filled")
+    assert result.series_count == 2
+    assert len(result.records) == 6
+
+
+def test_a_marker_with_no_results_is_not_an_error():
+    assert fill([], ["host"], span=3600, marker_field="was_filled").records == []
+
+
+def test_check_marker_returns_accepted_names():
+    assert check_marker(None, ["host"]) is None
+    assert check_marker("", ["host"]) == ""
+    assert check_marker("was_filled", ["host"]) == "was_filled"
+    assert check_marker("_filled", ["host"]) == "_filled"
+    assert check_marker("Host", ["host"]) == "Host"
+
+
+def test_check_marker_refuses_time_before_group_fields():
+    with pytest.raises(FillContinuousError) as raised:
+        check_marker("_time", ["_time"])
+    assert "sets itself" in str(raised.value)

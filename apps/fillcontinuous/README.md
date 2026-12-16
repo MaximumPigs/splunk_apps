@@ -90,7 +90,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | --- | --- | --- |
 | `span` | inferred | Bucket width. Fixed-width units only: `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
-| `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. |
+| `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds. Extends the grid backwards, for leading buckets with no events at all. `inf`, `nan` and values too large to represent, such as `1e400`, are rejected with an error. |
 | `end` | none | Finite epoch seconds. Extends the grid forwards. Rejected in the same way as `start`. |
 | `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. Can be lowered, not raised. |
