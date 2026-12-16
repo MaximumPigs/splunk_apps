@@ -372,6 +372,109 @@ def test_fill_treats_distinct_group_values_as_distinct_series():
     assert result.filled_count == 0          # one bucket, both series present
 
 
+def _mv_record(moment, host, count=1, **extra):
+    record = {
+        "_time": moment if isinstance(moment, list) else str(moment),
+        "host": host,
+        "count": str(count),
+    }
+    record.update(extra)
+    return record
+
+
+def test_fill_treats_a_multivalue_group_value_as_one_series():
+    # splunklib hands a multivalue field over as a list; the issue's two rows.
+    records = [_mv_record(0, ["a", "b"]), _mv_record(7200, "a", 2)]
+    result = fill(records, ["host"], span=3600)
+
+    assert len(result.records) == 6
+    assert result.series_count == 2
+    assert result.filled_count == 4
+    filled_mv = [
+        r for r in result.records
+        if r["host"] == ["a", "b"] and r["_time"] in ("3600", "7200")
+    ]
+    assert len(filled_mv) == 2
+    assert all(isinstance(r["host"], list) for r in filled_mv)
+    assert all(r["count"] == "0" for r in filled_mv)
+
+
+def test_fill_keeps_the_multivalue_on_the_real_row():
+    original = _mv_record(0, ["a", "b"])
+    result = fill([original, _mv_record(7200, "a", 2)], ["host"], span=3600)
+
+    real = [r for r in result.records if r["_time"] == "0" and r["count"] == "1"]
+    assert len(real) == 1
+    assert real[0]["host"] == ["a", "b"]
+
+
+def test_fill_keys_a_multivalue_on_its_values_in_order():
+    result = fill([_mv_record(0, ["a", "b"]), _mv_record(0, ["b", "a"])], ["host"], span=3600)
+    assert result.series_count == 2
+
+    # A one-item list is the same series as the plain string it stands for.
+    result = fill([_mv_record(0, ["a"]), _mv_record(3600, "a")], ["host"], span=3600)
+    assert result.series_count == 1
+    assert result.filled_count == 0
+
+
+def test_fill_orders_a_multivalue_series_by_its_joined_values():
+    records = [
+        _mv_record(0, "b"),
+        _mv_record(0, ["a", "b"]),
+        _mv_record(0, "a"),
+        _mv_record(3600, "a"),
+    ]
+    result = fill(records, ["host"], span=3600)
+
+    first_bucket = [r["host"] for r in result.records if r["_time"] == "0"]
+    assert first_bucket == ["a", ["a", "b"], "b"]
+
+
+def test_fill_multivalue_with_a_second_group_field():
+    records = [
+        {"_time": "0", "host": ["a", "b"], "sourcetype": "x", "count": "1"},
+        {"_time": "0", "host": ["a", "b"], "sourcetype": "y", "count": "1"},
+        {"_time": "7200", "host": ["a", "b"], "sourcetype": "x", "count": "1"},
+    ]
+    result = fill(records, ["host", "sourcetype"], span=3600)
+
+    assert result.series_count == 2
+    assert result.filled_count == 3
+    gap = [r for r in result.records if r["_time"] == "3600" and r["sourcetype"] == "y"]
+    assert len(gap) == 1 and gap[0]["host"] == ["a", "b"]
+
+
+def test_fill_does_not_copy_a_large_multivalue_into_every_filled_row():
+    # Two rows of a 1000-value multivalue, 5000 buckets apart. Copying the list
+    # and its joined sort string per filled row took about 90 MB here; one copy
+    # per series stays near 2 MB.
+    import tracemalloc
+
+    big = ["value%04d" % i for i in range(1000)]
+    records = [_mv_record(0, big), _mv_record(3600 * 5000, big)]
+    tracemalloc.start()
+    try:
+        result = fill(records, ["host"], span=3600)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.filled_count == 4999
+    assert all(r["host"] == big for r in result.records)
+    assert peak < 20 * 2 ** 20, "peak %d bytes" % peak
+
+
+def test_fill_passes_through_a_multivalue_time():
+    # Not a new failure path (a list is not a numeric time); it pins the
+    # warning route for a multivalue _time next to the group-by change.
+    records = [_mv_record(0, "a"), _mv_record(7200, "a"), _mv_record(["100", "200"], "a")]
+    result = fill(records, ["host"], span=3600)
+
+    assert result.skipped_count == 1
+    assert any(r["_time"] == ["100", "200"] for r in result.records)
+
+
 def test_fill_sets_span_on_synthesised_rows_when_the_input_carries_it():
     records = [
         {"_time": "100", "_span": "100", "host": "A", "count": "1"},

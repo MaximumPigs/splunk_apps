@@ -336,7 +336,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     ``records`` is any iterable of mappings, as delivered by a search command.
     ``group_fields`` names the fields whose combined values identify a series.
     Records without a numeric ``_time`` are passed through untouched rather than
-    dropped, so nothing is silently lost.
+    dropped, so nothing is silently lost. A multivalue group value (a list) is
+    one series made of its values in order, and filled rows carry the same list.
     """
     if span is not None and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
@@ -371,7 +372,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             passthrough.append(record)
             continue
 
-        key = tuple(record.get(field) for field in group_fields)
+        key = tuple(_series_value(record.get(field)) for field in group_fields)
         if key not in series_seen:
             series_seen.add(key)
             series_order.append(key)
@@ -424,30 +425,41 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     span_text = _format_number(span)
     output = []
 
+    # Built once per series, not per row: a multivalue of a thousand values
+    # filled across many buckets would otherwise copy its list and its joined
+    # sort string into every synthetic row (hundreds of MB from two input rows).
+    sort_keys = {key: _sortable(key) for key in series_order}
+
     for moment, key, record in originals:
         if marker_field:
             record = dict(record)
             record[marker_field] = "0"
-        output.append((moment, _sortable(key), record))
+        output.append((moment, sort_keys[key], record))
 
     filled_count = 0
     for key in series_order:
+        # A field that was absent on the real rows stays absent, rather than
+        # being invented as an empty string. A multivalue goes back as a list,
+        # the type the real rows carry; the rows of one series share it, which
+        # is safe because nothing downstream mutates a record's values.
+        group_values = [
+            (field, list(value) if isinstance(value, tuple) else value)
+            for field, value in zip(group_fields, key)
+            if value is not None
+        ]
+        sort_key = sort_keys[key]
         for bucket in grid:
             if (key, _quantise(bucket)) in occupied:
                 continue
             synthetic = {"_time": _format_time(bucket)}
-            for field, value in zip(group_fields, key):
-                # A field that was absent on the real rows stays absent, rather
-                # than being invented as an empty string.
-                if value is not None:
-                    synthetic[field] = value
+            synthetic.update(group_values)
             for field in value_fields:
                 synthetic[field] = fillvalue
             if span_field_present:
                 synthetic["_span"] = span_text
             if marker_field:
                 synthetic[marker_field] = "1"
-            output.append((bucket, _sortable(key), synthetic))
+            output.append((bucket, sort_key, synthetic))
             filled_count += 1
 
     # Matches the ordering of `stats by _time, ...`, which is what the input
@@ -499,9 +511,36 @@ def _quantise(moment):
     return round(moment, 6)
 
 
+def _series_value(value):
+    """Hashable form of one group-by value, for the series key.
+
+    splunklib hands a multivalue field over as a list, and the key goes into
+    sets. The values stay in their order, so ["a", "b"] and ["b", "a"] are two
+    series. splunklib only makes a list for two or more values, so a one-item
+    list is folded into its item and an empty one into None (absent), so one
+    series is never split in two.
+    """
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        if len(value) == 1:
+            return value[0]
+        return tuple(value)
+    return value
+
+
 def _sortable(key):
-    """Sort key for a series tuple, since None and str do not compare."""
-    return tuple("" if value is None else str(value) for value in key)
+    """Sort key for a series tuple, since None and str do not compare.
+
+    A multivalue sorts as its values joined by a newline, which is how Splunk
+    shows it as one string; str() of the tuple would put "('a', 'b')" first.
+    """
+    return tuple(
+        "" if value is None
+        else "\n".join(str(item) for item in value) if isinstance(value, tuple)
+        else str(value)
+        for value in key
+    )
 
 
 def _format_time(moment):

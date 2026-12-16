@@ -253,6 +253,78 @@ def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk
 
 
 # ---------------------------------------------------------------------------
+# Multivalue group-by field
+# ---------------------------------------------------------------------------
+
+def _mv_key(row):
+    """(epoch, host) with a multivalue host as a tuple; the JSON gives a list."""
+    host = row["host"]
+    if isinstance(host, list):
+        host = tuple(host)
+    return (int(float(row["epoch"])), host)
+
+
+def test_a_multivalue_group_by_field_is_filled_as_one_series(search):
+    """A host of ["a","b"] was a traceback (unhashable list); now it is one series."""
+    rows = search(
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), host=if(n==1, split(\"a,b\", \",\"), \"a\"), count=n "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    keyed = {}
+    for row in rows:
+        key = _mv_key(row)
+        assert key not in keyed, "duplicate row for %s" % (key,)
+        keyed[key] = row
+
+    ab = ("a", "b")
+    assert set(keyed) == {(T0 + h * 3600, host) for h in range(3) for host in ("a", ab)}
+    assert keyed[(T0, ab)]["count"] == "1"
+    assert keyed[(T0 + 7200, "a")]["count"] == "2"
+    for key in set(keyed) - {(T0, ab), (T0 + 7200, "a")}:
+        assert keyed[key]["count"] == "0", key
+    # Filled rows carry the same multivalue, not a joined string or a repr.
+    assert keyed[(T0 + 3600, ab)]["host"] == ["a", "b"]
+    assert keyed[(T0 + 7200, ab)]["host"] == ["a", "b"]
+
+
+def test_a_multivalue_group_by_field_keeps_its_order_as_part_of_the_series(search):
+    """["a","b"] and ["b","a"] are two series, as the README says."""
+    rows = search(
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + if(n==3, 3600, 0), "
+        "host=if(n==2, split(\"b,a\", \",\"), split(\"a,b\", \",\")), count=n "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    keyed = {_mv_key(row): row for row in rows}
+    assert len(rows) == 4
+    assert keyed[(T0, ("a", "b"))]["count"] == "1"
+    assert keyed[(T0, ("b", "a"))]["count"] == "2"
+    assert keyed[(T0 + 3600, ("a", "b"))]["count"] == "3"
+    assert keyed[(T0 + 3600, ("b", "a"))]["count"] == "0"
+
+
+def test_mvsort_before_the_command_makes_both_orders_one_series(search):
+    """The README's advice for order-insensitive grouping does what it says."""
+    rows = search(
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + if(n==3, 3600, 0), "
+        "host=if(n==2, split(\"b,a\", \",\"), split(\"a,b\", \",\")), count=n "
+        "| eval host=mvsort(host) "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count" % T0
+    )
+    assert len(rows) == 3, rows
+    assert all(row["host"] == ["a", "b"] for row in rows), rows
+    assert sorted(row["count"] for row in rows) == ["1", "2", "3"]
+
+
+# ---------------------------------------------------------------------------
 # Non-finite start and end
 # ---------------------------------------------------------------------------
 

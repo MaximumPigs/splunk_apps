@@ -301,6 +301,26 @@ def test_real_rows_keep_internal_fields_when_a_filled_row_comes_first(command):
     assert all(r["_raw"] == "" and r["_extra"] == "" for r in synthesised)
 
 
+def test_a_multivalue_group_value_reaches_the_wire_as_multivalue(command):
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.prepare()
+
+    command._finished = True
+    command._record_writer.write_records(command.transform(iter([
+        {"_time": "0", "host": ["a", "b"], "count": "1"},
+        {"_time": "7200", "host": "a", "count": "2"},
+    ])))
+    text = command._record_writer._buffer.getvalue()
+    rows = list(csv.DictReader(io.StringIO(text)))
+
+    assert len(rows) == 6
+    multi = [r for r in rows if r["host"] == "a\nb"]
+    assert len(multi) == 3
+    # Filled rows carry the multivalue marker too, not a repr or a joined string.
+    assert all(r["__mv_host"] == "$a$;$b$" for r in multi)
+
+
 def test_a_passthrough_row_keeps_a_field_no_timed_row_has(command):
     command.fieldnames = ["host"]
     command.span = "1h"

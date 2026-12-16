@@ -71,6 +71,13 @@ matches `timechart`'s behaviour of creating a column only for values it actually
 saw. A `host`/`sourcetype` pair that never occurs is not invented, so the output
 does not blow up into the full cross product of every field's distinct values.
 
+A group-by field that holds several values (for example after
+`stats values(host) as host by _time`) is one series made of all its values **in
+their order**. Rows with the same values in the same order are filled together,
+and the filled rows carry the same multivalue. `a` then `b` and `b` then `a` are
+two series; add `| eval host=mvsort(host)` before the command if you want them
+treated as one.
+
 ## Syntax
 
 ```
