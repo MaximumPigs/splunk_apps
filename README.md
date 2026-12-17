@@ -178,7 +178,7 @@ earlier build of the same version stays as it was.
    the owner makes, because the loop's push token cannot push workflow files)
 3. **package** — builds each selected `.spl`
 4. **appinspect** — runs the AppInspect CLI against the built package, with **no
-   tag filter**, so all 252 checks run
+   tag filter**, so every check runs
 5. **appinspect-api** — submits the package to Splunk's hosted AppInspect API,
    the authoritative service behind Cloud vetting. Skips with a notice when the
    credentials are absent, so forks and outside contributors are unaffected.
@@ -218,10 +218,18 @@ fails on the missing file rather than on the actual problem.
 
 ### Current status
 
-`fillcontinuous` passes the cloud checks with **0 failures and 0 errors**, and
-AppInspect returns no manual checks for it. Three warnings remain, none
-actionable: a generic Splunk 8.0 Python 2/3 migration notice, and two checks
-that only run on Linux or macOS.
+`easyadmin`, `fillcontinuous` and `restcollector` each pass the full check set
+with **0 failures and 0 errors**, and AppInspect returns no manual checks for
+any of them. Only warnings remain, none actionable:
+
+| App | Warnings |
+| --- | --- |
+| `easyadmin` | the Splunk 8.0 Python 2/3 migration notice, the missing `check_for_updates` (deliberate, see below), and a notice that Splunk gathers telemetry on apps that use SplunkJS |
+| `fillcontinuous` | the Python 2/3 migration notice and the missing `check_for_updates` |
+| `restcollector` | the same two, plus three notices that ask for no action: its modular input, `inputs.conf` not syncing to Victoria indexers, and the bundled Splunk SDK for Python version |
+
+Re-check them with the commands below when an app changes; a version number
+here would go stale with the next release.
 
 ### Manual checks and waivers
 
@@ -249,23 +257,26 @@ Apps here target Splunkbase, so the setting is deliberately absent and the
 resulting warning is expected. Do not "fix" that warning by setting it to
 `false`; that trades a warning for a rejected upload.
 
-`check_for_updates_disabled` is tagged `private_app`, not `cloud`, so CI never
-sees it either way.
+`check_for_updates_disabled` is tagged `private_app`, not `cloud`, so a run
+filtered to `cloud` never reports it. CI runs every check, so it shows the
+warning, but a warning never fails the job; only Splunkbase's uploader refuses
+`false`.
 
 ### Running AppInspect locally
 
 ```bash
 pip install splunk-appinspect
-python scripts/package_app.py fillcontinuous --outdir dist
-splunk-appinspect inspect dist/fillcontinuous-1.1.2.spl --mode test
+python scripts/package_app.py <app> --outdir dist
+splunk-appinspect inspect dist/<app>-<version>.spl --mode test
 ```
 
 Or the development loop's `inspect` stage, which does both steps and also fails on any
 manual check not recorded in `.appinspect.manualcheck.yaml`, as CI does.
 
 Note the absence of `--included-tags`. CI runs the complete set for the same
-reason: filtering to `cloud` covers 246 of 252 checks, and one of the six it
-skips is what let a Splunkbase-rejecting package through. Splunkbase's own
+reason: filtering to `cloud` leaves out six checks (AppInspect 4.4.1 tags 248
+of its 254 `cloud`), and one of the six is what let a Splunkbase-rejecting
+package through. Splunkbase's own
 uploader is stricter still in places, so even a clean full run is necessary
 rather than sufficient.
 
@@ -340,9 +351,10 @@ Two honest limits on how far that protects us:
 
 **The vendored SDK is verified.** `vendor_splunklib.py` checks the SHA-256 that
 PyPI publishes alongside the download, because that code is committed and then
-ships inside every app. `vendor_axe.py` does the same for axe-core with the
-npm registry's SHA-512; that file is developer tooling only and never ships in
-an app.
+ships inside every app. The development loop's `splk` tool does the same
+for axe-core, which its accessibility audit injects into pages, with the npm
+registry's SHA-512; that code lives in the loop's repository, not here, and
+nothing from axe-core ships in an app.
 
 ## AI assistance
 
