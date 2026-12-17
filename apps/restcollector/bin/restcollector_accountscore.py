@@ -1,0 +1,450 @@
+# coding=utf-8
+#
+# Copyright 2026 MaximumPigs - https://github.com/maximumpigs
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
+"""The REST endpoint behind accounts: list, read, create, change and delete.
+
+No splunklib import, so it is unit tested without Splunk. The calls to splunkd
+are in restcollector_accounts (the SDK adapter, the ``gateway`` here), the
+endpoint's script is restcollector_accounts_rest.
+
+Secrets are write-only: a response is built from the account's settings and
+from the *names* of its secrets only, so no value can reach it. A value in a
+request is registered with a per-request ``Redactor`` before anything is
+logged. Every setting is checked by ``auth_core.parse_account``, the same
+definition the input uses.
+
+Must remain valid on Python 3.9 as well as 3.13.
+"""
+
+import json
+import re
+
+import restcollector_auth_core as auth_core
+import restcollector_core as core
+import restcollector_statecore as statecore
+from restcollector_statecore import RequestError, error_payload
+
+MAX_REQUEST_BYTES = 256 * 1024
+MAX_SECRET_CHARS = 8192
+MAX_NAMED_SECRETS = 20
+MAX_LISTED_COLLECTORS = 10
+SECRET_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
+
+ACTIONS = ("create", "update", "delete")
+BASE_KEYS = ("action", "name", "authentication", "password", "secrets")
+FORBIDDEN = "Only admin and sc_admin can see and change accounts."
+NO_SESSION = "Sign in to Splunk to see or change accounts."
+
+
+# ------------------------------------------------------------------ input
+
+def _printable(text):
+    return statecore._printable(text)
+
+
+def _unstorable(text):
+    """A NUL or an unpaired surrogate: JSON can carry both, and neither can be
+    stored or encoded to UTF-8 later (the failure would come at write time)."""
+    return "\x00" in text or any("\ud800" <= c <= "\udfff" for c in text)
+
+
+def _walk_unstorable(value):
+    if isinstance(value, str):
+        return _unstorable(value)
+    if isinstance(value, dict):
+        return any(_unstorable(k) or _walk_unstorable(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_walk_unstorable(v) for v in value)
+    return False
+
+
+def parse_body(body):
+    """The POST body as a dict, or ``RequestError`` (400, or 413 over the cap)."""
+    if body is None or body == "":
+        raise RequestError(400, "Send a JSON object with an action.")
+    if isinstance(body, bytes):
+        size = len(body)
+    elif isinstance(body, str):
+        size = len(body.encode("utf-8", "replace"))
+    else:
+        size = 0
+    if size > MAX_REQUEST_BYTES:
+        raise RequestError(413, "The request is %d bytes; at most %d are accepted. Send shorter "
+                                "values." % (size, MAX_REQUEST_BYTES))
+    try:
+        data = json.loads(body) if isinstance(body, (str, bytes)) else body
+    except (ValueError, RecursionError):
+        raise RequestError(400, "The request body is not valid JSON.")
+    if not isinstance(data, dict):
+        raise RequestError(400, "The request body must be a JSON object.")
+    return data
+
+
+def _check_keys(data, action):
+    allowed = set(BASE_KEYS) | set(auth_core.ACCOUNT_SETTING_NAMES)
+    if action == "delete":
+        allowed = {"action", "name"}
+    for key in data:
+        if key not in allowed:
+            # The key is the caller's own text: print only what is safe to show.
+            raise RequestError(400, "%s is not a setting of an account." % (
+                _printable(key)[:64] if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "A key"))
+        if _unstorable(key):
+            raise RequestError(400, "A key holds a character that cannot be stored.")
+    for key, value in data.items():
+        if _walk_unstorable(value):
+            raise RequestError(400, "%s holds a character that cannot be stored (a NUL or an "
+                                    "unpaired surrogate); remove it." % key)
+
+
+def _text_setting(data, name):
+    value = data.get(name)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise RequestError(400, "%s must be text." % name)
+    return value.strip()
+
+
+def _secret_value(value, field):
+    if not isinstance(value, str):
+        raise RequestError(400, "%s must be text." % field)
+    if len(value) > MAX_SECRET_CHARS:
+        raise RequestError(400, "%s must be at most %d characters." % (field, MAX_SECRET_CHARS))
+    return value
+
+
+def _named_secrets(data):
+    """``{name: text | None}`` of the request's ``secrets`` (a value sets it,
+    "" keeps it, null deletes it)."""
+    named = data.get("secrets")
+    if named is None:
+        return {}
+    if not isinstance(named, dict):
+        raise RequestError(400, "secrets must be an object of secret names and values.")
+    if len(named) > MAX_NAMED_SECRETS:
+        raise RequestError(400, "secrets holds %d entries; at most %d are accepted."
+                           % (len(named), MAX_NAMED_SECRETS))
+    for field, value in named.items():
+        if not SECRET_NAME.match(field):
+            raise RequestError(400, "A secret name must be 1 to 128 letters, digits, . _ or -.")
+        if field in auth_core.TYPE_SECRET_NAMES:
+            raise RequestError(400, "secrets.%s is set with the %s field, not in secrets."
+                               % (field, field))
+        if value is not None:
+            _secret_value(value, "secrets." + field)
+    return named
+
+
+def _account_settings(data):
+    """``(auth, raw, password)`` for a create or an update: the settings, parsed
+    with the input's own definition."""
+    raw = {"authentication": _text_setting(data, "authentication")}
+    for field in auth_core.ACCOUNT_SETTING_NAMES:
+        raw[field] = _text_setting(data, field)
+    try:
+        auth = auth_core.parse_account(raw)
+    except core.SettingError as exc:
+        raise RequestError(400, str(exc))
+    password = data.get("password")
+    if password is not None:
+        _secret_value(password, "password")
+    return auth, raw, password or ""
+
+
+def _stored_settings(auth, raw, clear):
+    """The conf keys to write: the chosen type's settings. ``clear`` adds an
+    empty value for every other key, so a change of type leaves nothing of the
+    old type behind."""
+    used = auth_core.ACCOUNT_SETTINGS[auth.type]
+    values = {"authentication": auth.type}
+    for field in auth_core.ACCOUNT_SETTING_NAMES:
+        if field in used:
+            if raw.get(field) or clear:
+                values[field] = raw.get(field, "")
+        elif clear:
+            values[field] = ""
+    return values
+
+
+# ----------------------------------------------------------------- output
+
+def to_public(name, settings, secret_names):
+    """The account as a response shows it. Built from settings and secret
+    *names* only: no value is passed in, so none can come out."""
+    kind = (settings.get("authentication") or "none").strip().lower()
+    if kind not in auth_core.ACCOUNT_SETTINGS:
+        kind = "none"
+    view = {"name": name, "authentication": kind}
+    for field in auth_core.ACCOUNT_SETTINGS[kind]:
+        view[field] = settings.get(field) or ""
+    for field in auth_core.TYPE_SECRETS[kind]:
+        view[field + "_set"] = field in secret_names
+    view["secret_names"] = sorted(secret_names)
+    return view
+
+
+def _used_text(name, collectors):
+    shown = ", ".join(collectors[:MAX_LISTED_COLLECTORS])
+    more = len(collectors) - MAX_LISTED_COLLECTORS
+    return ("The account %s is used by %d collector%s: %s%s. Change %s account or delete %s "
+            "first." % (name, len(collectors), "" if len(collectors) == 1 else "s", shown,
+                        " and %d more" % more if more > 0 else "",
+                        "its" if len(collectors) == 1 else "their",
+                        "it" if len(collectors) == 1 else "them"))
+
+
+# --------------------------------------------------------------- the calls
+
+def _path_name(name):
+    """The account's name, or a 400 that says what a name may be (the text never
+    holds the name itself)."""
+    try:
+        return core.check_account_name(name, "name")
+    except core.SettingError as exc:
+        raise RequestError(400, str(exc))
+
+
+def _held(gateway, name):
+    return set(gateway.secret_names(name))
+
+
+def _get_one(name, gateway):
+    name = _path_name(name)
+    settings = gateway.read(name)
+    if settings is None:
+        raise RequestError(404, "No account named %s. Create it first, or check the name." % name)
+    return 200, {"account": to_public(name, settings, _held(gateway, name))}
+
+
+def _get_all(gateway):
+    accounts = gateway.all()
+    secrets = gateway.all_secret_names()
+    listed = [to_public(name, settings, secrets.get(name, set()))
+              for name, settings in sorted(accounts.items())]
+    if not listed:
+        # splunkd answers a role the accounts conf is hidden from with an empty
+        # list, so an empty answer is checked against who asked.
+        raise _Empty()
+    return 200, {"accounts": listed}
+
+
+class _Empty(Exception):
+    pass
+
+
+def _check_password(auth, password, held):
+    """Refuse a password the type does not use, and a missing one it needs."""
+    needed = "password" in auth_core.required_secrets(auth)
+    if password and not needed:
+        raise RequestError(400, "password: a %s account does not use a password%s."
+                           % (auth.type, " in its sign-in (login_body and auth_request_headers "
+                                         "do not use ${password})" if auth.type == "login" else ""))
+    if needed and not password and "password" not in held:
+        raise RequestError(400, "password is required for %s%s: set it with the password field."
+                           % (auth.type, " (its login_body or auth_request_headers uses "
+                                         "${password})" if auth.type == "login" else ""))
+
+
+def _create(data, gateway, audit, redactor):
+    name = _path_name(data.get("name"))
+    if any(existing.lower() == name.lower() for existing in gateway.all()):
+        raise RequestError(409, "An account named %s already exists (names are compared ignoring "
+                                "case). Choose another name or change that account." % name)
+    auth, raw, password = _account_settings(data)
+    named = {field: value for field, value in _named_secrets(data).items() if value}
+    _check_password(auth, password, set())
+    _register(redactor, password, named)
+
+    gateway.create(name, _stored_settings(auth, raw, clear=False))
+    written = []
+    try:
+        for field, value in ([("password", password)] if password else []) + sorted(named.items()):
+            gateway.write_secret(name, field, value)
+            written.append(field)
+    except auth_core.AccountStoreError as error:
+        _roll_back(gateway, name, written)
+        audit("could not create account %s: the store answered HTTP %d" % (name, error.status))
+        raise RequestError(503, "The account %s was not created: its secrets could not be "
+                                "saved%s. Nothing was kept; try again." % (
+                                    name, " (HTTP %d)" % error.status if error.status else ""))
+    audit("created account %s (%s%s)" % (name, auth.type, _secrets_text(written)))
+    return 201, {"account": to_public(name, gateway.read(name) or {}, set(written))}
+
+
+def _roll_back(gateway, name, written):
+    """Undo a create whose secrets failed. Each step is tried on its own: one
+    that fails too is left for the next create of the name to overwrite."""
+    for field in written:
+        try:
+            gateway.delete_secret(name, field)
+        except auth_core.AccountStoreError:
+            pass
+    try:
+        gateway.delete(name)
+    except auth_core.AccountStoreError:
+        pass
+
+
+def _secrets_text(fields):
+    return "; secrets set: %s" % ", ".join(sorted(fields)) if fields else ""
+
+
+def _register(redactor, password, named):
+    redactor.add(password)
+    for value in named.values():
+        redactor.add(value)
+
+
+def _update(name, data, gateway, audit, redactor):
+    name = _path_name(name)
+    if data.get("name") not in (None, name):
+        raise RequestError(400, "An account cannot be renamed. Create the new name and delete "
+                                "this one.")
+    if gateway.read(name) is None:
+        raise RequestError(404, "No account named %s. Create it first, or check the name." % name)
+    auth, raw, password = _account_settings(data)
+    named = _named_secrets(data)
+    held = _held(gateway, name)
+    _check_password(auth, password, held)
+    _register(redactor, password, {k: v for k, v in named.items() if v})
+
+    keep_named = held - set(auth_core.TYPE_SECRET_NAMES)
+    after = (keep_named - {f for f, v in named.items() if v is None}) | {f for f, v in named.items() if v}
+    if len(after) > MAX_NAMED_SECRETS:
+        raise RequestError(400, "An account holds at most %d named secrets; delete some first "
+                                "(a null value in secrets deletes one)." % MAX_NAMED_SECRETS)
+
+    gateway.update(name, _stored_settings(auth, raw, clear=True))
+    changed = []
+    try:
+        wanted = set(auth_core.required_secrets(auth))
+        for field in sorted(held & set(auth_core.TYPE_SECRET_NAMES) - wanted):
+            gateway.delete_secret(name, field)
+            changed.append("deleted " + field)
+        if password:
+            gateway.write_secret(name, "password", password)
+            changed.append("password set")
+        for field, value in sorted(named.items()):
+            if value is None:
+                if field in held:
+                    gateway.delete_secret(name, field)
+                    changed.append("deleted " + field)
+            elif value:
+                gateway.write_secret(name, field, value)
+                changed.append("%s set" % field)
+    except auth_core.AccountStoreError as error:
+        audit("changed the settings of account %s but its secrets failed: the store answered "
+              "HTTP %d" % (name, error.status))
+        raise RequestError(503, "The settings of %s were saved but its secrets could not all be "
+                                "changed%s. Open the account and save it again."
+                           % (name, " (HTTP %d)" % error.status if error.status else ""))
+    audit("changed account %s (%s%s)" % (name, auth.type, "; " + ", ".join(changed) if changed else ""))
+    return 200, {"account": to_public(name, gateway.read(name) or {}, _held(gateway, name))}
+
+
+def _delete(name, gateway, audit):
+    name = _path_name(name)
+    if gateway.read(name) is None:
+        raise RequestError(404, "No account named %s. Create it first, or check the name." % name)
+    users = gateway.collectors_using(name)
+    if users:
+        audit("was refused deleting account %s: %d collector%s use it"
+              % (name, len(users), "" if len(users) == 1 else "s"))
+        error = RequestError(409, _used_text(name, users))
+        error.collectors = users
+        raise error
+    for field in sorted(_held(gateway, name)):
+        gateway.delete_secret(name, field)
+    gateway.delete(name)
+    audit("deleted account %s" % name)
+    return 200, {"deleted": name}
+
+
+def _privileged(gateway):
+    """True, False, or None when the caller could not be looked up."""
+    try:
+        context = gateway.caller()
+    except auth_core.AccountStoreError:
+        return None
+    return statecore.holds_state_access(context) if isinstance(context, dict) else None
+
+
+def handle_request(method, name, body, gateway, user="unknown", log=None):
+    """``(status, payload)`` for one request, never raising for a request the
+    caller got wrong. ``name`` is the account's name from the path (``None`` for
+    the collection). ``gateway`` is ``restcollector_accounts.Accounts``;
+    ``log(text)`` receives the audit line, never a value.
+
+    splunkd does not answer a role the accounts are hidden from with 403: the
+    conf and the secrets are hidden from it, so a read fails or comes back
+    empty and a stanza looks missing. So when the store fails or nothing is
+    found, the caller is looked up and one without admin or sc_admin is told
+    that, whatever the store said.
+    """
+    redactor = auth_core.Redactor()
+
+    def audit(text):
+        if log is not None:
+            log(redactor.redact("accounts endpoint: %s %s" % (_printable(str(user)), text)))
+
+    def forbidden(why):
+        audit("was refused: %s and the caller holds neither admin nor sc_admin" % why)
+        return 403, error_payload(FORBIDDEN)
+
+    try:
+        if method == "GET":
+            return _get_one(name, gateway) if name else _get_all(gateway)
+        if method != "POST":
+            return 405, error_payload("Use GET to read accounts and POST to create, change or "
+                                      "delete one.")
+        data = parse_body(body)
+        action = data.get("action")
+        if action not in ACTIONS:
+            raise RequestError(400, "action must be create, update or delete.")
+        if (action == "create") != (name is None):
+            raise RequestError(400, "Post create to /accounts, and update or delete to "
+                                    "/accounts/<name>.")
+        _check_keys(data, action)
+        if action == "create":
+            return _create(data, gateway, audit, redactor)
+        if action == "update":
+            return _update(name, data, gateway, audit, redactor)
+        if set(data) - {"action", "name"} or data.get("name") not in (None, name):
+            raise RequestError(400, "A delete takes only the action.")
+        return _delete(name, gateway, audit)
+    except _Empty:
+        if _privileged(gateway) is False:
+            return forbidden("nothing was found")
+        return 200, {"accounts": []}
+    except RequestError as error:
+        if error.status == 404 and _privileged(gateway) is False:
+            return forbidden("nothing was found")
+        payload = error_payload(error.message)
+        if getattr(error, "collectors", None):
+            payload["collectors"] = error.collectors
+        return error.status, payload
+    except auth_core.AccountStoreError as error:
+        privileged = True if error.status == 403 else _privileged(gateway)
+        if error.status == 403 or privileged is False:
+            return forbidden("the store answered HTTP %d" % error.status)
+        if error.status == 409:
+            return 409, error_payload("That account already exists. Choose another name or "
+                                      "change the existing account.")
+        audit("failed: the store answered HTTP %d" % error.status)
+        return 503, error_payload("The accounts could not be read or saved%s; check that Splunk "
+                                  "is running and try again."
+                                  % (" (HTTP %d)" % error.status if error.status else ""))

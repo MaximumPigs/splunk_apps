@@ -1,0 +1,468 @@
+"""Unit tests of the accounts endpoint's logic (pure: a fake gateway, no Splunk)."""
+import json
+
+import pytest
+
+import restcollector_accountscore as ac
+import restcollector_auth_core as auth
+
+PASSWORD = "p4ss-w0rd/9z"
+APIKEY = "key-77aa-zz"
+
+
+class Gateway:
+    """A store that keeps accounts and secrets in memory and records what it was asked."""
+
+    def __init__(self, admin=True):
+        self.accounts = {}
+        self.secrets = {}  # (account, name) -> value
+        self.collectors = {}  # account -> [collector names]
+        self.admin = admin
+        self.calls = []
+        self.fail_on = {}  # method -> AccountStoreError status
+
+    def _maybe_fail(self, method):
+        self.calls.append(method)
+        if method in self.fail_on:
+            raise auth.AccountStoreError(self.fail_on[method])
+
+    def read(self, name):
+        self._maybe_fail("read")
+        return dict(self.accounts[name]) if name in self.accounts else None
+
+    def all(self):
+        self._maybe_fail("all")
+        return {n: dict(s) for n, s in self.accounts.items()}
+
+    def create(self, name, settings):
+        self._maybe_fail("create")
+        assert name not in self.accounts
+        self.accounts[name] = dict(settings)
+
+    def update(self, name, settings):
+        self._maybe_fail("update")
+        self.accounts[name].update(settings)
+
+    def delete(self, name):
+        self._maybe_fail("delete")
+        self.accounts.pop(name, None)
+
+    def all_secret_names(self):
+        self._maybe_fail("all_secret_names")
+        found = {}
+        for account, name in self.secrets:
+            found.setdefault(account, set()).add(name)
+        return found
+
+    def secret_names(self, account):
+        self._maybe_fail("secret_names")
+        return {n for a, n in self.secrets if a == account}
+
+    def write_secret(self, account, field, value):
+        self._maybe_fail("write_secret")
+        self.secrets[(account, field)] = value
+
+    def delete_secret(self, account, field):
+        self._maybe_fail("delete_secret")
+        self.secrets.pop((account, field), None)
+
+    def collectors_using(self, account):
+        self._maybe_fail("collectors_using")
+        return sorted(self.collectors.get(account, []))
+
+    def caller(self):
+        self._maybe_fail("caller")
+        return {"roles": ["admin"] if self.admin else ["user"], "capabilities": []}
+
+
+def call(gateway, method, name=None, body=None, log=None):
+    raw = json.dumps(body) if body is not None and not isinstance(body, (str, bytes)) else body
+    return ac.handle_request(method, name, raw, gateway, user="alice", log=log)
+
+
+def create(gateway, **body):
+    return call(gateway, "POST", None, dict({"action": "create"}, **body))
+
+
+def message(payload):
+    return payload["messages"][0]["text"]
+
+
+BASIC = {"name": "orders_api", "authentication": "basic", "username": "reporting", "password": PASSWORD}
+LOGIN = {"name": "portal", "authentication": "login", "username": "bob", "password": PASSWORD,
+         "login_url": "https://auth.example.test/login", "token_attribute": "data.token"}
+
+
+# ------------------------------------------------------------ create and read
+
+def test_create_basic_stores_settings_in_conf_and_the_password_as_a_secret():
+    g = Gateway()
+    status, payload = create(g, **BASIC)
+    assert status == 201
+    assert payload == {"account": {"name": "orders_api", "authentication": "basic",
+                                   "username": "reporting", "password_set": True,
+                                   "secret_names": ["password"]}}
+    assert g.accounts["orders_api"] == {"authentication": "basic", "username": "reporting"}
+    assert g.secrets == {("orders_api", "password"): PASSWORD}
+    assert PASSWORD not in json.dumps(g.accounts)
+
+
+def test_create_login_reports_every_login_setting_and_stores_only_the_ones_given():
+    g = Gateway()
+    status, payload = create(g, **LOGIN)
+    assert status == 201
+    account = payload["account"]
+    assert account["login_url"] == "https://auth.example.test/login"
+    assert account["token_attribute"] == "data.token" and account["auth_header"] == ""
+    assert set(g.accounts["portal"]) == {"authentication", "username", "login_url", "token_attribute"}
+
+
+def test_create_none_with_named_secrets_is_an_api_key_account():
+    g = Gateway()
+    status, payload = create(g, name="keys", secrets={"apikey": APIKEY, "other": "", "gone": None})
+    assert status == 201
+    assert payload["account"] == {"name": "keys", "authentication": "none", "secret_names": ["apikey"]}
+    assert g.secrets == {("keys", "apikey"): APIKEY}
+
+
+def test_get_one_and_the_list_are_sorted_and_empty_is_an_empty_list():
+    g = Gateway()
+    assert call(g, "GET") == (200, {"accounts": []})
+    create(g, **BASIC)
+    create(g, **LOGIN)
+    status, payload = call(g, "GET")
+    assert status == 200 and [a["name"] for a in payload["accounts"]] == ["orders_api", "portal"]
+    status, payload = call(g, "GET", "orders_api")
+    assert status == 200 and payload["account"]["password_set"] is True
+
+
+def test_an_unknown_account_is_a_404_that_says_what_to_do():
+    status, payload = call(Gateway(), "GET", "nope")
+    assert status == 404
+    assert message(payload) == "No account named nope. Create it first, or check the name."
+
+
+# --------------------------------------------------------------------- update
+
+def test_update_replaces_the_settings_and_a_blank_password_keeps_the_stored_one():
+    g = Gateway()
+    create(g, **BASIC)
+    status, payload = call(g, "POST", "orders_api", {"action": "update", "authentication": "basic",
+                                                     "username": "other", "password": ""})
+    assert status == 200
+    assert payload["account"]["username"] == "other" and payload["account"]["password_set"] is True
+    assert g.secrets[("orders_api", "password")] == PASSWORD
+
+
+def test_update_with_a_password_replaces_it():
+    g = Gateway()
+    create(g, **BASIC)
+    call(g, "POST", "orders_api", {"action": "update", "authentication": "basic",
+                                   "username": "reporting", "password": "new-pass-1"})
+    assert g.secrets[("orders_api", "password")] == "new-pass-1"
+
+
+def test_changing_the_type_to_none_deletes_the_password_and_clears_the_old_settings():
+    g = Gateway()
+    create(g, **BASIC)
+    status, payload = call(g, "POST", "orders_api", {"action": "update", "authentication": "none"})
+    assert status == 200
+    assert payload["account"] == {"name": "orders_api", "authentication": "none", "secret_names": []}
+    assert g.secrets == {}
+    assert g.accounts["orders_api"]["username"] == ""
+
+
+def test_named_secrets_are_set_kept_and_deleted_and_the_password_is_not_one_of_them():
+    g = Gateway()
+    create(g, name="k", secrets={"a": "aaaa-1", "b": "bbbb-2"})
+    status, payload = call(g, "POST", "k", {"action": "update", "authentication": "none",
+                                            "secrets": {"a": "", "b": None, "c": "cccc-3"}})
+    assert status == 200 and payload["account"]["secret_names"] == ["a", "c"]
+    assert g.secrets == {("k", "a"): "aaaa-1", ("k", "c"): "cccc-3"}
+    status, payload = call(g, "POST", "k", {"action": "update", "authentication": "none",
+                                            "secrets": {"password": "x-1234"}})
+    assert status == 400 and "password" in message(payload) and "password field" in message(payload)
+
+
+def test_changing_the_type_keeps_the_named_secrets():
+    g = Gateway()
+    create(g, **dict(BASIC, secrets={"apikey": APIKEY}))
+    call(g, "POST", "orders_api", {"action": "update", "authentication": "none"})
+    assert g.secrets == {("orders_api", "apikey"): APIKEY}
+
+
+def test_a_password_the_type_does_not_use_is_refused_and_so_is_a_missing_one():
+    g = Gateway()
+    status, payload = create(g, name="n", authentication="none", password="x-12345")
+    assert status == 400 and message(payload).startswith("password: a none account does not use a password")
+    status, payload = create(g, name="b", authentication="basic", username="u")
+    assert status == 400 and message(payload).startswith("password is required for basic")
+    assert g.accounts == {} and g.secrets == {}
+    # a login whose sign-in never uses ${password}
+    status, payload = create(g, **dict(LOGIN, login_body='{"k":"${secret:apikey}"}'))
+    assert status == 400 and "does not use a password" in message(payload)
+    # ... and one that does needs it
+    status, payload = create(g, **dict(LOGIN, password=""))
+    assert status == 400 and message(payload).startswith("password is required for login")
+
+
+def test_an_update_of_a_stored_account_needs_no_password_when_one_is_stored():
+    g = Gateway()
+    create(g, **BASIC)
+    g.secrets.clear()  # deleted by hand
+    status, payload = call(g, "POST", "orders_api", {"action": "update", "authentication": "basic",
+                                                     "username": "reporting"})
+    assert status == 400 and message(payload).startswith("password is required for basic")
+
+
+def test_an_update_cannot_rename_and_an_unknown_account_is_a_404():
+    g = Gateway()
+    create(g, **BASIC)
+    status, payload = call(g, "POST", "orders_api", {"action": "update", "name": "renamed",
+                                                     "authentication": "basic", "username": "u"})
+    assert status == 400 and "cannot be renamed" in message(payload)
+    assert call(g, "POST", "ghost", {"action": "update", "authentication": "none"})[0] == 404
+
+
+# --------------------------------------------------------------------- delete
+
+def test_delete_is_refused_while_a_collector_uses_the_account_and_names_them():
+    g = Gateway()
+    create(g, **BASIC)
+    g.collectors["orders_api"] = ["b_disabled", "a"]
+    status, payload = call(g, "POST", "orders_api", {"action": "delete"})
+    assert status == 409
+    assert message(payload) == ("The account orders_api is used by 2 collectors: a, b_disabled. "
+                                "Change their account or delete them first.")
+    assert payload["collectors"] == ["a", "b_disabled"]
+    assert "orders_api" in g.accounts and g.secrets
+    g.collectors["orders_api"] = ["solo"]
+    assert message(call(g, "POST", "orders_api", {"action": "delete"})[1]) == (
+        "The account orders_api is used by 1 collector: solo. Change its account or delete it first.")
+
+
+def test_a_long_list_of_collectors_is_cut_in_the_message_but_not_in_the_payload():
+    g = Gateway()
+    create(g, **BASIC)
+    g.collectors["orders_api"] = ["c%02d" % n for n in range(15)]
+    status, payload = call(g, "POST", "orders_api", {"action": "delete"})
+    assert "c09 and 5 more." in message(payload) and len(payload["collectors"]) == 15
+
+
+def test_delete_removes_every_secret_and_then_the_stanza():
+    g = Gateway()
+    create(g, **dict(BASIC, secrets={"apikey": APIKEY}))
+    create(g, **dict(LOGIN))
+    status, payload = call(g, "POST", "orders_api", {"action": "delete"})
+    assert (status, payload) == (200, {"deleted": "orders_api"})
+    assert "orders_api" not in g.accounts and set(g.secrets) == {("portal", "password")}
+    assert g.calls.index("delete_secret") < len(g.calls) - 1 and g.calls[-1] == "delete"
+    assert call(g, "POST", "orders_api", {"action": "delete"})[0] == 404
+
+
+# ---------------------------------------------------------------- refusals
+
+@pytest.mark.parametrize("name", ["", "a" * 65, "_a", "a b", "a/b", "..", "a.b", "default", "DEFAULT",
+                                  "a\ud800", "a\x00", 5, None])
+def test_a_bad_name_is_refused_without_echoing_it(name):
+    status, payload = create(Gateway(), **{"name": name, "authentication": "none"})
+    assert status == 400 and message(payload).startswith("name")
+    assert "\ud800" not in message(payload) and "a b" not in message(payload)
+
+
+def test_a_name_equal_to_an_existing_one_ignoring_case_is_a_409():
+    g = Gateway()
+    create(g, **BASIC)
+    status, payload = create(g, **dict(BASIC, name="ORDERS_API"))
+    assert status == 409 and "already exists" in message(payload)
+    assert list(g.accounts) == ["orders_api"]
+
+
+@pytest.mark.parametrize("body,words", [
+    ({"unknown": "x"}, "unknown is not a setting"),
+    ({"authentication": "sideways"}, "authentication: must be one of none, basic, login"),
+    ({"authentication": "login", "username": "u", "login_url": "http://x.example.test/"},
+     "login_url: must start with https://"),
+    ({"authentication": "basic", "username": ["u"]}, "username must be text"),
+    ({"authentication": "basic", "username": "u", "password": 5}, "password must be text"),
+    ({"authentication": "basic", "username": "u", "password": "x" * 8193}, "at most 8192"),
+    ({"authentication": "none", "secrets": ["a"]}, "secrets must be an object"),
+    ({"authentication": "none", "secrets": {"bad name": "x-1234"}}, "A secret name must be"),
+    ({"authentication": "none", "secrets": {"a": 5}}, "secrets.a must be text"),
+    ({"authentication": "none", "secrets": {"a": "x" * 8193}}, "secrets.a must be at most 8192"),
+    ({"authentication": "none", "secrets": {"n%d" % n: "v-12345" for n in range(21)}}, "at most 20"),
+    ({"authentication": "basic", "username": "caf\ud800", "password": "x-12345"}, "username holds a character"),
+    ({"authentication": "none", "secrets": {"a": "p\x00q"}}, "secrets holds a character"),
+    ({"authentication": "none", "secrets": {"a\ud800": "pq-1234"}}, "secrets holds a character"),
+])
+def test_a_bad_request_is_a_400_naming_the_field_and_never_a_value(body, words):
+    g = Gateway()
+    status, payload = create(g, **dict({"name": "n1"}, **body))
+    assert status == 400 and words in message(payload), message(payload)
+    assert g.accounts == {} and g.secrets == {}
+    text = json.dumps(payload)
+    for value in ("x" * 20, "u", "caf", "p\\u0000q"):
+        assert value not in text or value == "u"
+
+
+def test_twenty_named_secrets_are_accepted_and_a_twenty_first_added_later_is_not():
+    g = Gateway()
+    status, _ = create(g, name="many", secrets={"n%d" % n: "value-%d" % n for n in range(20)})
+    assert status == 201
+    status, payload = call(g, "POST", "many", {"action": "update", "authentication": "none",
+                                               "secrets": {"extra": "value-x"}})
+    assert status == 400 and "at most 20 named secrets" in message(payload)
+    assert ("many", "extra") not in g.secrets
+
+
+def test_a_secret_of_8192_characters_is_accepted():
+    g = Gateway()
+    status, _ = create(g, name="big", secrets={"k": "x" * 8192})
+    assert status == 201 and len(g.secrets[("big", "k")]) == 8192
+
+
+def test_the_body_cap_malformed_json_and_the_action_are_checked():
+    g = Gateway()
+    big = json.dumps({"action": "create", "name": "x", "secrets": {"a": "y" * (ac.MAX_REQUEST_BYTES)}})
+    assert call(g, "POST", None, big)[0] == 413
+    assert call(g, "POST", None, "{not json")[0] == 400
+    assert call(g, "POST", None, "[1]")[0] == 400
+    assert call(g, "POST", None, "")[0] == 400
+    assert call(g, "POST", None, {"action": "rename"})[0] == 400
+    assert call(g, "POST", None, {"name": "x"})[0] == 400
+    status, payload = call(g, "POST", None, {"action": "update", "authentication": "none"})
+    assert status == 400 and "Post create to /accounts" in message(payload)
+    status, payload = call(g, "POST", "x1", {"action": "create", "name": "x1"})
+    assert status == 400
+    assert call(g, "POST", "x1", {"action": "delete", "authentication": "none"})[0] == 400
+    assert call(g, "PUT", None, {})[0] == 405
+    assert g.calls == [] or set(g.calls) <= {"caller", "read"}
+
+
+def test_a_path_name_that_is_not_a_name_is_a_400():
+    for name in ("a b", "..", "a.b", "x" * 65, "default"):
+        assert call(Gateway(), "GET", name)[0] == 400
+        assert call(Gateway(), "POST", name, {"action": "delete"})[0] == 400
+
+
+# --------------------------------------------------------------- secrets stay secret
+
+def test_no_response_and_no_log_line_holds_a_secret_value_given_in_any_request():
+    g = Gateway()
+    lines = []
+    seen = []
+    calls = [
+        ("POST", None, dict(BASIC, action="create", secrets={"apikey": APIKEY})),
+        ("GET", None, None), ("GET", "orders_api", None),
+        ("POST", "orders_api", {"action": "update", "authentication": "basic", "username": "u2",
+                                "password": "rotated-pass-77", "secrets": {"apikey": "rotated-key-88"}}),
+        ("POST", "orders_api", {"action": "update", "authentication": "basic", "username": "bad\x00"}),
+        ("POST", "orders_api", {"action": "delete"}),
+        ("POST", None, dict(LOGIN, action="create", login_url="http://x.example.test/")),
+    ]
+    values = [PASSWORD, APIKEY, "rotated-pass-77", "rotated-key-88"]
+    for method, name, body in calls:
+        status, payload = call(g, method, name, body, log=lines.append)
+        seen.append(json.dumps(payload))
+    for text in seen + lines:
+        for value in values:
+            assert value not in text, text
+    assert lines and all(line.startswith("accounts endpoint: alice ") for line in lines)
+
+
+def test_the_audit_line_names_the_account_and_what_was_set_not_its_value():
+    g = Gateway()
+    lines = []
+    create_status = call(g, "POST", None, dict(BASIC, action="create"), log=lines.append)[0]
+    assert create_status == 201
+    assert lines == ["accounts endpoint: alice created account orders_api (basic; secrets set: password)"]
+
+
+def test_a_redactor_masks_a_value_that_reached_the_audit_text():
+    redactor = auth.Redactor()
+    redactor.add(PASSWORD)
+    assert PASSWORD not in redactor.redact("x %s y" % PASSWORD)
+
+
+def test_the_public_view_is_built_from_names_only():
+    view = ac.to_public("a", {"authentication": "basic", "username": "u", "password": "LEAK-1234"},
+                        {"password"})
+    assert "LEAK-1234" not in json.dumps(view) and view["password_set"] is True
+    assert ac.to_public("a", {"authentication": "weird"}, set())["authentication"] == "none"
+
+
+# ------------------------------------------------------------------ failures
+
+def test_a_secret_that_cannot_be_saved_rolls_the_new_account_back_and_says_so():
+    g = Gateway()
+    original = g.write_secret
+
+    def failing(account, field, value):
+        if field == "second":
+            raise auth.AccountStoreError(503)
+        original(account, field, value)
+    g.write_secret = failing
+    status, payload = create(g, **dict(BASIC, secrets={"second": "value-2222"}))
+    assert status == 503
+    assert message(payload).startswith("The account orders_api was not created") and "HTTP 503" in message(payload)
+    assert g.accounts == {} and g.secrets == {}
+
+
+def test_a_failed_update_of_the_secrets_says_the_settings_were_saved():
+    g = Gateway()
+    create(g, **BASIC)
+    g.fail_on["write_secret"] = 500
+    status, payload = call(g, "POST", "orders_api", {"action": "update", "authentication": "basic",
+                                                     "username": "u2", "password": "new-pass-1"})
+    assert status == 503 and "settings of orders_api were saved" in message(payload)
+    assert "new-pass-1" not in message(payload)
+
+
+def test_a_store_failure_is_a_503_with_the_status_and_none_of_the_stores_text():
+    g = Gateway()
+    g.fail_on["all"] = 500
+    status, payload = call(g, "GET")
+    assert status == 503 and "(HTTP 500)" in message(payload)
+    g = Gateway()
+    g.fail_on["read"] = 0
+    assert message(call(g, "GET", "x")[1]).startswith("The accounts could not be read or saved;")
+
+
+def test_a_create_that_loses_a_race_for_the_name_is_a_409():
+    g = Gateway()
+    g.fail_on["create"] = 409
+    status, payload = create(g, **BASIC)
+    assert status == 409 and "already exists" in message(payload)
+
+
+# --------------------------------------------------------------- who may call
+
+@pytest.mark.parametrize("method,name,body", [
+    ("GET", None, None), ("GET", "orders_api", None),
+    ("POST", None, dict(BASIC, action="create")),
+    ("POST", "orders_api", {"action": "update", "authentication": "none"}),
+    ("POST", "orders_api", {"action": "delete"}),
+])
+def test_a_user_without_admin_or_sc_admin_is_told_so_on_every_call(method, name, body):
+    g = Gateway(admin=False)
+    # splunkd hides the accounts from the role: reads find nothing, writes fail.
+    g.fail_on["create"] = 404
+    g.fail_on["update"] = 403
+    g.fail_on["delete"] = 403
+    status, payload = call(g, method, name, body)
+    assert status == 403 and message(payload) == "Only admin and sc_admin can see and change accounts."
+
+
+def test_sc_admin_and_admin_all_objects_may_use_it():
+    g = Gateway(admin=False)
+    g.caller = lambda: {"roles": ["sc_admin"], "capabilities": []}
+    assert call(g, "GET") == (200, {"accounts": []})
+    g.caller = lambda: {"roles": ["custom"], "capabilities": ["admin_all_objects"]}
+    assert call(g, "GET") == (200, {"accounts": []})
+
+
+def test_a_caller_that_cannot_be_looked_up_gets_the_plain_answer():
+    g = Gateway()
+    g.fail_on["caller"] = 500
+    assert call(g, "GET", "ghost")[0] == 404
+    assert call(g, "GET") == (200, {"accounts": []})

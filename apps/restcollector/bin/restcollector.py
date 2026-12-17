@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from splunklib.modularinput import Argument, Event, Scheme, Script  # noqa: E402
 
+import restcollector_accounts as accounts  # noqa: E402
 import restcollector_auth_core as auth_core  # noqa: E402
 import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
@@ -109,6 +110,27 @@ def save_state(path, latest):
 
 # -------------------------------------------------------------- one run
 
+def resolve_account(account, read_account):
+    """The account's authentication settings, or ``NO_AUTH`` for a collector
+    with none. Raises ``AuthError`` (fixed text, naming the account and never a
+    secret) when it does not exist, cannot be read or holds a setting that is
+    no longer valid (the stanza was edited by hand)."""
+    if not account:
+        return auth_core.NO_AUTH
+    if read_account is None:
+        raise auth_core.AccountStoreError(0, account)
+    try:
+        raw = read_account(account)
+    except auth_core.AccountStoreError as exc:
+        raise auth_core.AccountStoreError(exc.status, account) from None
+    if raw is None:
+        raise auth_core.AccountMissing(account)
+    try:
+        return auth_core.parse_account(raw)
+    except core.SettingError as exc:
+        raise auth_core.AuthError("the account %s is not valid: %s" % (account, exc)) from None
+
+
 def _first_pairs(prepared, settings):
     """The name/value pairs the first request sent, to seed the repeat guard."""
     pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(prepared.url).query,
@@ -119,7 +141,7 @@ def _first_pairs(prepared, settings):
     return pairs
 
 
-# (name, title, description, required) of every collect, pagination and authentication setting.
+# (name, title, description, required) of every collect, pagination and account setting.
 SCHEME_ARGUMENTS = (
         ("collect_url", "URL (collect_url)", "The https:// URL to call. ${...} templates (for example "
          "${earliest|iso8601}) are replaced on each run; see the README. Required; plain http is "
@@ -138,35 +160,12 @@ SCHEME_ARGUMENTS = (
         ("collect_headers", "Headers (collect_headers)", 'A JSON array of {"name": "...", "value": "..."} '
          "objects sent as request headers; ${...} templates in a value are replaced on each "
          "run, and a value that comes out empty is not sent. Authorization is accepted only "
-         "with a ${secret:<name>} in its value; Proxy-Authorization and Cookie are "
-         "refused.", False),
-        ("authentication", "Authentication (authentication)", "none (default), basic (username "
-         "and the password stored as <collector>.password) or login (sign in once per run at "
-         "login_url, then send the token). Secrets live in storage/passwords; see the "
-         "README.", False),
-        ("username", "User name (username)", "Used by basic and login. For basic it must not "
-         "contain a colon. Store the password in storage/passwords with realm restcollector "
-         "and the name <collector>.password; see the README.", False),
-        ("login_url", "Sign-in URL (login_url)", "Used by login. The https:// URL the sign-in "
-         "request is POSTed to; it takes no ${...} placeholders. Required for login.", False),
-        ("login_body", "Sign-in body (login_body)", "Used by login. The body of the sign-in "
-         "request; ${username} and ${password} are replaced. Default: "
-         "username=${username|urlencode}&password=${password|urlencode}. A body starting "
-         "with { or [ is sent as JSON (put |json on each value inside a string, for "
-         "example ${password|json}), any other as a form.", False),
-        ("token_from_header", "Token header (token_from_header)", "Used by login. The response "
-         "header that holds the token. Set this or token_attribute; with neither, the whole "
-         "response body is the token.", False),
-        ("token_attribute", "Token attribute (token_attribute)", "Used by login. The dotted path "
-         "(for example data.token) of the token in a JSON sign-in response. Set this or "
-         "token_from_header.", False),
-        ("auth_header", "Token header name (auth_header)", "Used by login. The request header "
-         "that carries the token. Default: Authorization.", False),
-        ("authorize_expression", "Token value (authorize_expression)", "Used by login. The header "
-         "value; ${token} is replaced by the token. Default: Bearer ${token}.", False),
-        ("auth_request_headers", "Sign-in headers (auth_request_headers)", "Used by login. A JSON "
-         'array of {"name": "...", "value": "..."} objects sent with the sign-in request '
-         "only; ${username}, ${password} and ${secret:<name>} are replaced.", False),
+         "with a ${secret:<name>} (a secret of the collector's account) in its value; "
+         "Proxy-Authorization and Cookie are refused.", False),
+        ("account", "Account (account)", "The name of an account that holds the credentials "
+         "(its authentication type and secrets), defined once and chosen here by name; see the "
+         "README's Accounts. Blank: no authentication. ${token} and ${secret:<name>} in the "
+         "settings below read this account.", False),
         ("request_timeout", "Timeout in seconds (request_timeout)", "Seconds to wait for the server, 1 to "
          "300. Default 30.", False),
         ("data_field", "Records field (data_field)", "The key, as a dotted path (for example data.items), "
@@ -694,11 +693,14 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
 
 
 def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush=None,
-            read_secret=None, clock=time.monotonic, wall=time.time, stop=None, open_store=None):
+            read_secret=None, clock=time.monotonic, wall=time.time, stop=None, open_store=None,
+            read_account=None):
     """One run of one collector. Returns True when it succeeded.
 
-    ``read_secret(name)`` returns a stored secret or None; it is called only
-    when the run needs one.
+    The collector's ``account`` is resolved first, before any request:
+    ``read_account(name)`` returns the account's settings or None, and
+    ``read_secret(name)`` a secret of that account or None (called only when the
+    run needs one).
 
     Never raises: the SDK would write ``str(exception)`` (and a traceback) to
     splunkd.log, and an exception's text can hold the URL.
@@ -728,9 +730,12 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     tracking = None
     redactor.clear()
     try:
-        settings = core.parse_settings(params, item_fields=discovercore.discover_type(params) != "none")
+        account = core.parse_account_setting(params)
+        auth = resolve_account(account, read_account)
+        settings = core.parse_settings(params, item_fields=discovercore.discover_type(params) != "none",
+                                       authentication=auth.type, has_account=bool(account))
         pagination = paging.parse_pagination(params)
-        auth = auth_core.parse_auth(params, settings)
+        auth_core.check_against_collector(auth, settings)
         discover = discovercore.parse_discover(params, settings, auth)
         timeout = settings.timeout
         policy = retry.parse_retry(params)
@@ -766,7 +771,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         # Before the first request of any kind, so a store that cannot be read
         # costs nothing but this run (a collector with discover reads per item).
         unit = tracking.begin() if tracking and discover.type == "none" else None
-        session = auth_core.AuthSession(auth, stanza, read_secret or unreadable, send, redactor)
+        session = auth_core.AuthSession(auth, account, read_secret or unreadable, send, redactor)
         session.start()
         path = os.path.join(checkpoint_dir, core.checkpoint_name(stanza))
         now = int(time.time()) if now is None else int(now)
@@ -826,6 +831,31 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         redactor.clear()
 
 
+def validation_account(account, metadata):
+    """``(auth, known)`` for saving a collector: the account's settings, read
+    with the session the validation was given. A name that does not exist is
+    refused. When the session cannot read the accounts at all, the checks that
+    need the account's type are dropped (``known`` False: every placeholder is
+    allowed) and the run makes them; saying so in the log."""
+    if not account:
+        return auth_core.NO_AUTH, True
+    try:
+        reader = accounts.make_account_reader(metadata.get("server_uri"), metadata.get("session_key"))
+        raw = reader(account)
+    except auth_core.AccountStoreError as exc:
+        log.warning("validation could not read the account %s%s; its type was not checked, "
+                    "and each run checks it", account, " (HTTP %d)" % exc.status if exc.status else "")
+        return auth_core.NO_AUTH._replace(type="login"), False
+    if raw is None:
+        raise core.SettingError("account", "no account named %s exists; create it first (see the "
+                                           "README's Accounts)" % account)
+    try:
+        return auth_core.parse_account(raw), True
+    except core.SettingError as exc:
+        raise core.SettingError("account", "the account %s is not valid: %s; change it first"
+                                % (account, exc))
+
+
 class RestCollector(Script):
     def get_scheme(self):
         scheme = Scheme("REST API collector")
@@ -844,11 +874,15 @@ class RestCollector(Script):
         setup_logging()
         try:
             parameters = definition.parameters
+            account = core.parse_account_setting(parameters)
+            auth, known = validation_account(account, definition.metadata)
             settings = core.parse_settings(
-                parameters, item_fields=discovercore.discover_type(parameters) != "none")
+                parameters, item_fields=discovercore.discover_type(parameters) != "none",
+                authentication=auth.type, has_account=bool(account))
             paging.parse_pagination(parameters)
-            auth = auth_core.parse_auth(parameters, settings)
-            discovercore.parse_discover(parameters, settings, auth)
+            if known:
+                auth_core.check_against_collector(auth, settings)
+            discovercore.parse_discover(parameters, settings, auth if known else None)
             retry.parse_retry(parameters)
             statecore.parse_state(parameters)
         except core.SettingError as exc:
@@ -862,15 +896,27 @@ class RestCollector(Script):
         setup_logging()
         checkpoint_dir = inputs.metadata.get("checkpoint_dir") or os.path.join(
             os.environ.get("SPLUNK_HOME", ""), "var", "lib", "splunk", "modinputs", "restcollector")
-        reader = []
+        readers = {}
+        account_reader = []
 
-        def read_secret(name):
-            # Built on first use, so a collector that needs no secret never
-            # calls splunkd.
-            if not reader:
-                reader.append(secrets.make_reader(inputs.metadata.get("server_uri"),
-                                                  inputs.metadata.get("session_key")))
-            return reader[0](name)
+        def read_account(name):
+            # Built on first use, so a collector with no account never calls
+            # splunkd; one reader (and so one connection) for every collector.
+            if not account_reader:
+                account_reader.append(accounts.make_account_reader(
+                    inputs.metadata.get("server_uri"), inputs.metadata.get("session_key")))
+            return account_reader[0](name)
+
+        def secret_reader(account):
+            # The secrets of one account: each reader is bound to its realm,
+            # so a collector reads no other account's secret.
+            def read_secret(name):
+                if account not in readers:
+                    readers[account] = secrets.make_reader(
+                        inputs.metadata.get("server_uri"), inputs.metadata.get("session_key"),
+                        account)
+                return readers[account](name)
+            return read_secret
 
         store = []
 
@@ -897,7 +943,9 @@ class RestCollector(Script):
             for stanza, params in inputs.inputs.items():
                 if STOP.requested:
                     break
-                collect(stanza, params, checkpoint_dir, ew, read_secret=read_secret, open_store=open_store)
+                account = (params.get("account") or "").strip() if isinstance(params.get("account"), str) else ""
+                collect(stanza, params, checkpoint_dir, ew, read_secret=secret_reader(account),
+                        read_account=read_account, open_store=open_store)
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)

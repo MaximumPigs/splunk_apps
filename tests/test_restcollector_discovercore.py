@@ -247,10 +247,10 @@ def test_build_request_names_the_discover_setting_when_a_render_fails():
 
 def test_discover_headers_may_not_clash_with_the_authentication_header():
     import restcollector_auth_core as auth_core
-    raw = dict(HTTP, collect_url="https://api.example.test/x", authentication="basic", username="u",
+    raw = dict(HTTP, collect_url="https://api.example.test/x",
                discover_headers='[{"name":"Authorization","value":"Basic ${secret:k}"}]')
-    settings = core.parse_settings(raw)
-    auth = auth_core.parse_auth(raw, settings)
+    auth = auth_core.parse_account({"authentication": "basic", "username": "u"})
+    settings = core.parse_settings(raw, authentication="basic", has_account=True)
     with pytest.raises(SettingError) as info:
         discover.parse_discover(raw, settings, auth)
     assert str(info.value).startswith("discover_headers:")

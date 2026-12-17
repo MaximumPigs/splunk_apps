@@ -15,7 +15,11 @@
 # the License.
 
 """Pure logic of authentication for the restcollector input: ``none``,
-``basic`` and ``login``.
+``basic`` and ``login``, as the settings of an account.
+
+An account is defined once (restcollector_accounts.conf and the secrets in
+storage/passwords) and each collector names one. ``parse_account`` is the one
+definition of a valid account: the REST endpoint and the input both use it.
 
 No splunklib import and no I/O of its own: reading a secret and sending a
 request are injected, so every path is unit tested offline. Python 3.9 as
@@ -45,8 +49,10 @@ import restcollector_template_core as template
 
 # ---------------------------------------------------------------- limits
 
-REALM = "restcollector"
 APP = "restcollector"
+# One realm per account keeps the secrets of two accounts apart, and deleting an
+# account's secrets is one filter on the realm.
+REALM_PREFIX = "restcollector_account_"
 DEFAULT_AUTH_HEADER = "Authorization"
 DEFAULT_AUTHORIZE = "Bearer ${token}"
 DEFAULT_LOGIN_BODY = "username=${username|urlencode}&password=${password|urlencode}"
@@ -60,10 +66,18 @@ MASK = "********"
 # Set by the request itself, as in core.REFUSED_HEADERS.
 HOP_BY_HOP = ("host", "content-length", "transfer-encoding", "connection")
 
-AUTH_SETTING_NAMES = (
-    "authentication", "username", "login_url", "login_body", "token_from_header",
-    "token_attribute", "auth_header", "authorize_expression", "auth_request_headers",
-)
+# The settings an account of each type reads; the others are cleared when stored.
+# The types still to be built add theirs here.
+ACCOUNT_SETTINGS = {
+    "none": (),
+    "basic": ("username",),
+    "login": ("username", "login_url", "login_body", "token_from_header", "token_attribute",
+              "auth_header", "authorize_expression", "auth_request_headers"),
+}
+ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
+# The secret each type keeps under its own name (reported as ``<name>_set``).
+TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",)}
+TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
 
 LOGIN_ROOTS = ("username", "password", "secret")
 AUTHORIZE_ROOTS = ("token", "secret")
@@ -86,19 +100,35 @@ class AuthRejected(AuthError):
 
 
 class SecretMissing(AuthError):
-    def __init__(self, name):
-        # The name is from a setting and holds only [A-Za-z0-9_.-]: it says which
-        # secret to store and is not itself secret.
-        AuthError.__init__(self, "the secret %s is not stored: add it to storage/passwords with "
-                                 "realm %s and that name (see the README)" % (name, REALM))
+    def __init__(self, account, name):
+        # Both names are checked text ([A-Za-z0-9_-] and a secret name): they say
+        # what to set and are not themselves secret.
+        what = "no password stored" if name == "password" else "no secret %s" % name
+        AuthError.__init__(self, "the account %s has %s; set it on the account (see the "
+                                 "README's Accounts)" % (account, what))
+        self.account = account
         self.name = name
 
 
 class SecretStoreError(AuthError):
-    def __init__(self, status):
+    def __init__(self, status, account=""):
         AuthError.__init__(
-            self, "the secrets could not be read from storage/passwords%s"
-            % (" (HTTP %d)" % status if status else ""))
+            self, "the secrets %scould not be read from storage/passwords%s"
+            % ("of the account %s " % account if account else "", " (HTTP %d)" % status if status else ""))
+        self.status = status
+
+
+class AccountMissing(AuthError):
+    def __init__(self, account):
+        AuthError.__init__(self, "the account %s does not exist; create it or change the "
+                                 "collector's account" % account)
+        self.account = account
+
+
+class AccountStoreError(AuthError):
+    def __init__(self, status, account=""):
+        AuthError.__init__(self, "the account %scould not be read%s"
+                           % (account + " " if account else "", " (HTTP %d)" % status if status else ""))
         self.status = status
 
 
@@ -173,9 +203,12 @@ AuthSettings = namedtuple("AuthSettings", [
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
-def own_secret_name(stanza, field):
-    """``<collector>.<field>``: the name a collector's own secret is stored under."""
-    return "%s.%s" % (stanza.split("://", 1)[-1], field)
+check_account_name = core.check_account_name
+
+
+def account_realm(account):
+    """The storage/passwords realm of an account's secrets."""
+    return REALM_PREFIX + account
 
 
 def entity_name(realm, name):
@@ -191,13 +224,26 @@ def basic_header(username, password):
     return "Basic " + token
 
 
+def _storable(value, name):
+    """Refuse text that cannot be stored or sent: a NUL, or an unpaired
+    surrogate (JSON accepts ``"\\ud800"``) that fails later at encode time."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise core.SettingError(name, "holds a character that cannot be stored (an unpaired "
+                                      "surrogate); remove it") from None
+    if "\x00" in value:
+        raise core.SettingError(name, "must not contain a NUL character")
+    return value
+
+
 def _text(raw, name):
     value = raw.get(name)
     if value is None:
         return ""
     if not isinstance(value, str):
         raise core.SettingError(name, "must be text")
-    return value.strip()
+    return _storable(value, name).strip()
 
 
 def _header_name(raw, name, default=""):
@@ -213,14 +259,32 @@ def _refuse_header_clash(settings, auth_header):
                                                    "remove it from the headers" % auth_header)
 
 
-def parse_auth(raw, settings):
-    """Validate the authentication settings of one collector.
+def account_type(raw):
+    """The ``authentication`` type of an account's raw settings."""
+    kind = _text(raw, "authentication").lower() or "none"
+    if kind not in core.AUTH_TYPES:
+        raise core.SettingError("authentication", "must be one of %s" % ", ".join(core.AUTH_TYPES))
+    return kind
 
-    ``settings`` is the result of ``core.parse_settings`` (it holds the type).
-    Settings of a type that is not chosen are ignored. Raises
+
+def check_against_collector(auth, settings):
+    """What an account and a collector must agree on: the header the account
+    sets for the collector's requests must not also be one of its headers,
+    because a second one would be replaced without a word.
+
+    ``settings`` is the collector's ``core.parse_settings`` result."""
+    if auth.type != "none":
+        _refuse_header_clash(settings, auth.auth_header)
+
+
+def parse_account(raw):
+    """Validate the authentication settings of one account.
+
+    ``raw`` holds ``authentication`` (blank: none) and that type's settings;
+    settings of a type that is not chosen are ignored. Raises
     ``core.SettingError`` naming the setting, never its value.
     """
-    kind = settings.authentication
+    kind = account_type(raw)
     if kind == "none":
         return NO_AUTH
     username = _text(raw, "username")
@@ -234,9 +298,6 @@ def parse_auth(raw, settings):
         if ":" in username:
             raise core.SettingError("username", "must not contain a colon when authentication "
                                                 "is basic (it separates the user name from the password)")
-        # Basic sends its own Authorization header; a second one from the
-        # headers would be silently replaced, so say so when it is saved.
-        _refuse_header_clash(settings, DEFAULT_AUTH_HEADER)
         return NO_AUTH._replace(type="basic", username=username, uses_password=True)
 
     # login
@@ -253,8 +314,7 @@ def parse_auth(raw, settings):
         raise core.SettingError("login_body", "must be text")
     if len(body_text) > core.MAX_BODY_LENGTH:
         raise core.SettingError("login_body", "must be at most %d characters" % core.MAX_BODY_LENGTH)
-    if "\x00" in body_text:
-        raise core.SettingError("login_body", "must not contain a NUL character")
+    _storable(body_text, "login_body")
     body_template = core.compile_template(body_text, "login_body", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE)
 
     headers = core.parse_pairs(_text(raw, "auth_request_headers"), "auth_request_headers",
@@ -290,11 +350,18 @@ def parse_auth(raw, settings):
     if "token" not in authorize_template.roots:
         raise core.SettingError("authorize_expression", "must contain ${token}, where the token "
                                                         "goes")
-    _refuse_header_clash(settings, auth_header)
     result = AuthSettings("login", username, login_url, body_template, headers, from_header,
                           attribute, auth_header, authorize_template, uses_password)
     check_with_samples(result)
     return result
+
+
+def required_secrets(auth):
+    """The type secrets an account must hold for its settings to work: the
+    password of a basic account, and of a login one that uses ``${password}``."""
+    if auth.type == "basic" or (auth.type == "login" and auth.uses_password):
+        return ("password",)
+    return ()
 
 
 def check_with_samples(auth):
@@ -388,15 +455,17 @@ def extract_token(auth, response):
 class AuthSession(object):
     """Authentication state for one run of one collector.
 
-    ``read_secret(name)`` returns the stored value or None and may raise
-    ``SecretStoreError``. ``send(prepared, setting, cap)`` returns a response
-    or raises what ``restcollector_http.fetch`` raises. Both are injected.
+    ``account`` is the account's name ('' for a collector with none).
+    ``read_secret(name)`` returns the account's stored secret or None and may
+    raise ``SecretStoreError``. ``send(prepared, setting, cap)`` returns a
+    response or raises what ``restcollector_http.fetch`` raises. Both are
+    injected.
     """
 
-    def __init__(self, auth, stanza, read_secret, send, redactor):
+    def __init__(self, auth, account, read_secret, send, redactor):
         self.auth = auth
         self.type = auth.type
-        self.stanza = stanza
+        self.account = account
         self._read = read_secret
         self._send = send
         self._redactor = redactor
@@ -408,20 +477,18 @@ class AuthSession(object):
     def resolver(self, name):
         """For ``${secret:<name>}``: read once per run, then cached."""
         if name not in self._secrets:
-            value = self._read(name)
+            try:
+                value = self._read(name)
+            except SecretStoreError as exc:
+                raise SecretStoreError(exc.status, self.account) from None
             if not isinstance(value, str):
-                raise SecretMissing(name)
+                raise SecretMissing(self.account, name)
             self._redactor.add(value)
             self._secrets[name] = value
         return self._secrets[name]
 
     def _own_password(self):
-        name = own_secret_name(self.stanza, "password")
-        try:
-            return self.resolver(name)
-        except SecretMissing:
-            raise AuthError("the password is not stored: add it to storage/passwords with realm "
-                            "%s and name %s (see the README)" % (REALM, name))
+        return self.resolver("password")
 
     # sign-in ---------------------------------------------------------
     def start(self):
@@ -441,15 +508,15 @@ class AuthSession(object):
                 if exc.status in (401, 403) and self.auth.uses_password:
                     raise AuthError(
                         "the sign-in request was refused (HTTP %d); check the user name and the "
-                        "password stored as %s%s" % (exc.status, own_secret_name(self.stanza, "password"),
-                                                 core.retry_suffix(exc)))
+                        "password of the account %s%s" % (exc.status, self.account,
+                                                          core.retry_suffix(exc)))
                 if exc.status in (401, 403):
                     # The password is not part of this sign-in, so naming it
                     # would send the admin to the wrong place.
                     raise AuthError(
                         "the sign-in request was refused (HTTP %d); check login_body, "
-                        "auth_request_headers and the secrets they use%s"
-                        % (exc.status, core.retry_suffix(exc)))
+                        "auth_request_headers and the secrets they use in the account %s%s"
+                        % (exc.status, self.account, core.retry_suffix(exc)))
                 raise AuthError("the sign-in request failed: the server answered HTTP %d%s"
                                 % (exc.status, core.retry_suffix(exc)))
             except core.ResponseTooLarge:
@@ -472,7 +539,7 @@ class AuthSession(object):
     def reauthenticate(self):
         """Sign in again. A basic credential is read again, so a password
         changed since the run began is picked up."""
-        self._secrets.pop(own_secret_name(self.stanza, "password"), None)
+        self._secrets.pop("password", None)
         self.start()
 
     # use -------------------------------------------------------------

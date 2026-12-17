@@ -9,8 +9,8 @@ collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
 (in another app's `local/`; this app ships no stanza and nothing runs until you
 create one).
 
-This release has basic authentication and a sign-in step (see
-"Authentication"), a discover step that collects once per item of a list the app
+This release has accounts (see "Accounts": credentials defined once and chosen by name in
+each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
 state"), and no OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
 
@@ -32,15 +32,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
-| `authentication` | `none` | `none`, `basic` or `login`; see "Authentication". |
-| `username` | | For `basic` and `login` (required there). For `basic` it cannot hold a colon. The password is not a setting: it is stored as `<collector>.password` (see "Authentication"). |
-| `login_url` | | For `login` (required): the `https://` URL the sign-in request is POSTed to. It takes no `${...}` placeholders. |
-| `login_body` | `username=${username\|urlencode}&password=${password\|urlencode}` | For `login`: the sign-in request body, up to 65,536 characters. `${username}`, `${password}` and `${secret:<name>}` are replaced. A body that starts with `{` or `[` is sent as JSON, any other as `application/x-www-form-urlencoded`. |
-| `token_from_header` | | For `login`: the sign-in response header that holds the token. Set this or `token_attribute`, not both. With neither, the whole response body (trimmed) is the token. |
-| `token_attribute` | | For `login`: the dotted path of the token in a JSON sign-in response (`data.token`). |
-| `auth_header` | `Authorization` | For `login`: the request header that carries the token. |
-| `authorize_expression` | `Bearer ${token}` | For `login`: the value of that header; it must contain `${token}`. |
-| `auth_request_headers` | | For `login`: a JSON array of `{"name": "...", "value": "..."}` objects sent with the sign-in request only. `${username}`, `${password}` and `${secret:<name>}` are replaced in values. |
+| `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
 | `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
@@ -140,9 +132,10 @@ is not rendered.
 
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
-`${secret:<name>}` works everywhere a placeholder does in the collect settings,
-and `${token}` when `authentication` is `login` (see "Authentication"); with
-another type it is refused. `${id}` and the fields of an item work when a
+`${secret:<name>}` works everywhere a placeholder does in the collect settings
+when the collector has an `account` (it reads a secret of that account), and `${token}` when that
+account's `authentication` is `login` (see "Accounts"); without an account, or with another type, it is
+refused. `${id}` and the fields of an item work when a
 `discover_type` is set (see "Discover") and are refused without one, with a message
 that names `discover_type`. `${state.<key>}` is the saved state (see "Saved state") and
 works in the collect settings when `state_tracking` is `true`; without it, it is refused with a
@@ -588,32 +581,122 @@ discover_items = [{"region": "eu"}, {"region": "us"}]
 collect_url = https://api.example.com/v1/${region}/orders
 ```
 
-## Authentication
+## Accounts
 
-Every secret is kept in Splunk's `storage/passwords` under this app, with the
-realm `restcollector`; `inputs.conf` holds only the names. A collector's own
-password is the entry named `<collector>.password` (for `[restcollector://orders]`:
-`orders.password`). A secret you use through `${secret:<name>}` is the entry with
-that name in the same realm.
+An account holds the credentials of one API: an authentication type (`none`, `basic` or
+`login`), that type's settings, and its secrets. It is defined once, and each collector names
+it with `account = <name>`, so the same credentials are not typed again for every collector
+that calls the API, and rotating a password is done in one place. A collector with no
+`account` is not authenticated.
 
-**Storing a secret.** There is no setup page yet, so create it with a POST to the
-REST endpoint `/servicesNS/nobody/restcollector/storage/passwords` on the
-management port, as an `admin` or `sc_admin`, with the form fields `name` (for
-example `orders.password`), `realm` (`restcollector`) and `password` (the value).
-The live tests store their secrets this way. Send the value from a file or a
-prompt, never typed on a command line.
+**Where it is kept.** The settings are one stanza of `restcollector_accounts.conf` (see
+`README/restcollector_accounts.conf.spec`); the secrets are in `storage/passwords` under this
+app, with the realm `restcollector_account_<name>` and the secret's name as the user name:
+`password` for the password of `basic` and `login`, and any other name for a secret you use
+through `${secret:<name>}` (an API key, for example). A secret is never in a conf file. The
+conf and the secrets can be read and changed only by `admin` and `sc_admin`
+(`metadata/default.meta`). A collector reads only its own account's realm, so `${secret:<name>}`
+can no longer reach the credentials of another account.
 
-The secret may be stored before or after the input; a run that finds none fails
-(see "Failures") and the next run tries again.
+**Names.** 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit; `default` is not
+allowed, and a name that differs from an existing one only in case is refused. A name is always
+matched exactly, case included: `account = Orders_API` does not find `orders_api`, and neither
+does `/accounts/Orders_API`. There is no rename: create the new name, point the collectors at
+it and delete the old one.
 
-**`basic`.** Set `authentication = basic` and `username`. Every request carries
-`Authorization: Basic ...`, built from the user name and the stored password, so an
-`Authorization` entry in `collect_headers` is refused with this type (as with
-`login`, for its `auth_header`).
+**The endpoint.** There is no page for accounts yet, so use the app's REST endpoint on the
+management port, as an `admin` or `sc_admin` (through Splunk Web it is
+`/splunkd/__raw/services/restcollector/accounts`, with the usual CSRF token for a POST). Calls are
+JSON, and a call is made with the signed-in user's own permissions:
+
+| Call | Does |
+| --- | --- |
+| `GET /services/restcollector/accounts` | `{"accounts": [...]}`, sorted by name; `{"accounts": []}` when there are none. |
+| `GET /services/restcollector/accounts/<name>` | `{"account": {...}}`; 404 `No account named <name>. Create it first, or check the name.` |
+| `POST /services/restcollector/accounts` with `{"action": "create", "name": "orders_api", ...}` | Creates the account: 201 with `{"account": {...}}`. |
+| `POST /services/restcollector/accounts/<name>` with `{"action": "update", ...}` | Replaces the account's settings: 200 with `{"account": {...}}`. |
+| `POST /services/restcollector/accounts/<name>` with `{"action": "delete"}` | 200 `{"deleted": "<name>"}`, or 409 when a collector uses it. |
+
+An account in an answer is its name, its `authentication`, the settings of that type, `password_set`
+(`true` or `false`, for a type that has a password) and `secret_names`, the names of the secrets it
+holds:
+
+```
+POST /services/restcollector/accounts
+{"action": "create", "name": "orders_api", "authentication": "basic",
+ "username": "reporting", "password": "<the password>"}
+
+201 {"account": {"name": "orders_api", "authentication": "basic", "username": "reporting",
+                 "password_set": true, "secret_names": ["password"]}}
+```
+
+Send the body from a file or a prompt, never typed on a command line.
+
+**Secrets are write-only.** No call ever returns a secret; an answer says only whether one is set.
+`password` sets the type's password; on an update a blank (or absent) `password` keeps the stored
+one. Other secrets go in `secrets`, an object of names and values, where a value sets the secret,
+`""` keeps it and `null` deletes it:
+
+```
+{"action": "update", "authentication": "none", "secrets": {"apikey": "<the key>", "old_key": null}}
+```
+
+A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
+most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password` is set with
+the `password` field, not in `secrets`.
+
+**An update replaces the account's settings** (a form sends them all): only the chosen type's
+settings are kept and those of any other type are cleared. Changing `authentication` deletes the
+password when the new type does not use it (`none`, or a `login` whose sign-in never uses
+`${password}`); named secrets are kept. `basic`, and `login` when its sign-in uses `${password}`,
+cannot be created, or updated, with no password given or stored (`password is required for basic`).
+Every setting is checked with the same rules the input applies at the start of each run, and a
+refusal names the setting and never its value, for example `login_url: must start with https://`.
+An account change that makes a collector invalid (for example `login` changed to `basic` while a
+collector uses `${token}`) is accepted, and that collector fails its next run naming the setting.
+
+**Deleting.** An account that any collector names, a disabled one included, is not deleted: the
+answer is 409 with the collectors' names (`The account orders_api is used by 2 collectors: a, b.
+Change their account or delete them first.`, and a `collectors` list in the answer). Otherwise its
+secrets and then its stanza are deleted.
+
+**Who may.** A user without `admin` or `sc_admin` is told so on every call (403 `Only admin and
+sc_admin can see and change accounts.`); the endpoint never uses a wider session than the caller's
+own. Every change is logged in `restcollector.log` as one line naming the user and the account,
+never a value (`accounts endpoint: alice created account orders_api (basic; secrets set: password)`).
+
+**In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
+account does not exist is refused (`account: no account named orders_api exists; create it first`),
+and so is using `${token}` with an account that does not sign in (`login`), `${secret:<name>}` with no
+account, or an `Authorization` header with a `basic` or `login` account. If the session that saves
+the collector cannot read the accounts, those checks that need the account are left to the run. The
+account is read at the start of every run, before any request, so a change to it, a replaced
+password included, reaches every collector that uses it on its next run, with no restart.
 
 ```
 [restcollector://orders]
 collect_url = https://api.example.com/v1/orders
+account = orders_api
+```
+
+## Authentication
+
+The type, its settings and its secrets belong to an account (see "Accounts"), and a collector
+chooses an account with `account`. The settings below are those of an account, in
+`restcollector_accounts.conf` or in the endpoint's request body.
+
+**Storing a secret** is done on the account: `password` for the account's password and `secrets`
+for others (see "Accounts"). There is no setup page yet. The secret may be set before or after a
+collector names the account; a run that finds none fails (see "Failures") and the next run tries
+again.
+
+**`basic`.** An account with `authentication = basic` and `username`, and the secret `password`.
+Every request of a collector that uses it carries `Authorization: Basic ...`, built from the user
+name and the stored password, so an `Authorization` entry in that collector's `collect_headers` is
+refused (as with `login`, for its `auth_header`).
+
+```
+[orders_api]
 authentication = basic
 username = reporting
 ```
@@ -625,8 +708,7 @@ token comes from the header `token_from_header`, from the JSON path
 `token_attribute`, or, with neither set, from the whole response body.
 
 ```
-[restcollector://orders]
-collect_url = https://api.example.com/v1/orders
+[portal]
 authentication = login
 username = reporting
 login_url = https://api.example.com/v1/login
@@ -641,9 +723,11 @@ JSON body needs `|json` on each value inside a string
 password holding a `"` or a `\` makes the body invalid JSON.
 `auth_request_headers` are sent with the sign-in request only.
 
-**API keys.** A header whose value is a secret: store the key as `orders.apikey`
-and set `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:orders.apikey}"}]`
-(any header name works the same way). A secret is read once per run.
+**API keys.** An account of type `none` that holds the key as a named secret, say `apikey`, and a
+collector that uses it with `account = <name>` and
+`collect_headers = [{"name":"Authorization","value":"Bearer ${secret:apikey}"}]` (any header name
+works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
+collector with no account cannot use it. A secret is read once per run.
 
 **When a request is answered 401.** The input signs in again (`login`) or reads the
 password again (`basic`, so a changed password is picked up) and retries that one
@@ -654,26 +738,30 @@ itself is never signed in again on a 401 or 403 (that ends the run); like every 
 is retried for the status codes in `retry_codes` (see "Retries").
 
 **Failures** are logged as one ERROR line naming the collector, with fixed text and
-never a value: the password is not stored (the line names the realm and entry to
-create), the secret store could not be read (with the HTTP status), the sign-in was
-refused, the token was not found where `token_attribute` or `token_from_header`
+never a value: the account does not exist (`the account orders_api does not exist; create it or
+change the collector's account`), the account could not be read (with the HTTP status), the account
+has no password or no secret that the run uses (`the account orders_api has no password stored; set
+it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
+refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
 or the sign-in response is over 1 MiB.
 
-**What a role needs.** Storing a secret is limited to `admin` and `sc_admin` by
-this app's `[passwords]` permissions, which also stop other roles from reading its
-secrets. The input reads its secrets with its own session, so collecting needs no
+**What a role needs.** Accounts and their secrets are limited to `admin` and `sc_admin` by this
+app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop other roles from
+reading them. The input reads its account and secrets with its own session, so collecting needs no
 extra role.
 
 Out of scope for now: OAuth and request signing (HMAC) are not built yet.
 
 ## Security
 
-* **Secrets** live only in `storage/passwords`. Secrets and tokens of four or more
+* **Secrets** live only in `storage/passwords`, in one realm per account, and the accounts
+  endpoint never returns one (an answer holds `password_set` and the names of the secrets). Secrets and tokens of four or more
   characters are replaced by `********` in every `restcollector.log` line and in
   every event's text before it is written, including their URL-encoded, JSON-escaped
   and Basic-credential forms; a secret of one to three characters is not masked.
-* **Reading a secret** is one request for that entry's exact name to splunkd's
+* **Reading an account** is one request for that stanza's exact name, and **reading a secret** one
+  request for that entry's exact name in the account's realm, to splunkd's
   management port, made through the bundled Splunk SDK with the input's own
   session, sent directly (never through a proxy) and never redirected; the answer
   is never logged.
@@ -708,6 +796,14 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   endpoint calls splunkd with the caller's own session, validates every field and value before
   anything is stored (at most 24 keys, 2048 characters a value, 64 KB a record, 128 KiB a request)
   and builds its one query from a checked name.
+* **The accounts endpoint** calls splunkd with the caller's own session (never a stored or system
+  one), refuses everything but a checked name (`[A-Za-z0-9][A-Za-z0-9_-]{0,63}`, so nothing is
+  escaped in a stanza, a realm or a path), allows only the settings of an account, refuses text
+  holding a NUL or an unpaired surrogate, and caps a secret at 8192 characters and a request at
+  256 KiB. To say which secrets an account holds it reads this app's `storage/passwords` listing,
+  which splunkd answers with the clear text of every entry; the handler keeps the names and drops
+  each value as it is read, and neither logs nor returns one. A splunkd error is reported by its
+  HTTP status only.
 * Writes to the app's objects need `admin` or `sc_admin`.
 
 ## Out of scope

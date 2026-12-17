@@ -104,13 +104,33 @@ class FakeTime:
         return False
 
 
+ACCOUNT = "orders"
+ACCOUNT_KEYS = {"authentication"} | set(rc.auth_core.ACCOUNT_SETTING_NAMES)
+
+
+def with_account(params, secrets=None):
+    """``(collector params, read_account)``. A test describes a collector by the
+    authentication settings it needs; they are split off and held by the account
+    ``orders`` (as the accounts conf would), and the collector names it. A test
+    that gives secrets has an account too, even one of type none."""
+    params = dict(params)
+    account = {k: params.pop(k) for k in list(params) if k in ACCOUNT_KEYS}
+    if "account" in params:
+        return params, lambda name: None
+    if account or secrets is not None:
+        params["account"] = ACCOUNT
+        return params, lambda name: dict(account) if name == ACCOUNT else None
+    return params, None
+
+
 def run(env, transport, params=None, now=NOW, writer=None, secrets=None, fake=None):
-    params = dict({"collect_url": URL, "interval": "60"}, **(params or {}))
+    params, read_account = with_account(dict({"collect_url": URL, "interval": "60"}, **(params or {})),
+                                        secrets)
     writer = writer or FakeWriter()
     fake = fake or FakeTime()
     ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
                     flush=lambda: None, read_secret=secrets.get if secrets is not None else None,
-                    clock=fake.clock, wall=fake.wall, stop=fake)
+                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake)
     run.fake = fake
     return ok, writer
 
@@ -392,9 +412,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
             for a in xml.iter("arg")}
     expected = {"collect_url", "collect_method", "collect_verb", "collect_body",
                 "collect_params", "collect_headers", "request_timeout", "data_field",
-                "authentication", "username", "login_url", "login_body", "token_from_header",
-                "token_attribute", "auth_header", "authorize_expression",
-                "auth_request_headers"}
+                "account"}
     expected |= set(pagination.SETTING_NAMES)
     expected |= set(discovercore.SETTING_NAMES)
     expected |= set(retry.SETTING_NAMES)
@@ -730,7 +748,7 @@ def test_validate_input_refuses_bad_pagination_naming_the_setting(env, monkeypat
 import base64  # noqa: E402
 
 PASSWORD = "p4ss-w0rd/9z"
-OWN = "my_collector.password"
+OWN = "password"
 LOGIN = "https://auth.example.test/login"
 TOKEN = "tok-Zq81xYv"
 
@@ -833,10 +851,11 @@ def test_a_secret_in_an_authorization_header_is_read_from_storage(env):
     def read(name):
         reads.append(name)
         return "key-77aa"
-    ok = rc.collect(STANZA, {"collect_url": URL, "interval": "60", "collect_headers":
+    # An account of type none holding a named secret: an API key.
+    ok = rc.collect(STANZA, {"collect_url": URL, "interval": "60", "account": ACCOUNT, "collect_headers":
                              '[{"name":"Authorization","value":"ApiKey ${secret:svc.key}${secret:svc.key}"}]'},
                     env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
-                    flush=lambda: None, read_secret=read)
+                    flush=lambda: None, read_secret=read, read_account=lambda name: {})
     assert ok and reads == ["svc.key"]
     assert sent(transport, 0)[2]["authorization"] == "ApiKey key-77aakey-77aa"
 
@@ -846,7 +865,8 @@ def test_a_missing_secret_in_a_template_fails_the_run_naming_it_and_sends_nothin
     ok, _ = run(env, transport, {"collect_headers": '[{"name":"X-K","value":"${secret:svc.key}"}]'},
                 secrets={})
     assert not ok and transport.requests == []
-    assert "svc.key is not stored" in log_text(env)
+    assert ("the account orders has no secret svc.key; set it on the account (see the README's "
+            "Accounts)") in log_text(env)
 
 
 def test_several_requests_of_a_run_sign_in_once(env):
@@ -886,9 +906,10 @@ def test_a_second_401_fails_the_run_and_does_not_move_the_range(env):
 def test_basic_reads_the_password_again_after_a_401(env):
     passwords = iter(["first-pass", "second-pass"])
     transport = Transport(Reply(status=401), Reply())
-    ok = rc.collect(STANZA, dict({"collect_url": URL, "interval": "60"}, **BASIC),
+    ok = rc.collect(STANZA, {"collect_url": URL, "interval": "60", "account": ACCOUNT},
                     env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
-                    flush=lambda: None, read_secret=lambda name: next(passwords))
+                    flush=lambda: None, read_secret=lambda name: next(passwords),
+                    read_account=lambda name: dict(BASIC))
     assert ok
     first, second = (base64.b64decode(sent(transport, i)[2]["authorization"].split()[1]).decode()
                      for i in (0, 1))
@@ -907,7 +928,8 @@ def test_a_refused_sign_in_is_not_retried_and_says_what_to_check(env):
     ok, _ = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
     assert not ok and len(transport.requests) == 1
     text = log_text(env)
-    assert "the sign-in request was refused (HTTP 401)" in text and OWN in text
+    assert ("the sign-in request was refused (HTTP 401); check the user name and the password of "
+            "the account orders") in text
 
 
 def test_a_missing_own_password_sends_no_request_and_says_where_to_store_it(env):
@@ -916,16 +938,19 @@ def test_a_missing_own_password_sends_no_request_and_says_where_to_store_it(env)
         ok, _ = run(env, transport, params, secrets={})
         assert not ok and transport.requests == []
     text = log_text(env)
-    assert "the password is not stored" in text and "realm restcollector and name " + OWN in text
+    assert text.count("the account orders has no password stored; set it on the account "
+                      "(see the README's Accounts)") == 2
 
 
 def test_an_unreadable_secret_store_gives_fixed_text(env):
     def read(name):
         raise rc.auth_core.SecretStoreError(403)
-    ok = rc.collect(STANZA, dict({"collect_url": URL}, **BASIC), env["checkpoints"], FakeWriter(),
-                    opener=Transport(), now=NOW, flush=lambda: None, read_secret=read)
+    ok = rc.collect(STANZA, {"collect_url": URL, "account": ACCOUNT}, env["checkpoints"], FakeWriter(),
+                    opener=Transport(), now=NOW, flush=lambda: None, read_secret=read,
+                    read_account=lambda name: dict(BASIC))
     assert not ok
-    assert "the secrets could not be read from storage/passwords (HTTP 403)" in log_text(env)
+    assert ("the secrets of the account orders could not be read from storage/passwords (HTTP 403)"
+            in log_text(env))
 
 
 @pytest.mark.parametrize("reply,words", [
@@ -1033,9 +1058,10 @@ def discovered(env, transport, params=None, **kwargs):
     writer = kwargs.pop("writer", None) or FakeWriter()
     secrets = kwargs.pop("secrets", None)
     fake = kwargs.pop("fake", None) or FakeTime()
+    base, read_account = with_account(base, secrets)
     ok = rc.collect(STANZA, base, env["checkpoints"], writer, opener=transport, now=NOW,
                     flush=lambda: None, read_secret=secrets.get if secrets is not None else None,
-                    clock=fake.clock, wall=fake.wall, stop=fake)
+                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake)
     discovered.fake = fake
     return ok, writer
 
@@ -1782,3 +1808,224 @@ def test_stream_events_installs_the_handler_and_puts_the_old_one_back(env):
     assert [stanza for stanza, _ in seen] == ["restcollector://one"]
     assert seen[0][1] == rc.STOP.handler
     assert signal.getsignal(signal.SIGTERM) == before
+
+
+# ---------------------------------------------------------------- accounts
+
+def collect_with(env, transport, params, read_account, read_secret=None, writer=None):
+    writer = writer or FakeWriter()
+    fake = FakeTime()
+    ok = rc.collect(STANZA, dict({"collect_url": URL, "interval": "60"}, **params), env["checkpoints"],
+                    writer, opener=transport, now=NOW, flush=lambda: None, read_secret=read_secret,
+                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake)
+    return ok, writer
+
+
+def failed_line(env):
+    lines = [line for line in log_text(env).splitlines() if "failed" in line]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def test_an_account_that_does_not_exist_fails_the_run_naming_it_before_any_request(env):
+    transport = Transport(Reply())
+    ok, writer = collect_with(env, transport, {"account": "gone"}, lambda name: None)
+    assert not ok and transport.requests == [] and writer.events == []
+    assert failed_line(env).endswith("collector my_collector: failed: the account gone does not exist; "
+                                     "create it or change the collector's account")
+    assert not os.path.exists(state_file(env))  # the time range did not move
+
+
+def test_an_unreadable_account_store_says_which_account_and_the_status_only(env):
+    def read(name):
+        raise rc.auth_core.AccountStoreError(503)
+    transport = Transport(Reply())
+    ok, _ = collect_with(env, transport, {"account": "orders"}, read)
+    assert not ok and transport.requests == []
+    assert failed_line(env).endswith("failed: the account orders could not be read (HTTP 503)")
+    ok, _ = collect_with(env, transport, {"account": "orders"}, None)
+    assert not ok and "the account orders could not be read" in log_text(env)
+
+
+def test_an_account_whose_stored_settings_are_no_longer_valid_names_the_account_and_setting(env):
+    transport = Transport(Reply())
+    ok, _ = collect_with(env, transport, {"account": "orders"},
+                         lambda name: {"authentication": "login", "username": "u", "login_url": "http://x"})
+    assert not ok and transport.requests == []
+    assert "failed: the account orders is not valid: login_url: must start with https://" in log_text(env)
+
+
+def test_a_bad_account_name_in_the_collector_is_refused_before_anything_is_read(env):
+    reads = []
+    transport = Transport(Reply())
+    ok, _ = collect_with(env, transport, {"account": "../x"}, lambda name: reads.append(name))
+    assert not ok and reads == [] and transport.requests == []
+    assert "failed: account: must be 1 to 64 letters, digits, _ or -, starting with a letter or digit" in log_text(env)
+
+
+def test_a_stanza_that_still_holds_the_removed_settings_sends_no_credential(env):
+    transport = Transport(Reply())
+    reads = []
+    ok, _ = collect_with(env, transport, dict(BASIC, password="x"), lambda name: reads.append(name),
+                         read_secret=lambda name: reads.append(name))
+    assert ok and reads == [] and "authorization" not in sent(transport, 0)[2]
+
+
+def test_two_collectors_on_one_account_use_it_and_a_replaced_password_reaches_the_next_run(env):
+    passwords = {"password": "first-pass"}
+
+    def one_run(stanza):
+        transport = Transport(Reply())
+        rc.collect(stanza, {"collect_url": URL, "interval": "60", "account": ACCOUNT}, env["checkpoints"],
+                   FakeWriter(), opener=transport, now=NOW, flush=lambda: None,
+                   read_secret=passwords.get, read_account=lambda name: dict(BASIC))
+        return base64.b64decode(sent(transport, 0)[2]["authorization"].split()[1]).decode()
+
+    assert one_run("restcollector://a") == "alice:first-pass"
+    assert one_run("restcollector://b") == "alice:first-pass"
+    passwords["password"] = "second-pass"
+    assert one_run("restcollector://a") == "alice:second-pass"
+    assert one_run("restcollector://b") == "alice:second-pass"
+
+
+def test_a_secret_of_an_account_never_reaches_the_log_or_an_event(env):
+    body = json.dumps({"echo": PASSWORD, "note": "APIKEY-9981"})
+    transport = Transport(Reply(body.encode()))
+    ok, writer = collect_with(env, transport, {"account": ACCOUNT, "collect_headers":
+                                               '[{"name":"X-Key","value":"${secret:apikey}"}]'},
+                              lambda name: dict(BASIC),
+                              read_secret={"password": PASSWORD, "apikey": "APIKEY-9981"}.get)
+    assert ok
+    assert PASSWORD not in writer.events[0].data and "APIKEY-9981" not in writer.events[0].data
+    assert PASSWORD not in log_text(env) and "APIKEY-9981" not in log_text(env)
+    assert sent(transport, 0)[2]["x-key"] == "APIKEY-9981"
+
+
+def test_a_collector_with_no_account_cannot_use_a_secret_or_a_token(env):
+    transport = Transport(Reply())
+    for params in ({"collect_headers": '[{"name":"X","value":"${secret:k}"}]'},
+                   {"collect_url": URL + "?t=${token}"}):
+        ok, _ = collect_with(env, transport, params, None)
+        assert not ok and transport.requests == []
+    text = log_text(env)
+    assert "which needs an account (see the README's Accounts)" in text
+
+
+def test_discover_uses_the_account_too(env):
+    transport = Transport(reply_json(["a"]), Reply(b"[]"))
+    ok, _ = discovered(env, transport, dict(BASIC), secrets={OWN: PASSWORD})
+    assert ok
+    assert all("authorization" in sent(transport, n)[2] for n in (0, 1))
+
+
+class AccountDefinition(Definition):
+    def __init__(self, **parameters):
+        Definition.__init__(self, **parameters)
+        self.metadata = {"name": "my_collector", "server_uri": "https://127.0.0.1:8089",
+                         "session_key": "k"}
+
+
+@pytest.fixture
+def validating(env, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    accounts = {}
+    reads = []
+
+    def make(uri, key, transport=None):
+        reads.append((uri, key))
+        return lambda name: accounts.get(name)
+    monkeypatch.setattr(rc.accounts, "make_account_reader", make)
+    return accounts, reads
+
+
+def test_saving_a_collector_whose_account_does_not_exist_is_refused(validating):
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(AccountDefinition(collect_url=URL, account="orders"))
+    assert str(info.value) == ("account: no account named orders exists; create it first (see the "
+                               "README's Accounts)")
+
+
+def test_saving_reads_the_account_with_the_validation_session_and_checks_the_type(validating):
+    accounts, reads = validating
+    accounts["orders"] = {"authentication": "basic", "username": "u"}
+    rc.RestCollector().validate_input(AccountDefinition(collect_url=URL, account="orders"))
+    assert reads == [("https://127.0.0.1:8089", "k")]
+    with pytest.raises(ValueError, match="authentication = login"):
+        rc.RestCollector().validate_input(AccountDefinition(collect_url=URL + "?t=${token}", account="orders"))
+    accounts["orders"] = {"authentication": "login", "username": "u", "login_url": LOGIN}
+    rc.RestCollector().validate_input(AccountDefinition(collect_url=URL + "?t=${token}", account="orders"))
+    with pytest.raises(ValueError, match="collect_headers: the Authorization header is set by authentication"):
+        rc.RestCollector().validate_input(AccountDefinition(
+            collect_url=URL, account="orders",
+            collect_headers='[{"name":"Authorization","value":"${secret:k}"}]'))
+    accounts["orders"] = {}
+    rc.RestCollector().validate_input(AccountDefinition(
+        collect_url=URL, account="orders", collect_headers='[{"name":"Authorization","value":"${secret:k}"}]'))
+
+
+def test_saving_with_no_account_refuses_a_secret_and_reads_nothing(validating):
+    _, reads = validating
+    with pytest.raises(ValueError, match="needs an account"):
+        rc.RestCollector().validate_input(AccountDefinition(
+            collect_url=URL, collect_headers='[{"name":"X","value":"${secret:k}"}]'))
+    rc.RestCollector().validate_input(AccountDefinition(collect_url=URL))
+    assert reads == []
+
+
+def test_saving_an_account_that_is_no_longer_valid_says_so(validating):
+    accounts, _ = validating
+    accounts["orders"] = {"authentication": "login", "username": "u", "login_url": "http://x"}
+    with pytest.raises(ValueError, match="account: the account orders is not valid: login_url"):
+        rc.RestCollector().validate_input(AccountDefinition(collect_url=URL, account="orders"))
+
+
+def test_saving_when_the_accounts_cannot_be_read_keeps_the_checks_the_run_makes(env, monkeypatch, tmp_path):
+    home = tmp_path / "home2"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+
+    def unreadable(uri, key, transport=None):
+        raise rc.auth_core.AccountStoreError(0)
+    monkeypatch.setattr(rc.accounts, "make_account_reader", unreadable)
+    rc.RestCollector().validate_input(Definition(collect_url=URL + "?t=${token}", account="orders"))
+    with pytest.raises(ValueError, match="collect_url"):
+        rc.RestCollector().validate_input(Definition(collect_url="http://x.example.test/", account="orders"))
+    for handler in rc.log.handlers:
+        handler.flush()
+    assert "validation could not read the account orders; its type was not checked" in (
+        home / "var" / "log" / "splunk" / "restcollector.log").read_text(encoding="utf-8")
+
+
+def test_stream_events_reads_each_collectors_secrets_from_its_own_accounts_realm(env, monkeypatch):
+    built = []
+
+    def make_reader(uri, key, account, transport=None):
+        built.append(("secret", uri, key, account))
+        return lambda name: "%s-%s" % (account, name)
+
+    def make_account_reader(uri, key, transport=None):
+        built.append(("account", uri, key))
+        return lambda name: {"authentication": "basic", "username": "u"}
+    monkeypatch.setattr(rc.secrets, "make_reader", make_reader)
+    monkeypatch.setattr(rc.accounts, "make_account_reader", make_account_reader)
+    seen = []
+
+    class Inputs:
+        metadata = {"checkpoint_dir": env["checkpoints"], "server_uri": "https://127.0.0.1:8089",
+                    "session_key": "sk"}
+        inputs = {"restcollector://one": {"collect_url": URL, "account": "a1"},
+                  "restcollector://two": {"collect_url": URL, "account": " a2 "},
+                  "restcollector://three": {"collect_url": URL, "account": "a1"}}
+
+    def fake_collect(stanza, params, checkpoint_dir, writer, **kwargs):
+        seen.append((kwargs["read_secret"]("password"), kwargs["read_account"]("x")["username"]))
+        return True
+    monkeypatch.setattr(rc, "collect", fake_collect)
+    rc.RestCollector().stream_events(Inputs, FakeWriter())
+    assert seen == [("a1-password", "u"), ("a2-password", "u"), ("a1-password", "u")]
+    # one account reader, and one secret reader per account, each built on first use with the
+    # input's own session
+    uri = "https://127.0.0.1:8089"
+    assert built == [("secret", uri, "sk", "a1"), ("account", uri, "sk"), ("secret", uri, "sk", "a2")]

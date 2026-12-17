@@ -226,7 +226,7 @@ def missing_fields(item, names):
 
 def template_uses(settings):
     """``{item field: first collect setting that uses it}`` in order of use."""
-    roots = core.roots_for(settings.authentication, settings.state)
+    roots = core.roots_for(settings.authentication, settings.state, settings.has_account)
     found = {}
 
     def look(text, setting):
@@ -330,7 +330,9 @@ def parse_discover(raw, settings, auth=None):
     if fmt == "text" and item_field:
         raise SettingError("discover_item_field", "must be blank for text: each line is the item")
     try:
-        request = core.parse_settings(raw, item_fields=False, prefix="discover")
+        request = core.parse_settings(raw, item_fields=False, prefix="discover",
+                                      authentication=settings.authentication,
+                                      has_account=settings.has_account)
     except SettingError as exc:
         raise _renamed(exc, "", "")
     pagination = paging.parse_pagination(raw, "discover_")

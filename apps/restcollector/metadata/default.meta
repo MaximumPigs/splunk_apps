@@ -15,7 +15,7 @@
 []
 access = read : [ * ], write : [ admin, sc_admin ]
 
-# Collectors keep their secrets in this app's storage/passwords. Without this a
+# Accounts keep their secrets in this app's storage/passwords. Without this a
 # role that holds list_storage_passwords but is not an admin could read them.
 [passwords]
 access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
@@ -24,4 +24,11 @@ access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
 # roles that edit collectors may read it, not just write it. The endpoint uses
 # the caller's own session, so this is what decides who may use it.
 [collections/restcollector_state]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+# Accounts lead straight to credentials: their settings name the user and the
+# sign-in URL, and the endpoint writes their secrets. Only the roles that edit
+# collectors may read them, not just write them. The endpoint uses the caller's
+# own session, so this is what decides who may use it.
+[restcollector_accounts]
 access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]

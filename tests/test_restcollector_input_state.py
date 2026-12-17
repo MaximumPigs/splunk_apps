@@ -404,9 +404,9 @@ def test_the_discover_request_and_sign_in_settings_refuse_state():
             dict(base, discover_url=ITEMS + "?a=${state.x}"),
             core.parse_settings(dict(base, discover_url=ITEMS), item_fields=True), None)
     with pytest.raises(core.SettingError, match="login_body: .*sign-in settings cannot use"):
-        rc.auth_core.parse_auth(
-            dict(base, authentication="login", username="u", login_url=API,
-                 login_body="a=${state.x}", token_attribute="t"), core.parse_settings(dict(base, authentication="login"), True))
+        rc.auth_core.parse_account(
+            dict(authentication="login", username="u", login_url=API,
+                 login_body="a=${state.x}", token_attribute="t"))
 
 
 def test_validate_input_refuses_a_bad_state_setting_naming_it():

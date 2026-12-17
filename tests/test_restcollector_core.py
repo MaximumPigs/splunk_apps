@@ -544,8 +544,12 @@ def test_an_unknown_placeholder_is_refused_naming_the_setting_and_position():
     error = refused(collect_url=URL + "?a=${nope}")
     assert error.setting == "collect_url"
     assert str(error) == ("collect_url: position %d: unknown placeholder; " % (len(URL) + 6) +
-                          "the placeholders are earliest, latest, secret")
+                          "the placeholders are earliest, latest")
     assert "nope" not in str(error)
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings({"collect_url": URL + "?a=${nope}"}, has_account=True,
+                            authentication="login")
+    assert str(info.value).endswith("the placeholders are earliest, latest, secret, token")
 
 
 def test_a_bad_template_names_the_entry_and_the_part():
@@ -742,12 +746,12 @@ def test_a_placeholder_that_puts_a_character_a_url_cannot_hold_in_it_is_refused_
 def test_values_known_only_at_run_time_never_make_the_check_refuse():
     """secret, token and discovered fields are sampled as "1", which every filter
     and position accepts: only a template that fails whatever they are is refused."""
-    s = settings(
+    s = core.parse_settings(dict(
         collect_url="https://api.example.test/${secret:key|urlencode}/x",
         collect_params=pairs(("since", "${earliest|iso8601}"), ("s", "${secret:key|base64}"),
                              ("t", "${'1'|iso8601}")),
         collect_headers=pairs(("Authorization", "Bearer ${secret:key}")),
-        state_tracking="1")
+        state_tracking="1"), has_account=True)
     assert s.collect_url.startswith("https://api.example.test/")
     settings(collect_url=URL, collect_params=pairs(("w", "${state.since|iso8601}"),
                                                     ("d", "${if state.more == true then 'x'}")),
@@ -900,30 +904,63 @@ def test_parse_body_once_serves_the_records_and_the_pager():
 
 # ---------------------------------------------------------------- authentication roots
 
-def test_token_is_accepted_only_with_login_and_secret_always():
-    login = {"authentication": "login", "collect_url": URL + "?a=${token}",
+def test_token_is_accepted_only_with_a_login_account_and_secret_with_any_account():
+    login = {"collect_url": URL + "?a=${token}",
              "collect_params": pairs(("t", "${token}")), "collect_method": "post_with_body",
              "collect_body": "${token}"}
-    assert core.parse_settings(login).authentication == "login"
+    assert core.parse_settings(login, authentication="login", has_account=True).authentication == "login"
     for kind in ("none", "basic"):
         with pytest.raises(core.SettingError) as info:
-            core.parse_settings(dict(login, authentication=kind))
+            core.parse_settings(login, authentication=kind, has_account=True)
         assert "authentication = login" in str(info.value)
-    assert core.parse_settings({"collect_url": URL + "?a=${secret:k.v}",
-                                "collect_body": "${secret:k}"}).authentication == "none"
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(login)  # no account at all
+    assert "needs an account" in str(info.value)
+    secret = {"collect_url": URL + "?a=${secret:k.v}", "collect_body": "${secret:k}"}
+    for kind in ("none", "basic", "login"):
+        assert core.parse_settings(secret, authentication=kind, has_account=True).has_account
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(secret)
+    assert str(info.value).startswith("collect_url: position") and "needs an account" in str(info.value)
+    assert core.parse_settings({"collect_url": URL}).authentication == "none"
+
+
+def test_a_collectors_own_authentication_settings_are_not_read():
+    """The removed per-collector settings sit in an old stanza without effect."""
+    settings = core.parse_settings({"collect_url": URL, "authentication": "login", "username": "u",
+                                    "login_url": "https://x.example.test/l"})
+    assert settings.authentication == "none" and not settings.has_account
+
+
+@pytest.mark.parametrize("value", ["orders_api", "A", "a" * 64, "0a-b_c"])
+def test_an_account_name_is_accepted(value):
+    assert core.parse_account_setting({"account": " %s " % value}) == value
+
+
+@pytest.mark.parametrize("value", ["a" * 65, "_a", "-a", "a b", "a/b", "..", "a.b", "é", "a\nb", "default",
+                                   "DEFAULT", "a\ud800", "a\x00", 5, ["a"]])
+def test_an_account_name_is_refused_naming_the_setting_not_the_value(value):
+    with pytest.raises(core.SettingError) as info:
+        core.parse_account_setting({"account": value})
+    assert info.value.setting == "account"
+    assert not any(c in str(info.value) for c in ("\ud800", "\x00"))
+
+
+def test_a_blank_account_means_no_authentication():
+    assert core.parse_account_setting({}) == "" and core.parse_account_setting({"account": "  "}) == ""
 
 
 def test_build_request_renders_token_and_secret_from_the_extra_context():
     settings = core.parse_settings({
-        "authentication": "login", "collect_url": URL + "?a=${token}",
-        "collect_headers": pairs(("X-Key", "${secret:k}"))})
+        "collect_url": URL + "?a=${token}",
+        "collect_headers": pairs(("X-Key", "${secret:k}"))}, authentication="login", has_account=True)
     prepared = core.build_request(settings, 1, 2,
                                   extra_context={"token": "T-1", "secret": lambda name: "S-" + name})
     assert prepared.url.endswith("?a=T-1") and ("X-Key", "S-k") in prepared.headers
 
 
 def test_a_secret_without_a_resolver_is_refused_at_run_time():
-    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"})
+    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"}, has_account=True)
     with pytest.raises(core.SettingError) as info:
         core.build_request(settings, 1, 2)
     assert "a secret cannot be read here" in str(info.value)

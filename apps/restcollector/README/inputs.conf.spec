@@ -41,53 +41,20 @@ collect_headers = <JSON array>
 * Request headers as a JSON array of {"name": "...", "value": "..."} objects. Up to 50.
 * ${...} templates are replaced in values (names stay literal). A header whose
 * value holds a template and comes out empty is not sent. Authorization is accepted
-* only when its value holds a ${secret:<name>}. Proxy-Authorization, Cookie, Host,
+* only when its value holds a ${secret:<name>} (a secret of the collector's account).
+* Proxy-Authorization, Cookie, Host,
 * Content-Length, Transfer-Encoding and Connection are refused.
 
-authentication = none | basic | login
-* How each request is authenticated. Default: none.
-* Every secret lives in storage/passwords (realm restcollector), never in this file.
-* A collector's own password is the entry named <collector>.password; ${secret:<name>}
-* in a template reads the entry named <name> in the same realm. An API key is a
-* header whose value is ${secret:<name>}.
-* basic: sends Authorization: Basic with username and the password.
-* login: signs in once per run at login_url, then sends the token with each request.
-* ${token} is then also available in collect_url, collect_params, collect_headers
-* and collect_body. A 401 answer causes one sign-in again and one retry.
-
-username = <string>
-* Used by basic and login. Required for them. For basic it must not hold a colon.
-* The password is the storage/passwords entry <collector>.password.
-
-login_url = <https URL>
-* Used by login. Required. The URL the sign-in request is POSTed to. Takes no ${...}.
-
-login_body = <string>
-* Used by login. The sign-in request body, up to 65536 characters; ${username},
-* ${password} and ${secret:<name>} are replaced. A body starting with { or [ is sent
-* as JSON, any other as application/x-www-form-urlencoded.
-* In a JSON body put |json on each value inside a string, for example
-* {"password":"${password|json}"}.
-* Default: username=${username|urlencode}&password=${password|urlencode}
-
-token_from_header = <header name>
-* Used by login. The sign-in response header that holds the token. Set this or
-* token_attribute. With neither, the whole response body (trimmed) is the token.
-
-token_attribute = <string>
-* Used by login. The dotted path of the token in a JSON sign-in response, for
-* example data.token. Set this or token_from_header.
-
-auth_header = <header name>
-* Used by login. The request header that carries the token. Default: Authorization.
-
-authorize_expression = <string>
-* Used by login. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
-
-auth_request_headers = <JSON array>
-* Used by login. Headers sent with the sign-in request only, as a JSON array of
-* {"name": "...", "value": "..."} objects. Up to 50. ${username}, ${password} and
-* ${secret:<name>} are replaced in values.
+account = <string>
+* The name of an account: the credentials (an authentication type and its secrets)
+* defined once in restcollector_accounts.conf and storage/passwords, and chosen here by
+* name. 1 to 64 letters, digits, _ or -, starting with a letter or digit. Blank (the
+* default): no authentication.
+* The account is read at the start of every run; a collector whose account does not
+* exist, or lacks a secret its type needs, fails that run naming the account.
+* ${secret:<name>} in a template reads the secret <name> of this account, and ${token}
+* is available when the account's authentication is login. Neither is available to a
+* collector with no account. See restcollector_accounts.conf.spec.
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
