@@ -291,8 +291,24 @@ def parse_auth(raw, settings):
         raise core.SettingError("authorize_expression", "must contain ${token}, where the token "
                                                         "goes")
     _refuse_header_clash(settings, auth_header)
-    return AuthSettings("login", username, login_url, body_template, headers, from_header,
-                        attribute, auth_header, authorize_template, uses_password)
+    result = AuthSettings("login", username, login_url, body_template, headers, from_header,
+                          attribute, auth_header, authorize_template, uses_password)
+    check_with_samples(result)
+    return result
+
+
+def check_with_samples(auth):
+    """Build the sign-in request and the token header once with sample values,
+    as ``core.check_with_samples`` does for the collect request, so a template
+    that parses but can only fail at sign-in (``${'abc'|iso8601}`` in
+    login_body) is refused when the collector is saved, with the message the
+    run would have logged. The user name is the saved one; the password, every
+    secret and the token are ``core.SAMPLE_VALUE``, and no secret is read."""
+    def sample(_name):
+        return core.SAMPLE_VALUE
+
+    build_login_request(auth, core.SAMPLE_VALUE, sample)
+    authorization_value(auth, core.SAMPLE_VALUE, sample)
 
 
 # ------------------------------------------------------------------ login
@@ -323,6 +339,13 @@ def build_login_request(auth, password, resolver):
     if "accept" not in present:
         headers.append(("Accept", core.DEFAULT_ACCEPT))
     return core.PreparedRequest("POST", auth.login_url, headers, body.encode("utf-8"))
+
+
+def authorization_value(auth, token, resolver):
+    """The value of the header that carries the token (authorize_expression)."""
+    text = core.render_template(auth.authorize_template, {"token": token, "secret": resolver},
+                                "authorize_expression")
+    return core._header_value(text, "the header value", "authorize_expression")
 
 
 def _checked_token(token):
@@ -440,10 +463,7 @@ class AuthSession(object):
                 raise AuthError("the sign-in request failed: " + core.describe_error(exc))
             self._token = extract_token(self.auth, response)
             self._redactor.add(self._token)
-            text = core.render_template(
-                self.auth.authorize_template,
-                {"token": self._token, "secret": self.resolver}, "authorize_expression")
-            self._set_header(core._header_value(text, "the header value", "authorize_expression"))
+            self._set_header(authorization_value(self.auth, self._token, self.resolver))
 
     def _set_header(self, value):
         self._header_value = value

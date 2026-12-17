@@ -206,10 +206,16 @@ def test_the_off_host_next_page_refusal_names_discover_url():
 
 
 def test_build_request_names_the_discover_setting_when_a_render_fails():
-    found = parse(dict(HTTP, discover_params='[{"name":"a","value":"${\'abc\'|epoch}"}]'))
+    # Saving refuses it too (see test_the_discover_request_is_checked_when_saved in
+    # test_restcollector_core); a request that skipped saving still fails at run time.
+    found = parse(dict(HTTP))
+    request = found.request._replace(params=[("a", "${'abc'|epoch}")])
     with pytest.raises(SettingError) as info:
-        core.build_request(found.request, 1, 2)
+        core.build_request(request, 1, 2)
     assert str(info.value).startswith("discover_params:")
+    with pytest.raises(SettingError) as saved:
+        parse(dict(HTTP, discover_params='[{"name":"a","value":"${\'abc\'|epoch}"}]'))
+    assert str(saved.value).startswith("discover_params:")
 
 
 def test_discover_headers_may_not_clash_with_the_authentication_header():

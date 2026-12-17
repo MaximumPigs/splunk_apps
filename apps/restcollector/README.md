@@ -122,6 +122,21 @@ from 1 in the value you typed) and a fixed reason, for example
 `collect_params: entry 2: the value: position 12: unknown filter; the filters are ...`.
 The message never repeats your text. Header names stay literal.
 
+Saving also builds the request once with sample values and refuses a template
+that parses but could never be sent, with the same message the run would have
+logged: a time filter on text (`${'abc'|iso8601}`), or a placeholder that puts
+a space, a `#` or a non-ASCII character into the URL. Values that only exist
+while a run is going (`${secret:<name>}`, `${token}`, `${state.<key>}` and the
+fields of a discovered item) are sampled as `1`, which every filter and every
+position accepts, so only a template that fails whatever those values turn out
+to be is refused. A template that uses a field two levels deep of a discovered
+item (`${item.meta.created}`), or one name both whole and by field, is not
+checked this way, and a problem there still fails the run. The discover request
+is checked the same way, and so are `login_body`, `auth_request_headers` and
+`authorize_expression`, with your `username` and `1` for the password, the
+secrets and the token. A branch of a condition that the sample does not take
+is not rendered.
+
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
 `${secret:<name>}` works everywhere a placeholder does in the collect settings,

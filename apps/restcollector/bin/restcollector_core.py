@@ -512,8 +512,78 @@ def parse_settings(raw, item_fields=False, prefix="collect"):
         if not 1 <= interval <= MAX_INTERVAL:
             raise SettingError("interval", interval_message)
 
-    return Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
-                    authentication, prefix, item_fields, state)
+    settings = Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
+                        authentication, prefix, item_fields, state)
+    # Last, so every shape error above keeps its own message and this only
+    # catches what parses but can never be sent.
+    check_with_samples(settings)
+    return settings
+
+
+# ----------------------------------------------------------- sample check
+
+# Any real time range works; these are only to make time filters render.
+SAMPLE_EARLIEST = 1700000000
+SAMPLE_LATEST = 1700003600
+# Every value known only at run time (a secret, the token, a saved value, a
+# discovered item's field) is sampled as this. It is valid in every filter
+# (epoch seconds, a time, text) and in every position of a URL, so a template
+# that fails with it fails with any value.
+SAMPLE_VALUE = "1"
+
+
+class _SampleFields(dict):
+    """An object that has every field, each holding ``SAMPLE_VALUE``."""
+
+    def get(self, key, default=None):
+        return SAMPLE_VALUE
+
+
+def _sample_roots(settings):
+    """``{root: whole value (True) or object with fields (False)}`` for the
+    names the request's templates use that only a run supplies, or ``None``
+    when the sample cannot follow them (a path two levels deep, or a name used
+    both whole and by field), because an empty value in a time filter would
+    then refuse a template the real item serves."""
+    texts = [settings.collect_url]
+    for name, value in settings.params:
+        texts.extend((name, value))
+    texts.extend(value for _, value in settings.headers)
+    if settings.method in ("post_with_body", "other"):
+        texts.append(settings.body)
+    found = {}
+    for text in texts:
+        try:
+            parsed = template.parse_template(text)
+        except template.TemplateError:
+            return None
+        if any(root not in RESERVED_ROOTS for root, _ in parsed.deep_uses):
+            return None
+        # Per use, not per text: ``${id}${id.x}`` in one text is a name used
+        # both whole and by field, which the sample cannot serve.
+        fielded = set(parsed.field_uses)
+        for use in parsed.root_uses:
+            root = use[0]
+            if root in RESERVED_ROOTS:
+                continue
+            whole = use not in fielded
+            if found.setdefault(root, whole) != whole:
+                return None
+    return found
+
+
+def check_with_samples(settings):
+    """Build the request once with sample values, so a template that parses
+    but can only fail at run time (a time filter on text, a placeholder that
+    puts a space or ``#`` into the URL) is refused when the collector is saved,
+    with the message the run would have logged. Raises ``SettingError``."""
+    shapes = _sample_roots(settings)
+    if shapes is None:
+        return
+    item = {root: SAMPLE_VALUE if whole else _SampleFields() for root, whole in shapes.items()}
+    build_request(settings, SAMPLE_EARLIEST, SAMPLE_LATEST,
+                  extra_context={"secret": lambda name: SAMPLE_VALUE, "token": SAMPLE_VALUE},
+                  item=item, state=_SampleFields())
 
 
 # ------------------------------------------------------------- time range
@@ -583,7 +653,7 @@ def build_request(settings, earliest, latest, page=None, extra_context=None, ite
     context.update({"earliest": earliest, "latest": latest})
     context.update(extra_context or {})
     # After the item's fields: the name is reserved, so an item cannot replace it.
-    context["state"] = dict(state or {})
+    context["state"] = state if isinstance(state, _SampleFields) else dict(state or {})
     roots = roots_for(settings.authentication, settings.state)
     fields = settings.item_fields
     url_name = settings.prefix + "_url"

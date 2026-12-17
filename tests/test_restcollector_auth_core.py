@@ -74,6 +74,38 @@ def test_save_time_refusals_name_the_setting_and_never_a_value(raw, setting, wor
     assert "api.example.test" not in str(info.value) and "alice" not in str(info.value)
 
 
+# The sign-in templates are built once with sample values when saved, as the
+# collect request is: what parses but can only fail at sign-in is refused then.
+@pytest.mark.parametrize("more,setting,words", [
+    ({"login_body": "a=${'abc'|iso8601}"}, "login_body", "position 11: iso8601 needs a time"),
+    ({"login_body": "a=${username|epoch}"}, "login_body", "position 14: epoch needs a time"),
+    ({"auth_request_headers": '[{"name":"X","value":"${username|epoch_ms}"}]'},
+     "auth_request_headers", "entry 1: the value: position 12: epoch_ms needs a time"),
+    ({"authorize_expression": "Bearer ${token} ${'abc'|epoch}"}, "authorize_expression",
+     "position 25: epoch needs a time"),
+])
+def test_a_sign_in_template_that_can_only_fail_at_sign_in_is_refused_when_saved(more, setting, words):
+    error = refused(**login(**more))
+    assert error.setting == setting and words in str(error), str(error)
+    assert "abc" not in str(error) and "alice" not in str(error)
+
+
+def test_the_sign_in_sample_reads_no_secret_and_refuses_no_working_template():
+    a = parsed(**login(
+        login_body='{"u":"${username}","p":"${password|base64}","k":"${secret:api.key|urlencode}"}',
+        auth_request_headers='[{"name":"X-Client","value":"${secret:client}"}]',
+        authorize_expression="Token ${token|base64} ${secret:extra}"))
+    assert a.uses_password
+
+
+def test_a_sign_in_render_failure_still_fails_the_run_when_saving_was_skipped():
+    a = parsed(**login())._replace(body_template=core.compile_template(
+        "${'abc'|iso8601}", "login_body", roots=auth.LOGIN_ROOTS))
+    with pytest.raises(core.SettingError) as info:
+        auth.build_login_request(a, "pw", lambda name: "s")
+    assert str(info.value) == "login_body: position 9: iso8601 needs a time in epoch seconds"
+
+
 def test_a_refusal_in_a_collect_template_is_raised_by_parse_settings():
     # ${token} with basic is refused before parse_auth runs
     with pytest.raises(core.SettingError) as info:
