@@ -109,14 +109,17 @@ class FillContinuousCommand(EventingCommand):
     start = Option(
         doc="""**Syntax:** **start=***<epoch>*
         **Description:** Finite epoch seconds. Extends the grid backwards, for
-        leading buckets that contain no events at all.""",
+        leading buckets that contain no events at all. The bucket that holds
+        start is included, even when start is not on a bucket boundary.""",
         require=False,
         validate=validators.Float(),
     )
 
     end = Option(
         doc="""**Syntax:** **end=***<epoch>*
-        **Description:** Finite epoch seconds. Extends the grid forwards.""",
+        **Description:** Finite epoch seconds. Extends the grid forwards.
+        Exclusive, like the search's latest time: a bucket that starts at end
+        is not added.""",
         require=False,
         validate=validators.Float(),
     )

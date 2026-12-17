@@ -524,8 +524,11 @@ def build_grid(times, span, range_start=None, range_end=None,
     """Return the ordered bucket timestamps covering ``times``.
 
     Every observed timestamp is preserved exactly. Synthetic buckets are added
-    into interior gaps, and beyond the observed range only as far as
-    ``range_start`` and ``range_end`` ask for.
+    into interior gaps, and beyond the observed range for every bucket that
+    overlaps ``[range_start, range_end)``: ``range_end`` is exclusive, like a
+    search's latest time, and the bucket that holds an unaligned ``range_start``
+    is included. A bucket is labelled by its start, so with the search's earliest
+    and latest times these are the buckets ``timechart`` shows for the window.
 
     ``utc_offset`` is a function from an epoch to the search user's UTC offset
     in seconds (None when it cannot say). With it, buckets of a whole number of
@@ -546,9 +549,18 @@ def build_grid(times, span, range_start=None, range_end=None,
     if max_buckets is None:
         max_buckets = DEFAULT_MAX_BUCKETS
 
+    first, last = ordered[0], ordered[-1]
+
     # Floating point spans (sub-second, or a fractional inferred span) make
     # exact comparison unsafe; everything within this slack counts as equal.
-    tolerance = span * 1e-6
+    # A millionth of the span is not enough below a second: an epoch near
+    # 1.8e9 is only held to about 2.4e-7 s, so 1767225600.124 - 0.001 lands
+    # 2e-7 short of 1767225600.123 and a bucket a hair before start=, end= or a
+    # real row was added. A few units in the last place of the largest time
+    # cover that noise; capped well under a span, so two buckets never merge.
+    magnitude = max(abs(moment) for moment in (first, last, range_start, range_end)
+                    if moment is not None)
+    tolerance = max(span * 1e-6, min(2 * math.ulp(magnitude), span / 4))
     grid = []
 
     # The command's validator caps maxbuckets at its default, so at the default
@@ -571,8 +583,6 @@ def build_grid(times, span, range_start=None, range_end=None,
     def guard():
         if len(grid) > max_buckets:
             raise too_many()
-
-    first, last = ordered[0], ordered[-1]
 
     offset = None
     if utc_offset is not None and _whole_days(span) is not None:
@@ -603,8 +613,11 @@ def build_grid(times, span, range_start=None, range_end=None,
             guard()
 
     def leading_fixed():
-        # How many whole spans fit between range_start and the first real
-        # bucket. The range stays lazy, so a wildly distant range_start trips the
+        # How many spans back the bucket that holds range_start begins: a
+        # range_start inside a bucket keeps that bucket (bin labels a bucket by
+        # its start, and timechart over the window shows it), so the quotient
+        # is rounded up, less a slack so a start on a boundary adds no extra
+        # one. The range stays lazy, so a wildly distant range_start trips the
         # bucket guard rather than allocating.
         quotient = (first - range_start) / span
         # A finite start can still be unreachable: with a tiny span the
@@ -612,26 +625,41 @@ def build_grid(times, span, range_start=None, range_end=None,
         # past max_buckets would trip the guard on the way anyway, so say so now.
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
-        for step in range(int(quotient + _QUOTIENT_EPSILON), 0, -1):
+        for step in range(int(math.ceil(quotient - tolerance / span)), 0, -1):
             yield first - step * span
 
     def leading_wall_clock():
-        # Whole local days back from the first real row. One more than the
-        # count is tried, since the wall clocks of a day that is 25 hours long
-        # are a day further apart than its epochs suggest, and a candidate
-        # before range_start is dropped.
+        # Whole local days back from the first real row, each kept when the day
+        # overlaps range_start: the one after it begins after range_start. Two
+        # more than the whole count are tried, since the day that holds an
+        # unaligned range_start begins before it, and the wall clocks of a day
+        # that is 25 hours long are a day further apart than its epochs suggest.
+        # Walked from the earliest, carrying the following boundary, so the
+        # range stays lazy.
         wall_first = _local(offset, first)
         quotient = (wall_first - _local(offset, range_start)) / span
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
-        for step in range(int(quotient + _QUOTIENT_EPSILON) + 1, 0, -1):
-            moment = _epoch_of_local(offset, wall_first - step * span, first)
-            if range_start - tolerance <= moment < first - tolerance:
+        steps = int(quotient + _QUOTIENT_EPSILON) + 2
+        moment = _epoch_of_local(offset, wall_first - steps * span, first)
+        previous = None
+        for step in range(steps, 0, -1):
+            following = (_epoch_of_local(offset, wall_first - (step - 1) * span, first)
+                         if step > 1 else first)
+            # Never a bucket on or after the one after it, or one that does not
+            # come after the one before it, whatever the zone says.
+            if (following > range_start + tolerance
+                    and moment < following - tolerance
+                    and moment < first - tolerance
+                    and (previous is None or moment > previous + tolerance)):
+                previous = moment
                 yield moment
+            moment = following
 
     def trailing_fixed():
         step = 1
-        while last + step * span <= range_end + tolerance:
+        # range_end is exclusive, like a search's latest time.
+        while last + step * span < range_end - tolerance:
             yield last + step * span
             step += 1
 
@@ -641,7 +669,7 @@ def build_grid(times, span, range_start=None, range_end=None,
         step = 1
         while True:
             moment = _epoch_of_local(offset, wall_last + step * span, last)
-            if moment > range_end + tolerance:
+            if moment >= range_end - tolerance:
                 return
             # Never a bucket on or before the one before it, whatever the zone says.
             if moment > previous + tolerance:

@@ -439,7 +439,7 @@ def _run_end_extension(command):
 
 def test_the_searchs_timezone_places_end_rows_on_local_midnight(command, tmp_path):
     _with_info_csv(command, tmp_path, _tz_fixture("london"))
-    assert _run_end_extension(command) == [LONDON_OCT[d] for d in range(23, 29)]
+    assert _run_end_extension(command) == [LONDON_OCT[d] for d in range(23, 28)]
 
 
 @pytest.mark.parametrize("tz", [None, "", "garbage", "### SERIALIZED TIMEZONE FORMAT 9.0;$",

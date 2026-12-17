@@ -197,7 +197,9 @@ def test_build_grid_extends_backwards_to_range_start():
 
 
 def test_build_grid_extends_forwards_to_range_end():
-    assert build_grid([0], 100, range_end=300) == [0, 100, 200, 300]
+    # range_end is exclusive, like a search's latest time (item 268).
+    assert build_grid([0], 100, range_end=300) == [0, 100, 200]
+    assert build_grid([0], 100, range_end=301) == [0, 100, 200, 300]
 
 
 def test_build_grid_ignores_a_range_inside_the_observed_data():
@@ -525,7 +527,7 @@ def test_fill_extends_to_an_explicit_range():
     result = fill(records, ["host"], span=100, range_start=0, range_end=400)
 
     times = sorted({r["_time"] for r in result.records}, key=float)
-    assert times == ["0", "100", "200", "300", "400"]
+    assert times == ["0", "100", "200", "300"]
 
 
 def test_fill_respects_the_bucket_ceiling():
@@ -818,7 +820,8 @@ def test_whole_day_end_extension_stays_on_local_midnight_across_the_change():
     london = _zone_offset("Europe/London")
     real = [LONDON[("oct", 23)], LONDON[("oct", 24)]]
     grid = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
-    assert grid == [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27, 28)]
+    # 28 Oct 00:00 is the end, so it is not a bucket of the window.
+    assert grid == [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27)]
     # Without the zone the fixed 86400 s steps drift to 23:00 after the change.
     drift = build_grid(real, DAY, range_end=LONDON[("oct", 28)])
     assert drift[-3:] == [1792969200, 1793055600, 1793142000]
@@ -829,7 +832,7 @@ def test_whole_day_start_extension_stays_on_local_midnight_across_the_change():
     real = [LONDON[("mar", 30)], LONDON[("mar", 31)]]
     grid = build_grid(real, DAY, range_start=LONDON[("mar", 27)], utc_offset=london)
     assert grid == [LONDON[("mar", d)] for d in (27, 28, 29, 30, 31)]
-    assert build_grid(real, DAY, range_start=LONDON[("mar", 27)])[:2] == [1774652400, 1774738800]
+    assert build_grid(real, DAY, range_start=LONDON[("mar", 27)])[:2] == [1774566000, 1774652400]
 
 
 def test_whole_day_interior_run_across_the_change_is_five_local_midnights():
@@ -858,7 +861,8 @@ def test_whole_week_buckets_keep_local_weekday_and_midnight():
     mondays = [int(datetime(2026, month, day, tzinfo=zone).timestamp())
                for month, day in ((10, 19), (10, 26), (11, 2), (11, 9))]
     assert build_grid([mondays[0], mondays[3]], WEEK, utc_offset=london) == mondays
-    assert build_grid([mondays[0]], WEEK, range_end=mondays[3], utc_offset=london) == mondays
+    assert build_grid([mondays[0]], WEEK, range_end=mondays[3], utc_offset=london) == mondays[:3]
+    assert build_grid([mondays[0]], WEEK, range_end=mondays[3] + 1, utc_offset=london) == mondays
     assert build_grid([mondays[3]], WEEK, range_start=mondays[0], utc_offset=london) == mondays
 
 
@@ -916,13 +920,14 @@ def test_a_far_start_with_a_zone_still_trips_the_bucket_limit_lazily():
                    utc_offset=london)
 
 
-def test_range_start_on_a_filled_local_midnight_is_included_and_one_second_later_is_not():
+def test_range_start_on_a_filled_local_midnight_is_included_and_one_second_later_still_holds_that_day():
     london = _zone_offset("Europe/London")
     real = [LONDON[("mar", 30)]]
     on = build_grid(real, DAY, range_start=LONDON[("mar", 28)], utc_offset=london)
     assert on == [LONDON[("mar", 28)], LONDON[("mar", 29)], LONDON[("mar", 30)]]
     after = build_grid(real, DAY, range_start=LONDON[("mar", 28)] + 1, utc_offset=london)
-    assert after == [LONDON[("mar", 29)], LONDON[("mar", 30)]]
+    # The day that holds 00:00:01 is the 28th: timechart span=1d shows it too.
+    assert after == on
 
 
 def test_range_end_is_never_exceeded():
@@ -935,7 +940,7 @@ def test_fill_places_the_filled_rows_on_local_midnight():
     london = _zone_offset("Europe/London")
     rows = [{"_time": str(LONDON[("oct", d)]), "host": h, "count": "1"}
             for d, h in ((23, "a"), (24, "a"), (24, "b"))]
-    result = fill(rows, ["host"], span=DAY, range_end=LONDON[("oct", 27)], utc_offset=london)
+    result = fill(rows, ["host"], span=DAY, range_end=LONDON[("oct", 27)] + 1, utc_offset=london)
     by_host = {}
     for row in result.records:
         by_host.setdefault(row["host"], []).append(int(row["_time"]))
@@ -1110,11 +1115,89 @@ def test_rows_binned_in_utc_days_keep_fixed_steps_for_a_london_user():
     # Rows on both sides of the change say the same for the end= extension.
     grid = build_grid([UTC_OCT[23], UTC_OCT[26]], DAY, range_start=UTC_OCT[20],
                       range_end=UTC_OCT[29], utc_offset=london)
-    assert grid == [UTC_OCT[d] for d in range(20, 30)]
+    assert grid == [UTC_OCT[d] for d in range(20, 29)]
 
 
 def test_rows_on_london_midnight_on_both_sides_of_the_change_are_still_stepped_locally():
     london = parse_splunk_tz(_captured_tz("london"))
     real = [LONDON[("oct", 23)], LONDON[("oct", 26)]]
     grid = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
-    assert grid == [LONDON[("oct", d)] for d in range(23, 29)]
+    assert grid == [LONDON[("oct", d)] for d in range(23, 28)]
+
+
+# ---------------------------------------------------------------------------
+# start= and end= cover the buckets that overlap [start, end), as timechart does
+# (item 268)
+# ---------------------------------------------------------------------------
+
+def test_range_matches_timechart_for_an_aligned_window():
+    # timechart span=1h over 1767225600..1767312000 gives 24 rows: latest is exclusive.
+    grid = build_grid([1767232800], 3600, range_start=1767225600, range_end=1767312000)
+    assert grid == [1767225600 + 3600 * i for i in range(24)]
+
+
+def test_an_unaligned_start_keeps_the_bucket_that_holds_it():
+    grid = build_grid([1767232800], 3600, range_start=1767227000, range_end=1767312000)
+    assert grid[0] == 1767225600
+    assert grid == [1767225600 + 3600 * i for i in range(24)]
+    assert build_grid([300], 100, range_start=250) == [200, 300]
+    assert build_grid([300], 100, range_start=1) == [0, 100, 200, 300]
+
+
+def test_an_unaligned_end_keeps_the_bucket_that_holds_it():
+    # This one also passes on the old inclusive rule: it covers the boundary.
+    grid = build_grid([1767232800], 3600, range_start=1767225600, range_end=1767310000)
+    assert grid[-1] == 1767308400 and len(grid) == 24
+    assert build_grid([0], 100, range_end=100) == [0]
+    assert build_grid([0], 100, range_end=101) == [0, 100]
+
+
+def test_an_aligned_start_within_float_slack_adds_no_extra_bucket():
+    # Guards the epsilon of the ceil: passes on the old code, cannot fail first.
+    assert build_grid([0.3], 0.1, range_start=0.0) == pytest.approx([0.0, 0.1, 0.2, 0.3])
+
+
+@pytest.mark.parametrize("start", range(0, 1001, 7))
+def test_every_bucket_overlapping_the_window_is_added_and_no_other(start):
+    # The "every bucket that overlaps [start, end)" claim of the docs, checked mechanically.
+    for end in range(1000, 2001, 7):
+        grid = build_grid([1000], 100, range_start=start, range_end=end)
+        # Bucket starts on the 100-grid through the real row at 1000: the row itself
+        # always stays; before it a bucket needs to overlap start, after it to begin before end.
+        expected = ([b for b in range(0, 1000, 100) if b + 100 > start] + [1000]
+                    + [b for b in range(1100, 2100, 100) if b < end])
+        assert grid == expected, (start, end)
+
+
+def test_a_zone_that_changes_at_midnight_gets_one_bucket_per_local_day_with_start():
+    grid = build_grid([5 * DAY], DAY, range_start=0, utc_offset=_santiago_like)
+    assert grid == sorted(set(grid))
+    # The real row sits at 01:00 local, so the bucket that holds start (local 00:00 of
+    # day 0) is the one that began at 01:00 the day before.
+    assert grid[0] <= 0 < grid[1] and grid[-1] == 5 * DAY
+
+
+def test_day_end_is_exclusive_in_local_days():
+    london = _zone_offset("Europe/London")
+    real = [LONDON[("oct", 23)], LONDON[("oct", 24)]]
+    stop = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
+    assert stop == [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27)]
+    more = build_grid(real, DAY, range_end=LONDON[("oct", 28)] + 1, utc_offset=london)
+    assert more == [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27, 28)]
+
+
+@pytest.mark.parametrize("span,digits", [(0.001, 3), (0.01, 2), (0.1, 1)])
+def test_sub_second_edges_at_todays_epochs_are_neither_lost_nor_doubled(span, digits):
+    # An epoch near 1.8e9 is held to about 2.4e-7 s, more than a millionth of a
+    # sub-second span: stepping k spans from a real row landed a hair short of
+    # start=, end= or the next row, and a bucket was added there, or lost.
+    first = round(1767225600.123, digits)
+    for k in range(1, 120):
+        start = round(first - k * span, digits)
+        end = round(first + k * span, digits)
+        assert len(build_grid([first], span, range_start=start)) == k + 1, (k, "start")
+        assert len(build_grid([first], span, range_end=end)) == k, (k, "end")
+        assert len(build_grid([first, end], span)) == k + 1, (k, "interior")
+    # Still a microsecond apart is a different moment: the bucket before keeps it.
+    assert len(build_grid([first], span, range_start=first - 1e-6)) == 2
+    assert len(build_grid([first], span, range_end=first + span + 1e-6)) == 2

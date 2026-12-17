@@ -273,17 +273,18 @@ def _epochs(rows):
 
 
 def test_end_extension_across_the_clocks_going_back_stays_on_local_midnight(splunk, sandbox):
-    """Real rows 23 and 24 Oct, end= 28 Oct: 25 to 28 Oct all sit on 00:00.
+    """Real rows 23 and 24 Oct, end= 28 Oct: 25 to 27 Oct all sit on 00:00.
 
-    Before the change the rows for 26 to 28 Oct came out at 23:00 the day before.
+    Before item 250 the rows for 26 to 28 Oct came out at 23:00 the day before. end= is
+    exclusive (item 268), so 28 Oct 00:00 itself is not a bucket of the window.
     """
     rows = _london(splunk, sandbox).oneshot(
         _binned_days([LONDON_MIDNIGHT[("oct", 23)], LONDON_MIDNIGHT[("oct", 24)]],
                      "end=%d" % LONDON_MIDNIGHT[("oct", 28)]),
         earliest="0", latest="+10y")
-    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(23, 29)], rows
+    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(23, 28)], rows
     assert {row["local"] for row in rows} == {"00:00"}
-    assert [row["count"] for row in rows] == ["1", "1", "0", "0", "0", "0"]
+    assert [row["count"] for row in rows] == ["1", "1", "0", "0", "0"]
 
 
 def test_start_extension_across_the_clocks_going_forward_stays_on_local_midnight(splunk, sandbox):
@@ -336,7 +337,8 @@ def test_a_utc_user_still_gets_exact_86400_second_steps(splunk):
     rows = splunk.oneshot(
         _binned_days([T0, T0 + 86400], "end=%d" % (T0 + 4 * 86400)),
         earliest="0", latest="+10y")
-    assert _epochs(rows) == [T0 + i * 86400 for i in range(5)], rows
+    # end= is exclusive: T0 + 4 days is the end, not a bucket.
+    assert _epochs(rows) == [T0 + i * 86400 for i in range(4)], rows
     assert {row["local"] for row in rows} == {"00:00"}
 
 
@@ -356,7 +358,7 @@ def test_rows_binned_in_utc_days_keep_fixed_steps_for_a_london_user(splunk, sand
         % (utc_midnights[0], utc_midnights[7], utc_midnights[10])
     )
     rows = _london(splunk, sandbox).oneshot(spl, earliest="0", latest="+10y")
-    assert _epochs(rows) == utc_midnights, rows
+    assert _epochs(rows) == utc_midnights[:10], rows
 
 
 def test_a_sub_day_span_is_unchanged_for_a_london_user(splunk, sandbox):
@@ -544,3 +546,70 @@ def test_an_unreachable_finite_start_is_the_bucket_limit_error(splunk):
     )
     assert "time buckets" in text, text
     assert "OverflowError" not in text, text
+
+
+# ---------------------------------------------------------------------------
+# start= and end= give timechart's buckets for the same window (item 268)
+# ---------------------------------------------------------------------------
+
+ONE_ROW = "| makeresults | eval _time=%d, host=\"web01\", count=1 " % (T0 + 7200)
+WINDOWS = [
+    pytest.param(T0, T0 + 86400, id="aligned"),
+    pytest.param(T0 + 1400, T0 + 86400, id="unaligned-start"),
+    pytest.param(T0 + 1400, T0 + 84400, id="unaligned-both"),
+]
+
+
+@pytest.mark.parametrize("start,end", WINDOWS)
+def test_start_and_end_give_the_same_buckets_as_timechart(splunk, start, end):
+    timechart = splunk.oneshot(
+        ONE_ROW + "| timechart span=1h count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = splunk.oneshot(
+        ONE_ROW + "| stats count by _time host "
+        "| fillcontinuous span=1h start=%d end=%d by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [T0 + 3600 * i for i in range(24)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_start_and_end_give_the_same_local_days_as_timechart(splunk, sandbox):
+    """Start 00:00:01 on 28 Mar keeps that day; end 31 Mar 00:00 is not a bucket."""
+    start, end = LONDON_MIDNIGHT[("mar", 28)] + 1, LONDON_MIDNIGHT[("mar", 31)]
+    london = _london(splunk, sandbox)
+    row = "| makeresults | eval _time=%d, host=\"web01\", count=1 " % (
+        LONDON_MIDNIGHT[("mar", 30)] + 12 * 3600)
+    timechart = london.oneshot(
+        row + "| timechart span=1d count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = london.oneshot(
+        row + "| bin _time span=1d | stats count by _time host "
+        "| fillcontinuous span=1d start=%d end=%d by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [LONDON_MIDNIGHT[("mar", d)] for d in (28, 29, 30)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_start_and_end_give_timechart_buckets_at_a_millisecond_span(splunk):
+    """1ms buckets at today's epochs: no bucket at end=, none a span before start=.
+
+    Observed: timechart span=1ms over .119 to .127 gives the 8 buckets .119 to .126.
+    Before the review's fix, float noise made fillcontinuous add the one at .127.
+    """
+    start, end = "1767225600.119", "1767225600.127"
+    row = "| makeresults | eval _time=1767225600.123, host=\"web01\", count=1 "
+    timechart = splunk.oneshot(
+        row + "| timechart span=1ms count | eval epoch=_time | table epoch",
+        earliest=start, latest=end)
+    filled = splunk.oneshot(
+        row + "| stats count by _time host "
+        "| fillcontinuous span=1ms start=%s end=%s by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [round(1767225600.119 + 0.001 * i, 3) for i in range(8)]
+    assert [round(float(r["epoch"]), 3) for r in timechart] == expected, timechart
+    assert [round(float(r["epoch"]), 3) for r in filled] == expected, filled
