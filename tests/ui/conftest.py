@@ -2,8 +2,8 @@
 
 UI tests are not collected at all unless ``SPLK_UI=1`` is set, which
 ``splk test --ui <app>`` and ``splk dev <app>`` do. Not collecting (rather than
-skipping) matters: test modules may import Playwright, which plain ``pytest``
-and CI do not install.
+skipping) matters: test modules import ``splk`` and may import Playwright, which
+plain ``pytest`` and CI do not have.
 
 Layout: ``tests/ui/<app>/test_*.py``. Evidence for every test lands in
 ``build/reports/ui/<app>/``: screenshots the test takes on purpose, plus a
@@ -16,13 +16,12 @@ import os
 
 import pytest
 
-from splk import config
-from splk import ui as splk_ui
-
 if os.environ.get("SPLK_UI") == "1":
+    from splk import config
+    from splk import ui as splk_ui
     # A UI test that saves through a page changes the target; the guard
     # snapshots users, roles and app permissions around every test and puts
-    # them back. See splk.testing. Imported only in UI mode, like Playwright.
+    # them back. See splk.testing. splk and Playwright are imported only in UI mode.
     from splk.testing import (  # noqa: F401
         _environment_guard, _sandbox_session, sandbox, sandbox_client)
 
@@ -33,6 +32,28 @@ UI_DIR = os.path.dirname(os.path.abspath(__file__))
 if os.environ.get("SPLK_UI") != "1":
     # Everything below this directory is invisible to plain pytest.
     collect_ignore_glob = ["*"]
+
+SKIP_REASON = "UI test: run via `splk test --ui <app>` or set SPLK_UI=1"
+
+
+class _SkippedUiModule(pytest.Module):
+    """A UI test file collected without UI mode: skipped whole, never imported."""
+
+    def collect(self):
+        pytest.skip("%s: %s" % (self.nodeid, SKIP_REASON))
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    """Skip a UI test file named on the command line without UI mode.
+
+    pytest collects a file argument despite ``collect_ignore_glob``. Importing
+    it would fail on ``splk`` or Playwright, or its tests would fail on this
+    conftest's fixtures (``config`` is only imported in UI mode), with errors
+    that do not say what to do, so the file is skipped before it is imported.
+    """
+    if os.environ.get("SPLK_UI") == "1":
+        return None
+    return _SkippedUiModule.from_parent(parent, path=module_path)
 
 
 def _app_of(item):
