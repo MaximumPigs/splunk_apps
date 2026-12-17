@@ -11,8 +11,8 @@ create one).
 
 This release has basic authentication and a sign-in step (see
 "Authentication"), a discover step that collects once per item of a list the app
-works out first (see "Discover"), no OAuth or request signing yet, and no retries. See "Out of
-scope" for what the app will not do at all.
+works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
+state"), and no OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
 
 ## Settings
 
@@ -57,6 +57,9 @@ of seconds from 1 to 300` points at the field to correct.
 | `total_page_field` | blank | `page_size` only: dotted path of the total page count in the body. |
 | `zero_based_index` | `false` | `offset_limit` and `page_size`: the API counts from 0. Accepts `1 0 true false yes no t f on off` in any case. |
 | `stop_on_empty_results` | `true` | Every type except `none`: stop when a page holds no records. |
+| `state_tracking` | `false` | `true` keeps values from the records between runs and makes `${state.<key>}` available; see "Saved state". Accepts `1 0 true false yes no t f on off` in any case. |
+| `state_update_expression` | `latestTime=_time` | Comma-separated `key=path`: which value of each record is kept. |
+| `state_merge_expression` | `latestTime=greatest` | Comma-separated `key=rule`: how a new value replaces the old one (`greatest`, `least`, `latest_written`). |
 | `retry_type` | `backoff` | `backoff`, `static` or `disabled`; see "Retries". |
 | `retry_interval_ms` | `1000` | The first wait before a retry, 0 to 20000 milliseconds; `0` retries at once. |
 | `retry_limit` | `5` | The most retries of one request, 0 to 20; `0` means none. |
@@ -125,9 +128,9 @@ they are numbers, so a field after them (`${earliest.ms}`) is refused.
 and `${token}` when `authentication` is `login` (see "Authentication"); with
 another type it is refused. `${id}` and the fields of an item work when a
 `discover_type` is set (see "Discover") and are refused without one, with a message
-that names `discover_type`. `${state.<key>}` is part of the language, but the feature
-that supplies it is not built yet, so using it is refused with a message saying what
-is missing. `${secret}` needs a name (`${secret:<name>}`); without one it is refused
+that names `discover_type`. `${state.<key>}` is the saved state (see "Saved state") and
+works in the collect settings when `state_tracking` is `true`; without it, it is refused with a
+message that names `state_tracking`. `${secret}` needs a name (`${secret:<name>}`); without one it is refused
 when the input is saved. A literal `${` is written `$${`; a `$` not followed by `{` is
 ordinary text.
 
@@ -157,8 +160,8 @@ comes out empty is not sent, which makes two parameters mutually exclusive:
  {"name": "streamPosition", "value": "${if state.position != null then state.position}"}]
 ```
 
-(That pair needs saved state, which is not built yet; today a condition can
-test `earliest` and `latest`.) A literal empty value (`"value": ""`) is still
+(That pair uses saved state: set `state_tracking = true` and `state_update_expression =
+position=<path>`; see "Saved state".) A literal empty value (`"value": ""`) is still
 sent as `name=`.
 
 **Conditions** are comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`; `===` and `!==`
@@ -294,6 +297,98 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
   says so. The limit is fixed.
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
+
+## Saved state
+
+With `state_tracking = true` a collector keeps a few values from the records it indexed and
+reads them back on its next run, so it can carry on from where the last run stopped. It is off by
+default, and with it off no call is made to the KV store and nothing about a run changes.
+
+**Where it is kept.** In the KV store collection `restcollector_state` of this app: one record
+per collector, and with a `discover_type` one per discovered item. The KV store survives
+restarts; the collector's checkpoint file (which holds
+only the time range, see "Time range") is local to one node and cannot be read by an endpoint.
+The KV store has to be running where the input runs: a heavy forwarder with the KV store disabled
+cannot use state tracking, and each run says so in `restcollector.log` and collects nothing.
+
+**What is kept.** `state_update_expression` is comma-separated `key=path`. For each record that was
+indexed, the key takes the value at the dotted path into the record, with the path rules of the
+template language: a number picks a list element (`items.0.id`), a missing part is empty. The
+record is what is indexed, so a discovered item's fields count (a discovered item without a plain
+`id` is known by its whole text, or by a hash of it when that is over 512 characters). The path `_time` is the event's
+time, which today is the end of the run for every event (see "Results"); a record field that is
+itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last run
+that collected anything. A record without the path adds nothing. Values are text of at most 2048
+characters (no control character but tab) or finite numbers; a boolean, object, list or longer
+text is skipped, and the run logs one warning per key with the count. A collector keeps at most
+24 keys, named with letters, digits, `_` or `-`, starting with a letter or `_`. A record holds at
+most 24 keys and 64 KB, keys set through the endpoint included: a value that would put it over is
+not saved, that key keeps its old value, the rest are saved, and the run logs a warning naming the
+key (`state key cursor was not saved: it would put the saved state over 24 keys or 64 KB`).
+
+**How a new value replaces the old one.** `state_merge_expression` is comma-separated `key=rule`,
+and every key must be one of the update expression's. `greatest` and `least` keep the larger or
+smaller of two numbers, or of two texts by code point; a value of the other kind (a number
+against text) replaces the old one. `latest_written` keeps the newest value, and is the rule of a
+key with no rule. The default is `latestTime=greatest`. Within a run the values merge record by
+record; at the end the run's values merge into the record *as it is then*, not as it was read, so a
+change or delete made through the endpoint while the run was going is respected (one that lands
+between the run's last read and its write is overwritten).
+
+**Using it.** `${state.<key>}` is the saved value in the URL, parameter names and values, header
+values and the body of the collect request, the same for every page of that collect, and empty on
+the first run (`${state.cursor|default("0")}` supplies a first value). `${state}` without a key and
+`${state.a.b}` are refused when the input is saved, and so is `${state.<key>}` with
+`state_tracking` off. It is not available in the discover request or the sign-in settings: they
+run before any item exists, and discovered items each have their own state. A value from a
+response is sent as it is: put `|urlencode` on it in a URL, and do not put one inside a JSON body
+unless you trust the API (there is no JSON escaping yet).
+
+**When it is written.** After the events it describes were handed to Splunk, and only those: the
+state is updated page by page as each page is flushed, and written when the collect ends. A run
+that failed part-way (a page that answered an error, a stop) still writes what its earlier pages
+indexed, and says so (`state saved for what was indexed before the failure`), except for a key read
+from `_time`, which is the end of the whole window and is saved only by a run that finished; the
+time range does not move, so the next run covers the window again. A run that collected nothing writes nothing.
+With discover each item has its own record, keyed by its `id` when it has a plain one (text, a
+number or a boolean) and otherwise by the whole item, so an item whose other fields change keeps
+its state; items never write each other's records, and one item failing does not stop the others'
+state being saved.
+
+**When the store fails.** If the state cannot be read the run fails before sending any request
+(`the saved state could not be read (the KV store answered HTTP 503); nothing was collected`, or,
+before the restart that follows an install, that the KV store has no `restcollector_state`
+collection yet). If
+it cannot be written the run fails and the time range does not move (`the saved state could not be
+written (...); the next run may collect this run's records again`). With discover either ends
+the run. The log shows the HTTP status and never a key or a value.
+
+**View, change and delete.** `/services/restcollector/state` (exposed through Splunk Web's proxy, `web.conf`), as the
+signed-in user:
+
+* `GET ?collector=<name>[&skip=N]` answers `{"collector", "records": [{"key", "item", "state",
+  "updated"}], "more"}`, at most 100 records a call, `"records": []` when there is none. `item` is
+  empty for a collector without discover and the item's text (a JSON string for a plain id) with it.
+* `POST {"action": "set", "collector": "<name>", "state": {...}}` replaces the collector's state
+  (no merge: what you send is what is kept). With discover, add `"key": "<64 hex from GET>"` to
+  change one item's record; without a key a collector that uses discover is refused, and so is a
+  collector that does not exist. The values follow the limits above.
+* `POST {"action": "delete", "collector": "<name>"[, "key": "..."]}` deletes one record or all the
+  collector's, and answers `{"deleted": n}`. The next run then collects as the first did.
+
+A wrong request answers 400 naming the key or field (never echoing a value), a key that is not the
+collector's 404, a body over 128 KiB 413, and another method 405. Only `admin` and `sc_admin` may
+read or change state (it can hold an API cursor): any other role gets 403. The endpoint uses the
+caller's own session, never a stronger one. Deleting a collector leaves its state record behind
+until you delete it here.
+
+```
+state_tracking = true
+collect_url = https://api.example.com/events?order=asc
+collect_params = [{"name": "after", "value": "${state.newest|default(\"0\")}"}]
+state_update_expression = newest=sequence
+state_merge_expression = newest=greatest
+```
 
 ## Retries
 
@@ -562,6 +657,12 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   parameter, a header, a cursor or a body (the one value from a response it holds is the label of
   a failed discovered item, see "Discover"), and an error is described by what went wrong,
   not by the library's own text (which can hold the host name).
+* **Saved state** is in the KV store collection `restcollector_state`, which only `admin` and
+  `sc_admin` can read or write (`metadata/default.meta`), because a value can be an API cursor or a
+  token a response carried. A value is never logged or written to an event by the app. The state
+  endpoint calls splunkd with the caller's own session, validates every field and value before
+  anything is stored (at most 24 keys, 2048 characters a value, 64 KB a record, 128 KiB a request)
+  and builds its one query from a checked name.
 * Writes to the app's objects need `admin` or `sc_admin`.
 
 ## Out of scope
@@ -574,7 +675,10 @@ HTTP, user-supplied code, output throttling, and custom event-breaking rules
 
 Standalone and distributed Splunk Platform and Splunk Cloud, on a search head or
 a heavy forwarder. Not supported in a search head cluster: every member would
-run the input and index each record once per member.
+run the input and index each record once per member. State tracking needs the KV store to be
+running where the input runs (see "Saved state"). The first install of this version registers the
+endpoint and the collection with splunkd, which takes a splunkd restart; until then each run of a
+collector with state tracking fails before sending any request, and its log says to restart Splunk.
 
 ## Licence
 

@@ -559,10 +559,10 @@ def test_a_bad_template_names_the_entry_and_the_part():
 
 
 @pytest.mark.parametrize("root,needs", [
-    ("state.cursor", "saved state"),
+    ("state.cursor", "state_tracking = true"),
 ])
 @pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
-def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
+def test_a_placeholder_that_needs_a_setting_is_refused_saying_which(root, needs, where):
     text = "${%s}" % root
     raw = {
         "url": {"collect_url": URL + "?a=" + text},
@@ -572,7 +572,7 @@ def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(roo
         "body": {"collect_method": "post_with_body", "collect_body": text},
     }[where]
     error = refused(**raw)
-    assert needs in str(error) and "this version has none yet" in str(error)
+    assert needs in str(error)
     assert "position" in str(error)
 
 

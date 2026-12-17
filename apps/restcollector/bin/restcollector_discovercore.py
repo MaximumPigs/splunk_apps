@@ -226,7 +226,7 @@ def missing_fields(item, names):
 
 def template_uses(settings):
     """``{item field: first collect setting that uses it}`` in order of use."""
-    roots = core.roots_for(settings.authentication)
+    roots = core.roots_for(settings.authentication, settings.state)
     found = {}
 
     def look(text, setting):
@@ -282,6 +282,10 @@ def _renamed(exc, text, name):
     """The refusal of the discover request's ``${id}``: it runs before any item
     is known, so the collect-side advice would send the admin the wrong way."""
     message = exc.message
+    if "which needs state_tracking" in message:
+        message = message.replace(
+            "which needs state_tracking = true",
+            "which the discover request cannot use: state is kept per discovered item")
     if "which needs discover_type" in message:
         message = message.replace(
             "which needs discover_type (see the README's Discover)",

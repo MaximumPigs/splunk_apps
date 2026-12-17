@@ -255,14 +255,14 @@ def parse_auth(raw, settings):
         raise core.SettingError("login_body", "must be at most %d characters" % core.MAX_BODY_LENGTH)
     if "\x00" in body_text:
         raise core.SettingError("login_body", "must not contain a NUL character")
-    body_template = core.compile_template(body_text, "login_body", roots=LOGIN_ROOTS)
+    body_template = core.compile_template(body_text, "login_body", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE)
 
     headers = core.parse_pairs(_text(raw, "auth_request_headers"), "auth_request_headers",
                                LOGIN_ROOTS)
     uses_password = "password" in body_template.roots
     for _, value in headers:
         uses_password = uses_password or "password" in core.compile_template(
-            value, "auth_request_headers", roots=LOGIN_ROOTS).roots
+            value, "auth_request_headers", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE).roots
 
     from_header = _header_name(raw, "token_from_header")
     attribute = _text(raw, "token_attribute")
@@ -285,7 +285,8 @@ def parse_auth(raw, settings):
         raise core.SettingError("authorize_expression", "must be at most %d characters"
                                 % core.MAX_VALUE_LENGTH)
     authorize_template = core.compile_template(authorize, "authorize_expression",
-                                               roots=AUTHORIZE_ROOTS)
+                                               roots=AUTHORIZE_ROOTS,
+                                               no_state=core.SIGN_IN_NO_STATE)
     if "token" not in authorize_template.roots:
         raise core.SettingError("authorize_expression", "must contain ${token}, where the token "
                                                         "goes")
@@ -306,7 +307,7 @@ def build_login_request(auth, password, resolver):
     headers = []
     for number, (name, value) in enumerate(auth.login_headers, 1):
         where = "entry %d" % number
-        value_template = core.compile_template(value, "auth_request_headers", roots=LOGIN_ROOTS)
+        value_template = core.compile_template(value, "auth_request_headers", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE)
         text = core._header_value(
             core.render_template(value_template, context, "auth_request_headers", where + ": the value"),
             where, "auth_request_headers")

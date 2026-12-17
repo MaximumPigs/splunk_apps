@@ -111,13 +111,15 @@ LATER_ROOTS = {
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
     "id": "uses ${id}, which needs discover_type (see the README's Discover)",
-    "state": "uses ${state.<key>}, which needs saved state; this version has none yet",
+    "state": "uses ${state.<key>}, which needs state_tracking = true",
 }
 
 
-def roots_for(authentication):
-    """The roots a collect template may use under one authentication type."""
-    return AVAILABLE_ROOTS + (("token",) if authentication in TOKEN_TYPES else ())
+def roots_for(authentication, state=False):
+    """The roots a collect template may use under one authentication type.
+    ``state`` (state_tracking is on) adds ``state``."""
+    return (AVAILABLE_ROOTS + (("token",) if authentication in TOKEN_TYPES else ())
+            + (("state",) if state else ()))
 
 SETTING_NAMES = (
     "collect_url", "collect_method", "collect_verb", "collect_body",
@@ -172,10 +174,26 @@ class RedirectRefused(Exception):
 # the admin typed. ``item_fields`` lets ${name} be a discovered item's field.
 Settings = namedtuple("Settings", [
     "collect_url", "method", "verb", "body", "params", "headers",
-    "timeout", "data_field", "interval", "authentication", "prefix", "item_fields",
-], defaults=("none", "collect", False))
+    "timeout", "data_field", "interval", "authentication", "prefix", "item_fields", "state",
+], defaults=("none", "collect", False, False))
 
 PreparedRequest = namedtuple("PreparedRequest", ["method", "url", "headers", "body"])
+
+
+_TRUE_WORDS = ("1", "true", "yes", "t", "on")
+_FALSE_WORDS = ("0", "false", "no", "f", "off")
+
+
+def parse_flag(raw, name, default):
+    """A true/false setting, in the words every restcollector flag accepts."""
+    text = _text(raw, name).lower()
+    if not text:
+        return default
+    if text in _TRUE_WORDS:
+        return True
+    if text in _FALSE_WORDS:
+        return False
+    raise SettingError(name, "must be true or false (1, 0, true, false, yes, no, t, f, on or off)")
 
 
 def _text(raw, name):
@@ -244,7 +262,12 @@ def _check_text_chars(setting, text, what):
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
 
 
-def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False):
+SIGN_IN_NO_STATE = ("uses ${state.<key>}, which the sign-in settings cannot use: they run once "
+                    "per run, before any collect request")
+
+
+def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False,
+                     no_state=None):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
@@ -262,10 +285,20 @@ def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields
             continue
         if item_fields and root not in RESERVED_ROOTS:
             continue
-        reason = LATER_ROOTS.get(root)
+        reason = no_state if root == "state" and no_state else LATER_ROOTS.get(root)
         if reason is None:
             reason = ("unknown placeholder; the placeholders are %s" % ", ".join(roots))
         raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
+    if "state" in roots:
+        with_fields = {position for root, position in parsed.field_uses if root == "state"}
+        for root, position in parsed.root_uses:
+            if root == "state" and position not in with_fields:
+                raise SettingError(setting, "%sposition %d: uses ${state} without a key; write "
+                                            "${state.<key>}" % (prefix, position))
+        for root, position in parsed.deep_uses:
+            if root == "state":
+                raise SettingError(setting, "%sposition %d: a saved state value has no fields; use "
+                                            "${state.<key>}" % (prefix, position))
     # earliest and latest are numbers: a field after them would always come
     # out empty, which drops the parameter without a word.
     for root, position in parsed.field_uses:
@@ -416,7 +449,8 @@ def parse_settings(raw, item_fields=False, prefix="collect"):
     authentication = _text(raw, "authentication").lower() or "none"
     if authentication not in AUTH_TYPES:
         raise SettingError("authentication", "must be one of %s" % ", ".join(AUTH_TYPES))
-    roots = roots_for(authentication)
+    state = prefix == "collect" and parse_flag(raw, "state_tracking", False)
+    roots = roots_for(authentication, state)
     url_name, method_name, verb_name = prefix + "_url", prefix + "_method", prefix + "_verb"
     body_name, params_name, headers_name = prefix + "_body", prefix + "_params", prefix + "_headers"
 
@@ -479,7 +513,7 @@ def parse_settings(raw, item_fields=False, prefix="collect"):
             raise SettingError("interval", interval_message)
 
     return Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
-                    authentication, prefix, item_fields)
+                    authentication, prefix, item_fields, state)
 
 
 # ------------------------------------------------------------- time range
@@ -525,7 +559,7 @@ def _drop_query_names(query, names):
     return "&".join(kept)
 
 
-def build_request(settings, earliest, latest, page=None, extra_context=None, item=None):
+def build_request(settings, earliest, latest, page=None, extra_context=None, item=None, state=None):
     """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
@@ -539,6 +573,8 @@ def build_request(settings, earliest, latest, page=None, extra_context=None, ite
     Its ``url`` is a next-page URL, used as given; the method, headers and
     body stay those of the first request.
 
+    ``state`` is the saved state (``${state.<key>}``); empty on a first run.
+
     ``item`` holds the fields of the discovered item. They go into the context
     first, so earliest, latest and what authentication supplies (``token``,
     ``secret``) always win over an item field of the same name.
@@ -546,7 +582,9 @@ def build_request(settings, earliest, latest, page=None, extra_context=None, ite
     context = dict(item or {})
     context.update({"earliest": earliest, "latest": latest})
     context.update(extra_context or {})
-    roots = roots_for(settings.authentication)
+    # After the item's fields: the name is reserved, so an item cannot replace it.
+    context["state"] = dict(state or {})
+    roots = roots_for(settings.authentication, settings.state)
     fields = settings.item_fields
     url_name = settings.prefix + "_url"
     params_name = settings.prefix + "_params"
@@ -699,15 +737,21 @@ def iter_records(body, content_type, data_field):
     return iter_records_from(parse_body(body, content_type), data_field)
 
 
-def iter_records_from(parsed, data_field, add=None):
+def iter_records_from(parsed, data_field, add=None, observe=None):
     """``iter_records`` for a body ``parse_body`` has already read, so a
     paging run decodes and parses each page once.
 
     ``add(record)`` returns the record to write (discover adds the item's
     fields to a JSON object); it must not change its argument.
+
+    ``observe(record)`` sees each record (the object that is indexed; ``None``
+    for a response that is not JSON) just before it is serialised, for saved
+    state.
     """
     if not parsed.is_json:
         raw = parsed.text.strip()
+        if raw and observe is not None:
+            observe(None)
         return iter([clean_text(raw)] if raw else [])
     data = parsed.data
     if data_field:
@@ -717,8 +761,16 @@ def iter_records_from(parsed, data_field, add=None):
     records = data if isinstance(data, list) else [data]
     if add is not None:
         records = (add(record) for record in records)
+    if observe is not None:
+        records = _observed(records, observe)
     return (clean_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
             for record in records)
+
+
+def _observed(records, observe):
+    for record in records:
+        observe(record)
+        yield record
 
 
 def extract_records(body, content_type, data_field):

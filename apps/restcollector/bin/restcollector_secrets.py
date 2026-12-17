@@ -54,7 +54,7 @@ def make_transport(host):
     return binding.handler(timeout=TIMEOUT, verify=True, context=ssl.create_default_context())
 
 
-def _refuse_redirects(transport, statuses):
+def refuse_redirects(transport, statuses, error=SecretStoreError):
     """Turn a 3xx into a failure: the SDK accepts any status under 400 as an
     answer and would read the body of a redirect as the secret. A status of 400
     or more is left to the SDK, whose 404-to-KeyError mapping is the one used.
@@ -66,7 +66,7 @@ def _refuse_redirects(transport, statuses):
         statuses.append(status)
         if status < 400 and not 200 <= status < 300:
             response["body"].close()
-            raise SecretStoreError(status)
+            raise error(status)
         return response
     return send
 
@@ -90,7 +90,7 @@ def make_reader(server_uri, session_key, transport=None):
     service = client.Service(
         scheme="https", host=parts.hostname, port=port or 8089, token=session_key,
         owner="nobody", app=APP,
-        handler=_refuse_redirects(transport or make_transport(parts.hostname), statuses))
+        handler=refuse_redirects(transport or make_transport(parts.hostname), statuses))
 
     def read(name):
         # Percent-encoded here and passed as already encoded, so the name stays

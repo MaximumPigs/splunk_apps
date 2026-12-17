@@ -220,6 +220,31 @@ retry_connection_reset = <boolean>
 * A connection closed or reset before the response was complete is retried, up
 * to retry_limit. A POST that was reset may be sent twice. Default: true.
 
+# ------------------------------------------------------------- saved state
+#
+# Values kept between runs in the KV store collection restcollector_state, one
+# record per collector (and per discovered item), and given back as
+# ${state.<key>} in the collect settings; empty on the first run. They are
+# readable and changeable through /services/restcollector/state. See the
+# README's Saved state.
+
+state_tracking = <boolean>
+* true keeps the values state_update_expression names. Default: false.
+* Needs the KV store to be running where the input runs.
+
+state_update_expression = <string>
+* Comma-separated key=path. For each record that was indexed, the key takes the
+* value at the dotted path in the record (for example cursor=data.next, or
+* items.0.id); _time is the event's time. A record without the path adds
+* nothing. Values are text of up to 2048 characters or numbers, up to 24 keys.
+* Default: latestTime=_time (the end of the last run that collected anything).
+
+state_merge_expression = <string>
+* Comma-separated key=rule: how a value from this run replaces the saved one.
+* greatest and least keep the larger or smaller number (or text, by code point);
+* latest_written keeps the newest value. A key with no rule is latest_written.
+* Every key must be one of state_update_expression. Default: latestTime=greatest.
+
 # ---------------------------------------------------------------- discover
 #
 # Discover works out a list of items first, then runs one collect per item, one

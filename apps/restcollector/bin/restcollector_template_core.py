@@ -351,6 +351,9 @@ class _Parser:
         # [(root, position)] of each path with a field after the root, so a
         # caller can refuse one on a root that has no fields (a number).
         self.field_uses = []
+        # [(root, position)] of each path with more than one field after the
+        # root, for a root whose values have no fields of their own.
+        self.deep_uses = []
 
     # -- helpers
 
@@ -499,6 +502,8 @@ class _Parser:
         self.uses.append((root, start + 1))
         if segments:
             self.field_uses.append((root, start + 1))
+        if len(segments) > 1:
+            self.deep_uses.append((root, start + 1))
         return _Path(root, tuple(segments))
 
     def value(self):
@@ -626,8 +631,9 @@ class _Parser:
 class Template:
     """A parsed text with placeholders. ``render(context)`` returns text."""
 
-    def __init__(self, parts, root_uses, field_uses=()):
+    def __init__(self, parts, root_uses, field_uses=(), deep_uses=()):
         self.parts = parts
+        self.deep_uses = list(deep_uses)
         # [(root name, 1-based position)] in the order they appear, so a
         # caller can refuse a root with the position of its first use.
         self.root_uses = root_uses
@@ -668,7 +674,7 @@ def parse_template(text):
     ``$${`` is a literal ``${``; a ``$`` not followed by ``{`` is literal text,
     so existing URLs with a ``$`` in them are unchanged.
     """
-    parts, literal, uses, field_uses = [], [], [], []
+    parts, literal, uses, field_uses, deep_uses = [], [], [], [], []
     count = 0
     index = 0
     while index < len(text):
@@ -691,13 +697,14 @@ def parse_template(text):
             parts.append(parser.placeholder())
             uses.extend(parser.uses)
             field_uses.extend(parser.field_uses)
+            deep_uses.extend(parser.deep_uses)
             index = parser.pos
         else:
             literal.append("$")
             index = found + 1
     if literal:
         parts.append("".join(literal))
-    return Template([p for p in parts if p != ""], uses, field_uses)
+    return Template([p for p in parts if p != ""], uses, field_uses, deep_uses)
 
 
 def parse_condition(text):

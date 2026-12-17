@@ -1,0 +1,440 @@
+"""Unit tests of saved state in a run of the input: first run, partial failure, discover, store failures."""
+import json
+
+import pytest
+
+import restcollector as rc
+import restcollector_core as core
+import restcollector_statecore as sc
+from test_restcollector_input import (  # noqa: F401  (env is a fixture)
+    API, HOST, NOW, STANZA, FakeTime, FakeWriter, Reply, Transport, env, error_lines, log_text,
+    page_reply, reply_json, state_file, urls)
+
+MARKER = "marker-value-9f3a"
+
+
+class Store:
+    """An in-memory KV store with the adapter's interface, and hooks to break it."""
+
+    def __init__(self):
+        self.documents = {}
+        self.finds = []
+        self.saves = []
+        self.fail_find = None
+        self.fail_save = None
+        self.before_find = None  # called with the key: simulates a change made meanwhile
+
+    def find(self, key):
+        self.finds.append(key)
+        if self.before_find:
+            self.before_find(key)
+        if self.fail_find:
+            raise self.fail_find
+        return self.documents.get(key)
+
+    def save(self, document):
+        if self.fail_save:
+            raise self.fail_save
+        self.saves.append(document)
+        self.documents[document["_key"]] = document
+
+    def state(self, identity=None):
+        document = self.documents.get(sc.record_key(STANZA, identity))
+        return sc.decode_record(document)[0] if document else None
+
+
+def tracked(env, transport, params=None, store=None, writer=None, fake=None, now=NOW, opened=None,
+            flush=None):
+    params = dict({"collect_url": API, "interval": "60", "state_tracking": "true"}, **(params or {}))
+    store = Store() if store is None else store
+    writer = writer or FakeWriter()
+    fake = fake or FakeTime()
+
+    def open_store():
+        if opened is not None:
+            opened.append(1)
+        return store
+    ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
+                    flush=flush or (lambda: None), clock=fake.clock, wall=fake.wall, stop=fake,
+                    open_store=open_store)
+    return ok, writer, store
+
+
+def test_with_tracking_off_the_store_is_never_opened_and_requests_are_unchanged(env):
+    opened = []
+    transport = Transport(Reply(b'[{"id":1}]'))
+    ok, writer, store = tracked(env, transport, {"state_tracking": "false"}, opened=opened)
+    assert ok and not opened and not store.finds and not store.saves
+    assert [e.data for e in writer.events] == ['{"id":1}']
+    assert urls(transport) == [API]
+    assert "state saved" not in log_text(env)
+
+
+def test_the_default_saves_the_runs_end_as_latestTime(env):
+    ok, writer, store = tracked(env, Transport(Reply(b'[{"id":1}]')))
+    assert ok
+    assert store.state() == {"latestTime": NOW}
+    assert {e.time for e in writer.events} == {str(NOW)}
+    document = store.saves[0]
+    assert document["collector"] == "my_collector" and document["item"] == "" and document["updated"] == NOW
+    assert "1 records; state saved in" in log_text(env)
+
+
+def test_nothing_collected_writes_nothing(env):
+    ok, _, store = tracked(env, Transport(Reply(b"[]")))
+    assert ok and store.saves == [] and "state saved" not in log_text(env)
+
+
+PARAMS = {"collect_params": '[{"name":"since","value":"${state.newest|default(\\"0\\")}"}]',
+          "state_update_expression": "newest=epoch", "state_merge_expression": "newest=greatest"}
+
+
+def since(transport, number):
+    return dict(__import__("urllib.parse").parse.parse_qsl(
+        __import__("urllib.parse").parse.urlsplit(transport.requests[number][0].full_url).query))["since"]
+
+
+def test_the_first_run_sends_an_empty_state_and_the_second_the_saved_value(env):
+    first = Transport(Reply(b'[{"epoch":5},{"epoch":9},{"epoch":7}]'))
+    ok, _, store = tracked(env, first, PARAMS)
+    assert ok and since(first, 0) == "0" and store.state() == {"newest": 9}
+    second = Transport(Reply(b'[{"epoch":12}]'))
+    ok, _, store = tracked(env, second, PARAMS, store=store)
+    assert ok and since(second, 0) == "9" and store.state() == {"newest": 12}
+
+
+def test_a_value_that_went_backwards_does_not_move_a_greatest_key(env):
+    store = Store()
+    tracked(env, Transport(Reply(b'[{"epoch":50}]')), PARAMS, store=store)
+    tracked(env, Transport(Reply(b'[{"epoch":20}]')), PARAMS, store=store)
+    assert store.state() == {"newest": 50}
+
+
+def test_a_page_that_fails_still_saves_the_pages_that_were_indexed(env):
+    transport = Transport(page_reply([{"e": 4}, {"e": 8}], "/records?c=1"), Reply(b"x", status=500))
+    ok, writer, store = tracked(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url",
+        "state_update_expression": "top=e", "state_merge_expression": "top=greatest"})
+    assert not ok and len(writer.events) == 2
+    assert store.state() == {"top": 8}
+    assert "state saved for what was indexed before the failure" in log_text(env)
+    assert not __import__("os").path.exists(state_file(env))  # the time range did not move
+
+
+def test_records_written_but_not_flushed_never_reach_the_state(env):
+    calls = []
+
+    def flush():
+        calls.append(1)
+        raise OSError("sink closed")
+    ok, writer, store = tracked(env, Transport(Reply(b'[{"e":3}]')), {"state_update_expression": "top=e"},
+                                flush=flush)
+    assert not ok and len(writer.events) == 1 and store.saves == []
+
+
+def test_state_is_only_what_was_flushed_page_by_page(env):
+    pages = Transport(page_reply([{"e": 1}], "/records?c=1"), page_reply([{"e": 2}], None))
+    seen = []
+    store = Store()
+    ok, _, _ = tracked(env, pages, {"data_field": "items", "pagination_type": "response_body",
+                                    "response_attribute": "next_url", "state_update_expression": "top=e"},
+                       store=store, flush=lambda: seen.append(dict(store.documents)))
+    assert ok and store.state() == {"top": 2}
+    assert seen[-1] == {}  # nothing is written until the collect ends
+
+
+def test_a_value_that_is_not_text_or_a_number_is_skipped_with_one_warning_per_key(env):
+    body = json.dumps([{"v": True}, {"v": [1]}, {"v": "ok"}, {"v": {"a": 1}}]).encode()
+    ok, _, store = tracked(env, Transport(Reply(body)), {"state_update_expression": "k=v"})
+    assert ok and store.state() == {"k": "ok"}
+    warnings = [line for line in log_text(env).splitlines() if "WARNING" in line]
+    assert len(warnings) == 1 and "state key k: 3 values were skipped" in warnings[0]
+    assert "ok" not in warnings[0].split("skipped")[0].split("k:")[1]
+
+
+def test_a_read_failure_fails_the_run_before_any_request(env):
+    store = Store()
+    store.fail_find = sc.StateStoreError(503)
+    transport = Transport()
+    ok, writer, _ = tracked(env, transport, store=store)
+    assert not ok and transport.requests == [] and writer.events == []
+    assert ("collector my_collector: failed: the saved state could not be read (the KV store "
+            "answered HTTP 503); nothing was collected") in log_text(env)
+
+
+def test_a_missing_collection_fails_the_run_before_any_request_and_says_to_restart(env):
+    """Taken as a first run, it would index the window, fail to save and repeat on every run."""
+    store = Store()
+    store.fail_find = sc.StateStoreError(404)
+    transport = Transport()
+    ok, writer, _ = tracked(env, transport, store=store)
+    assert not ok and transport.requests == [] and writer.events == []
+    assert ("collector my_collector: failed: the saved state could not be read: the KV store has no "
+            "restcollector_state collection yet; restart Splunk after installing or upgrading the "
+            "app. Nothing was collected") in log_text(env)
+    assert not __import__("os").path.exists(state_file(env))
+
+
+def test_state_that_would_not_fit_saves_what_does_and_the_run_succeeds(env):
+    """Keys set through the endpoint fill the record: the run's own key is not saved, it says
+    so once, and the run and its time range go on instead of failing on every run."""
+    store = Store()
+    key = sc.record_key(STANZA)
+    kept = {"k%d" % n: "x" * 2000 for n in range(24)}
+    store.documents[key] = sc.encode_record(STANZA, None, kept, 1)
+    ok, writer, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), store=store)
+    assert ok and len(writer.events) == 1 and store.state() == kept
+    assert __import__("os").path.exists(state_file(env))
+    warnings = [line for line in log_text(env).splitlines() if "WARNING" in line]
+    assert len(warnings) == 1
+    assert ("collector my_collector: state key latestTime was not saved: it would put the saved "
+            "state over 24 keys or 64 KB; the key keeps its old value.") in warnings[0]
+
+
+def test_a_key_that_does_not_fit_for_several_items_is_counted_once(env):
+    store = Store()
+    kept = {"k%d" % n: "x" * 2000 for n in range(24)}
+    for identity in ('"a"', '"b"'):
+        store.documents[sc.record_key(STANZA, identity)] = sc.encode_record(STANZA, identity, kept, 1)
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"n":3}]'), Reply(b'[{"n":8}]')), DISCOVER, store=store)
+    assert ok
+    warnings = [line for line in log_text(env).splitlines() if "WARNING" in line]
+    assert len(warnings) == 1 and "state key top was not saved for 2 discovered items" in warnings[0]
+
+
+def test_an_unopenable_store_is_a_read_failure_too(env):
+    transport = Transport()
+    params = dict({"collect_url": API, "state_tracking": "true"})
+    ok = rc.collect(STANZA, params, env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
+                    flush=lambda: None, open_store=None)
+    assert not ok and transport.requests == []
+    assert "the saved state could not be read" in log_text(env)
+
+
+def test_a_write_failure_fails_the_run_and_the_time_range_does_not_move(env):
+    store = Store()
+    store.fail_save = sc.StateStoreError(500)
+    ok, writer, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), store=store)
+    assert not ok and len(writer.events) == 1
+    assert ("failed: the saved state could not be written (the KV store answered HTTP 500); the next "
+            "run may collect this run's records again") in log_text(env)
+    assert not __import__("os").path.exists(state_file(env))
+
+
+def test_an_unreadable_stored_record_is_ignored_with_a_warning(env):
+    store = Store()
+    store.documents[sc.record_key(STANZA)] = {"_key": sc.record_key(STANZA), "state": "garbage"}
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), store=store)
+    assert ok and store.state() == {"latestTime": NOW}
+    assert "the saved state of this collector could not be read and was ignored" in log_text(env)
+
+
+def test_a_change_made_through_the_endpoint_during_the_run_is_respected(env):
+    store = Store()
+    key = sc.record_key(STANZA)
+    store.documents[key] = sc.encode_record(STANZA, None, {"latestTime": 10 ** 12, "cursor": "a"}, 1)
+    calls = []
+
+    def hook(_key):
+        calls.append(1)
+        if len(calls) == 2:  # the read before the write: the admin set it meanwhile
+            store.documents[key] = sc.encode_record(STANZA, None, {"latestTime": 10 ** 12, "cursor": "b"}, 2)
+    store.before_find = hook
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), store=store)
+    assert ok and store.state() == {"latestTime": 10 ** 12, "cursor": "b"}
+
+
+def test_a_record_deleted_during_the_run_gets_only_this_runs_values(env):
+    store = Store()
+    key = sc.record_key(STANZA)
+    store.documents[key] = sc.encode_record(STANZA, None, {"latestTime": 10 ** 12, "other": 1}, 1)
+    calls = []
+
+    def hook(_key):
+        calls.append(1)
+        if len(calls) == 2:
+            store.documents.pop(key, None)
+    store.before_find = hook
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), store=store)
+    assert ok and store.state() == {"latestTime": NOW}
+
+
+def test_no_value_is_ever_logged(env):
+    body = json.dumps([{"tok": MARKER, "id": 1}]).encode()
+    store = Store()
+    ok, _, _ = tracked(env, Transport(Reply(body)), {"state_update_expression": "tok=tok"}, store=store)
+    assert ok and store.state() == {"tok": MARKER}
+    store.fail_save = sc.StateStoreError(500)
+    tracked(env, Transport(Reply(body)), {"state_update_expression": "tok=tok,x=tok"}, store=store)
+    assert MARKER not in log_text(env)
+
+
+def test_a_state_value_goes_into_the_next_request_and_a_bad_one_is_refused_at_render(env):
+    store = Store()
+    tracked(env, Transport(Reply(b'[{"c":"a b&c=d"}]')), {"state_update_expression": "cursor=c"}, store=store)
+    transport = Transport(Reply(b"[]"))
+    ok, _, _ = tracked(env, transport, {"state_update_expression": "cursor=c",
+                                        "collect_url": API + "?q=${state.cursor|urlencode}"},
+                       store=store)
+    assert ok and "q=a%20b%26c%3Dd" in transport.requests[0][0].full_url
+    store.documents[sc.record_key(STANZA)] = sc.encode_record(STANZA, None, {"cursor": "caf\u00e9"}, 1)
+    transport = Transport(Reply(b"[]"))
+    ok, _, _ = tracked(env, transport, {"collect_headers": '[{"name":"X-C","value":"${state.cursor}"}]'},
+                       store=store)
+    assert not ok and transport.requests == []
+
+
+# --------------------------------------------------------------- discover
+
+ITEMS = "https://%s/items" % HOST
+RECORD_URL = "https://%s/records/${id|urlencode}" % HOST
+DISCOVER = {"collect_url": RECORD_URL, "discover_type": "item_list",
+            "discover_items": json.dumps([{"id": "a", "v": 1}, {"id": "b", "v": 2}]),
+            "state_update_expression": "top=n", "state_merge_expression": "top=greatest"}
+
+
+def test_each_discovered_item_has_its_own_record_keyed_by_its_id(env):
+    transport = Transport(Reply(b'[{"n":3}]'), Reply(b'[{"n":8}]'))
+    ok, _, store = tracked(env, transport, DISCOVER)
+    assert ok
+    assert store.state('"a"') == {"top": 3} and store.state('"b"') == {"top": 8}
+    assert store.state() is None
+    assert {d["item"] for d in store.documents.values()} == {'"a"', '"b"'}
+    assert "GET 2 records from 2 discovered items; state saved for 2 items in" in log_text(env)
+
+
+def test_an_item_whose_other_fields_change_keeps_its_state_and_sends_it(env):
+    store = Store()
+    tracked(env, Transport(Reply(b'[{"n":3}]'), Reply(b"[]")), DISCOVER, store=store)
+    changed = dict(DISCOVER, discover_items=json.dumps([{"id": "a", "v": 99}]),
+                   collect_params='[{"name":"since","value":"${state.top}"}]')
+    transport = Transport(Reply(b"[]"))
+    ok, _, _ = tracked(env, transport, changed, store=store)
+    assert ok and since(transport, 0) == "3"
+
+
+def test_one_failed_item_still_saves_the_others_and_the_range_does_not_move(env):
+    transport = Transport(Reply(b'[{"n":3}]'), Reply(b"x", status=500))
+    ok, _, store = tracked(env, transport, DISCOVER)
+    assert not ok and store.state('"a"') == {"top": 3} and store.state('"b"') is None
+    assert "1 of 2 discovered items collected, 1 failed; 1 record; state saved for 1 item; the time range" in log_text(env)
+
+
+def test_a_failed_item_that_indexed_a_page_saves_that_page(env):
+    transport = Transport(page_reply([{"n": 6}], "/r?c=1"), Reply(b"x", status=500), Reply(b"[]"))
+    ok, _, store = tracked(env, transport, dict(DISCOVER, data_field="items", pagination_type="response_body",
+                                                response_attribute="next_url"))
+    assert not ok and store.state('"a"') == {"top": 6}
+
+
+def test_items_saving_while_the_store_changes_keep_the_merged_value(env):
+    """Concurrent discovered items: the write merges into the record as it is then."""
+    store = Store()
+    key_a = sc.record_key(STANZA, '"a"')
+    store.documents[key_a] = sc.encode_record(STANZA, '"a"', {"top": 5}, 1)
+    seen = []
+
+    def hook(key):
+        seen.append(key)
+        # Between item a's read and its write another run saved a higher value.
+        if key == key_a and seen.count(key_a) == 2:
+            store.documents[key_a] = sc.encode_record(STANZA, '"a"', {"top": 40}, 2)
+    store.before_find = hook
+    transport = Transport(Reply(b'[{"n":9}]'), Reply(b'[{"n":2}]'))
+    ok, _, _ = tracked(env, transport, DISCOVER, store=store)
+    assert ok and store.state('"a"') == {"top": 40} and store.state('"b"') == {"top": 2}
+    assert len(store.saves) == 1  # a's merge changed nothing, so nothing was written for it
+
+
+def test_a_store_that_cannot_be_read_ends_a_discover_run_at_once(env):
+    store = Store()
+    store.fail_find = sc.StateStoreError(503)
+    transport = Transport()
+    ok, _, _ = tracked(env, transport, DISCOVER, store=store)
+    assert not ok and transport.requests == [] and len(store.finds) == 1
+    assert "failed: the saved state could not be read (the KV store answered HTTP 503)" in log_text(env)
+
+
+def test_a_store_that_cannot_be_written_ends_a_discover_run_at_once(env):
+    store = Store()
+    store.fail_save = sc.StateStoreError(503)
+    transport = Transport(Reply(b'[{"n":3}]'), Reply(b'[{"n":8}]'))
+    ok, _, _ = tracked(env, transport, DISCOVER, store=store)
+    assert not ok and len(transport.requests) == 1
+    assert "the saved state could not be written" in log_text(env)
+
+
+# --------------------------------------------------------------- settings
+
+def refused_input(**params):
+    with pytest.raises(core.SettingError) as caught:
+        core.parse_settings(dict({"collect_url": API}, **params))
+    return str(caught.value)
+
+
+@pytest.mark.parametrize("where", ["collect_url", "collect_params", "collect_headers", "collect_body"])
+def test_state_placeholders_need_state_tracking(where):
+    raw = {"collect_url": API + "?a=${state.x}"} if where == "collect_url" else {
+        "collect_params": '[{"name":"a","value":"${state.x}"}]',
+        "collect_headers": '[{"name":"X-A","value":"${state.x}"}]',
+        "collect_method": "post_with_body", "collect_body": "${state.x}"}
+    if where != "collect_url":
+        raw = {where: raw[where], **({"collect_method": "post_with_body"} if where == "collect_body" else {})}
+    with pytest.raises(core.SettingError) as caught:
+        core.parse_settings(dict({"collect_url": API}, **raw))
+    assert "uses ${state.<key>}, which needs state_tracking = true" in str(caught.value)
+    parsed = core.parse_settings(dict({"collect_url": API, "state_tracking": "true"}, **raw))
+    assert parsed.state
+
+
+def test_a_bare_state_and_a_deeper_path_are_refused_even_when_tracking_is_on():
+    on = {"state_tracking": "true"}
+    with pytest.raises(core.SettingError, match=r"uses \$\{state\} without a key; write \$\{state.<key>\}"):
+        core.parse_settings(dict(on, collect_url=API + "?a=${state}"))
+    with pytest.raises(core.SettingError, match="a saved state value has no fields; use"):
+        core.parse_settings(dict(on, collect_url=API + "?a=${state.a.b}"))
+    with pytest.raises(core.SettingError, match="state_tracking"):
+        core.parse_settings(dict(on, state_tracking="maybe", collect_url=API))
+
+
+def test_the_discover_request_and_sign_in_settings_refuse_state():
+    base = {"collect_url": API, "state_tracking": "true", "discover_type": "http_request"}
+    with pytest.raises(core.SettingError, match="discover_url: .*which the discover request cannot use"):
+        rc.discovercore.parse_discover(
+            dict(base, discover_url=ITEMS + "?a=${state.x}"),
+            core.parse_settings(dict(base, discover_url=ITEMS), item_fields=True), None)
+    with pytest.raises(core.SettingError, match="login_body: .*sign-in settings cannot use"):
+        rc.auth_core.parse_auth(
+            dict(base, authentication="login", username="u", login_url=API,
+                 login_body="a=${state.x}", token_attribute="t"), core.parse_settings(dict(base, authentication="login"), True))
+
+
+def test_validate_input_refuses_a_bad_state_setting_naming_it():
+    class Definition:
+        metadata = {"name": "x"}
+        parameters = {"collect_url": API, "state_tracking": "true", "state_merge_expression": "a=greatest"}
+    with pytest.raises(ValueError, match="state_merge_expression: a is not a key"):
+        rc.RestCollector().validate_input(Definition)
+
+
+def test_a_failed_run_does_not_save_a_key_read_from_the_event_time(env):
+    """latestTime is the end of the whole window: saved after a failure it would make the next
+    run skip what the failed page never delivered. A cursor read from the records is kept."""
+    transport = Transport(page_reply([{"e": 4}], "/records?c=1"), Reply(b"x", status=500))
+    ok, writer, store = tracked(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url",
+        "state_update_expression": "latestTime=_time,top=e",
+        "state_merge_expression": "top=greatest"})
+    assert not ok and len(writer.events) == 1
+    assert store.state() == {"top": 4}
+    only_time = Transport(page_reply([{"e": 4}], "/records?c=1"), Reply(b"x", status=500))
+    ok, _, store = tracked(env, only_time, {"data_field": "items", "pagination_type": "response_body",
+                                            "response_attribute": "next_url"})
+    assert not ok and store.saves == []
+
+
+def test_a_long_item_is_known_by_its_hash():
+    big = {"name": "x" * 5000}
+    identity = sc.item_identity(big)
+    assert identity.startswith("#") and len(identity) == 65
+    assert identity == sc.item_identity(dict(big))

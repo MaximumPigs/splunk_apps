@@ -398,6 +398,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
     expected |= set(pagination.SETTING_NAMES)
     expected |= set(discovercore.SETTING_NAMES)
     expected |= set(retry.SETTING_NAMES)
+    expected |= {"state_tracking", "state_update_expression", "state_merge_expression"}
     assert set(args) == expected
     for name, node in args.items():
         assert node.find("description").text
