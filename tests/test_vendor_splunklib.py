@@ -104,3 +104,37 @@ def test_extract_returns_the_package_and_its_metadata(tmp_path):
     assert os.path.isfile(os.path.join(root, "splunklib", "__init__.py"))
     assert not os.path.exists(os.path.join(root, "splunklib", "ai"))
     assert open(os.path.join(root, "PKG-INFO"), "rb").read() == PKG_INFO
+
+
+def sdk_files(lib):
+    """The SDK's files under an app's lib/, without the caches an import leaves."""
+    found = {}
+    for base, dirs, files in os.walk(lib):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in files:
+            if name.endswith(".pyc"):
+                continue
+            rel = os.path.relpath(os.path.join(base, name), lib)
+            top = rel.split(os.sep)[0]
+            if top == "SPLUNKLIB_VERSION" or top == "splunklib" or (
+                    top.startswith("splunk_sdk-") and top.endswith(".dist-info")):
+                with open(os.path.join(base, name), "rb") as handle:
+                    found[rel] = handle.read()
+    return found
+
+
+def test_every_app_ships_the_same_sdk_tree():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    trees = {}
+    for app in sorted(os.listdir(os.path.join(root, "apps"))):
+        lib = os.path.join(root, "apps", app, "lib")
+        if os.path.isdir(os.path.join(lib, "splunklib")):
+            trees[app] = sdk_files(lib)
+    assert len(trees) >= 2, "expected at least two apps vendoring splunklib, found %s" % sorted(trees)
+    first, *others = sorted(trees)
+    for app in others:
+        assert sorted(trees[app]) == sorted(trees[first]), (
+            "%s and %s ship different SDK files: %s" % (
+                first, app, sorted(set(trees[app]) ^ set(trees[first]))))
+        changed = [n for n in trees[first] if trees[app][n] != trees[first][n]]
+        assert not changed, "%s and %s differ in %s" % (first, app, changed)
