@@ -256,6 +256,22 @@ want the field genuinely empty.
 - **Output is ordered by `_time`, then by the group-by values**, matching the
   ordering of the `stats by _time, ...` that almost always precedes it.
 
+## App icon
+
+The app ships its own icon in `static/`: a clock, from the MaximumPigs brand set,
+instead of Splunk's grey "App" placeholder. The four files carry Splunk's required
+names and sizes: `appIcon.png` and `appIconAlt.png` at 36x36, `appIcon_2x.png` and
+`appIconAlt_2x.png` at 72x72. They are opaque square tiles.
+
+The app has no pages (`is_visible = false`), so Splunk Web draws the icon nowhere:
+the Apps menu and the home page's app list show only apps with pages, and
+**Manage apps** shows no icon for any app (seen on Splunk Enterprise 10.6.1).
+Splunk still serves the files, at
+`/splunkd/__raw/servicesNS/<user>/fillcontinuous/static/appIcon.png`, so they
+are in place should the app gain a page. To change the icon, replace the files
+with the brand set's files of the same names. There is no `appLogo.png`:
+a square tile does not fit the 160x40 banner.
+
 ## Compatibility
 
 - Splunk Enterprise 9.3 or later, including 10.x, and Splunk Cloud Platform.
@@ -283,7 +299,7 @@ want the field genuinely empty.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.13: 80 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.14: 81 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files
