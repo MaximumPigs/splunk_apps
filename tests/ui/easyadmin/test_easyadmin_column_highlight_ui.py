@@ -38,6 +38,17 @@ def _bg(locator):
     return locator.evaluate("el => getComputedStyle(el).backgroundColor")
 
 
+def _assert_tint_shows(page, root, hover, names=("--ea-bg", "--ea-head", "--ea-effective")):
+    """Item 201: the painted hover tint is not the page's, the header's or a shaded (or amber) cell's
+    own colour. How far it is from them (the faint #f7f9fa it replaced) is pinned by the asset test
+    test_the_light_hover_tint_shows_on_a_plain_cell. A name the page does not define paints as
+    transparent and would make the comparison vacuous, so that is refused."""
+    for name in names:
+        colour = _paint(page, root, name)
+        assert colour != CLEAR, "premise: the page defines %s" % name
+        assert hover != colour, "the hover tint equals %s" % name
+
+
 def _before_bg(locator):
     return locator.evaluate("el => getComputedStyle(el, '::before').backgroundColor")
 
@@ -97,6 +108,7 @@ def test_pointing_at_a_box_tints_its_column_in_both_themes(role_page, child, sho
         assert _lit(page, ROOT) == index
         hover = _paint(page, ROOT, "--ea-hover")
         assert _bg(_col(page, ROOT, index)) == hover
+        _assert_tint_shows(page, ROOT, hover, ("--ea-bg", "--ea-head", "--ea-effective", "--ea-added-bg"))
         assert _bg(plain) == CLEAR, "a plain cell must be transparent so its column shows"
         assert _bg(shaded) == _paint(page, ROOT, "--ea-effective-hover")
         assert _bg(header) == hover and _before_bg(header) == hover
@@ -267,6 +279,7 @@ def test_user_grid_column_highlight(open_view, holder, child, shot):
         assert _lit(page, root) == index
         hover = _paint(page, root, "--ea-hover")
         assert _bg(_col(page, root, index)) == hover
+        _assert_tint_shows(page, root, hover)
         assert _bg(cell) == _paint(page, root, "--ea-effective-hover")
         assert _bg(header) == hover and _before_bg(header) == hover
         assert _underlined(header.locator(".ea-column-name"))

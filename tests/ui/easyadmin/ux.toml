@@ -180,3 +180,32 @@ ready = "#ea_changes table"
 # Splunk's own controls and stay outside the scope.
 scope = "#ea_changes"
 settle_ms = 1500
+
+[views.index_management]
+# The table exists only once the index model has loaded and rendered.
+ready = "#easyadmin-indexes table.ea-table"
+scope = "#easyadmin-indexes"
+settle_ms = 1500
+
+# "How this page works" opened: the wording the table leaves out. The audit can only click, so the
+# review panel (which needs a typed value) is looked at by tests/ui/easyadmin/test_easyadmin_indexes_ui.py.
+[[views.index_management.states]]
+name = "help-open"
+click = ['#easyadmin-indexes .ea-legend summary']
+ready = "#easyadmin-indexes details.ea-help[open]"
+
+# New index... opened: the inline form (item 200). Nothing is typed or staged.
+[[views.index_management.states]]
+name = "new-index-form"
+click = ['#easyadmin-indexes .ea-new-index-open']
+ready = "#easyadmin-indexes .ea-new-index input"
+
+# The first index listed cloned and staged: its row marked new, with the source's settings. Nothing
+# is saved.
+[[views.index_management.states]]
+name = "staged-clone"
+click = [
+    '#easyadmin-indexes .ea-clone',
+    '#easyadmin-indexes .ea-new-index-stage',
+]
+ready = "#easyadmin-indexes th.ea-row-new"

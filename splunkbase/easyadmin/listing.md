@@ -107,6 +107,12 @@ at the next sign-in. It shows each user's last sign-in, and a filter keeps the u
 not signed in for a number of days. Everything staged is saved at once. Users whose roles come
 from LDAP or SAML are listed read-only. Passwords are never typed into the page.
 
+Index management lists every index with its type, app, size, event count and event times, and edits six
+settings of each in bulk: retention, the total, home and cold size limits, bucket size and hot buckets. A
+review lists every change first and warns when one lowers a limit, because lowering a limit can freeze
+and delete older data. It needs the `indexes_edit` capability to save, and cannot create, delete or
+disable an index.
+
 It runs on the search head only, collects no data, and needs no configuration.
 
 
@@ -174,6 +180,15 @@ The app follows the light or dark theme chosen in your Splunk account
 preferences.
 
 The review warns you when a save changes a role you hold yourself.
+
+### Index management
+
+Open **Easy Admin > Index management**. One row per index, with its type, app, size, events and event
+times, and six editable settings: **Retention (seconds)**, **Max total size (MB)**, **Max home size
+(MB)**, **Max cold size (MB)**, **Max bucket size** and **Max hot buckets**. Splunk applies them without
+a restart. **Hide internal indexes** is ticked at first. A value Splunk would refuse is marked as you type
+and blocks **Save**. A change that lowers a limit carries a warning in the review. Saving needs
+`indexes_edit`; without it the page is read-only. **Export CSV** saves the rows shown.
 
 ### User management
 

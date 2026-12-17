@@ -3,7 +3,7 @@
 App ID `easyadmin`. An administration page for Splunk Enterprise and Splunk
 Cloud Platform that makes bulk changes to settings quick and visible.
 
-It has four pages:
+It has five pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
@@ -14,6 +14,11 @@ It has four pages:
   with an unlock and a require-a-new-password action for each user. Change
   any number of cells, then save them all at once. See
   [User management](#user-management).
+- **Index management** lists every index with its type, app, size, event count and
+  event times, and lets you change six of its settings (retention, total, home and
+  cold size limits, bucket size, hot buckets) in bulk: change any number of fields,
+  review them, then save them all at once. It also creates and clones indexes. See
+  [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy, clone,
   re-permission or delete them, then apply all the changes at once. Create a
@@ -224,7 +229,9 @@ its whole column as well as its row, so a box far down a long grid can be
 traced back to its angled name without following the diagonal by eye. The
 column takes the same tint as the row, and its header (the slanted strip and
 the tick-all box) takes it too, with the name underlined, which is the cue that
-still shows where a browser drops background colours. Shaded cells and an added
+still shows where a browser drops background colours. In the light theme the tint is
+a cool grey, dark enough to see on the white grid; it is not blue, which is the
+shaded cells' colour. Shaded cells and an added
 column's amber cells keep their own look (each has a hover shade of its own, as under
 the row tint), and an outlined cell keeps its outline. Moving to a box with the
 keyboard lights its column in the same way. While a box has focus and the
@@ -779,6 +786,136 @@ the server, and read-only users can use it too.
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
 
+## Index management
+
+**Index management** is a single table with a row per index the signed-in account can see,
+sorted by name. It sits between User management and App management in the app's menu. The six
+settings you can change come straight after the name, and what Splunk reports about the index
+follows them. Like the
+other pages it changes nothing until you have reviewed it: type a new value, then **Save** opens
+the review, and **Apply** sends it.
+
+| Column | Holds | Editable |
+| --- | --- | --- |
+| **Index** | The name, with a **Disabled** badge for an index Splunk is not indexing into, and a **read-only** badge for one your account may not change. | No |
+| **Retention (seconds)** | `frozenTimePeriodInSecs`, with "about N days" under the field. | Yes: a whole number, 1 or more |
+| **Max total size (MB)** | `maxTotalDataSizeMB`. | Yes: a whole number, 1 or more |
+| **Max home size (MB)**, **Max cold size (MB)** | `homePath.maxDataSizeMB` and `coldPath.maxDataSizeMB`. 0 means no limit. | Yes: a whole number, 0 or more |
+| **Max bucket size** | `maxDataSize`. | Yes: `auto`, `auto_high_volume`, or 1 to 1,048,576 (MB) |
+| **Max hot buckets** | `maxHotBuckets`. | Yes: `auto`, or a whole number, 1 or more |
+| **Type** | **Events** or **Metrics**. | No |
+| **App** | The app that defines the index. A change is saved in that app (see below). | No |
+| **Size (MB)**, **Events** | `currentDBSizeMB` and `totalEventCount`, as Splunk reports them. | No |
+| **Earliest event**, **Latest event** | Your local time, or **No events** for an empty index. | No |
+| **Home path**, **Cold path** | `homePath` and `coldPath`, as Splunk reports them. | No |
+
+**What Splunk does with them** (observed on 10.6.1 with the live tests, on an index made for
+them): each of the six settings is applied at once. The write is answered, the next read shows the new
+value, and Splunk does not ask for a restart. The page keeps to what Splunk itself accepts:
+`maxDataSize` takes `auto`, `auto_high_volume` or a number up to 1,048,576, and `maxHotBuckets`
+takes `auto` or a number above 0 (Splunk's own messages). It refuses 0 for **Retention** and
+**Max total size** even though it was not tried on Splunk, and a negative number, a decimal or text
+for any field. A leading zero is dropped (`007` is saved as `7`). Each refusal is shown under the field as you
+type and **Save** stays disabled until it is fixed; the server checks every value again and refuses the
+whole request, naming the index and the setting, if one is wrong.
+
+**Where a change is saved.** Splunk refuses a write to an index through any app but the one that
+defines it (HTTP 404, "The sourceApp=... doesn't equal callerApp=..." when tried), so the page saves
+into that app: the **App** column. The app is read from Splunk at the moment of the save and is never
+taken from the page.
+
+**Lowering a limit can delete data.** When a change lowers **Retention**, **Max total size** or
+**Max cold size** (setting a cold limit where there was none counts as lowering), its line in the review says: "Lower
+than now: Splunk may freeze older data at its next check, and freezing deletes it unless the index has a
+frozen archive." The save is not blocked; the note is there so the cost is seen before **Apply**.
+
+### Creating and cloning indexes
+
+**New index...** (in the toolbar) and **Clone...** (under a saved index's name) stage a new index the
+way New role and Clone stage a role on [Role management](#creating-and-cloning-roles): nothing reaches
+Splunk until **Save**, **Apply** and the review. Both open a form above the table:
+
+- **Index name**, checked on every keystroke. **Stage index** (**Stage clone**) stays disabled, and its
+  tooltip says why, until the name will do. **Enter** stages and **Escape** cancels.
+- **Type**: **Events** or **Metrics**, chosen when the index is created. A clone has the type of the
+  index it copies (the form says so).
+- **App**: the app the index is defined in. It lists the enabled apps your account can write to,
+  **Search & Reporting (search)**-style, and starts on `search`, as Splunk's own New Index dialog does. A
+  clone starts in its source's app; when that is not one you can write to (the built-in indexes such as
+  `main` are defined in `system`, which is not an app you can pick), the form starts on `search` (or the
+  first app you can write to) and says why.
+
+**The name.** Lower-case letters, digits, `_` and `-`, starting with a letter or a digit, at most 100
+characters, not already an index (compared without regard to case), not already staged, and not
+`default` or `kvstore`. Splunk was tried with these names on 10.6.1: it refuses a name that starts with
+`_` or `-`, one with a capital (it compares names without regard to case, so `MAIN` answered "already
+exists"), a dot, a space, `/`, `:`, `$` or an accented letter, and `kvstore` as reserved. It took 255
+characters and refused 256, so the page's 100 is its own, shorter limit. **`default` is refused here on
+purpose**: Splunk accepts it, and then writes a `[default]` stanza that becomes the defaults of every index in
+that app, after which creating other indexes failed with a path collision. A name that is the default
+folder of another index (`defaultdb` is the main index's) is refused by Splunk too, so the form says
+which index uses it. The note under the field says which rule a name breaks, in words. The server checks
+all of it again, and refuses a malformed name with HTTP 400 and creates nothing; a name that exists by
+the time of the save (made elsewhere, after the page loaded) is refused for that index only, and the
+others in the save are still created.
+
+**What the new index gets.** A new index's six settings start **empty** with the hint *Splunk default*, and
+an empty one is not sent, so Splunk's own default applies (which a `[default]` stanza can change per
+install). Type values in to set them; they are checked as on a saved row. A **clone** starts with the
+source's type and its six settings (shown as unsaved values you can edit first), but not its paths, its
+data or its disabled state. Home, cold and thawed paths are always Splunk's defaults for the new name
+(shown as *Splunk default*), so creating needs no restart: a create was seen to take effect at
+once on 10.6.1, with no restart message, and every setting sent with it was applied. A source value that
+Splunk would refuse for a new index (a retention of 0, say) is left empty and the message says so.
+
+**On the page.** A staged index is a row at the **top** of the table, with a dashed outline and a **new**
+(or **new, copy of &lt;index&gt;**) badge, so it is not told by colour alone, and an **x** that discards
+it. It follows **Filter indexes** (the staging message says when the filter hides it) and is never hidden
+by **Hide internal indexes**. Its Type and App are filled in; size, events and times are empty. The review lists
+each one ("Create index", or "Create index, copy of &lt;index&gt;", with its type, app and the settings it
+sets), with its own **x**, and the summary counts it: "Create 2 new index(es) and apply 3 change(s) to 1
+index(es)?". **Discard changes**, **Reload** and leaving the page treat a staged index as an unsaved
+change. **Export CSV** never includes one and says how many it left out. At most 100 new indexes can be
+staged at once.
+
+**Apply.** The new indexes are created first, then the edits are written. Each create succeeds or fails on
+its own: a refused one stays staged with Splunk's reason under its name ("Not created: ...") and in the
+message, and the rest go through. After the save the new rows are ordinary saved rows. A name that
+exists after the reload (made elsewhere) is dropped from the staged ones with a line naming it.
+
+**Where, and who.** The new index is created in the app you chose, as you (a call made with your own
+session). It needs `indexes_edit`, and the page offers only enabled apps your account can write to,
+which is stricter than Splunk: a role with `indexes_edit` was seen to create indexes in `search`,
+`easyadmin` and `launcher` without write access to them. An account that can edit indexes but write to
+no app sees **New index...** disabled, with the reason as its tooltip. If Splunk does not list the apps,
+the same button says so and the rest of the page works.
+
+**What the page does not do.** It does not delete or disable an index, and it does not edit the paths or
+the type of an existing index; use **Settings > Indexes** for those. A new index cannot be removed from
+here once it is created, because deleting an index destroys its data.
+
+**Filtering.** **Filter indexes** keeps the indexes whose name contains the text (put a name in double
+quotes to show only that one), after a short pause in typing. **Hide internal indexes** is ticked
+when the page opens, and hides indexes whose name starts with an underscore or that Splunk marks as
+internal; it is not remembered between visits, and an index with an unsaved change stays on show. A line under
+it says how many are hidden. **Export CSV** (**Export filtered CSV** while a filter or the box hides
+rows) saves the saved values of the rows shown, one column for every column above, as
+`easyadmin-indexes-<date>.csv`. Times in the file are UTC.
+
+**Who can change what.** Saving needs `indexes_edit`, which Splunk checks on every write; without it
+the page lists the indexes read-only and says why ("You can see indexes but not change them: your roles
+do not have the `indexes_edit` capability."). The page also asks Splunk, as you, whether you may write each
+index and checks again when you save. A value someone else changed since the page loaded is refused for
+that index ("Changed elsewhere since the page loaded") and the other indexes still save. A save is one
+line per index in `easyadmin.log`, and appears in [Recent changes](#recent-changes) as **Edit index** on
+**Index management**, with the old and new value of each setting. A created index is logged the same way,
+as **Create index**, with its type, the index it copies (or `null`) and the settings it set.
+
+The page changes the indexes of the Splunk instance it runs on. It was not tried on an indexer
+cluster's peers or on Splunk Cloud Platform, where Splunk may refuse an index edit or a create (Splunk
+Cloud Platform creates indexes through its Admin Config Service, which Easy Admin does not call); the
+page then shows Splunk's reason.
+
 ## Role management and User management side by side
 
 The two pages share their controls and behave alike: the filters (**Filter roles** on both,
@@ -855,7 +992,7 @@ added from the **Types** menu.
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
 | **Clone in this app**, in an object's panel | Stages a second object in the same app at once, asking for nothing: `<name>_clone1`, or `_clone2`, `_clone3`... when that name is taken. For a macro with arguments the number goes before the count (`m(1)` becomes `m_clone1(1)`). It shows as a dashed `clone of <name>` row with a ×: see [Cloning an object](#cloning-an-object). |
 | Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
-| A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. |
+| A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. Switching to the **Configuration precedence** tab hides the panel without asking and keeps what you typed in it; **Apps** shows it again as you left it. **Escape** on the precedence tab leaves the hidden panel alone. |
 | **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned, disabled, enabled and deleted, and names each app whose own permissions change. When a staged change leaves an app with no read role, the confirmation adds `No role will have read access to <app>.` New apps are created first and app permissions last. |
 | The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings, a disable or enable, or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
 | **Discard changes** | Drops every staged change, after asking. If an open panel also holds typing that is not staged, the same single question names it too (`Discard the staged changes to 1 object and your edit to the setting "definition" of search macro "x"?`), and declining keeps both. |
@@ -1556,8 +1693,8 @@ Each row is one change:
 | --- | --- |
 | **Time** | When the change was logged, to the second. |
 | **User** | Who made it. |
-| **Page** | **Role management**, **User management** or **App management**. A refused **Save (too large)** names the page it came from: Role management or User management. Refusals logged before version 1.41.0 did not record the page, so they still read **Role or User management**; they are not hidden. |
-| **Action** | What was done: Edit role, Create role, Delete role, Edit user, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
+| **Page** | **Role management**, **User management**, **Index management** or **App management**. A refused **Save (too large)** names the page it came from: Role management, User management or Index management. Refusals logged before version 1.41.0 did not record the page, so they still read **Role or User management**; they are not hidden. |
+| **Action** | What was done: Edit role, Create role, Delete role, Edit user, Edit index, Create index, Move object, Copy object, Clone object, Change object permissions, Change object settings, Delete object, Disable object, Enable object, Create app, Change app permissions, Export app, Export objects. Three more are refusals of a request over the size limit: Save (too large), Apply (too large) and Export (too large). **Change object (refused)** is a change to an object that Splunk refused. |
 | **Changed** | The role, the user or the app. For an object, its type, its name and its app, and the app it went to for a move or a copy (`macro "name" in search to launcher`). For an object export, how many objects. A request refused for its size has no single target and reads **The whole request**. |
 | **Result** | **Applied** when Splunk accepted the change. **Not applied** when Splunk refused it, or when it did not fully take effect (for example a settings edit that did not reach its file). |
 | **Details** | What was written, as the log records it: the attributes of a role edit, the names (never the values) of the settings changed, the permissions set, or Splunk's reason for a refusal. Cut at 300 characters, with `...`. |
@@ -1570,6 +1707,11 @@ instead of showing only an empty table.
 
 What it leaves out: a read of the **Configuration precedence** tab, which changes
 nothing, and the log's diagnostic lines.
+
+A copy or a clone is logged once its permissions are set, so one that Splunk refuses
+the permissions of (and that is removed again) appears only as **Not applied**, not
+also as **Applied**. Before version 1.42.0 the **Applied** line was written first;
+rows logged then stay as they were.
 
 **Who sees it.** The page uses the same access as the rest of the app (`admin` and
 `sc_admin`). A user who can open it but whose roles cannot search `_internal`
@@ -1638,6 +1780,14 @@ capabilities:
   page makes no request for users then, and shows `users not shown`. An editor
   whose list Splunk narrows sees counts of the users that account can see, which
   is the list the link opens.
+- Saving on Index management needs `indexes_edit`, and Splunk checks it, and your permission on each
+  index, on every write: the endpoint has no capability line of its own and adds no privilege (a plain
+  user's save was refused in the live test and changed nothing). Index names are checked against the
+  list Splunk gave you, setting names against the six the page edits, and values before anything is
+  written. Creating an index also needs `indexes_edit` and an enabled app you can write to (checked
+  against Splunk's own list at the moment of the save, never taken from the page); a new index's name is
+  matched against an allow-list, `default` and `kvstore` are refused, and no path is accepted, so an index
+  cannot be pointed at another index's folder. The page talks only to the local Splunk.
 - The app is visible to `admin` and `sc_admin` by default. To open it to
   another role, change the app's read permission with **Permissions...** on the
   App management page, or in **Apps > Manage Apps**.
@@ -1659,7 +1809,7 @@ is handled.
 Exporting an app needs `admin_all_objects` as well, because the files are
 read from disk; a package never holds `passwords.conf`.
 
-Role edits, object moves, copies, permission changes, settings edits (the
+Index edits (the index, its app and the old and new value of each setting, which are not personal data), role edits, object moves, copies, permission changes, settings edits (the
 names of the settings, never their values) and deletions, app creations,
 changes to an app's own permissions and
 app exports (user, app, merged or not, contents, format, file count and size, never content)
@@ -1783,6 +1933,38 @@ one result per user with `status` of `updated`, `unchanged` or `error`, plus
 1023 characters in a `realname`, `email` or `tz` value (HTTP 400 otherwise; the
 model's `fields` give it as `max_length`) and at most 16 MB of request body; a
 larger body is refused with HTTP 413 before it is read, and nothing is written.
+
+### Index management
+
+```
+GET  /services/easyadmin/indexes
+POST /services/easyadmin/indexes
+```
+
+`GET` returns `can_edit` (the caller holds `indexes_edit`), `user_name`, `server_time`, `fields` (the
+six editable settings, each with `name`, `label`, `kind`, `minimum`, `maximum` and `words`), `apps`
+(`[{name, label}]`: the enabled apps the caller can write to, sorted by label; empty without
+`indexes_edit`), `default_app` (`search` when offered, else the first, else null), `apps_error` (why
+`apps` is empty when Splunk would not list the apps, else empty), `max_new` (100) and `name_max` (100),
+and `indexes`. Each index has `name`, `app`, `datatype` (`event` or `metric`), `internal`, `disabled`,
+`editable`, `reason` (why not, or null), `size_mb`, `events`, `earliest` and `latest` (epoch seconds, or
+null), `home_path`, `cold_path` and `values` (each editable setting as text).
+
+`POST` takes `{"changes": [{"index", "field", "value", "previous"}, ...], "new_indexes": [{"name",
+"datatype", "app", "clone_of", "values"}, ...]}` (or form fields `changes` and `new_indexes` holding
+those lists as JSON; `changes` may be empty when `new_indexes` is not). `previous` is the value the page
+loaded: an index whose value differs is refused. A new index's `datatype` is `event` or `metric`, or null
+for a clone (`clone_of` names the index it copies; the server reads that index again and takes its type);
+`app` must be one of the `apps` offered; `values` holds only the six settings, each a non-empty string
+(leave a setting out for Splunk's default). Paths cannot be sent. One bad value, a malformed or reserved
+name, an unknown or unwritable app, an unknown `clone_of`, a name sent twice, more than 100 new indexes
+refuses the whole request with HTTP 400 and writes nothing. Otherwise the answer is
+`{results: [{index, status, message}], created, updated, unchanged, failed}`, `status` being `created`,
+`updated`, `unchanged` or `error` with Splunk's reason. A result of a create also carries `created`:
+`false` for a refused one ("Not created: ..."; a name already in use is one), `true` for an index that
+exists even when `status` is `error` ("Created, but Splunk did not apply ... as written."). The creates are
+done first, then the edits. An `updated` result carries a message only when Splunk took the write but
+could not be asked for the new value afterwards; the page shows it and a Reload shows what Splunk holds. A body over 16 MB is refused with HTTP 413 before it is read.
 
 ### Configuration precedence
 

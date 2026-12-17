@@ -1475,6 +1475,85 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         });
     }
 
+    // ---------------------------------------------------------------- name forms
+    //
+    // The inline form New role and New index share: a heading, a help line, a name field, optional
+    // extra controls, Stage and Cancel, and a live note under the field that says why the name will
+    // not do. What a name must look like, and what staging does, stay with each page; this only
+    // draws the form and the note. ``cls`` is the page's class prefix ("ea-new-role", "ea-new-index"),
+    // so each page keeps its own selectors and its own styles.
+
+    var nameFormSeq = 0;
+
+    // The first free "<source>_copy", "<source>_copy_2", ... of at most ``max`` characters; the
+    // source is cut so the suffix fits. ``isTaken(name)`` says whether a name is in use.
+    function copyName(source, max, isTaken) {
+        var n = 1;
+        for (;;) {
+            var suffix = n === 1 ? '_copy' : '_copy_' + n;
+            var name = source.slice(0, max - suffix.length) + suffix;
+            if (!isTaken(name)) { return name; }
+            n += 1;
+        }
+    }
+
+    // opts: cls, heading, help, label (the name field's), name (its text), stageLabel, extra (jQuery
+    // nodes put between the field and the buttons), onInput(text), onStage(), onCancel(). Enter
+    // stages and Escape cancels. The caller draws the box into the page, then calls nameFormNote.
+    function nameForm(opts) {
+        nameFormSeq += 1;
+        var cls = opts.cls;
+        var $box = el('div', cls).attr({ role: 'group', 'aria-label': opts.heading });
+        $box.append(el('h3', cls + '-title', opts.heading));
+        $box.append(el('p', cls + '-help', opts.help));
+        var inputId = cls + '-name-' + nameFormSeq;
+        var $input = el('input', cls + '-name').attr({
+            type: 'text', id: inputId, spellcheck: 'false', autocomplete: 'off'
+        }).val(opts.name).on('input', function () {
+            opts.onInput($(this).val());
+        }).on('keydown', function (event) {
+            // key names the key in current browsers; which is the older way and what jQuery fills in.
+            if (event.key === 'Enter' || event.which === 13) {
+                event.preventDefault();
+                opts.onStage();
+            } else if (event.key === 'Escape' || event.which === 27) {
+                opts.onCancel();
+            }
+        });
+        var $row = el('div', cls + '-row')
+            .append(el('label', 'ea-label', opts.label).attr('for', inputId))
+            .append($input);
+        $.each(opts.extra || [], function (i, $node) { $row.append($node); });
+        $row.append(el('button', 'btn btn-primary ' + cls + '-stage', opts.stageLabel)
+            .attr('type', 'button').on('click', opts.onStage));
+        $row.append(el('button', 'btn ' + cls + '-cancel', 'Cancel').attr('type', 'button')
+            .on('click', opts.onCancel));
+        return $box.append($row);
+    }
+
+    // The note under the name field, created when there is something to say and updated in place
+    // while the person keeps typing; the field is marked invalid and points at it. Stage is disabled
+    // while the name will not do, and its title says why (even before anything is typed).
+    // check: {valid, message}; opts: busy, validTitle, emptyTitle.
+    function nameFormNote($root, cls, check, opts) {
+        var $box = $root.find('.' + cls);
+        var $input = $box.find('.' + cls + '-name');
+        var $note = $box.find('.' + cls + '-note');
+        $box.find('.' + cls + '-stage').prop('disabled', !!opts.busy || !check.valid)
+            .attr('title', check.valid ? opts.validTitle : (check.message || opts.emptyTitle));
+        if (!check.message) {
+            $input.removeAttr('aria-invalid aria-describedby');
+            $note.remove();
+            return;
+        }
+        if (!$note.length) {
+            $note = el('div', cls + '-note').attr({ role: 'alert', id: cls + '-note-' + nameFormSeq });
+            $box.find('.' + cls + '-row').after($note);
+        }
+        $note.text(check.message);
+        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+    }
+
     function pad(number) {
         return (number < 10 ? '0' : '') + number;
     }
@@ -1507,6 +1586,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         csvCell: csvCell,
         csvText: csvText,
         pad: pad,
+        copyName: copyName,
+        nameForm: nameForm,
+        nameFormNote: nameFormNote,
         keySample: keySample,
         keyCheckbox: keyCheckbox,
         keyList: keyList,

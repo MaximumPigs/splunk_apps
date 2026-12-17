@@ -2005,8 +2005,6 @@ require([
     // message) keeps what was typed. Staging puts the role in state.newRoles; nothing reaches
     // Splunk until Save, which creates new roles before it writes any edit.
 
-    var formSeq = 0;
-
     function roleNameTaken(name) {
         var wanted = name.toLowerCase();
         var found = false;
@@ -2039,13 +2037,9 @@ require([
 
     // The first free "<source>_copy", "<source>_copy_2", ...; the source is cut so it fits.
     function copyName(source) {
-        var n = 1;
-        for (;;) {
-            var suffix = n === 1 ? '_copy' : '_copy_' + n;
-            var name = source.slice(0, ROLE_NAME_MAX - suffix.length) + suffix;
-            if (!roleNameTaken(name) && !state.newRoles[name]) { return name; }
-            n += 1;
-        }
+        return common.copyName(source, ROLE_NAME_MAX, function (name) {
+            return roleNameTaken(name) || !!state.newRoles[name];
+        });
     }
 
     function openForm(cloneOf) {
@@ -2184,60 +2178,32 @@ require([
                 ' are not copied: the clone starts from what is saved.' : '');
     }
 
-    // The note under the name field, created when there is something to say and updated in place
-    // while the person keeps typing; the field is marked invalid and points at it.
     function renderFormNote(check) {
-        var $box = $root.find('.ea-new-role');
-        var $input = $box.find('.ea-new-role-name');
-        var $note = $box.find('.ea-new-role-note');
-        // A disabled button says why (UX S5), even before anything is typed.
-        $box.find('.ea-new-role-stage').prop('disabled', state.busy || !check.valid)
-            .attr('title', check.valid ? 'Stage the role; it is created when you save.'
-                : (check.message || 'Enter a role name first.'));
-        if (!check.message) {
-            $input.removeAttr('aria-invalid aria-describedby');
-            $note.remove();
-            return;
-        }
-        if (!$note.length) {
-            $note = el('div', 'ea-new-role-note').attr({ role: 'alert', id: 'ea-new-role-note-' + formSeq });
-            $box.find('.ea-new-role-row').after($note);
-        }
-        $note.text(check.message);
-        $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
+        common.nameFormNote($root, 'ea-new-role', check, {
+            busy: state.busy, validTitle: 'Stage the role; it is created when you save.',
+            emptyTitle: 'Enter a role name first.'
+        });
     }
 
     function renderForm() {
         var form = state.form;
         if (!form || !state.data.can_edit) { return null; }
-        formSeq += 1;
-        var heading = form.cloneOf ? 'Clone ' + form.cloneOf : 'New role';
-        var $box = el('div', 'ea-new-role').attr({ role: 'group', 'aria-label': heading });
-        $box.append(el('h3', 'ea-new-role-title', heading));
-        $box.append(el('p', 'ea-new-role-help', formHelp(form)));
-        var inputId = 'ea-new-role-name-' + formSeq;
-        var $input = el('input', 'ea-new-role-name').attr({
-            type: 'text', id: inputId, spellcheck: 'false', autocomplete: 'off'
-        }).val(form.name).on('input', function () {
-            form.name = $(this).val();
-            form.touched = true;
-            renderFormNote(roleNameProblem(form.name, true));
-        }).on('keydown', function (event) {
-            if (event.which === 13) {
-                event.preventDefault();
-                stageForm();
-            } else if (event.which === 27) {
-                closeForm();
-            }
-        });
-        $box.append(el('div', 'ea-new-role-row')
-            .append(el('label', 'ea-label', 'Role name').attr('for', inputId))
-            .append($input)
-            .append(el('button', 'btn btn-primary ea-new-role-stage', form.cloneOf ? 'Stage clone' : 'Stage role')
-                .attr('type', 'button').on('click', stageForm))
-            .append(el('button', 'btn ea-new-role-cancel', 'Cancel').attr('type', 'button').on('click', closeForm)));
         // Drawn into the page before the note is judged, so renderFormNote can find the box.
-        return $box;
+        return common.nameForm({
+            cls: 'ea-new-role',
+            heading: form.cloneOf ? 'Clone ' + form.cloneOf : 'New role',
+            help: formHelp(form),
+            label: 'Role name',
+            name: form.name,
+            stageLabel: form.cloneOf ? 'Stage clone' : 'Stage role',
+            onInput: function (text) {
+                form.name = text;
+                form.touched = true;
+                renderFormNote(roleNameProblem(form.name, true));
+            },
+            onStage: stageForm,
+            onCancel: closeForm
+        });
     }
 
     $root.on('click', '.ea-clone', function () {

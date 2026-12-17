@@ -12,6 +12,7 @@
  *
  * Usage: node easyadmin_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
+ *            later_status (optional: an HTTP error status answered to every GET after the first),
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
  *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
  *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
@@ -720,7 +721,12 @@ function ajax(options) {
             xhr.status = 200;
             deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
         } else if (method === 'GET' && url === config.endpoint) {
-            if (config.endpoint_status === 200) {
+            if (config.later_status && modelGets) {
+                // A Reload (or the reload after a save) that fails after the first load succeeded.
+                modelGets += 1;
+                xhr.status = config.later_status;
+                deferred.reject(xhr, 'error', 'error');
+            } else if (config.endpoint_status === 200) {
                 xhr.status = 200;
                 var following = config.later_models || [];
                 var answer = modelGets && following.length ? following[Math.min(modelGets, following.length) - 1] : config.model;
@@ -939,7 +945,8 @@ function writeResult() {
         probes[selector] = document.querySelectorAll(selector).map(function (el) {
             var attrs = {};
             el.attrs.forEach(function (value, name) { attrs[name] = value; });
-            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled };
+            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled,
+                value: typeof el.value === 'string' ? el.value : null };
         });
     });
     fs.writeFileSync(resultPath, JSON.stringify({
@@ -977,8 +984,10 @@ var lastHover = null;   // the element the last hover step pointed at
     try {
         if (step.key) {
             // A key press on whatever has focus; it bubbles to the document like the browser's.
-            dispatch(document.activeElement || document.body, 'keydown',
-                { key: step.key, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
+            // A focused element a redraw has since removed no longer holds focus: the key goes to the body.
+            var focused = document.activeElement;
+            dispatch(focused && document.contains(focused) ? focused : document.body, 'keydown',
+                { key: step.key, which: step.key === 'Escape' ? 27 : 0, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
             drain();
             return;
         }

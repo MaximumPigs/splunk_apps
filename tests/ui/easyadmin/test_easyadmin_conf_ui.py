@@ -5,10 +5,12 @@ and launcher apps (each in its app's local/macros.conf) and deleted after the
 test; the tab must show the clash in btool's global order.
 """
 
+import re
 import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import expect
 
 from splk.rest import SplunkError
 
@@ -258,6 +260,34 @@ def test_unsaved_typing_in_the_panel_is_asked_about_before_leaving(open_view, ma
     page.locator(LINK).click()
     page.wait_for_selector(ROOT + " .ea-stanza")
     assert page.locator(TAB).get_attribute("aria-selected") == "true"
+
+
+def test_the_precedence_tab_hides_the_panel_and_apps_brings_it_back(open_view, macro, shot, page_log):
+    """The panel is fixed over the page, so it must not stay over the precedence tab; switching tab
+    hides it without asking, and Apps shows it again with the unstaged typing in it."""
+    name = macro()
+    page = _open(open_view)
+    _open_object_panel(page, name)
+    panel = page.locator(ROOT + " .ea-panel")
+    panel.locator('button[data-fid="setting-edit:definition"]').click()
+    panel.locator("#ea-edit-value").fill("index=_audit")
+    asked = []
+    page.on("dialog", lambda dialog: (asked.append(dialog.message), dialog.dismiss()))
+
+    page.locator(TAB).click()
+    expect(page.locator(TAB)).to_have_attribute("aria-selected", "true")
+    page.wait_for_selector(STANZAS)   # the screenshot shows the tab drawn, not its loading state
+    expect(page.locator(ROOT + " .ea-panel")).to_have_count(0)
+    expect(page.locator(ROOT)).not_to_have_class(re.compile(r"\bea-panel-open\b"))
+    shot(page, "app_management_precedence_panel_hidden")
+    page.keyboard.press("Escape")   # leaves the hidden panel alone
+
+    page.locator(ROOT + ' button[data-fid="tab:apps"]').click()
+    expect(page.locator(ROOT + " .ea-panel")).to_be_visible()
+    expect(page.locator(ROOT)).to_have_class(re.compile(r"\bea-panel-open\b"))
+    expect(page.locator("#ea-edit-value")).to_have_value("index=_audit")
+    assert asked == []
+    assert page_log(page).page_errors == []
 
 
 def test_staged_changes_survive_the_link(open_view, macro):

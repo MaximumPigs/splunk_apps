@@ -3915,9 +3915,14 @@ require([
 
     function buildPanel() {
         $root.find('.ea-panel').remove();
+        // The panel is fixed over the page and belongs to the Apps tab: on the Configuration
+        // precedence tab it is not drawn, but state.panel is kept (with what was typed in it), so
+        // Apps draws it again as it was left. Every redraw comes through here, including an
+        // answer that lands after the tab switch.
+        var shown = !!(state.panel && state.data && state.tab === 'apps');
         // The stylesheet reserves room beside the toolbar while a panel is open.
-        $root.toggleClass('ea-panel-open', !!(state.panel && state.data));
-        if (!state.panel || !state.data) { return; }
+        $root.toggleClass('ea-panel-open', shown);
+        if (!shown) { return; }
         var $panel = el('aside', 'ea-panel').attr({ role: 'dialog', 'aria-labelledby': 'ea-panel-title' });
         $panel.append(el('button', 'btn btn-link ea-panel-close', 'Close').attr({ type: 'button', 'data-fid': 'panel-close' })
             .on('click', closePanel));
@@ -4415,6 +4420,7 @@ require([
         $body.append($panel);
         if (state.tab === 'conf') {
             $panel.append(renderConfView());
+            buildPanel();
             restore(snap);
             focusArrivedStanza();
             return;
@@ -4706,7 +4712,8 @@ require([
             state.typesOpen = false;
             render();
             $root.find('[data-fid="types-button"]').focus();
-        } else if (state.panel) {
+        } else if (state.panel && state.tab === 'apps') {
+            // Not on the precedence tab: a key press must not discard a panel nobody can see.
             closePanel();
         }
     });

@@ -783,6 +783,62 @@ def test_a_clone_whose_permissions_cannot_be_set_is_removed_again():
     assert "/servicesNS/nobody/search/saved/searches/Report_clone1" not in gateway.objects
 
 
+def _copy_lines(caplog):
+    return [r.getMessage() for r in caplog.records if "action=copy" in r.getMessage() or "action=clone" in r.getMessage()]
+
+
+def test_a_refused_copy_or_clone_logs_no_applied_line_only_the_warning(caplog):
+    # Recent changes reads the INFO line as an applied change: logged before the
+    # permissions step, a refused copy showed as Applied and then as Not applied.
+    source = entry("savedsearch", "Report", "search", owner="alice", sharing="global",
+                   content={"search": "index=x"}, fields={"required": [], "optional": ["search"], "wildcard": []})
+    gateway = FakeGateway([("savedsearch", source)],
+                          refuse_acl=["/servicesNS/nobody/search/saved/searches/Report_clone1",
+                                      "/servicesNS/nobody/myapp/saved/searches/Report"])
+    with caplog.at_level("INFO", logger="easyadmin"):
+        apps.submit_changes(gateway, [change("savedsearch", "Report", "search", clone_as="Report_clone1")], user="admin")
+        apps.submit_changes(gateway, [change("savedsearch", "Report", "search", copy_to="myapp")], user="admin")
+    assert _copy_lines(caplog) == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2 and all("permissions refused" in w for w in warnings)
+
+
+def test_a_refused_copy_that_cannot_be_removed_logs_no_applied_line_either(caplog):
+    source = entry("savedsearch", "Report", "search", owner="alice", sharing="global",
+                   content={"search": "index=x"}, fields={"required": [], "optional": ["search"], "wildcard": []})
+    path = "/servicesNS/nobody/search/saved/searches/Report_clone1"
+    gateway = FakeGateway([("savedsearch", source)], refuse_acl=[path])
+
+    def refuse_delete(target):
+        raise apps.GatewayError(403, "no")
+    gateway.delete_object = refuse_delete
+    with caplog.at_level("INFO", logger="easyadmin"):
+        result = apps.submit_changes(gateway, [change("savedsearch", "Report", "search", clone_as="Report_clone1")])
+    assert result["results"][0]["status"] == "error" and "still in" in result["results"][0]["message"]
+    assert _copy_lines(caplog) == []
+    assert [r.getMessage().split(":")[0].split(" ", 1)[1] for r in caplog.records if r.levelname == "WARNING"] == [
+        'clone of "Report" as "Report_clone1" in search left behind',
+        'clone of "Report" as "Report_clone1" in search']
+
+
+def test_a_shared_and_a_private_copy_each_log_one_line_once_made(caplog):
+    shared = entry("macro", "m1", "search", sharing="global", content={"definition": "x"}, fields=MACRO_FIELDS)
+    private = entry("macro", "mine", "search", owner="alice", sharing="user", content={"definition": "x"},
+                    fields=MACRO_FIELDS)
+    gateway = FakeGateway([("macro", shared), ("macro", private)])
+    with caplog.at_level("INFO", logger="easyadmin"):
+        apps.submit_changes(gateway, [change("macro", "m1", "search", copy_to="myapp"),
+                                      change("macro", "m1", "search", clone_as="m1_clone1"),
+                                      change("macro", "mine", "search", ns="alice", clone_as="mine_clone1")],
+                            user="admin")
+    # Clones run before copies in a request.
+    assert _copy_lines(caplog) == [
+        'user=admin action=clone type=macro app=search to=search owner_ns=nobody name="m1" as="m1_clone1"',
+        'user=admin action=clone type=macro app=search to=search owner_ns=alice name="mine" as="mine_clone1"',
+        'user=admin action=copy type=macro app=search to=myapp owner_ns=nobody name="m1" as="m1"',
+    ]
+
+
 def test_clone_of_an_object_that_has_gone_is_reported():
     gateway = FakeGateway([])
     result = apps.submit_changes(gateway, [change("macro", "m1", "search", clone_as="m1_clone1")])

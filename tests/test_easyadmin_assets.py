@@ -32,6 +32,8 @@ CONTRAST_PAIRS = [
     ("--ea-count-fg", "--ea-count-bg", 4.5),
     ("--ea-input-fg", "--ea-input-bg", 4.5),
     ("--ea-changed", "--ea-bg", 3.0),
+    # The outline of a changed cell (and a focused user name's ring) under the row and column tint.
+    ("--ea-changed", "--ea-hover", 3.0),
 ]
 
 # Only the role management page highlights a staged added column: text on its tint, and the
@@ -103,6 +105,7 @@ SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
     ("easyadmin_users.css", "#easyadmin-users", USERS_CONTRAST_PAIRS),
+    ("easyadmin_indexes.css", "#easyadmin-indexes", USERS_CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 
@@ -377,7 +380,7 @@ def _top_level_functions(source):
     return found
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_apps.js", "easyadmin_indexes.js"])
 def test_shared_helpers_are_not_copied_back(js):
     """Item 155: a helper in easyadmin_common.js must not be defined again, byte for byte, in a
     page script, or a fix made in one place misses the other. A thin wrapper that calls
@@ -434,7 +437,7 @@ def test_the_role_page_gives_a_whole_number_field_its_range_from_the_model():
     assert "9007199254740991" not in source
 
 
-@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("js", ["easyadmin_roles.js", "easyadmin_users.js", "easyadmin_indexes.js"])
 def test_the_role_and_user_pages_check_the_request_cap_before_they_send(js):
     """Item 162: both pages refuse an oversized save themselves, with the shared helpers and the
     shared sentence, before the review opens (item 175). What Apply sends is built again from what is
@@ -476,6 +479,20 @@ def test_the_role_page_mirrors_the_new_role_rules():
     assert "var MAX_NEW_ROLES = 100;" in source
 
 
+def test_the_index_page_mirrors_the_new_index_rules():
+    """Item 200: the page checks a new index's name as it is typed, with its own copy of the
+    server's rule. This keeps the copies equal (a new test: it cannot fail before the change)."""
+    import easyadmin_indexes_core as indexes_core
+    with open(os.path.join(STATIC, "easyadmin_indexes.js"), encoding="utf-8") as handle:
+        source = handle.read()
+    assert indexes_core.INDEX_NAME_RE.pattern.replace("\\Z", "$") == \
+        re.search(r"var INDEX_NAME_RE = /(.*)/;", source).group(1)
+    assert "var INDEX_NAME_MAX = %d;" % indexes_core.MAX_INDEX_NAME in source
+    assert "var MAX_NEW_INDEXES = %d;" % indexes_core.MAX_NEW_INDEXES in source
+    reserved = re.search(r"var RESERVED = \[(.*?)\];", source).group(1)
+    assert re.findall(r"'([^']+)'", reserved) == list(indexes_core.RESERVED_INDEX_NAMES)
+
+
 def test_the_role_page_puts_names_in_the_page_as_text_only():
     """Item 181: the form and the new row take a typed name; none of it goes in as markup."""
     with open(os.path.join(STATIC, "easyadmin_roles.js"), encoding="utf-8") as handle:
@@ -483,7 +500,7 @@ def test_the_role_page_puts_names_in_the_page_as_text_only():
     assert ".html(" not in source and "innerHTML" not in source
 
 
-@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js"])
+@pytest.mark.parametrize("script", ["easyadmin_common.js", "easyadmin_users.js", "easyadmin_indexes.js"])
 def test_the_review_is_drawn_as_text_only(script):
     """Item 175: the review lists role and user names and setting values an admin typed; none of it
     goes in as markup (the roles page is covered by the test above)."""
@@ -495,7 +512,7 @@ def test_the_review_is_drawn_as_text_only(script):
 def test_save_no_longer_asks_with_a_browser_confirm_box():
     """Item 175: the confirmation is the review panel. Only the new-role x keeps a native confirm
     (it asks whether to take staged imports of that role with it)."""
-    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0)):
+    for script, confirms in (("easyadmin_roles.js", 1), ("easyadmin_users.js", 0), ("easyadmin_indexes.js", 0)):
         with open(os.path.join(STATIC, script), encoding="utf-8") as handle:
             source = handle.read()
         assert source.count("window.confirm(") == confirms, script
@@ -527,6 +544,7 @@ def test_legend_samples_share_the_grid_cell_rules(css, page, states):
     ("easyadmin_roles.css", "#easyadmin-roles"),
     ("easyadmin_users.css", "#easyadmin-users"),
     ("easyadmin_apps.css", "#easyadmin-apps"),
+    ("easyadmin_indexes.css", "#easyadmin-indexes"),
 ])
 def test_the_legend_is_not_small_grey_text(css, page):
     """The legend used to be 12px in the muted colour, the smallest and palest text on the page."""
@@ -583,3 +601,21 @@ def test_an_added_column_keeps_its_amber_under_the_column_highlight():
         == ["var(--ea-added-hover)"]
     assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover::before") \
         == ["var(--ea-added-hover)"]
+
+
+@pytest.mark.parametrize("css,root", [("easyadmin_roles.css", "#easyadmin-roles"),
+                                      ("easyadmin_users.css", "#easyadmin-users")])
+def test_the_light_hover_tint_shows_on_a_plain_cell(css, root):
+    """Item 201: on the white grid the row and column under the pointer must be visible, so the
+    light --ea-hover is clearly darker than the page and than the header (the lit column header
+    differs from an unlit one only by this), yet stays a neutral grey: the blue of --ea-effective
+    (a shaded cell) and the amber of an added column must not be mistaken for it."""
+    light = _palette(css, root)
+    hover = light["--ea-hover"]
+    assert contrast(hover, light["--ea-bg"]) >= 1.15
+    assert contrast(hover, light["--ea-head"]) >= 1.06
+    red, _green, blue = _rgb(hover)
+    eff_red, _g, eff_blue = _rgb(light["--ea-effective"])
+    assert blue - red < (eff_blue - eff_red) / 2, "the hover tint must stay grey, not blue like a shaded cell"
+    # Hovering a shaded or amber cell still shows: its own hover shade is darker than its resting one.
+    assert contrast(light["--ea-effective-hover"], light["--ea-bg"]) > contrast(light["--ea-effective"], light["--ea-bg"])

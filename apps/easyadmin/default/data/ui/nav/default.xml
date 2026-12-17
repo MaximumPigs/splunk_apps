@@ -1,6 +1,7 @@
 <nav>
   <view name="role_management" default="true" />
   <view name="user_management" />
+  <view name="index_management" />
   <view name="app_management" />
   <view name="recent_changes" />
 </nav>

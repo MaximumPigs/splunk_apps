@@ -1,0 +1,20 @@
+<!--
+  Simple XML rather than Dashboard Studio on purpose: the page is an editable
+  form (one table of setting fields with one bulk submit), which Studio
+  cannot express. The dashboard is only a host for the script in
+  appserver/static; it runs no searches. version="1.1" selects the current
+  jQuery, which AppInspect requires of any dashboard that loads custom
+  JavaScript. easyadmin_common.js (helpers the pages share) must
+  come first in script=: the page script asks for its module by id.
+-->
+<dashboard version="1.1" script="easyadmin_common.js, easyadmin_indexes.js" stylesheet="easyadmin_indexes.css" hideEdit="true">
+  <label>Index management</label>
+  <description>Every index's retention and size limits. Change any number of them, then save them all at once.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="easyadmin-indexes">Loading indexes...</div>
+      </html>
+    </panel>
+  </row>
+</dashboard>
