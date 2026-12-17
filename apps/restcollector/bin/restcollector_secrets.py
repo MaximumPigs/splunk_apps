@@ -14,7 +14,8 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-"""Reads one secret from Splunk's storage/passwords with the input's own session.
+"""Reads one secret of an account from Splunk's storage/passwords with the
+input's own session.
 
 The only part of authentication that talks to splunkd, and it does so through
 the vendored Splunk SDK (``splunklib.client``) with the input's session key, in
@@ -34,7 +35,7 @@ import urllib.parse
 
 from splunklib import binding, client
 
-from restcollector_auth_core import APP, REALM, SecretStoreError, entity_name
+from restcollector_auth_core import APP, SecretStoreError, account_realm, entity_name
 
 # The management port answers on the loopback address with the self-signed
 # certificate every Splunk installs, so the certificate of a loopback address
@@ -54,7 +55,7 @@ def make_transport(host):
     return binding.handler(timeout=TIMEOUT, verify=True, context=ssl.create_default_context())
 
 
-def _refuse_redirects(transport, statuses):
+def refuse_redirects(transport, statuses, error=SecretStoreError):
     """Turn a 3xx into a failure: the SDK accepts any status under 400 as an
     answer and would read the body of a redirect as the secret. A status of 400
     or more is left to the SDK, whose 404-to-KeyError mapping is the one used.
@@ -66,38 +67,51 @@ def _refuse_redirects(transport, statuses):
         statuses.append(status)
         if status < 400 and not 200 <= status < 300:
             response["body"].close()
-            raise SecretStoreError(status)
+            raise error(status)
         return response
     return send
 
 
-def make_reader(server_uri, session_key, transport=None):
-    """``read(name) -> str | None`` using the input's session key.
+def make_service(server_uri, session_key, error=SecretStoreError, transport=None,
+                 statuses=None, owner="nobody", app=APP):
+    """An SDK ``Service`` that uses ``session_key`` and sends it to splunkd only.
 
-    Reads exactly one entry by name in the app's namespace, never the whole
-    collection, so a name from a setting cannot address another entry.
-    ``None`` means the entry does not exist.
-    """
+    Refuses anything but an https management URL, and turns a 3xx into
+    ``error`` (see ``refuse_redirects``); every status is appended to
+    ``statuses``. Nothing is sent until the first call."""
     parts = urllib.parse.urlsplit(server_uri or "")
     try:
         port = parts.port
     except ValueError:
-        raise SecretStoreError(0) from None
+        raise error(0) from None
     if parts.scheme != "https" or not parts.hostname or not session_key or port == 0:
-        raise SecretStoreError(0)
-    statuses = []
-    # Building the service sends nothing; the first request is the read.
-    service = client.Service(
+        raise error(0)
+    statuses = [] if statuses is None else statuses
+    return client.Service(
         scheme="https", host=parts.hostname, port=port or 8089, token=session_key,
-        owner="nobody", app=APP,
-        handler=_refuse_redirects(transport or make_transport(parts.hostname), statuses))
+        owner=owner, app=app,
+        handler=refuse_redirects(transport or make_transport(parts.hostname), statuses, error))
+
+
+def make_reader(server_uri, session_key, account, transport=None):
+    """``read(name) -> str | None``: a secret of ``account``, using the input's
+    session key.
+
+    Reads exactly one entry by name in the account's realm and the app's
+    namespace, never the whole collection, so a name from a setting cannot
+    address another entry or another account's. ``None`` means the entry does
+    not exist.
+    """
+    realm = account_realm(account)
+    statuses = []
+    service = make_service(server_uri, session_key, SecretStoreError, transport, statuses)
 
     def read(name):
         # Percent-encoded here and passed as already encoded, so the name stays
         # one path segment ("/", "?", "#", ".." and a space included); the SDK
         # would encode a space as "+".
         key = binding.UrlEncoded(
-            urllib.parse.quote(entity_name(REALM, name), safe=""), skip_encode=True)
+            urllib.parse.quote(entity_name(realm, name), safe=""), skip_encode=True)
         del statuses[:]
         try:
             value = service.storage_passwords[key].clear_password

@@ -28,7 +28,8 @@ collect_body = <string>
 * The request body for post_with_body and other. Up to 65536 characters.
 * ${...} templates are replaced. Unless collect_headers sets a
 * Content-Type, it is application/json for a body that starts with { or [,
-* otherwise text/plain; charset=utf-8.
+* otherwise text/plain; charset=utf-8. Put |json on a value inside a JSON string,
+* for example {"id":"${id|json}"}.
 
 collect_params = <JSON array>
 * Request parameters as a JSON array of {"name": "...", "value": "..."} objects, in order;
@@ -40,51 +41,20 @@ collect_headers = <JSON array>
 * Request headers as a JSON array of {"name": "...", "value": "..."} objects. Up to 50.
 * ${...} templates are replaced in values (names stay literal). A header whose
 * value holds a template and comes out empty is not sent. Authorization is accepted
-* only when its value holds a ${secret:<name>}. Proxy-Authorization, Cookie, Host,
+* only when its value holds a ${secret:<name>} (a secret of the collector's account).
+* Proxy-Authorization, Cookie, Host,
 * Content-Length, Transfer-Encoding and Connection are refused.
 
-authentication = none | basic | login
-* How each request is authenticated. Default: none.
-* Every secret lives in storage/passwords (realm restcollector), never in this file.
-* A collector's own password is the entry named <collector>.password; ${secret:<name>}
-* in a template reads the entry named <name> in the same realm. An API key is a
-* header whose value is ${secret:<name>}.
-* basic: sends Authorization: Basic with username and the password.
-* login: signs in once per run at login_url, then sends the token with each request.
-* ${token} is then also available in collect_url, collect_params, collect_headers
-* and collect_body. A 401 answer causes one sign-in again and one retry.
-
-username = <string>
-* Used by basic and login. Required for them. For basic it must not hold a colon.
-* The password is the storage/passwords entry <collector>.password.
-
-login_url = <https URL>
-* Used by login. Required. The URL the sign-in request is POSTed to. Takes no ${...}.
-
-login_body = <string>
-* Used by login. The sign-in request body, up to 65536 characters; ${username},
-* ${password} and ${secret:<name>} are replaced. A body starting with { or [ is sent
-* as JSON, any other as application/x-www-form-urlencoded.
-* Default: username=${username|urlencode}&password=${password|urlencode}
-
-token_from_header = <header name>
-* Used by login. The sign-in response header that holds the token. Set this or
-* token_attribute. With neither, the whole response body (trimmed) is the token.
-
-token_attribute = <string>
-* Used by login. The dotted path of the token in a JSON sign-in response, for
-* example data.token. Set this or token_from_header.
-
-auth_header = <header name>
-* Used by login. The request header that carries the token. Default: Authorization.
-
-authorize_expression = <string>
-* Used by login. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
-
-auth_request_headers = <JSON array>
-* Used by login. Headers sent with the sign-in request only, as a JSON array of
-* {"name": "...", "value": "..."} objects. Up to 50. ${username}, ${password} and
-* ${secret:<name>} are replaced in values.
+account = <string>
+* The name of an account: the credentials (an authentication type and its secrets)
+* defined once in restcollector_accounts.conf and storage/passwords, and chosen here by
+* name. 1 to 64 letters, digits, _ or -, starting with a letter or digit. Blank (the
+* default): no authentication.
+* The account is read at the start of every run; a collector whose account does not
+* exist, or lacks a secret its type needs, fails that run naming the account.
+* ${secret:<name>} in a template reads the secret <name> of this account, and ${token}
+* is available when the account's authentication is login. Neither is available to a
+* collector with no account. See restcollector_accounts.conf.spec.
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
@@ -112,9 +82,21 @@ response_attribute = <string>
 * Required for those two types.
 * A value that is a full https:// URL, or starts with / or ?, is followed as a URL, which
 * must be on the same host and port as collect_url. Any other value is sent as a parameter
-* named after the last part of the path (meta.paging.next sends next=<value>), replacing
-* a parameter of that name in collect_url and collect_params.
+* named by next_parameter, or (when that is blank) after the last part of the path
+* (meta.paging.next sends next=<value>), replacing a parameter of that name in collect_url
+* and collect_params.
 * A missing, null or empty value is the last page.
+
+next_parameter = <string>
+* response_body and response_header only. Optional. The request parameter that carries a
+* next-page value that is not a URL, for an API that returns the cursor under one name and
+* reads it under another (returned as next, read as cursor: next_parameter = cursor).
+* Default: blank, which names the parameter after the last part of response_attribute
+* (meta.paging.next sends next=<value>; the header X-Next-Cursor sends X-Next-Cursor=<value>).
+* A value that is a URL is followed as a URL and next_parameter is not used.
+* A parameter of this name in collect_url and collect_params is replaced.
+* A name has at most 256 characters and no spaces or other whitespace, '=', '&' or
+* control characters; a bad one is refused when the input is saved.
 
 page_limit = <integer>
 * The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
@@ -220,6 +202,31 @@ retry_connection_reset = <boolean>
 * A connection closed or reset before the response was complete is retried, up
 * to retry_limit. A POST that was reset may be sent twice. Default: true.
 
+# ------------------------------------------------------------- saved state
+#
+# Values kept between runs in the KV store collection restcollector_state, one
+# record per collector (and per discovered item), and given back as
+# ${state.<key>} in the collect settings; empty on the first run. They are
+# readable and changeable through /services/restcollector/state. See the
+# README's Saved state.
+
+state_tracking = <boolean>
+* true keeps the values state_update_expression names. Default: false.
+* Needs the KV store to be running where the input runs.
+
+state_update_expression = <string>
+* Comma-separated key=path. For each record that was indexed, the key takes the
+* value at the dotted path in the record (for example cursor=data.next, or
+* items.0.id); _time is the event's time. A record without the path adds
+* nothing. Values are text of up to 2048 characters or numbers, up to 24 keys.
+* Default: latestTime=_time (the end of the last run that collected anything).
+
+state_merge_expression = <string>
+* Comma-separated key=rule: how a value from this run replaces the saved one.
+* greatest and least keep the larger or smaller number (or text, by code point);
+* latest_written keeps the newest value. A key with no rule is latest_written.
+* Every key must be one of state_update_expression. Default: latestTime=greatest.
+
 # ---------------------------------------------------------------- discover
 #
 # Discover works out a list of items first, then runs one collect per item, one
@@ -290,6 +297,10 @@ discover_pagination_type = none | response_body | response_header | rfc5988 | of
 
 discover_response_attribute = <string>
 * As response_attribute, for the discover request. Default: as response_attribute.
+
+discover_next_parameter = <string>
+* As next_parameter, for the discover request. Default: blank; it is not taken from
+* next_parameter.
 
 discover_page_limit = <integer>
 * As page_limit, for the discover request. Default: as page_limit.

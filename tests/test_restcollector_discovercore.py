@@ -128,6 +128,33 @@ def test_reserved_names_keep_their_built_in_meaning():
             core.parse_settings({"collect_url": "https://a.example.test/?q=${%s}" % root}, item_fields=True)
 
 
+# A lone surrogate, built at run time: pytest cannot rewrite an assert holding one.
+LONE = "a" + chr(0xD800)
+
+
+@pytest.mark.parametrize("raw", [
+    {"collect_url": "https://a.example.test/${id|urlencode}"},
+    {"collect_url": "https://a.example.test/x", "collect_method": "post_with_body",
+     "collect_body": '{"id":"${id}"}'},
+])
+def test_an_item_with_a_lone_surrogate_is_refused_naming_the_setting(raw):
+    """An API's "\\ud800" cannot be sent as UTF-8: the run says which setting and where,
+    not "an unexpected error occurred (UnicodeEncodeError)"."""
+    settings = core.parse_settings(raw, item_fields=True)
+    with pytest.raises(SettingError) as info:
+        core.build_request(settings, 10, 20, item=discover.item_context({"id": LONE}))
+    assert "holds an unpaired surrogate" in core.describe_error(info.value)
+    assert str(info.value).split(":")[0] in ("collect_url", "collect_body")
+
+
+def test_an_item_with_a_lone_surrogate_is_sent_through_json():
+    settings = core.parse_settings({"collect_url": "https://a.example.test/x",
+                                    "collect_method": "post_with_body",
+                                    "collect_body": '{"id":"${id|json}"}'}, item_fields=True)
+    request = core.build_request(settings, 10, 20, item=discover.item_context({"id": LONE}))
+    assert json.loads(request.body) == {"id": LONE}
+
+
 def test_a_bare_secret_placeholder_is_refused_when_saved():
     with pytest.raises(SettingError) as info:
         core.parse_settings({"collect_url": "https://a.example.test/?q=${secret}"})
@@ -206,18 +233,24 @@ def test_the_off_host_next_page_refusal_names_discover_url():
 
 
 def test_build_request_names_the_discover_setting_when_a_render_fails():
-    found = parse(dict(HTTP, discover_params='[{"name":"a","value":"${\'abc\'|epoch}"}]'))
+    # Saving refuses it too (see test_the_discover_request_is_checked_when_saved in
+    # test_restcollector_core); a request that skipped saving still fails at run time.
+    found = parse(dict(HTTP))
+    request = found.request._replace(params=[("a", "${'abc'|epoch}")])
     with pytest.raises(SettingError) as info:
-        core.build_request(found.request, 1, 2)
+        core.build_request(request, 1, 2)
     assert str(info.value).startswith("discover_params:")
+    with pytest.raises(SettingError) as saved:
+        parse(dict(HTTP, discover_params='[{"name":"a","value":"${\'abc\'|epoch}"}]'))
+    assert str(saved.value).startswith("discover_params:")
 
 
 def test_discover_headers_may_not_clash_with_the_authentication_header():
     import restcollector_auth_core as auth_core
-    raw = dict(HTTP, collect_url="https://api.example.test/x", authentication="basic", username="u",
+    raw = dict(HTTP, collect_url="https://api.example.test/x",
                discover_headers='[{"name":"Authorization","value":"Basic ${secret:k}"}]')
-    settings = core.parse_settings(raw)
-    auth = auth_core.parse_auth(raw, settings)
+    auth = auth_core.parse_account({"authentication": "basic", "username": "u"})
+    settings = core.parse_settings(raw, authentication="basic", has_account=True)
     with pytest.raises(SettingError) as info:
         discover.parse_discover(raw, settings, auth)
     assert str(info.value).startswith("discover_headers:")

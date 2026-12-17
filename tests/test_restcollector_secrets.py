@@ -23,7 +23,7 @@ ENTRY = (b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:s="http://dev.splunk.
          b'rel="alternate"/><content type="text/xml"><s:dict>%s</s:dict></content></entry></feed>')
 VALUE = ENTRY % b'<s:key name="clear_password">s3cret-value</s:key>'
 URL = ("https://127.0.0.1:8089/servicesNS/nobody/restcollector/storage/passwords/"
-       "restcollector%3Aa%5C%3Ab.password%3A")
+       "restcollector_account_orders%3Aa%5C%3Ab.password%3A")
 
 
 class Transport:
@@ -44,7 +44,7 @@ class Transport:
 
 
 def reader(transport, uri="https://127.0.0.1:8089"):
-    return secrets.make_reader(uri, "sess-key-123", transport)
+    return secrets.make_reader(uri, "sess-key-123", "orders", transport)
 
 
 def headers(message):
@@ -65,11 +65,11 @@ def test_a_name_cannot_leave_its_path_segment():
     transport = Transport()
     reader(transport)("../../x/y?z=1")
     url = transport.requests[0][0]
-    assert url.endswith("/storage/passwords/restcollector%3A..%2F..%2Fx%2Fy%3Fz%3D1%3A")
+    assert url.endswith("/storage/passwords/restcollector_account_orders%3A..%2F..%2Fx%2Fy%3Fz%3D1%3A")
     assert "?" not in url
     transport = Transport()
     reader(transport)("a b")
-    assert transport.requests[0][0].endswith("/restcollector%3Aa%20b%3A")
+    assert transport.requests[0][0].endswith("/restcollector_account_orders%3Aa%20b%3A")
 
 
 def test_ipv6_loopback_is_bracketed_in_the_url():
@@ -128,7 +128,7 @@ def test_a_broken_connection_is_a_store_failure_with_no_text():
                                      ("https://127.0.0.1:notaport", "k"), ("https://127.0.0.1:0", "k")])
 def test_it_refuses_a_server_that_is_not_https_or_a_missing_session(uri, key):
     with pytest.raises(auth.SecretStoreError) as info:
-        secrets.make_reader(uri, key, Transport())
+        secrets.make_reader(uri, key, "orders", Transport())
     assert info.value.status == 0
 
 
@@ -147,7 +147,7 @@ def test_only_a_loopback_address_skips_certificate_verification(monkeypatch):
 def test_the_reader_builds_its_transport_with_make_transport(monkeypatch):
     hosts = []
     monkeypatch.setattr(secrets, "make_transport", lambda host: hosts.append(host) or Transport())
-    assert secrets.make_reader("https://127.0.0.1:8089", "sess-key-123")("a") == "s3cret-value"
+    assert secrets.make_reader("https://127.0.0.1:8089", "sess-key-123", "orders")("a") == "s3cret-value"
     assert hosts == ["127.0.0.1"]
 
 
@@ -176,5 +176,13 @@ def test_the_session_key_goes_to_splunkd_only_not_to_a_proxy(monkeypatch):
     monkeypatch.setenv("https_proxy", "http://proxy.example.test:3128")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:3128")
     monkeypatch.setattr(binding.client, "HTTPSConnection", Connection)
-    assert secrets.make_reader("https://127.0.0.1:8089", "sess-key-123")("a") == "s3cret-value"
+    assert secrets.make_reader("https://127.0.0.1:8089", "sess-key-123", "orders")("a") == "s3cret-value"
     assert connections == [("127.0.0.1", 8089)]
+
+
+def test_each_account_reads_only_its_own_realm():
+    first, second = Transport(), Transport()
+    secrets.make_reader("https://127.0.0.1:8089", "k", "a", first)("password")
+    secrets.make_reader("https://127.0.0.1:8089", "k", "ab", second)("password")
+    assert first.requests[0][0].endswith("/restcollector_account_a%3Apassword%3A")
+    assert second.requests[0][0].endswith("/restcollector_account_ab%3Apassword%3A")

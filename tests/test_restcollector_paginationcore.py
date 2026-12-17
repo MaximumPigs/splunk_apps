@@ -83,6 +83,19 @@ def test_an_explicit_start_wins_over_the_zero_based_default():
     ({"pagination_type": "rfc5988", "stop_on_empty_results": "2"}, "stop_on_empty_results"),
     ({"pagination_type": "page_size", "total_page_field": "a..b"}, "total_page_field"),
     ({"pagination_type": "offset_limit", "total_record_field": "a\x00"}, "total_record_field"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur=sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur&sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\x07sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\x85sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\x7fsor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\u00a0sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\u2028sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\tsor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "cur\ud800sor"}, "next_parameter"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "x" * 257}, "next_parameter"),
+    ({"pagination_type": "response_header", "response_attribute": "X-Next", "next_parameter": "cur sor"}, "next_parameter"),
+    ({"pagination_type": "response_header", "response_attribute": "X-Next", "next_parameter": "x" * 257}, "next_parameter"),
     ({"pagination_type": "response_body", "response_attribute": "n", "last_page_expression": "bare"},
      "last_page_expression"),
     ({"pagination_type": "response_body", "response_attribute": "n", "last_page_expression": "secret:x == 1"},
@@ -196,6 +209,17 @@ def test_a_cursor_over_8192_characters_fails_the_run():
     assert body_pager().advance(FIRST, {"meta": {"paging": {"next": "x" * 8192}}}, [], 1).params
 
 
+@pytest.mark.parametrize("value", ["a\ud800b", "/v1/records?cursor=\udfff"])
+def test_a_next_page_value_with_a_lone_surrogate_fails_the_run_with_a_clear_reason(value):
+    """json.loads turns "\\ud800" into a lone surrogate, which cannot be sent as UTF-8."""
+    for p, data, headers in ((body_pager(), {"meta": {"paging": {"next": value}}}, []),
+                             (pager(pagination_type="response_header", response_attribute="X-N"),
+                              {}, [("X-N", value)])):
+        with pytest.raises(pg.PageRefused) as info:
+            p.advance(FIRST, data, headers, 1)
+        assert "unpaired surrogate" in str(info.value) and value not in str(info.value)
+
+
 def test_last_page_expression_is_evaluated_against_the_body():
     p = body_pager(last_page_expression="more == false", response_attribute="next")
     assert isinstance(p.advance(FIRST, {"more": False, "next": "9"}, [], 1), pg.Stop)
@@ -203,6 +227,93 @@ def test_last_page_expression_is_evaluated_against_the_body():
     # A body that is not an object makes every name null.
     q = body_pager(last_page_expression="more == null", response_attribute="next")
     assert isinstance(q.advance(FIRST, [1], [], 1), pg.Stop)
+
+
+def test_next_parameter_names_the_cursor_parameter_for_a_body_attribute():
+    step = body_pager(response_attribute="next", next_parameter="cursor").advance(
+        FIRST, {"next": "5"}, [], 1)
+    assert step == pg.PageRequest(None, [("cursor", "5")])
+    nested = body_pager(next_parameter=" page[cursor] ").advance(
+        FIRST, {"meta": {"paging": {"next": "5"}}}, [], 1)
+    assert nested.params == [("page[cursor]", "5")]
+
+
+def test_next_parameter_names_the_cursor_parameter_for_a_header():
+    p = pager(pagination_type="response_header", response_attribute="X-Next-Cursor",
+              next_parameter="cursor")
+    assert p.advance(FIRST, {}, [("x-next-cursor", "c1")], 1).params == [("cursor", "c1")]
+
+
+def test_without_next_parameter_the_name_is_still_the_last_part():
+    """Guards the default: passes before the setting existed and after."""
+    assert body_pager(next_parameter="  ").advance(
+        FIRST, {"meta": {"paging": {"next": "abc"}}}, [], 1).params == [("next", "abc")]
+    p = pager(pagination_type="response_header", response_attribute="X-Next-Cursor")
+    assert p.advance(FIRST, {}, [("X-Next-Cursor", "c1")], 1).params == [("X-Next-Cursor", "c1")]
+
+
+@pytest.mark.parametrize("value", ["/v1/records?cursor=5", "?cursor=5",
+                                   "https://api.example.test/v1/records?cursor=5"])
+def test_a_url_value_is_followed_whatever_next_parameter_says(value):
+    step = body_pager(response_attribute="next", next_parameter="cursor").advance(
+        FIRST, {"next": value}, [], 1)
+    assert step.params == [] and step.url.startswith("https://api.example.test/v1/records")
+    header = pager(pagination_type="response_header", response_attribute="X-Next-Url",
+                   next_parameter="cursor").advance(FIRST, {}, [("X-Next-Url", value)], 1)
+    assert header.params == [] and header.url.startswith("https://api.example.test/v1/records")
+
+
+def test_a_url_value_is_still_checked_whatever_next_parameter_says():
+    p = body_pager(response_attribute="next", next_parameter="cursor")
+    with pytest.raises(pg.PageRefused):
+        p.advance(FIRST, {"next": "https://other.example.test/x"}, [], 1)
+
+
+def test_the_first_requests_own_value_under_next_parameter_counts():
+    p = pager(first_url=FIRST + "&cursor=0", pairs=[("cursor", "0")],
+              pagination_type="response_body", response_attribute="next",
+              next_parameter="cursor")
+    step = p.advance(FIRST, {"next": "0"}, [], 1)
+    assert isinstance(step, pg.Stop) and step.warning and "repeated" in step.reason
+    # The guard is keyed on the renamed parameter: a value sent as `next` is not a repeat.
+    q = pager(first_url=FIRST + "&next=0", pairs=[("next", "0")],
+              pagination_type="response_body", response_attribute="next",
+              next_parameter="cursor")
+    assert isinstance(q.advance(FIRST, {"next": "0"}, [], 1), pg.PageRequest)
+
+
+def test_a_repeat_under_next_parameter_stops_a_to_b_to_a():
+    p = body_pager(response_attribute="next", next_parameter="cursor")
+    def page(value):
+        return p.advance(FIRST, {"next": value}, [], 1)
+    assert isinstance(page("A"), pg.PageRequest)
+    assert isinstance(page("B"), pg.PageRequest)
+    step = page("A")
+    assert isinstance(step, pg.Stop) and step.warning and "repeated" in step.reason
+
+
+@pytest.mark.parametrize("name", ["c", "x" * 256, "curseur_\u00e9", "page[cursor]", "next.cursor"])
+def test_next_parameter_accepts_ordinary_names_at_the_edges(name):
+    assert parse(pagination_type="response_body", response_attribute="n",
+                 next_parameter=name).next_parameter == name
+
+
+@pytest.mark.parametrize("kind", ["none", "rfc5988", "offset_limit", "page_size"])
+def test_next_parameter_is_ignored_for_a_type_that_does_not_use_it(kind):
+    p = parse(pagination_type=kind, next_parameter="a b=c")
+    assert p.type == kind and p.next_parameter == ""
+
+
+def test_the_discover_copy_is_read_on_its_own():
+    raw = {"discover_pagination_type": "response_body", "discover_response_attribute": "next",
+           "next_parameter": "cursor"}
+    assert pg.parse_pagination(raw, "discover_").next_parameter == ""
+    raw["discover_next_parameter"] = "after"
+    assert pg.parse_pagination(raw, "discover_").next_parameter == "after"
+    raw["discover_next_parameter"] = "a=b"
+    with pytest.raises(core.SettingError) as info:
+        pg.parse_pagination(raw, "discover_")
+    assert info.value.setting == "discover_next_parameter" and "a=b" not in str(info.value)
 
 
 def test_a_url_attribute_is_followed_and_a_relative_one_resolved():

@@ -15,9 +15,8 @@ LOGIN = "https://auth.example.test/login"
 
 
 def parsed(**raw):
-    raw = dict({"collect_url": URL}, **raw)
-    settings = core.parse_settings(raw)
-    return auth.parse_auth(raw, settings)
+    """An account's settings, validated with the definition the endpoint and the input share."""
+    return auth.parse_account(raw)
 
 
 def refused(**raw):
@@ -57,43 +56,117 @@ def login(**more):
     (login(auth_request_headers="not json"), "auth_request_headers", "JSON array"),
     (login(auth_request_headers='[{"name":"Host","value":"x"}]'), "auth_request_headers", "not accepted"),
     (login(auth_request_headers='[{"name":"X","value":"${token}"}]'), "auth_request_headers", "authentication = login"),
-    (login(collect_headers='[{"name":"authorization","value":"${secret:k}"}]'), "collect_headers", "set by authentication"),
-    # basic sends its own Authorization; a second one would be replaced without a word.
-    ({"authentication": "basic", "username": "a",
-      "collect_headers": '[{"name":"Authorization","value":"Bearer ${secret:k}"}]'},
-     "collect_headers", "the Authorization header is set by authentication"),
-    ({"authentication": "basic", "username": "a", "collect_url": URL + "?x=${token}"}, "collect_url", "authentication = login"),
-    ({"authentication": "none", "collect_headers": '[{"name":"X","value":"${password}"}]'}, "collect_headers", "only available in login_body"),
-    ({"authentication": "login", "username": "a", "login_url": LOGIN, "collect_headers": '[{"name":"X","value":"${username}"}]'}, "collect_headers", "only available in login_body"),
+    ({"authentication": "BASIC", "username": "a" * 257}, "username", "at most 256"),
+    ({"authentication": "basic", "username": "a\nb"}, "username", "control characters"),
+    ({"authentication": "basic", "username": 5}, "username", "must be text"),
+    ({"authentication": "basic", "username": "caf\ud800"}, "username", "cannot be"),
 ])
 def test_save_time_refusals_name_the_setting_and_never_a_value(raw, setting, words):
-    raw = dict({"collect_url": URL}, **raw)
     with pytest.raises(core.SettingError) as info:
-        auth.parse_auth(raw, core.parse_settings(raw))
+        auth.parse_account(raw)
     assert info.value.setting == setting and words in str(info.value), str(info.value)
     assert "api.example.test" not in str(info.value) and "alice" not in str(info.value)
 
 
-def test_a_refusal_in_a_collect_template_is_raised_by_parse_settings():
-    # ${token} with basic is refused before parse_auth runs
+# What an account and a collector must agree on is checked where the two meet.
+def collector(account_raw, **more):
+    raw = dict({"collect_url": URL}, **more)
+    account = auth.parse_account(account_raw)
+    settings = core.parse_settings(raw, authentication=account.type, has_account=True)
+    return account, settings
+
+
+@pytest.mark.parametrize("account_raw,more,setting,words", [
+    (login(), {"collect_headers": '[{"name":"authorization","value":"${secret:k}"}]'},
+     "collect_headers", "set by authentication"),
+    # basic sends its own Authorization; a second one would be replaced without a word.
+    ({"authentication": "basic", "username": "a"},
+     {"collect_headers": '[{"name":"Authorization","value":"Bearer ${secret:k}"}]'},
+     "collect_headers", "the Authorization header is set by authentication"),
+    (login(auth_header="X-Token"), {"collect_headers": '[{"name":"x-token","value":"v"}]'},
+     "collect_headers", "the X-Token header is set by authentication"),
+])
+def test_the_header_an_account_sets_cannot_also_be_a_collector_header(account_raw, more, setting, words):
+    account, settings = collector(account_raw, **more)
     with pytest.raises(core.SettingError) as info:
-        core.parse_settings({"collect_url": URL, "authentication": "basic",
-                             "collect_params": '[{"name":"a","value":"${token}"}]'})
-    assert "authentication = login" in str(info.value)
+        auth.check_against_collector(account, settings)
+    assert info.value.setting == setting and words in str(info.value), str(info.value)
+
+
+def test_a_collector_with_no_clash_or_an_account_of_type_none_passes():
+    account, settings = collector(login(), collect_headers='[{"name":"X-Other","value":"v"}]')
+    auth.check_against_collector(account, settings)
+    account, settings = collector({"authentication": "none"},
+                                  collect_headers='[{"name":"Authorization","value":"${secret:k}"}]')
+    auth.check_against_collector(account, settings)
+    auth.check_against_collector(auth.NO_AUTH, core.parse_settings({"collect_url": URL}))
+
+
+@pytest.mark.parametrize("kind,raw,words", [
+    ("basic", {"collect_url": URL + "?x=${token}"}, "authentication = login"),
+    ("none", {"collect_headers": '[{"name":"X","value":"${password}"}]'}, "only available in login_body"),
+    ("login", {"collect_headers": '[{"name":"X","value":"${username}"}]'}, "only available in login_body"),
+])
+def test_a_collector_template_can_only_use_what_its_account_supplies(kind, raw, words):
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(dict({"collect_url": URL}, **raw), authentication=kind, has_account=True)
+    assert words in str(info.value)
+
+
+# The sign-in templates are built once with sample values when saved, as the
+# collect request is: what parses but can only fail at sign-in is refused then.
+@pytest.mark.parametrize("more,setting,words", [
+    ({"login_body": "a=${'abc'|iso8601}"}, "login_body", "position 11: iso8601 needs a time"),
+    ({"login_body": "a=${username|epoch}"}, "login_body", "position 14: epoch needs a time"),
+    ({"auth_request_headers": '[{"name":"X","value":"${username|epoch_ms}"}]'},
+     "auth_request_headers", "entry 1: the value: position 12: epoch_ms needs a time"),
+    ({"authorize_expression": "Bearer ${token} ${'abc'|epoch}"}, "authorize_expression",
+     "position 25: epoch needs a time"),
+])
+def test_a_sign_in_template_that_can_only_fail_at_sign_in_is_refused_when_saved(more, setting, words):
+    error = refused(**login(**more))
+    assert error.setting == setting and words in str(error), str(error)
+    assert "abc" not in str(error) and "alice" not in str(error)
+
+
+def test_the_sign_in_sample_reads_no_secret_and_refuses_no_working_template():
+    a = parsed(**login(
+        login_body='{"u":"${username}","p":"${password|base64}","k":"${secret:api.key|urlencode}"}',
+        auth_request_headers='[{"name":"X-Client","value":"${secret:client}"}]',
+        authorize_expression="Token ${token|base64} ${secret:extra}"))
+    assert a.uses_password
+
+
+def test_a_sign_in_render_failure_still_fails_the_run_when_saving_was_skipped():
+    a = parsed(**login())._replace(body_template=core.compile_template(
+        "${'abc'|iso8601}", "login_body", roots=auth.LOGIN_ROOTS))
+    with pytest.raises(core.SettingError) as info:
+        auth.build_login_request(a, "pw", lambda name: "s")
+    assert str(info.value) == "login_body: position 9: iso8601 needs a time in epoch seconds"
 
 
 def test_authorization_header_needs_a_secret_placeholder():
     ok = {"collect_url": URL, "collect_headers": '[{"name":"Authorization","value":"Bearer ${secret:k}"}]'}
-    assert core.parse_settings(ok).headers == [("Authorization", "Bearer ${secret:k}")]
+    assert core.parse_settings(ok, has_account=True).headers == [("Authorization", "Bearer ${secret:k}")]
     for value in ("Bearer literal", "${earliest}"):
         with pytest.raises(core.SettingError) as info:
             core.parse_settings(dict(ok, collect_headers=json.dumps(
-                [{"name": "Authorization", "value": value}])))
+                [{"name": "Authorization", "value": value}])), has_account=True)
         assert "not accepted" in str(info.value) and "literal" not in str(info.value)
     for name in ("Proxy-Authorization", "Cookie"):
         with pytest.raises(core.SettingError):
             core.parse_settings(dict(ok, collect_headers=json.dumps(
-                [{"name": name, "value": "${secret:k}"}])))
+                [{"name": name, "value": "${secret:k}"}])), has_account=True)
+
+
+def test_a_secret_needs_an_account_and_a_collector_without_one_is_told_so():
+    ok = {"collect_url": URL, "collect_headers": '[{"name":"Authorization","value":"Bearer ${secret:k}"}]'}
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(ok)
+    assert info.value.setting == "collect_headers" and "needs an account" in str(info.value)
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings({"collect_url": URL + "?k=${secret:k}"})
+    assert "uses ${secret:<name>}, which needs an account (see the README's Accounts)" in str(info.value)
 
 
 def test_defaults_and_the_settings_of_other_types_are_ignored():
@@ -113,8 +186,8 @@ def test_a_login_that_never_uses_the_password_does_not_need_it():
 
 # ---------------------------------------------------------------- helpers
 
-def test_own_secret_names_and_entity_ids():
-    assert auth.own_secret_name("restcollector://my_collector", "password") == "my_collector.password"
+def test_an_accounts_secrets_have_a_realm_of_their_own_and_entity_ids():
+    assert auth.account_realm("orders_api") == "restcollector_account_orders_api"
     assert auth.entity_name("restcollector", "a.password") == "restcollector:a.password:"
     assert auth.entity_name("restcollector", "a:b") == "restcollector:a\\:b:"
     assert auth.entity_name("r", "a\\b") == "r:a\\\\b:"
@@ -212,23 +285,24 @@ def session(raw, secrets, *answers):
     redactor = auth.Redactor()
     a = parsed(**raw)
     send = Scripted(*answers)
-    stanza = "restcollector://c1"
-    return auth.AuthSession(a, stanza, secrets.get, send, redactor), send, redactor
+    return auth.AuthSession(a, "c1", secrets.get, send, redactor), send, redactor
 
 
 def test_the_secret_resolver_reads_once_and_registers_the_value():
     reads = []
     redactor = auth.Redactor()
-    s = auth.AuthSession(parsed(), "restcollector://c1", lambda n: reads.append(n) or "val-12345",
+    s = auth.AuthSession(parsed(), "c1", lambda n: reads.append(n) or "val-12345",
                          Scripted(), redactor)
     assert s.resolver("k") == "val-12345" and s.resolver("k") == "val-12345"
     assert reads == ["k"] and redactor.redact("a val-12345 b") == "a ******** b"
-    with pytest.raises(auth.SecretMissing):
-        auth.AuthSession(parsed(), "restcollector://c1", lambda n: None, Scripted(), redactor).resolver("zz")
+    with pytest.raises(auth.SecretMissing) as info:
+        auth.AuthSession(parsed(), "c1", lambda n: None, Scripted(), redactor).resolver("zz")
+    assert info.value.safe_text == ("the account c1 has no secret zz; set it on the account "
+                                    "(see the README's Accounts)")
 
 
 def test_login_uses_the_login_cap_and_names_the_setting():
-    s, send, _ = session(login(), {"c1.password": "pw-1234"}, response(b'{"t":"x"}'))
+    s, send, _ = session(login(), {"password": "pw-1234"}, response(b'{"t":"x"}'))
     s.auth = s.auth._replace(token_attribute="t")
     s.start()
     assert send.requests[0][1:] == ("login_url", auth.MAX_LOGIN_RESPONSE_BYTES)
@@ -236,7 +310,7 @@ def test_login_uses_the_login_cap_and_names_the_setting():
 
 def test_apply_adds_the_header_and_context_holds_the_token():
     s, _, redactor = session(login(token_attribute="t", authorize_expression="Token ${token}"),
-                             {"c1.password": "pw-1234"}, response(b'{"t":"abcd1234"}'))
+                             {"password": "pw-1234"}, response(b'{"t":"abcd1234"}'))
     s.start()
     prepared = core.PreparedRequest("GET", URL, [("Accept", "x")], None)
     assert s.apply(prepared).headers == [("Accept", "x"), ("Authorization", "Token abcd1234")]
@@ -245,7 +319,7 @@ def test_apply_adds_the_header_and_context_holds_the_token():
 
 
 def test_a_token_that_holds_a_placeholder_stays_literal():
-    s, _, _ = session(login(token_attribute="t"), {"c1.password": "pw-1234"},
+    s, _, _ = session(login(token_attribute="t"), {"password": "pw-1234"},
                       response(b'{"t":"${secret:other}"}'))
     s.start()
     assert s.apply(core.PreparedRequest("GET", URL, [], None)).headers == [
@@ -254,7 +328,7 @@ def test_a_token_that_holds_a_placeholder_stays_literal():
 
 def test_basic_masks_the_bare_base64_credential_too():
     s, _, redactor = session({"authentication": "basic", "username": "alice"},
-                             {"c1.password": "pw-1234"})
+                             {"password": "pw-1234"})
     s.start()
     bare = base64.b64encode(b"alice:pw-1234").decode()
     assert redactor.redact("echo=%s;" % bare) == "echo=********;"
@@ -271,7 +345,7 @@ def test_a_refused_sign_in_without_the_password_names_the_settings_instead():
 
 
 def test_send_with_auth_retries_one_401_then_gives_up():
-    s, send, _ = session(login(token_attribute="t"), {"c1.password": "pw-1234"},
+    s, send, _ = session(login(token_attribute="t"), {"password": "pw-1234"},
                          response(b'{"t":"one-1234"}'), response(b'{"t":"two-1234"}'))
     s.start()
     seen = []
@@ -288,7 +362,7 @@ def test_send_with_auth_retries_one_401_then_gives_up():
     assert seen == ["Bearer one-1234", "Bearer two-1234"]
 
     always = lambda prepared: (_ for _ in ()).throw(core.HTTPStatusError(401))  # noqa: E731
-    s2, _, _ = session(login(token_attribute="t"), {"c1.password": "pw-1234"},
+    s2, _, _ = session(login(token_attribute="t"), {"password": "pw-1234"},
                        response(b'{"t":"one-1234"}'), response(b'{"t":"two-1234"}'))
     s2.start()
     with pytest.raises(auth.AuthRejected):
@@ -358,3 +432,94 @@ def test_the_filter_masks_the_message_and_its_arguments():
     record = logging.LogRecord("x", logging.INFO, "f", 1, "no secret %s", ("here",), None)
     auth.RedactingFilter(r).filter(record)
     assert record.getMessage() == "no secret here"
+
+
+# --------------------------------------------------------------- accounts
+
+def test_an_account_of_each_type_is_parsed_with_the_settings_it_reads():
+    assert auth.parse_account({}) is auth.NO_AUTH and auth.parse_account({"authentication": " NONE "}) is auth.NO_AUTH
+    basic = auth.parse_account({"authentication": "basic", "username": "u"})
+    assert (basic.type, basic.username, basic.uses_password) == ("basic", "u", True)
+    assert parsed(**login()).type == "login"
+    # the settings of a type that was not chosen are ignored, whatever they hold
+    assert auth.parse_account({"authentication": "none", "username": "a:b", "login_url": "http://x"}) is auth.NO_AUTH
+
+
+def test_the_settings_each_type_reads_cover_every_account_setting():
+    assert set(auth.ACCOUNT_SETTINGS) == set(core.AUTH_TYPES)
+    assert set(auth.ACCOUNT_SETTING_NAMES) == set(auth.ACCOUNT_SETTINGS["login"])
+    assert auth.TYPE_SECRET_NAMES == ("password",)
+    assert auth.ACCOUNT_SETTINGS["basic"] == ("username",) and auth.ACCOUNT_SETTINGS["none"] == ()
+
+
+def test_required_secrets_are_the_password_of_basic_and_of_a_login_that_uses_it():
+    assert auth.required_secrets(auth.NO_AUTH) == ()
+    assert auth.required_secrets(parsed(authentication="basic", username="u")) == ("password",)
+    assert auth.required_secrets(parsed(**login())) == ("password",)
+    assert auth.required_secrets(parsed(**login(login_body='{"k":"${secret:apikey}"}'))) == ()
+
+
+@pytest.mark.parametrize("name", ["a", "A1", "orders_api", "a-b", "0" * 64])
+def test_check_account_name_accepts(name):
+    assert auth.check_account_name(name) == name
+
+
+@pytest.mark.parametrize("name", ["", "0" * 65, "_a", "-a", "a b", "a/b", "..", "a:b", "a\\b", "default", "Default",
+                                  "a\ud800", "a\x00", "é", None, 5])
+def test_check_account_name_refuses_naming_the_setting_not_the_value(name):
+    with pytest.raises(core.SettingError) as info:
+        auth.check_account_name(name, "name")
+    assert str(info.value).startswith("name: ") and "\ud800" not in str(info.value)
+
+
+def test_the_account_errors_have_fixed_text_naming_the_account():
+    assert auth.AccountMissing("orders").safe_text == (
+        "the account orders does not exist; create it or change the collector's account")
+    assert auth.AccountStoreError(503, "orders").safe_text == "the account orders could not be read (HTTP 503)"
+    assert auth.AccountStoreError(0).safe_text == "the account could not be read"
+    assert auth.SecretStoreError(403, "orders").safe_text == (
+        "the secrets of the account orders could not be read from storage/passwords (HTTP 403)")
+    assert auth.SecretMissing("orders", "password").safe_text == (
+        "the account orders has no password stored; set it on the account (see the README's Accounts)")
+    assert core.describe_error(auth.AccountMissing("orders")).startswith("the account orders does not exist")
+
+
+def test_the_session_reads_the_password_of_its_account_and_a_missing_one_names_the_account():
+    s, _, redactor = session({"authentication": "basic", "username": "alice"}, {"password": "pw-1234"})
+    s.start()
+    assert s.apply(core.PreparedRequest("GET", URL, [], None)).headers == [
+        ("Authorization", "Basic " + base64.b64encode(b"alice:pw-1234").decode())]
+    assert redactor.redact("pw-1234") == "********"
+    s, _, _ = session({"authentication": "basic", "username": "alice"}, {})
+    with pytest.raises(auth.AuthError) as info:
+        s.start()
+    assert info.value.safe_text == ("the account c1 has no password stored; set it on the account "
+                                    "(see the README's Accounts)")
+
+
+def test_a_refused_sign_in_names_the_account_to_check():
+    s, _, _ = session(login(), {"password": "pw-1234"}, core.HTTPStatusError(401))
+    with pytest.raises(auth.AuthError) as info:
+        s.start()
+    assert info.value.safe_text == ("the sign-in request was refused (HTTP 401); check the user name "
+                                    "and the password of the account c1")
+
+
+def test_a_store_failure_while_reading_a_secret_names_the_account():
+    def read(name):
+        raise auth.SecretStoreError(500)
+    s = auth.AuthSession(parsed(authentication="basic", username="u"), "c1", read, Scripted(), auth.Redactor())
+    with pytest.raises(auth.SecretStoreError) as info:
+        s.start()
+    assert info.value.status == 500 and "of the account c1" in info.value.safe_text
+
+
+def test_reauthentication_reads_the_password_again():
+    passwords = iter(["one-1234", "two-1234"])
+    s = auth.AuthSession(parsed(authentication="basic", username="u"), "c1",
+                         lambda name: next(passwords), Scripted(), auth.Redactor())
+    s.start()
+    first = s.apply(core.PreparedRequest("GET", URL, [], None)).headers
+    s.reauthenticate()
+    second = s.apply(core.PreparedRequest("GET", URL, [], None)).headers
+    assert first != second and base64.b64decode(second[0][1].split()[1]) == b"u:two-1234"

@@ -97,44 +97,112 @@ def collector_log(search):
     return lambda collector, wait=0: log_lines(search, collector, wait)
 
 
-# ------------------------------------------------------------- secrets
+# ------------------------------------------------------------- accounts
 
+ACCOUNTS = "/services/restcollector/accounts"
+REALM_PREFIX = "restcollector_account_"
 PASSWORDS = "/servicesNS/nobody/%s/storage/passwords" % APP
-REALM = "restcollector"
+ACCOUNT_CONF = "/servicesNS/nobody/%s/configs/conf-restcollector_accounts" % APP
 
 
-def secret_path(name):
-    """The entity path of one secret (realm:name:, URL-quoted)."""
-    return "%s/%s" % (PASSWORDS, urllib.parse.quote("%s:%s:" % (REALM, name.replace(":", "\\:")), safe=""))
+def secret_path(account, name):
+    """The entity path of one secret of an account (realm:name:, URL-quoted)."""
+    return "%s/%s" % (PASSWORDS, urllib.parse.quote("%s%s:%s:" % (REALM_PREFIX, account, name), safe=""))
+
+
+def realm_secrets(splunk, account):
+    """The names of the secrets in an account's realm, read as admin (the values are
+    in the answer and are dropped here)."""
+    answer = splunk.request("GET", PASSWORDS, {"count": 0})
+    return sorted(e["content"]["username"] for e in answer.get("entry", [])
+                  if e["content"].get("realm") == REALM_PREFIX + account)
+
+
+class Accounts:
+    """The accounts endpoint as the admin client sees it, and the cleanup of what a test made."""
+
+    def __init__(self, client, sandbox):
+        self.client = client
+        self.sandbox = sandbox
+        self.made = []
+
+    @staticmethod
+    def secret_path(name, field):
+        return secret_path(name, field)
+
+    @staticmethod
+    def conf_path(name):
+        return "%s/%s" % (ACCOUNT_CONF, urllib.parse.quote(name, safe=""))
+
+    def create(self, name=None, **body):
+        from splk.sandbox import new_name
+        name = name or new_name("acct")
+        answer = self.client.request("POST", ACCOUNTS, json_body=dict(body, action="create", name=name))
+        self.made.append(name)
+        return name, answer
+
+    def update(self, name, **body):
+        return self.client.request("POST", "%s/%s" % (ACCOUNTS, name), json_body=dict(body, action="update"))
+
+    def get(self, name):
+        return self.client.request("GET", "%s/%s" % (ACCOUNTS, name))
+
+    def delete(self, name):
+        return self.client.request("POST", "%s/%s" % (ACCOUNTS, name), json_body={"action": "delete"})
+
+    def cleanup(self):
+        """Delete every account this test made: through the endpoint, then whatever it left
+        (an account whose stanza the test removed by hand leaves its secrets). A collector that
+        still uses one is deleted first, as the sandbox would at its own cleanup."""
+        import json
+        from splk.rest import SplunkError
+        problems = []
+        for name in self.made:
+            for _ in range(2):
+                try:
+                    self.delete(name)
+                    break
+                except SplunkError as exc:
+                    if exc.status == 404:
+                        break
+                    try:
+                        users = json.loads(exc.body or "{}").get("collectors", []) if exc.status == 409 else []
+                    except ValueError:
+                        users = []
+                    if not users:
+                        problems.append("%s: %s" % (name, exc))
+                        break
+                    for stanza in users:
+                        self.sandbox.delete_modinput(SCHEME, stanza)
+            for field in realm_secrets(self.client, name):
+                problems.append("a secret of %s was left (%s); deleted" % (name, field))
+                try:
+                    self.client.request("DELETE", secret_path(name, field))
+                except SplunkError:
+                    pass
+            try:
+                self.client.request("GET", "%s/%s" % (ACCOUNT_CONF, name))
+            except SplunkError as exc:
+                if exc.status != 404:
+                    problems.append("%s: the stanza could not be checked (HTTP %s)" % (name, exc.status))
+            else:
+                problems.append("the stanza of %s was left; deleted" % name)
+                try:
+                    self.client.request("DELETE", "%s/%s" % (ACCOUNT_CONF, name))
+                except SplunkError:
+                    pass
+        return problems
 
 
 @pytest.fixture
-def new_stanza():
-    """A stanza name chosen before the collector exists, so its own secret can be
-    stored first and the first run finds it."""
-    from splk.sandbox import new_name
-    return lambda: new_name("rc")
-
-
-@pytest.fixture
-def secret(splunk):
-    """``store(name, value)`` puts a secret in storage/passwords (realm restcollector);
-    every one is deleted afterwards, even when the test fails. Names start splktest_
-    so a killed run's leftovers are recognisable."""
-    from splk.rest import SplunkError
-    stored = []
-
-    def store(name, value):
-        assert name.startswith("splktest_"), name
-        splunk.request("POST", PASSWORDS, {"name": name, "realm": REALM, "password": value})
-        stored.append(name)
-
-    yield store
-    for name in stored:
-        try:
-            splunk.request("DELETE", secret_path(name))
-        except SplunkError:
-            pass
+def account(splunk, sandbox):
+    """``accounts.create(name=None, **settings)`` makes an account through the endpoint (a
+    ``splktest_`` name); every one is deleted afterwards, with its secrets, even when the test
+    fails, and a test that leaves anything behind fails."""
+    accounts = Accounts(splunk, sandbox)
+    yield accounts
+    problems = accounts.cleanup()
+    assert not problems, problems
 
 
 @pytest.fixture(scope="session")

@@ -226,7 +226,7 @@ def missing_fields(item, names):
 
 def template_uses(settings):
     """``{item field: first collect setting that uses it}`` in order of use."""
-    roots = core.roots_for(settings.authentication)
+    roots = core.roots_for(settings.authentication, settings.state, settings.has_account)
     found = {}
 
     def look(text, setting):
@@ -282,6 +282,10 @@ def _renamed(exc, text, name):
     """The refusal of the discover request's ``${id}``: it runs before any item
     is known, so the collect-side advice would send the admin the wrong way."""
     message = exc.message
+    if "which needs state_tracking" in message:
+        message = message.replace(
+            "which needs state_tracking = true",
+            "which the discover request cannot use: state is kept per discovered item")
     if "which needs discover_type" in message:
         message = message.replace(
             "which needs discover_type (see the README's Discover)",
@@ -326,7 +330,9 @@ def parse_discover(raw, settings, auth=None):
     if fmt == "text" and item_field:
         raise SettingError("discover_item_field", "must be blank for text: each line is the item")
     try:
-        request = core.parse_settings(raw, item_fields=False, prefix="discover")
+        request = core.parse_settings(raw, item_fields=False, prefix="discover",
+                                      authentication=settings.authentication,
+                                      has_account=settings.has_account)
     except SettingError as exc:
         raise _renamed(exc, "", "")
     pagination = paging.parse_pagination(raw, "discover_")

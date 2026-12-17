@@ -97,7 +97,7 @@ DEFAULT_ACCEPT = "application/json, */*;q=0.5"
 # other name is a field of the discovered item (see compile_template). The
 # rest are part of the grammar but need a feature that is not built yet, and
 # say so rather than being sent as empty text.
-AVAILABLE_ROOTS = ("earliest", "latest", "secret")
+AVAILABLE_ROOTS = ("earliest", "latest")
 # Names that always mean the built-in value: a discovered item's field of the
 # same name never replaces one, or an API response could change which secret
 # or token is sent.
@@ -107,22 +107,30 @@ AUTH_TYPES = ("none", "basic", "login")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
-    "token": "uses ${token}, which needs authentication = login",
+    "token": "uses ${token}, which needs an account with authentication = login (see the "
+             "README's Accounts)",
+    "secret": "uses ${secret:<name>}, which needs an account (see the README's Accounts)",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
     "id": "uses ${id}, which needs discover_type (see the README's Discover)",
-    "state": "uses ${state.<key>}, which needs saved state; this version has none yet",
+    "state": "uses ${state.<key>}, which needs state_tracking = true",
 }
 
 
-def roots_for(authentication):
-    """The roots a collect template may use under one authentication type."""
-    return AVAILABLE_ROOTS + (("token",) if authentication in TOKEN_TYPES else ())
+def roots_for(authentication, state=False, has_account=False):
+    """The roots a collect template may use under the collector's account.
+    ``has_account``: the collector names an account, whose secrets
+    ``${secret:<name>}`` reads; ``authentication`` is that account's type
+    (``token`` needs one that signs in). ``state`` (state_tracking is on)
+    adds ``state``."""
+    return (AVAILABLE_ROOTS + (("secret",) if has_account else ())
+            + (("token",) if authentication in TOKEN_TYPES else ())
+            + (("state",) if state else ()))
 
 SETTING_NAMES = (
     "collect_url", "collect_method", "collect_verb", "collect_body",
     "collect_params", "collect_headers", "request_timeout", "data_field",
-    "interval", "authentication",
+    "interval", "account",
 )
 
 
@@ -172,10 +180,27 @@ class RedirectRefused(Exception):
 # the admin typed. ``item_fields`` lets ${name} be a discovered item's field.
 Settings = namedtuple("Settings", [
     "collect_url", "method", "verb", "body", "params", "headers",
-    "timeout", "data_field", "interval", "authentication", "prefix", "item_fields",
-], defaults=("none", "collect", False))
+    "timeout", "data_field", "interval", "authentication", "prefix", "item_fields", "state",
+    "has_account",
+], defaults=("none", "collect", False, False, False))
 
 PreparedRequest = namedtuple("PreparedRequest", ["method", "url", "headers", "body"])
+
+
+_TRUE_WORDS = ("1", "true", "yes", "t", "on")
+_FALSE_WORDS = ("0", "false", "no", "f", "off")
+
+
+def parse_flag(raw, name, default):
+    """A true/false setting, in the words every restcollector flag accepts."""
+    text = _text(raw, name).lower()
+    if not text:
+        return default
+    if text in _TRUE_WORDS:
+        return True
+    if text in _FALSE_WORDS:
+        return False
+    raise SettingError(name, "must be true or false (1, 0, true, false, yes, no, t, f, on or off)")
 
 
 def _text(raw, name):
@@ -186,6 +211,30 @@ def _text(raw, name):
     if not isinstance(value, str):
         raise SettingError(name, "must be text")
     return value.strip()
+
+
+# An account's name is a stanza in restcollector_accounts.conf, part of a
+# storage/passwords realm and a path segment of the REST endpoint, so it is
+# limited to what needs no escaping in any of them.
+ACCOUNT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+ACCOUNT_NAME_RULE = "must be 1 to 64 letters, digits, _ or -, starting with a letter or digit"
+# splunkd keeps the stanza of that name for conf defaults.
+RESERVED_ACCOUNT_NAME = "default"
+
+
+def check_account_name(name, setting="account"):
+    """The name, or ``SettingError`` naming ``setting`` and never the value."""
+    if not isinstance(name, str) or not ACCOUNT_NAME.match(name):
+        raise SettingError(setting, ACCOUNT_NAME_RULE)
+    if name.lower() == RESERVED_ACCOUNT_NAME:
+        raise SettingError(setting, "cannot be named default; choose another name")
+    return name
+
+
+def parse_account_setting(raw):
+    """The collector's ``account``: the name, or '' for no authentication."""
+    name = _text(raw, "account")
+    return check_account_name(name) if name else ""
 
 
 _HOST_NAME = re.compile(r"[a-z0-9._-]+")
@@ -244,7 +293,12 @@ def _check_text_chars(setting, text, what):
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
 
 
-def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False):
+SIGN_IN_NO_STATE = ("uses ${state.<key>}, which the sign-in settings cannot use: they run once "
+                    "per run, before any collect request")
+
+
+def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False,
+                     no_state=None):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
@@ -262,10 +316,20 @@ def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields
             continue
         if item_fields and root not in RESERVED_ROOTS:
             continue
-        reason = LATER_ROOTS.get(root)
+        reason = no_state if root == "state" and no_state else LATER_ROOTS.get(root)
         if reason is None:
             reason = ("unknown placeholder; the placeholders are %s" % ", ".join(roots))
         raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
+    if "state" in roots:
+        with_fields = {position for root, position in parsed.field_uses if root == "state"}
+        for root, position in parsed.root_uses:
+            if root == "state" and position not in with_fields:
+                raise SettingError(setting, "%sposition %d: uses ${state} without a key; write "
+                                            "${state.<key>}" % (prefix, position))
+        for root, position in parsed.deep_uses:
+            if root == "state":
+                raise SettingError(setting, "%sposition %d: a saved state value has no fields; use "
+                                            "${state.<key>}" % (prefix, position))
     # earliest and latest are numbers: a field after them would always come
     # out empty, which drops the parameter without a word.
     for root, position in parsed.field_uses:
@@ -402,7 +466,8 @@ def parse_data_field(raw, name):
     return data_field
 
 
-def parse_settings(raw, item_fields=False, prefix="collect"):
+def parse_settings(raw, item_fields=False, prefix="collect", authentication="none",
+                   has_account=False):
     """Validate every setting of one collector and return ``Settings``.
 
     ``raw`` maps setting names to the text Splunk holds. Raises
@@ -411,12 +476,17 @@ def parse_settings(raw, item_fields=False, prefix="collect"):
     ``item_fields``: a discover type is set, so ${name} may be a field of the
     discovered item. ``prefix="discover"`` reads the discover request's own
     copy of each request setting (``discover_url``, ``discover_method``, ...);
-    the timeout, interval and authentication are the collector's.
+    the timeout and interval are the collector's.
+
+    ``authentication`` and ``has_account`` describe the collector's account (the
+    type of the account it names, and whether it names one): which of
+    ``${token}`` and ``${secret:<name>}`` a template may use depends on them.
+    The collector's own settings never hold a credential setting.
     """
-    authentication = _text(raw, "authentication").lower() or "none"
     if authentication not in AUTH_TYPES:
-        raise SettingError("authentication", "must be one of %s" % ", ".join(AUTH_TYPES))
-    roots = roots_for(authentication)
+        raise SettingError("account", "has an unknown authentication type")
+    state = prefix == "collect" and parse_flag(raw, "state_tracking", False)
+    roots = roots_for(authentication, state, has_account)
     url_name, method_name, verb_name = prefix + "_url", prefix + "_method", prefix + "_verb"
     body_name, params_name, headers_name = prefix + "_body", prefix + "_params", prefix + "_headers"
 
@@ -478,8 +548,78 @@ def parse_settings(raw, item_fields=False, prefix="collect"):
         if not 1 <= interval <= MAX_INTERVAL:
             raise SettingError("interval", interval_message)
 
-    return Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
-                    authentication, prefix, item_fields)
+    settings = Settings(url, method, verb, body, params, headers, timeout, data_field, interval,
+                        authentication, prefix, item_fields, state, has_account)
+    # Last, so every shape error above keeps its own message and this only
+    # catches what parses but can never be sent.
+    check_with_samples(settings)
+    return settings
+
+
+# ----------------------------------------------------------- sample check
+
+# Any real time range works; these are only to make time filters render.
+SAMPLE_EARLIEST = 1700000000
+SAMPLE_LATEST = 1700003600
+# Every value known only at run time (a secret, the token, a saved value, a
+# discovered item's field) is sampled as this. It is valid in every filter
+# (epoch seconds, a time, text) and in every position of a URL, so a template
+# that fails with it fails with any value.
+SAMPLE_VALUE = "1"
+
+
+class _SampleFields(dict):
+    """An object that has every field, each holding ``SAMPLE_VALUE``."""
+
+    def get(self, key, default=None):
+        return SAMPLE_VALUE
+
+
+def _sample_roots(settings):
+    """``{root: whole value (True) or object with fields (False)}`` for the
+    names the request's templates use that only a run supplies, or ``None``
+    when the sample cannot follow them (a path two levels deep, or a name used
+    both whole and by field), because an empty value in a time filter would
+    then refuse a template the real item serves."""
+    texts = [settings.collect_url]
+    for name, value in settings.params:
+        texts.extend((name, value))
+    texts.extend(value for _, value in settings.headers)
+    if settings.method in ("post_with_body", "other"):
+        texts.append(settings.body)
+    found = {}
+    for text in texts:
+        try:
+            parsed = template.parse_template(text)
+        except template.TemplateError:
+            return None
+        if any(root not in RESERVED_ROOTS for root, _ in parsed.deep_uses):
+            return None
+        # Per use, not per text: ``${id}${id.x}`` in one text is a name used
+        # both whole and by field, which the sample cannot serve.
+        fielded = set(parsed.field_uses)
+        for use in parsed.root_uses:
+            root = use[0]
+            if root in RESERVED_ROOTS:
+                continue
+            whole = use not in fielded
+            if found.setdefault(root, whole) != whole:
+                return None
+    return found
+
+
+def check_with_samples(settings):
+    """Build the request once with sample values, so a template that parses
+    but can only fail at run time (a time filter on text, a placeholder that
+    puts a space or ``#`` into the URL) is refused when the collector is saved,
+    with the message the run would have logged. Raises ``SettingError``."""
+    shapes = _sample_roots(settings)
+    if shapes is None:
+        return
+    item = {root: SAMPLE_VALUE if whole else _SampleFields() for root, whole in shapes.items()}
+    build_request(settings, SAMPLE_EARLIEST, SAMPLE_LATEST,
+                  extra_context={"secret": lambda name: SAMPLE_VALUE, "token": SAMPLE_VALUE},
+                  item=item, state=_SampleFields())
 
 
 # ------------------------------------------------------------- time range
@@ -525,7 +665,7 @@ def _drop_query_names(query, names):
     return "&".join(kept)
 
 
-def build_request(settings, earliest, latest, page=None, extra_context=None, item=None):
+def build_request(settings, earliest, latest, page=None, extra_context=None, item=None, state=None):
     """The request one run sends, with every ``${...}`` rendered.
 
     A parameter whose name already appears in the URL's own query is dropped,
@@ -539,6 +679,8 @@ def build_request(settings, earliest, latest, page=None, extra_context=None, ite
     Its ``url`` is a next-page URL, used as given; the method, headers and
     body stay those of the first request.
 
+    ``state`` is the saved state (``${state.<key>}``); empty on a first run.
+
     ``item`` holds the fields of the discovered item. They go into the context
     first, so earliest, latest and what authentication supplies (``token``,
     ``secret``) always win over an item field of the same name.
@@ -546,7 +688,9 @@ def build_request(settings, earliest, latest, page=None, extra_context=None, ite
     context = dict(item or {})
     context.update({"earliest": earliest, "latest": latest})
     context.update(extra_context or {})
-    roots = roots_for(settings.authentication)
+    # After the item's fields: the name is reserved, so an item cannot replace it.
+    context["state"] = state if isinstance(state, _SampleFields) else dict(state or {})
+    roots = roots_for(settings.authentication, settings.state, settings.has_account)
     fields = settings.item_fields
     url_name = settings.prefix + "_url"
     params_name = settings.prefix + "_params"
@@ -699,15 +843,21 @@ def iter_records(body, content_type, data_field):
     return iter_records_from(parse_body(body, content_type), data_field)
 
 
-def iter_records_from(parsed, data_field, add=None):
+def iter_records_from(parsed, data_field, add=None, observe=None):
     """``iter_records`` for a body ``parse_body`` has already read, so a
     paging run decodes and parses each page once.
 
     ``add(record)`` returns the record to write (discover adds the item's
     fields to a JSON object); it must not change its argument.
+
+    ``observe(record)`` sees each record (the object that is indexed; ``None``
+    for a response that is not JSON) just before it is serialised, for saved
+    state.
     """
     if not parsed.is_json:
         raw = parsed.text.strip()
+        if raw and observe is not None:
+            observe(None)
         return iter([clean_text(raw)] if raw else [])
     data = parsed.data
     if data_field:
@@ -717,8 +867,16 @@ def iter_records_from(parsed, data_field, add=None):
     records = data if isinstance(data, list) else [data]
     if add is not None:
         records = (add(record) for record in records)
+    if observe is not None:
+        records = _observed(records, observe)
     return (clean_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
             for record in records)
+
+
+def _observed(records, observe):
+    for record in records:
+        observe(record)
+        yield record
 
 
 def extract_records(body, content_type, data_field):

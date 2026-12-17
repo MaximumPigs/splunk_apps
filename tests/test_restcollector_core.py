@@ -544,8 +544,12 @@ def test_an_unknown_placeholder_is_refused_naming_the_setting_and_position():
     error = refused(collect_url=URL + "?a=${nope}")
     assert error.setting == "collect_url"
     assert str(error) == ("collect_url: position %d: unknown placeholder; " % (len(URL) + 6) +
-                          "the placeholders are earliest, latest, secret")
+                          "the placeholders are earliest, latest")
     assert "nope" not in str(error)
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings({"collect_url": URL + "?a=${nope}"}, has_account=True,
+                            authentication="login")
+    assert str(info.value).endswith("the placeholders are earliest, latest, secret, token")
 
 
 def test_a_bad_template_names_the_entry_and_the_part():
@@ -559,10 +563,10 @@ def test_a_bad_template_names_the_entry_and_the_part():
 
 
 @pytest.mark.parametrize("root,needs", [
-    ("state.cursor", "saved state"),
+    ("state.cursor", "state_tracking = true"),
 ])
 @pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
-def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
+def test_a_placeholder_that_needs_a_setting_is_refused_saying_which(root, needs, where):
     text = "${%s}" % root
     raw = {
         "url": {"collect_url": URL + "?a=" + text},
@@ -572,7 +576,7 @@ def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(roo
         "body": {"collect_method": "post_with_body", "collect_body": text},
     }[where]
     error = refused(**raw)
-    assert needs in str(error) and "this version has none yet" in str(error)
+    assert needs in str(error)
     assert "position" in str(error)
 
 
@@ -687,14 +691,107 @@ def test_a_url_parameter_with_the_same_name_still_wins():
     assert core.build_request(s, 1, 2).url == URL + "?t=1&u=2"
 
 
+def _hand_built(**changes):
+    """A Settings that skipped parse_settings, as one saved by an older version
+    (or a future check that misses something) would arrive at run time."""
+    fields = dict(collect_url=URL, method="get", verb="", body="", params=[], headers=[],
+                  timeout=30, data_field="", interval=3600, authentication="none")
+    fields.update(changes)
+    return core.Settings(**fields)
+
+
 def test_a_time_filter_on_something_that_is_not_a_time_fails_the_run():
-    s = settings(collect_params=pairs(("a", "${'abc'|iso8601}")))
+    s = _hand_built(params=[("a", "${'abc'|iso8601}")])
     with pytest.raises(core.SettingError) as info:
         core.build_request(s, 1, 2)
     assert str(info.value) == ("collect_params: entry 1: the value: position 9: "
                                "iso8601 needs a time in epoch seconds")
     assert "abc" not in str(info.value)
     assert core.describe_error(info.value) == str(info.value)
+
+
+# ------------------------------------------- checked with sample values on save
+
+def test_a_time_filter_on_something_that_is_not_a_time_is_refused_when_saved():
+    error = refused(collect_params=pairs(("a", "${'abc'|iso8601}")))
+    assert error.setting == "collect_params"
+    assert str(error) == ("collect_params: entry 1: the value: position 9: "
+                          "iso8601 needs a time in epoch seconds")
+    assert "abc" not in str(error)
+
+
+@pytest.mark.parametrize("raw,setting", [
+    ({"collect_url": "https://api.example.test/x?a=${'abc'|epoch}"}, "collect_url"),
+    ({"collect_headers": pairs(("X-A", "${'abc'|epoch_ms}"))}, "collect_headers"),
+    ({"collect_method": "post_with_body", "collect_body": '{"a": "${\'abc\'|iso8601}"}'}, "collect_body"),
+    ({"collect_method": "other", "collect_verb": "PUT", "collect_body": "${'abc'|iso8601}"}, "collect_body"),
+    ({"collect_params": pairs(("${'abc'|iso8601}", "1"))}, "collect_params"),
+])
+def test_every_setting_that_is_rendered_is_checked_when_saved(raw, setting):
+    assert refused(**raw).setting == setting
+
+
+@pytest.mark.parametrize("url", [
+    "https://api.example.test/${'a b'}",  # a space in the path
+    "https://api.example.test/x${'#top'}",  # a fragment
+    "https://api.example.test/x${'ca\u00e9'}",  # non-ASCII
+])
+def test_a_placeholder_that_puts_a_character_a_url_cannot_hold_in_it_is_refused_when_saved(url):
+    error = refused(collect_url=url)
+    assert error.setting == "collect_url"
+    for leaked in ("a b", "top"):
+        assert leaked not in str(error)
+
+
+def test_values_known_only_at_run_time_never_make_the_check_refuse():
+    """secret, token and discovered fields are sampled as "1", which every filter
+    and position accepts: only a template that fails whatever they are is refused."""
+    s = core.parse_settings(dict(
+        collect_url="https://api.example.test/${secret:key|urlencode}/x",
+        collect_params=pairs(("since", "${earliest|iso8601}"), ("s", "${secret:key|base64}"),
+                             ("t", "${'1'|iso8601}")),
+        collect_headers=pairs(("Authorization", "Bearer ${secret:key}")),
+        state_tracking="1"), has_account=True)
+    assert s.collect_url.startswith("https://api.example.test/")
+    settings(collect_url=URL, collect_params=pairs(("w", "${state.since|iso8601}"),
+                                                    ("d", "${if state.more == true then 'x'}")),
+             state_tracking="1")
+
+
+def test_item_fields_are_sampled_whether_used_whole_or_by_field():
+    raw = {"collect_url": "https://api.example.test/${id}/x",
+           "collect_params": pairs(("a", "${id|iso8601}"), ("b", "${item.created|iso8601}"),
+                                   ("c", "${other}"))}
+    assert core.parse_settings(raw, item_fields=True).item_fields
+
+
+def test_a_deep_item_field_path_is_not_refused_on_a_sample_it_cannot_follow():
+    """The sample has one level; a path two levels deep would render empty, and an
+    empty value in a time filter is not what the real item will hold."""
+    raw = {"collect_url": URL, "collect_params": pairs(("a", "${item.meta.created|iso8601}"))}
+    assert core.parse_settings(raw, item_fields=True).params
+
+
+def test_a_name_used_whole_and_by_field_in_one_text_is_not_refused():
+    """${id} whole and ${id.x} in the same text: a scalar id serves the first and
+    leaves the second empty, so the sample (one shape per name) cannot judge it."""
+    raw = {"collect_url": URL, "collect_params": pairs(("a", "${id|iso8601}${id.x}"))}
+    assert core.parse_settings(raw, item_fields=True).params
+
+
+def test_the_discover_request_is_checked_when_saved():
+    raw = {"discover_url": "https://api.example.test/${'a b'}", "discover_type": "http_request"}
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(raw, prefix="discover")
+    assert info.value.setting == "discover_url"
+
+
+def test_a_failing_template_is_refused_before_any_run_with_the_positioned_message():
+    """The same text the run would have logged, now at save time."""
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(_hand_built(collect_url="https://api.example.test/${'a b'}"), 1, 2)
+    run_time = str(info.value)
+    assert str(refused(collect_url="https://api.example.test/${'a b'}")) == run_time
 
 
 def test_a_rendered_header_value_with_a_line_break_is_refused(monkeypatch):
@@ -713,11 +810,13 @@ def test_a_rendered_header_value_with_a_line_break_is_refused(monkeypatch):
 def test_rendered_lengths_are_limited(monkeypatch):
     import restcollector_template_core as t
     big = "x" * 70000
+    # Saved first: with the render patched, saving itself would refuse them.
+    saved = [settings(**raw) for raw in (
+        {"collect_headers": pairs(("X-A", "${earliest}"))},
+        {"collect_params": pairs(("a", "${earliest}"))},
+        {"collect_method": "post_with_body", "collect_body": "${earliest}"})]
     monkeypatch.setattr(t._Value, "render", lambda self, ctx: big)
-    for raw in ({"collect_headers": pairs(("X-A", "${earliest}"))},
-                {"collect_params": pairs(("a", "${earliest}"))},
-                {"collect_method": "post_with_body", "collect_body": "${earliest}"}):
-        s = settings(**raw)
+    for s in saved:
         with pytest.raises(core.SettingError):
             core.build_request(s, 1, 2)
 
@@ -805,30 +904,63 @@ def test_parse_body_once_serves_the_records_and_the_pager():
 
 # ---------------------------------------------------------------- authentication roots
 
-def test_token_is_accepted_only_with_login_and_secret_always():
-    login = {"authentication": "login", "collect_url": URL + "?a=${token}",
+def test_token_is_accepted_only_with_a_login_account_and_secret_with_any_account():
+    login = {"collect_url": URL + "?a=${token}",
              "collect_params": pairs(("t", "${token}")), "collect_method": "post_with_body",
              "collect_body": "${token}"}
-    assert core.parse_settings(login).authentication == "login"
+    assert core.parse_settings(login, authentication="login", has_account=True).authentication == "login"
     for kind in ("none", "basic"):
         with pytest.raises(core.SettingError) as info:
-            core.parse_settings(dict(login, authentication=kind))
+            core.parse_settings(login, authentication=kind, has_account=True)
         assert "authentication = login" in str(info.value)
-    assert core.parse_settings({"collect_url": URL + "?a=${secret:k.v}",
-                                "collect_body": "${secret:k}"}).authentication == "none"
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(login)  # no account at all
+    assert "needs an account" in str(info.value)
+    secret = {"collect_url": URL + "?a=${secret:k.v}", "collect_body": "${secret:k}"}
+    for kind in ("none", "basic", "login"):
+        assert core.parse_settings(secret, authentication=kind, has_account=True).has_account
+    with pytest.raises(core.SettingError) as info:
+        core.parse_settings(secret)
+    assert str(info.value).startswith("collect_url: position") and "needs an account" in str(info.value)
+    assert core.parse_settings({"collect_url": URL}).authentication == "none"
+
+
+def test_a_collectors_own_authentication_settings_are_not_read():
+    """The removed per-collector settings sit in an old stanza without effect."""
+    settings = core.parse_settings({"collect_url": URL, "authentication": "login", "username": "u",
+                                    "login_url": "https://x.example.test/l"})
+    assert settings.authentication == "none" and not settings.has_account
+
+
+@pytest.mark.parametrize("value", ["orders_api", "A", "a" * 64, "0a-b_c"])
+def test_an_account_name_is_accepted(value):
+    assert core.parse_account_setting({"account": " %s " % value}) == value
+
+
+@pytest.mark.parametrize("value", ["a" * 65, "_a", "-a", "a b", "a/b", "..", "a.b", "é", "a\nb", "default",
+                                   "DEFAULT", "a\ud800", "a\x00", 5, ["a"]])
+def test_an_account_name_is_refused_naming_the_setting_not_the_value(value):
+    with pytest.raises(core.SettingError) as info:
+        core.parse_account_setting({"account": value})
+    assert info.value.setting == "account"
+    assert not any(c in str(info.value) for c in ("\ud800", "\x00"))
+
+
+def test_a_blank_account_means_no_authentication():
+    assert core.parse_account_setting({}) == "" and core.parse_account_setting({"account": "  "}) == ""
 
 
 def test_build_request_renders_token_and_secret_from_the_extra_context():
     settings = core.parse_settings({
-        "authentication": "login", "collect_url": URL + "?a=${token}",
-        "collect_headers": pairs(("X-Key", "${secret:k}"))})
+        "collect_url": URL + "?a=${token}",
+        "collect_headers": pairs(("X-Key", "${secret:k}"))}, authentication="login", has_account=True)
     prepared = core.build_request(settings, 1, 2,
                                   extra_context={"token": "T-1", "secret": lambda name: "S-" + name})
     assert prepared.url.endswith("?a=T-1") and ("X-Key", "S-k") in prepared.headers
 
 
 def test_a_secret_without_a_resolver_is_refused_at_run_time():
-    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"})
+    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"}, has_account=True)
     with pytest.raises(core.SettingError) as info:
         core.build_request(settings, 1, 2)
     assert "a secret cannot be read here" in str(info.value)

@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from splunklib.modularinput import Argument, Event, Scheme, Script  # noqa: E402
 
+import restcollector_accounts as accounts  # noqa: E402
 import restcollector_auth_core as auth_core  # noqa: E402
 import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
@@ -48,6 +49,8 @@ import restcollector_http as http  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
 import restcollector_retrycore as retry  # noqa: E402
 import restcollector_secrets as secrets  # noqa: E402
+import restcollector_state as state_store  # noqa: E402
+import restcollector_statecore as statecore  # noqa: E402
 
 LOGGER_NAME = "restcollector"
 LOG_FILE = "restcollector.log"
@@ -107,6 +110,27 @@ def save_state(path, latest):
 
 # -------------------------------------------------------------- one run
 
+def resolve_account(account, read_account):
+    """The account's authentication settings, or ``NO_AUTH`` for a collector
+    with none. Raises ``AuthError`` (fixed text, naming the account and never a
+    secret) when it does not exist, cannot be read or holds a setting that is
+    no longer valid (the stanza was edited by hand)."""
+    if not account:
+        return auth_core.NO_AUTH
+    if read_account is None:
+        raise auth_core.AccountStoreError(0, account)
+    try:
+        raw = read_account(account)
+    except auth_core.AccountStoreError as exc:
+        raise auth_core.AccountStoreError(exc.status, account) from None
+    if raw is None:
+        raise auth_core.AccountMissing(account)
+    try:
+        return auth_core.parse_account(raw)
+    except core.SettingError as exc:
+        raise auth_core.AuthError("the account %s is not valid: %s" % (account, exc)) from None
+
+
 def _first_pairs(prepared, settings):
     """The name/value pairs the first request sent, to seed the repeat guard."""
     pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(prepared.url).query,
@@ -117,7 +141,7 @@ def _first_pairs(prepared, settings):
     return pairs
 
 
-# (name, title, description, required) of every collect, pagination and authentication setting.
+# (name, title, description, required) of every collect, pagination and account setting.
 SCHEME_ARGUMENTS = (
         ("collect_url", "URL (collect_url)", "The https:// URL to call. ${...} templates (for example "
          "${earliest|iso8601}) are replaced on each run; see the README. Required; plain http is "
@@ -136,34 +160,12 @@ SCHEME_ARGUMENTS = (
         ("collect_headers", "Headers (collect_headers)", 'A JSON array of {"name": "...", "value": "..."} '
          "objects sent as request headers; ${...} templates in a value are replaced on each "
          "run, and a value that comes out empty is not sent. Authorization is accepted only "
-         "with a ${secret:<name>} in its value; Proxy-Authorization and Cookie are "
-         "refused.", False),
-        ("authentication", "Authentication (authentication)", "none (default), basic (username "
-         "and the password stored as <collector>.password) or login (sign in once per run at "
-         "login_url, then send the token). Secrets live in storage/passwords; see the "
-         "README.", False),
-        ("username", "User name (username)", "Used by basic and login. For basic it must not "
-         "contain a colon. Store the password in storage/passwords with realm restcollector "
-         "and the name <collector>.password; see the README.", False),
-        ("login_url", "Sign-in URL (login_url)", "Used by login. The https:// URL the sign-in "
-         "request is POSTed to; it takes no ${...} placeholders. Required for login.", False),
-        ("login_body", "Sign-in body (login_body)", "Used by login. The body of the sign-in "
-         "request; ${username} and ${password} are replaced. Default: "
-         "username=${username|urlencode}&password=${password|urlencode}. A body starting "
-         "with { or [ is sent as JSON, any other as a form.", False),
-        ("token_from_header", "Token header (token_from_header)", "Used by login. The response "
-         "header that holds the token. Set this or token_attribute; with neither, the whole "
-         "response body is the token.", False),
-        ("token_attribute", "Token attribute (token_attribute)", "Used by login. The dotted path "
-         "(for example data.token) of the token in a JSON sign-in response. Set this or "
-         "token_from_header.", False),
-        ("auth_header", "Token header name (auth_header)", "Used by login. The request header "
-         "that carries the token. Default: Authorization.", False),
-        ("authorize_expression", "Token value (authorize_expression)", "Used by login. The header "
-         "value; ${token} is replaced by the token. Default: Bearer ${token}.", False),
-        ("auth_request_headers", "Sign-in headers (auth_request_headers)", "Used by login. A JSON "
-         'array of {"name": "...", "value": "..."} objects sent with the sign-in request '
-         "only; ${username}, ${password} and ${secret:<name>} are replaced.", False),
+         "with a ${secret:<name>} (a secret of the collector's account) in its value; "
+         "Proxy-Authorization and Cookie are refused.", False),
+        ("account", "Account (account)", "The name of an account that holds the credentials "
+         "(its authentication type and secrets), defined once and chosen here by name; see the "
+         "README's Accounts. Blank: no authentication. ${token} and ${secret:<name>} in the "
+         "settings below read this account.", False),
         ("request_timeout", "Timeout in seconds (request_timeout)", "Seconds to wait for the server, 1 to "
          "300. Default 30.", False),
         ("data_field", "Records field (data_field)", "The key, as a dotted path (for example data.items), "
@@ -175,8 +177,13 @@ SCHEME_ARGUMENTS = (
         ("response_attribute", "Next-page attribute (response_attribute)", "response_body: the "
          "dotted path in the body (for example meta.paging.next); response_header: the header "
          "name (for example X-Next-Page). A full https:// URL is followed (same host as "
-         "collect_url only); anything else is sent as a parameter named after the last part. "
-         "Required for those two types.", False),
+         "collect_url only); anything else is sent as a parameter named by next_parameter, or "
+         "after the last part when that is blank. Required for those two types.", False),
+        ("next_parameter", "Next-page parameter (next_parameter)", "response_body and "
+         "response_header only, optional: the request parameter that carries a next-page value "
+         "that is not a URL (for example cursor, when the API returns next but reads cursor). "
+         "Blank: named after the last part of response_attribute. A value that is a URL is "
+         "followed and this is not used.", False),
         ("page_limit", "Page limit (page_limit)", "The most pages one run collects, 0 to 1000; 0 "
          "means every page up to 1000. Default 50. Used by every type except none.", False),
         ("last_page_expression", "Last page when (last_page_expression)", "response_body only: a "
@@ -280,6 +287,19 @@ _RETRY_ARGUMENTS = (
 )
 
 
+_STATE_ARGUMENTS = (
+    ("state_tracking", "Saved state (state_tracking)", "true or false (default false). When true, "
+     "the collector keeps values from its records between runs (in the KV store), and ${state.<key>} "
+     "in the collect settings is replaced by them; empty on the first run. See the README.", False),
+    ("state_update_expression", "State values (state_update_expression)", "Which value of each "
+     "record is kept: comma-separated key=path, where the path is dotted into the record (for "
+     "example cursor=data.next), or _time for the event time. Default: latestTime=_time.", False),
+    ("state_merge_expression", "State merge (state_merge_expression)", "How a new value replaces "
+     "the old one: comma-separated key=rule with the rules greatest, least and latest_written (a "
+     "key with no rule is latest_written). Default: latestTime=greatest.", False),
+)
+
+
 def discover_arguments():
     """The discover settings, and discover's own copy of every pagination setting."""
     names = "|".join(sorted(paging.SETTING_NAMES, key=len, reverse=True))
@@ -317,7 +337,8 @@ class _Fatal(Exception):
 class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
-    def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried):
+    def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried,
+                 tracking=None):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -329,6 +350,136 @@ class _Run(object):
         self.progress = _Progress()
         # A one-item list: the send function adds to it, every line reads it.
         self.retried = retried
+        # Saved state (a _Tracking), or None when state_tracking is off.
+        self.tracking = tracking
+
+
+class _StateFailure(Exception):
+    """The saved state could not be read or written. It ends the run: with
+    discover every item would fail the same way, and without it collecting on
+    would repeat or lose what the state is there to keep."""
+
+
+def _store_text(exc):
+    return "(%s)" % exc
+
+
+class _Unit(object):
+    """The state of one collect: the collector's own, or one discovered item's."""
+
+    def __init__(self, identity, key, values, observer):
+        self.identity = identity
+        self.key = key
+        self.values = values
+        self.observer = observer
+
+
+class _Tracking(object):
+    """Saved state for one run: reads each record when its collect begins and
+    writes what was indexed when it ends.
+
+    ``open_store()`` returns the KV store (see restcollector_state); it is
+    called on first use, so a collector with state_tracking off never reaches
+    it. What is written is merged into the record *as it is then*, not as it
+    was read, so a change made through the endpoint during the run is kept and
+    two discovered items never touch each other's record.
+    """
+
+    def __init__(self, stanza, name, settings, open_store, wall):
+        self.stanza = stanza
+        self.name = name
+        self.settings = settings
+        self._open = open_store
+        self._store = None
+        self.wall = wall
+        self.saved = 0
+        self.skipped = {}
+        # key -> how many records (the collector's, or discovered items') it
+        # was not saved in because it would not fit.
+        self.dropped = {}
+
+    def store(self):
+        if self._store is None:
+            try:
+                if self._open is None:
+                    raise statecore.StateStoreError(0)
+                self._store = self._open()
+            except statecore.StateStoreError:
+                raise
+            except Exception:  # noqa: BLE001 - nothing of its text is passed on
+                raise statecore.StateStoreError(0) from None
+        return self._store
+
+    def begin(self, identity=None):
+        key = statecore.record_key(self.stanza, identity)
+        try:
+            document = self.store().find(key)
+        except statecore.StateStoreError as exc:
+            if exc.status == 404:
+                # find() answers None for a record that is not there yet, so a
+                # 404 here is the collection itself (see restcollector_state).
+                raise _StateFailure("the saved state could not be read: the KV store has no %s "
+                                    "collection yet; restart Splunk after installing or upgrading "
+                                    "the app. Nothing was collected" % state_store.COLLECTION) from None
+            raise _StateFailure("the saved state could not be read %s; nothing was collected"
+                                % _store_text(exc)) from None
+        values, ok = statecore.decode_record(document)
+        if not ok:
+            log.warning("collector %s: the saved state of %s could not be read and was ignored",
+                        self.name, "this collector" if identity is None else "a discovered item")
+        return _Unit(identity, key, values, statecore.Observer(self.settings))
+
+    def finish(self, unit, failed=False):
+        """Write what the collect indexed. Raises ``_StateFailure`` unless
+        ``failed`` (the collect already failed: the state's own failure is
+        logged and the original one goes on)."""
+        for key, count in unit.observer.skipped.items():
+            self.skipped[key] = self.skipped.get(key, 0) + count
+        observed = unit.observer.after_failure() if failed else unit.observer.flushed
+        if not observed:
+            return
+        wrote = False
+        try:
+            store = self.store()
+            stored, _ = statecore.decode_record(store.find(unit.key))
+            merged, changed, dropped = statecore.merge(stored, observed, self.settings.rules)
+            for key in dropped:
+                self.dropped[key] = self.dropped.get(key, 0) + 1
+            if changed:
+                store.save(statecore.encode_record(self.stanza, unit.identity, merged, self.wall()))
+                self.saved += 1
+                wrote = True
+        except statecore.StateStoreError as exc:
+            text = ("the saved state could not be written %s; the next run may collect this "
+                    "run's records again" % _store_text(exc))
+            if failed:
+                log.error("collector %s: %s", self.name, text)
+                return
+            raise _StateFailure(text) from None
+        if wrote and failed and unit.identity is None:
+            log.info("collector %s: state saved for what was indexed before the failure", self.name)
+
+    def log_skipped(self):
+        for key, count in sorted(self.skipped.items()):
+            log.warning("collector %s: state key %s: %s skipped (not text or a number, longer "
+                        "than %d characters, or holding a control character)", self.name, key,
+                        "1 value was" if count == 1 else "%d values were" % count,
+                        statecore.MAX_VALUE_CHARS)
+        for key, count in sorted(self.dropped.items()):
+            log.warning("collector %s: state key %s was not saved%s: it would put the saved state "
+                        "over %d keys or %d KB; the key keeps its old value. Delete the keys this "
+                        "collector no longer uses through the state endpoint (see the README's "
+                        "Saved state)", self.name, key,
+                        " for %d discovered items" % count if count > 1 else "",
+                        statecore.MAX_KEYS, statecore.MAX_RECORD_BYTES // 1024)
+
+
+def _state_text(run, items=False):
+    """``"; state saved"`` for the success line of a run that wrote some."""
+    saved = run.tracking.saved if run.tracking else 0
+    if not saved:
+        return ""
+    return "; state saved for %s" % _count_text(saved, "item") if items else "; state saved"
 
 
 def _retry_text(retried):
@@ -348,7 +499,7 @@ def _to_sink(call, item, *args):
         raise _Fatal(exc)
 
 
-def _collect_pages(run, settings, pagination, item=None, add=None):
+def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
     """The page loop of one collect request (or of one discovered item's).
 
     Returns ``(records, pages, method)``. Events are written and flushed page by
@@ -366,7 +517,8 @@ def _collect_pages(run, settings, pagination, item=None, add=None):
         built = []
 
         def build(context, page=page):
-            built[:] = [core.build_request(settings, run.earliest, run.latest, page, context, item)]
+            built[:] = [core.build_request(settings, run.earliest, run.latest, page, context, item,
+                                           unit.values if unit else None)]
             return built[0]
 
         # Counted before the request, so a failure names the page it was on.
@@ -382,7 +534,9 @@ def _collect_pages(run, settings, pagination, item=None, add=None):
         response = None
         # An iterator: each record is serialised just before it is written,
         # so only one serialised copy is held at a time.
-        records = core.iter_records_from(parsed, settings.data_field, add)
+        records = core.iter_records_from(
+            parsed, settings.data_field, add,
+            (lambda record: unit.observer.observe(record, run.latest)) if unit else None)
         page_count = 0
         for record in records:
             # Only the sink is fatal for a discovered item: a record that cannot
@@ -394,6 +548,10 @@ def _collect_pages(run, settings, pagination, item=None, add=None):
         # and before the range moves on (a crash can repeat a window but never
         # lose one).
         _to_sink(run.flush or sys.stdout.flush, item)
+        # Only now are this page's records handed to Splunk, so only now may
+        # the state remember what they held.
+        if unit:
+            unit.observer.flush()
         count += page_count
         if pager is None:
             break
@@ -406,6 +564,24 @@ def _collect_pages(run, settings, pagination, item=None, add=None):
             break
         page = step
     return count, pages, prepared.method
+
+
+def _collect_unit(run, settings, pagination, item=None, add=None, unit=None):
+    """``_collect_pages`` with saved state around it: the state is read before
+    the first request, and what was indexed is written when the collect ends,
+    whether it succeeded or not."""
+    tracking = run.tracking
+    if tracking is None:
+        return _collect_pages(run, settings, pagination, item, add)
+    if unit is None:
+        unit = tracking.begin(None if item is None else statecore.item_identity(item))
+    try:
+        result = _collect_pages(run, settings, pagination, item, add, unit)
+    except BaseException:
+        tracking.finish(unit, failed=True)
+        raise
+    tracking.finish(unit)
+    return result
 
 
 def _discover_items(run, discover, name):
@@ -488,11 +664,11 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
                                         % missing[0])
             extra = discovercore.extra_fields(item, removals)
             add = (lambda record, extra=extra: discovercore.merge_fields(record, extra)) if extra else None
-            count, used, method = _collect_pages(run, settings, pagination,
-                                                 discovercore.item_context(item), add)
+            count, used, method = _collect_unit(run, settings, pagination,
+                                                discovercore.item_context(item), add)
             records += count
             pages += used
-        except (_Fatal, auth_core.AuthError):
+        except (_Fatal, auth_core.AuthError, _StateFailure):
             raise
         except Exception as exc:  # noqa: BLE001 - one item failing is logged, not fatal
             failed += 1
@@ -504,23 +680,27 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
     if failed:
         log.error("collector %s: %d of %d discovered items collected, %d failed; %s; the time "
                   "range was not moved, so the next run covers it again for every item%s",
-                  name, done, total, failed, _count_text(records, "record"),
+                  name, done, total, failed,
+                  _count_text(records, "record") + _state_text(run, True),
                   "; the first %d failures are listed above" % MAX_LISTED_FAILURES
                   if failed > MAX_LISTED_FAILURES else "")
         return False
     extra_pages = ", %d pages" % pages if pagination.type != "none" else ""
-    log.info("collector %s: %s %s from %s%s%s in %.1f s", name, method, _count_text(records, "record"),
+    log.info("collector %s: %s %s from %s%s%s%s in %.1f s", name, method, _count_text(records, "record"),
              _count_text(total, "discovered item"), extra_pages, _retry_text(run.retried),
-             clock() - started)
+             _state_text(run, True), clock() - started)
     return True
 
 
 def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush=None,
-            read_secret=None, clock=time.monotonic, wall=time.time, stop=None):
+            read_secret=None, clock=time.monotonic, wall=time.time, stop=None, open_store=None,
+            read_account=None):
     """One run of one collector. Returns True when it succeeded.
 
-    ``read_secret(name)`` returns a stored secret or None; it is called only
-    when the run needs one.
+    The collector's ``account`` is resolved first, before any request:
+    ``read_account(name)`` returns the account's settings or None, and
+    ``read_secret(name)`` a secret of that account or None (called only when the
+    run needs one).
 
     Never raises: the SDK would write ``str(exception)`` (and a traceback) to
     splunkd.log, and an exception's text can hold the URL.
@@ -536,20 +716,32 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     Every request is retried as the retry settings say, inside the run's time
     budget. ``clock``, ``wall`` and ``stop`` (what waits, and says when Splunk
     asked the input to stop) are injectable for tests.
+
+    With ``state_tracking`` the run reads its saved state before sending a
+    request and writes what it indexed when it ends (also after a failure part
+    way), through ``open_store()``. A state that cannot be read or written
+    fails the run and leaves the time range where it was.
     """
     name = core.display_name(stanza)
     stop = STOP if stop is None else stop
     started = clock()
     retried = [0]
     progress = _Progress()
+    tracking = None
     redactor.clear()
     try:
-        settings = core.parse_settings(params, item_fields=discovercore.discover_type(params) != "none")
+        account = core.parse_account_setting(params)
+        auth = resolve_account(account, read_account)
+        settings = core.parse_settings(params, item_fields=discovercore.discover_type(params) != "none",
+                                       authentication=auth.type, has_account=bool(account))
         pagination = paging.parse_pagination(params)
-        auth = auth_core.parse_auth(params, settings)
+        auth_core.check_against_collector(auth, settings)
         discover = discovercore.parse_discover(params, settings, auth)
         timeout = settings.timeout
         policy = retry.parse_retry(params)
+        state_settings = statecore.parse_state(params)
+        if state_settings.enabled:
+            tracking = _Tracking(stanza, name, state_settings, open_store, wall)
         budget = retry.run_budget(settings.interval)
         deadline = started + budget
 
@@ -576,7 +768,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         def unreadable(_name):
             raise auth_core.SecretStoreError(0)
 
-        session = auth_core.AuthSession(auth, stanza, read_secret or unreadable, send, redactor)
+        # Before the first request of any kind, so a store that cannot be read
+        # costs nothing but this run (a collector with discover reads per item).
+        unit = tracking.begin() if tracking and discover.type == "none" else None
+        session = auth_core.AuthSession(auth, account, read_secret or unreadable, send, redactor)
         session.start()
         path = os.path.join(checkpoint_dir, core.checkpoint_name(stanza))
         now = int(time.time()) if now is None else int(now)
@@ -586,16 +781,16 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                         "covering one interval instead", name)
             previous = None
         earliest, latest = core.time_range(previous, now, settings.interval)
-        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried)
+        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried, tracking)
         run.progress = progress
 
         if discover.type == "none":
             progress.stage = "collect"
-            count, pages, method = _collect_pages(run, settings, pagination)
+            count, pages, method = _collect_unit(run, settings, pagination, unit=unit)
             save_state(path, latest)
             extra = ", %d page%s" % (pages, "" if pages == 1 else "s") if progress.paginating else ""
-            log.info("collector %s: %s %d records%s%s in %.1f s", name, method,
-                     count, extra, _retry_text(retried), clock() - started)
+            log.info("collector %s: %s %d records%s%s%s in %.1f s", name, method,
+                     count, extra, _retry_text(retried), _state_text(run), clock() - started)
             return True
 
         progress.stage = "discover"
@@ -617,6 +812,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         log.warning("collector %s: stopped: Splunk asked the input to stop; the time range was "
                     "not moved", name)
         return False
+    except _StateFailure as failure:
+        log.error("collector %s: failed: %s", name, failure)
+        return False
     except _Fatal as fatal:
         log.error("collector %s: failed: %s", name, core.describe_error(fatal.cause))
         return False
@@ -628,7 +826,34 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         return False
     finally:
         stop.in_flight = False
+        if tracking:
+            tracking.log_skipped()
         redactor.clear()
+
+
+def validation_account(account, metadata):
+    """``(auth, known)`` for saving a collector: the account's settings, read
+    with the session the validation was given. A name that does not exist is
+    refused. When the session cannot read the accounts at all, the checks that
+    need the account's type are dropped (``known`` False: every placeholder is
+    allowed) and the run makes them; saying so in the log."""
+    if not account:
+        return auth_core.NO_AUTH, True
+    try:
+        reader = accounts.make_account_reader(metadata.get("server_uri"), metadata.get("session_key"))
+        raw = reader(account)
+    except auth_core.AccountStoreError as exc:
+        log.warning("validation could not read the account %s%s; its type was not checked, "
+                    "and each run checks it", account, " (HTTP %d)" % exc.status if exc.status else "")
+        return auth_core.NO_AUTH._replace(type="login"), False
+    if raw is None:
+        raise core.SettingError("account", "no account named %s exists; create it first (see the "
+                                           "README's Accounts)" % account)
+    try:
+        return auth_core.parse_account(raw), True
+    except core.SettingError as exc:
+        raise core.SettingError("account", "the account %s is not valid: %s; change it first"
+                                % (account, exc))
 
 
 class RestCollector(Script):
@@ -639,7 +864,7 @@ class RestCollector(Script):
         scheme.use_external_validation = True
         scheme.use_single_instance = False
         text = Argument.data_type_string
-        for name, title, description, required in SCHEME_ARGUMENTS + _RETRY_ARGUMENTS + discover_arguments():
+        for name, title, description, required in SCHEME_ARGUMENTS + _RETRY_ARGUMENTS + _STATE_ARGUMENTS + discover_arguments():
             scheme.add_argument(Argument(name, title=title, description=description,
                                          data_type=text, required_on_create=required,
                                          required_on_edit=False))
@@ -649,12 +874,17 @@ class RestCollector(Script):
         setup_logging()
         try:
             parameters = definition.parameters
+            account = core.parse_account_setting(parameters)
+            auth, known = validation_account(account, definition.metadata)
             settings = core.parse_settings(
-                parameters, item_fields=discovercore.discover_type(parameters) != "none")
+                parameters, item_fields=discovercore.discover_type(parameters) != "none",
+                authentication=auth.type, has_account=bool(account))
             paging.parse_pagination(parameters)
-            auth = auth_core.parse_auth(parameters, settings)
-            discovercore.parse_discover(parameters, settings, auth)
+            if known:
+                auth_core.check_against_collector(auth, settings)
+            discovercore.parse_discover(parameters, settings, auth if known else None)
             retry.parse_retry(parameters)
+            statecore.parse_state(parameters)
         except core.SettingError as exc:
             # Named like every other line, so the log says which collector it was.
             log.error("collector %s: validation refused it: %s",
@@ -666,15 +896,37 @@ class RestCollector(Script):
         setup_logging()
         checkpoint_dir = inputs.metadata.get("checkpoint_dir") or os.path.join(
             os.environ.get("SPLUNK_HOME", ""), "var", "lib", "splunk", "modinputs", "restcollector")
-        reader = []
+        readers = {}
+        account_reader = []
 
-        def read_secret(name):
-            # Built on first use, so a collector that needs no secret never
-            # calls splunkd.
-            if not reader:
-                reader.append(secrets.make_reader(inputs.metadata.get("server_uri"),
-                                                  inputs.metadata.get("session_key")))
-            return reader[0](name)
+        def read_account(name):
+            # Built on first use, so a collector with no account never calls
+            # splunkd; one reader (and so one connection) for every collector.
+            if not account_reader:
+                account_reader.append(accounts.make_account_reader(
+                    inputs.metadata.get("server_uri"), inputs.metadata.get("session_key")))
+            return account_reader[0](name)
+
+        def secret_reader(account):
+            # The secrets of one account: each reader is bound to its realm,
+            # so a collector reads no other account's secret.
+            def read_secret(name):
+                if account not in readers:
+                    readers[account] = secrets.make_reader(
+                        inputs.metadata.get("server_uri"), inputs.metadata.get("session_key"),
+                        account)
+                return readers[account](name)
+            return read_secret
+
+        store = []
+
+        def open_store():
+            # Built on first use, like the secret reader: a collector that
+            # keeps no state never calls the KV store.
+            if not store:
+                store.append(state_store.make_store(inputs.metadata.get("server_uri"),
+                                                    inputs.metadata.get("session_key")))
+            return store[0]
 
         # Splunk stops an input with SIGTERM. Without a handler the process
         # would die mid-page; with one, a wait ends at once, a request on the
@@ -691,7 +943,9 @@ class RestCollector(Script):
             for stanza, params in inputs.inputs.items():
                 if STOP.requested:
                     break
-                collect(stanza, params, checkpoint_dir, ew, read_secret=read_secret)
+                account = (params.get("account") or "").strip() if isinstance(params.get("account"), str) else ""
+                collect(stanza, params, checkpoint_dir, ew, read_secret=secret_reader(account),
+                        read_account=read_account, open_store=open_store)
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
