@@ -222,12 +222,17 @@ want the field genuinely empty.
   `requires_python >= 3.13` — it is the sole part using `match` statements — and
   a search command never imports it. Dropping it keeps the app working on the
   3.9 LTS runtime while still shipping a current SDK.
+  The SDK's package metadata ships beside it as
+  `lib/splunk_sdk-3.0.0.dist-info/` (`METADATA` and the licence, as published):
+  the SDK reads it for its version whenever it makes a request to splunkd, and
+  AppInspect reads it to identify the SDK. The command itself makes no such
+  request.
 
 ## AppInspect
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.9: 80 passed, 2 warnings). Both warnings are
+no manual checks** (version 1.1.10: 80 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files
@@ -237,6 +242,9 @@ deliberate:
   apps that are not on Splunkbase. This one is, and Splunkbase rejects an upload
   that disables it, so the setting is left out on purpose (see the comment in
   `default/app.conf`).
+- `check_python_sdk_version` is informational: it reports that the Splunk SDK
+  for Python 3.0.0 was detected, found through the bundled metadata above, and
+  says "No action required at this time".
 
 ## Installation
 
