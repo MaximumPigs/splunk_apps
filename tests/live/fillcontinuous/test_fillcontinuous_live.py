@@ -233,6 +233,183 @@ def test_a_25_hour_day_gets_no_extra_row_and_the_next_missing_day_lands_on_local
 
 
 # ---------------------------------------------------------------------------
+# Day buckets on the search user's local midnight (item 250)
+# ---------------------------------------------------------------------------
+
+# Local midnights of Europe/London, as `bin _time span=1d` returned them for a London
+# user. The clocks went forward at 01:00 UTC on 29 Mar 2026 and back at 01:00 UTC on
+# 25 Oct 2026.
+LONDON_MIDNIGHT = {
+    ("oct", 22): 1792623600, ("oct", 23): 1792710000, ("oct", 24): 1792796400,
+    ("oct", 25): 1792882800, ("oct", 26): 1792972800, ("oct", 27): 1793059200,
+    ("oct", 28): 1793145600,
+    ("mar", 27): 1774569600, ("mar", 28): 1774656000, ("mar", 29): 1774742400,
+    ("mar", 30): 1774825200, ("mar", 31): 1774911600,
+}
+
+
+def _london(splunk, sandbox):
+    user, password = sandbox.create_user(
+        roles=["user"], label="fillcontinuous_tz", tz="Europe/London")
+    return splunk.as_user(user, password)
+
+
+def _binned_days(midnights, extra=""):
+    """SPL: one `web01` row at noon of each given local midnight, binned by day."""
+    cases = ", ".join("n==%d, %d" % (i + 1, midnight + 12 * 3600)
+                      for i, midnight in enumerate(midnights))
+    return (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=case(%s), host=\"web01\" "
+        "| bin _time span=1d | stats count by _time, host "
+        "| fillcontinuous span=1d %s by host "
+        '| eval epoch=_time, local=strftime(_time, "%%H:%%M") '
+        "| table epoch host count local" % (len(midnights), cases, extra)
+    )
+
+
+def _epochs(rows):
+    return [int(row["epoch"]) for row in rows]
+
+
+def test_end_extension_across_the_clocks_going_back_stays_on_local_midnight(splunk, sandbox):
+    """Real rows 23 and 24 Oct, end= 28 Oct: 25 to 28 Oct all sit on 00:00.
+
+    Before the change the rows for 26 to 28 Oct came out at 23:00 the day before.
+    """
+    rows = _london(splunk, sandbox).oneshot(
+        _binned_days([LONDON_MIDNIGHT[("oct", 23)], LONDON_MIDNIGHT[("oct", 24)]],
+                     "end=%d" % LONDON_MIDNIGHT[("oct", 28)]),
+        earliest="0", latest="+10y")
+    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(23, 29)], rows
+    assert {row["local"] for row in rows} == {"00:00"}
+    assert [row["count"] for row in rows] == ["1", "1", "0", "0", "0", "0"]
+
+
+def test_start_extension_across_the_clocks_going_forward_stays_on_local_midnight(splunk, sandbox):
+    """Real rows 30 and 31 Mar, start= 27 Mar: 27, 28 and 29 Mar sit on 00:00.
+
+    Before the change the command stepped 86400 s back from the 30th, so it
+    returned 23:00 on the 27th and 28th and nothing at all for 27 Mar 00:00.
+    """
+    rows = _london(splunk, sandbox).oneshot(
+        _binned_days([LONDON_MIDNIGHT[("mar", 30)], LONDON_MIDNIGHT[("mar", 31)]],
+                     "start=%d" % LONDON_MIDNIGHT[("mar", 27)]),
+        earliest="0", latest="+10y")
+    assert _epochs(rows) == [LONDON_MIDNIGHT[("mar", d)] for d in range(27, 32)], rows
+    assert {row["local"] for row in rows} == {"00:00"}
+
+
+def test_a_run_of_missing_days_across_the_change_is_every_local_midnight_once(splunk, sandbox):
+    """Real rows 22 and 28 Oct only: 23 to 27 Oct are filled, the 25th at 1792882800."""
+    rows = _london(splunk, sandbox).oneshot(
+        _binned_days([LONDON_MIDNIGHT[("oct", 22)], LONDON_MIDNIGHT[("oct", 28)]]),
+        earliest="0", latest="+10y")
+    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(22, 29)], rows
+    assert {row["local"] for row in rows} == {"00:00"}
+
+
+def test_weekly_buckets_across_the_change_keep_their_local_midnight(splunk, sandbox):
+    """`bin span=1w` for a London user: the filled weeks share the real rows' weekday and 00:00.
+
+    Rows at noon on Thu 22 Oct and Thu 12 Nov 2026 (three weeks apart, the clocks
+    going back in between) make four weekly buckets, two of them filled.
+    """
+    first = LONDON_MIDNIGHT[("oct", 22)] + 12 * 3600
+    last = first + 21 * 86400 + 3600
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=if(n==1, %d, %d), host=\"web01\" "
+        "| bin _time span=1w | stats count by _time, host "
+        "| fillcontinuous span=1w by host "
+        '| eval epoch=_time, local=strftime(_time, "%%a %%H:%%M") '
+        "| table epoch host count local" % (first, last)
+    )
+    rows = _london(splunk, sandbox).oneshot(spl, earliest="0", latest="+10y")
+    assert len(rows) == 4, rows
+    assert [row["count"] for row in rows] == ["1", "0", "0", "1"], rows
+    assert len({row["local"] for row in rows}) == 1, rows
+    assert rows[0]["local"].endswith("00:00"), rows
+
+
+def test_a_utc_user_still_gets_exact_86400_second_steps(splunk):
+    rows = splunk.oneshot(
+        _binned_days([T0, T0 + 86400], "end=%d" % (T0 + 4 * 86400)),
+        earliest="0", latest="+10y")
+    assert _epochs(rows) == [T0 + i * 86400 for i in range(5)], rows
+    assert {row["local"] for row in rows} == {"00:00"}
+
+
+def test_rows_binned_in_utc_days_keep_fixed_steps_for_a_london_user(splunk, sandbox):
+    """Rows already on UTC midnight (a summary index written in UTC, say), read as London.
+
+    The rows sit 24 h apart across the clocks going back, so they do not follow
+    London's days, and the filled rows stay on UTC midnight with them rather than
+    moving to 01:00 UTC after the change.
+    """
+    utc_midnights = [1792454400 + i * 86400 for i in range(11)]  # 20 to 30 Oct 2026
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=if(n==1, %d, %d), host=\"web01\", count=1 "
+        "| fillcontinuous span=1d end=%d by host "
+        "| eval epoch=_time | table epoch host count"
+        % (utc_midnights[0], utc_midnights[7], utc_midnights[10])
+    )
+    rows = _london(splunk, sandbox).oneshot(spl, earliest="0", latest="+10y")
+    assert _epochs(rows) == utc_midnights, rows
+
+
+def test_a_sub_day_span_is_unchanged_for_a_london_user(splunk, sandbox):
+    """12 h buckets across the clocks going back keep their exact span."""
+    start = LONDON_MIDNIGHT[("oct", 24)]
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=if(n==1, %d, %d), host=\"web01\" "
+        "| bin _time span=12h | stats count by _time, host "
+        "| fillcontinuous span=12h end=%d by host "
+        "| eval epoch=_time | table epoch host count"
+        % (start, start + 3 * 86400, start + 4 * 86400)
+    )
+    rows = _london(splunk, sandbox).oneshot(spl, earliest="0", latest="+10y")
+    epochs = _epochs(rows)
+    assert {b - a for a, b in zip(epochs, epochs[1:])} == {43200}, rows
+
+
+@pytest.mark.parametrize("zone,epochs", [
+    ("Europe/London", [1792796400, 1792889999, 1792890000, 1774746000 - 1, 1774746000, 1910000000]),
+    ("Australia/Sydney", [1767225600, 1775318400 - 1, 1775318400, 1782864000, 1791043200]),
+])
+def test_the_searchs_timezone_string_reads_like_the_offsets_splunk_uses(splunk, sandbox, zone, epochs):
+    """Guards the capture the parser is built on: splunkd's own `_tz` for that user.
+
+    The offset the parser reads from the string must equal what splunkd's
+    strftime prints for the same epoch, on both sides of a change.
+    """
+    from fillcontinuous_core import parse_splunk_tz
+
+    user, password = sandbox.create_user(
+        roles=["user"], label="fillcontinuous_tzstring", tz=zone)
+    client = splunk.as_user(user, password)
+
+    info = client.oneshot("| inputcsv dispatch=true info.csv | table _tz",
+                          earliest="0", latest="+10y")
+    assert len(info) == 1 and info[0]["_tz"].startswith("### SERIALIZED TIMEZONE FORMAT 1.0;")
+    offset = parse_splunk_tz(info[0]["_tz"])
+    assert offset is not None
+
+    cases = ", ".join("n==%d, %d" % (i + 1, value) for i, value in enumerate(epochs))
+    rows = client.oneshot(
+        "| makeresults count=%d | streamstats count as n | eval _time=case(%s) "
+        '| eval epoch=_time, zone=strftime(_time, "%%z") | table epoch zone'
+        % (len(epochs), cases), earliest="0", latest="+10y")
+    assert len(rows) == len(epochs)
+    for row in rows:
+        sign = -1 if row["zone"][0] == "-" else 1
+        seconds = sign * (int(row["zone"][1:3]) * 3600 + int(row["zone"][3:5]) * 60)
+        assert offset(int(row["epoch"])) == seconds, row
+
+
+# ---------------------------------------------------------------------------
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 

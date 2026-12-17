@@ -395,3 +395,92 @@ def test_transform_refuses_a_marker_naming_an_existing_field(command):
     assert rows == []
     errors = [text for level, text in command.messages if level == "ERROR"]
     assert len(errors) == 1 and "marker=count" in errors[0]
+
+
+# ---------------------------------------------------------------------------
+# The search's timezone (item 250)
+# ---------------------------------------------------------------------------
+
+def _tz_fixture(name):
+    import json
+    import os
+    path = os.path.join(os.path.dirname(__file__), "data", "fillcontinuous_tz.json")
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)[name]
+
+
+def _with_info_csv(command, tmp_path, tz, token="SECRET-SESSION-TOKEN"):
+    """Point the command at a dispatch directory whose info.csv carries ``tz``."""
+    import types
+    if tz is not None:
+        with open(str(tmp_path / "info.csv"), "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["_sid", "_auth_token", "_tz", "_search_et"])
+            writer.writerow(["1", token, tz, "0"])
+    command._protocol_version = 2
+    command._metadata = types.SimpleNamespace(
+        searchinfo=types.SimpleNamespace(dispatch_dir=str(tmp_path)))
+    command._search_results_info = None
+
+
+LONDON_OCT = {23: 1792710000, 24: 1792796400, 25: 1792882800, 26: 1792972800,
+              27: 1793059200, 28: 1793145600}
+
+
+def _run_end_extension(command):
+    command.span = "1d"
+    command.end = float(LONDON_OCT[28])
+    command._group_fields = ["host"]
+    command._span_seconds = 86400.0
+    command._finished = True
+    rows = [{"_time": str(LONDON_OCT[d]), "host": "a", "count": "1"} for d in (23, 24)]
+    return [int(float(r["_time"])) for r in command.transform(iter(rows))]
+
+
+def test_the_searchs_timezone_places_end_rows_on_local_midnight(command, tmp_path):
+    _with_info_csv(command, tmp_path, _tz_fixture("london"))
+    assert _run_end_extension(command) == [LONDON_OCT[d] for d in range(23, 29)]
+
+
+@pytest.mark.parametrize("tz", [None, "", "garbage", "### SERIALIZED TIMEZONE FORMAT 9.0;$",
+                                "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@5 3;$"])
+def test_without_a_usable_timezone_rows_are_placed_as_before(command, tmp_path, tz, caplog):
+    _with_info_csv(command, tmp_path, tz)
+    # Fixed 86400 s steps from the last real row: the buckets drift to 23:00.
+    assert _run_end_extension(command) == [
+        LONDON_OCT[23], LONDON_OCT[24], 1792882800, 1792969200, 1793055600, 1793142000]
+    # Nothing for the person searching: no warning or error message in the results.
+    assert [m for m in command.messages if m[0] in ("WARN", "ERROR")] == []
+
+
+def test_a_missing_dispatch_directory_is_not_an_error(command):
+    command._protocol_version = 2
+    command._metadata = None
+    assert _run_end_extension(command)[-1] == 1793142000
+    assert [m for m in command.messages if m[0] in ("WARN", "ERROR")] == []
+
+
+def test_the_log_line_holds_neither_the_timezone_text_nor_the_session_token(command, tmp_path, caplog):
+    import logging
+    _with_info_csv(command, tmp_path, "### SERIALIZED TIMEZONE FORMAT 1.0;oops")
+    with caplog.at_level(logging.DEBUG):
+        command.logger.addHandler(caplog.handler)
+        try:
+            _run_end_extension(command)
+        finally:
+            command.logger.removeHandler(caplog.handler)
+    text = caplog.text
+    assert "could not read the search's timezone" in text
+    assert "SECRET-SESSION-TOKEN" not in text
+    assert "oops" not in text
+    assert str(tmp_path) not in text
+
+
+def test_a_sub_day_span_does_not_read_the_timezone(command, tmp_path):
+    # A usable zone in info.csv, so only the span check can make the answer None.
+    _with_info_csv(command, tmp_path, _tz_fixture("london"))
+    command._span_seconds = 86400.0
+    assert command._search_timezone() is not None
+    command._search_results_info = None
+    command._span_seconds = 3600.0
+    assert command._search_timezone() is None
