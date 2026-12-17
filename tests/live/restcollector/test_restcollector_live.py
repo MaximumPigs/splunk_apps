@@ -219,6 +219,18 @@ def test_post_with_body_sends_the_substituted_body(collector, events, mock_url):
     assert echoed["headers"]["content-type"].startswith("application/json")
 
 
+def test_a_json_filtered_value_keeps_a_json_body_valid(collector, events, mock_url):
+    """${...|json} escapes a quote and a backslash, so the body the API receives is valid JSON
+    that holds the value (without the filter it would not be)."""
+    body = r"""{"p":"${'say \"hi\" C:\\dir'|json}"}"""
+    c = collector(collect_url="%s/echo" % mock_url, collect_method="post_with_body",
+                  collect_body=body, interval="600")
+    (row,) = events(c, 1)
+    echoed = json.loads(row["_raw"])
+    assert json.loads(echoed["body"]) == {"p": 'say "hi" C:\\dir'}
+    assert echoed["headers"]["content-type"].startswith("application/json")
+
+
 def test_a_response_that_is_not_json_is_one_raw_event(collector, events, mock_url):
     """A plain-text response is indexed as a single event holding the text."""
     c = collector(collect_url="%s/items?%s" % (mock_url, encode(format="text", count=3)))
@@ -653,6 +665,23 @@ def test_one_failed_item_does_not_stop_the_others(collector, events, collector_l
     assert ("2 of 3 discovered items collected, 1 failed; 4 records; the time range was not moved, "
             "so the next run covers it again for every item") in errors[1]
     assert mock_url.split("//", 1)[1].split("/", 1)[0] not in "\n".join(lines)
+
+
+def test_an_item_that_cannot_be_sent_fails_alone_with_the_setting_and_position(
+        collector, events, collector_log, mock_url):
+    """JSON can spell a lone surrogate ("\\ud800"), which UTF-8 cannot carry: that item fails with
+    the setting and position (it was "an unexpected error occurred (UnicodeEncodeError)"), and
+    the others are indexed."""
+    url = "%s/records?total=1&wrap=none&group=${id|urlencode}" % mock_url
+    c = collector(discover_type="item_list", discover_items=r'["a","b\ud800","c"]', collect_url=url)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["a", "c"]
+    lines = wait_for_line(collector_log, c, "discovered items collected")
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 2, lines
+    assert ("item 2 of 3 (id b?): failed: collect_url: position %d: the value is not valid text "
+            "(it holds an unpaired surrogate) and cannot be sent" % (url.index("urlencode") + 1)
+            ) in errors[0]
 
 
 def test_discover_over_the_cap_fails_the_run_and_collects_nothing(collector, collector_log, mock_url, search, target):

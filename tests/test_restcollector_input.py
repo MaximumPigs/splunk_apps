@@ -1267,6 +1267,20 @@ def test_an_item_missing_a_field_the_template_uses_fails_only_that_item(env):
         in log_text(env)
 
 
+def test_an_item_that_cannot_be_sent_as_utf8_fails_only_that_item_by_position(env):
+    # The API spells a lone surrogate ("\\ud800"): it was "an unexpected error occurred
+    # (UnicodeEncodeError)", with no word of which setting.
+    transport = Transport(reply_json([{"id": "a"}, {"id": "b" + chr(0xD800)}, {"id": "c"}]),
+                          Reply(b"[]"), Reply(b"[]"))
+    url = "https://%s/r/${id|urlencode}" % HOST
+    ok, _ = discovered(env, transport, {"collect_url": url})
+    assert not ok and urls(transport)[1:] == ["https://%s/r/a" % HOST, "https://%s/r/c" % HOST]
+    assert ("item 2 of 3 (id b?): failed: collect_url: position %d: the value is not valid text "
+            "(it holds an unpaired surrogate) and cannot be sent" % (url.index("urlencode") + 1)
+            ) in log_text(env)
+    assert "UnicodeEncodeError" not in log_text(env)
+
+
 def test_a_null_item_field_renders_empty(env):
     transport = Transport(reply_json([{"id": "a", "region": None}]), Reply(b"[]"))
     ok, _ = discovered(env, transport, {"collect_url": "https://%s/r/${id}?x=${region}" % HOST})

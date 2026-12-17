@@ -1,4 +1,6 @@
 """Unit tests of the restcollector template and condition language."""
+import base64
+import json
 import os
 import re
 import time
@@ -270,9 +272,9 @@ def test_a_secret_is_resolved_by_the_context_and_never_in_a_condition():
     ("abc ${earliest|iso8601", 5, "the placeholder is not closed; end it with }"),
     ("${}", 3, "expected a value here"),
     ("${ }", 4, "expected a value here"),
-    ("${earliest|}", 12, "unknown filter; the filters are urlencode, base64, epoch, epoch_ms, "
+    ("${earliest|}", 12, "unknown filter; the filters are urlencode, base64, json, epoch, epoch_ms, "
                          "iso8601, strftime and default"),
-    ("${earliest|nope}", 12, "unknown filter; the filters are urlencode, base64, epoch, epoch_ms, "
+    ("${earliest|nope}", 12, "unknown filter; the filters are urlencode, base64, json, epoch, epoch_ms, "
                              "iso8601, strftime and default"),
     ("${earliest|epoch(1)}", 17, "epoch takes no argument"),
     ("${earliest|strftime}", 20, 'strftime needs a quoted argument, for example strftime("...")'),
@@ -513,6 +515,82 @@ def test_a_chain_of_growing_filters_is_bounded():
     error = timed(lambda: big.render({"data": {"big": "\u00e9" * 20000}}))
     assert error is not None and "after this filter" in error.reason
     assert len(render("${'x'" + "|base64" * 30 + "}")) < 65536
+
+
+# ------------------------------------------------------------ the json filter
+
+@pytest.mark.parametrize("value,escaped", [
+    ('a"b', 'a\\"b'),
+    ("a\\b", "a\\\\b"),
+    ('"\\', '\\"\\\\'),
+    ("line\nbreak\ttab\rcr", "line\\nbreak\\ttab\\rcr"),
+    ("\x00\x1f\x08\x0c", "\\u0000\\u001f\\b\\f"),
+    ("caf\u00e9 \u2028 \U0001f600", "caf\u00e9 \u2028 \U0001f600"),
+    ("\ud800", "\\ud800"),
+    ("a/b</script>", "a/b</script>"),
+    ("", ""),
+])
+def test_json_escapes_a_value_for_the_inside_of_a_json_string(value, escaped):
+    text = render("${data.v|json}", {"data": {"v": value}})
+    assert text == escaped
+    # The point of the filter: what it makes is always valid JSON that reads back as the value.
+    body = render('{"p":"${data.v|json}"}', {"data": {"v": value}})
+    assert json.loads(body.encode("utf-8"))["p"] == value
+
+
+def test_the_issue_example_is_valid_json_now():
+    assert render('{"p":"${password|json}"}', {"password": 'a"b'}) == '{"p":"a\\"b"}'
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, ""), (True, "true"), (5, "5"), (1.5, "1.5"),
+    ({"a": "x\"y"}, '{\\"a\\":\\"x\\\\\\"y\\"}'),
+])
+def test_json_escapes_the_text_a_placeholder_would_give(value, expected):
+    assert render("${data.v|json}", {"data": {"v": value}}) == expected
+
+
+def test_json_chains_with_other_filters_and_a_secret():
+    assert render("${data.v|default('x\"y')|json}", {"data": {"v": ""}}) == 'x\\"y'
+    assert render("${data.v|json|base64}", {"data": {"v": 'a"'}}) == base64.b64encode(b'a\\"').decode()
+    context = {"secret": lambda name: 'p"w\\' if name == "k" else None}
+    assert render('{"k":"${secret:k|json}"}', context) == '{"k":"p\\"w\\\\"}'
+
+
+def test_json_takes_no_argument():
+    error = timed(lambda: t.parse_template("${data.v|json('x')}"))
+    assert error is not None and error.reason == "json takes no argument"
+
+
+def test_json_output_is_bounded_like_every_filter():
+    # One control character becomes six, so a value under the limit can pass it.
+    big = t.parse_template("${data.big|json}")
+    error = timed(lambda: big.render({"data": {"big": "\x01" * 20000}}))
+    assert error is not None and "longer than 65536 characters after this filter" in error.reason
+
+
+UNPAIRED = "the value is not valid text (it holds an unpaired surrogate) and cannot be sent"
+
+
+@pytest.mark.parametrize("text,position", [
+    ("ab${data.v}", 5),
+    ("${ data.v }", 4),
+    ("${data.v|urlencode}", 10),
+    ("${data.v|default('x')|base64}", 23),
+    ("${data.o}", 3),
+])
+def test_a_lone_surrogate_from_a_response_is_refused_by_position(text, position):
+    # JSON can spell "\ud800"; UTF-8 cannot carry it, and unchecked it failed
+    # the request with "an unexpected error occurred (UnicodeEncodeError)".
+    error = timed(lambda: t.parse_template(text).render({"data": {"v": "a\ud800", "o": {"k": "\udfff"}}}))
+    assert error is not None and (error.position, error.reason) == (position, UNPAIRED)
+    assert "ud800" not in str(error)
+
+
+def test_json_spells_out_a_lone_surrogate_so_it_can_be_sent():
+    text = render('{"v":"${data.v|json}"}', {"data": {"v": "a\ud800"}})
+    assert text.encode("utf-8") == b'{"v":"a\\ud800"}'
+    assert render("${data.v|json|urlencode}", {"data": {"v": "\ud800"}}) == "%5Cud800"
 
 
 @pytest.mark.parametrize("text", ["${secret}", "${secret.x}", "a ${secret|urlencode} b"])

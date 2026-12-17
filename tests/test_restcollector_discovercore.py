@@ -128,6 +128,33 @@ def test_reserved_names_keep_their_built_in_meaning():
             core.parse_settings({"collect_url": "https://a.example.test/?q=${%s}" % root}, item_fields=True)
 
 
+# A lone surrogate, built at run time: pytest cannot rewrite an assert holding one.
+LONE = "a" + chr(0xD800)
+
+
+@pytest.mark.parametrize("raw", [
+    {"collect_url": "https://a.example.test/${id|urlencode}"},
+    {"collect_url": "https://a.example.test/x", "collect_method": "post_with_body",
+     "collect_body": '{"id":"${id}"}'},
+])
+def test_an_item_with_a_lone_surrogate_is_refused_naming_the_setting(raw):
+    """An API's "\\ud800" cannot be sent as UTF-8: the run says which setting and where,
+    not "an unexpected error occurred (UnicodeEncodeError)"."""
+    settings = core.parse_settings(raw, item_fields=True)
+    with pytest.raises(SettingError) as info:
+        core.build_request(settings, 10, 20, item=discover.item_context({"id": LONE}))
+    assert "holds an unpaired surrogate" in core.describe_error(info.value)
+    assert str(info.value).split(":")[0] in ("collect_url", "collect_body")
+
+
+def test_an_item_with_a_lone_surrogate_is_sent_through_json():
+    settings = core.parse_settings({"collect_url": "https://a.example.test/x",
+                                    "collect_method": "post_with_body",
+                                    "collect_body": '{"id":"${id|json}"}'}, item_fields=True)
+    request = core.build_request(settings, 10, 20, item=discover.item_context({"id": LONE}))
+    assert json.loads(request.body) == {"id": LONE}
+
+
 def test_a_bare_secret_placeholder_is_refused_when_saved():
     with pytest.raises(SettingError) as info:
         core.parse_settings({"collect_url": "https://a.example.test/?q=${secret}"})

@@ -60,7 +60,7 @@ MAX_EPOCH = 253402300799
 # character exhaust memory); 65536 is the longest setting, the body.
 MAX_RENDERED_LENGTH = 65536
 
-FILTERS = ("urlencode", "base64", "epoch", "epoch_ms", "iso8601", "strftime", "default")
+FILTERS = ("urlencode", "base64", "json", "epoch", "epoch_ms", "iso8601", "strftime", "default")
 # The filters that take one quoted argument.
 ARGUMENT_FILTERS = ("strftime", "default")
 # Only directives that give the same text on every platform and never follow
@@ -75,6 +75,12 @@ _OPERATOR = re.compile(r"===|==|!==|!=|<=|<|>=|>")
 _SECRET_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 _EPOCH_TEXT = re.compile(r"[0-9]{1,12}")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# A lone surrogate (an API can send "\ud800") is valid in a Python string and
+# in JSON text but cannot be written as UTF-8, so the json filter spells it out
+# and everything else refuses it by position: unchecked, it failed the request
+# with "an unexpected error occurred (UnicodeEncodeError)".
+_SURROGATE = re.compile("[\ud800-\udfff]")
+_SURROGATE_REASON = "the value is not valid text (it holds an unpaired surrogate) and cannot be sent"
 
 
 class TemplateError(ValueError):
@@ -223,6 +229,23 @@ def _epoch_seconds(value, name, position):
     return seconds
 
 
+def _sendable(text, position):
+    """``text``, refused when it holds a lone surrogate that UTF-8 cannot carry."""
+    if _SURROGATE.search(text):
+        raise TemplateError(position, _SURROGATE_REASON)
+    return text
+
+
+def _json_escape(text):
+    """The inside of a JSON string for ``text``: the quotes are not included.
+
+    Only ``"``, ``\\`` and control characters are escaped; other characters
+    stay as they are, except a lone surrogate, which could not be sent.
+    """
+    inner = json.dumps(text, ensure_ascii=False)[1:-1]
+    return _SURROGATE.sub(lambda match: "\\u%04x" % ord(match.group()), inner)
+
+
 class _Filter:
     __slots__ = ("name", "argument", "position")
 
@@ -236,9 +259,12 @@ class _Filter:
         if name == "default":
             return self.argument if to_text(value) == "" else value
         if name == "urlencode":
-            return urllib.parse.quote(to_text(value), safe="")
+            return urllib.parse.quote(_sendable(to_text(value), self.position), safe="")
         if name == "base64":
-            return base64.b64encode(to_text(value).encode("utf-8")).decode("ascii")
+            text = _sendable(to_text(value), self.position)
+            return base64.b64encode(text.encode("utf-8")).decode("ascii")
+        if name == "json":
+            return _json_escape(to_text(value))
         seconds = _epoch_seconds(value, name, self.position)
         if name == "epoch":
             return str(int(seconds))
@@ -256,11 +282,13 @@ class _Filter:
 
 class _Value:
     """An operand and the filters applied to it, left to right."""
-    __slots__ = ("operand", "filters")
+    __slots__ = ("operand", "filters", "position")
 
-    def __init__(self, operand, filters):
+    def __init__(self, operand, filters, position):
         self.operand = operand
         self.filters = filters
+        # Of the operand, for an error about the text the whole placeholder gives.
+        self.position = position
 
     def render(self, context):
         value = self.operand.evaluate(context)
@@ -269,7 +297,7 @@ class _Value:
             if isinstance(value, str) and len(value) > MAX_RENDERED_LENGTH:
                 raise TemplateError(item.position, "the value is longer than %d characters "
                                     "after this filter" % MAX_RENDERED_LENGTH)
-        return to_text(value)
+        return _sendable(to_text(value), self.position)
 
 
 class _If:
@@ -507,6 +535,7 @@ class _Parser:
         return _Path(root, tuple(segments))
 
     def value(self):
+        position = self.pos + 1
         operand = self.operand()
         filters = []
         while True:
@@ -517,14 +546,14 @@ class _Parser:
             self.need()
             self.node()
             filters.append(self.filter())
-        return _Value(operand, filters)
+        return _Value(operand, filters, position)
 
     def filter(self):
         start = self.pos
         match = _WORD.match(self.text, self.pos)
         name = match.group() if match else ""
         if name not in FILTERS:
-            self.fail("unknown filter; the filters are urlencode, base64, epoch, epoch_ms, "
+            self.fail("unknown filter; the filters are urlencode, base64, json, epoch, epoch_ms, "
                       "iso8601, strftime and default")
         self.pos = match.end()
         self.space()

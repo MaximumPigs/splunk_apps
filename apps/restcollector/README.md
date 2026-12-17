@@ -160,7 +160,19 @@ ordinary text.
 | `strftime("<pattern>")` | `${earliest\|strftime("%Y-%m-%d")}` | `2025-12-15` |
 | `urlencode` | `${'a b&c'\|urlencode}` | `a%20b%26c` |
 | `base64` | `${'user:pw'\|base64}` | `dXNlcjpwdw==` |
+| `json` | `{"p":"${'a"b'\|json}"}` | `{"p":"a\"b"}` |
 | `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
+
+`json` is for a value placed inside a JSON string in `login_body` or `collect_body`: it
+escapes `"`, `\` and control characters (a line break becomes `\n`) and leaves other
+characters as they are. It does not add the quotes, so write them yourself, which also lets you
+join the value with other text inside one string. A number, `true` or `false` in a response
+gives its text; an object or list gives its JSON text, escaped.
+
+A value with an unpaired surrogate (a JSON `\ud800` with no partner) cannot be sent as UTF-8,
+so it is refused before the request: the run fails naming the setting and the position of the
+placeholder (for a discovered item, only that item fails). Inside a JSON string `|json` writes
+it as `\ud800` instead, so it is sent.
 
 The time filters need epoch seconds and fail the run with a clear message
 otherwise. A `strftime` pattern is at most 64 characters and may use only
@@ -373,8 +385,8 @@ the first run (`${state.cursor|default("0")}` supplies a first value). `${state}
 `${state.a.b}` are refused when the input is saved, and so is `${state.<key>}` with
 `state_tracking` off. It is not available in the discover request or the sign-in settings: they
 run before any item exists, and discovered items each have their own state. A value from a
-response is sent as it is: put `|urlencode` on it in a URL, and do not put one inside a JSON body
-unless you trust the API (there is no JSON escaping yet).
+response is sent as it is: put `|urlencode` on it in a URL, and `|json` on it inside a JSON
+string in a body.
 
 **When it is written.** After the events it describes were handed to Splunk, and only those: the
 state is updated page by page as each page is flushed, and written when the collect ends. A run
@@ -514,8 +526,8 @@ Use `${id|urlencode}` for an item that goes in a URL path or query: an item is
 whatever the API sent, and `../` or `&` in it would otherwise change the request.
 It can only change which path on the host you typed, never the host. The URL needs
 `https://`, the host and the port typed out before the first placeholder, as always. A
-discovered value is never escaped for JSON: put one in a JSON body only if you trust it
-to hold no quotes.
+discovered value is not escaped for JSON by itself: put `|json` on one inside a JSON string
+in a body (`{"id":"${id|json}"}`).
 
 The names `earliest`, `latest`, `secret`, `token`, `state`, `username` and `password` always
 mean the built-in value, never a field of an item of the same name. A collect setting that
@@ -624,8 +636,9 @@ token_attribute = data.token
 `${token}` can also be used in `collect_url` (after the host), `collect_params`,
 `collect_headers` and `collect_body`, for an API that wants it somewhere other than
 the header. The default `login_body` is form-encoded and safe for any password. A
-JSON body (`{"username":"${username}","password":"${password}"}`) breaks if the
-password holds a `"` or a `\`, because the template language has no JSON escaping.
+JSON body needs `|json` on each value inside a string
+(`{"username":"${username|json}","password":"${password|json}"}`): without it a
+password holding a `"` or a `\` makes the body invalid JSON.
 `auth_request_headers` are sent with the sign-in request only.
 
 **API keys.** A header whose value is a secret: store the key as `orders.apikey`

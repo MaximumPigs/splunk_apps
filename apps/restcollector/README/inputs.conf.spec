@@ -28,7 +28,8 @@ collect_body = <string>
 * The request body for post_with_body and other. Up to 65536 characters.
 * ${...} templates are replaced. Unless collect_headers sets a
 * Content-Type, it is application/json for a body that starts with { or [,
-* otherwise text/plain; charset=utf-8.
+* otherwise text/plain; charset=utf-8. Put |json on a value inside a JSON string,
+* for example {"id":"${id|json}"}.
 
 collect_params = <JSON array>
 * Request parameters as a JSON array of {"name": "...", "value": "..."} objects, in order;
@@ -65,6 +66,8 @@ login_body = <string>
 * Used by login. The sign-in request body, up to 65536 characters; ${username},
 * ${password} and ${secret:<name>} are replaced. A body starting with { or [ is sent
 * as JSON, any other as application/x-www-form-urlencoded.
+* In a JSON body put |json on each value inside a string, for example
+* {"password":"${password|json}"}.
 * Default: username=${username|urlencode}&password=${password|urlencode}
 
 token_from_header = <header name>

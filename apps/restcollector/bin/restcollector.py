@@ -152,7 +152,8 @@ SCHEME_ARGUMENTS = (
         ("login_body", "Sign-in body (login_body)", "Used by login. The body of the sign-in "
          "request; ${username} and ${password} are replaced. Default: "
          "username=${username|urlencode}&password=${password|urlencode}. A body starting "
-         "with { or [ is sent as JSON, any other as a form.", False),
+         "with { or [ is sent as JSON (put |json on each value inside a string, for "
+         "example ${password|json}), any other as a form.", False),
         ("token_from_header", "Token header (token_from_header)", "Used by login. The response "
          "header that holds the token. Set this or token_attribute; with neither, the whole "
          "response body is the token.", False),
