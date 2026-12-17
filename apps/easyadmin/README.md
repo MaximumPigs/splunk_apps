@@ -2215,12 +2215,13 @@ The app ships its own icon in `static/`: a ticked checkbox with the MaximumPigs 
 from the MaximumPigs brand set, instead of Splunk's grey "App" placeholder. The
 four files carry Splunk's required names and sizes: `appIcon.png` and
 `appIconAlt.png` at 36x36, `appIcon_2x.png` and `appIconAlt_2x.png` at 72x72.
+Each is an opaque tile, not a transparent mark.
 
-- `appIcon` (the dark mark) is drawn in the sidebar of every easyadmin page and
-  beside the app in the home page's app list, in both themes.
-- `appIconAlt` (the light mark) is drawn in the Apps menu of the Splunk bar, in
-  both themes. In the light theme that menu is white, so the mark is faint there,
-  as is the icon of Splunk's own Upgrade Readiness App.
+- `appIcon` (a dark mark on a light tile) is drawn in the sidebar of every easyadmin
+  page and beside the app in the home page's app list, in both themes.
+- `appIconAlt` (a light mark on a dark tile) is drawn in the Apps menu of the Splunk
+  bar, in both themes. That menu is white in the light theme, so the dark tile is
+  what keeps the icon readable there; in the dark theme it sits on the near-black menu.
 
 They are copied unchanged from the brand set, so to change the icon, replace
 them with the brand set's files of the same names. The app has no
