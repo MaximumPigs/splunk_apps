@@ -49,6 +49,8 @@ import restcollector_http as http  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
 import restcollector_retrycore as retry  # noqa: E402
 import restcollector_secrets as secrets  # noqa: E402
+import restcollector_settings as settings_store  # noqa: E402
+import restcollector_settingscore as settingscore  # noqa: E402
 import restcollector_state as state_store  # noqa: E402
 import restcollector_statecore as statecore  # noqa: E402
 
@@ -106,6 +108,36 @@ def save_state(path, latest):
     with open(temporary, "w", encoding="utf-8") as handle:
         handle.write(core.encode_state(latest))
     os.replace(temporary, path)
+
+
+def write_last_run(path, finished, ok, records=None, pages=None, message=""):
+    """Write the last-run record (what the Inputs page shows) beside the
+    checkpoint, atomically. Raises OSError; the caller never lets that change a
+    run's result."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(core.encode_last_run(finished, ok, records, pages, message))
+    os.replace(temporary, path)
+
+
+def apply_log_level(read_level):
+    """Set the input's log level from the saved setting. ``read_level()`` returns
+    the setting's text. A setting that cannot be read, or holds a value that is
+    not a level, leaves INFO and says so once."""
+    try:
+        level = settingscore.parse_level(read_level())
+    except core.SettingError:
+        log.warning("the log level setting is not Debug, Info, Warning or Error; using Info "
+                    "(change it on the Configuration page, Logging tab)")
+        level = settingscore.DEFAULT_LEVEL
+    except Exception as exc:  # noqa: BLE001 - the level never stops a run
+        log.warning("the log level setting could not be read%s; using Info",
+                    " (HTTP %d)" % exc.status if isinstance(getattr(exc, "status", None), int)
+                    and exc.status else "")
+        level = settingscore.DEFAULT_LEVEL
+    log.setLevel(getattr(logging, level))
+    return level
 
 
 # -------------------------------------------------------------- one run
@@ -553,6 +585,7 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if unit:
             unit.observer.flush()
         count += page_count
+        log.debug("collector %s: page %d: %d records", run.name, pages, page_count)
         if pager is None:
             break
         step = pager.advance(prepared.url, parsed.data if parsed.is_json else None,
@@ -647,8 +680,8 @@ MAX_LISTED_FAILURES = 50
 
 
 def _collect_items(run, settings, pagination, discover, items, started, clock=time.monotonic):
-    """One collect task per discovered item, one after another. Returns True
-    when every task succeeded."""
+    """One collect task per discovered item, one after another. Returns
+    ``(failed, total, records, pages)``: every task succeeded when ``failed`` is 0."""
     name, progress = run.name, run.progress
     total = len(items)
     removals = discover.removals
@@ -684,12 +717,12 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
                   _count_text(records, "record") + _state_text(run, True),
                   "; the first %d failures are listed above" % MAX_LISTED_FAILURES
                   if failed > MAX_LISTED_FAILURES else "")
-        return False
+        return failed, total, records, pages
     extra_pages = ", %d pages" % pages if pagination.type != "none" else ""
     log.info("collector %s: %s %s from %s%s%s%s in %.1f s", name, method, _count_text(records, "record"),
              _count_text(total, "discovered item"), extra_pages, _retry_text(run.retried),
              _state_text(run, True), clock() - started)
-    return True
+    return 0, total, records, pages
 
 
 def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush=None,
@@ -729,6 +762,18 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     progress = _Progress()
     tracking = None
     redactor.clear()
+
+    def record(ok, records=None, pages=None, message=""):
+        """Leave the last-run record the Inputs page shows. The message goes
+        through the redactor first (it holds the secrets of this run). A record
+        that cannot be written is a warning: it never changes the run's result."""
+        try:
+            write_last_run(os.path.join(checkpoint_dir, core.status_name(stanza)), wall(), ok,
+                           records, pages, redactor.redact(message))
+        except (OSError, ValueError):
+            log.warning("collector %s: the last-run record could not be written; the Inputs page "
+                        "will not show this run", name)
+
     try:
         account = core.parse_account_setting(params)
         auth = resolve_account(account, read_account)
@@ -755,8 +800,14 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                 # A stop request raises only while a request is on the wire, so
                 # a page being written is always finished.
                 stop.in_flight = True
+                began = clock()
                 try:
-                    return http.fetch(prepared, timeout, opener, cap=cap, setting=setting)
+                    response = http.fetch(prepared, timeout, opener, cap=cap, setting=setting)
+                    # The setting's name, never the URL, a header or a value.
+                    log.debug("collector %s: the %s request answered HTTP %d, %d bytes in %.1f s",
+                              name, setting, response.status, len(response.body or b""),
+                              clock() - began)
+                    return response
                 finally:
                     stop.in_flight = False
 
@@ -791,6 +842,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             extra = ", %d page%s" % (pages, "" if pages == 1 else "s") if progress.paginating else ""
             log.info("collector %s: %s %d records%s%s%s in %.1f s", name, method,
                      count, extra, _retry_text(retried), _state_text(run), clock() - started)
+            record(True, count, pages if progress.paginating else None)
             return True
 
         progress.stage = "discover"
@@ -802,27 +854,41 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         if not items:
             save_state(path, latest)
             log.info("collector %s: discover found no items; nothing to collect", name)
+            record(True, 0)
             return True
         progress.stage = "collect"
-        if not _collect_items(run, settings, pagination, discover, items, started, clock):
+        failed, total, records, pages = _collect_items(run, settings, pagination, discover, items,
+                                                       started, clock)
+        if failed:
+            record(False, records, None, "%d of %d discovered items failed; the first failures "
+                   "are in restcollector.log" % (failed, total))
             return False
         save_state(path, latest)
+        record(True, records, pages if pagination.type != "none" else None)
         return True
     except retry.Stopped:
         log.warning("collector %s: stopped: Splunk asked the input to stop; the time range was "
                     "not moved", name)
+        record(False, message="stopped: Splunk asked the input to stop; the time range was not moved")
         return False
     except _StateFailure as failure:
         log.error("collector %s: failed: %s", name, failure)
+        record(False, message=str(failure))
         return False
     except _Fatal as fatal:
         log.error("collector %s: failed: %s", name, core.describe_error(fatal.cause))
+        record(False, message=core.describe_error(fatal.cause))
         return False
     except Exception as exc:  # noqa: BLE001 - every failure is logged, none escapes
         where = "failed on page %d" % progress.page if progress.paginating and progress.page else "failed"
         if progress.stage == "discover":
             where = "discover " + where
         log.error("collector %s: %s: %s", name, where, core.describe_error(exc))
+        # Said as the page shows it ("Failed: page 2: ..."), from the same text as the log line.
+        place = ("page %d: " % progress.page if progress.paginating and progress.page else "")
+        if progress.stage == "discover":
+            place = "discover " + place if place else "discover: "
+        record(False, message=place + core.describe_error(exc))
         return False
     finally:
         stop.in_flight = False
@@ -927,6 +993,10 @@ class RestCollector(Script):
                 store.append(state_store.make_store(inputs.metadata.get("server_uri"),
                                                     inputs.metadata.get("session_key")))
             return store[0]
+
+        # The saved log level, read once for every collector of this run.
+        apply_log_level(lambda: settings_store.make_level_reader(
+            inputs.metadata.get("server_uri"), inputs.metadata.get("session_key"))())
 
         # Splunk stops an input with SIGTERM. Without a handler the process
         # would die mid-page; with one, a wait ends at once, a request on the

@@ -108,7 +108,7 @@ def test_named_secrets_are_set_kept_and_deleted_and_reported_by_name_only(accoun
 def test_the_list_answer_is_an_accounts_list_and_never_an_error(splunk):
     """Whatever else is on the box (an empty list included), GET answers {"accounts": [...]}."""
     answer = splunk.request("GET", ENDPOINT)
-    assert list(answer) == ["accounts"] and isinstance(answer["accounts"], list)
+    assert sorted(answer) == ["accounts", "schema"] and isinstance(answer["accounts"], list)
 
 
 def test_an_account_is_reachable_by_name_under_both_splunkd_paths(splunk, account):
@@ -218,7 +218,7 @@ def test_a_user_without_admin_or_sc_admin_is_refused_on_every_call(splunk, sandb
     ]
     for call in calls:
         status, text = refused(call)
-        assert status == 403 and text == "Only admin and sc_admin can see and change accounts.", (status, text)
+        assert status == 403 and text == "Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts.", (status, text)
         assert APIKEY not in text
     # nothing was changed
     assert account.get(name)["account"]["secret_names"] == ["apikey"]

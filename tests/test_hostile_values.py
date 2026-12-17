@@ -32,10 +32,12 @@ import easyadmin_users_core as users_core
 import fillcontinuous_core as fill
 import restcollector_accountscore as accountscore
 import restcollector_auth_core as auth_core
+import restcollector_collectorscore as collectorscore
 import restcollector_core as rc
 import restcollector_discovercore as discover
 import restcollector_paginationcore as paging
 import restcollector_retrycore as retry
+import restcollector_settingscore as settingscore
 import restcollector_statecore as state
 import restcollector_template_core as template
 from hostile_values import (ALL_KINDS, BYTES, HOSTILE, HOSTILE_CONTENT_TYPES, LIST, NONE, NUMBER,
@@ -143,6 +145,13 @@ REGISTRY = {
         lambda v: rc.parse_body(v, "application/json"), takes=BODY, refusals=RESPONSE),
     "restcollector_core.decode_state": reader(
         lambda v: rc.decode_state(v), takes=TEXT_ONLY),
+    # The last-run record is read back from a file a person may have edited: it never raises.
+    "restcollector_core.decode_last_run": reader(
+        lambda v: rc.decode_last_run(v), takes=TEXT_ONLY),
+    "restcollector_collectorscore.parse_request": reader(
+        lambda v: collectorscore.parse_request(v), refusals=(collectorscore.RequestError,)),
+    "restcollector_settingscore.parse_level": reader(
+        lambda v: settingscore.parse_level(v), refusals=SETTING),
     "restcollector_discovercore.parse_discover": reader(
         lambda v: discover.parse_discover(v, rc.parse_settings(
             {"collect_url": "https://api.example.test/v1"})),

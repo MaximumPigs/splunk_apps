@@ -4,15 +4,54 @@ App ID `restcollector`. Provides the `restcollector` modular input: it calls one
 HTTPS URL on a schedule, follows the API's pages, and indexes the response, one
 event per record.
 
-One collector is one input. Create it under **Settings > Data inputs > REST API
-collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
-(in another app's `local/`; this app ships no stanza and nothing runs until you
-create one).
+One collector is one input. Use the app's own pages to manage them (see "Pages"): **Inputs** lists
+the collectors and **Configuration** holds the accounts and the log level. Collectors stay ordinary
+inputs, so they are also visible under **Settings > Data inputs > REST API collector**, and a
+`[restcollector://<name>]` stanza in another app's `local/inputs.conf` works too. This app ships no
+stanza and nothing runs until you create one.
 
 This release has accounts (see "Accounts": credentials defined once and chosen by name in
 each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
 state"), and no OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
+
+## Pages
+
+The app has two pages, in this order in its navigation; **Inputs** is the default. Both follow
+your Splunk light or dark theme and can be used with the keyboard. They call the app's REST
+endpoints with your own session, so Splunk decides what you may do.
+
+**Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
+any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
+and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
+filter box narrows the list by name, host, index or account.
+
+* **Add** and **Edit** open Splunk's own input form under Settings > Data inputs (the app's own
+  collector form comes in a later release).
+* **Enable toggle** turns a collector on or off.
+* **Clone** creates `<name>-CLONE` with the same settings, including the account's name, in the
+  same app. The copy is **disabled** (it is created that way, in one write, so it never runs before
+  you have looked at it) and starts with no saved state and no last run: no secret is copied,
+  because the credentials stay in the account. If a collector with that name already exists
+  (compared ignoring case) nothing is created.
+* **Delete** asks first, then removes the collector and its last-run record. Its saved state and
+  its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
+  same name carries on from them.
+* The list shows only the URL's host, never its path or query (a query can hold an API key); a
+  collector whose URL starts with a template shows no host.
+* A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
+  saying who can add, change or delete collectors, and no controls. The endpoint refuses their
+  changes too.
+
+**Configuration** (`/app/restcollector/configuration`) has two tabs (the address ends in
+`#accounts` or `#logging`):
+
+* **Accounts**: the accounts of "Accounts" below. Add, edit and delete one; each type shows only its
+  own settings, each with help text, checked as you type by the same rules the input uses. A
+  password and a named secret are write-only: the page shows "set" or "not set", leaves a blank
+  password field as it is to keep the stored one, and never receives a value. Deleting an account
+  that collectors use is refused, naming them.
+* **Logging**: the log level (see "Logging").
 
 ## Settings
 
@@ -661,8 +700,9 @@ answer is 409 with the collectors' names (`The account orders_api is used by 2 c
 Change their account or delete them first.`, and a `collectors` list in the answer). Otherwise its
 secrets and then its stanza are deleted.
 
-**Who may.** A user without `admin` or `sc_admin` is told so on every call (403 `Only admin and
-sc_admin can see and change accounts.`); the endpoint never uses a wider session than the caller's
+**Who may.** A user without `admin`, `sc_admin` or the `admin_all_objects` capability is told so
+on every call (403 `Only the admin and sc_admin roles, or a role with the admin_all_objects
+capability, can see and change accounts.`); the endpoint never uses a wider session than the caller's
 own. Every change is logged in `restcollector.log` as one line naming the user and the account,
 never a value (`accounts endpoint: alice created account orders_api (basic; secrets set: password)`).
 
@@ -754,6 +794,34 @@ extra role.
 
 Out of scope for now: OAuth and request signing (HMAC) are not built yet.
 
+## Logging
+
+The input writes `restcollector.log` (searchable as `index=_internal source=*restcollector.log`). Its
+level is **Info** unless you change it on the Configuration page, Logging tab, or in
+`restcollector_settings.conf` (`[logging] loglevel`, see `README/restcollector_settings.conf.spec`):
+
+| Level | What it holds |
+| --- | --- |
+| Debug | Everything at Info, plus a line for each request ("the collect_url request answered HTTP 200, 512 bytes in 0.3 s") and each page ("page 1: 100 records"). Never a URL, a header or a value. |
+| Info (default) | Each run's summary, retries, warnings and failures. |
+| Warning | Warnings and failures; each run's summary is left out. |
+| Error | Failures only. |
+
+The level applies to the modular input and is read once at the start of each run of the input, so a
+change applies to runs that start after it is saved, without a restart. A value that is not one of
+the four, or a setting that cannot be read, leaves Info and writes one warning. The REST endpoints'
+audit lines (who enabled, cloned or deleted what) are always written at Info, whatever the level.
+Only `admin` and `sc_admin` can change it (`metadata/default.meta`).
+
+**Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
+page counts, or the reason it failed) in the input's checkpoint directory
+(`var/lib/splunk/modinputs/restcollector`), beside the time-range checkpoint, for the Inputs page.
+The reason is the same text as the failure's log line, with every secret masked, and never holds
+a URL. A record that cannot be written is a warning in the log and never changes the run's result.
+The record is on the node where the input runs, and the Inputs page reads it from the node that serves
+the page, so where those differ (an input on a heavy forwarder, a page on a search head) the page shows
+"Not run yet" for every collector.
+
 ## Security
 
 * **Secrets** live only in `storage/passwords`, in one realm per account, and the accounts
@@ -805,6 +873,19 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   which splunkd answers with the clear text of every entry; the handler keeps the names and drops
   each value as it is read, and neither logs nor returns one. A splunkd error is reported by its
   HTTP status only.
+* **The collectors endpoint** (`/services/restcollector/collectors`) calls splunkd with the caller's
+  own session. A row is built from an allow-list of settings: it carries the URL's host, never its
+  path, query, parameters, headers, body or state expressions. A change takes only an action and a
+  name (at most 64 KiB; the name at most 1024 characters with room for `-CLONE`, no control
+  character, NUL or unpaired surrogate), is refused with 403 for a caller without `admin`,
+  `sc_admin` or `admin_all_objects` before anything is sent to splunkd, and acts on the collector in
+  its own app. The last-run records are read only for collectors the caller's own listing returned,
+  by a hash of the name, at most 4096 bytes. A splunkd error is reported by its HTTP status only.
+* **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
+  changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
+  and four values.
+* **The pages** put data on the screen only as text, send Splunk Web's form key with every change,
+  and change nothing on a GET.
 * Writes to the app's objects need `admin` or `sc_admin`.
 
 ## Out of scope
@@ -819,8 +900,9 @@ Standalone and distributed Splunk Platform and Splunk Cloud, on a search head or
 a heavy forwarder. Not supported in a search head cluster: every member would
 run the input and index each record once per member. State tracking needs the KV store to be
 running where the input runs (see "Saved state"). The first install of this version registers the
-endpoint and the collection with splunkd, which takes a splunkd restart; until then each run of a
-collector with state tracking fails before sending any request, and its log says to restart Splunk.
+endpoints (collectors and settings) and the collection with splunkd, which takes a splunkd restart; until then the Inputs and
+Configuration pages show an error with a Retry button, and each run of a collector with state
+tracking fails before sending any request, and its log says to restart Splunk.
 
 ## Licence
 

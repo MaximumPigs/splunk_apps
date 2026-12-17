@@ -125,9 +125,15 @@ def test_create_none_with_named_secrets_is_an_api_key_account():
     assert g.secrets == {("keys", "apikey"): APIKEY}
 
 
+def _without_schema(answer):
+    """The list answer also carries the form's schema (tested on its own below)."""
+    status, payload = answer
+    return status, {k: v for k, v in payload.items() if k != "schema"}
+
+
 def test_get_one_and_the_list_are_sorted_and_empty_is_an_empty_list():
     g = Gateway()
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
     create(g, **BASIC)
     create(g, **LOGIN)
     status, payload = call(g, "GET")
@@ -450,19 +456,103 @@ def test_a_user_without_admin_or_sc_admin_is_told_so_on_every_call(method, name,
     g.fail_on["update"] = 403
     g.fail_on["delete"] = 403
     status, payload = call(g, method, name, body)
-    assert status == 403 and message(payload) == "Only admin and sc_admin can see and change accounts."
+    assert status == 403 and message(payload) == "Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts."
 
 
 def test_sc_admin_and_admin_all_objects_may_use_it():
     g = Gateway(admin=False)
     g.caller = lambda: {"roles": ["sc_admin"], "capabilities": []}
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
     g.caller = lambda: {"roles": ["custom"], "capabilities": ["admin_all_objects"]}
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
 
 
 def test_a_caller_that_cannot_be_looked_up_gets_the_plain_answer():
     g = Gateway()
     g.fail_on["caller"] = 500
     assert call(g, "GET", "ghost")[0] == 404
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
+
+
+# ------------------------------------------------------------------ schema
+
+def test_the_schema_covers_exactly_the_settings_and_secrets_the_types_use():
+    schema = ac.account_schema()
+    assert [t["id"] for t in schema["types"]] == ["none", "basic", "login"]
+    for kind in schema["types"]:
+        assert tuple(s["name"] for s in kind["settings"]) == auth.ACCOUNT_SETTINGS[kind["id"]]
+        assert tuple(s["name"] for s in kind["secrets"]) == auth.TYPE_SECRETS[kind["id"]]
+        assert kind["label"] and kind["help"]
+    used = {s["name"] for kind in schema["types"] for s in kind["settings"]}
+    assert used == set(auth.ACCOUNT_SETTING_NAMES)
+    assert {s["name"] for kind in schema["types"] for s in kind["secrets"]} == set(auth.TYPE_SECRET_NAMES)
+
+
+def test_every_entry_has_a_label_help_kind_and_limit_the_page_can_draw():
+    for kind in ac.account_schema()["types"]:
+        for setting in kind["settings"]:
+            assert setting["label"] and len(setting["help"]) > 20
+            assert setting["kind"] in ("text", "url", "header_name", "textarea", "pairs")
+            assert isinstance(setting["max_length"], int) and 0 < setting["max_length"]
+            assert isinstance(setting["required"], bool)
+        for secret in kind["secrets"]:
+            assert secret["label"] and secret["help"] and isinstance(secret["required"], bool)
+
+
+def test_the_rules_come_from_the_definitions_the_endpoint_checks_with():
+    schema = ac.account_schema()
+    assert schema["name_rule"] == ac.core.ACCOUNT_NAME_RULE and schema["name_max"] == 64
+    import re
+    assert re.fullmatch(schema["name_pattern"], "a" * 64) and not re.fullmatch(schema["name_pattern"], "a" * 65)
+    assert not re.fullmatch(schema["name_pattern"], "_a") and schema["reserved_names"] == ["default"]
+    assert re.fullmatch(schema["secret_name_pattern"], "api.key-1") and not re.fullmatch(schema["secret_name_pattern"], "a b")
+    assert schema["max_named_secrets"] == ac.MAX_NAMED_SECRETS and schema["max_secret_chars"] == ac.MAX_SECRET_CHARS
+    assert re.compile(schema["header_name_pattern"]).pattern == ac.core.HEADER_NAME.pattern
+    by_name = {s["name"]: s for kind in schema["types"] for s in kind["settings"]}
+    assert by_name["login_url"]["max_length"] == ac.core.MAX_URL_LENGTH
+    assert by_name["login_body"]["max_length"] == ac.core.MAX_BODY_LENGTH
+    assert by_name["username"]["max_length"] == auth.MAX_USERNAME_LENGTH
+    assert by_name["auth_header"]["default"] == auth.DEFAULT_AUTH_HEADER
+    assert by_name["authorize_expression"]["default"] == auth.DEFAULT_AUTHORIZE
+
+
+VALID_RAW = {"username": "alice", "login_url": "https://auth.example.test/login",
+             "login_body": "u=${username}&p=${password}", "authorize_expression": "Bearer ${token}",
+             "auth_header": "Authorization"}
+
+
+def test_each_required_flag_agrees_with_parse_account():
+    for kind in ac.account_schema()["types"]:
+        for setting in kind["settings"]:
+            raw = dict(VALID_RAW, authentication=kind["id"])
+            auth.parse_account(raw)  # the baseline is valid
+            raw[setting["name"]] = ""
+            try:
+                auth.parse_account(raw)
+                refused = False
+            except ac.core.SettingError as exc:
+                refused = setting["name"] in str(exc)
+            assert refused == setting["required"], (kind["id"], setting["name"])
+
+
+def test_the_password_is_required_where_the_endpoint_demands_it():
+    types = {t["id"]: t for t in ac.account_schema()["types"]}
+    assert types["basic"]["secrets"][0]["required"] is True
+    assert types["login"]["secrets"][0]["required"] is False  # only when the body uses ${password}
+    gateway = Gateway()
+    status, payload = ac.handle_request("POST", None, json.dumps(
+        {"action": "create", "name": "b", "authentication": "basic", "username": "u"}), gateway)
+    assert status == 400 and "password is required" in payload["messages"][0]["text"]
+
+
+def test_the_list_answer_carries_the_schema_empty_or_not_and_no_secret_value():
+    gateway = Gateway()
+    status, payload = ac.handle_request("GET", None, None, gateway)
+    assert status == 200 and payload["accounts"] == [] and payload["schema"] == ac.account_schema()
+    gateway.accounts["a"] = {"authentication": "basic", "username": "u"}
+    gateway.secrets[("a", "password")] = PASSWORD
+    status, payload = ac.handle_request("GET", None, None, gateway)
+    assert payload["schema"] == ac.account_schema() and payload["accounts"][0]["password_set"] is True
+    assert PASSWORD not in json.dumps(payload)
+    status, payload = ac.handle_request("GET", "a", None, gateway)
+    assert "schema" not in payload  # one account: the list answer carries it

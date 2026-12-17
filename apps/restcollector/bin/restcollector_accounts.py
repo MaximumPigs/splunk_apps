@@ -199,17 +199,20 @@ class Accounts(object):
         return self._call(read)
 
     def caller(self):
-        """The signed-in caller's ``{"roles": [...], "capabilities": [...]}`` from
-        ``authentication/current-context``, read with their own session. The SDK
-        has no call for the current user's context."""
-        def read():
-            response = self._service.get("/services/authentication/current-context",
-                                         output_mode="json")
-            entries = json.loads(response.body.read().decode("utf-8")).get("entry") or []
-            content = (entries[0].get("content") if entries else None) or {}
-            return {"roles": content.get("roles") or [],
-                    "capabilities": content.get("capabilities") or []}
-        return self._call(read)
+        """The signed-in caller's ``{"roles": [...], "capabilities": [...]}``, read
+        with their own session (see ``current_context``)."""
+        return self._call(lambda: current_context(self._service))
+
+
+def current_context(service):
+    """``{"roles": [...], "capabilities": [...]}`` of the signed-in user, from
+    ``authentication/current-context``. The SDK has no call for the current
+    user's context. Shared by the endpoints that decide who may change things;
+    raises whatever the SDK raises, for the caller to map to its own error."""
+    response = service.get("/services/authentication/current-context", output_mode="json")
+    entries = json.loads(response.body.read().decode("utf-8")).get("entry") or []
+    content = (entries[0].get("content") if entries else None) or {}
+    return {"roles": content.get("roles") or [], "capabilities": content.get("capabilities") or []}
 
 
 def _built(server_uri, session_key, transport):

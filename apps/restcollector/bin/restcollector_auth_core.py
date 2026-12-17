@@ -79,6 +79,67 @@ ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() f
 TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
 
+# How the account form shows each setting (the REST endpoint sends this with the
+# accounts, so the page and the endpoint cannot disagree about a setting's name,
+# kind, limit or whether it is required). ``kind``: text, url (https), header_name,
+# textarea, pairs (a JSON array of name/value objects). Wording follows
+# README/restcollector_accounts.conf.spec.
+AUTH_TYPE_LABELS = {
+    "none": ("None", "No authentication. The account may still hold named secrets (an API "
+                     "key, for example), which a collector's templates read as ${secret:<name>}."),
+    "basic": ("Basic", "Sends Authorization: Basic with the user name and the password."),
+    "login": ("Sign-in", "Signs in once per run at the sign-in URL, then sends the token with "
+                         "each request. ${token} is then also available in a collector's URL, "
+                         "parameters, headers and body. A 401 answer causes one sign-in again "
+                         "and one retry."),
+}
+ACCOUNT_FIELDS = {
+    "username": {"label": "Username", "kind": "text", "max_length": MAX_USERNAME_LENGTH,
+                 "help": "Required. The user name sent with the password. For Basic it must not "
+                         "hold a colon."},
+    "login_url": {"label": "Sign-in URL", "kind": "url", "max_length": core.MAX_URL_LENGTH,
+                  "help": "Required. The https:// URL the sign-in request is sent to (POST). It "
+                          "takes no ${...} placeholders."},
+    "login_body": {"label": "Sign-in body", "kind": "textarea", "max_length": core.MAX_BODY_LENGTH,
+                   "default": DEFAULT_LOGIN_BODY,
+                   "help": "The sign-in request body. ${username}, ${password} and "
+                           "${secret:<name>} are replaced. A body starting with { or [ is sent "
+                           "as JSON (put |json on each value inside a string), any other as "
+                           "application/x-www-form-urlencoded. Blank uses the default."},
+    "token_from_header": {"label": "Token from header", "kind": "header_name",
+                          "max_length": core.MAX_NAME_LENGTH,
+                          "help": "The sign-in response header that holds the token. Set this or "
+                                  "Token attribute; with neither, the whole response body "
+                                  "(trimmed) is the token."},
+    "token_attribute": {"label": "Token attribute", "kind": "text",
+                        "max_length": core.MAX_DATA_FIELD_LENGTH,
+                        "help": "The dotted path of the token in a JSON sign-in response, for "
+                                "example data.token. Set this or Token from header."},
+    "auth_header": {"label": "Header that carries the token", "kind": "header_name",
+                    "max_length": core.MAX_NAME_LENGTH, "default": DEFAULT_AUTH_HEADER,
+                    "help": "The request header each collector request carries the token in. "
+                            "Blank uses Authorization."},
+    "authorize_expression": {"label": "Header value", "kind": "text",
+                             "max_length": core.MAX_VALUE_LENGTH, "default": DEFAULT_AUTHORIZE,
+                             "help": "The value of that header. It must contain ${token}, where "
+                                     "the token goes. Blank uses Bearer ${token}."},
+    "auth_request_headers": {"label": "Sign-in request headers", "kind": "pairs",
+                             "max_length": core.MAX_BODY_LENGTH,
+                             "help": 'Headers sent with the sign-in request only: a JSON array of '
+                                     '{"name": "...", "value": "..."} objects, up to 50. '
+                                     '${username}, ${password} and ${secret:<name>} are replaced '
+                                     'in values.'},
+}
+REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url")}
+SECRET_FIELDS = {
+    "password": {"label": "Password",
+                 "help": "Stored in Splunk's secret store and never shown again. Leave it blank "
+                         "when editing to keep the stored one."},
+}
+# Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
+# when its body or headers use ${password}, which the default body does.
+SECRET_REQUIRED = {"basic": ("password",)}
+
 LOGIN_ROOTS = ("username", "password", "secret")
 AUTHORIZE_ROOTS = ("token", "secret")
 

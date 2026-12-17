@@ -79,7 +79,8 @@ def test_the_store_is_made_with_the_callers_own_token_and_the_answer_is_json(res
                            "server": {"rest_uri": "https://127.0.0.1:8089"}})
     assert seen == [("https://127.0.0.1:8089", "caller-token")]
     assert answer["status"] == 200 and answer["headers"] == {"Content-Type": "application/json"}
-    assert json.loads(answer["payload"]) == {"accounts": []}
+    payload = json.loads(answer["payload"])
+    assert payload["accounts"] == [] and payload["schema"]["types"]
 
 
 def test_an_unexpected_failure_is_a_500_that_leaks_nothing(rest, monkeypatch):

@@ -910,6 +910,75 @@ def checkpoint_name(stanza):
     return hashlib.sha256(stanza.encode("utf-8", "replace")).hexdigest() + ".json"
 
 
+# The record each run leaves next to the time-range checkpoint, for the Inputs
+# page (last run and last result). One definition for the input that writes it
+# and the endpoint that reads it. Small by design: it is read from disk for every
+# row of the list.
+LAST_RUN_SUFFIX = ".last_run.json"
+MAX_LAST_RUN_BYTES = 4096
+MAX_LAST_RUN_MESSAGE = 1024
+MAX_LAST_RUN_COUNT = 10 ** 12
+
+
+def status_name(stanza):
+    """The last-run record's file name for a stanza: the checkpoint's hash, so
+    no stanza text becomes a path."""
+    return checkpoint_name(stanza)[:-len(".json")] + LAST_RUN_SUFFIX
+
+
+def _count_or_none(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_LAST_RUN_COUNT:
+        raise ValueError("count")
+    return value
+
+
+def encode_last_run(finished, ok, records=None, pages=None, message=""):
+    """The record's text. ``message`` is cut to the cap; the caller passes text
+    that already went through the redactor."""
+    text = message if isinstance(message, str) else ""
+    # A lone surrogate cannot be written as UTF-8; the record would be lost.
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    # A control character (a NUL above all, which decode_last_run refuses) becomes a space: the
+    # message is one line on the page.
+    text = "".join(" " if ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" else c
+                   for c in text)[:MAX_LAST_RUN_MESSAGE]
+    # ensure_ascii=False: escaped, a message of non-ASCII text (an API's error in another
+    # language) is six characters a letter and the record outgrows MAX_LAST_RUN_BYTES, which the
+    # reader then refuses ("Not run yet"). Unescaped, the message is at most two characters a
+    # letter (a quote or a backslash), well inside the cap.
+    return json.dumps({"version": 1, "finished": int(finished), "ok": bool(ok),
+                       "records": _count_or_none(records), "pages": _count_or_none(pages),
+                       "message": text}, ensure_ascii=False)
+
+
+def decode_last_run(text):
+    """``{"finished", "ok", "records", "pages", "message"}`` from a record, or
+    None for anything unreadable or out of range (a hand-edited file, a half
+    write). Never raises."""
+    if not isinstance(text, str) or len(text) > MAX_LAST_RUN_BYTES:
+        return None
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
+        finished, ok, message = data.get("finished"), data.get("ok"), data.get("message", "")
+        if isinstance(finished, bool) or not isinstance(finished, (int, float)):
+            return None
+        if finished != finished or not 0 <= finished < 10 ** 11:
+            return None
+        if not isinstance(ok, bool) or not isinstance(message, str):
+            return None
+        if len(message) > MAX_LAST_RUN_MESSAGE or "\x00" in message:
+            return None
+        message.encode("utf-8")
+        return {"finished": int(finished), "ok": ok, "records": _count_or_none(data.get("records")),
+                "pages": _count_or_none(data.get("pages")), "message": message}
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+
+
 def display_name(stanza):
     """The collector name for a log line: the part after ``restcollector://``,
     with anything unprintable replaced."""

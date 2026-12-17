@@ -45,7 +45,8 @@ SECRET_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 
 ACTIONS = ("create", "update", "delete")
 BASE_KEYS = ("action", "name", "authentication", "password", "secrets")
-FORBIDDEN = "Only admin and sc_admin can see and change accounts."
+FORBIDDEN = ("Only the admin and sc_admin roles, or a role with the admin_all_objects "
+             "capability, can see and change accounts.")
 NO_SESSION = "Sign in to Splunk to see or change accounts."
 
 
@@ -71,8 +72,8 @@ def _walk_unstorable(value):
     return False
 
 
-def parse_body(body):
-    """The POST body as a dict, or ``RequestError`` (400, or 413 over the cap)."""
+def parse_body(body, limit=MAX_REQUEST_BYTES):
+    """The POST body as a dict, or ``RequestError`` (400, or 413 over ``limit`` bytes)."""
     if body is None or body == "":
         raise RequestError(400, "Send a JSON object with an action.")
     if isinstance(body, bytes):
@@ -81,9 +82,9 @@ def parse_body(body):
         size = len(body.encode("utf-8", "replace"))
     else:
         size = 0
-    if size > MAX_REQUEST_BYTES:
+    if size > limit:
         raise RequestError(413, "The request is %d bytes; at most %d are accepted. Send shorter "
-                                "values." % (size, MAX_REQUEST_BYTES))
+                                "values." % (size, limit))
     try:
         data = json.loads(body) if isinstance(body, (str, bytes)) else body
     except (ValueError, RecursionError):
@@ -180,6 +181,43 @@ def _stored_settings(auth, raw, clear):
     return values
 
 
+# ----------------------------------------------------------------- schema
+
+def account_schema():
+    """What the account form needs to draw and check an account as it is typed:
+    the types, each with its settings and secrets (label, help, limits, kind,
+    whether required), and the rules for a name. Built from ``auth_core``, the
+    same tables ``parse_account`` reads, so the page and the endpoint cannot
+    disagree. Holds no secret value."""
+    types = []
+    for kind in ("none", "basic", "login"):
+        label, text = auth_core.AUTH_TYPE_LABELS[kind]
+        settings = []
+        for field in auth_core.ACCOUNT_SETTINGS[kind]:
+            entry = dict(auth_core.ACCOUNT_FIELDS[field])
+            entry["name"] = field
+            entry["required"] = field in auth_core.REQUIRED_SETTINGS[kind]
+            settings.append(entry)
+        secrets = []
+        for field in auth_core.TYPE_SECRETS[kind]:
+            entry = dict(auth_core.SECRET_FIELDS[field])
+            entry["name"] = field
+            entry["required"] = field in auth_core.SECRET_REQUIRED.get(kind, ())
+            secrets.append(entry)
+        types.append({"id": kind, "label": label, "help": text, "settings": settings,
+                      "secrets": secrets})
+    return {
+        "name_rule": core.ACCOUNT_NAME_RULE, "name_max": 64,
+        "name_pattern": core.ACCOUNT_NAME.pattern.replace("\\Z", ""),
+        "reserved_names": [core.RESERVED_ACCOUNT_NAME],
+        "secret_name_pattern": SECRET_NAME.pattern.replace("\\Z", ""),
+        "secret_name_rule": "must be 1 to 128 letters, digits, . _ or -",
+        "max_named_secrets": MAX_NAMED_SECRETS, "max_secret_chars": MAX_SECRET_CHARS,
+        "header_name_pattern": core.HEADER_NAME.pattern,
+        "types": types,
+    }
+
+
 # ----------------------------------------------------------------- output
 
 def to_public(name, settings, secret_names):
@@ -239,7 +277,7 @@ def _get_all(gateway):
         # splunkd answers a role the accounts conf is hidden from with an empty
         # list, so an empty answer is checked against who asked.
         raise _Empty()
-    return 200, {"accounts": listed}
+    return 200, {"accounts": listed, "schema": account_schema()}
 
 
 class _Empty(Exception):
@@ -429,7 +467,7 @@ def handle_request(method, name, body, gateway, user="unknown", log=None):
     except _Empty:
         if _privileged(gateway) is False:
             return forbidden("nothing was found")
-        return 200, {"accounts": []}
+        return 200, {"accounts": [], "schema": account_schema()}
     except RequestError as error:
         if error.status == 404 and _privileged(gateway) is False:
             return forbidden("nothing was found")

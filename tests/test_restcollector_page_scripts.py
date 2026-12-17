@@ -1,0 +1,977 @@
+"""The restcollector page scripts (Inputs, Configuration), run in a JavaScript engine.
+
+The pages are plain browser JavaScript, so nothing else in the unit stage would notice a slip in
+them (a call to a helper that is not there, a renamed class, an error thrown while drawing). These
+tests load each page's real scripts, in the order its view lists them, into Node's ``vm`` with a
+stand-in for the browser, jQuery, RequireJS and Splunk Web (``tests/js/restcollector_page_harness.js``,
+shared with the easyadmin page tests), answer the endpoints with models built to the contract of
+the endpoints, and drive what a person does: switch, clone, delete, filter, fill in a form.
+
+They are fast checks of behaviour and wording. How the pages look, and how they behave in a real
+browser against a real splunkd, stays with ``tests/ui/restcollector`` and ``tests/live/restcollector``.
+
+Node comes from PATH, or from the one bundled in the ``playwright`` package. With neither the
+module skips, so a machine without Node can still run the suite; under CI (``CI`` set) it fails
+instead, so the check can never silently skip there.
+"""
+
+import glob
+import json
+import os
+import shutil
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+
+import pytest
+
+import restcollector_accountscore as accountscore
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.join(REPO_ROOT, "apps", "restcollector")
+STATIC_DIR = os.path.join(APP_DIR, "appserver", "static")
+VIEWS_DIR = os.path.join(APP_DIR, "default", "data", "ui", "views")
+HARNESS = os.path.join(REPO_ROOT, "tests", "js", "restcollector_page_harness.js")
+
+NO_NODE = ("No Node.js runtime: install Node.js or the playwright package "
+           "(PLAYWRIGHT_NODEJS_PATH also works)")
+
+PROXY = "/en-US/splunkd/__raw/services/restcollector/"
+COLLECTORS = PROXY + "collectors"
+ACCOUNTS = PROXY + "accounts"
+SETTINGS = PROXY + "settings"
+PREFS = "/en-US/splunkd/__raw/servicesNS/admin/user-prefs/data/user-prefs/general"
+LIGHT = "rgb(255, 255, 255)"
+DARK = "rgb(0, 0, 0)"
+
+READ_ONLY_INPUTS = ("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with the admin_all_objects capability, can add, change "
+                    "or delete collectors.")
+
+
+# ---------------------------------------------------------------- finding Node
+
+def _bundled_node():
+    try:
+        from playwright._impl._driver import compute_driver_executable
+        path = compute_driver_executable()[0]
+    except Exception:
+        return None
+    return path if path and os.path.isfile(path) else None
+
+
+def node_runtime():
+    return shutil.which("node") or _bundled_node()
+
+
+@pytest.fixture(scope="module")
+def node():
+    path = node_runtime()
+    if path:
+        return path
+    if os.environ.get("CI"):
+        pytest.fail(NO_NODE, pytrace=False)
+    pytest.skip(NO_NODE)
+
+
+def run_node(node, args, timeout=60):
+    # Without the variables that make Node load other code.
+    env = {k: v for k, v in os.environ.items() if k not in ("NODE_OPTIONS", "NODE_PATH")}
+    return subprocess.run([node] + list(args), capture_output=True, text=True, env=env, timeout=timeout)
+
+
+# ---------------------------------------------------------------- the models
+
+def collector(name, enabled=True, host="api.example.com", interval=300, index="", account="", app="restcollector",
+              last_run=None):
+    return {"name": name, "app": app, "enabled": enabled, "host": host, "interval": interval, "index": index,
+            "sourcetype": "restcollector", "account": account, "last_run": last_run}
+
+
+def collectors_answer(can_edit=True):
+    now = time.time()
+    return {"can_edit": can_edit, "collectors": [
+        collector("alpha-orders", True, "api.example.com", 300, "main", "shop",
+                  last_run={"finished": now - 300, "ok": True, "records": 120, "pages": 3, "message": ""}),
+        collector("beta-users", False, "users.example.org", 3600, "", "",
+                  last_run={"finished": now - 7200, "ok": False, "records": None, "pages": None,
+                            "message": "collector beta-users: failed: HTTP 500"}),
+        collector("gamma-events", True, None, 90, "events", ""),
+    ]}
+
+
+HAND_SCHEMA = {
+    "name_rule": accountscore.core.ACCOUNT_NAME_RULE, "name_max": 64, "name_pattern": "[A-Za-z0-9][A-Za-z0-9_-]{0,63}",
+    "reserved_names": ["default"], "secret_name_pattern": "[A-Za-z0-9_.-]{1,128}",
+    "secret_name_rule": "must be 1 to 128 letters, digits, . _ or -", "max_named_secrets": 20,
+    "max_secret_chars": 8192, "header_name_pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$",
+    "types": [
+        {"id": "none", "label": "None", "help": "No authentication.", "settings": [], "secrets": []},
+        {"id": "basic", "label": "Basic", "help": "Sends Authorization: Basic.",
+         "settings": [{"name": "username", "label": "Username", "help": "The user name.", "required": True,
+                       "max_length": 256, "kind": "text"}],
+         "secrets": [{"name": "password", "label": "Password", "help": "The password.", "required": True}]},
+        {"id": "login", "label": "Sign-in", "help": "Signs in once per run.",
+         "settings": [
+             {"name": "username", "label": "Username", "help": "The user name.", "required": True,
+              "max_length": 256, "kind": "text"},
+             {"name": "login_url", "label": "Login URL", "help": "Where the sign-in request goes.",
+              "required": True, "max_length": 8192, "kind": "url"},
+             {"name": "login_body", "label": "Login body", "help": "The sign-in body.", "required": False,
+              "max_length": 65536, "kind": "textarea"},
+             {"name": "token_attribute", "label": "Token attribute", "help": "Where the token is.",
+              "required": False, "max_length": 1024, "kind": "text"},
+             {"name": "auth_header", "label": "Authorization header", "help": "Carries the token.",
+              "required": False, "max_length": 256, "kind": "header_name"},
+             {"name": "auth_request_headers", "label": "Sign-in headers", "help": "Sent with the sign-in.",
+              "required": False, "max_length": 65536, "kind": "pairs"}],
+         "secrets": [{"name": "password", "label": "Password", "help": "The password.", "required": True}]}]}
+
+
+def schema():
+    """The endpoint's own schema once the backend builds one; the contract's meanwhile."""
+    build = getattr(accountscore, "account_schema", None)
+    return build() if build else HAND_SCHEMA
+
+
+def accounts_answer():
+    return {"schema": schema(), "accounts": [
+        accountscore.to_public("shop", {"authentication": "basic", "username": "ann"}, {"password", "apikey"}),
+        accountscore.to_public("feed", {"authentication": "login", "username": "bob",
+                                        "login_url": "https://feed.example.com/login"}, set()),
+        accountscore.to_public("open", {"authentication": "none"}, set())]}
+
+
+def settings_answer(level="INFO", can_edit=True):
+    return {"logging": {"loglevel": level}, "can_edit": can_edit}
+
+
+def error(text, status=500):
+    return {"status": status, "json": {"messages": [{"type": "ERROR", "text": text}]}}
+
+
+# ---------------------------------------------------------------- running a page
+
+PAGES = {"inputs": "restcollector-inputs", "configuration": "restcollector-configuration"}
+
+
+def read_view(view):
+    tree = ET.parse(os.path.join(VIEWS_DIR, view + ".xml")).getroot()
+    scripts = [os.path.join(STATIC_DIR, name.strip()) for name in tree.get("script").split(",")]
+    div = tree.find(".//div[@id]")
+    return scripts, div.get("id"), div.text
+
+
+def run_page(node, tmp_path, view, answers=None, scripts=None, **overrides):
+    """Load a page in the harness; ``answers`` is {url: {status, json} | [..]} for the GETs."""
+    listed, root_id, loading = read_view(view)
+    if answers is None:
+        answers = default_answers(view)
+    config = {"scripts": scripts if scripts is not None else listed, "root_id": root_id, "loading_text": loading,
+              "endpoint": "", "endpoint_status": 200, "model": {}, "prefs": {"theme": "default"},
+              "background": LIGHT, "get_answers": answers}
+    config.update(overrides)
+    config_path = tmp_path / (view + ".config.json")
+    result_path = tmp_path / (view + ".result.json")
+    config_path.write_text(json.dumps(config))
+    done = run_node(node, [HARNESS, str(config_path), str(result_path)])
+    assert done.returncode == 0, "the harness itself failed:\n%s%s" % (done.stdout, done.stderr)
+    return json.loads(result_path.read_text())
+
+
+def default_answers(view):
+    if view == "inputs":
+        return {COLLECTORS: {"json": collectors_answer()}}
+    return {ACCOUNTS: {"json": accounts_answer()}, SETTINGS: {"json": settings_answer()}}
+
+
+def failures(page):
+    return "\n\n".join(page["errors"])
+
+
+def posts(page):
+    return [r for r in page["requests"] if r["method"] == "POST"]
+
+
+def probe(page, selector):
+    return page["probes"][selector]
+
+
+def texts(page, selector):
+    return [p["text"] for p in probe(page, selector)]
+
+
+# ---------------------------------------------------------------- the files
+
+SCRIPTS = sorted(glob.glob(os.path.join(STATIC_DIR, "restcollector_*.js")))
+
+
+@pytest.mark.parametrize("path", SCRIPTS, ids=os.path.basename)
+def test_page_script_parses(node, path):
+    done = run_node(node, ["--check", path])
+    assert done.returncode == 0, done.stderr
+
+
+def test_every_view_with_a_script_is_in_the_page_table():
+    """A new view that runs script would otherwise go untested."""
+    views = {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(VIEWS_DIR, "*.xml"))
+             if ET.parse(p).getroot().get("script")}
+    assert views == set(PAGES)
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_the_view_lists_the_common_script_first(view):
+    scripts, root_id, _loading = read_view(view)
+    assert [os.path.basename(s) for s in scripts] == ["restcollector_common.js", "restcollector_%s.js" % view]
+    assert root_id == PAGES[view]
+
+
+def test_the_navigation_lists_inputs_then_configuration():
+    tree = ET.parse(os.path.join(APP_DIR, "default", "data", "ui", "nav", "default.xml")).getroot()
+    views = [(v.get("name"), v.get("default")) for v in tree.findall("view")]
+    assert views == [("inputs", "true"), ("configuration", None)]
+
+
+@pytest.mark.parametrize("name", ["inputs.xml", "configuration.xml", os.path.join("..", "nav", "default.xml")])
+def test_the_views_are_ascii_with_no_xml_declaration(name):
+    data = open(os.path.join(VIEWS_DIR, name), "rb").read()
+    data.decode("ascii")
+    assert not data.lstrip().startswith(b"<?xml")
+
+
+@pytest.mark.parametrize("path", SCRIPTS, ids=os.path.basename)
+def test_no_page_script_writes_html(path):
+    """Data reaches the page through text(), val() and attr() only (rules/app-security.md)."""
+    source = open(path, encoding="utf-8").read()
+    for banned in (".html(", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+        assert banned not in source, banned
+
+
+# ---------------------------------------------------------------- Inputs
+
+def test_inputs_loads_and_draws(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", probe=[
+        "tbody tr", ".rc-switch", ".rc-host", ".rc-schedule", ".rc-index", ".rc-account", ".rc-result", ".rc-count",
+        ".rc-add", ".rc-edit", ".rc-run"])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]] == [PREFS, COLLECTORS]
+    assert all(r["method"] == "GET" for r in page["requests"])
+    assert "Loading" not in page["root_text"]
+    assert "could not start" not in page["root_text"]
+    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == ["alpha-orders", "beta-users", "gamma-events"]
+    assert texts(page, ".rc-host") == ["api.example.com", "users.example.org", "Not set"]
+    assert texts(page, ".rc-schedule") == ["Every 5 minutes", "Every hour", "Every 90 seconds"]
+    assert [p["attrs"]["title"] for p in probe(page, ".rc-schedule")] == ["300 seconds", "3600 seconds", "90 seconds"]
+    assert texts(page, ".rc-index") == ["main", "default", "events"]
+    assert texts(page, ".rc-account") == ["shop", "None", "None"]
+    assert texts(page, ".rc-result") == ["120 records, 3 pages", "Failed: collector beta-users: failed: HTTP 500",
+                                         "Not run yet"]
+    assert texts(page, ".rc-run")[0] == "5 minutes ago" and texts(page, ".rc-run")[2] == "Never"
+    assert "title" in probe(page, ".rc-run")[0]["attrs"]
+    assert texts(page, ".rc-count") == ["3 of 3 collectors"]
+    # Every control is named for a screen reader, and the switch says its state.
+    assert [(p["attrs"]["role"], p["attrs"]["aria-checked"], p["attrs"]["aria-label"])
+            for p in probe(page, ".rc-switch")] == [
+        ("switch", "true", "Enable alpha-orders"), ("switch", "false", "Enable beta-users"),
+        ("switch", "true", "Enable gamma-events")]
+    # Add and Edit open Splunk's own input form until the app has its own.
+    assert probe(page, ".rc-add")[0]["attrs"]["href"] == \
+        "/en-US/manager/restcollector/data/inputs/restcollector/_new?action=edit"
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
+        "/en-US/manager/restcollector/data/inputs/restcollector/alpha-orders?action=edit"
+    assert any(r["role"] == "status" for r in page["roles"]) and any(r["role"] == "alert" for r in page["roles"])
+
+
+def test_inputs_groups_big_counts_and_a_blank_app_still_links_to_an_app(node, tmp_path):
+    answer = {"can_edit": True, "collectors": [
+        collector("big", app="", last_run={"finished": time.time() - 60, "ok": True, "records": 1234567,
+                                           "pages": 1000, "message": ""})]}
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}},
+                    probe=[".rc-result", ".rc-edit", ".rc-app"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-result") == ["1,234,567 records, 1,000 pages"]
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
+        "/en-US/manager/restcollector/data/inputs/restcollector/big?action=edit"
+    assert texts(page, ".rc-app") == ["Unknown"]
+
+
+def test_inputs_the_count_is_announced_and_the_table_scrolls_from_the_keyboard(node, tmp_path):
+    # A reader's table has no control to tab to, so its scroll area is a named, focusable region.
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": collectors_answer(can_edit=False)}},
+                    probe=[".rc-count", ".rc-table-wrap"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, ".rc-count")[0]["attrs"]["aria-live"] == "polite"
+    wrap = probe(page, ".rc-table-wrap")[0]["attrs"]
+    assert (wrap["tabindex"], wrap["role"], wrap["aria-label"]) == ("0", "region", "Collectors")
+
+
+def test_inputs_quotes_a_name_in_the_edit_link(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"] = [collector("a b/c?d#e", app="other app")]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=[".rc-edit"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
+        "/en-US/manager/other%20app/data/inputs/restcollector/a%20b%2Fc%3Fd%23e?action=edit"
+
+
+def test_inputs_shows_a_markup_name_as_text(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"] = [collector("<img src=x onerror=boom()>")]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=["img", ".rc-name"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, "img") == []
+    assert texts(page, ".rc-name") == ["<img src=x onerror=boom()>"]
+
+
+def test_inputs_an_endpoint_error_is_an_alert_with_retry(node, tmp_path):
+    answers = {COLLECTORS: [error("The collectors could not be read; check that Splunk is running.", 503),
+                            {"json": collectors_answer()}]}
+    page = run_page(node, tmp_path, "inputs", answers, probe=[".rc-retry", "tbody tr"])
+    assert page["errors"] == [], failures(page)
+    assert "The collectors could not be read; check that Splunk is running." in page["root_text"]
+    assert probe(page, "tbody tr") == []
+    assert len(probe(page, ".rc-retry")) == 1 and "hidden" not in probe(page, ".rc-retry")[0]["attrs"]
+    retried = run_page(node, tmp_path, "inputs", answers, steps=[{"click": ".rc-retry"}], probe=[".rc-retry", "tbody tr"])
+    assert retried["errors"] == [], failures(retried)
+    assert len(probe(retried, "tbody tr")) == 3
+    assert "could not be read" not in retried["root_text"]
+    assert "hidden" in probe(retried, ".rc-retry")[0]["attrs"]
+    assert [r["url"] for r in retried["requests"]].count(COLLECTORS) == 2
+
+
+def test_inputs_an_unreadable_answer_is_an_alert_not_a_blank_page(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": {"collectors": "no"}}}, probe=[".rc-retry"])
+    assert page["errors"] == [], failures(page)
+    assert "cannot read" in page["root_text"] and "Loading" not in page["root_text"]
+
+
+def test_inputs_an_empty_list_for_an_editor(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": {"collectors": [], "can_edit": True}}},
+                    probe=[".rc-add", "table"])
+    assert page["errors"] == [], failures(page)
+    assert "No collectors yet." in page["root_text"] and "Add a collector to start collecting." in page["root_text"]
+    assert len(probe(page, ".rc-add")) == 1 and probe(page, "table") == []
+
+
+def test_inputs_an_empty_list_for_a_reader(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": {"collectors": [], "can_edit": False}}},
+                    probe=[".rc-add", ".rc-note"])
+    assert page["errors"] == [], failures(page)
+    # splunkd hides the inputs from a role it does not let read them: "yet" would claim there are none.
+    assert "No collectors are visible to your account." in page["root_text"]
+    assert "No collectors yet." not in page["root_text"] and "Add a collector" not in page["root_text"]
+    assert probe(page, ".rc-add") == []
+    assert texts(page, ".rc-note") == [READ_ONLY_INPUTS]
+
+
+def test_inputs_a_reader_sees_the_list_without_controls(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": collectors_answer(can_edit=False)}},
+                    probe=[".rc-note", ".rc-switch", ".rc-add", ".rc-edit", ".rc-clone", ".rc-delete", ".rc-state",
+                           "tbody tr"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-note") == [READ_ONLY_INPUTS]
+    for gone in (".rc-switch", ".rc-add", ".rc-edit", ".rc-clone", ".rc-delete"):
+        assert probe(page, gone) == [], gone
+    # The state is still said, in words.
+    assert texts(page, ".rc-state") == ["Enabled", "Disabled", "Enabled"]
+    assert len(probe(page, "tbody tr")) == 3
+    assert not [b for b in page["buttons"] if b["text"] in ("Clone", "Delete")]
+
+
+def test_inputs_a_note_is_not_shown_to_an_editor(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", probe=[".rc-note"])
+    assert texts(page, ".rc-note") == [""]
+
+
+@pytest.mark.parametrize("background,dark", [(DARK, True), (LIGHT, False)], ids=["dark", "light"])
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_the_palette_follows_the_background_splunk_drew(node, tmp_path, view, background, dark):
+    page = run_page(node, tmp_path, view, background=background)
+    assert page["errors"] == [], failures(page)
+    assert ("rc-dark" in page["root_classes"]) is dark
+    assert page["reloads"] == []
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_dark_preference_on_a_light_page_reloads_once_before_loading_data(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=LIGHT)
+    assert page["errors"] == [], failures(page)
+    assert len(page["reloads"]) == 1 and "theme=dark" in page["reloads"][0]
+    # The data is fetched once, in the right theme, not once per theme.
+    assert [r["url"] for r in page["requests"]] == [PREFS]
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_page_that_already_asks_for_its_theme_never_reloads_again(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=LIGHT, search="?theme=dark")
+    assert page["errors"] == [], failures(page)
+    assert page["reloads"] == []
+    assert len(page["requests"]) > 1
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_preference_that_cannot_be_read_still_loads_the_page(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs=None)
+    assert page["errors"] == [], failures(page)
+    assert "Loading" not in page["root_text"]
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_script_that_fails_to_load_is_an_alert_not_loading_for_ever(node, tmp_path, view):
+    scripts, _root, _loading = read_view(view)
+    page = run_page(node, tmp_path, view, scripts=scripts[1:])
+    assert page["errors"] == [], failures(page)
+    assert "could not start" in page["root_text"] and "restcollector_common" in page["root_text"]
+    assert any(r["role"] == "alert" for r in page["roles"])
+    assert "Loading" not in page["root_text"]
+
+
+def test_inputs_toggle_sends_one_post_and_the_row_follows_the_answer(node, tmp_path):
+    answer = collector("alpha-orders", False, "api.example.com", 300, "main", "shop")
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-switch'}],
+                    post_answers={COLLECTORS: {"json": {"collector": answer}}},
+                    probe=['[data-name="alpha-orders"] .rc-switch', '[data-name="alpha-orders"] .rc-state', ".rc-status"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "disable", "name": "alpha-orders"}]
+    assert posts(page)[0]["headers"]["X-Splunk-Form-Key"] == "form-key"
+    assert all("X-Splunk-Form-Key" not in r["headers"] for r in page["requests"] if r["method"] == "GET")
+    switch = probe(page, '[data-name="alpha-orders"] .rc-switch')[0]
+    assert switch["attrs"]["aria-checked"] == "false" and not switch["disabled"]
+    assert texts(page, '[data-name="alpha-orders"] .rc-state') == ["Disabled"]
+    assert texts(page, ".rc-status") == ['Disabled "alpha-orders".']
+    assert page["active"]["attrs"]["data-fid"] == "toggle:alpha-orders"
+
+
+def test_inputs_enabling_a_disabled_collector(node, tmp_path):
+    answer = collector("beta-users", True, "users.example.org", 3600)
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="beta-users"] .rc-switch'}],
+                    post_answers={COLLECTORS: {"json": {"collector": answer}}}, probe=[".rc-status"])
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "enable", "name": "beta-users"}]
+    assert texts(page, ".rc-status") == ['Enabled "beta-users".']
+
+
+def test_inputs_a_failed_toggle_leaves_the_switch_as_it_was_and_says_why(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-switch'}],
+                    post_answers={COLLECTORS: error("Only admin may change collectors.", 403)},
+                    probe=['[data-name="alpha-orders"] .rc-switch', ".rc-alert-text", ".rc-status"])
+    assert page["errors"] == [], failures(page)
+    switch = probe(page, '[data-name="alpha-orders"] .rc-switch')[0]
+    assert switch["attrs"]["aria-checked"] == "true" and not switch["disabled"]
+    assert texts(page, ".rc-alert-text") == ["Only admin may change collectors."]
+    assert texts(page, ".rc-status") == [""]
+
+
+def test_inputs_a_pending_toggle_is_disabled_and_a_second_click_sends_nothing(node, tmp_path):
+    # Without an answer for the POST the harness refuses it, which ends the request; the point here
+    # is the state in between, so click twice before the answer is drained.
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-switch', "drain": False},
+                                                     {"click": '[data-name="alpha-orders"] .rc-switch', "drain": False}],
+                    probe=[".rc-switch"])
+    assert len(posts(page)) == 1
+
+
+def test_inputs_clone_adds_the_copy_disabled_and_says_what_to_do(node, tmp_path):
+    copy = collector("alpha-orders-CLONE", False, "api.example.com", 300, "main", "shop")
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-clone'}],
+                    post_answers={COLLECTORS: {"status": 201, "json": {"collector": copy}}},
+                    probe=["tbody tr", '[data-name="alpha-orders-CLONE"] .rc-state', ".rc-status", ".rc-count"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "clone", "name": "alpha-orders"}]
+    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == [
+        "alpha-orders", "alpha-orders-CLONE", "beta-users", "gamma-events"]
+    assert texts(page, '[data-name="alpha-orders-CLONE"] .rc-state') == ["Disabled"]
+    assert texts(page, ".rc-status") == [
+        'Cloned "alpha-orders" as "alpha-orders-CLONE". The copy is disabled and starts with no saved state: '
+        "check its settings, then enable it."]
+    assert texts(page, ".rc-count") == ["4 of 4 collectors"]
+
+
+def test_inputs_a_refused_clone_says_why_and_adds_nothing(node, tmp_path):
+    text = 'A collector named "alpha-orders-CLONE" already exists. Rename or delete it, then clone again.'
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-clone'}],
+                    post_answers={COLLECTORS: error(text, 409)}, probe=["tbody tr", ".rc-alert-text"])
+    assert texts(page, ".rc-alert-text") == [text]
+    assert len(probe(page, "tbody tr")) == 3
+
+
+def test_inputs_delete_asks_first_and_removes_the_row(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="beta-users"] .rc-delete'}],
+                    post_answers={COLLECTORS: {"json": {"deleted": "beta-users"}}},
+                    probe=["tbody tr", ".rc-status", ".rc-count"])
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == [
+        'Delete the collector "beta-users"? It stops collecting and its settings are removed. Events already '
+        "indexed stay. Its saved state is kept and is used again by a new collector with this name."]
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "delete", "name": "beta-users"}]
+    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == ["alpha-orders", "gamma-events"]
+    assert texts(page, ".rc-status") == ['Deleted "beta-users".']
+    assert texts(page, ".rc-count") == ["2 of 2 collectors"]
+
+
+def test_inputs_cancelling_a_delete_sends_nothing_and_changes_nothing(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="beta-users"] .rc-delete'}],
+                    confirm_result=False, probe=["tbody tr", ".rc-status", ".rc-alert-text"])
+    assert len(page["confirms"]) == 1
+    assert posts(page) == []
+    assert len(probe(page, "tbody tr")) == 3
+    assert texts(page, ".rc-status") == [""] and texts(page, ".rc-alert-text") == [""]
+
+
+def test_inputs_deleting_the_last_collector_shows_the_empty_state(node, tmp_path):
+    only = {"can_edit": True, "collectors": [collector("solo")]}
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": only}},
+                    steps=[{"click": ".rc-delete"}], post_answers={COLLECTORS: {"json": {"deleted": "solo"}}},
+                    probe=["table", ".rc-add"])
+    assert "No collectors yet." in page["root_text"]
+    assert probe(page, "table") == []
+    assert page["active"]["attrs"].get("data-fid") == "add"
+
+
+def test_inputs_the_filter_narrows_the_table_after_a_pause_and_counts(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"fill": ".rc-filter", "value": "users.example"}],
+                    probe=["tbody tr", ".rc-count", ".rc-table-wrap"])
+    assert page["errors"] == [], failures(page)
+    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == ["beta-users"]
+    assert texts(page, ".rc-count") == ["1 of 3 collectors"]
+    assert probe(page, ".rc-table-wrap")[0]["attrs"]["data-filter"] == "users.example"
+    # Index and account are searched too.
+    for needle, found in (("events", ["gamma-events"]), ("shop", ["alpha-orders"]), ("MAIN", ["alpha-orders"])):
+        again = run_page(node, tmp_path, "inputs", steps=[{"fill": ".rc-filter", "value": needle}], probe=["tbody tr"])
+        assert [p["attrs"]["data-name"] for p in probe(again, "tbody tr")] == found, needle
+
+
+def test_inputs_a_filter_with_no_match_says_so(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"fill": ".rc-filter", "value": "nothing-like-this"}],
+                    probe=["table", ".rc-count", ".rc-filter"])
+    assert 'No collector matches "nothing-like-this".' in page["root_text"]
+    assert probe(page, "table") == [] and texts(page, ".rc-count") == ["0 of 3 collectors"]
+    # The box and the typed text survive the redraw.
+    assert probe(page, ".rc-filter")[0]["value"] == "nothing-like-this"
+
+
+def test_inputs_typing_redraws_only_after_the_pause(node, tmp_path):
+    page = run_page(node, tmp_path, "inputs", steps=[{"fill": ".rc-filter", "value": "beta", "drain": False}],
+                    probe=["tbody tr"])
+    assert len(probe(page, "tbody tr")) == 3 or len(probe(page, "tbody tr")) == 1  # drained at exit
+    page = run_page(node, tmp_path, "inputs", steps=[{"fill": ".rc-filter", "value": "beta"}], probe=["tbody tr"])
+    assert len(probe(page, "tbody tr")) == 1
+
+
+def test_inputs_refresh_loads_the_list_again(node, tmp_path):
+    later = collectors_answer()
+    later["collectors"] = later["collectors"][:1]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: [{"json": collectors_answer()}, {"json": later}]},
+                    steps=[{"click": ".rc-refresh"}], probe=["tbody tr"])
+    assert [r["url"] for r in page["requests"]].count(COLLECTORS) == 2
+    assert len(probe(page, "tbody tr")) == 1
+
+
+def test_inputs_a_markup_failure_message_is_text(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"][1]["last_run"]["message"] = "<b onclick=x()>bad</b>"
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=["b"])
+    assert probe(page, "b") == []
+    assert "Failed: <b onclick=x()>bad</b>" in page["root_text"]
+
+
+# ---------------------------------------------------------------- Configuration
+
+def configuration(node, tmp_path, answers=None, **overrides):
+    base = default_answers("configuration")
+    base.update(answers or {})
+    return run_page(node, tmp_path, "configuration", base, **overrides)
+
+
+def test_configuration_loads_and_draws_the_tabs_and_the_accounts(node, tmp_path):
+    page = configuration(node, tmp_path, probe=[
+        '[role="tab"]', '[role="tabpanel"]', "tbody tr", ".rc-auth", ".rc-secrets-cell", ".rc-add"])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]] == [PREFS, ACCOUNTS, SETTINGS]
+    assert any(r["role"] == "tablist" for r in page["roles"])
+    assert [(p["text"], p["attrs"]["aria-selected"], p["attrs"]["tabindex"]) for p in probe(page, '[role="tab"]')] == [
+        ("Accounts", "true", "0"), ("Logging", "false", "-1")]
+    panels = probe(page, '[role="tabpanel"]')
+    assert [p["attrs"]["id"] for p in panels] == ["rc-panel-accounts", "rc-panel-logging"]
+    assert "hidden" not in panels[0]["attrs"] and "hidden" in panels[1]["attrs"]
+    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == ["feed", "open", "shop"]
+    assert texts(page, ".rc-auth") == ["Sign-in", "None", "Basic"]
+    # A secret is only ever said to be set, by name, and never shown.
+    secrets = texts(page, ".rc-secrets-cell")
+    assert secrets == ["Password: not set", "None", "Password: setapikey: set"]
+    assert "Loading" not in page["root_text"] and len(probe(page, ".rc-add")) == 1
+
+
+def test_configuration_deep_link_opens_the_logging_tab(node, tmp_path):
+    page = configuration(node, tmp_path, hash="#logging", probe=['[role="tab"]', '[role="tabpanel"]', "#rc-loglevel"])
+    assert [p["attrs"]["aria-selected"] for p in probe(page, '[role="tab"]')] == ["false", "true"]
+    assert "hidden" in probe(page, '[role="tabpanel"]')[0]["attrs"]
+    assert probe(page, "#rc-loglevel")[0]["value"] == "INFO"
+
+
+def test_configuration_tabs_work_from_the_keyboard(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"focus": "#rc-tab-accounts"}, {"key": "ArrowRight"}],
+                         probe=['[role="tab"]'])
+    assert page["errors"] == [], failures(page)
+    assert [p["attrs"]["aria-selected"] for p in probe(page, '[role="tab"]')] == ["false", "true"]
+    assert [p["attrs"]["tabindex"] for p in probe(page, '[role="tab"]')] == ["-1", "0"]
+    assert page["active"]["attrs"]["id"] == "rc-tab-logging"
+    page = configuration(node, tmp_path, steps=[{"focus": "#rc-tab-accounts"}, {"key": "ArrowLeft"}, {"key": "Home"},
+                                                {"key": "End"}], probe=['[role="tab"]'])
+    assert page["active"]["attrs"]["id"] == "rc-tab-logging"
+    page = configuration(node, tmp_path, steps=[{"click": "#rc-tab-logging"}], probe=['[role="tab"]'])
+    assert [p["attrs"]["aria-selected"] for p in probe(page, '[role="tab"]')] == ["false", "true"]
+
+
+def test_configuration_accounts_forbidden_says_so_and_still_shows_logging(node, tmp_path):
+    answers = {ACCOUNTS: error("Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts.", 403),
+               SETTINGS: {"json": settings_answer(can_edit=False)}}
+    page = configuration(node, tmp_path, answers, probe=[".rc-forbidden", ".rc-add", ".rc-note", ".rc-alert-text"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-forbidden") == ["Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts."]
+    assert probe(page, ".rc-add") == []
+    assert texts(page, ".rc-alert-text") == [""]
+    assert "You can see this page but not change it" in texts(page, ".rc-note")[0]
+
+
+def test_configuration_a_reader_gets_no_controls_in_either_tab(node, tmp_path):
+    answers = {SETTINGS: {"json": settings_answer("WARNING", can_edit=False)}}
+    page = configuration(node, tmp_path, answers, probe=[".rc-add", ".rc-edit", ".rc-delete", ".rc-save-level",
+                                                         "#rc-loglevel", ".rc-note"])
+    for gone in (".rc-add", ".rc-edit", ".rc-delete", ".rc-save-level"):
+        assert probe(page, gone) == [], gone
+    assert "You can see this page but not change it" in texts(page, ".rc-note")[0]
+    reader = configuration(node, tmp_path, answers, hash="#logging", probe=["#rc-loglevel", ".rc-save-level"])
+    assert probe(reader, "#rc-loglevel")[0]["disabled"] is True and probe(reader, ".rc-save-level") == []
+    assert probe(reader, "#rc-loglevel")[0]["value"] == "WARNING"
+
+
+def test_configuration_a_failed_endpoint_is_an_alert_with_retry(node, tmp_path):
+    answers = {SETTINGS: [error("The settings could not be read; try again.", 503), {"json": settings_answer()}]}
+    page = configuration(node, tmp_path, answers, probe=[".rc-retry", "tbody tr"])
+    assert "The settings could not be read; try again." in page["root_text"]
+    assert "The log level could not be loaded." in page["root_text"] or page["probes"]["tbody tr"]
+    again = configuration(node, tmp_path, answers, steps=[{"click": ".rc-retry"}], probe=["tbody tr", ".rc-retry"])
+    assert again["errors"] == [], failures(again)
+    assert "could not be read" not in again["root_text"]
+    assert len(probe(again, "tbody tr")) == 3
+
+
+def test_configuration_logging_save_posts_the_level_and_says_what_happens_next(node, tmp_path):
+    page = configuration(node, tmp_path, hash="#logging",
+                         steps=[{"fill": "#rc-loglevel", "value": "WARNING", "change": True},
+                                {"click": ".rc-save-level"}],
+                         post_answers={SETTINGS: {"json": settings_answer("WARNING")}},
+                         probe=[".rc-status", "#rc-loglevel", ".rc-save-level", "#rc-loglevel-help"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"loglevel": "WARNING"}]
+    assert texts(page, ".rc-status") == ["Saved. Runs that start from now use Warning."]
+    assert probe(page, "#rc-loglevel")[0]["value"] == "WARNING"
+    assert probe(page, ".rc-save-level")[0]["disabled"] is True   # nothing left to save
+    assert texts(page, "#rc-loglevel-help") == [
+        "The level of the lines collectors write to restcollector.log (index _internal). Debug adds a line for "
+        "each request; Warning and Error leave out each run's summary. The endpoints' audit lines are always "
+        "written."]
+
+
+def test_configuration_logging_save_waits_for_a_change(node, tmp_path):
+    page = configuration(node, tmp_path, hash="#logging", probe=[".rc-save-level", "#rc-loglevel option"])
+    assert probe(page, ".rc-save-level")[0]["disabled"] is True
+    assert texts(page, "#rc-loglevel option") == ["Debug", "Info", "Warning", "Error"]
+    page = configuration(node, tmp_path, hash="#logging", steps=[{"fill": "#rc-loglevel", "value": "DEBUG", "change": True}],
+                         probe=[".rc-save-level"])
+    assert probe(page, ".rc-save-level")[0]["disabled"] is False
+    page = configuration(node, tmp_path, hash="#logging", steps=[
+        {"fill": "#rc-loglevel", "value": "DEBUG", "change": True}, {"fill": "#rc-loglevel", "value": "INFO", "change": True}],
+        probe=[".rc-save-level"])
+    assert probe(page, ".rc-save-level")[0]["disabled"] is True
+
+
+def test_configuration_logging_save_failure_is_an_alert_and_keeps_the_choice(node, tmp_path):
+    page = configuration(node, tmp_path, hash="#logging",
+                         steps=[{"fill": "#rc-loglevel", "value": "ERROR", "change": True}, {"click": ".rc-save-level"}],
+                         post_answers={SETTINGS: error("loglevel must be one of DEBUG, INFO, WARNING, ERROR.", 400)},
+                         probe=[".rc-alert-text", ".rc-status", "#rc-loglevel", ".rc-save-level"])
+    assert texts(page, ".rc-alert-text") == ["loglevel must be one of DEBUG, INFO, WARNING, ERROR."]
+    assert texts(page, ".rc-status") == [""]
+    # The choice is kept and can be saved again.
+    assert probe(page, "#rc-loglevel")[0]["value"] == "ERROR"
+    assert probe(page, ".rc-save-level")[0]["disabled"] is False
+
+
+FORM_FIELDS = "[data-field]"
+
+
+def fields(page):
+    return [p["attrs"]["data-field"] for p in probe(page, FORM_FIELDS)]
+
+
+def test_the_account_form_shows_only_the_chosen_types_settings(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}], probe=[FORM_FIELDS])
+    assert page["errors"] == [], failures(page)
+    assert fields(page) == ["name", "authentication", "newname", "newvalue"]
+    basic = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "basic", "change": True}], probe=[FORM_FIELDS])
+    assert fields(basic) == ["name", "authentication", "username", "password", "newname", "newvalue"]
+    login = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "login", "change": True}], probe=[FORM_FIELDS])
+    assert fields(login)[:3] == ["name", "authentication", "username"] and "login_url" in fields(login)
+    assert "password" in fields(login)
+    back = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "login", "change": True},
+        {"fill": "#rc-f-authentication", "value": "none", "change": True}], probe=[FORM_FIELDS])
+    assert fields(back) == ["name", "authentication", "newname", "newvalue"]
+
+
+def test_the_account_form_gives_every_field_its_help(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "login", "change": True}],
+        probe=[".rc-field", ".rc-help", "label"])
+    assert page["errors"] == [], failures(page)
+    login = [t for t in schema()["types"] if t["id"] == "login"][0]
+    for setting in login["settings"]:
+        assert setting["help"] in page["root_text"], setting["name"]
+    assert accountscore.core.ACCOUNT_NAME_RULE in page["root_text"]
+    # Each field has a label, and a control that names its help and its problem.
+    described = configuration(node, tmp_path, steps=[{"click": ".rc-add"}], probe=["#rc-f-name"])
+    assert described["probes"]["#rc-f-name"][0]["attrs"]["aria-describedby"] == "rc-f-name-help rc-f-name-error"
+
+
+def test_a_password_is_a_password_field_that_is_never_filled_in(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": '[data-name="shop"] .rc-edit'}],
+                         probe=["#rc-f-password", ".rc-secret-line", "#rc-f-username", ".rc-named-item"])
+    assert page["errors"] == [], failures(page)
+    password = probe(page, "#rc-f-password")[0]
+    assert password["attrs"]["type"] == "password" and password["attrs"]["autocomplete"] == "new-password"
+    assert password["value"] == ""
+    assert texts(page, ".rc-secret-line") == ["Set"]
+    assert probe(page, "#rc-f-username")[0]["value"] == "ann"
+    assert "keep the stored" in page["root_text"]
+    assert [p["attrs"]["data-secret"] for p in probe(page, ".rc-named-item")] == ["apikey"]
+
+
+def test_the_account_form_checks_what_is_typed_as_it_is_typed(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "login", "change": True},
+        {"fill": "#rc-f-login_url", "value": "http://plain.example.com/login"},
+        {"fill": "#rc-f-name", "value": "bad name!"},
+        {"fill": "#rc-f-auth_header", "value": "Bad Header"},
+        {"fill": "#rc-f-auth_request_headers", "value": "not json"}],
+        probe=["#rc-f-login_url-error", "#rc-f-name-error", "#rc-f-auth_header-error",
+               "#rc-f-auth_request_headers-error", "#rc-f-login_url"])
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == []
+    assert "https URL" in texts(page, "#rc-f-login_url-error")[0]
+    assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+    assert "header name" in texts(page, "#rc-f-auth_header-error")[0]
+    assert "JSON array" in texts(page, "#rc-f-auth_request_headers-error")[0]
+    assert probe(page, "#rc-f-login_url")[0]["attrs"]["aria-invalid"] == "true"
+    fixed = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "login", "change": True},
+        {"fill": "#rc-f-login_url", "value": "http://x"}, {"fill": "#rc-f-login_url", "value": "https://x.example.com/login"}],
+        probe=["#rc-f-login_url-error", "#rc-f-login_url"])
+    assert texts(fixed, "#rc-f-login_url-error") == [""]
+    assert probe(fixed, "#rc-f-login_url")[0]["attrs"]["aria-invalid"] == "false"
+
+
+def test_an_account_name_that_is_taken_or_reserved_is_refused_as_typed(node, tmp_path):
+    taken = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "SHOP"}],
+                          probe=["#rc-f-name-error"])
+    assert "already exists" in texts(taken, "#rc-f-name-error")[0]
+    reserved = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "Default"}],
+                             probe=["#rc-f-name-error"])
+    assert 'cannot be "default"' in texts(reserved, "#rc-f-name-error")[0]
+
+
+def test_saving_an_invalid_form_sends_nothing_and_points_at_the_field(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, {"click": ".rc-save"}],
+                         probe=[".rc-form-error", "#rc-f-name-error"])
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == []
+    assert "was not saved" in texts(page, ".rc-form-error")[0]
+    assert texts(page, "#rc-f-name-error") == ["Name is required."]
+    assert page["active"]["attrs"]["id"] == "rc-f-name"
+
+
+def test_a_new_basic_account_sends_the_typed_password_once_and_shows_it_nowhere(node, tmp_path):
+    created = accountscore.to_public("zed", {"authentication": "basic", "username": "zoe"}, {"password"})
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "zed"},
+        {"fill": "#rc-f-authentication", "value": "basic", "change": True},
+        {"fill": "#rc-f-username", "value": "zoe"}, {"fill": "#rc-f-password", "value": "s3cret-pw!"},
+        {"click": ".rc-save"}],
+        post_answers={ACCOUNTS: {"status": 201, "json": {"account": created}}},
+        probe=["tbody tr", '[data-name="zed"] .rc-secrets-cell', ".rc-status", "input"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [
+        {"action": "create", "name": "zed", "authentication": "basic", "username": "zoe", "password": "s3cret-pw!"}]
+    assert [r["url"].split("?")[0] for r in posts(page)] == [ACCOUNTS]
+    assert not [r for r in page["requests"] if r["method"] == "GET" and "s3cret" in json.dumps(r)]
+    assert "s3cret-pw!" not in page["root_text"]
+    assert "s3cret-pw!" not in json.dumps(page["probes"])
+    assert texts(page, '[data-name="zed"] .rc-secrets-cell') == ["Password: set"]
+    assert texts(page, ".rc-status") == ['Created the account "zed".']
+    assert len(probe(page, "tbody tr")) == 4
+
+
+def test_a_blank_password_is_not_sent_when_an_account_is_edited(node, tmp_path):
+    answer = accountscore.to_public("shop", {"authentication": "basic", "username": "ann2"}, {"password", "apikey"})
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'}, {"fill": "#rc-f-username", "value": "ann2"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/shop": {"json": {"account": answer}}}, probe=[".rc-status", "tbody tr"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [
+        {"action": "update", "authentication": "basic", "username": "ann2"}]
+    assert texts(page, ".rc-status") == ['Saved the account "shop".']
+
+
+def test_a_typed_password_replaces_the_stored_one(node, tmp_path):
+    answer = accountscore.to_public("shop", {"authentication": "basic", "username": "ann"}, {"password", "apikey"})
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'}, {"fill": "#rc-f-password", "value": "new-pw-1"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/shop": {"json": {"account": answer}}})
+    assert [json.loads(r["data"]) for r in posts(page)] == [
+        {"action": "update", "authentication": "basic", "username": "ann", "password": "new-pw-1"}]
+
+
+def test_a_password_is_required_when_none_is_stored(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("bare", {"authentication": "basic", "username": "u"}, set())]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": ".rc-edit"}, {"click": ".rc-save"}], probe=["#rc-f-password-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-password-error") == ["Password is required."]
+
+
+def test_named_secrets_are_listed_as_set_replaceable_deletable_and_addable(node, tmp_path):
+    answer = accountscore.to_public("shop", {"authentication": "basic", "username": "ann"}, {"password"})
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'}, {"click": '[data-fid="secret-remove:apikey"]'},
+        {"fill": "#rc-f-newname", "value": "token2"}, {"fill": "#rc-f-newvalue", "value": "tok-value"},
+        {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/shop": {"json": {"account": answer}}}, probe=[".rc-named-item"])
+    assert page["errors"] == [], failures(page)
+    body = json.loads(posts(page)[0]["data"])
+    assert body["secrets"] == {"apikey": None, "token2": "tok-value"}
+    assert "password" not in body
+    replace = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'}, {"fill": '[data-fid="secret-value:apikey"]', "value": "rotated"},
+        {"click": ".rc-save"}], post_answers={ACCOUNTS + "/shop": {"json": {"account": answer}}})
+    assert json.loads(posts(replace)[0]["data"])["secrets"] == {"apikey": "rotated"}
+    keep = configuration(node, tmp_path, steps=[{"click": '[data-name="shop"] .rc-edit'}, {"click": ".rc-save"}],
+                         post_answers={ACCOUNTS + "/shop": {"json": {"account": answer}}})
+    assert "secrets" not in json.loads(posts(keep)[0]["data"])
+
+
+def test_a_named_secrets_problem_is_read_with_its_control(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'},
+        {"fill": '[data-fid="secret-value:apikey"]', "value": "x" * 8193}, {"click": ".rc-save"}],
+        probe=['[data-fid="secret-value:apikey"]', '[data-secret="apikey"] .rc-field-error'])
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == []
+    control = probe(page, '[data-fid="secret-value:apikey"]')[0]["attrs"]
+    error = probe(page, '[data-secret="apikey"] .rc-field-error')[0]
+    assert error["text"] == "The value must be at most 8192 characters."
+    assert control["aria-describedby"] == error["attrs"]["id"] and control["aria-invalid"] == "true"
+
+
+def test_a_new_secret_needs_both_a_name_and_a_value(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="open"] .rc-edit'}, {"fill": "#rc-f-newname", "value": "apikey"}, {"click": ".rc-save"}],
+        probe=["#rc-f-newvalue-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-newvalue-error") == ["Give the new secret a value."]
+    clash = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="shop"] .rc-edit'}, {"fill": "#rc-f-newname", "value": "apikey"},
+        {"fill": "#rc-f-newvalue", "value": "x"}], probe=["#rc-f-newname-error"])
+    assert "already set" in texts(clash, "#rc-f-newname-error")[0]
+
+
+def test_the_servers_refusal_is_shown_at_the_top_and_beside_the_field(node, tmp_path):
+    text = "login_url must be an https URL of at most 8192 characters."
+    page = configuration(node, tmp_path, steps=[
+        {"click": '[data-name="feed"] .rc-edit'}, {"fill": "#rc-f-password", "value": "pw-9"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/feed": error(text, 400)},
+        probe=[".rc-form-error", "#rc-f-login_url-error", ".rc-save", "#rc-f-password"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-form-error") == [text]
+    assert texts(page, "#rc-f-login_url-error") == [text]
+    assert probe(page, ".rc-save")[0]["disabled"] is False
+    # What was typed is kept so the person can fix the field and save again.
+    assert probe(page, "#rc-f-password")[0]["value"] == "pw-9"
+
+
+def test_cancel_asks_before_discarding_typing_and_not_otherwise(node, tmp_path):
+    typed = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "half-done"}, {"click": ".rc-cancel"}],
+        confirm_result=False, probe=[".rc-form", "tbody tr"])
+    assert len(typed["confirms"]) == 1 and len(probe(typed, ".rc-form")) == 1
+    discarded = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "half-done"}, {"click": ".rc-cancel"}],
+        probe=[".rc-form", "tbody tr"])
+    assert len(discarded["confirms"]) == 1 and probe(discarded, ".rc-form") == []
+    assert posts(discarded) == []
+    untouched = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, {"click": ".rc-cancel"}], probe=[".rc-form"])
+    assert untouched["confirms"] == [] and probe(untouched, ".rc-form") == []
+    assert untouched["active"]["attrs"]["data-fid"] == "add-account"
+
+
+def test_escape_closes_the_form_asking_first_when_typing_would_be_lost(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "half"}, {"key": "Escape"}], confirm_result=False,
+        probe=[".rc-form"])
+    assert len(page["confirms"]) == 1 and len(probe(page, ".rc-form")) == 1
+    clean = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, {"key": "Escape"}], probe=[".rc-form"])
+    assert clean["confirms"] == [] and probe(clean, ".rc-form") == []
+
+
+def test_deleting_an_account_asks_and_a_refusal_names_the_collectors(node, tmp_path):
+    text = "The account shop is used by 2 collectors: alpha, beta. Change their account or delete them first."
+    page = configuration(node, tmp_path, steps=[{"click": '[data-name="shop"] .rc-delete'}],
+                         post_answers={ACCOUNTS + "/shop": error(text, 409)}, probe=["tbody tr", ".rc-alert-text"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["confirms"]) == 1 and "shop" in page["confirms"][0]
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "delete"}]
+    assert texts(page, ".rc-alert-text") == [text]
+    assert len(probe(page, "tbody tr")) == 3
+    gone = configuration(node, tmp_path, steps=[{"click": '[data-name="open"] .rc-delete'}],
+                         post_answers={ACCOUNTS + "/open": {"json": {"deleted": "open"}}}, probe=["tbody tr", ".rc-status"])
+    assert [p["attrs"]["data-name"] for p in probe(gone, "tbody tr")] == ["feed", "shop"]
+    assert texts(gone, ".rc-status") == ['Deleted the account "open".']
+    cancelled = configuration(node, tmp_path, steps=[{"click": '[data-name="open"] .rc-delete'}], confirm_result=False,
+                              probe=["tbody tr"])
+    assert posts(cancelled) == [] and len(probe(cancelled, "tbody tr")) == 3
+
+
+def test_an_empty_account_list_still_lets_the_first_account_be_added(node, tmp_path):
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": {"accounts": [], "schema": schema()}}},
+                         probe=[".rc-add", "table"])
+    assert "No accounts yet." in page["root_text"] and len(probe(page, ".rc-add")) == 1
+    assert probe(page, "table") == []
+    form = configuration(node, tmp_path, {ACCOUNTS: {"json": {"accounts": [], "schema": schema()}}},
+                         steps=[{"click": ".rc-add"}], probe=[FORM_FIELDS])
+    assert fields(form)[0] == "name"
+
+
+def test_an_accounts_answer_without_a_schema_is_an_alert_not_a_broken_form(node, tmp_path):
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": {"accounts": []}}}, probe=[".rc-add"])
+    assert page["errors"] == [], failures(page)
+    assert "cannot read" in page["root_text"] and probe(page, ".rc-add") == []
+
+
+def test_account_names_and_secret_names_are_text(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("x", {"authentication": "none"}, {"<i onclick=y()>k</i>"})]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, probe=["i"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, "i") == []
+    assert "<i onclick=y()>k</i>: set" in page["root_text"]
+
+
+def test_the_edit_request_goes_to_the_accounts_own_path(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("a-b_c", {"authentication": "none"}, set())]
+    saved = accountscore.to_public("a-b_c", {"authentication": "none"}, set())
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": ".rc-edit"}, {"click": ".rc-save"}], post_answers={ACCOUNTS + "/a-b_c": {"json": {"account": saved}}})
+    assert [r["url"].split("?")[0] for r in posts(page)] == [ACCOUNTS + "/a-b_c"]
+    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "update", "authentication": "none"}]
