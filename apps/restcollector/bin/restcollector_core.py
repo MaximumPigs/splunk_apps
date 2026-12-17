@@ -761,10 +761,20 @@ def display_name(stanza):
 
 # ------------------------------------------------------------ error text
 
+def _own_attr(exc, name):
+    """``getattr(exc, name, None)`` that also survives an ``HTTPError`` built
+    without a body: on Python 3.9 its ``__getattr__`` raises ``KeyError``, not
+    ``AttributeError``, for a name it does not have."""
+    try:
+        return getattr(exc, name, None)
+    except (AttributeError, KeyError):
+        return None
+
+
 def retry_suffix(exc):
     """``"; <what retrying did>"`` for a failure that was retried or refused a
     retry, else an empty string."""
-    note = getattr(exc, "retry_note", None)
+    note = _own_attr(exc, "retry_note")
     return "; %s" % note if isinstance(note, str) and note else ""
 
 
@@ -777,7 +787,7 @@ def describe_error(exc):
 
 def _describe(exc):
     # An authentication or secret-store failure carries its own fixed text.
-    safe_text = getattr(exc, "safe_text", None)
+    safe_text = _own_attr(exc, "safe_text")
     if isinstance(safe_text, str):
         return safe_text
     if isinstance(exc, (SettingError, template.TemplateError)):
