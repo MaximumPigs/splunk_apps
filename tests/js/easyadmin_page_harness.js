@@ -984,8 +984,10 @@ var lastHover = null;   // the element the last hover step pointed at
     try {
         if (step.key) {
             // A key press on whatever has focus; it bubbles to the document like the browser's.
-            dispatch(document.activeElement || document.body, 'keydown',
-                { key: step.key, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
+            // A focused element a redraw has since removed no longer holds focus: the key goes to the body.
+            var focused = document.activeElement;
+            dispatch(focused && document.contains(focused) ? focused : document.body, 'keydown',
+                { key: step.key, which: step.key === 'Escape' ? 27 : 0, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
             drain();
             return;
         }

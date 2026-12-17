@@ -3210,6 +3210,86 @@ def test_the_badge_cross_unstages_a_disable_and_focus_returns_to_the_name(node, 
     assert 'Discarded the staged change "will be disabled" for "errors_only".' in page["root_text"]
 
 
+PRECEDENCE_TAB = {"click": ".ea-tab", "nth": 1}  # Configuration precedence (asserted below)
+APPS_TAB = {"click": ".ea-tab", "nth": 0}
+EDITABLE_DETAILS = {"settings": [{"name": "search", "value": "index=main", "layer": "local"}],
+                    "explicit": [{"name": "search", "value": "index=main", "layer": "local"}], "editable": True,
+                    "edit_note": None, "explicit_note": None, "addable": [], "addable_patterns": [],
+                    "free_text": False}
+EDIT_SETTING = [{"click": 'button[data-fid="setting-edit:search"]'},
+                {"fill": "#ea-edit-value", "value": "index=_audit"}]
+
+
+def test_the_precedence_tab_hides_an_open_panel(node, tmp_path):
+    model = toggle_model()
+    steps = [open_panel(key_of(model, "errors_only"))]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[".ea-panel", ".ea-tab"],
+                    details=PANEL_DETAILS)
+    assert [t["text"] for t in page["probes"][".ea-tab"]][:2] == ["Apps", "Configuration precedence"]
+    assert len(page["probes"][".ea-panel"]) == 1 and "ea-panel-open" in page["root_classes"]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [PRECEDENCE_TAB],
+                    probe=[".ea-panel", ".ea-tab"], details=PANEL_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-tab"][1]["attrs"]["aria-selected"] == "true"
+    assert page["probes"][".ea-panel"] == []
+    assert "ea-panel-open" not in page["root_classes"]
+    assert page["confirms"] == []
+
+
+def test_the_panel_is_back_as_left_on_the_apps_tab(node, tmp_path):
+    model = toggle_model()
+    steps = [open_panel(key_of(model, "errors_only"))] + EDIT_SETTING
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [PRECEDENCE_TAB],
+                    probe=[".ea-panel"], details=EDITABLE_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-panel"] == [] and "ea-panel-open" not in page["root_classes"]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [PRECEDENCE_TAB, APPS_TAB],
+                    probe=[".ea-panel", "#ea-edit-value"], details=EDITABLE_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-panel"]) == 1 and "ea-panel-open" in page["root_classes"]
+    assert page["probes"]["#ea-edit-value"][0]["value"] == "index=_audit"
+    assert page["confirms"] == []
+
+
+def test_escape_on_the_precedence_tab_leaves_the_panel(node, tmp_path):
+    model = toggle_model()
+    steps = [open_panel(key_of(model, "errors_only")), PRECEDENCE_TAB, {"key": "Escape"}, APPS_TAB]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[".ea-panel"],
+                    details=PANEL_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-panel"]) == 1
+
+
+def test_the_new_app_form_is_back_as_typed_after_the_precedence_tab(node, tmp_path):
+    # The README promises what was typed in any panel survives the tab switch: the New app form
+    # keeps its own draft, apart from the object panel's setting edit tested above.
+    model = toggle_model()
+    assert model["can_create_apps"], "the premise: the account may create apps"
+    steps = [{"click": 'button[data-fid="new-app"]'},
+             {"fill": "#ea-newapp-name", "value": "splktest_typed"},
+             {"fill": "#ea-newapp-label", "value": "Typed label"}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [PRECEDENCE_TAB],
+                    probe=[".ea-panel"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-panel"] == [] and page["confirms"] == []
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [PRECEDENCE_TAB, APPS_TAB],
+                    probe=["#ea-newapp-name", "#ea-newapp-label"])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["#ea-newapp-name"][0]["value"] == "splktest_typed"
+    assert page["probes"]["#ea-newapp-label"][0]["value"] == "Typed label"
+    assert page["confirms"] == []
+
+
+def test_a_late_panel_answer_does_not_draw_over_the_precedence_tab(node, tmp_path):
+    model = toggle_model()
+    steps = [{"click": 'button[data-fid="open:%s"]' % key_of(model, "errors_only"), "drain": False},
+             PRECEDENCE_TAB]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[".ea-panel"],
+                    details=PANEL_DETAILS)
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][".ea-panel"] == [] and "ea-panel-open" not in page["root_classes"]
+
+
 def test_the_panel_button_stages_and_unstages_and_the_label_follows_the_state(node, tmp_path):
     model = toggle_model(**{"Errors per hour": {"disabled": True}})
     macro, report = key_of(model, "errors_only"), key_of(model, "Errors per hour")
