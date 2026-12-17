@@ -229,7 +229,9 @@ its whole column as well as its row, so a box far down a long grid can be
 traced back to its angled name without following the diagonal by eye. The
 column takes the same tint as the row, and its header (the slanted strip and
 the tick-all box) takes it too, with the name underlined, which is the cue that
-still shows where a browser drops background colours. Shaded cells and an added
+still shows where a browser drops background colours. In the light theme the tint is
+a cool grey, dark enough to see on the white grid; it is not blue, which is the
+shaded cells' colour. Shaded cells and an added
 column's amber cells keep their own look (each has a hover shade of its own, as under
 the row tint), and an outlined cell keeps its outline. Moving to a box with the
 keyboard lights its column in the same way. While a box has focus and the

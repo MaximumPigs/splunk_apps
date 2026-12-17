@@ -32,6 +32,8 @@ CONTRAST_PAIRS = [
     ("--ea-count-fg", "--ea-count-bg", 4.5),
     ("--ea-input-fg", "--ea-input-bg", 4.5),
     ("--ea-changed", "--ea-bg", 3.0),
+    # The outline of a changed cell (and a focused user name's ring) under the row and column tint.
+    ("--ea-changed", "--ea-hover", 3.0),
 ]
 
 # Only the role management page highlights a staged added column: text on its tint, and the
@@ -599,3 +601,21 @@ def test_an_added_column_keeps_its_amber_under_the_column_highlight():
         == ["var(--ea-added-hover)"]
     assert _background("easyadmin_roles.css", root + " thead th.ea-column-added.ea-col-hover::before") \
         == ["var(--ea-added-hover)"]
+
+
+@pytest.mark.parametrize("css,root", [("easyadmin_roles.css", "#easyadmin-roles"),
+                                      ("easyadmin_users.css", "#easyadmin-users")])
+def test_the_light_hover_tint_shows_on_a_plain_cell(css, root):
+    """Item 201: on the white grid the row and column under the pointer must be visible, so the
+    light --ea-hover is clearly darker than the page and than the header (the lit column header
+    differs from an unlit one only by this), yet stays a neutral grey: the blue of --ea-effective
+    (a shaded cell) and the amber of an added column must not be mistaken for it."""
+    light = _palette(css, root)
+    hover = light["--ea-hover"]
+    assert contrast(hover, light["--ea-bg"]) >= 1.15
+    assert contrast(hover, light["--ea-head"]) >= 1.06
+    red, _green, blue = _rgb(hover)
+    eff_red, _g, eff_blue = _rgb(light["--ea-effective"])
+    assert blue - red < (eff_blue - eff_red) / 2, "the hover tint must stay grey, not blue like a shaded cell"
+    # Hovering a shaded or amber cell still shows: its own hover shade is darker than its resting one.
+    assert contrast(light["--ea-effective-hover"], light["--ea-bg"]) > contrast(light["--ea-effective"], light["--ea-bg"])
