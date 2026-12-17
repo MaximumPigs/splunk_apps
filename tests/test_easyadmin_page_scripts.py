@@ -1855,6 +1855,95 @@ def test_a_change_hidden_by_a_filter_is_tagged(node, tmp_path):
     assert len(probe(page, ".ea-review-hidden")) == 1
 
 
+class LongerNameGateway(RolesGateway):
+    def list_roles(self):
+        return RolesGateway.list_roles(self) + [
+            {"name": "power_user", "content": {"srchIndexesAllowed": ["main"], "capabilities": ["search"]}}]
+
+
+def roles_with_a_longer_name():
+    """The roles model plus power_user, so a substring and an exact match give different answers."""
+    return _ok(core.handle_request("GET", None, LongerNameGateway()))
+
+
+def drawn_roles(page):
+    return [p["text"] for p in page["probes"]["th.ea-role .ea-role-name"]]
+
+
+@pytest.mark.parametrize("tab", [0, 3])
+def test_a_quoted_role_filter_shows_only_the_role_with_that_name(node, tmp_path, tab):
+    # Item 206: the text in double quotes was a substring with quotes in it, so it matched no role.
+    steps = [{"click": 'button[role="tab"]', "nth": tab}, {"fill": ".ea-role-filter", "value": '"POWER"'}]
+    page = run_page(node, tmp_path, "role_management", model=roles_with_a_longer_name(), steps=steps,
+                    probe=["th.ea-role .ea-role-name", ".ea-empty"])
+    assert page["errors"] == [], failures(page)
+    assert drawn_roles(page) == ["power"], drawn_roles(page)
+    assert page["probes"][".ea-empty"] == []
+
+
+def test_a_quoted_role_filter_for_no_role_says_no_role_is_called_that(node, tmp_path):
+    for tab in (0, 3):
+        steps = [{"click": 'button[role="tab"]', "nth": tab}, {"fill": ".ea-role-filter", "value": '"nosuch"'}]
+        page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-empty"])
+        assert page["errors"] == [], failures(page)
+        assert page["probes"][".ea-empty"][0]["text"] == 'No role is called "nosuch".'
+    steps = [{"fill": ".ea-role-filter", "value": '"nosuch"'}, {"fill": ".ea-filter", "value": "zzz"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-empty"])
+    assert page["probes"][".ea-empty"][0]["text"] == 'No role is called "nosuch" and no columns match "zzz".'
+
+
+def test_an_unquoted_role_filter_is_still_a_substring(node, tmp_path):
+    steps = [{"fill": ".ea-role-filter", "value": "POWER"}]
+    page = run_page(node, tmp_path, "role_management", model=roles_with_a_longer_name(), steps=steps,
+                    probe=["th.ea-role .ea-role-name"])
+    assert drawn_roles(page) == ["power", "power_user"], drawn_roles(page)
+    steps = [{"fill": ".ea-role-filter", "value": "nosuch"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[".ea-empty"])
+    assert page["probes"][".ea-empty"][0]["text"] == 'No roles match "nosuch".'
+
+
+def test_role_management_review_tags_only_the_other_roles_changes_hidden_by_a_quoted_filter(node, tmp_path):
+    tick = '.ea-cell input[data-role="%s"][data-field="srchIndexesAllowed"][data-item="web"]'
+    steps = [{"check": tick % "power"}, {"check": tick % "power_user"},
+             {"fill": ".ea-role-filter", "value": '"power"'}] + SAVE_ONLY
+    page = run_page(node, tmp_path, "role_management", model=roles_with_a_longer_name(), steps=steps,
+                    probe=[".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    hidden = dict((l["attrs"]["data-owner"], "hidden by filter" in l["text"]) for l in lines(page))
+    assert hidden == {"power": False, "power_user": True}, lines(page)
+
+
+def test_the_csv_follows_a_quoted_role_filter_and_says_so(node, tmp_path):
+    steps = [{"fill": ".ea-role-filter", "value": '"power"'}, {"click": "button.ea-export"}]
+    page = run_page(node, tmp_path, "role_management", model=roles_with_a_longer_name(), steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert [row[0] for row in csv_rows(page["downloads"][0])[1:]] == ["power"]
+    assert 'Only the role "power" was exported.' in page["root_text"]
+    steps[0]["value"] = "power"
+    page = run_page(node, tmp_path, "role_management", model=roles_with_a_longer_name(), steps=steps)
+    assert 'Only the roles matching "power" were exported.' in page["root_text"]
+
+
+def test_a_staged_role_the_quoted_filter_hides_says_so_in_plain_words(node, tmp_path):
+    # The panel stays open while the filter changes, so the filter is set between opening and staging.
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"fill": ".ea-role-filter", "value": '"power"'},
+             {"click": ".ea-new-role-stage"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert 'The role filter "power" hides it. Clear the filter to see it.' in page["root_text"]
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"fill": ".ea-role-filter", "value": "power"},
+             {"click": ".ea-new-role-stage"}]
+    page = run_page(node, tmp_path, "role_management", steps=steps)
+    assert "hides it" not in page["root_text"]   # power_copy contains power
+
+
+def test_a_staged_deletion_the_quoted_filter_hides_says_so(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[
+        open_delete("analyst"), {"fill": ".ea-role-filter", "value": '"lead"'}, STAGE_DELETE])
+    assert page["errors"] == [], failures(page)
+    assert 'The role filter "lead" hides it. Clear the filter to see it.' in page["root_text"]
+
+
 def test_a_filter_typed_just_before_save_is_applied_before_the_review_is_drawn(node, tmp_path):
     """A filter applies after a pause in typing. Save pressed inside that pause applies it first, so the
     grid behind the review and the review's "hidden by filter" tags agree (they disagreed before)."""

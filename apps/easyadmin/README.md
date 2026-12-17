@@ -76,7 +76,7 @@ Open **Easy Admin > Role management**.
 | Control | What it does |
 | --- | --- |
 | **The user count after a role's name** | How many users hold the role **directly**, as `0 users`, `1 user` or `12 users`; a user who has it only through an imported role is not counted. Hover a count to see who: the first 50 names, then `and N more`. A count above 0 is a link that opens **User management** on those users (see "User management"). `0 users` is plain text, because there would be nothing to open. It is on every tab. A role you have staged with **New role** or **Clone** has none until it is saved. The count needs `edit_user` (see "Permissions and security"): without it every row reads `users not shown`, with the reason on hover. If Splunk refuses to list the users, the page still loads, the rows read `users not shown` and one line says why. |
-| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
+| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. Put a name in double quotes (`"power"`) to show only the role with exactly that name, ignoring case, as on User management; with no such role the page says `No role is called "power".` The review's `hidden by filter` tags, the export and the notes after staging a role follow the same rule. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. Like **Filter roles** it applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. When a filter leaves nothing, the page names the text: `No roles match "abc".`, `No columns match "abc".`, or both in one line. |
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
@@ -194,7 +194,8 @@ is exported.
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
-- The export follows the filters: only the roles matching **Filter roles**, on
+- The export follows the filters: only the roles matching **Filter roles** (a
+  name in double quotes is exactly that role, and the page says so), on
   every tab, and on checkbox tabs only the columns matching **Filter columns**.
   It also follows the three hide boxes: what they hide is not in the file, and
   the page says how many roles or columns each left out (for example `7

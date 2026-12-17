@@ -607,6 +607,24 @@ def test_role_filter_is_shared_by_every_tab(roles_page, role):
     assert _empty(page) == 'No roles match "%s".' % NOTHING
 
 
+def test_a_quoted_role_filter_is_an_exact_name_as_on_user_management(roles_page, role, shot):
+    """Item 206: "name" in double quotes shows only that role, ignoring case, on every tab."""
+    page = roles_page
+    _role_filter(page, '"%s"' % role.upper())
+    assert _rows(page) == [role]
+    shot(page, "role-filter-quoted")
+    _open_tab(page, "Resources")
+    assert page.locator(ROOT + " input.ea-role-filter").input_value() == '"%s"' % role.upper()
+    assert _rows(page) == [role]
+    # A name that only starts like a role is no role: the page says so, as User management does.
+    _role_filter(page, '"%s"' % role[:-1])
+    assert _empty(page) == 'No role is called "%s".' % role[:-1]
+    # Without the quotes it is still a substring.
+    _role_filter(page, role[:-1])
+    assert role in _rows(page)
+    assert "double quotes" in page.locator(ROOT + " input.ea-role-filter").get_attribute("title")
+
+
 def test_role_filter_waits_for_a_pause_and_keeps_focus(roles_page, role):
     """Typing filters once, after the pause; focus, caret and pending ticks survive."""
     page = roles_page
