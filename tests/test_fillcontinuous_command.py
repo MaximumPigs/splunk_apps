@@ -62,10 +62,26 @@ def test_module_declares_an_eventing_command(command):
 
 def test_option_defaults_are_applied(command):
     assert command.fillvalue == "0"
-    assert command.maxbuckets == fillcontinuous.DEFAULT_MAX_BUCKETS
-    assert command.maxrows == fillcontinuous.DEFAULT_MAX_ROWS
+    # The ceilings are not declared as option defaults: prepare() fills them in
+    # from the parsed text, so an unset option reads None until then.
+    assert command.maxbuckets is None
+    assert command.maxrows is None
     assert command.marker is None
     assert command.span is None
+    command.fieldnames = ["host"]
+    command.prepare()
+    assert command._max_buckets == fillcontinuous.DEFAULT_MAX_BUCKETS
+    assert command._max_rows == fillcontinuous.DEFAULT_MAX_ROWS
+
+
+def _prepare_message(command):
+    """prepare() must stop with exactly one ERROR; return its text."""
+    with pytest.raises(SystemExit):
+        command.prepare()
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1
+    assert "Illegal value" not in errors[0]
+    return errors[0]
 
 
 @pytest.mark.parametrize("option,ceiling", [
@@ -76,15 +92,97 @@ def test_resource_ceilings_cannot_be_raised(command, option, ceiling):
     # A limit the search can switch off is not a limit. On a shared search head
     # one user raising these would exhaust memory for everyone.
     limit = getattr(fillcontinuous, ceiling)
+    command.fieldnames = ["host"]
 
-    with pytest.raises(ValueError):
-        setattr(command, option, limit + 1)
-    with pytest.raises(ValueError):
-        setattr(command, option, 10 ** 9)
+    for refused in (limit + 1, 10 ** 9):
+        command.messages[:] = []
+        setattr(command, option, str(refused))
+        message = _prepare_message(command)
+        assert option + "=" in message
+        assert "from 1 to %d" % limit in message
 
-    setattr(command, option, limit)          # at the ceiling is fine
-    setattr(command, option, 10)             # lowering is fine
-    assert getattr(command, option) == 10
+    command.messages[:] = []
+    setattr(command, option, str(limit))     # at the ceiling is fine
+    command.prepare()
+    assert getattr(command, "_max_" + option[3:]) == limit
+    setattr(command, option, "10")           # lowering is fine
+    command.prepare()
+    assert getattr(command, "_max_" + option[3:]) == 10
+
+
+@pytest.mark.parametrize("option,value,expected", [
+    ("maxbuckets", "200000", "from 1 to 100000"),
+    ("maxbuckets", "abc", "from 1 to 100000"),
+    ("maxrows", "0", "from 1 to 1000000"),
+    ("marker", "a b", "letters, digits"),
+    ("by", "a b", "letters, digits"),
+    ("start", "-24h@h", "epoch seconds"),
+    ("end", "now", "epoch seconds"),
+])
+def test_a_refused_option_reaches_prepare_and_says_what_it_accepts(
+        command, option, value, expected):
+    # The SDK's own setter used to raise ValueError here, and splunklib turned
+    # that into a bare "Illegal value" before prepare() ever ran.
+    command.fieldnames = ["host"]
+    command.options[option].value = value
+    message = _prepare_message(command)
+    assert option + "=" in message
+    assert expected in message
+
+
+def test_an_inverted_range_is_refused(command):
+    command.fieldnames = ["host"]
+    command.start = "1767227000"
+    command.end = "1767200000"
+    assert "later than" in _prepare_message(command)
+
+
+def test_an_empty_range_is_refused(command):
+    command.fieldnames = ["host"]
+    command.start = command.end = "1767225600"
+    assert "later than" in _prepare_message(command)
+
+
+@pytest.mark.parametrize("option,value", [("marker", "{x}"), ("by", "host, {y}")])
+def test_a_brace_in_an_option_does_not_crash_the_message(command, option, value):
+    command.fieldnames = ["host"]
+    command.options[option].value = value
+    assert "{" in _prepare_message(command)
+
+
+def test_the_first_wrong_option_is_the_one_reported(command):
+    command.fieldnames = ["host"]
+    command.marker = "a b"
+    command.maxbuckets = "abc"
+    command.start = "x"
+    assert "marker=" in _prepare_message(command)
+
+
+def test_a_lowered_maxbuckets_reaches_fill(command):
+    command.fieldnames = ["host"]
+    command.span = "60"
+    command.maxbuckets = "10"
+    command.prepare()
+    command._finished = True
+    list(command.transform(iter([
+        {"_time": "0", "host": "a"}, {"_time": "6000", "host": "a"},
+    ])))
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1 and "maxbuckets" in errors[0]
+
+
+def test_options_the_sdk_took_are_still_taken(command):
+    command.fieldnames = ["host"]
+    command.maxbuckets = " 10 "
+    command.maxrows = "+5"
+    command.start = "1767225600.5"
+    command.end = "1767312000"
+    command.marker = "-x"
+    command.by = "sourcetype, source"
+    command.prepare()
+    assert command._max_buckets == 10 and command._max_rows == 5
+    assert command._start == 1767225600.5 and command._end == 1767312000.0
+    assert command._group_fields == ["sourcetype", "source", "host"]
 
 
 def test_by_keyword_and_commas_are_stripped_from_the_field_list(command):
@@ -100,7 +198,7 @@ def test_fields_may_arrive_as_one_comma_joined_token(command):
 
 
 def test_by_option_and_bare_fields_are_merged_without_duplicates(command):
-    command.by = ["host"]
+    command.by = "host"
     command.fieldnames = ["host", "sourcetype"]
     assert command._resolve_group_fields() == ["host", "sourcetype"]
 
@@ -356,7 +454,7 @@ def test_prepare_refuses_a_marker_naming_a_group_by_field(command):
 
 
 def test_prepare_refuses_a_marker_naming_a_by_option_field(command):
-    command.by = ["host"]
+    command.by = "host"
     command.marker = "host"
     assert "marker=host" in _prepare_error(command)
 
@@ -439,7 +537,7 @@ def _run_end_extension(command):
 
 def test_the_searchs_timezone_places_end_rows_on_local_midnight(command, tmp_path):
     _with_info_csv(command, tmp_path, _tz_fixture("london"))
-    assert _run_end_extension(command) == [LONDON_OCT[d] for d in range(23, 29)]
+    assert _run_end_extension(command) == [LONDON_OCT[d] for d in range(23, 28)]
 
 
 @pytest.mark.parametrize("tz", [None, "", "garbage", "### SERIALIZED TIMEZONE FORMAT 9.0;$",

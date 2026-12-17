@@ -38,7 +38,6 @@ from splunklib.searchcommands import (  # noqa: E402  (must follow the sys.path 
     EventingCommand,
     Option,
     dispatch,
-    validators,
 )
 
 from fillcontinuous_core import (  # noqa: E402
@@ -46,9 +45,13 @@ from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_ROWS,
     FillContinuousError,
     check_marker,
-    check_range_bound,
+    check_range_order,
     field_names,
     fill,
+    parse_field_list,
+    parse_field_name,
+    parse_limit,
+    parse_range_bound,
     parse_span,
     parse_splunk_tz,
 )
@@ -100,58 +103,62 @@ class FillContinuousCommand(EventingCommand):
     marker = Option(
         doc="""**Syntax:** **marker=***<field>*
         **Description:** Name of a field to add, set to 1 on synthesised rows
-        and 0 on real ones. Must be a field the results do not already have;
-        _time, _span and the group-by fields are refused.""",
+        and 0 on real ones. Letters, digits, _, . and -, not starting with a
+        digit. Must be a field the results do not already have; _time, _span
+        and the group-by fields are refused.""",
         require=False,
-        validate=validators.Fieldname(),
     )
 
     start = Option(
         doc="""**Syntax:** **start=***<epoch>*
         **Description:** Finite epoch seconds. Extends the grid backwards, for
-        leading buckets that contain no events at all.""",
+        leading buckets that contain no events at all. The bucket that holds
+        start is included, even when start is not on a bucket boundary.
+        Relative times such as -24h@h are not accepted.""",
         require=False,
-        validate=validators.Float(),
     )
 
     end = Option(
         doc="""**Syntax:** **end=***<epoch>*
-        **Description:** Finite epoch seconds. Extends the grid forwards.""",
+        **Description:** Finite epoch seconds. Extends the grid forwards.
+        Exclusive, like the search's latest time: a bucket that starts at end
+        is not added. Must be later than start. Relative times such as -24h@h
+        are not accepted.""",
         require=False,
-        validate=validators.Float(),
     )
 
     # Both ceilings are capped at their default, so a search can lower them but
-    # never raise them. Without a maximum, maxbuckets=1000000000 would switch
-    # the protection off entirely, which on a shared search head lets one search
-    # exhaust memory for everyone.
+    # never raise them: parse_limit, called from prepare(), enforces it. Without
+    # a maximum, maxbuckets=1000000000 would switch the protection off entirely,
+    # which on a shared search head lets one search exhaust memory for everyone.
+    #
+    # These options (and marker, start, end, by) are taken as plain text and
+    # checked in prepare() rather than by an SDK validator: a validator that
+    # refuses a value makes splunklib answer only "Illegal value: name=value",
+    # and writes that with str.format, so a brace in the value crashed it.
     maxbuckets = Option(
         doc="""**Syntax:** **maxbuckets=***<int>*
         **Description:** Ceiling on the number of time buckets, guarding against
-        a mistaken span producing an unbounded grid. Defaults to, and cannot
-        exceed, 100000.""",
+        a mistaken span producing an unbounded grid. A whole number from 1 to
+        100000. Defaults to, and cannot exceed, 100000.""",
         require=False,
-        default=DEFAULT_MAX_BUCKETS,
-        validate=validators.Integer(minimum=1, maximum=DEFAULT_MAX_BUCKETS),
     )
 
     maxrows = Option(
         doc="""**Syntax:** **maxrows=***<int>*
         **Description:** Ceiling on the rows produced, which is buckets
         multiplied by series. Guards against a high-cardinality group-by
-        amplifying a small result set. Defaults to, and cannot exceed,
-        1000000.""",
+        amplifying a small result set. A whole number from 1 to 1000000.
+        Defaults to, and cannot exceed, 1000000.""",
         require=False,
-        default=DEFAULT_MAX_ROWS,
-        validate=validators.Integer(minimum=1, maximum=DEFAULT_MAX_ROWS),
     )
 
     by = Option(
         doc="""**Syntax:** **by=***<field-list>*
-        **Description:** Comma-separated group-by fields. The bare form,
-        `fillcontinuous span=1h by host, sourcetype`, is equivalent.""",
+        **Description:** Comma-separated group-by fields, of letters, digits,
+        _, . and -. The bare form, `fillcontinuous span=1h by host,
+        sourcetype`, is equivalent and takes any field name, quoted.""",
         require=False,
-        validate=validators.List(validators.Fieldname()),
     )
 
     def __init__(self):
@@ -162,6 +169,12 @@ class FillContinuousCommand(EventingCommand):
         self._buffered = []
         self._span_seconds = None
         self._group_fields = []
+        # The parsed options: the Option attributes hold only what was typed.
+        self._marker = None
+        self._start = None
+        self._end = None
+        self._max_buckets = DEFAULT_MAX_BUCKETS
+        self._max_rows = DEFAULT_MAX_ROWS
 
     def _fail(self, message):
         """Report a fatal, user-facing error and stop.
@@ -176,8 +189,15 @@ class FillContinuousCommand(EventingCommand):
         sys.exit(1)
 
     def prepare(self):
-        """Validate options during getinfo, before any data flows."""
-        self._group_fields = self._resolve_group_fields()
+        """Validate options during getinfo, before any data flows.
+
+        Only the first wrong option is reported, in a fixed order: splunkd
+        shows one error message of the search anyway.
+        """
+        try:
+            self._group_fields = self._resolve_group_fields()
+        except FillContinuousError as error:
+            self._fail(str(error))
 
         if not self._group_fields:
             self._fail(
@@ -186,23 +206,20 @@ class FillContinuousCommand(EventingCommand):
             )
 
         try:
-            check_marker(self.marker, self._group_fields)
+            self._marker = check_marker(
+                parse_field_name("marker", self.marker), self._group_fields
+            )
+            if self.span is not None:
+                self._span_seconds = parse_span(self.span)
+            self._start = parse_range_bound("start", self.start)
+            self._end = parse_range_bound("end", self.end)
+            check_range_order(self._start, self._end)
+            self._max_buckets = parse_limit(
+                "maxbuckets", self.maxbuckets, DEFAULT_MAX_BUCKETS
+            )
+            self._max_rows = parse_limit("maxrows", self.maxrows, DEFAULT_MAX_ROWS)
         except FillContinuousError as error:
             self._fail(str(error))
-
-        if self.span is not None:
-            try:
-                self._span_seconds = parse_span(self.span)
-            except FillContinuousError as error:
-                self._fail(str(error))
-
-        # validators.Float is plain float(): it lets inf and nan through and
-        # turns 1e400 into inf, so refuse them here with a readable message.
-        for name in ("start", "end"):
-            try:
-                check_range_bound(name, getattr(self, name))
-            except FillContinuousError as error:
-                self._fail(str(error))
 
     def transform(self, records):
         self._buffered.extend(records)
@@ -220,11 +237,11 @@ class FillContinuousCommand(EventingCommand):
                 self._group_fields,
                 span=self._span_seconds,
                 fillvalue=self.fillvalue,
-                range_start=self.start,
-                range_end=self.end,
-                marker_field=self.marker,
-                max_buckets=self.maxbuckets,
-                max_rows=self.maxrows,
+                range_start=self._start,
+                range_end=self._end,
+                marker_field=self._marker,
+                max_buckets=self._max_buckets,
+                max_rows=self._max_rows,
                 utc_offset=self._search_timezone(),
             )
         except FillContinuousError as error:
@@ -296,9 +313,8 @@ class FillContinuousCommand(EventingCommand):
                 if part and part not in names:
                     names.append(part)
 
-        if self.by:
-            for token in self.by:
-                add(token)
+        for name in parse_field_list(self.by):
+            add(name)
 
         tokens = list(self.fieldnames or [])
         # SPL reads better with the `by` keyword, but the SDK hands it over as

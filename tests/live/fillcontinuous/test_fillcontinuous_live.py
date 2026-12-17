@@ -273,17 +273,18 @@ def _epochs(rows):
 
 
 def test_end_extension_across_the_clocks_going_back_stays_on_local_midnight(splunk, sandbox):
-    """Real rows 23 and 24 Oct, end= 28 Oct: 25 to 28 Oct all sit on 00:00.
+    """Real rows 23 and 24 Oct, end= 28 Oct: 25 to 27 Oct all sit on 00:00.
 
-    Before the change the rows for 26 to 28 Oct came out at 23:00 the day before.
+    Before item 250 the rows for 26 to 28 Oct came out at 23:00 the day before. end= is
+    exclusive (item 268), so 28 Oct 00:00 itself is not a bucket of the window.
     """
     rows = _london(splunk, sandbox).oneshot(
         _binned_days([LONDON_MIDNIGHT[("oct", 23)], LONDON_MIDNIGHT[("oct", 24)]],
                      "end=%d" % LONDON_MIDNIGHT[("oct", 28)]),
         earliest="0", latest="+10y")
-    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(23, 29)], rows
+    assert _epochs(rows) == [LONDON_MIDNIGHT[("oct", d)] for d in range(23, 28)], rows
     assert {row["local"] for row in rows} == {"00:00"}
-    assert [row["count"] for row in rows] == ["1", "1", "0", "0", "0", "0"]
+    assert [row["count"] for row in rows] == ["1", "1", "0", "0", "0"]
 
 
 def test_start_extension_across_the_clocks_going_forward_stays_on_local_midnight(splunk, sandbox):
@@ -336,7 +337,8 @@ def test_a_utc_user_still_gets_exact_86400_second_steps(splunk):
     rows = splunk.oneshot(
         _binned_days([T0, T0 + 86400], "end=%d" % (T0 + 4 * 86400)),
         earliest="0", latest="+10y")
-    assert _epochs(rows) == [T0 + i * 86400 for i in range(5)], rows
+    # end= is exclusive: T0 + 4 days is the end, not a bucket.
+    assert _epochs(rows) == [T0 + i * 86400 for i in range(4)], rows
     assert {row["local"] for row in rows} == {"00:00"}
 
 
@@ -356,7 +358,7 @@ def test_rows_binned_in_utc_days_keep_fixed_steps_for_a_london_user(splunk, sand
         % (utc_midnights[0], utc_midnights[7], utc_midnights[10])
     )
     rows = _london(splunk, sandbox).oneshot(spl, earliest="0", latest="+10y")
-    assert _epochs(rows) == utc_midnights, rows
+    assert _epochs(rows) == utc_midnights[:10], rows
 
 
 def test_a_sub_day_span_is_unchanged_for_a_london_user(splunk, sandbox):
@@ -544,3 +546,158 @@ def test_an_unreachable_finite_start_is_the_bucket_limit_error(splunk):
     )
     assert "time buckets" in text, text
     assert "OverflowError" not in text, text
+
+
+# ---------------------------------------------------------------------------
+# start= and end= give timechart's buckets for the same window (item 268)
+# ---------------------------------------------------------------------------
+
+ONE_ROW = "| makeresults | eval _time=%d, host=\"web01\", count=1 " % (T0 + 7200)
+WINDOWS = [
+    pytest.param(T0, T0 + 86400, id="aligned"),
+    pytest.param(T0 + 1400, T0 + 86400, id="unaligned-start"),
+    pytest.param(T0 + 1400, T0 + 84400, id="unaligned-both"),
+]
+
+
+@pytest.mark.parametrize("start,end", WINDOWS)
+def test_start_and_end_give_the_same_buckets_as_timechart(splunk, start, end):
+    timechart = splunk.oneshot(
+        ONE_ROW + "| timechart span=1h count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = splunk.oneshot(
+        ONE_ROW + "| stats count by _time host "
+        "| fillcontinuous span=1h start=%d end=%d by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [T0 + 3600 * i for i in range(24)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_start_and_end_give_the_same_local_days_as_timechart(splunk, sandbox):
+    """Start 00:00:01 on 28 Mar keeps that day; end 31 Mar 00:00 is not a bucket."""
+    start, end = LONDON_MIDNIGHT[("mar", 28)] + 1, LONDON_MIDNIGHT[("mar", 31)]
+    london = _london(splunk, sandbox)
+    row = "| makeresults | eval _time=%d, host=\"web01\", count=1 " % (
+        LONDON_MIDNIGHT[("mar", 30)] + 12 * 3600)
+    timechart = london.oneshot(
+        row + "| timechart span=1d count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = london.oneshot(
+        row + "| bin _time span=1d | stats count by _time host "
+        "| fillcontinuous span=1d start=%d end=%d by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [LONDON_MIDNIGHT[("mar", d)] for d in (28, 29, 30)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_start_and_end_give_timechart_buckets_at_a_millisecond_span(splunk):
+    """1ms buckets at today's epochs: no bucket at end=, none a span before start=.
+
+    Observed: timechart span=1ms over .119 to .127 gives the 8 buckets .119 to .126.
+    Before the review's fix, float noise made fillcontinuous add the one at .127.
+    """
+    start, end = "1767225600.119", "1767225600.127"
+    row = "| makeresults | eval _time=1767225600.123, host=\"web01\", count=1 "
+    timechart = splunk.oneshot(
+        row + "| timechart span=1ms count | eval epoch=_time | table epoch",
+        earliest=start, latest=end)
+    filled = splunk.oneshot(
+        row + "| stats count by _time host "
+        "| fillcontinuous span=1ms start=%s end=%s by host "
+        "| eval epoch=_time | table epoch" % (start, end),
+        earliest="0", latest="+10y")
+    expected = [round(1767225600.119 + 0.001 * i, 3) for i in range(8)]
+    assert [round(float(r["epoch"]), 3) for r in timechart] == expected, timechart
+    assert [round(float(r["epoch"]), 3) for r in filled] == expected, filled
+
+
+# ---------------------------------------------------------------------------
+# A refused option says what it accepts (item 269)
+# ---------------------------------------------------------------------------
+
+# The recipe the start= message gives for a relative time. The unit suite pins
+# the same text in the message; the test below runs it, so the advice works.
+RELATIVE_START = '[| makeresults | eval start=relative_time(now(), "-3h@h") | return start]'
+
+
+def _refused(splunk, options, *, by="host"):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h %s by %s" % (options, by))
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+    return text
+
+
+@pytest.mark.parametrize("options,option,expected", [
+    ("maxbuckets=200000", "maxbuckets=", ["from 1 to 100000", "lower", "not raise"]),
+    ("maxbuckets=abc", "maxbuckets=", ["from 1 to 100000"]),
+    ("maxbuckets=0", "maxbuckets=", ["from 1 to 100000"]),
+    ('maxbuckets=""', "maxbuckets=", ["is empty", "leave maxbuckets= out"]),
+    ("maxbuckets=" + "9" * 5000, "maxbuckets=", ["from 1 to 100000", "..."]),
+    ("maxrows=0", "maxrows=", ["from 1 to 1000000"]),
+    ("maxrows=1000001", "maxrows=", ["from 1 to 1000000", "not raise"]),
+    ('marker="a b"', "marker=", ["letters, digits", "marker=was_filled"]),
+    ('marker="{x}"', "marker=", ["{x}", "letters, digits"]),
+    ('marker=""', "marker=", ["is empty"]),
+    ("start=-24h@h", "start=", ["epoch seconds", "start=1767225600", "-24h@h", "relative_time"]),
+    ("end=now", "end=", ["epoch seconds", "end=1767225600"]),
+    ('start=""', "start=", ["is empty", "epoch seconds"]),
+    ("start=1767227000 end=1767200000", "end=", ["later than", "swap"]),
+    ("start=1767225600 end=1767225600", "end=", ["later than", "no time"]),
+])
+def test_a_refused_option_says_what_it_accepts(splunk, options, option, expected):
+    text = _refused(splunk, options)
+    assert option in text, text
+    for part in expected:
+        assert part in text, text
+    assert len(text) < 1500, "a huge value must not be echoed in full"
+
+
+@pytest.mark.parametrize("by", ['"a b"', '"host, {y}"'])
+def test_a_by_field_name_that_cannot_be_used_says_how_to_list_it(splunk, by):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by=%s" % by)
+    assert "by=" in text and "letters, digits" in text, text
+    assert 'by "Cost Center"' in text, text
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_an_inverted_range_is_refused_and_returns_no_rows(splunk):
+    text = _error_text(
+        splunk, SPARSE + " | fillcontinuous span=1h start=%d end=%d by host" % (T0 + 9000, T0))
+    assert "later than" in text, text
+
+
+def test_the_relative_time_advice_in_the_message_works(search, splunk):
+    # The message must carry the recipe this test runs, word for word.
+    text = _refused(splunk, "start=-24h@h")
+    assert "[| makeresults | eval start=relative_time(now(), \"-24h@h\") | return start]" in text, text
+
+    rows = search(
+        "| makeresults | eval _time=relative_time(now(), \"-1h@h\"), host=\"a\", count=1 "
+        "| fillcontinuous span=1h %s by host | eval epoch=_time | table epoch host count"
+        % RELATIVE_START)
+    # -3h@h up to the row's hour is 3 buckets, 2 if the clock crossed an hour
+    # between the two now() calls.
+    assert len(rows) >= 2, rows
+    assert any(row["count"] == "0" for row in rows), rows
+
+
+def test_forms_the_sdk_validators_took_are_still_taken(search):
+    rows = search(
+        SPARSE + ' | fillcontinuous span=1h maxbuckets=" 10 " maxrows=+100 marker=-x '
+                 "by host | eval epoch=_time | table epoch host count")
+    assert len(rows) == 6, rows
+
+
+def test_a_span_too_large_to_represent_is_refused(splunk):
+    # float() turned 400 digits into inf, which put every row in one bucket and
+    # dropped start= and end= without a word (found in review of item 269).
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=%ss start=%d end=%d by host"
+                       % ("9" * 400, T0, T0 + 9000))
+    assert "too large" in text and "1h" in text, text
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text

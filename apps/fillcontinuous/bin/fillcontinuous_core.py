@@ -50,11 +50,17 @@ __all__ = [
     "build_grid",
     "check_marker",
     "check_range_bound",
+    "check_range_order",
     "field_names",
     "fill",
     "infer_span",
+    "parse_field_list",
+    "parse_field_name",
+    "parse_limit",
+    "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "shown",
 ]
 
 # A grid this large is nearly always a mistaken span rather than an intended
@@ -67,9 +73,23 @@ DEFAULT_MAX_BUCKETS = 100000
 # on the search head at once, so cap the product as well.
 #
 # Both limits are exposed as options that can be *lowered* but not raised - see
-# the validators in fillcontinuous.py. A ceiling the caller can switch off is
-# not a ceiling.
+# parse_limit, which the command calls from prepare(). A ceiling the caller can
+# switch off is not a ceiling.
 DEFAULT_MAX_ROWS = 1000000
+
+# What the SDK's Fieldname validator accepted, except that it ends with "$",
+# which lets a trailing newline through; \Z does not.
+_FIELD_NAME = re.compile(r"[_.a-zA-Z-][_.a-zA-Z0-9-]*\Z")
+
+# More characters than any accepted whole number needs (the largest ceiling is
+# seven digits). Checked before int(): Python 3.11+ refuses more than 4300
+# digits with a ValueError, 3.9 would spend time converting them.
+_MAX_LIMIT_CHARS = 20
+
+# How much of a refused value a message repeats.
+_SHOWN_CHARS = 40
+
+_FIELD_CHARS = "letters, digits, _, . and -, not starting with a digit"
 
 _SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 
@@ -138,7 +158,149 @@ def field_names(records):
 
 
 class FillContinuousError(ValueError):
-    """A user-facing configuration or input error, safe to show in SPL."""
+    """A user-facing configuration or input error, safe to show in SPL.
+
+    Keep the text under 256 characters: splunkd cuts a search command's error
+    there (observed on the dev Splunk, a message ended mid-word at 256), so
+    whatever follows, usually the advice, never reaches the person. The unit
+    suite holds every refusal to that, with the longest value it echoes.
+    """
+
+
+def shown(text):
+    """``text`` as it may appear in a message: control characters replaced, cut.
+
+    The value is whatever the person (or a dashboard token) typed, so it can be
+    thousands of characters long or hold newlines. A message repeats enough of
+    it to recognise (``-24h@h``) and no more.
+    """
+    text = "".join(c if c.isprintable() else "?" for c in str(text))
+    if len(text) > _SHOWN_CHARS:
+        text = text[:_SHOWN_CHARS] + "..."
+    return text
+
+
+def _empty(name, give):
+    return FillContinuousError(
+        "fillcontinuous %s= is empty. %s, or leave %s= out." % (name, give, name)
+    )
+
+
+def parse_limit(name, text, ceiling):
+    """Return the ``maxbuckets=`` or ``maxrows=`` value as a whole number.
+
+    ``None`` means not given: the ceiling. The value can lower the limit but
+    never raise it, so ``1..ceiling`` is the whole range: a ceiling the search
+    can switch off protects nothing on a shared search head. Forms the SDK's
+    Integer validator took are still taken (``+10``, ``1_0``, spaces), so a
+    dashboard that works today keeps working.
+    """
+    if text is None:
+        return ceiling
+    refusal = FillContinuousError(
+        "fillcontinuous %s=%s is not accepted. %s= must be a whole number from "
+        "1 to %d, for example %s=5000; it can lower the limit, not raise it."
+        % (name, shown(text), name, ceiling, name)
+    )
+    if isinstance(text, str):
+        text = text.strip()
+        if not text:
+            raise _empty(
+                name, "Give a whole number from 1 to %d" % ceiling
+            )
+        if len(text) > _MAX_LIMIT_CHARS:
+            raise refusal
+        try:
+            value = int(text)
+        except ValueError:
+            raise refusal
+    elif isinstance(text, int) and not isinstance(text, bool):
+        value = text
+    else:
+        raise refusal
+    if not 1 <= value <= ceiling:
+        raise refusal
+    return value
+
+
+def parse_range_bound(name, text):
+    """Return ``start=`` or ``end=`` as a finite float, or None when not given.
+
+    Epoch seconds only: the command has no search time context to resolve
+    ``-24h@h`` against, and the message says how to convert one. Anything
+    ``float()`` took is still taken, so no search that works today stops.
+    """
+    if text is None:
+        return None
+    if isinstance(text, str):
+        text = text.strip()
+        if not text:
+            raise _empty(
+                name, "Give epoch seconds, for example %s=1767225600" % name
+            )
+        try:
+            value = float(text)
+        except ValueError:
+            raise FillContinuousError(
+                "fillcontinuous %s=%s is not epoch seconds, for example "
+                "%s=1767225600. For a relative time, put a subsearch among the "
+                "options: [| makeresults | eval "
+                '%s=relative_time(now(), "-24h@h") | return %s]'
+                % (name, shown(text), name, name, name)
+            )
+    else:
+        value = text
+    return check_range_bound(name, value)
+
+
+def check_range_order(range_start, range_end):
+    """Refuse an ``end`` that is not later than ``start``.
+
+    ``end`` is exclusive, so an equal pair covers no time, and an inverted pair
+    used to be accepted and add rows nobody asked for.
+    """
+    if range_start is None or range_end is None or range_end > range_start:
+        return
+    raise FillContinuousError(
+        "fillcontinuous end=%s is not later than start=%s, so the range covers "
+        "no time (end= is exclusive); swap them if they were given the wrong "
+        "way round."
+        % (shown(_format_number(range_end)), shown(_format_number(range_start)))
+    )
+
+
+def parse_field_name(name, text):
+    """Return ``text`` if it can name a field the command writes, else raise."""
+    if text is None:
+        return None
+    if not text.strip():
+        raise _empty(name, "Give a field name, for example %s=was_filled" % name)
+    if not _FIELD_NAME.match(text):
+        raise FillContinuousError(
+            "fillcontinuous %s=%s is not a field name it can create. Use %s, "
+            "for example %s=was_filled." % (name, shown(text), _FIELD_CHARS, name)
+        )
+    return text
+
+
+def parse_field_list(text):
+    """Return the ``by=`` option as a list of field names (empty when not given)."""
+    if text is None:
+        return []
+    names = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not _FIELD_NAME.match(part):
+            raise FillContinuousError(
+                "fillcontinuous by= cannot use the field name %s. by= takes "
+                "letters, digits, _, . and -; list any other name after the "
+                'options instead: fillcontinuous span=1h by "Cost Center"'
+                % shown(part)
+            )
+        names.append(part)
+    return names
 
 
 def check_range_bound(name, value):
@@ -176,19 +338,19 @@ def check_marker(marker_field, group_fields):
         raise FillContinuousError(
             "fillcontinuous marker=%s names a field the command sets itself. "
             "The marker is a new field, 1 on added rows and 0 on real ones. %s"
-            % (marker_field, suggestion)
+            % (shown(marker_field), suggestion)
         )
     if marker_field.startswith("__mv_"):
         raise FillContinuousError(
             "fillcontinuous marker=%s uses the __mv_ prefix, which Splunk "
             "reserves for the values of multivalue fields. %s"
-            % (marker_field, suggestion)
+            % (shown(marker_field), suggestion)
         )
     if marker_field in group_fields:
         raise FillContinuousError(
             "fillcontinuous marker=%s names a group-by field, so it would "
-            "replace every %s value with 0 or 1 and merge the series. %s"
-            % (marker_field, marker_field, suggestion)
+            "replace its values with 0 or 1 and merge the series. %s"
+            % (shown(marker_field), suggestion)
         )
     return marker_field
 
@@ -205,7 +367,7 @@ def parse_span(text):
     if match is None:
         raise FillContinuousError(
             "Could not read span '%s'. Use a number followed by a unit, "
-            "for example 30s, 5m, 1h or 1d." % (text,)
+            "for example 30s, 5m, 1h or 1d." % (shown(text),)
         )
 
     magnitude, unit = match.group(1), match.group(2).lower()
@@ -215,18 +377,25 @@ def parse_span(text):
             "Span '%s' uses a calendar unit. fillcontinuous supports fixed-width "
             "spans only (ms, cs, ds, s, m, h, d, w), because months, quarters and "
             "years have no constant length and stepping them as seconds would "
-            "misalign the generated buckets against Splunk's calendar binning." % (text,)
+            "misalign the generated buckets against Splunk's calendar binning." % (shown(text),)
         )
 
     if unit not in _UNIT_SECONDS:
         raise FillContinuousError(
             "Unknown span unit '%s' in '%s'. Supported units are ms, cs, ds, s, "
-            "m (minutes), h, d and w." % (unit, text)
+            "m (minutes), h, d and w." % (shown(unit), shown(text))
         )
 
     seconds = float(magnitude) * _UNIT_SECONDS[unit]
     if seconds <= 0:
-        raise FillContinuousError("Span '%s' must be greater than zero." % (text,))
+        raise FillContinuousError("Span '%s' must be greater than zero." % (shown(text),))
+    # float() turns a run of hundreds of digits into inf without complaint; an
+    # infinite span puts every row in one bucket and drops start= and end=.
+    if not math.isfinite(seconds):
+        raise FillContinuousError(
+            "Span '%s' is too large. Use a number followed by a unit, for "
+            "example 30s, 5m, 1h or 1d." % (shown(text),)
+        )
     return seconds
 
 
@@ -524,8 +693,11 @@ def build_grid(times, span, range_start=None, range_end=None,
     """Return the ordered bucket timestamps covering ``times``.
 
     Every observed timestamp is preserved exactly. Synthetic buckets are added
-    into interior gaps, and beyond the observed range only as far as
-    ``range_start`` and ``range_end`` ask for.
+    into interior gaps, and beyond the observed range for every bucket that
+    overlaps ``[range_start, range_end)``: ``range_end`` is exclusive, like a
+    search's latest time, and the bucket that holds an unaligned ``range_start``
+    is included. A bucket is labelled by its start, so with the search's earliest
+    and latest times these are the buckets ``timechart`` shows for the window.
 
     ``utc_offset`` is a function from an epoch to the search user's UTC offset
     in seconds (None when it cannot say). With it, buckets of a whole number of
@@ -546,9 +718,18 @@ def build_grid(times, span, range_start=None, range_end=None,
     if max_buckets is None:
         max_buckets = DEFAULT_MAX_BUCKETS
 
+    first, last = ordered[0], ordered[-1]
+
     # Floating point spans (sub-second, or a fractional inferred span) make
     # exact comparison unsafe; everything within this slack counts as equal.
-    tolerance = span * 1e-6
+    # A millionth of the span is not enough below a second: an epoch near
+    # 1.8e9 is only held to about 2.4e-7 s, so 1767225600.124 - 0.001 lands
+    # 2e-7 short of 1767225600.123 and a bucket a hair before start=, end= or a
+    # real row was added. A few units in the last place of the largest time
+    # cover that noise; capped well under a span, so two buckets never merge.
+    magnitude = max(abs(moment) for moment in (first, last, range_start, range_end)
+                    if moment is not None)
+    tolerance = max(span * 1e-6, min(2 * math.ulp(magnitude), span / 4))
     grid = []
 
     # The command's validator caps maxbuckets at its default, so at the default
@@ -565,14 +746,12 @@ def build_grid(times, span, range_start=None, range_end=None,
     def too_many():
         return FillContinuousError(
             "Filling this range at span=%s would need more than %d time "
-            "buckets. %s" % (_format_number(span), max_buckets, advice)
+            "buckets. %s" % (_format_span(span), max_buckets, advice)
         )
 
     def guard():
         if len(grid) > max_buckets:
             raise too_many()
-
-    first, last = ordered[0], ordered[-1]
 
     offset = None
     if utc_offset is not None and _whole_days(span) is not None:
@@ -603,8 +782,11 @@ def build_grid(times, span, range_start=None, range_end=None,
             guard()
 
     def leading_fixed():
-        # How many whole spans fit between range_start and the first real
-        # bucket. The range stays lazy, so a wildly distant range_start trips the
+        # How many spans back the bucket that holds range_start begins: a
+        # range_start inside a bucket keeps that bucket (bin labels a bucket by
+        # its start, and timechart over the window shows it), so the quotient
+        # is rounded up, less a slack so a start on a boundary adds no extra
+        # one. The range stays lazy, so a wildly distant range_start trips the
         # bucket guard rather than allocating.
         quotient = (first - range_start) / span
         # A finite start can still be unreachable: with a tiny span the
@@ -612,26 +794,41 @@ def build_grid(times, span, range_start=None, range_end=None,
         # past max_buckets would trip the guard on the way anyway, so say so now.
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
-        for step in range(int(quotient + _QUOTIENT_EPSILON), 0, -1):
+        for step in range(int(math.ceil(quotient - tolerance / span)), 0, -1):
             yield first - step * span
 
     def leading_wall_clock():
-        # Whole local days back from the first real row. One more than the
-        # count is tried, since the wall clocks of a day that is 25 hours long
-        # are a day further apart than its epochs suggest, and a candidate
-        # before range_start is dropped.
+        # Whole local days back from the first real row, each kept when the day
+        # overlaps range_start: the one after it begins after range_start. Two
+        # more than the whole count are tried, since the day that holds an
+        # unaligned range_start begins before it, and the wall clocks of a day
+        # that is 25 hours long are a day further apart than its epochs suggest.
+        # Walked from the earliest, carrying the following boundary, so the
+        # range stays lazy.
         wall_first = _local(offset, first)
         quotient = (wall_first - _local(offset, range_start)) / span
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
-        for step in range(int(quotient + _QUOTIENT_EPSILON) + 1, 0, -1):
-            moment = _epoch_of_local(offset, wall_first - step * span, first)
-            if range_start - tolerance <= moment < first - tolerance:
+        steps = int(quotient + _QUOTIENT_EPSILON) + 2
+        moment = _epoch_of_local(offset, wall_first - steps * span, first)
+        previous = None
+        for step in range(steps, 0, -1):
+            following = (_epoch_of_local(offset, wall_first - (step - 1) * span, first)
+                         if step > 1 else first)
+            # Never a bucket on or after the one after it, or one that does not
+            # come after the one before it, whatever the zone says.
+            if (following > range_start + tolerance
+                    and moment < following - tolerance
+                    and moment < first - tolerance
+                    and (previous is None or moment > previous + tolerance)):
+                previous = moment
                 yield moment
+            moment = following
 
     def trailing_fixed():
         step = 1
-        while last + step * span <= range_end + tolerance:
+        # range_end is exclusive, like a search's latest time.
+        while last + step * span < range_end - tolerance:
             yield last + step * span
             step += 1
 
@@ -641,7 +838,7 @@ def build_grid(times, span, range_start=None, range_end=None,
         step = 1
         while True:
             moment = _epoch_of_local(offset, wall_last + step * span, last)
-            if moment > range_end + tolerance:
+            if moment >= range_end - tolerance:
                 return
             # Never a bucket on or before the one before it, whatever the zone says.
             if moment > previous + tolerance:
@@ -685,6 +882,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         raise FillContinuousError("Span must be greater than zero.")
     check_range_bound("start", range_start)
     check_range_bound("end", range_end)
+    check_range_order(range_start, range_end)
     # Materialised first: an iterator of group fields would otherwise be used
     # up by the marker check, leaving no fields and merging every series.
     group_fields = list(group_fields)
@@ -749,10 +947,10 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     if marker_in_use:
         raise FillContinuousError(
-            "fillcontinuous marker=%s names a field the results already have, "
-            "so marking rows would overwrite its values with 0 and 1. Name a "
-            "field the results do not have, for example marker=was_filled, or "
-            "rename the existing field before this command." % marker_field
+            "fillcontinuous marker=%s names a field the results already have; "
+            "marking would overwrite it with 0 and 1. Name a new field, for "
+            "example marker=was_filled, or rename the existing field before this "
+            "command." % shown(marker_field)
         )
 
     if not originals:
@@ -907,6 +1105,14 @@ def _sortable(key):
 def _format_time(moment):
     """Render an epoch the way Splunk writes ``_time``."""
     return _format_number(moment)
+
+
+def _format_span(span):
+    """Render a span for a message; a tiny one must not read as span=0.0."""
+    text = _format_number(span)
+    if float(text) == 0 and span:
+        text = repr(float(span))
+    return shown(text)
 
 
 def _format_number(value):
