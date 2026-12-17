@@ -1,0 +1,122 @@
+# coding=utf-8
+#
+# Copyright 2026 MaximumPigs - https://github.com/maximumpigs
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
+"""Reads one secret from Splunk's storage/passwords with the input's own session.
+
+The only part of authentication that talks to splunkd, and it does so through
+the vendored Splunk SDK (``splunklib.client``) with the input's session key, in
+the app's namespace. The rule for this app: anything that reads or changes
+splunkd state goes through the SDK with the caller's own session; hand-written
+HTTP is used only where the SDK has no call for the job, with a comment naming
+the missing call. Outbound calls to the collected APIs are not splunkd state
+and stay on the standard library in ``restcollector_http``.
+
+An error text from the SDK is never passed on (it holds splunkd's message and
+can hold the request path): a failure becomes ``SecretStoreError`` with the
+HTTP status only.
+"""
+
+import ssl
+import urllib.parse
+
+from splunklib import binding, client
+
+from restcollector_auth_core import APP, REALM, SecretStoreError, entity_name
+
+# The management port answers on the loopback address with the self-signed
+# certificate every Splunk installs, so the certificate of a loopback address
+# cannot be verified; any other address is verified like every other call.
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+TIMEOUT = 30
+
+
+def make_transport(host):
+    """The SDK's own request function, with the certificate policy above.
+
+    ``http.client`` underneath reads no proxy from the environment and follows
+    no redirect, so the session key goes to splunkd and nowhere else.
+    """
+    if host in LOOPBACK:
+        return binding.handler(timeout=TIMEOUT, verify=False)
+    return binding.handler(timeout=TIMEOUT, verify=True, context=ssl.create_default_context())
+
+
+def _refuse_redirects(transport, statuses):
+    """Turn a 3xx into a failure: the SDK accepts any status under 400 as an
+    answer and would read the body of a redirect as the secret. A status of 400
+    or more is left to the SDK, whose 404-to-KeyError mapping is the one used.
+    Each status is appended to ``statuses`` so the reader can tell that 404
+    from the KeyError the SDK also raises for an answer it cannot read."""
+    def send(url, message, **kwargs):
+        response = transport(url, message, **kwargs)
+        status = response["status"]
+        statuses.append(status)
+        if status < 400 and not 200 <= status < 300:
+            response["body"].close()
+            raise SecretStoreError(status)
+        return response
+    return send
+
+
+def make_reader(server_uri, session_key, transport=None):
+    """``read(name) -> str | None`` using the input's session key.
+
+    Reads exactly one entry by name in the app's namespace, never the whole
+    collection, so a name from a setting cannot address another entry.
+    ``None`` means the entry does not exist.
+    """
+    parts = urllib.parse.urlsplit(server_uri or "")
+    try:
+        port = parts.port
+    except ValueError:
+        raise SecretStoreError(0) from None
+    if parts.scheme != "https" or not parts.hostname or not session_key or port == 0:
+        raise SecretStoreError(0)
+    statuses = []
+    # Building the service sends nothing; the first request is the read.
+    service = client.Service(
+        scheme="https", host=parts.hostname, port=port or 8089, token=session_key,
+        owner="nobody", app=APP,
+        handler=_refuse_redirects(transport or make_transport(parts.hostname), statuses))
+
+    def read(name):
+        # Percent-encoded here and passed as already encoded, so the name stays
+        # one path segment ("/", "?", "#", ".." and a space included); the SDK
+        # would encode a space as "+".
+        key = binding.UrlEncoded(
+            urllib.parse.quote(entity_name(REALM, name), safe=""), skip_encode=True)
+        del statuses[:]
+        try:
+            value = service.storage_passwords[key].clear_password
+        except KeyError:
+            # Only splunkd's 404 means the entry does not exist; the SDK raises
+            # KeyError for some unreadable 200 answers too, and those are failures.
+            if statuses == [404]:
+                return None
+            raise SecretStoreError(0) from None
+        except SecretStoreError:
+            raise
+        except binding.HTTPError as exc:
+            raise SecretStoreError(exc.status) from None
+        except Exception:
+            # The SDK raises a varied set on a malformed answer (ParseError,
+            # TypeError, AttributeError, ValueError) and the connection can
+            # raise OSError or ssl errors; none may carry its text out.
+            raise SecretStoreError(0) from None
+        if not isinstance(value, str):
+            raise SecretStoreError(0)  # an entry without a password is not "missing"
+        return value
+    return read

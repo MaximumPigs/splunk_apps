@@ -103,16 +103,22 @@ Splunk does not provide `splunklib` to apps, so each app bundles its own copy in
 `lib/`. The vendored code is committed, so CI and packaging need no network.
 
 ```bash
-python scripts/vendor_splunklib.py fillcontinuous
+python scripts/vendor_splunklib.py <app>
 ```
+
+The script also writes `lib/splunk_sdk-<version>.dist-info/` (`METADATA` and
+`licenses/LICENSE`, taken from the sdist whose SHA-256 it has verified). The SDK
+needs it to make any request: its request function asks `importlib.metadata` for the
+`splunk-sdk` version, and without it every call raises `PackageNotFoundError`
+inside splunkd. AppInspect reads the SDK's version from it too.
 
 **The `ai/` subpackage is excluded deliberately.** splunk-sdk 3.0.0 declares
 `requires_python >= 3.13`, which would break the moment Splunk falls back to its
 3.9 LTS runtime. But the only 3.13-only syntax in the SDK — `match` statements —
 is confined to `splunklib/ai/`, the LLM integration. Nothing outside it imports
-it, and everything else parses cleanly on 3.9. Omitting it satisfies
-AppInspect's `check_python_sdk_version`, which wants 3.0.0 or later, without
-giving up the 3.9 runtime.
+it, and everything else parses cleanly on 3.9. Omitting it keeps the 3.9
+runtime; AppInspect's `check_python_sdk_version`, which wants 3.0.0 or later, reads
+the version from the dist-info above.
 
 > `lib/` is deliberately **not** in `.gitignore`. The stock GitHub Python
 > template ignores it, which would silently ship apps that cannot import

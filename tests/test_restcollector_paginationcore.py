@@ -1,0 +1,439 @@
+"""Unit tests of restcollector_paginationcore: settings, and what follows each page.
+
+New behaviour, so there is no earlier version of the code to fail against.
+"""
+import json
+import time
+import urllib.parse
+
+import pytest
+
+import restcollector_core as core
+import restcollector_paginationcore as pg
+
+FIRST = "https://api.example.test/v1/records?total=12"
+HOST_SECRET = "api.example.test"
+
+
+def parse(**raw):
+    return pg.parse_pagination(raw)
+
+
+def refused(**raw):
+    with pytest.raises(core.SettingError) as info:
+        parse(**raw)
+    return info.value
+
+
+def pager(first_url=FIRST, pairs=(), **raw):
+    return pg.Pager(parse(**raw), first_url, pairs)
+
+
+def body(**fields):
+    return fields
+
+
+# ------------------------------------------------------------- settings
+
+def test_the_default_is_no_pagination():
+    for raw in ({}, {"pagination_type": ""}, {"pagination_type": "  NONE "}):
+        assert pg.parse_pagination(raw).type == "none"
+
+
+def test_defaults_per_type():
+    p = parse(pagination_type="offset_limit")
+    assert (p.offset_field, p.limit_field, p.starting_offset, p.record_limit, p.page_limit) == (
+        "offset", "limit", 1, 50, 50)
+    assert p.stop_on_empty is True
+    p = parse(pagination_type="page_size", zero_based_index="Yes")
+    assert (p.page_field, p.size_field, p.starting_page, p.zero_based_index) == ("page", "size", 0, True)
+    assert parse(pagination_type="rfc5988").next_relation == "next"
+
+
+def test_an_explicit_start_wins_over_the_zero_based_default():
+    assert parse(pagination_type="offset_limit", zero_based_index="true",
+                 starting_offset="7").starting_offset == 7
+    assert parse(pagination_type="page_size", starting_page="0").starting_page == 0
+
+
+@pytest.mark.parametrize("raw,setting", [
+    ({"pagination_type": "sideways"}, "pagination_type"),
+    ({"pagination_type": "response_body"}, "response_attribute"),
+    ({"pagination_type": "response_header"}, "response_attribute"),
+    ({"pagination_type": "response_body", "response_attribute": "a..b"}, "response_attribute"),
+    ({"pagination_type": "response_body", "response_attribute": "a\nb"}, "response_attribute"),
+    ({"pagination_type": "response_header", "response_attribute": "not a header"}, "response_attribute"),
+    ({"pagination_type": "response_header", "response_attribute": "a.b:c"}, "response_attribute"),
+    ({"pagination_type": "rfc5988", "page_limit": "1001"}, "page_limit"),
+    ({"pagination_type": "rfc5988", "page_limit": "-1"}, "page_limit"),
+    ({"pagination_type": "rfc5988", "page_limit": "5.5"}, "page_limit"),
+    ({"pagination_type": "rfc5988", "page_limit": "many"}, "page_limit"),
+    ({"pagination_type": "rfc5988", "next_relation": "ne xt"}, "next_relation"),
+    ({"pagination_type": "rfc5988", "current_relation": "<x>"}, "current_relation"),
+    ({"pagination_type": "offset_limit", "record_limit": "0"}, "record_limit"),
+    ({"pagination_type": "offset_limit", "record_limit": "100001"}, "record_limit"),
+    ({"pagination_type": "offset_limit", "starting_offset": "-1"}, "starting_offset"),
+    ({"pagination_type": "offset_limit", "starting_offset": str(10 ** 12 + 1)}, "starting_offset"),
+    ({"pagination_type": "page_size", "starting_page": "x"}, "starting_page"),
+    ({"pagination_type": "offset_limit", "offset_field": "x" * 257}, "offset_field"),
+    ({"pagination_type": "offset_limit", "limit_field": "a\x07b"}, "limit_field"),
+    ({"pagination_type": "offset_limit", "offset_field": "n", "limit_field": "n"}, "limit_field"),
+    ({"pagination_type": "page_size", "page_field": "n", "size_field": "n"}, "size_field"),
+    ({"pagination_type": "page_size", "zero_based_index": "maybe"}, "zero_based_index"),
+    ({"pagination_type": "rfc5988", "stop_on_empty_results": "2"}, "stop_on_empty_results"),
+    ({"pagination_type": "page_size", "total_page_field": "a..b"}, "total_page_field"),
+    ({"pagination_type": "offset_limit", "total_record_field": "a\x00"}, "total_record_field"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "last_page_expression": "bare"},
+     "last_page_expression"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "last_page_expression": "secret:x == 1"},
+     "last_page_expression"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "last_page_expression": "a == 1" + " and b == 2" * 400},
+     "last_page_expression"),
+])
+def test_a_bad_setting_is_refused_naming_it_and_never_its_value(raw, setting):
+    error = refused(**raw)
+    assert error.setting == setting
+    for value in raw.values():
+        if len(value) > 3 and value.isprintable() and value != raw["pagination_type"]:
+            assert value.strip() not in str(error)
+
+
+def test_a_condition_that_does_not_parse_gives_a_position():
+    error = refused(pagination_type="response_body", response_attribute="n",
+                    last_page_expression="more = false")
+    assert "position" in str(error) and "more = false" not in str(error)
+
+
+@pytest.mark.parametrize("word,expected", [
+    ("1", True), ("TRUE", True), ("Yes", True), ("t", True), ("on", True),
+    ("0", False), ("False", False), ("NO", False), ("f", False), ("Off", False)])
+def test_flags_accept_the_documented_words_in_any_case(word, expected):
+    assert parse(pagination_type="page_size", zero_based_index=word).zero_based_index is expected
+
+
+def test_settings_of_another_type_are_ignored():
+    p = parse(pagination_type="rfc5988", record_limit="0", response_attribute="a..b",
+              offset_field="x" * 999, page_limit="3")
+    assert p.type == "rfc5988" and p.page_limit == 3
+    assert pg.parse_pagination({"pagination_type": "none", "page_limit": "oops"}).type == "none"
+
+
+def test_a_long_condition_parses_quickly():
+    text = " and ".join("a%d == %d" % (i, i) for i in range(300))
+    started = time.monotonic()
+    try:
+        parse(pagination_type="response_body", response_attribute="n", last_page_expression=text[:4096])
+    except core.SettingError:
+        pass
+    assert time.monotonic() - started < 2
+
+
+# ----------------------------------------------------------------- links
+
+def test_parse_links_reads_relations_quotes_and_commas():
+    header = ('<https://a.test/x?a=1,2>; rel="self", <https://a.test/y>; title="a, b; c"; '
+              'rel="Next Last", junk, <no-close; rel=next, <https://a.test/z>')
+    assert pg.parse_links(header) == [
+        ("https://a.test/x?a=1,2", {"self"}),
+        ("https://a.test/y", {"next", "last"}),
+    ]
+
+
+def test_parse_links_takes_the_first_rel_and_a_bare_token():
+    assert pg.parse_links("</a>; rel=next; rel=prev") == [("/a", {"next"})]
+
+
+def test_a_huge_link_header_is_refused_and_a_big_one_is_fast():
+    with pytest.raises(core.ResponseError):
+        pg.parse_links("<https://a.test/>; rel=next" + " " * (64 * 1024))
+    big = ", ".join('<https://a.test/%d>; rel="x"' % i for i in range(1500))
+    started = time.monotonic()
+    assert len(pg.parse_links(big)) == 1500
+    assert time.monotonic() - started < 1
+
+
+def test_header_names_match_without_regard_to_case_and_repeats_join():
+    headers = [("x-next", "a"), ("X-NEXT", "b"), ("Other", "c")]
+    assert pg.header_value(headers, "X-Next") == "a, b"
+    assert pg.header_value(headers, "missing") is None
+
+
+# ------------------------------------------------- response_body / header
+
+def body_pager(**raw):
+    raw.setdefault("response_attribute", "meta.paging.next")
+    return pager(pagination_type="response_body", **raw)
+
+
+def test_a_cursor_is_sent_as_a_parameter_named_after_the_last_part():
+    step = body_pager().advance(FIRST, {"items": [1], "meta": {"paging": {"next": "abc"}}}, [], 1)
+    assert step == pg.PageRequest(None, [("next", "abc")])
+
+
+def test_a_whole_number_cursor_is_text():
+    step = body_pager().advance(FIRST, {"meta": {"paging": {"next": 40}}}, [], 5)
+    assert step.params == [("next", "40")]
+
+
+@pytest.mark.parametrize("data", [
+    {"meta": {"paging": {"next": None}}}, {"meta": {"paging": {"next": ""}}}, {"meta": {}}, {},
+    [1, 2], None, "text"])
+def test_a_missing_null_or_empty_attribute_is_the_last_page(data):
+    step = body_pager().advance(FIRST, data, [], 1)
+    assert isinstance(step, pg.Stop) and not step.warning
+
+
+@pytest.mark.parametrize("value", [True, 1.5, {"a": 1}, [1]])
+def test_a_value_that_is_not_text_or_a_whole_number_fails_the_run(value):
+    with pytest.raises(pg.PageRefused) as info:
+        body_pager().advance(FIRST, {"meta": {"paging": {"next": value}}}, [], 1)
+    assert "not text or a whole number" in str(info.value)
+
+
+def test_a_cursor_over_8192_characters_fails_the_run():
+    with pytest.raises(pg.PageRefused):
+        body_pager().advance(FIRST, {"meta": {"paging": {"next": "x" * 8193}}}, [], 1)
+    assert body_pager().advance(FIRST, {"meta": {"paging": {"next": "x" * 8192}}}, [], 1).params
+
+
+def test_last_page_expression_is_evaluated_against_the_body():
+    p = body_pager(last_page_expression="more == false", response_attribute="next")
+    assert isinstance(p.advance(FIRST, {"more": False, "next": "9"}, [], 1), pg.Stop)
+    assert isinstance(p.advance(FIRST, {"more": True, "next": "9"}, [], 1), pg.PageRequest)
+    # A body that is not an object makes every name null.
+    q = body_pager(last_page_expression="more == null", response_attribute="next")
+    assert isinstance(q.advance(FIRST, [1], [], 1), pg.Stop)
+
+
+def test_a_url_attribute_is_followed_and_a_relative_one_resolved():
+    p = pager(pagination_type="response_body", response_attribute="next_url")
+    step = p.advance(FIRST, {"next_url": "/v1/records?cursor=5"}, [], 1)
+    assert step == pg.PageRequest("https://api.example.test/v1/records?cursor=5", [])
+    step = p.advance("https://api.example.test/v1/records?cursor=5",
+                     {"next_url": "?cursor=10#frag"}, [], 1)
+    assert step.url == "https://api.example.test/v1/records?cursor=10"
+    step = p.advance("https://api.example.test/v1/records?cursor=10",
+                     {"next_url": "https://API.example.test:443/other?x=1"}, [], 1)
+    assert step.url == "https://API.example.test:443/other?x=1"
+
+
+def test_the_header_type_reads_a_header_without_regard_to_case():
+    p = pager(pagination_type="response_header", response_attribute="X-Next-Cursor")
+    step = p.advance(FIRST, {"items": [1]}, [("x-next-cursor", "c1")], 1)
+    assert step.params == [("X-Next-Cursor", "c1")]
+    assert isinstance(p.advance(FIRST, {}, [("Other", "x")], 1), pg.Stop)
+    assert isinstance(p.advance(FIRST, {}, [("x-next-cursor", "")], 1), pg.Stop)
+
+
+@pytest.mark.parametrize("target,rule", [
+    ("http://api.example.test/v1/records?cursor=1", "not an https:// URL"),
+    ("https://other.example.test/v1/records", "host and port"),
+    ("https://api.example.test:8443/v1/records", "host and port"),
+    ("https://user:pw@api.example.test/v1/records", "valid https:// URL"),
+    ("//other.example.test/x", "host and port"),
+    ("ftp://api.example.test/x", "not an https:// URL"),
+])
+def test_a_next_url_that_is_not_https_on_the_same_host_and_port_is_refused(target, rule):
+    p = pager(pagination_type="response_body", response_attribute="next_url")
+    with pytest.raises(pg.PageRefused) as info:
+        p.advance(FIRST, {"next_url": target}, [], 1)
+    text = str(info.value)
+    assert rule in text and "example.test" not in text and "pw" not in text
+
+
+def test_a_repeated_cursor_stops_the_run_with_a_warning_including_a_to_b_to_a():
+    p = body_pager()
+    def page(value):
+        return p.advance(FIRST, {"meta": {"paging": {"next": value}}}, [], 1)
+    assert isinstance(page("A"), pg.PageRequest)
+    assert isinstance(page("B"), pg.PageRequest)
+    step = page("A")
+    assert isinstance(step, pg.Stop) and step.warning and "repeated" in step.reason
+    assert "A" not in step.reason.replace("repeated", "")
+
+
+def test_the_first_requests_own_value_of_the_cursor_parameter_counts():
+    p = pager(first_url=FIRST + "&next=zero", pairs=[("next", "zero")],
+              pagination_type="response_body", response_attribute="meta.paging.next")
+    step = p.advance(FIRST, {"meta": {"paging": {"next": "zero"}}}, [], 1)
+    assert isinstance(step, pg.Stop) and step.warning
+
+
+def test_a_repeated_next_url_stops_the_run():
+    p = pager(pagination_type="response_body", response_attribute="u")
+    assert isinstance(p.advance(FIRST, {"u": "/v1/records?c=1"}, [], 1), pg.PageRequest)
+    assert isinstance(p.advance(FIRST, {"u": "/v1/records?c=2"}, [], 1), pg.PageRequest)
+    assert p.advance(FIRST, {"u": "/v1/records?c=1"}, [], 1).warning
+    # The first request's own URL counts too.
+    assert p.advance(FIRST, {"u": "/v1/records?total=12"}, [], 1).warning
+
+
+def test_stop_on_empty_results_stops_every_type_and_can_be_turned_off():
+    p = body_pager()
+    step = p.advance(FIRST, {"meta": {"paging": {"next": "A"}}}, [], 0)
+    assert isinstance(step, pg.Stop) and not step.warning
+    p = body_pager(stop_on_empty_results="false")
+    assert isinstance(p.advance(FIRST, {"meta": {"paging": {"next": "A"}}}, [], 0), pg.PageRequest)
+
+
+def test_page_limit_stops_with_a_warning_only_when_the_api_had_more():
+    p = body_pager(page_limit="2")
+    more = {"meta": {"paging": {"next": "A"}}}
+    assert isinstance(p.advance(FIRST, more, [], 1), pg.PageRequest)
+    step = p.advance(FIRST, {"meta": {"paging": {"next": "B"}}}, [], 1)
+    assert step.warning and "2 pages (page_limit)" in step.reason and "more pages" in step.reason
+    # The last page exactly at the limit is not a warning.
+    q = body_pager(page_limit="1")
+    assert not q.advance(FIRST, {}, [], 1).warning
+
+
+def test_page_limit_zero_means_all_pages_up_to_the_ceiling():
+    p = body_pager(page_limit="0")
+    requested = 0
+    while True:
+        step = p.advance(FIRST, {"meta": {"paging": {"next": "c%d" % requested}}}, [], 1)
+        if isinstance(step, pg.Stop):
+            break
+        requested += 1
+    assert requested == pg.MAX_PAGES_PER_RUN - 1
+    assert step.warning and "1000-page ceiling" in step.reason
+
+
+# --------------------------------------------------------------- rfc5988
+
+def link(*pairs):
+    return [("Link", ", ".join('<%s>; rel="%s"' % pair for pair in pairs))]
+
+
+def test_rfc5988_follows_the_next_relation_and_resolves_a_relative_link():
+    p = pager(pagination_type="rfc5988")
+    step = p.advance(FIRST, {}, link(("/v1/records?cursor=5", "next")), 1)
+    assert step == pg.PageRequest("https://api.example.test/v1/records?cursor=5", [])
+
+
+def test_rfc5988_no_next_link_or_no_header_is_the_last_page():
+    p = pager(pagination_type="rfc5988")
+    assert isinstance(p.advance(FIRST, {}, link(("/a", "prev")), 1), pg.Stop)
+    assert isinstance(p.advance(FIRST, {}, [], 1), pg.Stop)
+
+
+def test_rfc5988_uses_the_configured_relation_and_joins_repeated_headers():
+    p = pager(pagination_type="rfc5988", next_relation="Forward")
+    headers = [("link", '</a>; rel="prev"'), ("Link", '</b?x=1>; rel="forward"')]
+    assert p.advance(FIRST, {}, headers, 1).url == "https://api.example.test/b?x=1"
+
+
+def test_rfc5988_a_next_equal_to_the_current_relation_is_a_repeat():
+    p = pager(pagination_type="rfc5988", current_relation="self")
+    step = p.advance(FIRST, {}, link(("/v1/records?c=0", "self"), ("/v1/records?c=0", "next")), 1)
+    assert isinstance(step, pg.Stop) and step.warning
+
+
+def test_rfc5988_a_next_equal_to_the_current_url_is_a_repeat():
+    p = pager(pagination_type="rfc5988")
+    assert p.advance(FIRST, {}, link((FIRST, "next")), 1).warning
+
+
+def test_rfc5988_refuses_plain_http_and_other_hosts():
+    p = pager(pagination_type="rfc5988")
+    with pytest.raises(pg.PageRefused):
+        p.advance(FIRST, {}, link(("http://api.example.test/x", "next")), 1)
+    with pytest.raises(pg.PageRefused):
+        p.advance(FIRST, {}, link(("https://evil.example.test/x", "next")), 1)
+
+
+def test_rfc5988_a_current_link_that_is_not_a_valid_url_does_not_crash_the_run():
+    # A port that is not a number made urlsplit raise ValueError, which failed
+    # the run as "an unexpected error". The current link only feeds the repeat
+    # check, so a broken one matches nothing; a broken next link is refused.
+    p = pager(pagination_type="rfc5988", current_relation="self")
+    step = p.advance(FIRST, {}, link(("https://api.example.test:x/", "self"),
+                                     ("/v1/records?c=1", "next")), 1)
+    assert step == pg.PageRequest("https://api.example.test/v1/records?c=1", [])
+    q = pager(pagination_type="rfc5988", current_relation="self")
+    with pytest.raises(pg.PageRefused):
+        q.advance(FIRST, {}, link(("/v1/records?c=0", "self"),
+                                  ("https://api.example.test:x/", "next")), 1)
+
+
+# ----------------------------------------------------- offset and page
+
+def test_the_first_page_carries_the_paging_parameters():
+    assert pg.first_page(parse(pagination_type="offset_limit")).params == [("offset", "1"), ("limit", "50")]
+    assert pg.first_page(parse(pagination_type="offset_limit", zero_based_index="1", offset_field="o",
+                               limit_field="n", record_limit="5")).params == [("o", "0"), ("n", "5")]
+    assert pg.first_page(parse(pagination_type="page_size")).params == [("page", "1"), ("size", "50")]
+    assert pg.first_page(parse(pagination_type="rfc5988")) is None
+    assert pg.first_page(parse()) is None
+
+
+def test_offset_limit_advances_by_the_record_limit_until_a_short_page():
+    p = pager(pagination_type="offset_limit", record_limit="5", zero_based_index="true")
+    assert p.advance(FIRST, {}, [], 5).params == [("offset", "5"), ("limit", "5")]
+    assert p.advance(FIRST, {}, [], 5).params == [("offset", "10"), ("limit", "5")]
+    step = p.advance(FIRST, {}, [], 2)
+    assert isinstance(step, pg.Stop) and not step.warning
+
+
+def test_offset_limit_stops_at_the_total_record_field():
+    p = pager(pagination_type="offset_limit", record_limit="5", total_record_field="meta.total")
+    data = {"meta": {"total": 10}}
+    assert isinstance(p.advance(FIRST, data, [], 5), pg.PageRequest)   # offsets 1..5 done, 5 < 10
+    assert isinstance(p.advance(FIRST, data, [], 5), pg.Stop)          # 10 covered
+    q = pager(pagination_type="offset_limit", record_limit="5", total_record_field="total")
+    assert isinstance(q.advance(FIRST, {"total": "oops"}, [], 5), pg.PageRequest)
+
+
+@pytest.mark.parametrize("total", ["Infinity", "-Infinity", "NaN", "1e400"])
+def test_a_total_that_is_not_a_finite_number_is_ignored(total):
+    # json.loads accepts these; int() of them raised and failed the run.
+    data = json.loads('{"total": %s, "pages": %s}' % (total, total))
+    p = pager(pagination_type="offset_limit", record_limit="5", total_record_field="total")
+    assert isinstance(p.advance(FIRST, data, [], 5), pg.PageRequest)
+    q = pager(pagination_type="page_size", record_limit="5", total_page_field="pages")
+    assert isinstance(q.advance(FIRST, data, [], 5), pg.PageRequest)
+
+
+def test_page_size_advances_by_one_and_stops_at_total_pages_or_records():
+    p = pager(pagination_type="page_size", record_limit="5", total_page_field="total_pages")
+    data = {"total_pages": 3}
+    assert p.advance(FIRST, data, [], 5).params == [("page", "2"), ("size", "5")]
+    assert p.advance(FIRST, data, [], 5).params == [("page", "3"), ("size", "5")]
+    assert isinstance(p.advance(FIRST, data, [], 5), pg.Stop)
+    q = pager(pagination_type="page_size", record_limit="5", total_record_field="total",
+              starting_page="0")
+    assert q.advance(FIRST, {"total": 12}, [], 5).params[0] == ("page", "1")
+    assert q.advance(FIRST, {"total": 12}, [], 5).params[0] == ("page", "2")
+    assert isinstance(q.advance(FIRST, {"total": 12}, [], 5), pg.Stop)   # 3 pages x 5 >= 12
+
+
+def test_offset_and_page_respect_page_limit_with_a_warning():
+    p = pager(pagination_type="page_size", page_limit="2", record_limit="5")
+    assert isinstance(p.advance(FIRST, {}, [], 5), pg.PageRequest)
+    step = p.advance(FIRST, {}, [], 5)
+    assert step.warning and "page_limit" in step.reason
+
+
+def test_stop_on_empty_covers_offset_and_page_types():
+    for kind in ("offset_limit", "page_size"):
+        assert isinstance(pager(pagination_type=kind).advance(FIRST, {}, [], 0), pg.Stop)
+
+
+def test_stop_reasons_never_hold_a_url_cursor_or_header():
+    p = pager(pagination_type="response_body", response_attribute="u", page_limit="1")
+    step = p.advance(FIRST, {"u": "https://api.example.test/secret-path?token=s3cr3t"}, [], 1)
+    text = step.reason
+    for secret in ("secret-path", "s3cr3t", "example.test", "token"):
+        assert secret not in text
+
+
+def test_the_repeat_guard_folds_equivalent_spellings_of_a_url():
+    p = pager(pagination_type="response_body", response_attribute="u", first_url=FIRST)
+    assert p.advance(FIRST, {"u": "https://API.example.test:443/v1/records?total=12#top"}, [], 1).warning
+
+
+def test_a_cursor_that_starts_with_a_slash_or_question_mark_is_read_as_a_relative_url():
+    # The documented rule: such a cursor cannot be used as a cursor.
+    p = pager(pagination_type="response_body", response_attribute="next")
+    step = p.advance(FIRST, {"next": "/abc=="}, [], 1)
+    assert step == pg.PageRequest("https://api.example.test/abc==", [])

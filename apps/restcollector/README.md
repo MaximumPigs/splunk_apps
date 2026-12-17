@@ -1,15 +1,18 @@
 # MaximumPigs REST API Collector Add-on
 
 App ID `restcollector`. Provides the `restcollector` modular input: it calls one
-HTTPS URL on a schedule and indexes the response, one event per record.
+HTTPS URL on a schedule, follows the API's pages, and indexes the response, one
+event per record.
 
 One collector is one input. Create it under **Settings > Data inputs > REST API
 collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
 (in another app's `local/`; this app ships no stanza and nothing runs until you
 create one).
 
-This is the first release: one URL per collector, no authentication yet, no
-paging, no retries. See "Out of scope" for what the app will not do at all.
+This release has basic authentication and a sign-in step (see
+"Authentication"), a discover step that collects once per item of a list the app
+works out first (see "Discover"), no OAuth or request signing yet, and no retries. See "Out of
+scope" for what the app will not do at all.
 
 ## Settings
 
@@ -29,7 +32,51 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
+| `authentication` | `none` | `none`, `basic` or `login`; see "Authentication". |
+| `username` | | For `basic` and `login` (required there). For `basic` it cannot hold a colon. The password is not a setting: it is stored as `<collector>.password` (see "Authentication"). |
+| `login_url` | | For `login` (required): the `https://` URL the sign-in request is POSTed to. It takes no `${...}` placeholders. |
+| `login_body` | `username=${username\|urlencode}&password=${password\|urlencode}` | For `login`: the sign-in request body, up to 65,536 characters. `${username}`, `${password}` and `${secret:<name>}` are replaced. A body that starts with `{` or `[` is sent as JSON, any other as `application/x-www-form-urlencoded`. |
+| `token_from_header` | | For `login`: the sign-in response header that holds the token. Set this or `token_attribute`, not both. With neither, the whole response body (trimmed) is the token. |
+| `token_attribute` | | For `login`: the dotted path of the token in a JSON sign-in response (`data.token`). |
+| `auth_header` | `Authorization` | For `login`: the request header that carries the token. |
+| `authorize_expression` | `Bearer ${token}` | For `login`: the value of that header; it must contain `${token}`. |
+| `auth_request_headers` | | For `login`: a JSON array of `{"name": "...", "value": "..."}` objects sent with the sign-in request only. `${username}`, `${password}` and `${secret:<name>}` are replaced in values. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
+| `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
+| `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
+| `page_limit` | `50` | The most pages one run collects, 0 to 1000; `0` means every page up to the ceiling of 1000. Every type except `none`. |
+| `last_page_expression` | blank | `response_body` only: a condition on the response body; when true the page is the last. |
+| `next_relation` | `next` | `rfc5988` only: the `Link` relation to follow. |
+| `current_relation` | blank | `rfc5988` only: the `Link` relation that names the page just fetched (`self`); a next link equal to it stops the run. |
+| `offset_field` / `limit_field` | `offset` / `limit` | `offset_limit` only: the parameters that carry the offset and the page size. |
+| `starting_offset` | `1` (`0` with `zero_based_index`) | `offset_limit` only: the first offset, 0 to 10^12. |
+| `page_field` / `size_field` | `page` / `size` | `page_size` only: the parameters that carry the page number and the page size. |
+| `starting_page` | `1` (`0` with `zero_based_index`) | `page_size` only: the first page, 0 to 10^12. |
+| `record_limit` | `50` | `offset_limit` and `page_size`: records asked for per page, 1 to 100000. A shorter page is the last. |
+| `total_record_field` | blank | `offset_limit` and `page_size`: dotted path of the total record count in the body. |
+| `total_page_field` | blank | `page_size` only: dotted path of the total page count in the body. |
+| `zero_based_index` | `false` | `offset_limit` and `page_size`: the API counts from 0. Accepts `1 0 true false yes no t f on off` in any case. |
+| `stop_on_empty_results` | `true` | Every type except `none`: stop when a page holds no records. |
+| `retry_type` | `backoff` | `backoff`, `static` or `disabled`; see "Retries". |
+| `retry_interval_ms` | `1000` | The first wait before a retry, 0 to 20000 milliseconds; `0` retries at once. |
+| `retry_limit` | `5` | The most retries of one request, 0 to 20; `0` means none. |
+| `retry_multiplier` | `2` | `backoff` only: 1 to 10, at most 3 decimals. |
+| `retry_max_interval_ms` | `20000` | The longest single wait, 0 to 900000 milliseconds; at least `retry_interval_ms`. |
+| `retry_codes` | `429,503` | Comma-separated status codes (100 to 599, at most 50) that are retried. A 2xx code is refused. Blank means the default. |
+| `honor_retry_after` | `true` | Wait as long as the server asks, up to 20 seconds. |
+| `retry_after_header` | `Retry-After` | The response header that holds the wait. |
+| `retry_connection_timeout` | `true` | Retry a request that timed out, once. |
+| `retry_connection_reset` | `true` | Retry a connection that was closed before the response was complete. |
+| `discover_type` | `none` | `none`, `item_list`, `json_response` or `http_request`; see "Discover". |
+| `discover_items` | | `item_list`: a JSON array of text, numbers or objects. Required then. |
+| `discover_result` | | `json_response`: a JSON value that holds the items. Required then. |
+| `discover_data_field` | blank | `json_response` and `http_request`: the dotted path of the items. Blank: the value itself. |
+| `discover_item_field` | blank | `json_response` and `http_request`: a dotted path taken from each record as the item. |
+| `discover_url` | | `http_request`: the `https://` URL that lists the items. Required then. |
+| `discover_method`, `discover_verb`, `discover_body`, `discover_params`, `discover_headers` | as `collect_` | `http_request`: the discover request, with the same values and limits as the `collect_` settings of the same name. |
+| `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
+| `discover_pagination_type` and the 16 other pagination settings with a `discover_` prefix | `none` | `http_request`: pages of the discover response, with the same types and rules as the collect pagination. |
+| `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
 
 Example `inputs.conf` stanza:
 
@@ -45,11 +92,12 @@ index = orders
 A name that appears both in the URL's own query and in `collect_params` is sent
 once, with the URL's value.
 
-`collect_headers` refuses `Authorization`, `Proxy-Authorization` and `Cookie`,
-the standard credential headers; authentication arrives with its own settings.
-Any other header you set, an API key header included, is stored as plain text in
-`inputs.conf`. It also refuses `Host`, `Content-Length`, `Transfer-Encoding` and
-`Connection`, which the request sets itself.
+`collect_headers` accepts `Authorization` only when its value holds a
+`${secret:<name>}`, so a credential is never typed into `inputs.conf`; a literal
+`Authorization`, `Proxy-Authorization` and `Cookie` are refused. Any other header
+you set is stored as plain text in `inputs.conf`, so put an API key in a secret
+(see "API keys"). It also refuses `Host`, `Content-Length`, `Transfer-Encoding`
+and `Connection`, which the request sets itself.
 
 ## Time range
 
@@ -73,10 +121,15 @@ The message never repeats your text. Header names stay literal.
 
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
-`${token}`, `${id}`, `${state.<key>}` and `${secret:<name>}` are part of the
-language, but the features that supply them are not built yet, so using one is
-refused with a message saying what is missing. A literal `${` is written `$${`;
-a `$` not followed by `{` is ordinary text.
+`${secret:<name>}` works everywhere a placeholder does in the collect settings,
+and `${token}` when `authentication` is `login` (see "Authentication"); with
+another type it is refused. `${id}` and the fields of an item work when a
+`discover_type` is set (see "Discover") and are refused without one, with a message
+that names `discover_type`. `${state.<key>}` is part of the language, but the feature
+that supplies it is not built yet, so using it is refused with a message saying what
+is missing. `${secret}` needs a name (`${secret:<name>}`); without one it is refused
+when the input is saved. A literal `${` is written `$${`; a `$` not followed by `{` is
+ordinary text.
 
 **Filters** are chained after a `|`, left to right, and all times are UTC:
 
@@ -128,6 +181,102 @@ In a URL, `https://`, the host name and any port are typed out, followed by
 A header value that renders with a line break or a non-ASCII
 character fails the run and nothing is sent.
 
+## Pagination
+
+`pagination_type` says how the next page is found. With `none` (the default) a
+run is one request. Every other type collects pages until a stop rule below
+applies. A setting that belongs to a type other than the one chosen is ignored.
+
+| Type | The next request is |
+| --- | --- |
+| `response_body` | built from the value at `response_attribute` in the response body |
+| `response_header` | built from the response header named `response_attribute` (the name is matched without regard to case) |
+| `rfc5988` | the `Link` header's `rel="next"` link (`next_relation`), as RFC 8288 describes it |
+| `offset_limit` | the same request with `offset_field` and `limit_field` set: `starting_offset`, then plus `record_limit` for each page |
+| `page_size` | the same request with `page_field` and `size_field` set: `starting_page`, then plus 1 for each page |
+
+Example stanzas:
+
+```
+[restcollector://orders_by_link]
+collect_url = https://api.example.com/v1/orders?limit=100
+data_field = items
+pagination_type = rfc5988
+
+[restcollector://orders_by_cursor]
+collect_url = https://api.example.com/v1/orders
+data_field = data
+pagination_type = response_body
+response_attribute = meta.paging.next
+last_page_expression = meta.paging.has_more == false
+
+[restcollector://orders_by_offset]
+collect_url = https://api.example.com/v1/orders
+data_field = items
+pagination_type = offset_limit
+zero_based_index = true
+record_limit = 100
+total_record_field = total
+```
+
+**A cursor or a URL.** For `response_body` and `response_header`, a value that is a
+full URL (it starts with a scheme and `://`), or that starts with `/` or `?`, is
+followed as a link; a relative one is resolved against the URL just requested.
+This means an opaque cursor that itself starts with `/` or `?` cannot be used.
+Any other value is a cursor: it is sent as a URL-encoded parameter named after the
+last part of `response_attribute` (`meta.paging.next` sends `next=<value>`; a
+header named `X-Next-Cursor` sends `X-Next-Cursor=<value>`), replacing a parameter
+of that name in `collect_url` and `collect_params`. A cursor goes wherever
+`collect_params` go for the method (the form body for `post`). A text or whole
+number is accepted; a value that is `true`/`false`, a fraction, an object or a list,
+or a cursor over 8192 characters, fails the run. The paging parameters of
+`offset_limit` and `page_size` also replace same-named parameters, and are sent on
+the first request too. A followed URL is used as given: the method, headers and
+body stay those of the first request.
+
+**When paging stops.** The run succeeds and the time range moves on when:
+
+* the attribute (or the header, or the `next` link) is missing, `null` or empty. A
+  page that is not JSON, or an error object, has no attribute, so it ends the run
+  as the last page (its records, if any, are indexed);
+* `last_page_expression` is true. It is a condition in the app's language (see
+  "Templates and conditions"), evaluated against the parsed response body, whose
+  top-level fields are the names: `more == false`, `meta.paging.next == null`. A
+  body that is not a JSON object makes every name `null`. It is checked when the
+  input is saved, with the position of a mistake;
+* a page holds no records (`stop_on_empty_results`, on by default);
+* for `offset_limit` and `page_size`, a page holds fewer than `record_limit`
+  records, or `total_record_field` / `total_page_field` says the last record or page
+  was asked for. Set `record_limit` to what the API really returns: if it caps pages
+  below `record_limit`, the first page looks short and the run stops there.
+
+**Limits.** `page_limit` (default 50) caps the pages of one run; `0` means all pages
+up to a hard ceiling of **1000 pages per run**, which no setting raises. When a
+run stops at either while the API still had more pages, `restcollector.log` gets
+a `WARNING` (`stopped after 50 pages (page_limit); the API had more pages, which
+this run did not collect`); the run still succeeds, and the range moves on, so
+those pages are not collected later.
+
+**Loops.** Every URL and cursor a run sends is remembered. A next-page value that
+was already sent in the run (including `A, B, A`, and the first request's own value
+of the cursor parameter) stops the run with a `WARNING` and the run succeeds, so the
+same pages are not indexed again on every interval. For `rfc5988`, a next link equal to
+the current request, or to the link named by `current_relation`, is a repeat too.
+
+**Next-page URLs are checked.** A followed URL must be `https://` and on the same host
+and port as the first request, so a response cannot send your configured headers (an
+API key, say) anywhere else. Any other URL fails the run with an `ERROR` that
+says which rule refused it and never shows the URL; nothing more is requested.
+
+**Page by page.** Events are written, and flushed to Splunk, after each page, and
+only one page is held in memory at a time. If a request fails part-way (an HTTP
+error, a timeout, a refused URL, a response that cannot be read), the pages already
+indexed stay, the log has one `ERROR` that says which page failed (`failed on page
+2: ...`), and the time range does **not** move: the next run starts the same window
+again, so those records are indexed again, on every interval for as long as the
+failure lasts. A window may be repeated but is never lost. The end-of-run line gives the page count: `collector orders: GET 12 records,
+3 pages in 1.2 s`.
+
 ## Results
 
 * The response is parsed as JSON. With `data_field` set, the value at that path
@@ -146,8 +295,251 @@ character fails the run and nothing is sent.
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
 
+## Retries
+
+Every request of a collector is retried by the same rules: the collect request and
+each of its pages, the discover request and each of its pages, and the sign-in
+request. They are set by the ten retry settings in the table above (`retry_type` to `retry_connection_reset`); each is
+checked when the input is saved (a message that names the setting) and on every run.
+
+* **What is retried.** An answer whose status is in `retry_codes` (`429` and `503` by
+  default), a request that timed out (once, whatever `retry_limit` is), and a connection that
+  was closed or reset before the response was complete. A 2xx answer is never retried, and
+  a 2xx code in `retry_codes` is refused when the input is saved. Every other status (a 400,
+  401, 404 or 500, for example) is an error at once.
+* **What is never retried**: a TLS or certificate error (retrying cannot fix it, and it may
+  mean someone is intercepting the connection), a host name that does not resolve, a refused
+  connection, a redirect that is refused, and a response over the size limit.
+* **The wait.** `backoff` waits `retry_interval_ms` before the first retry and multiplies by
+  `retry_multiplier` for each later one (1, 2, 4, 8 seconds with the defaults), never more than
+  `retry_max_interval_ms`. `static` waits `retry_interval_ms` every time. `disabled`, or
+  `retry_limit = 0`, retries nothing (a timeout and a reset included).
+* **Retry-After.** With `honor_retry_after` on, an answer in `retry_codes` that carries the
+  header named by `retry_after_header` is waited for as long as it says, in whole seconds or as an
+  HTTP date, instead of the computed wait. A server that asks for more than 20 seconds is not
+  waited for: the run ends with an error that says how long it asked for, and the next scheduled
+  run tries again. A value that cannot be read, or a date that has passed, is ignored and the
+  computed wait is used. With `honor_retry_after` off the header is ignored.
+* **The run's time.** A run, retries included, may take at most 90% of `interval`, and never more
+  than 3600 seconds, so runs cannot pile up. A retry is made only if its wait plus one more
+  `request_timeout` still fits; otherwise the run ends with an error that names the limit. With a
+  short `interval` and the default `request_timeout` of 30 seconds there may be no room for any
+  retry: raise the `interval` or lower `request_timeout`.
+* **When it gives up.** A request that still fails is one ERROR line that names the request by
+  its setting, never its address: `the server answered HTTP 503 to the collect_url request;
+  gave up after 5 retries`. No event is written from an error answer's body, and the time range
+  does not move, so the next run covers it again. Pages already indexed stay indexed.
+* **In the log.** Each retry is one INFO line, for example `the collect_url request was answered
+  HTTP 503; retry 1 of 5 in 1.0 s` (or `timed out`, or `lost its connection`; the request is
+  `discover_url` or `login_url` for those). A run that succeeded after retries says so in its
+  summary line (`GET 3 records, 2 retries in 5.1 s`).
+* **A reset POST may be sent twice**, because the input cannot know whether the server saw the
+  first one. Set `retry_connection_reset = false` for an API that cannot take that.
+* **Stopping.** When the input process receives SIGTERM it stops: a wait ends at once, a request
+  that is on the wire is abandoned, no further request is made and the page being written is
+  finished. The run logs one WARNING (`stopped: Splunk asked the input to stop; the time range was
+  not moved`) and the next run covers the range again.
+
+The 401 that signs in again (see "Authentication") is separate: it is not a retry and does not
+count against `retry_limit`.
+
+## Discover
+
+Discover works out a list of items first, then runs one collect per item, one after
+another. `discover_type` chooses where the list comes from; with `none` (the default)
+nothing changes and the collector makes the one collect it always did.
+
+| `discover_type` | The items are |
+| --- | --- |
+| `item_list` | The entries of `discover_items`, a JSON array of text, numbers or objects: `["a", "b"]` or `[{"id": "x", "region": "eu"}]`. A list that is not valid JSON, has more than 1000 entries, or holds `true`, `false`, `null`, an empty text or a list is refused when the input is saved, naming the entry. |
+| `json_response` | The records found in `discover_result`, a JSON value you type in, at `discover_data_field`. Everything about it is checked when the input is saved. |
+| `http_request` | The records found in the response to `discover_url`. It is an ordinary request: the same URL rules (`https://` only, certificate verified), the collector's authentication, `request_timeout`, and `discover_method`, `discover_verb`, `discover_body`, `discover_params` and `discover_headers` that work as their `collect_` namesakes. `${earliest}`, `${latest}`, `${secret:<name>}` and `${token}` can be used in it; item fields cannot, because no item exists yet. |
+
+**From a response to records.** `discover_data_field` is the dotted path of the
+records in the response (blank: the response itself). A list gives one record per
+element, an object or a single value gives one record, and `null` gives none.
+`discover_response_format` says how the response is read and is checked against the
+body alone, whatever the `Content-Type` says (only its character set is used); a body
+that is not in that format fails discover:
+
+* `json` (default): one JSON value.
+* `ndjson`: one JSON value per line; blank lines are skipped, and a bad line fails discover naming its number. `discover_data_field` must be blank.
+* `xml`: well-formed XML with no `DOCTYPE` (one is refused, which also rules out entities). The root element becomes an object: each child element becomes a field named after its tag, a repeated child becomes a list, an element that holds only text becomes that text, and an attribute becomes a field of the same name (a child element of that name wins). Namespaces are dropped from names. The text of an element that also has attributes or child elements is not kept. Walk to the records with `discover_data_field`: for `<items><item><id>a</id></item></items>` it is `item`. Nesting is limited to 64 levels and 200,000 elements.
+* `text`: one item per line, trimmed; blank lines are skipped. `discover_data_field` and `discover_item_field` must be blank.
+
+An `http_request` discover pages with `discover_pagination_type` and its 16 companions
+(`discover_response_attribute`, `discover_page_limit`, and so on), which mean what the
+collect settings of the same name mean (see "Pagination"). The collect pagination is
+never used for discover, and the next-page URL must be on the host and port of
+`discover_url`.
+
+**Items.** `discover_item_field` is a dotted path (`LogFile`, `log.file`) taken from
+each record as the item; blank, the record is the item. A record whose item is missing,
+`null`, an empty text or a list is skipped, and one `WARNING` per run says how many.
+Items that are identical are collected once. An item is text, a number or a boolean
+(a *scalar*), or an object. In the collect settings:
+
+* a scalar item is `${id}`;
+* an object item gives `${<field>}` for each of its top-level fields, and `${id}` is its
+  `id` field.
+
+Use `${id|urlencode}` for an item that goes in a URL path or query: an item is
+whatever the API sent, and `../` or `&` in it would otherwise change the request.
+It can only change which path on the host you typed, never the host. The URL needs
+`https://`, the host and the port typed out before the first placeholder, as always. A
+discovered value is never escaped for JSON: put one in a JSON body only if you trust it
+to hold no quotes.
+
+The names `earliest`, `latest`, `secret`, `token`, `state`, `username` and `password` always
+mean the built-in value, never a field of an item of the same name. A collect setting that
+uses a field an item does not have fails that item: `collect_url: uses ${region}, which this
+discovered item does not have`. A field that is present but `null` comes out empty. With
+`item_list` and `json_response` this is checked when the input is saved, for every item.
+
+**Fields in events.** The top-level fields of an object item are added to every event of
+that item's collect whose record is a JSON object, after the record's own fields: a field the
+record has keeps the record's own value. A scalar item adds nothing, and neither does a
+record that is not an object. `remove_discover_fields` lists the names (`*` matches any run
+of characters, names are case-sensitive, at most 100) that are not added; they can still be
+used in templates.
+
+**Limits.** A run collects at most **1000** items (after skipping and removing repeats),
+and each item is at most 65,536 characters as JSON; `discover_items` and
+`discover_result` are at most 262,144 characters. More than 1000 items fails the run
+before any collect, with the count and the cap:
+`discover failed: found 1001 items, more than the 1000 a run can collect; nothing was collected.`
+(For a paged discover the count is `at least` and discover stops asking for pages.) An item over the size
+limit fails discover and says to take one value with `discover_item_field`.
+
+**One after another.** The collect tasks run in order, one at a time; every task shares
+the run's `${earliest}` and `${latest}`, every event's time is `${latest}`, and the collect
+pagination applies to each item on its own (its own `page_limit`).
+
+**When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
+range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
+does not stop the others: it logs one `ERROR` naming the item and the cause,
+`collector orders: item 2 of 3 (id b): failed: the server answered HTTP 500 to the collect_url request` (the label is the
+item's `${id}` when it has a plain one, printable ASCII, at most 64 characters, secrets masked;
+otherwise only its number). Authentication that is refused, or an output that cannot be written,
+ends the run instead, because every item would fail the same way. At the end:
+
+| Outcome | Log line |
+| --- | --- |
+| Every item collected | `INFO collector orders: GET 6 records from 3 discovered items in 1.4 s` (`, 9 pages` before `in` when collect pages) |
+| Some failed | `ERROR collector orders: 2 of 3 discovered items collected, 1 failed; 4 records; the time range was not moved, so the next run covers it again for every item` |
+| No items | `INFO collector orders: discover found no items; nothing to collect` (the run succeeded and the range moves on) |
+
+When any item fails the range does **not** move, so the next run covers the same window again
+for every item, including the ones that worked: a window may be repeated but is never
+lost. Only the first 50 failed items are listed; the summary says so.
+
+Examples:
+
+```
+# Items from an API, one collect per item:
+discover_type = http_request
+discover_url = https://api.example.com/v1/logs
+discover_data_field = files
+discover_item_field = name
+collect_url = https://api.example.com/v1/logs/${id|urlencode}/entries
+
+# Objects from a fixed list; ${region} reaches the URL and, as a field, every event:
+discover_type = item_list
+discover_items = [{"region": "eu"}, {"region": "us"}]
+collect_url = https://api.example.com/v1/${region}/orders
+```
+
+## Authentication
+
+Every secret is kept in Splunk's `storage/passwords` under this app, with the
+realm `restcollector`; `inputs.conf` holds only the names. A collector's own
+password is the entry named `<collector>.password` (for `[restcollector://orders]`:
+`orders.password`). A secret you use through `${secret:<name>}` is the entry with
+that name in the same realm.
+
+**Storing a secret.** There is no setup page yet, so create it with a POST to the
+REST endpoint `/servicesNS/nobody/restcollector/storage/passwords` on the
+management port, as an `admin` or `sc_admin`, with the form fields `name` (for
+example `orders.password`), `realm` (`restcollector`) and `password` (the value).
+The live tests store their secrets this way. Send the value from a file or a
+prompt, never typed on a command line.
+
+The secret may be stored before or after the input; a run that finds none fails
+(see "Failures") and the next run tries again.
+
+**`basic`.** Set `authentication = basic` and `username`. Every request carries
+`Authorization: Basic ...`, built from the user name and the stored password, so an
+`Authorization` entry in `collect_headers` is refused with this type (as with
+`login`, for its `auth_header`).
+
+```
+[restcollector://orders]
+collect_url = https://api.example.com/v1/orders
+authentication = basic
+username = reporting
+```
+
+**`login`.** The input signs in once per run with a POST to `login_url`, takes the
+token from the response, and sends it as `auth_header` with `authorize_expression`
+on every request of that run (`Authorization: Bearer <token>` by default). The
+token comes from the header `token_from_header`, from the JSON path
+`token_attribute`, or, with neither set, from the whole response body.
+
+```
+[restcollector://orders]
+collect_url = https://api.example.com/v1/orders
+authentication = login
+username = reporting
+login_url = https://api.example.com/v1/login
+token_attribute = data.token
+```
+
+`${token}` can also be used in `collect_url` (after the host), `collect_params`,
+`collect_headers` and `collect_body`, for an API that wants it somewhere other than
+the header. The default `login_body` is form-encoded and safe for any password. A
+JSON body (`{"username":"${username}","password":"${password}"}`) breaks if the
+password holds a `"` or a `\`, because the template language has no JSON escaping.
+`auth_request_headers` are sent with the sign-in request only.
+
+**API keys.** A header whose value is a secret: store the key as `orders.apikey`
+and set `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:orders.apikey}"}]`
+(any header name works the same way). A secret is read once per run.
+
+**When a request is answered 401.** The input signs in again (`login`) or reads the
+password again (`basic`, so a changed password is picked up) and retries that one
+request once. A second 401 ends the run with `the server answered HTTP 401 again
+after signing in again; check the credentials`, and the time range does not move.
+With `authentication = none` a 401 is an ordinary HTTP error. The sign-in request
+itself is never signed in again on a 401 or 403 (that ends the run); like every request it
+is retried for the status codes in `retry_codes` (see "Retries").
+
+**Failures** are logged as one ERROR line naming the collector, with fixed text and
+never a value: the password is not stored (the line names the realm and entry to
+create), the secret store could not be read (with the HTTP status), the sign-in was
+refused, the token was not found where `token_attribute` or `token_from_header`
+says (or is empty, over 8192 characters or holds a character a header cannot carry),
+or the sign-in response is over 1 MiB.
+
+**What a role needs.** Storing a secret is limited to `admin` and `sc_admin` by
+this app's `[passwords]` permissions, which also stop other roles from reading its
+secrets. The input reads its secrets with its own session, so collecting needs no
+extra role.
+
+Out of scope for now: OAuth and request signing (HMAC) are not built yet.
+
 ## Security
 
+* **Secrets** live only in `storage/passwords`. Secrets and tokens of four or more
+  characters are replaced by `********` in every `restcollector.log` line and in
+  every event's text before it is written, including their URL-encoded, JSON-escaped
+  and Basic-credential forms; a secret of one to three characters is not masked.
+* **Reading a secret** is one request for that entry's exact name to splunkd's
+  management port, made through the bundled Splunk SDK with the input's own
+  session, sent directly (never through a proxy) and never redirected; the answer
+  is never logged.
+* **The password is sent only to `login_url`** (`https://`, certificate verified,
+  never redirected with its body), and the token only to the collect URL's host: the
+  authentication header is dropped when a redirect leaves the host or port.
 * **HTTPS only.** A URL that is not `https://` is refused when the input is
   saved and again before the request is sent. Certificates and host names are
   always verified (TLS 1.2 or newer); there is no setting that turns that off.
@@ -156,11 +548,19 @@ character fails the run and nothing is sent.
   place. A POST is never repeated on a redirect: a 307 or 308 is refused, and a 301, 302 or
   303 becomes a GET without the body. Only the first few KiB of a redirect's own body are read.
   A 304 or another 3xx that is not a redirect is reported as that HTTP status.
-* **Calls go only to the URL you configure** and redirects from it.
+* **Calls go only to the URLs you configure** (`collect_url`, `discover_url`, `login_url`),
+  redirects from them, and the next-page URLs they name on the same host and port (see
+  "Pagination"). A discovered item can change which path of the host you typed is called, never
+  the host or the scheme: both are typed before the first placeholder and checked again after it
+  is replaced.
+* **Retries** are bounded by fixed ceilings (at most 20, each wait at most 15 minutes, a run
+  at most an hour), and a server's `Retry-After` is read strictly and never waited for beyond 20
+  seconds, so an API cannot hold the input.
 * **Logging.** `restcollector.log` (searchable as
   `index=_internal source=*restcollector.log`) holds the collector name, method,
-  record counts, durations and failures. It never holds any part of the URL, a
-  parameter, a header or a body, and an error is described by what went wrong,
+  record and page counts, durations and failures. It never holds any part of the URL, a
+  parameter, a header, a cursor or a body (the one value from a response it holds is the label of
+  a failed discovered item, see "Discover"), and an error is described by what went wrong,
   not by the library's own text (which can hold the host name).
 * Writes to the app's objects need `admin` or `sc_admin`.
 

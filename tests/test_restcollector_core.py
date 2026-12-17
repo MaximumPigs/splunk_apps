@@ -482,6 +482,22 @@ def test_a_missing_data_field_raises_before_any_record_is_produced():
 
 def test_error_text_says_what_to_check():
     assert "HTTP 500" in core.describe_error(core.HTTPStatusError(500))
+
+
+def test_describe_error_names_the_request_by_its_setting_and_says_what_retrying_did():
+    error = core.HTTPStatusError(503)
+    assert core.describe_error(error) == "the server answered HTTP 503"
+    error.setting = "discover_url"
+    assert core.describe_error(error) == "the server answered HTTP 503 to the discover_url request"
+    error.retry_note = "gave up after 5 retries"
+    assert core.describe_error(error) == (
+        "the server answered HTTP 503 to the discover_url request; gave up after 5 retries")
+    assert core.retry_suffix(error) == "; gave up after 5 retries"
+    assert core.retry_suffix(core.HTTPStatusError(500)) == ""
+    timeout = TimeoutError("t")
+    timeout.retry_note = "gave up after 1 retry"
+    assert core.describe_error(timeout) == (
+        "the server did not answer in time (see request_timeout); gave up after 1 retry")
     assert "16 MiB" in core.describe_error(core.ResponseTooLarge())
     assert "certificate" in core.describe_error(ssl.SSLCertVerificationError("x"))
     assert "request_timeout" in core.describe_error(socket.timeout("x"))
@@ -528,7 +544,7 @@ def test_an_unknown_placeholder_is_refused_naming_the_setting_and_position():
     error = refused(collect_url=URL + "?a=${nope}")
     assert error.setting == "collect_url"
     assert str(error) == ("collect_url: position %d: unknown placeholder; " % (len(URL) + 6) +
-                          "the placeholders are earliest and latest")
+                          "the placeholders are earliest, latest, secret")
     assert "nope" not in str(error)
 
 
@@ -543,8 +559,7 @@ def test_a_bad_template_names_the_entry_and_the_part():
 
 
 @pytest.mark.parametrize("root,needs", [
-    ("token", "authentication"), ("id", "a discover step"),
-    ("state.cursor", "saved state"), ("secret:key", "secrets from storage/passwords"),
+    ("state.cursor", "saved state"),
 ])
 @pytest.mark.parametrize("where", ["url", "param_name", "param_value", "header", "body"])
 def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(root, needs, where):
@@ -558,6 +573,21 @@ def test_a_placeholder_for_a_later_feature_is_refused_saying_what_is_missing(roo
     }[where]
     error = refused(**raw)
     assert needs in str(error) and "this version has none yet" in str(error)
+    assert "position" in str(error)
+
+
+@pytest.mark.parametrize("where", ["collect_url", "collect_params", "collect_headers", "collect_body"])
+def test_id_without_a_discover_type_is_refused_naming_discover_type(where):
+    text = "${id}"
+    raw = {"collect_url": URL + ("?a=" + text if where == "collect_url" else ""),
+           "collect_params": pairs(("a", text)), "collect_headers": pairs(("X-A", text)),
+           "collect_method": "post_with_body", "collect_body": text}
+    keep = {"collect_url": raw["collect_url"], where: raw[where]}
+    if where == "collect_body":
+        keep["collect_method"] = "post_with_body"
+    error = refused(**keep)
+    assert str(error).startswith(where + ":")
+    assert "uses ${id}, which needs discover_type (see the README's Discover)" in str(error)
     assert "position" in str(error)
 
 
@@ -715,3 +745,90 @@ def test_a_field_after_earliest_or_latest_is_refused_not_sent_empty(raw):
     assert "position" in str(error)
     assert str(error).endswith("earliest and latest are numbers and have no fields; "
                                "remove the part after the dot")
+
+
+# ------------------------------------------------------------ paging requests
+
+class Page:
+    def __init__(self, url=None, params=()):
+        self.url, self.params = url, list(params)
+
+
+def test_paging_parameters_replace_the_urls_and_collect_params_same_named_values_for_get():
+    params = json.dumps([{"name": "page", "value": "9"}, {"name": "q", "value": "x y"}])
+    request = core.build_request(
+        settings(collect_url=URL + "?page=7&keep=a%20b&size=1", collect_params=params), 100, 160,
+        Page(params=[("page", "2"), ("size", "5")]))
+    query = urllib.parse.urlsplit(request.url).query
+    assert query == "keep=a%20b&q=x+y&page=2&size=5"
+
+
+def test_paging_parameters_go_in_the_form_body_for_post():
+    params = json.dumps([{"name": "page", "value": "9"}, {"name": "q", "value": "x"}])
+    request = core.build_request(settings(collect_method="post", collect_params=params), 100, 160,
+                                 Page(params=[("page", "2")]))
+    assert request.url == URL
+    assert request.body == b"q=x&page=2"
+
+
+def test_a_cursor_value_is_url_encoded_never_spliced_into_the_url():
+    request = core.build_request(settings(), 100, 160, Page(params=[("next", "a&b=c#d /e")]))
+    assert request.url == URL + "?next=a%26b%3Dc%23d+%2Fe"
+
+
+def test_a_followed_url_is_used_as_given_and_keeps_method_headers_and_body():
+    s = settings(collect_method="post_with_body", collect_body='{"a":1}', collect_params=json.dumps(
+        [{"name": "since", "value": "${earliest}"}]),
+        collect_headers=json.dumps([{"name": "X-Key", "value": "k"}]))
+    request = core.build_request(s, 100, 160, Page(url="https://api.example.test/v1/records?c=5"))
+    assert request.url == "https://api.example.test/v1/records?c=5"
+    assert request.method == "POST" and request.body == b'{"a":1}'
+    assert ("X-Key", "k") in request.headers
+
+
+def test_a_followed_url_must_still_be_https():
+    with pytest.raises(core.SettingError):
+        core.build_request(settings(), 100, 160, Page(url="http://api.example.test/x"))
+
+
+def test_no_page_changes_nothing():
+    assert core.build_request(settings(), 100, 160, None) == core.build_request(settings(), 100, 160)
+
+
+def test_parse_body_once_serves_the_records_and_the_pager():
+    parsed = core.parse_body(b'{"items":[1,2],"next":"x"}', "application/json")
+    assert parsed.is_json and parsed.data["next"] == "x"
+    assert list(core.iter_records_from(parsed, "items")) == ["1", "2"]
+    raw = core.parse_body(b" plain text ", "text/plain")
+    assert not raw.is_json and list(core.iter_records_from(raw, "items")) == ["plain text"]
+
+
+# ---------------------------------------------------------------- authentication roots
+
+def test_token_is_accepted_only_with_login_and_secret_always():
+    login = {"authentication": "login", "collect_url": URL + "?a=${token}",
+             "collect_params": pairs(("t", "${token}")), "collect_method": "post_with_body",
+             "collect_body": "${token}"}
+    assert core.parse_settings(login).authentication == "login"
+    for kind in ("none", "basic"):
+        with pytest.raises(core.SettingError) as info:
+            core.parse_settings(dict(login, authentication=kind))
+        assert "authentication = login" in str(info.value)
+    assert core.parse_settings({"collect_url": URL + "?a=${secret:k.v}",
+                                "collect_body": "${secret:k}"}).authentication == "none"
+
+
+def test_build_request_renders_token_and_secret_from_the_extra_context():
+    settings = core.parse_settings({
+        "authentication": "login", "collect_url": URL + "?a=${token}",
+        "collect_headers": pairs(("X-Key", "${secret:k}"))})
+    prepared = core.build_request(settings, 1, 2,
+                                  extra_context={"token": "T-1", "secret": lambda name: "S-" + name})
+    assert prepared.url.endswith("?a=T-1") and ("X-Key", "S-k") in prepared.headers
+
+
+def test_a_secret_without_a_resolver_is_refused_at_run_time():
+    settings = core.parse_settings({"collect_url": URL + "?a=${secret:k}"})
+    with pytest.raises(core.SettingError) as info:
+        core.build_request(settings, 1, 2)
+    assert "a secret cannot be read here" in str(info.value)

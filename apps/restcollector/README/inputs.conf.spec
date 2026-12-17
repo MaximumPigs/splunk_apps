@@ -39,8 +39,52 @@ collect_params = <JSON array>
 collect_headers = <JSON array>
 * Request headers as a JSON array of {"name": "...", "value": "..."} objects. Up to 50.
 * ${...} templates are replaced in values (names stay literal). A header whose
-* value holds a template and comes out empty is not sent. Authorization, Proxy-Authorization,
-* Cookie, Host, Content-Length, Transfer-Encoding and Connection are refused.
+* value holds a template and comes out empty is not sent. Authorization is accepted
+* only when its value holds a ${secret:<name>}. Proxy-Authorization, Cookie, Host,
+* Content-Length, Transfer-Encoding and Connection are refused.
+
+authentication = none | basic | login
+* How each request is authenticated. Default: none.
+* Every secret lives in storage/passwords (realm restcollector), never in this file.
+* A collector's own password is the entry named <collector>.password; ${secret:<name>}
+* in a template reads the entry named <name> in the same realm. An API key is a
+* header whose value is ${secret:<name>}.
+* basic: sends Authorization: Basic with username and the password.
+* login: signs in once per run at login_url, then sends the token with each request.
+* ${token} is then also available in collect_url, collect_params, collect_headers
+* and collect_body. A 401 answer causes one sign-in again and one retry.
+
+username = <string>
+* Used by basic and login. Required for them. For basic it must not hold a colon.
+* The password is the storage/passwords entry <collector>.password.
+
+login_url = <https URL>
+* Used by login. Required. The URL the sign-in request is POSTed to. Takes no ${...}.
+
+login_body = <string>
+* Used by login. The sign-in request body, up to 65536 characters; ${username},
+* ${password} and ${secret:<name>} are replaced. A body starting with { or [ is sent
+* as JSON, any other as application/x-www-form-urlencoded.
+* Default: username=${username|urlencode}&password=${password|urlencode}
+
+token_from_header = <header name>
+* Used by login. The sign-in response header that holds the token. Set this or
+* token_attribute. With neither, the whole response body (trimmed) is the token.
+
+token_attribute = <string>
+* Used by login. The dotted path of the token in a JSON sign-in response, for
+* example data.token. Set this or token_from_header.
+
+auth_header = <header name>
+* Used by login. The request header that carries the token. Default: Authorization.
+
+authorize_expression = <string>
+* Used by login. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
+
+auth_request_headers = <JSON array>
+* Used by login. Headers sent with the sign-in request only, as a JSON array of
+* {"name": "...", "value": "..."} objects. Up to 50. ${username}, ${password} and
+* ${secret:<name>} are replaced in values.
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
@@ -50,3 +94,244 @@ data_field = <string>
 * The key, as a dotted path (for example data.items), that holds the records in a
 * JSON response. A number in the path picks a list element. Blank: the body itself is
 * the array of records, or the single record.
+
+pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
+* How the next page is found. Default: none (one request per run).
+* response_body: the next-page value is an attribute of the response body.
+* response_header: the next-page value is a response header.
+* rfc5988: the next page is the Link header's rel="next" link (RFC 8288).
+* offset_limit: an offset and a limit are sent as parameters.
+* page_size: a page number and a page size are sent as parameters.
+* Each type uses only the settings below that name it; the others are ignored.
+* Events are indexed page by page. A run that fails part-way keeps the pages already
+* indexed and does not move the time range, so the next run collects them again.
+
+response_attribute = <string>
+* response_body: the dotted path of the next-page value in the body (for example
+* meta.paging.next). response_header: the header name (for example X-Next-Page).
+* Required for those two types.
+* A value that is a full https:// URL, or starts with / or ?, is followed as a URL, which
+* must be on the same host and port as collect_url. Any other value is sent as a parameter
+* named after the last part of the path (meta.paging.next sends next=<value>), replacing
+* a parameter of that name in collect_url and collect_params.
+* A missing, null or empty value is the last page.
+
+page_limit = <integer>
+* The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
+* the ceiling of 1000 pages per run. Used by every type except none. When it stops a
+* run while the API still had more pages, the log says so with a warning.
+
+last_page_expression = <condition>
+* response_body only. A condition in the app's condition language, evaluated against the
+* response body (its top-level fields are the names): more == false, meta.next == null.
+* When true, the page is the last. Blank: the attribute alone decides. Up to 4096 characters.
+
+next_relation = <string>
+* rfc5988 only. The Link relation to follow. Default: next.
+
+current_relation = <string>
+* rfc5988 only, optional. The Link relation naming the page just fetched (for example self).
+* A next link equal to it stops the run with a warning.
+
+offset_field = <string>
+* offset_limit only. The parameter carrying the offset. Default: offset.
+
+starting_offset = <integer>
+* offset_limit only. The first offset, 0 to 1000000000000. Default: 1, or 0 when
+* zero_based_index is true. Each page adds record_limit.
+
+limit_field = <string>
+* offset_limit only. The parameter carrying the page size. Default: limit.
+
+record_limit = <integer>
+* offset_limit and page_size. Records asked for per page, 1 to 100000. Default: 50.
+* A page with fewer records than this is the last.
+
+total_record_field = <string>
+* offset_limit and page_size, optional. The dotted path of the total record count in the
+* body; paging stops when that many records have been asked for.
+
+page_field = <string>
+* page_size only. The parameter carrying the page number. Default: page.
+
+starting_page = <integer>
+* page_size only. The first page, 0 to 1000000000000. Default: 1, or 0 when
+* zero_based_index is true. Each page adds 1.
+
+size_field = <string>
+* page_size only. The parameter carrying the page size. Default: size.
+
+total_page_field = <string>
+* page_size only, optional. The dotted path of the total page count in the body; paging
+* stops when that many pages have been collected.
+
+zero_based_index = <boolean>
+* offset_limit and page_size. Whether the API counts from 0. Default: false.
+* Accepts 1, 0, true, false, yes, no, t, f, on, off in any case.
+
+stop_on_empty_results = <boolean>
+* Every type except none. Stop when a page holds no records. Default: true.
+
+# ----------------------------------------------------------------- retries
+#
+# One retry policy serves every request of a collector: collect, discover and the
+# sign-in. A 2xx answer is never retried. TLS and certificate errors, an unknown
+# host and a refused connection are never retried. Each setting is checked when the
+# input is saved and on every run.
+
+retry_type = backoff | static | disabled
+* backoff: the wait before retry n is retry_interval_ms times retry_multiplier to
+* the power n-1, never more than retry_max_interval_ms. static: retry_interval_ms
+* every time. disabled: nothing is retried. Default: backoff.
+
+retry_interval_ms = <integer>
+* The first wait before a retry, in milliseconds, 0 to 20000. 0 retries at once.
+* Default: 1000.
+
+retry_limit = <integer>
+* The most retries of one request, 0 to 20. 0 means none. Default: 5.
+
+retry_multiplier = <number>
+* backoff only. 1 to 10 with at most 3 decimals. Default: 2.
+
+retry_max_interval_ms = <integer>
+* The longest single wait, 0 to 900000. Must be at least retry_interval_ms.
+* Default: 20000.
+
+retry_codes = <comma-separated list>
+* The HTTP status codes that are retried, each from 100 to 599, at most 50. A 2xx
+* code is refused. Blank means the default. Default: 429,503.
+
+honor_retry_after = <boolean>
+* When an answer in retry_codes carries the retry_after_header, wait as long as it
+* says (whole seconds or an HTTP date) instead of the computed wait, if that is 20
+* seconds or less. A longer request is not waited for: the run fails with a message
+* saying so and the next run tries again. A value that cannot be read, or a date
+* that has passed, is ignored. Default: true.
+
+retry_after_header = <header name>
+* The response header that holds the wait. Default: Retry-After.
+
+retry_connection_timeout = <boolean>
+* A request that timed out (see request_timeout) is retried once, inside
+* retry_limit. Default: true.
+
+retry_connection_reset = <boolean>
+* A connection closed or reset before the response was complete is retried, up
+* to retry_limit. A POST that was reset may be sent twice. Default: true.
+
+# ---------------------------------------------------------------- discover
+#
+# Discover works out a list of items first, then runs one collect per item, one
+# after another. Each item is ${id} in the collect settings (a text or number
+# item) or gives ${<field>} for each top-level field (an object item). The names
+# earliest, latest, secret, token, state, username and password always mean the
+# built-in value. At most 1000 items per run. See the README's Discover.
+
+discover_type = none | item_list | json_response | http_request
+* Where the items come from. Default: none (one collect, as before). The settings
+* of a type that is not chosen are ignored.
+
+discover_items = <JSON array>
+* item_list. A JSON array of text, numbers or objects; one collect per entry.
+* Required for item_list. Up to 1000 entries and 262144 characters; an entry is at
+* most 65536 characters as JSON. Repeated entries are collected once.
+
+discover_result = <JSON>
+* json_response. A hard-coded JSON value that holds the items (see
+* discover_data_field). Required for json_response. Up to 262144 characters.
+
+discover_data_field = <string>
+* json_response and http_request. The dotted path of the items in the result or
+* response. Blank: the value itself is the array of items (or the one item).
+* Must be blank for ndjson and text.
+
+discover_item_field = <string>
+* json_response and http_request. A dotted path (for example LogFile) taken from each
+* discovered record as the item. Blank: the record itself is the item. A record whose
+* value is missing, null, empty or a list is skipped, and one WARNING per run says
+* how many. Must be blank for text.
+
+discover_url = <https URL>
+* http_request. The URL to call to find the items. Required for http_request. The
+* same rules as collect_url, except that item fields are not available: ${earliest},
+* ${latest}, ${secret:<name>} and ${token} are.
+
+discover_method = get | post | post_with_body | other
+* http_request. As collect_method. Default: get.
+
+discover_verb = GET | POST | PUT | PATCH | DELETE | OPTIONS
+* http_request. As collect_verb; required when discover_method is other.
+
+discover_body = <string>
+* http_request. As collect_body, for post_with_body and other.
+
+discover_params = <JSON array>
+* http_request. As collect_params, sent with the discover request.
+
+discover_headers = <JSON array>
+* http_request. As collect_headers, sent with the discover request.
+
+discover_response_format = json | ndjson | xml | text
+* http_request. How the response is read, checked against the body only (the
+* Content-Type gives the character set and nothing else). Default: json. A body that is
+* not in the format fails discover.
+
+remove_discover_fields = <string>
+* Comma-separated names of discovered item fields that are not added to events;
+* * matches any run of characters; names are case-sensitive. Up to 100 names of up to
+* 256 characters. The fields can still be used in templates.
+
+# discover's own pagination: the same types and rules as collect's, one setting each.
+# The discover request is paged with these and never with the collect ones.
+
+discover_pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
+* As pagination_type, for the discover request. Default: as pagination_type.
+
+discover_response_attribute = <string>
+* As response_attribute, for the discover request. Default: as response_attribute.
+
+discover_page_limit = <integer>
+* As page_limit, for the discover request. Default: as page_limit.
+
+discover_last_page_expression = <condition>
+* As last_page_expression, for the discover request. Default: as last_page_expression.
+
+discover_next_relation = <string>
+* As next_relation, for the discover request. Default: as next_relation.
+
+discover_current_relation = <string>
+* As current_relation, for the discover request. Default: as current_relation.
+
+discover_offset_field = <string>
+* As offset_field, for the discover request. Default: as offset_field.
+
+discover_starting_offset = <integer>
+* As starting_offset, for the discover request. Default: as starting_offset.
+
+discover_limit_field = <string>
+* As limit_field, for the discover request. Default: as limit_field.
+
+discover_record_limit = <integer>
+* As record_limit, for the discover request. Default: as record_limit.
+
+discover_total_record_field = <string>
+* As total_record_field, for the discover request. Default: as total_record_field.
+
+discover_page_field = <string>
+* As page_field, for the discover request. Default: as page_field.
+
+discover_starting_page = <integer>
+* As starting_page, for the discover request. Default: as starting_page.
+
+discover_size_field = <string>
+* As size_field, for the discover request. Default: as size_field.
+
+discover_total_page_field = <string>
+* As total_page_field, for the discover request. Default: as total_page_field.
+
+discover_zero_based_index = <boolean>
+* As zero_based_index, for the discover request. Default: as zero_based_index.
+
+discover_stop_on_empty_results = <boolean>
+* As stop_on_empty_results, for the discover request. Default: as stop_on_empty_results.

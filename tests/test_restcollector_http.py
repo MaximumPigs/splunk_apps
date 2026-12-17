@@ -108,6 +108,21 @@ def test_a_non_2xx_answer_is_an_http_status_error_without_the_body(code):
     assert "SECRET" not in str(info.value)
 
 
+def test_a_status_error_keeps_the_response_headers_for_retry_after():
+    answer = reply(503, b"SECRET BODY", {"Retry-After": "7", "X-Other": "1"})
+    opener, _ = opener_for({"https://a.example.test/x": answer})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener)
+    headers = {name.lower(): value for name, value in info.value.headers}
+    assert headers["retry-after"] == "7"
+    assert "7" not in str(info.value) and "SECRET" not in str(info.value)
+
+
+def test_a_status_error_without_headers_has_an_empty_tuple():
+    assert core.HTTPStatusError(500).headers == ()
+    assert core.HTTPStatusError(500, [("A", "1")] * 500).headers == (("A", "1"),) * 100
+
+
 def test_transport_failures_pass_through_for_describe_error():
     for failure in (TimeoutError("t"), ConnectionResetError("r"),
                     urllib.error.URLError(ssl.SSLCertVerificationError("c"))):
@@ -341,3 +356,51 @@ def test_a_real_socket_that_trickles_is_stopped_by_the_deadline(monkeypatch):
         stop.set()
         ours.close()
         theirs.close()
+
+
+def test_fetch_returns_the_response_headers_in_order_including_repeats():
+    opener, _ = opener_for({"https://a.example.test/x": reply(
+        headers={"Content-Type": "application/json", "X-Next-Url": "/p2"})})
+    response = http.fetch(prepared(), 5, opener)
+    assert ("X-Next-Url", "/p2") in response.headers
+    assert ("Content-Type", "application/json") in response.headers
+    message = email.message.Message()
+    message["Link"] = "<a>; rel=next"
+    message["Link"] = "<b>; rel=prev"
+    answer = urllib.response.addinfourl(io.BytesIO(b"[]"), message, "https://a.example.test/x", 200)
+    answer.msg = "scripted"
+    opener, _ = opener_for({"https://a.example.test/x": answer})
+    links = [value for name, value in http.fetch(prepared(), 5, opener).headers if name == "Link"]
+    assert links == ["<a>; rel=next", "<b>; rel=prev"]
+
+
+# -------------------------------------------------------- authentication
+
+def test_fetch_returns_the_response_headers():
+    opener, _ = opener_for({"https://a.example.test/x": reply(200, b"[]", {"X-Auth-Token": "t-1234"})})
+    response = http.fetch(prepared(), 5, opener)
+    assert [(k.lower(), v) for k, v in response.headers] == [("x-auth-token", "t-1234")]
+
+
+def test_the_url_check_names_the_setting_it_was_given():
+    opener, scripted = opener_for({})
+    with pytest.raises(core.SettingError) as info:
+        http.fetch(prepared("http://a.example.test/x"), 5, opener, setting="login_url")
+    assert info.value.setting == "login_url" and scripted.seen == []
+
+
+def test_a_redirect_to_another_host_drops_the_authorization_header():
+    start = "https://a.example.test/x"
+    other = "https://b.example.test/y"
+    opener, scripted = opener_for({start: reply(302, b"", {"Location": other}), other: reply(200, b"[1]")})
+    http.fetch(prepared(start, headers=(("Authorization", "Bearer tok-1234"),)), 5, opener)
+    assert scripted.seen[0].get_header("Authorization") == "Bearer tok-1234"
+    assert scripted.seen[1].get_header("Authorization") is None
+
+
+def test_a_sign_in_post_answered_307_is_refused_and_its_body_is_not_resent():
+    start = "https://a.example.test/login"
+    opener, scripted = opener_for({start: reply(307, b"", {"Location": "https://b.example.test/y"})})
+    with pytest.raises(core.RedirectRefused):
+        http.fetch(prepared(start, "POST", (), b"password=pw"), 5, opener, setting="login_url")
+    assert len(scripted.seen) == 1

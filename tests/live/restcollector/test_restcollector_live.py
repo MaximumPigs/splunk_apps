@@ -7,6 +7,7 @@ conftest.py); the requests come from Splunk, so a test reads only what was
 indexed (``/echo`` shows what the collector sent). Stanzas are created through
 ``sandbox`` and deleted afterwards.
 """
+import base64
 import calendar
 import json
 import time
@@ -19,6 +20,10 @@ from splk.rest import SplunkError
 SCHEME = "restcollector"
 
 LOCAL_TIME_RANGE = '[{"name":"group","value":"param"},{"name":"since","value":"${earliest}"},{"name":"until","value":"${latest}"}]'
+
+
+def basic_credential(user, password):
+    return base64.b64encode(("%s:%s" % (user, password)).encode("utf-8")).decode("ascii")
 
 
 def encode(**query):
@@ -39,6 +44,21 @@ REFUSED = [
     ("malformed params", {"collect_url": "https://example.invalid/x", "collect_params": "[oops"}, "collect_params", "JSON array"),
     ("refused header", {"collect_url": "https://example.invalid/x",
                         "collect_headers": '[{"name":"Authorization","value":"x"}]'}, "collect_headers", "not accepted"),
+    ("unknown authentication", {"collect_url": "https://example.invalid/x", "authentication": "sideways"},
+     "authentication", "must be one of"),
+    ("basic without user", {"collect_url": "https://example.invalid/x", "authentication": "basic"},
+     "username", "required"),
+    ("login over http", {"collect_url": "https://example.invalid/x", "authentication": "login", "username": "u",
+                         "login_url": "http://example.invalid/login"}, "login_url", "https://"),
+    ("both token settings", {"collect_url": "https://example.invalid/x", "authentication": "login", "username": "u",
+                             "login_url": "https://example.invalid/login", "token_attribute": "a",
+                             "token_from_header": "X-T"}, "token_attribute", "cannot be set together"),
+    ("token with basic", {"collect_url": "https://example.invalid/x", "authentication": "basic", "username": "u",
+                          "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
+     "authentication = login"),
+    ("password outside the sign-in", {"collect_url": "https://example.invalid/x",
+                                      "collect_headers": '[{"name":"X-A","value":"${password}"}]'},
+     "collect_headers", "login_body"),
     ("cron interval", {"collect_url": "https://example.invalid/x", "interval": "*/5 * * * *"}, "interval", "cron"),
     ("unknown placeholder", {"collect_url": "https://example.invalid/x?a=${nope}"}, "collect_url", "position"),
     ("dunder name", {"collect_url": "https://example.invalid/x", "collect_method": "post_with_body",
@@ -47,9 +67,45 @@ REFUSED = [
      "collect_url", "no fields"),
     ("placeholder in the host", {"collect_url": "https://example.invalid${latest}/x"},
      "collect_url", "before the first placeholder"),
-    ("token not built yet", {"collect_url": "https://example.invalid/x",
-                             "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
-     "authentication"),
+    ("unknown pagination type", {"collect_url": "https://example.invalid/x", "pagination_type": "sideways"},
+     "pagination_type", "must be one of"),
+    ("body paging without an attribute", {"collect_url": "https://example.invalid/x",
+                                          "pagination_type": "response_body"},
+     "response_attribute", "required"),
+    ("page limit over the ceiling", {"collect_url": "https://example.invalid/x",
+                                     "pagination_type": "rfc5988", "page_limit": "1001"},
+     "page_limit", "0 to 1000"),
+    ("last page expression that does not parse", {"collect_url": "https://example.invalid/x",
+                                                  "pagination_type": "response_body",
+                                                  "response_attribute": "next",
+                                                  "last_page_expression": "more = false"},
+     "last_page_expression", "position"),
+    ("token needs login", {"collect_url": "https://example.invalid/x",
+                           "collect_headers": '[{"name":"X-A","value":"${token}"}]'}, "collect_headers",
+     "authentication = login"),
+    ("unknown discover type", {"collect_url": "https://example.invalid/x", "discover_type": "sideways"},
+     "discover_type", "must be one of"),
+    ("http_request without a discover url", {"collect_url": "https://example.invalid/x",
+                                             "discover_type": "http_request"}, "discover_url", "required"),
+    ("discover url over http", {"collect_url": "https://example.invalid/x", "discover_type": "http_request",
+                                "discover_url": "http://example.invalid/items"}, "discover_url", "https://"),
+    ("discover items that are not JSON", {"collect_url": "https://example.invalid/${id}",
+                                          "discover_type": "item_list", "discover_items": "[oops"},
+     "discover_items", "JSON array"),
+    ("id without a discover type", {"collect_url": "https://example.invalid/${id}"}, "collect_url",
+     "discover_type"),
+    ("secret without a name", {"collect_url": "https://example.invalid/x?a=${secret}"}, "collect_url",
+     "${secret:<name>}"),
+    ("retry limit over the ceiling", {"collect_url": "https://example.invalid/x", "retry_limit": "21"},
+     "retry_limit", "0 to 20"),
+    ("a 2xx retry code", {"collect_url": "https://example.invalid/x", "retry_codes": "503,200"},
+     "retry_codes", "a 2xx answer is never retried; remove 200"),
+    ("retry wait ceiling under the first wait", {"collect_url": "https://example.invalid/x",
+                                                 "retry_interval_ms": "5000", "retry_max_interval_ms": "1000"},
+     "retry_max_interval_ms", "at least retry_interval_ms"),
+    ("data field for text", {"collect_url": "https://example.invalid/${id}", "discover_type": "http_request",
+                             "discover_url": "https://example.invalid/items", "discover_response_format": "text",
+                             "discover_data_field": "items"}, "discover_data_field", "must be blank"),
 ]
 
 
@@ -208,3 +264,424 @@ def test_filters_in_headers_and_an_empty_header_is_not_sent(collector, events, m
     assert echoed["x-rc-default"] == "fallback"
     assert echoed["x-rc-literal"] == "${earliest}"
     assert "x-rc-gone" not in echoed
+
+
+# ------------------------------------------------------------ pagination
+
+def run_summary(collector_log, c, wait=240):
+    """The end-of-run INFO line of a collector, once it is logged, and every line so far."""
+    deadline = time.time() + wait
+    lines = []
+    while time.time() < deadline:
+        lines = collector_log(c)
+        done = [line for line in lines if " INFO " in line and " records" in line]
+        if done:
+            return done[0], lines
+        time.sleep(5)
+    pytest.fail("%s: no end-of-run line within %d s; the lines were:\n%s" % (c.stanza, wait, "\n".join(lines)))
+
+
+def indexed_ids(search, target, c):
+    rows = search('search index=%s source="%s" | spath id | table id' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    return sorted(int(r["id"]) for r in rows)
+
+
+PAGED = {"total": 12, "limit": 5}
+
+PAGING_CASES = [
+    ("body, next url", dict(pagination_type="response_body", response_attribute="next_url"), PAGED, 12, 3),
+    ("header, next url", dict(pagination_type="response_header", response_attribute="X-Next-Url"), PAGED, 12, 3),
+    ("rfc5988", dict(pagination_type="rfc5988"), PAGED, 12, 3),
+    ("offset and limit", dict(pagination_type="offset_limit", zero_based_index="true", record_limit="5",
+                              total_record_field="total"), {"total": 12}, 12, 3),
+    ("page and size", dict(pagination_type="page_size", record_limit="5", total_page_field="total_pages"),
+     {"total": 12}, 12, 3),
+    ("offset and limit, no total, short last page", dict(pagination_type="offset_limit",
+                                                         zero_based_index="true", record_limit="5"),
+     {"total": 12}, 12, 3),
+]
+
+
+@pytest.mark.parametrize("label,settings,query,count,pages", PAGING_CASES, ids=[c[0] for c in PAGING_CASES])
+def test_every_record_of_every_page_is_indexed_once(collector, collector_log, search, target, mock_url,
+                                                    label, settings, query, count, pages):
+    """Each pagination type pages through the mock's /records: ids 1..N, each once, in `pages` requests."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(**query)), data_field="items", **settings)
+    summary, lines = run_summary(collector_log, c)
+    assert "%d records, %d pages" % (count, pages) in summary, lines
+    assert indexed_ids(search, target, c) == list(range(1, count + 1))
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
+
+
+def test_stop_on_empty_results_ends_an_api_that_never_says_it_is_done(collector, collector_log, search,
+                                                                      target, mock_url):
+    """endless=1: the API always claims another page. Two full pages, one short, one empty: the run stops."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=7, limit=5, endless=1)),
+                  data_field="items", pagination_type="response_body", response_attribute="next_url")
+    summary, lines = run_summary(collector_log, c)
+    assert "7 records, 3 pages" in summary
+    assert indexed_ids(search, target, c) == list(range(1, 8))
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
+
+
+def test_page_limit_stops_the_run_with_a_warning_and_keeps_what_was_collected(collector, collector_log,
+                                                                              search, target, mock_url):
+    """page_limit = 2 of 3 pages: 10 events, a WARNING that pages were left, and no address in the log."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(**PAGED)), data_field="items",
+                  pagination_type="response_body", response_attribute="next_url", page_limit="2")
+    summary, lines = run_summary(collector_log, c)
+    assert "10 records, 2 pages" in summary
+    warnings = [line for line in lines if "WARNING" in line]
+    assert len(warnings) == 1 and "stopped after 2 pages (page_limit)" in warnings[0]
+    assert indexed_ids(search, target, c) == list(range(1, 11))
+    assert mock_url.split("//", 1)[1] not in "\n".join(lines)
+
+
+def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, collector_log, search,
+                                                                 target, mock_url):
+    """repeat_cursor=1: the API's next link is the page just fetched. The run stops with a WARNING
+    after the second page instead of looping, and the range moves on."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5, repeat_cursor=1)),
+                  data_field="items", pagination_type="rfc5988", current_relation="self")
+    summary, lines = run_summary(collector_log, c)
+    assert "10 records, 2 pages" in summary
+    assert any("WARNING" in line and "repeated one already requested" in line for line in lines)
+    assert len(indexed_ids(search, target, c)) == 10
+
+
+def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, search, target,
+                                                             mock_url):
+    """An attribute the response does not have means the first page is the last: its records are
+    indexed, the run succeeds and nothing is logged as a problem."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5)), data_field="items",
+                  pagination_type="response_body", response_attribute="no.such.attribute")
+    summary, lines = run_summary(collector_log, c)
+    assert "5 records, 1 page in" in summary
+    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+    assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
+
+
+# ---------------------------------------------------------- authentication
+
+def read_all_logs(search):
+    rows = search("search index=_internal source=*restcollector.log | table _raw", earliest="-2h", latest="+1d")
+    return "\n".join(row["_raw"] for row in rows)
+
+
+def test_basic_authentication_indexes_what_the_mock_returns(
+        collector, events, mock_url, mock_credentials, secret, new_stanza, search):
+    """basic: username in the input, the password in storage/passwords as <collector>.password,
+    read through the bundled Splunk SDK (splunkd's access log shows its User-Agent)."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  authentication="basic", username=user)
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    spl = ('search index=_internal sourcetype=splunkd_access '
+           '"/storage/passwords/restcollector%%3A%s.password%%3A" | table _raw' % stanza)
+    deadline = time.time() + 90
+    while True:
+        lines = [r["_raw"] for r in search(spl, earliest="-1h", latest="+1d")]
+        if lines or time.time() > deadline:
+            break
+        time.sleep(5)  # the access log is monitored, so a line lands a few seconds late
+    assert lines and all('"splunk-sdk-python/' in line for line in lines), lines
+
+
+@pytest.mark.parametrize("label,extra,path", [
+    ("attribute", {"token_attribute": "data.token"}, "/auth/login"),
+    ("header", {"token_from_header": "X-Auth-Token"}, "/auth/login"),
+    ("plain text", {}, "/auth/login?plain=1"),
+    ("json body", {"token_attribute": "token",
+                   "login_body": '{"username":"${username}","password":"${password}"}'}, "/auth/login"),
+], ids=["attribute", "header", "plain-text", "json-body"])
+def test_login_signs_in_once_and_sends_the_token(
+        label, extra, path, collector, events, mock_url, mock_credentials, secret, new_stanza, collector_log):
+    """login: the token comes from an attribute, a header or the plain body, and the
+    default Authorization: Bearer header carries it to /auth/bearer."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?total=3" % mock_url, data_field="items",
+                  authentication="login", username=user, login_url=mock_url + path, **extra)
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    assert not [line for line in collector_log(c) if "ERROR" in line]
+
+
+def test_the_token_is_available_in_a_header(
+        collector, events, mock_url, mock_credentials, secret, new_stanza):
+    """${token} in collect_headers reaches an API that reads the token from its own header."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?header=x-api-token&total=2" % mock_url,
+                  data_field="items", authentication="login", username=user,
+                  login_url=mock_url + "/auth/login", token_attribute="data.token",
+                  collect_headers='[{"name":"X-Api-Token","value":"${token}"}]')
+    assert len(events(c, 2)) == 2
+
+
+def test_a_stored_secret_is_sent_in_an_authorization_header(
+        collector, events, mock_url, mock_credentials, secret, new_stanza):
+    """An API key is a header whose value is ${secret:<name>}."""
+    user, password = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".apikey", basic_credential(user, password))
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  collect_headers=json.dumps([{"name": "Authorization",
+                                               "value": "Basic ${secret:%s.apikey}" % stanza}]))
+    assert len(events(c, 3)) == 3
+
+
+def test_credentials_are_masked_in_events_and_logs_and_not_readable_from_conf(
+        collector, events, mock_url, mock_credentials, secret, new_stanza, search, target, splunk):
+    """/echo reflects the request: the Authorization value is masked in the event, neither
+    the password nor its base64 form is in the index or restcollector.log, and conf holds neither."""
+    user, password = mock_credentials
+    credential = basic_credential(user, password)
+    stanza = new_stanza()
+    secret(stanza + ".password", password)
+    c = collector(stanza=stanza, collect_url="%s/echo" % mock_url, data_field="headers",
+                  authentication="basic", username=user)
+    (row,) = events(c, 1)
+    assert json.loads(row["_raw"])["authorization"] == "********"
+    everything = "\n".join(r["_raw"] for r in search(
+        'search index=%s source="%s" | table _raw' % (target.test_index, c.source), earliest="-1h", latest="+1d"))
+    everything += read_all_logs(search)
+    for value in (password, credential):
+        assert value not in everything
+    # The input is read back through the three places conf shows it.
+    seen = ""
+    for path in ("/servicesNS/-/-/configs/conf-inputs", "/servicesNS/-/-/data/inputs/restcollector",
+                 "/servicesNS/nobody/restcollector/configs/conf-passwords"):
+        seen += json.dumps(splunk.request("GET", path, {"count": 0}))
+    assert stanza in seen
+    assert password not in seen and credential not in seen
+
+
+def test_a_wrong_stored_password_logs_one_clear_error_and_indexes_nothing(
+        collector, collector_log, mock_url, mock_credentials, secret, new_stanza, search, target):
+    user, _ = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", "wrong-password-0000")
+    c = collector(stanza=stanza, collect_url="%s/auth/basic?total=3" % mock_url, data_field="items",
+                  authentication="basic", username=user)
+    lines = collector_log(c, wait=150)
+    assert lines and "ERROR" in lines[0] and "HTTP 401 again after signing in again" in lines[0]
+    assert "wrong-password-0000" not in "\n".join(lines)
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"
+
+
+def test_a_missing_password_says_where_to_store_it(collector, collector_log, mock_url, mock_credentials):
+    user, _ = mock_credentials
+    c = collector(collect_url="%s/auth/basic?total=3" % mock_url, authentication="basic", username=user)
+    lines = collector_log(c, wait=150)
+    assert lines and "the password is not stored" in lines[0]
+    assert "realm restcollector and name %s.password" % c.stanza in lines[0]
+
+
+def test_a_refused_sign_in_logs_which_credentials_to_check(
+        collector, collector_log, mock_url, mock_credentials, secret, new_stanza):
+    user, _ = mock_credentials
+    stanza = new_stanza()
+    secret(stanza + ".password", "wrong-password-0000")
+    c = collector(stanza=stanza, collect_url="%s/auth/bearer?total=3" % mock_url, authentication="login",
+                  username=user, login_url=mock_url + "/auth/login", token_attribute="data.token")
+    lines = collector_log(c, wait=150)
+    assert lines and "the sign-in request was refused (HTTP 401)" in lines[0]
+
+
+def test_a_role_that_can_list_passwords_but_is_not_admin_cannot_read_the_secrets(
+        splunk, sandbox, secret, new_stanza):
+    """The README's claim for the [passwords] permissions: a role holding
+    list_storage_passwords, which is not admin or sc_admin, cannot read this app's
+    secrets, while an admin can."""
+    name = new_stanza() + ".password"
+    path = "/servicesNS/nobody/restcollector/storage/passwords/" + urllib.parse.quote(
+        "restcollector:%s:" % name, safe="")
+    secret(name, "role-check-value-0000")
+    # The premise: the entry exists and an admin reads it.
+    entry = splunk.request("GET", path)["entry"][0]["content"]
+    assert entry["clear_password"] == "role-check-value-0000"
+    role = sandbox.create_role(label="rc_lister", imported_roles="user")
+    splunk.request("POST", "/services/authorization/roles/%s" % role,
+                   {"capabilities": "list_storage_passwords"})
+    user, password = sandbox.create_user(roles=[role], label="rc_lister")
+    client = splunk.as_user(user, password)
+    with pytest.raises(SplunkError) as info:
+        client.request("GET", path)
+    assert info.value.status in (403, 404)
+    listed = client.request("GET", "/servicesNS/-/restcollector/storage/passwords", {"count": 0})
+    assert "role-check-value-0000" not in json.dumps(listed)
+
+
+# --------------------------------------------------------------- discover
+
+def wait_for_line(collector_log, collector, marker, timeout=180):
+    """The collector's log lines once one holds ``marker`` (the summary comes after the events)."""
+    deadline = time.time() + timeout
+    lines = []
+    while time.time() < deadline:
+        lines = collector_log(collector)
+        if any(marker in line for line in lines):
+            return lines
+        time.sleep(5)
+    pytest.fail("no log line with %r for %s within %d s; lines:\n%s" % (marker, collector.stanza, timeout,
+                                                                     "\n".join(lines)))
+
+
+def test_discover_by_http_request_collects_every_items_records(collector, events, collector_log, mock_url):
+    """Discover pages through /items (3 items, 2 per page), then one collect per item: every item's
+    records are indexed, the item's fields are added after the record's own, and the summary says so."""
+    c = collector(discover_type="http_request", discover_url="%s/items?count=3&limit=2" % mock_url,
+                  discover_data_field="items", discover_pagination_type="response_body",
+                  discover_response_attribute="next_url",
+                  collect_url="%s/records?total=2&wrap=none&group=${id|urlencode}" % mock_url)
+    rows = events(c, 6)
+    records = [json.loads(r["_raw"]) for r in rows]
+    assert sorted(r["group"] for r in records) == ["item-1"] * 2 + ["item-2"] * 2 + ["item-3"] * 2
+    assert sorted(r["id"] for r in records) == [1, 1, 1, 2, 2, 2], "the record's own id wins over the item's"
+    assert {r["LogFile"] for r in records if r["group"] == "item-2"} == {"/logs/item-2.log"}
+    lines = wait_for_line(collector_log, c, "discovered items")
+    assert any("INFO" in line and "6 records from 3 discovered items" in line for line in lines), lines
+    assert not [line for line in lines if "ERROR" in line or "WARNING" in line]
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in "\n".join(lines)
+
+
+FORMATS = [
+    ("ndjson", {"format": "ndjson"}, {"discover_response_format": "ndjson"}, "${id}"),
+    ("xml", {"format": "xml"}, {"discover_response_format": "xml", "discover_data_field": "item"}, "${id}"),
+    ("text", {"format": "text"}, {"discover_response_format": "text"}, "${id}"),
+]
+
+
+@pytest.mark.parametrize("label,query,settings,item", FORMATS, ids=[f[0] for f in FORMATS])
+def test_each_discover_response_format_gives_the_items(collector, events, mock_url, label, query, settings, item):
+    """ndjson, xml and text responses each give item-1 and item-2 (xml: the element's fields)."""
+    c = collector(discover_type="http_request", discover_url="%s/items?%s" % (mock_url, encode(count=2, **query)),
+                  collect_url="%s/records?total=1&wrap=none&group=%s" % (mock_url, item), **settings)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["item-1", "item-2"]
+
+
+def test_discover_item_field_takes_one_value_and_remove_discover_fields_leaves_fields_out(
+        collector, events, mock_url):
+    """discover_item_field=LogFile makes each record's LogFile the item; with object items,
+    remove_discover_fields=Log* keeps LogFile out of the events while ${LogFile} still works."""
+    c = collector(discover_type="http_request", discover_url="%s/items?count=2&format=ndjson" % mock_url,
+                  discover_response_format="ndjson", discover_item_field="LogFile",
+                  collect_url="%s/records?total=1&wrap=none&group=${id|urlencode}" % mock_url)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["/logs/item-1.log", "/logs/item-2.log"]
+    assert not any("LogFile" in r["_raw"] for r in rows), "a scalar item adds no fields"
+
+    c = collector(discover_type="http_request", discover_url="%s/items?count=2" % mock_url,
+                  discover_data_field="items", remove_discover_fields="Log*",
+                  collect_url="%s/records?total=1&wrap=none&group=${LogFile|urlencode}" % mock_url)
+    rows = events(c, 2)
+    records = [json.loads(r["_raw"]) for r in rows]
+    assert sorted(r["group"] for r in records) == ["/logs/item-1.log", "/logs/item-2.log"]
+    assert not any("LogFile" in r for r in records)
+    assert sorted(r["id"] for r in records) == [1, 1], "the record's own id still wins"
+
+
+STATIC = [
+    ("item_list", {"discover_type": "item_list", "discover_items": '["a", {"id": "b"}]'}),
+    ("json_response", {"discover_type": "json_response", "discover_data_field": "r",
+                       "discover_result": '{"r": [{"id": "a"}, {"id": "b"}]}'}),
+]
+
+
+@pytest.mark.parametrize("label,settings", STATIC, ids=[s[0] for s in STATIC])
+def test_a_fixed_list_of_items_collects_once_per_item(collector, events, mock_url, label, settings):
+    c = collector(collect_url="%s/records?total=1&wrap=none&group=${id|urlencode}" % mock_url, **settings)
+    rows = events(c, 2)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["a", "b"]
+
+
+def test_one_failed_item_does_not_stop_the_others(collector, events, collector_log, mock_url):
+    """The middle item answers HTTP 500: items 1 and 3 are indexed, one ERROR names item 2 and the
+    status, the summary says the range was not moved, and no line holds the mock's address."""
+    c = collector(discover_type="item_list",
+                  discover_items='[{"code":"200","g":"a"},{"code":"500","g":"b"},{"code":"200","g":"c"}]',
+                  collect_url="%s/status/${code}?total=2&wrap=none&group=${g}" % mock_url)
+    rows = events(c, 4)
+    assert sorted(json.loads(r["_raw"])["group"] for r in rows) == ["a", "a", "c", "c"]
+    lines = wait_for_line(collector_log, c, "discovered items collected")
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 2, lines
+    assert "item 2 of 3: failed: the server answered HTTP 500" in errors[0]
+    assert ("2 of 3 discovered items collected, 1 failed; 4 records; the time range was not moved, "
+            "so the next run covers it again for every item") in errors[1]
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in "\n".join(lines)
+
+
+def test_discover_over_the_cap_fails_the_run_and_collects_nothing(collector, collector_log, mock_url, search, target):
+    """1001 discovered items is more than a run can collect: one ERROR with the count, no collect, no event."""
+    c = collector(discover_type="http_request", discover_url="%s/records?total=1001&wrap=none" % mock_url,
+                  collect_url="%s/records?total=1&wrap=none&group=${id}" % mock_url)
+    lines = wait_for_line(collector_log, c, "discover failed")
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1 and "discover failed: found 1001 items, more than the 1000 a run can collect" in errors[0]
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"
+
+
+# ---------------------------------------------------------------- retries
+
+def event_count(search, target, c):
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    return rows[0]["count"]
+
+
+def test_a_failing_endpoint_is_retried_then_leaves_one_error_and_no_event(collector, collector_log, mock_url, search, target):
+    """A 503 that never clears: one retry line, then one ERROR that names the request by its
+    setting and says it gave up; no part of the address is logged and nothing is indexed."""
+    c = collector(collect_url="%s/status/503?%s" % (mock_url, encode(marker="q-secret-31337")),
+                  retry_type="static", retry_interval_ms="1000", retry_limit="1")
+    lines = wait_for_line(collector_log, c, "gave up after 1 retry", timeout=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1, lines
+    assert ("failed: the server answered HTTP 503 to the collect_url request; gave up after 1 retry"
+            in errors[0])
+    retries = [line for line in lines if "; retry " in line]
+    assert len(retries) == 1 and " INFO " in retries[0]
+    assert "the collect_url request was answered HTTP 503; retry 1 of 1 in 1.0 s" in retries[0]
+    joined = "\n".join(lines)
+    assert "q-secret-31337" not in joined and "/status" not in joined
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in joined
+    assert event_count(search, target, c) == "0"
+
+
+def test_an_endpoint_that_recovers_is_collected_after_retries(collector, events, collector_log, mock_url):
+    """The mock answers 503 for a minute and then like /records: the run waits and retries until
+    it succeeds, indexes every record once, logs the retries and no error."""
+    until = int(time.time()) + 60
+    c = collector(collect_url="%s/status/503?%s" % (mock_url, encode(
+        total=3, wrap="none", fail_until=until)),
+                  retry_type="static", retry_interval_ms="20000", retry_limit="8")
+    rows = events(c, 3, timeout=240)
+    assert len(rows) == 3
+    lines = wait_for_line(collector_log, c, " retr", timeout=60)
+    assert any("; retry " in line and " INFO " in line for line in lines), lines
+    assert not [line for line in lines if " ERROR " in line], lines
+    assert any("GET 3 records" in line and " retr" in line for line in lines), lines
+
+
+def test_a_server_that_asks_for_a_long_wait_is_not_waited_for(collector, collector_log, mock_url, search, target):
+    """Retry-After: 120 is more than the 20 seconds a run waits: one request, one ERROR that says
+    so, nothing indexed."""
+    c = collector(collect_url="%s/status/429?retry_after=120" % mock_url)
+    lines = wait_for_line(collector_log, c, "the next run tries again", timeout=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1 and "the server asked to wait 120 s, more than the 20 s a run waits" in errors[0]
+    assert not [line for line in lines if "; retry " in line], lines
+    assert event_count(search, target, c) == "0"
