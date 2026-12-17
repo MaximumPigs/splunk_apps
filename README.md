@@ -154,6 +154,16 @@ world-writable or needlessly executable.
 It also refuses to build when `[launcher] version` and `[id] version` in
 `app.conf` disagree, which AppInspect treats as a failure.
 
+Pass `--source-date-epoch <seconds>` and two builds of the same sources are
+byte-identical (`cmp` reports nothing): the tar members and the gzip header carry
+that one time, and the header holds no file name. The header can only hold
+`0` to `4294967295`, so a value outside that range is refused before anything
+is written.
+
+The archive is written as `<name>.spl.partial` and renamed when complete, so a
+build that fails or is interrupted leaves no truncated `.spl` behind, and an
+earlier build of the same version stays as it was.
+
 ## CI
 
 [`ci.yml`](.github/workflows/ci.yml) runs on every pull request and push to
