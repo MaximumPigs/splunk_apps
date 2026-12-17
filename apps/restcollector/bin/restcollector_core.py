@@ -141,10 +141,20 @@ class ResponseError(Exception):
     """The response cannot be turned into records. ``str()`` is safe to log."""
 
 
+# The response headers kept on a status error, for the one that matters
+# (Retry-After). Bounded, and never logged.
+MAX_ERROR_HEADERS = 100
+
+
 class HTTPStatusError(Exception):
-    def __init__(self, status):
+    """A non-2xx answer. ``setting`` (set when the request is sent) names the
+    request in messages; ``headers`` is a tuple of (name, value)."""
+
+    def __init__(self, status, headers=()):
         Exception.__init__(self, "HTTP %d" % status)
         self.status = status
+        self.headers = tuple(headers)[:MAX_ERROR_HEADERS]
+        self.setting = None
 
 
 class ResponseTooLarge(Exception):
@@ -751,9 +761,21 @@ def display_name(stanza):
 
 # ------------------------------------------------------------ error text
 
+def retry_suffix(exc):
+    """``"; <what retrying did>"`` for a failure that was retried or refused a
+    retry, else an empty string."""
+    note = getattr(exc, "retry_note", None)
+    return "; %s" % note if isinstance(note, str) and note else ""
+
+
 def describe_error(exc):
-    """Fixed text for a failure, naming what to check. Never ``str(exc)``:
-    a certificate error holds the host name and an HTTP error can hold a URL."""
+    """Fixed text for a failure, naming what to check, and what retrying did.
+    Never ``str(exc)``: a certificate error holds the host name and an HTTP
+    error can hold a URL."""
+    return _describe(exc) + retry_suffix(exc)
+
+
+def _describe(exc):
     # An authentication or secret-store failure carries its own fixed text.
     safe_text = getattr(exc, "safe_text", None)
     if isinstance(safe_text, str):
@@ -763,7 +785,9 @@ def describe_error(exc):
     if isinstance(exc, ResponseError):
         return str(exc)
     if isinstance(exc, HTTPStatusError):
-        return "the server answered HTTP %d" % exc.status
+        # Named by its setting, not its URL: a path can hold an account id or token.
+        where = " to the %s request" % exc.setting if exc.setting else ""
+        return "the server answered HTTP %d%s" % (exc.status, where)
     if isinstance(exc, ResponseTooLarge):
         return ("the response is larger than the %d MiB limit; nothing was indexed"
                 % MAX_RESPONSE_MIB)

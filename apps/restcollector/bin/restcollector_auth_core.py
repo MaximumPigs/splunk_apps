@@ -417,14 +417,17 @@ class AuthSession(object):
                 if exc.status in (401, 403) and self.auth.uses_password:
                     raise AuthError(
                         "the sign-in request was refused (HTTP %d); check the user name and the "
-                        "password stored as %s" % (exc.status, own_secret_name(self.stanza, "password")))
+                        "password stored as %s%s" % (exc.status, own_secret_name(self.stanza, "password"),
+                                                 core.retry_suffix(exc)))
                 if exc.status in (401, 403):
                     # The password is not part of this sign-in, so naming it
                     # would send the admin to the wrong place.
                     raise AuthError(
                         "the sign-in request was refused (HTTP %d); check login_body, "
-                        "auth_request_headers and the secrets they use" % exc.status)
-                raise AuthError("the sign-in request failed: the server answered HTTP %d" % exc.status)
+                        "auth_request_headers and the secrets they use%s"
+                        % (exc.status, core.retry_suffix(exc)))
+                raise AuthError("the sign-in request failed: the server answered HTTP %d%s"
+                                % (exc.status, core.retry_suffix(exc)))
             except core.ResponseTooLarge:
                 raise AuthError("the sign-in response is larger than 1 MiB")
             except core.RedirectRefused:

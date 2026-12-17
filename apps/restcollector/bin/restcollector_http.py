@@ -159,6 +159,12 @@ def _read_capped(resp, cap, clock):
     return b"".join(chunks)
 
 
+def _pairs(headers):
+    """The (name, value) pairs of an error's headers, whatever type holds them."""
+    items = getattr(headers, "items", None)
+    return list(items()) if items else []
+
+
 def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.monotonic,
           setting="collect_url"):
     """Send one prepared request; return ``Response`` for a 2xx answer.
@@ -180,7 +186,7 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
         exc.close()
         if status in REDIRECT_CODES:
             raise RedirectRefused()
-        raise HTTPStatusError(status)
+        raise HTTPStatusError(status, _pairs(exc.headers))
     try:
         status = getattr(resp, "status", None) or resp.getcode()
         body = _read_capped(resp, cap, clock)

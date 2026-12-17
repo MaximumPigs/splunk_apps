@@ -57,6 +57,16 @@ of seconds from 1 to 300` points at the field to correct.
 | `total_page_field` | blank | `page_size` only: dotted path of the total page count in the body. |
 | `zero_based_index` | `false` | `offset_limit` and `page_size`: the API counts from 0. Accepts `1 0 true false yes no t f on off` in any case. |
 | `stop_on_empty_results` | `true` | Every type except `none`: stop when a page holds no records. |
+| `retry_type` | `backoff` | `backoff`, `static` or `disabled`; see "Retries". |
+| `retry_interval_ms` | `1000` | The first wait before a retry, 0 to 20000 milliseconds; `0` retries at once. |
+| `retry_limit` | `5` | The most retries of one request, 0 to 20; `0` means none. |
+| `retry_multiplier` | `2` | `backoff` only: 1 to 10, at most 3 decimals. |
+| `retry_max_interval_ms` | `20000` | The longest single wait, 0 to 900000 milliseconds; at least `retry_interval_ms`. |
+| `retry_codes` | `429,503` | Comma-separated status codes (100 to 599, at most 50) that are retried. A 2xx code is refused. Blank means the default. |
+| `honor_retry_after` | `true` | Wait as long as the server asks, up to 20 seconds. |
+| `retry_after_header` | `Retry-After` | The response header that holds the wait. |
+| `retry_connection_timeout` | `true` | Retry a request that timed out, once. |
+| `retry_connection_reset` | `true` | Retry a connection that was closed before the response was complete. |
 | `discover_type` | `none` | `none`, `item_list`, `json_response` or `http_request`; see "Discover". |
 | `discover_items` | | `item_list`: a JSON array of text, numbers or objects. Required then. |
 | `discover_result` | | `json_response`: a JSON value that holds the items. Required then. |
@@ -285,6 +295,54 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
 
+## Retries
+
+Every request of a collector is retried by the same rules: the collect request and
+each of its pages, the discover request and each of its pages, and the sign-in
+request. They are set by the ten retry settings in the table above (`retry_type` to `retry_connection_reset`); each is
+checked when the input is saved (a message that names the setting) and on every run.
+
+* **What is retried.** An answer whose status is in `retry_codes` (`429` and `503` by
+  default), a request that timed out (once, whatever `retry_limit` is), and a connection that
+  was closed or reset before the response was complete. A 2xx answer is never retried, and
+  a 2xx code in `retry_codes` is refused when the input is saved. Every other status (a 400,
+  401, 404 or 500, for example) is an error at once.
+* **What is never retried**: a TLS or certificate error (retrying cannot fix it, and it may
+  mean someone is intercepting the connection), a host name that does not resolve, a refused
+  connection, a redirect that is refused, and a response over the size limit.
+* **The wait.** `backoff` waits `retry_interval_ms` before the first retry and multiplies by
+  `retry_multiplier` for each later one (1, 2, 4, 8 seconds with the defaults), never more than
+  `retry_max_interval_ms`. `static` waits `retry_interval_ms` every time. `disabled`, or
+  `retry_limit = 0`, retries nothing (a timeout and a reset included).
+* **Retry-After.** With `honor_retry_after` on, an answer in `retry_codes` that carries the
+  header named by `retry_after_header` is waited for as long as it says, in whole seconds or as an
+  HTTP date, instead of the computed wait. A server that asks for more than 20 seconds is not
+  waited for: the run ends with an error that says how long it asked for, and the next scheduled
+  run tries again. A value that cannot be read, or a date that has passed, is ignored and the
+  computed wait is used. With `honor_retry_after` off the header is ignored.
+* **The run's time.** A run, retries included, may take at most 90% of `interval`, and never more
+  than 3600 seconds, so runs cannot pile up. A retry is made only if its wait plus one more
+  `request_timeout` still fits; otherwise the run ends with an error that names the limit. With a
+  short `interval` and the default `request_timeout` of 30 seconds there may be no room for any
+  retry: raise the `interval` or lower `request_timeout`.
+* **When it gives up.** A request that still fails is one ERROR line that names the request by
+  its setting, never its address: `the server answered HTTP 503 to the collect_url request;
+  gave up after 5 retries`. No event is written from an error answer's body, and the time range
+  does not move, so the next run covers it again. Pages already indexed stay indexed.
+* **In the log.** Each retry is one INFO line, for example `the collect_url request was answered
+  HTTP 503; retry 1 of 5 in 1.0 s` (or `timed out`, or `lost its connection`; the request is
+  `discover_url` or `login_url` for those). A run that succeeded after retries says so in its
+  summary line (`GET 3 records, 2 retries in 5.1 s`).
+* **A reset POST may be sent twice**, because the input cannot know whether the server saw the
+  first one. Set `retry_connection_reset = false` for an API that cannot take that.
+* **Stopping.** When the input process receives SIGTERM it stops: a wait ends at once, a request
+  that is on the wire is abandoned, no further request is made and the page being written is
+  finished. The run logs one WARNING (`stopped: Splunk asked the input to stop; the time range was
+  not moved`) and the next run covers the range again.
+
+The 401 that signs in again (see "Authentication") is separate: it is not a retry and does not
+count against `retry_limit`.
+
 ## Discover
 
 Discover works out a list of items first, then runs one collect per item, one after
@@ -360,7 +418,7 @@ pagination applies to each item on its own (its own `page_limit`).
 **When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
 range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
 does not stop the others: it logs one `ERROR` naming the item and the cause,
-`collector orders: item 2 of 3 (id b): failed: the server answered HTTP 500` (the label is the
+`collector orders: item 2 of 3 (id b): failed: the server answered HTTP 500 to the collect_url request` (the label is the
 item's `${id}` when it has a plain one, printable ASCII, at most 64 characters, secrets masked;
 otherwise only its number). Authentication that is refused, or an output that cannot be written,
 ends the run instead, because every item would fail the same way. At the end:
@@ -452,7 +510,8 @@ password again (`basic`, so a changed password is picked up) and retries that on
 request once. A second 401 ends the run with `the server answered HTTP 401 again
 after signing in again; check the credentials`, and the time range does not move.
 With `authentication = none` a 401 is an ordinary HTTP error. The sign-in request
-itself is never retried: a 401 or 403 from it ends the run.
+itself is never signed in again on a 401 or 403 (that ends the run); like every request it
+is retried for the status codes in `retry_codes` (see "Retries").
 
 **Failures** are logged as one ERROR line naming the collector, with fixed text and
 never a value: the password is not stored (the line names the realm and entry to
@@ -494,6 +553,9 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   "Pagination"). A discovered item can change which path of the host you typed is called, never
   the host or the scheme: both are typed before the first placeholder and checked again after it
   is replaced.
+* **Retries** are bounded by fixed ceilings (at most 20, each wait at most 15 minutes, a run
+  at most an hour), and a server's `Retry-After` is read strictly and never waited for beyond 20
+  seconds, so an API cannot hold the input.
 * **Logging.** `restcollector.log` (searchable as
   `index=_internal source=*restcollector.log`) holds the collector name, method,
   record and page counts, durations and failures. It never holds any part of the URL, a

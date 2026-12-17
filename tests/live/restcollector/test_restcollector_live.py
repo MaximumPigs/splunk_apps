@@ -96,6 +96,13 @@ REFUSED = [
      "discover_type"),
     ("secret without a name", {"collect_url": "https://example.invalid/x?a=${secret}"}, "collect_url",
      "${secret:<name>}"),
+    ("retry limit over the ceiling", {"collect_url": "https://example.invalid/x", "retry_limit": "21"},
+     "retry_limit", "0 to 20"),
+    ("a 2xx retry code", {"collect_url": "https://example.invalid/x", "retry_codes": "503,200"},
+     "retry_codes", "a 2xx answer is never retried; remove 200"),
+    ("retry wait ceiling under the first wait", {"collect_url": "https://example.invalid/x",
+                                                 "retry_interval_ms": "5000", "retry_max_interval_ms": "1000"},
+     "retry_max_interval_ms", "at least retry_interval_ms"),
     ("data field for text", {"collect_url": "https://example.invalid/${id}", "discover_type": "http_request",
                              "discover_url": "https://example.invalid/items", "discover_response_format": "text",
                              "discover_data_field": "items"}, "discover_data_field", "must be blank"),
@@ -625,3 +632,56 @@ def test_discover_over_the_cap_fails_the_run_and_collects_nothing(collector, col
     rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
                   earliest="-1h", latest="+1d")
     assert rows[0]["count"] == "0"
+
+
+# ---------------------------------------------------------------- retries
+
+def event_count(search, target, c):
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    return rows[0]["count"]
+
+
+def test_a_failing_endpoint_is_retried_then_leaves_one_error_and_no_event(collector, collector_log, mock_url, search, target):
+    """A 503 that never clears: one retry line, then one ERROR that names the request by its
+    setting and says it gave up; no part of the address is logged and nothing is indexed."""
+    c = collector(collect_url="%s/status/503?%s" % (mock_url, encode(marker="q-secret-31337")),
+                  retry_type="static", retry_interval_ms="1000", retry_limit="1")
+    lines = wait_for_line(collector_log, c, "gave up after 1 retry", timeout=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1, lines
+    assert ("failed: the server answered HTTP 503 to the collect_url request; gave up after 1 retry"
+            in errors[0])
+    retries = [line for line in lines if "; retry " in line]
+    assert len(retries) == 1 and " INFO " in retries[0]
+    assert "the collect_url request was answered HTTP 503; retry 1 of 1 in 1.0 s" in retries[0]
+    joined = "\n".join(lines)
+    assert "q-secret-31337" not in joined and "/status" not in joined
+    assert mock_url.split("//", 1)[1].split("/", 1)[0] not in joined
+    assert event_count(search, target, c) == "0"
+
+
+def test_an_endpoint_that_recovers_is_collected_after_retries(collector, events, collector_log, mock_url):
+    """The mock answers 503 for a minute and then like /records: the run waits and retries until
+    it succeeds, indexes every record once, logs the retries and no error."""
+    until = int(time.time()) + 60
+    c = collector(collect_url="%s/status/503?%s" % (mock_url, encode(
+        total=3, wrap="none", fail_until=until)),
+                  retry_type="static", retry_interval_ms="20000", retry_limit="8")
+    rows = events(c, 3, timeout=240)
+    assert len(rows) == 3
+    lines = wait_for_line(collector_log, c, " retr", timeout=60)
+    assert any("; retry " in line and " INFO " in line for line in lines), lines
+    assert not [line for line in lines if " ERROR " in line], lines
+    assert any("GET 3 records" in line and " retr" in line for line in lines), lines
+
+
+def test_a_server_that_asks_for_a_long_wait_is_not_waited_for(collector, collector_log, mock_url, search, target):
+    """Retry-After: 120 is more than the 20 seconds a run waits: one request, one ERROR that says
+    so, nothing indexed."""
+    c = collector(collect_url="%s/status/429?retry_after=120" % mock_url)
+    lines = wait_for_line(collector_log, c, "the next run tries again", timeout=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1 and "the server asked to wait 120 s, more than the 20 s a run waits" in errors[0]
+    assert not [line for line in lines if "; retry " in line], lines
+    assert event_count(search, target, c) == "0"

@@ -482,6 +482,22 @@ def test_a_missing_data_field_raises_before_any_record_is_produced():
 
 def test_error_text_says_what_to_check():
     assert "HTTP 500" in core.describe_error(core.HTTPStatusError(500))
+
+
+def test_describe_error_names_the_request_by_its_setting_and_says_what_retrying_did():
+    error = core.HTTPStatusError(503)
+    assert core.describe_error(error) == "the server answered HTTP 503"
+    error.setting = "discover_url"
+    assert core.describe_error(error) == "the server answered HTTP 503 to the discover_url request"
+    error.retry_note = "gave up after 5 retries"
+    assert core.describe_error(error) == (
+        "the server answered HTTP 503 to the discover_url request; gave up after 5 retries")
+    assert core.retry_suffix(error) == "; gave up after 5 retries"
+    assert core.retry_suffix(core.HTTPStatusError(500)) == ""
+    timeout = TimeoutError("t")
+    timeout.retry_note = "gave up after 1 retry"
+    assert core.describe_error(timeout) == (
+        "the server did not answer in time (see request_timeout); gave up after 1 retry")
     assert "16 MiB" in core.describe_error(core.ResponseTooLarge())
     assert "certificate" in core.describe_error(ssl.SSLCertVerificationError("x"))
     assert "request_timeout" in core.describe_error(socket.timeout("x"))

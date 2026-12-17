@@ -3,6 +3,9 @@ import io
 import json
 import logging
 import os
+import signal
+import threading
+import time
 import urllib.error
 import xml.etree.ElementTree as ET
 
@@ -12,6 +15,7 @@ import restcollector as rc
 import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_paginationcore as pagination
+import restcollector_retrycore as retry
 
 STANZA = "restcollector://my_collector"
 HOST = "secret-host.example.test"
@@ -28,10 +32,10 @@ class FakeWriter:
 
 
 class Reply:
-    def __init__(self, body=b"[]", status=200, content_type="application/json"):
+    def __init__(self, body=b"[]", status=200, content_type="application/json", headers=None):
         self.body = io.BytesIO(body)
         self.status = status
-        self.headers = {"Content-Type": content_type}
+        self.headers = dict({"Content-Type": content_type}, **(headers or {}))
 
     def read(self, n=-1):
         return self.body.read(n)
@@ -54,7 +58,7 @@ class Transport:
             # A body stream, as the real opener always supplies: on Python 3.9 an
             # HTTPError built with fp=None raises KeyError from close().
             raise urllib.error.HTTPError(
-                request.full_url, answer.status, "scripted", {}, io.BytesIO(b""))
+                request.full_url, answer.status, "scripted", answer.headers, io.BytesIO(b""))
         return answer
 
 
@@ -70,11 +74,44 @@ def env(tmp_path):
         handler.close()
 
 
-def run(env, transport, params=None, now=NOW, writer=None, secrets=None):
+class FakeTime:
+    """A clock that only moves when something waits, so a retry never sleeps for real.
+
+    It stands in for the monotonic clock, the wall clock and the stop signal
+    (whose ``wait`` is the one place a run sleeps)."""
+
+    def __init__(self, wall=NOW):
+        self.now = 1000.0
+        self.wall_start = wall
+        self.waits = []
+        self.requested = False
+        self.in_flight = False
+        self.on_wait = None
+
+    def clock(self):
+        return self.now
+
+    def wall(self):
+        return self.wall_start + (self.now - 1000.0)
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        if self.on_wait:
+            self.on_wait(len(self.waits))
+        if self.requested:
+            return True
+        self.now += seconds
+        return False
+
+
+def run(env, transport, params=None, now=NOW, writer=None, secrets=None, fake=None):
     params = dict({"collect_url": URL, "interval": "60"}, **(params or {}))
     writer = writer or FakeWriter()
+    fake = fake or FakeTime()
     ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
-                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None)
+                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None,
+                    clock=fake.clock, wall=fake.wall, stop=fake)
+    run.fake = fake
     return ok, writer
 
 
@@ -137,7 +174,7 @@ def test_a_failed_run_writes_nothing_and_does_not_move_the_range(env):
 
 
 def test_a_first_failed_run_leaves_no_state(env):
-    ok, _ = run(env, Transport(TimeoutError("slow")))
+    ok, _ = run(env, Transport(TimeoutError("slow")), {"retry_type": "disabled"})
     assert not ok
     assert not os.path.exists(state_file(env))
     assert "request_timeout" in log_text(env)
@@ -265,6 +302,8 @@ def test_nothing_in_the_log_holds_the_url_headers_params_or_body(env):
         "collect_params": json.dumps([{"name": "key", "value": secrets[1]}]),
         "collect_method": "post_with_body",
         "collect_body": secrets[2],
+        # What each failure logs, one request each; retries have their own test.
+        "retry_type": "disabled",
     }
     failures = [Reply(b"x", status=500), TimeoutError(HOST), ConnectionResetError(HOST),
                 core.ResponseError("data_field was not found"), RuntimeError(URL),
@@ -358,6 +397,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
                 "auth_request_headers"}
     expected |= set(pagination.SETTING_NAMES)
     expected |= set(discovercore.SETTING_NAMES)
+    expected |= set(retry.SETTING_NAMES)
     assert set(args) == expected
     for name, node in args.items():
         assert node.find("description").text
@@ -412,8 +452,11 @@ def paged(env, transport, params=None, writer=None, **kwargs):
             "response_attribute": "next_url"}
     base.update(params or {})
     writer = writer or FakeWriter()
+    fake = kwargs.get("fake") or FakeTime()
     ok = rc.collect(STANZA, base, env["checkpoints"], writer, opener=transport, now=NOW,
-                    flush=kwargs.get("flush", lambda: None))
+                    flush=kwargs.get("flush", lambda: None), clock=fake.clock, wall=fake.wall,
+                    stop=fake)
+    paged.fake = fake
     return ok, writer
 
 
@@ -927,8 +970,11 @@ def discovered(env, transport, params=None, **kwargs):
     base.update(params or {})
     writer = kwargs.pop("writer", None) or FakeWriter()
     secrets = kwargs.pop("secrets", None)
+    fake = kwargs.pop("fake", None) or FakeTime()
     ok = rc.collect(STANZA, base, env["checkpoints"], writer, opener=transport, now=NOW,
-                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None)
+                    flush=lambda: None, read_secret=secrets.get if secrets is not None else None,
+                    clock=fake.clock, wall=fake.wall, stop=fake)
+    discovered.fake = fake
     return ok, writer
 
 
@@ -1234,7 +1280,8 @@ def test_an_item_field_named_like_a_built_in_never_replaces_it(env):
 def test_no_log_line_holds_a_url_parameter_header_body_or_item_value_but_the_label(env):
     params = {"discover_params": '[{"name":"key","value":"param-secret-555"}]',
               "discover_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]',
-              "collect_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]'}
+              "collect_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]',
+              "retry_type": "disabled"}
     for first in (Reply(b"x", status=500), TimeoutError(HOST), reply_json([{"id": "a", "secretfield": "field-secret-1"}])):
         answers = [first]
         if not isinstance(first, (BaseException,)) and first.status == 200:
@@ -1307,3 +1354,344 @@ def test_validate_input_refuses_bad_discover_settings_naming_them(env, monkeypat
     with pytest.raises(ValueError) as info:
         rc.RestCollector().validate_input(Definition(**parameters))
     assert str(info.value).startswith(setting + ":")
+
+
+# ---------------------------------------------------------------- retries
+
+def retry_lines(env):
+    return [line for line in log_text(env).splitlines() if "; retry " in line]
+
+
+def test_a_503_then_a_200_indexes_the_records_and_moves_the_range(env):
+    transport = Transport(Reply(status=503), Reply(b'[{"id":1},{"id":2}]'))
+    ok, writer = run(env, transport)
+    assert ok and [e.data for e in writer.events] == ['{"id":1}', '{"id":2}']
+    assert len(transport.requests) == 2
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+    lines = retry_lines(env)
+    assert len(lines) == 1 and " INFO " in lines[0]
+    assert "collector my_collector: the collect_url request was answered HTTP 503; " \
+           "retry 1 of 5 in 1.0 s" in lines[0]
+    assert "GET 2 records, 1 retry in" in log_text(env)
+    assert run.fake.waits == [1.0]
+
+
+def test_the_waits_grow_and_the_success_line_counts_the_retries(env):
+    transport = Transport(Reply(status=429), Reply(status=503), Reply(status=503), Reply())
+    ok, _ = run(env, transport)
+    assert ok and run.fake.waits == [1.0, 2.0, 4.0]
+    assert "GET 0 records, 3 retries in" in log_text(env)
+
+
+def test_a_run_that_needed_no_retry_says_nothing_about_them(env):
+    run(env, Transport(Reply()))
+    assert "retr" not in log_text(env)
+
+
+def test_a_503_that_never_clears_is_one_error_and_writes_nothing(env):
+    transport = Transport(*[Reply(b'[{"id":1}]', status=503) for _ in range(6)])
+    # A 10 minute interval: a 60 second one leaves the run too little time for 5 retries.
+    ok, writer = run(env, transport, {"interval": "600"})
+    assert not ok and writer.events == [] and len(transport.requests) == 6
+    assert not os.path.exists(state_file(env))
+    assert len(error_lines(env)) == 1
+    assert ("collector my_collector: failed: the server answered HTTP 503 to the collect_url "
+            "request; gave up after 5 retries") in error_lines(env)[0]
+    assert len(retry_lines(env)) == 5
+
+
+def test_a_run_that_fails_after_a_range_was_saved_leaves_the_range_where_it_was(env):
+    run(env, Transport(Reply()), now=NOW)
+    ok, _ = run(env, Transport(*[Reply(status=503)] * 6), {"retry_limit": "2"}, now=NOW + 60)
+    assert not ok and core.decode_state(open(state_file(env)).read()) == NOW
+
+
+@pytest.mark.parametrize("code", [400, 404, 500])
+def test_a_status_outside_the_codes_is_an_error_and_not_retried(env, code):
+    transport = Transport(Reply(b'[{"id":1}]', status=code))
+    ok, writer = run(env, transport)
+    assert not ok and writer.events == [] and len(transport.requests) == 1
+    assert "the server answered HTTP %d to the collect_url request" % code in log_text(env)
+    assert "retr" not in log_text(env)
+
+
+def test_the_body_of_an_error_answer_is_never_indexed(env):
+    body = b'[{"id": 1, "secret": "from-an-error-body"}]'
+    ok, writer = run(env, Transport(Reply(body, status=500)))
+    assert not ok and writer.events == []
+    assert "from-an-error-body" not in log_text(env)
+
+
+def test_a_server_that_asks_for_a_wait_is_waited_for(env):
+    transport = Transport(Reply(status=503, headers={"Retry-After": "3"}), Reply())
+    ok, _ = run(env, transport)
+    assert ok and run.fake.waits == [3.0]
+    assert "retry 1 of 5 in 3.0 s" in log_text(env)
+
+
+def test_a_server_that_asks_for_more_than_twenty_seconds_ends_the_run_with_a_clear_error(env):
+    transport = Transport(Reply(status=429, headers={"Retry-After": "120"}), Reply())
+    ok, writer = run(env, transport)
+    assert not ok and len(transport.requests) == 1 and run.fake.waits == []
+    assert ("the server answered HTTP 429 to the collect_url request; not retried: the server "
+            "asked to wait 120 s, more than the 20 s a run waits; the next run tries again"
+            in log_text(env))
+    assert not os.path.exists(state_file(env))
+
+
+def test_retry_after_is_ignored_when_honouring_is_off(env):
+    transport = Transport(Reply(status=503, headers={"Retry-After": "120"}), Reply())
+    ok, _ = run(env, transport, {"honor_retry_after": "false"})
+    assert ok and run.fake.waits == [1.0]
+
+
+def test_a_timeout_is_retried_once_and_then_the_run_fails(env):
+    transport = Transport(TimeoutError(HOST), TimeoutError(HOST), Reply())
+    ok, _ = run(env, transport)
+    assert not ok and len(transport.requests) == 2
+    text = log_text(env)
+    assert "the collect_url request timed out; retry 1 of 1 in 1.0 s" in text
+    assert "failed: the server did not answer in time (see request_timeout); gave up after 1 retry" in text
+    assert HOST not in text
+
+
+def test_a_reset_is_retried_and_the_run_recovers(env):
+    transport = Transport(ConnectionResetError(HOST), Reply(b"[1]"))
+    ok, writer = run(env, transport)
+    assert ok and len(writer.events) == 1
+    assert "the collect_url request lost its connection; retry 1 of 5 in 1.0 s" in log_text(env)
+
+
+def test_a_certificate_error_is_never_retried(env):
+    import ssl
+    transport = Transport(urllib.error.URLError(ssl.SSLCertVerificationError(HOST)), Reply())
+    ok, _ = run(env, transport)
+    assert not ok and len(transport.requests) == 1 and "retr" not in log_text(env)
+
+
+def test_retries_can_be_turned_off(env):
+    transport = Transport(Reply(status=503), Reply())
+    ok, _ = run(env, transport, {"retry_type": "disabled"})
+    assert not ok and len(transport.requests) == 1
+
+
+def test_the_run_stops_retrying_when_the_next_try_would_pass_its_time_limit(env):
+    # interval 10 -> a 9 s budget; a request may take 30 s, so no retry fits.
+    transport = Transport(Reply(status=503), Reply())
+    ok, _ = run(env, transport, {"interval": "10"})
+    assert not ok and len(transport.requests) == 1 and run.fake.waits == []
+    assert ("not retried: the run's time limit of 9 s (90% of interval, at most 3600 s) "
+            "would pass") in log_text(env)
+
+
+def test_no_retry_line_holds_the_address_a_header_or_the_body(env):
+    params = {"collect_headers": '[{"name":"X-Api-Key","value":"sk-live-777"}]',
+              "collect_params": '[{"name":"key","value":"param-secret-555"}]'}
+    run(env, Transport(Reply(status=503), TimeoutError(URL), ConnectionResetError(URL), Reply()),
+        params)
+    run(env, Transport(*[Reply(status=503)] * 6), params)
+    text = log_text(env)
+    assert "retry 1 of" in text
+    for forbidden in (HOST, "private", "path-9f8e", "abc123", "sk-live-777", "param-secret-555"):
+        assert forbidden not in text
+
+
+def test_a_failed_page_two_is_retried_and_page_one_is_indexed_once(env):
+    transport = Transport(
+        page_reply([1, 2], "https://%s/records?cursor=2" % HOST), Reply(status=503),
+        page_reply([3], None))
+    ok, writer = paged(env, transport)
+    assert ok and [e.data for e in writer.events] == ["1", "2", "3"]
+    assert len(transport.requests) == 3
+    assert "3 records, 2 pages, 1 retry in" in log_text(env)
+
+
+def test_a_failed_page_two_that_never_clears_keeps_page_one_and_does_not_move_the_range(env):
+    transport = Transport(page_reply([1, 2], "https://%s/records?cursor=2" % HOST),
+                          *[Reply(status=503)] * 6)
+    ok, writer = paged(env, transport)
+    assert not ok and [e.data for e in writer.events] == ["1", "2"]
+    assert not os.path.exists(state_file(env))
+    assert "failed on page 2: the server answered HTTP 503 to the collect_url request; gave up" in log_text(env)
+
+
+def test_the_sign_in_request_is_retried_and_named_by_its_setting(env):
+    transport = Transport(Reply(status=503), login_json(), Reply(b"[1]"))
+    ok, writer = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert ok and len(writer.events) == 1
+    assert "the login_url request was answered HTTP 503; retry 1 of 5" in log_text(env)
+    assert sent(transport, 1)[1] == LOGIN
+
+
+def test_a_sign_in_that_keeps_failing_says_what_retrying_did(env):
+    transport = Transport(*[Reply(status=503)] * 3)
+    ok, _ = run(env, transport, dict(LOGGED, retry_limit="2"), secrets={OWN: PASSWORD})
+    assert not ok and len(transport.requests) == 3
+    assert ("the sign-in request failed: the server answered HTTP 503; gave up after 2 retries"
+            in log_text(env))
+
+
+def test_a_refused_sign_in_is_still_not_retried(env):
+    transport = Transport(Reply(status=403), Reply())
+    ok, _ = run(env, transport, LOGGED, secrets={OWN: PASSWORD})
+    assert not ok and len(transport.requests) == 1
+
+
+def test_the_discover_request_is_retried_and_named_by_its_setting(env):
+    transport = Transport(Reply(status=503), reply_json(["a"]), Reply(b"[1]"))
+    ok, writer = discovered(env, transport)
+    assert ok and len(writer.events) == 1
+    assert "the discover_url request was answered HTTP 503; retry 1 of 5" in log_text(env)
+    assert "1 discovered item, 1 retry in" in log_text(env)
+
+
+def test_a_collect_request_of_one_item_is_retried(env):
+    transport = Transport(reply_json(["a", "b"]), Reply(status=503), Reply(b"[1]"), Reply(b"[2]"))
+    ok, writer = discovered(env, transport)
+    assert ok and len(writer.events) == 2
+    assert "2 discovered items, 1 retry in" in log_text(env)
+
+
+def test_a_401_that_signs_in_again_is_not_a_retry_and_is_not_counted_against_the_limit(env):
+    transport = Transport(login_json("old"), Reply(status=401), login_json("new"), Reply(b"[1]"))
+    ok, writer = run(env, transport, dict(LOGGED, retry_limit="0"), secrets={OWN: PASSWORD})
+    assert ok and len(writer.events) == 1 and run.fake.waits == []
+    assert "retr" not in log_text(env)
+    assert sent(transport, 3)[2]["authorization"] == "Bearer new"
+
+
+def test_validate_input_refuses_a_bad_retry_setting_by_name(env, monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    (home / "var" / "log" / "splunk").mkdir(parents=True)
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    for parameters, setting in (
+            ({"retry_limit": "21"}, "retry_limit"),
+            ({"retry_codes": "200"}, "retry_codes"),
+            ({"retry_type": "never"}, "retry_type")):
+        with pytest.raises(ValueError) as info:
+            rc.RestCollector().validate_input(Definition(collect_url=URL, **parameters))
+        assert str(info.value).startswith(setting + ":")
+    rc.RestCollector().validate_input(Definition(
+        collect_url=URL, retry_type="static", retry_limit="3", retry_codes="500, 502"))
+
+
+def test_a_bad_retry_setting_fails_the_run_naming_it(env):
+    ok, _ = run(env, Transport(Reply()), {"retry_multiplier": "99"})
+    assert not ok and "retry_multiplier: must be a number from 1 to 10" in log_text(env)
+
+
+# ------------------------------------------------------------------ stop
+
+@pytest.fixture
+def real_stop():
+    """The module's own stop signal with its SIGTERM handler installed, as
+    stream_events does, restored afterwards."""
+    previous = signal.signal(signal.SIGTERM, rc.STOP.handler)
+    rc.STOP.clear()
+    yield rc.STOP
+    signal.signal(signal.SIGTERM, previous)
+    rc.STOP.clear()
+
+
+def sigterm_after(seconds):
+    timer = threading.Timer(seconds, os.kill, (os.getpid(), signal.SIGTERM))
+    timer.start()
+    return timer
+
+
+def test_sigterm_during_a_retry_wait_ends_the_run_at_once(env, real_stop):
+    timer = sigterm_after(0.3)
+    started = time.monotonic()
+    transport = Transport(Reply(status=503), Reply(b"[1]"))
+    writer = FakeWriter()
+    params = {"collect_url": URL, "interval": "600", "retry_interval_ms": "20000"}
+    ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=NOW,
+                    flush=lambda: None)
+    timer.join()
+    assert not ok and time.monotonic() - started < 5
+    assert len(transport.requests) == 1 and writer.events == []
+    assert not os.path.exists(state_file(env))
+    text = log_text(env)
+    assert ("WARNING collector my_collector: stopped: Splunk asked the input to stop; the time "
+            "range was not moved") in text
+    assert "ERROR" not in text
+
+
+def test_sigterm_during_a_request_abandons_it(env, real_stop):
+    class Slow:
+        def __init__(self):
+            self.requests = []
+
+        def open(self, request, timeout=None):
+            self.requests.append(request)
+            time.sleep(10)
+            raise AssertionError("the request was not abandoned")
+
+    timer = sigterm_after(0.3)
+    started = time.monotonic()
+    ok = rc.collect(STANZA, {"collect_url": URL, "interval": "600"}, env["checkpoints"],
+                    FakeWriter(), opener=Slow(), now=NOW, flush=lambda: None)
+    timer.join()
+    assert not ok and time.monotonic() - started < 5
+    assert "stopped: Splunk asked the input to stop" in log_text(env)
+    assert rc.STOP.in_flight is False
+
+
+def test_a_stop_asked_for_while_a_page_is_written_lets_the_page_finish_and_asks_for_no_more(env):
+    fake = FakeTime()
+
+    class Writer(FakeWriter):
+        def write_event(self, event):
+            FakeWriter.write_event(self, event)
+            fake.requested = True  # what the handler does outside a request
+
+    transport = Transport(page_reply([1, 2, 3], "https://%s/records?cursor=3" % HOST),
+                          page_reply([4], None))
+    ok, writer = paged(env, transport, writer=Writer(), fake=fake)
+    assert not ok and [e.data for e in writer.events] == ["1", "2", "3"]
+    assert len(transport.requests) == 1
+    assert not os.path.exists(state_file(env))
+    assert "stopped: Splunk asked the input to stop" in log_text(env)
+
+
+def test_stopped_is_not_swallowed_by_a_discovered_item_failing(env):
+    fake = FakeTime()
+    fake.requested = False
+
+    def on_wait(_count):
+        fake.requested = True
+
+    fake.on_wait = on_wait
+    transport = Transport(reply_json(["a", "b"]), Reply(status=503), Reply(b"[1]"), Reply(b"[2]"))
+    ok, writer = discovered(env, transport, fake=fake)
+    assert not ok and writer.events == [] and len(transport.requests) == 2
+    text = log_text(env)
+    assert "stopped: Splunk asked the input to stop" in text
+    assert "discovered items collected" not in text
+
+
+def test_stream_events_installs_the_handler_and_puts_the_old_one_back(env):
+    seen = []
+
+    class Inputs:
+        metadata = {"checkpoint_dir": env["checkpoints"]}
+        inputs = {"restcollector://one": {"collect_url": URL, "interval": "60"},
+                  "restcollector://two": {"collect_url": URL, "interval": "60"}}
+
+    original = rc.collect
+
+    def fake_collect(stanza, params, checkpoint_dir, writer, **kwargs):
+        seen.append((stanza, signal.getsignal(signal.SIGTERM)))
+        rc.STOP.request()  # Splunk asks to stop during the first stanza
+        return True
+
+    before = signal.getsignal(signal.SIGTERM)
+    rc.collect = fake_collect
+    try:
+        rc.RestCollector().stream_events(Inputs, FakeWriter())
+    finally:
+        rc.collect = original
+        rc.STOP.clear()
+    assert [stanza for stanza, _ in seen] == ["restcollector://one"]
+    assert seen[0][1] == rc.STOP.handler
+    assert signal.getsignal(signal.SIGTERM) == before

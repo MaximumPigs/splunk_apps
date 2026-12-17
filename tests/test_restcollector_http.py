@@ -108,6 +108,21 @@ def test_a_non_2xx_answer_is_an_http_status_error_without_the_body(code):
     assert "SECRET" not in str(info.value)
 
 
+def test_a_status_error_keeps_the_response_headers_for_retry_after():
+    answer = reply(503, b"SECRET BODY", {"Retry-After": "7", "X-Other": "1"})
+    opener, _ = opener_for({"https://a.example.test/x": answer})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener)
+    headers = {name.lower(): value for name, value in info.value.headers}
+    assert headers["retry-after"] == "7"
+    assert "7" not in str(info.value) and "SECRET" not in str(info.value)
+
+
+def test_a_status_error_without_headers_has_an_empty_tuple():
+    assert core.HTTPStatusError(500).headers == ()
+    assert core.HTTPStatusError(500, [("A", "1")] * 500).headers == (("A", "1"),) * 100
+
+
 def test_transport_failures_pass_through_for_describe_error():
     for failure in (TimeoutError("t"), ConnectionResetError("r"),
                     urllib.error.URLError(ssl.SSLCertVerificationError("c"))):

@@ -30,6 +30,7 @@ import logging
 import logging.handlers
 import os
 import re
+import signal
 import sys
 import time
 import urllib.parse
@@ -45,6 +46,7 @@ import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
 import restcollector_http as http  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
+import restcollector_retrycore as retry  # noqa: E402
 import restcollector_secrets as secrets  # noqa: E402
 
 LOGGER_NAME = "restcollector"
@@ -55,6 +57,8 @@ log = logging.getLogger(LOGGER_NAME)
 # Every secret and token of the run in progress. Cleared when a run starts and
 # ends, so one collector's values never mask (or outlive into) another's.
 redactor = auth_core.Redactor()
+# Set when Splunk asks the input to stop (SIGTERM, see stream_events).
+STOP = retry.StopSignal()
 
 
 def setup_logging(log_dir=None):
@@ -251,6 +255,31 @@ _DISCOVER_ARGUMENTS = (
 )
 
 
+_RETRY_ARGUMENTS = (
+    ("retry_type", "Retry type (retry_type)", "backoff (default: each wait is longer), static (the "
+     "same wait every time) or disabled. Applies to every request of the collector.", False),
+    ("retry_interval_ms", "Retry interval in ms (retry_interval_ms)", "The first wait before a "
+     "retry, 0 to 20000. 0 retries at once. Default 1000.", False),
+    ("retry_limit", "Retry limit (retry_limit)", "The most retries of one request, 0 to 20. 0 "
+     "means none. Default 5.", False),
+    ("retry_multiplier", "Retry multiplier (retry_multiplier)", "backoff only: each wait is the "
+     "one before times this, 1 to 10. Default 2.", False),
+    ("retry_max_interval_ms", "Longest retry wait in ms (retry_max_interval_ms)", "The longest "
+     "single wait, 0 to 900000, at least retry_interval_ms. Default 20000.", False),
+    ("retry_codes", "Retry on status codes (retry_codes)", "Comma-separated HTTP status codes "
+     "that are retried, for example 429,503 (the default). A 2xx code is refused.", False),
+    ("honor_retry_after", "Honour Retry-After (honor_retry_after)", "true (default): wait as long "
+     "as the server asks, up to 20 seconds; a longer request is not waited for and the next run "
+     "tries again.", False),
+    ("retry_after_header", "Retry-After header (retry_after_header)", "The response header that "
+     "holds the wait. Default Retry-After.", False),
+    ("retry_connection_timeout", "Retry a timeout (retry_connection_timeout)", "true (default): a "
+     "request that timed out is retried once.", False),
+    ("retry_connection_reset", "Retry a reset (retry_connection_reset)", "true (default): a "
+     "connection closed before the response was complete is retried.", False),
+)
+
+
 def discover_arguments():
     """The discover settings, and discover's own copy of every pagination setting."""
     names = "|".join(sorted(paging.SETTING_NAMES, key=len, reverse=True))
@@ -288,7 +317,7 @@ class _Fatal(Exception):
 class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
-    def __init__(self, stanza, name, writer, flush, session, send, earliest, latest):
+    def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -298,6 +327,13 @@ class _Run(object):
         self.earliest = earliest
         self.latest = latest
         self.progress = _Progress()
+        # A one-item list: the send function adds to it, every line reads it.
+        self.retried = retried
+
+
+def _retry_text(retried):
+    """``", 2 retries"`` for the success line of a run that needed some."""
+    return ", %s" % retry.retry_count_text(retried[0]) if retried[0] else ""
 
 
 def _to_sink(call, item, *args):
@@ -434,7 +470,7 @@ def _count_text(count, noun):
 MAX_LISTED_FAILURES = 50
 
 
-def _collect_items(run, settings, pagination, discover, items, started):
+def _collect_items(run, settings, pagination, discover, items, started, clock=time.monotonic):
     """One collect task per discovered item, one after another. Returns True
     when every task succeeded."""
     name, progress = run.name, run.progress
@@ -473,13 +509,14 @@ def _collect_items(run, settings, pagination, discover, items, started):
                   if failed > MAX_LISTED_FAILURES else "")
         return False
     extra_pages = ", %d pages" % pages if pagination.type != "none" else ""
-    log.info("collector %s: %s %s from %s%s in %.1f s", name, method, _count_text(records, "record"),
-             _count_text(total, "discovered item"), extra_pages, time.monotonic() - started)
+    log.info("collector %s: %s %s from %s%s%s in %.1f s", name, method, _count_text(records, "record"),
+             _count_text(total, "discovered item"), extra_pages, _retry_text(run.retried),
+             clock() - started)
     return True
 
 
 def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush=None,
-            read_secret=None):
+            read_secret=None, clock=time.monotonic, wall=time.time, stop=None):
     """One run of one collector. Returns True when it succeeded.
 
     ``read_secret(name)`` returns a stored secret or None; it is called only
@@ -495,9 +532,15 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     With a discover type the run first works out a list of items, then collects
     once per item, one after another. The range moves only when discover and
     every item succeeded.
+
+    Every request is retried as the retry settings say, inside the run's time
+    budget. ``clock``, ``wall`` and ``stop`` (what waits, and says when Splunk
+    asked the input to stop) are injectable for tests.
     """
     name = core.display_name(stanza)
-    started = time.monotonic()
+    stop = STOP if stop is None else stop
+    started = clock()
+    retried = [0]
     progress = _Progress()
     redactor.clear()
     try:
@@ -506,9 +549,29 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         auth = auth_core.parse_auth(params, settings)
         discover = discovercore.parse_discover(params, settings, auth)
         timeout = settings.timeout
+        policy = retry.parse_retry(params)
+        budget = retry.run_budget(settings.interval)
+        deadline = started + budget
+
+        def on_retry(setting, exc, kind, number, of, seconds):
+            # The request is named by its setting, never its URL.
+            log.info("collector %s: the %s request %s; retry %d of %d in %.1f s",
+                     name, setting, retry.cause_text(exc, kind), number, of, seconds)
 
         def send(prepared, setting="collect_url", cap=core.MAX_RESPONSE_BYTES):
-            return http.fetch(prepared, timeout, opener, cap=cap, setting=setting)
+            def attempt():
+                # A stop request raises only while a request is on the wire, so
+                # a page being written is always finished.
+                stop.in_flight = True
+                try:
+                    return http.fetch(prepared, timeout, opener, cap=cap, setting=setting)
+                finally:
+                    stop.in_flight = False
+
+            response, used = retry.send_with_retries(
+                attempt, policy, setting, timeout, deadline, budget, clock, wall, stop, on_retry)
+            retried[0] += used
+            return response
 
         def unreadable(_name):
             raise auth_core.SecretStoreError(0)
@@ -523,7 +586,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                         "covering one interval instead", name)
             previous = None
         earliest, latest = core.time_range(previous, now, settings.interval)
-        run = _Run(stanza, name, writer, flush, session, send, earliest, latest)
+        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried)
         run.progress = progress
 
         if discover.type == "none":
@@ -531,8 +594,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             count, pages, method = _collect_pages(run, settings, pagination)
             save_state(path, latest)
             extra = ", %d page%s" % (pages, "" if pages == 1 else "s") if progress.paginating else ""
-            log.info("collector %s: %s %d records%s in %.1f s", name, method,
-                     count, extra, time.monotonic() - started)
+            log.info("collector %s: %s %d records%s%s in %.1f s", name, method,
+                     count, extra, _retry_text(retried), clock() - started)
             return True
 
         progress.stage = "discover"
@@ -546,10 +609,14 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             log.info("collector %s: discover found no items; nothing to collect", name)
             return True
         progress.stage = "collect"
-        if not _collect_items(run, settings, pagination, discover, items, started):
+        if not _collect_items(run, settings, pagination, discover, items, started, clock):
             return False
         save_state(path, latest)
         return True
+    except retry.Stopped:
+        log.warning("collector %s: stopped: Splunk asked the input to stop; the time range was "
+                    "not moved", name)
+        return False
     except _Fatal as fatal:
         log.error("collector %s: failed: %s", name, core.describe_error(fatal.cause))
         return False
@@ -560,6 +627,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         log.error("collector %s: %s: %s", name, where, core.describe_error(exc))
         return False
     finally:
+        stop.in_flight = False
         redactor.clear()
 
 
@@ -571,7 +639,7 @@ class RestCollector(Script):
         scheme.use_external_validation = True
         scheme.use_single_instance = False
         text = Argument.data_type_string
-        for name, title, description, required in SCHEME_ARGUMENTS + discover_arguments():
+        for name, title, description, required in SCHEME_ARGUMENTS + _RETRY_ARGUMENTS + discover_arguments():
             scheme.add_argument(Argument(name, title=title, description=description,
                                          data_type=text, required_on_create=required,
                                          required_on_edit=False))
@@ -586,6 +654,7 @@ class RestCollector(Script):
             paging.parse_pagination(parameters)
             auth = auth_core.parse_auth(parameters, settings)
             discovercore.parse_discover(parameters, settings, auth)
+            retry.parse_retry(parameters)
         except core.SettingError as exc:
             # Named like every other line, so the log says which collector it was.
             log.error("collector %s: validation refused it: %s",
@@ -607,8 +676,25 @@ class RestCollector(Script):
                                                   inputs.metadata.get("session_key")))
             return reader[0](name)
 
-        for stanza, params in inputs.inputs.items():
-            collect(stanza, params, checkpoint_dir, ew, read_secret=read_secret)
+        # Splunk stops an input with SIGTERM. Without a handler the process
+        # would die mid-page; with one, a wait ends at once, a request on the
+        # wire is abandoned, and the page being written is finished.
+        STOP.clear()
+        previous = None
+        if hasattr(signal, "SIGTERM"):
+            try:
+                previous = signal.signal(signal.SIGTERM, STOP.handler)
+            except ValueError:
+                # Not the main thread: signals cannot be handled here.
+                previous = None
+        try:
+            for stanza, params in inputs.inputs.items():
+                if STOP.requested:
+                    break
+                collect(stanza, params, checkpoint_dir, ew, read_secret=read_secret)
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

@@ -172,6 +172,54 @@ zero_based_index = <boolean>
 stop_on_empty_results = <boolean>
 * Every type except none. Stop when a page holds no records. Default: true.
 
+# ----------------------------------------------------------------- retries
+#
+# One retry policy serves every request of a collector: collect, discover and the
+# sign-in. A 2xx answer is never retried. TLS and certificate errors, an unknown
+# host and a refused connection are never retried. Each setting is checked when the
+# input is saved and on every run.
+
+retry_type = backoff | static | disabled
+* backoff: the wait before retry n is retry_interval_ms times retry_multiplier to
+* the power n-1, never more than retry_max_interval_ms. static: retry_interval_ms
+* every time. disabled: nothing is retried. Default: backoff.
+
+retry_interval_ms = <integer>
+* The first wait before a retry, in milliseconds, 0 to 20000. 0 retries at once.
+* Default: 1000.
+
+retry_limit = <integer>
+* The most retries of one request, 0 to 20. 0 means none. Default: 5.
+
+retry_multiplier = <number>
+* backoff only. 1 to 10 with at most 3 decimals. Default: 2.
+
+retry_max_interval_ms = <integer>
+* The longest single wait, 0 to 900000. Must be at least retry_interval_ms.
+* Default: 20000.
+
+retry_codes = <comma-separated list>
+* The HTTP status codes that are retried, each from 100 to 599, at most 50. A 2xx
+* code is refused. Blank means the default. Default: 429,503.
+
+honor_retry_after = <boolean>
+* When an answer in retry_codes carries the retry_after_header, wait as long as it
+* says (whole seconds or an HTTP date) instead of the computed wait, if that is 20
+* seconds or less. A longer request is not waited for: the run fails with a message
+* saying so and the next run tries again. A value that cannot be read, or a date
+* that has passed, is ignored. Default: true.
+
+retry_after_header = <header name>
+* The response header that holds the wait. Default: Retry-After.
+
+retry_connection_timeout = <boolean>
+* A request that timed out (see request_timeout) is retried once, inside
+* retry_limit. Default: true.
+
+retry_connection_reset = <boolean>
+* A connection closed or reset before the response was complete is retried, up
+* to retry_limit. A POST that was reset may be sent twice. Default: true.
+
 # ---------------------------------------------------------------- discover
 #
 # Discover works out a list of items first, then runs one collect per item, one
