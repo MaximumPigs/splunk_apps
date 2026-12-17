@@ -1,7 +1,10 @@
 """Fixtures for live tests: tests that run SPL on a real Splunk target.
 
-Live tests are skipped unless ``SPLK_LIVE=1`` is set, which ``splk test --live``
-and ``splk dev`` do for you. That keeps plain ``pytest`` and CI offline.
+Live tests are not collected at all unless ``SPLK_LIVE=1`` is set, which
+``splk test --live`` and ``splk dev`` do for you. That keeps plain ``pytest``,
+the release workflow and CI offline. Not collecting (rather than skipping)
+matters: every live test module imports ``splk``, which lives in the
+development instance, not in this repository.
 
 Layout: one directory per app, ``tests/live/<app>/test_*.py``, so ``splk dev
 <app>`` runs only that app's live tests.
@@ -16,25 +19,41 @@ import os
 
 import pytest
 
-from splk import config, paths, stages
-from splk.rest import SplunkClient, SplunkError
-# Every live test runs inside the environment guard, and may use ``sandbox`` to
-# create and change users, roles and app permissions: see splk.testing.
-from splk.testing import _environment_guard, _sandbox_session, sandbox, sandbox_client  # noqa: F401
+if os.environ.get("SPLK_LIVE") == "1":
+    from splk import config, paths, stages
+    from splk.rest import SplunkClient, SplunkError
+    # Every live test runs inside the environment guard, and may use ``sandbox`` to
+    # create and change users, roles and app permissions: see splk.testing.
+    from splk.testing import _environment_guard, _sandbox_session, sandbox, sandbox_client  # noqa: F401
+else:
+    # Everything below this directory is invisible to plain pytest, which has
+    # no splk to import. SPLK_LIVE=1 without splk still fails loudly, on the
+    # import above.
+    collect_ignore_glob = ["*"]
 
 log = logging.getLogger("splk.live")
 
-LIVE_DIR = os.path.dirname(os.path.abspath(__file__))
+SKIP_REASON = "live test: run via `splk test --live <app>` or set SPLK_LIVE=1"
 
 
-def pytest_collection_modifyitems(config, items):
-    """Skip every test under tests/live/ unless live mode is switched on."""
+class _SkippedLiveModule(pytest.Module):
+    """A live test file collected without live mode: skipped whole, never imported."""
+
+    def collect(self):
+        pytest.skip("%s: %s" % (self.nodeid, SKIP_REASON))
+
+
+def pytest_pycollect_makemodule(module_path, parent):
+    """Skip a live test file named on the command line without live mode.
+
+    pytest collects a file argument despite ``collect_ignore_glob``. Importing
+    it would fail on ``splk`` (or, for a file that does not import it, on a
+    fixture of this conftest) with an error that does not say what to do, so
+    the file is skipped before it is imported.
+    """
     if os.environ.get("SPLK_LIVE") == "1":
-        return
-    skip = pytest.mark.skip(reason="live test: run via `splk test --live <app>` or set SPLK_LIVE=1")
-    for item in items:
-        if str(item.fspath).startswith(LIVE_DIR):
-            item.add_marker(skip)
+        return None
+    return _SkippedLiveModule.from_parent(parent, path=module_path)
 
 
 @pytest.fixture(scope="session")

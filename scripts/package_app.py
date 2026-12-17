@@ -12,9 +12,14 @@ File modes are normalised to 0644 for files and 0755 for directories. Windows
 has no Unix permission bits, so a tarball built there would otherwise carry
 whatever mode the filesystem invented, and AppInspect rejects world-writable or
 needlessly executable files.
+
+With --source-date-epoch the archive is byte-for-byte reproducible: the tar
+members and the gzip header carry that one timestamp, and the header holds no
+file name.
 """
 
 import argparse
+import gzip
 import io
 import os
 import re
@@ -33,6 +38,25 @@ EXCLUDED_SUFFIXES = (".pyc", ".pyo", ".swp", ".orig", ".rej")
 
 FILE_MODE = 0o644
 DIR_MODE = 0o755
+
+# The gzip header stores its timestamp as an unsigned 32-bit number, so a
+# --source-date-epoch outside this range cannot be written (gzip raises a bare
+# struct.error half way through the build).
+MAX_TIMESTAMP = 0xFFFFFFFF
+TIMESTAMP_RANGE = "0 to %d seconds since 1970-01-01 UTC" % MAX_TIMESTAMP
+
+
+def parse_timestamp(text):
+    """argparse type for --source-date-epoch: a whole number the header can hold."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "%r is not a whole number of seconds" % text
+        ) from None
+    if not 0 <= value <= MAX_TIMESTAMP:
+        raise argparse.ArgumentTypeError("%d is outside %s" % (value, TIMESTAMP_RANGE))
+    return value
 
 
 def read_app_version(app_dir):
@@ -110,11 +134,16 @@ def build_package(app_name, outdir, timestamp=None):
         raise SystemExit("No such app: %s" % app_dir)
 
     version = read_app_version(app_dir)
+    mtime = int(timestamp if timestamp is not None else time.time())
+    if not 0 <= mtime <= MAX_TIMESTAMP:
+        raise SystemExit("Timestamp %d is outside %s" % (mtime, TIMESTAMP_RANGE))
     if not os.path.isdir(outdir):
         os.makedirs(outdir)
 
     target = os.path.join(outdir, "%s-%s.spl" % (app_name, version))
-    mtime = int(timestamp if timestamp is not None else time.time())
+    # Build beside the target and rename at the end, so a build that fails or
+    # is interrupted never leaves a truncated archive under the package's name.
+    partial = target + ".partial"
 
     def normalise(info):
         info.uid = 0
@@ -125,20 +154,33 @@ def build_package(app_name, outdir, timestamp=None):
         info.mode = DIR_MODE if info.isdir() else FILE_MODE
         return info
 
-    with tarfile.open(target, "w:gz") as archive:
-        root_info = tarfile.TarInfo(app_name)
-        root_info.type = tarfile.DIRTYPE
-        archive.addfile(normalise(root_info))
+    # tarfile's "w:gz" lets gzip stamp its header with the wall clock and the
+    # file name, so two builds with one --source-date-epoch still differed.
+    # Nesting closes the tar first (end blocks), then gzip (trailer), then the file.
+    try:
+        with open(partial, "wb") as raw, \
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=mtime,
+                              compresslevel=9) as compressed, \
+                tarfile.open(fileobj=compressed, mode="w") as archive:
+            root_info = tarfile.TarInfo(app_name)
+            root_info.type = tarfile.DIRTYPE
+            archive.addfile(normalise(root_info))
 
-        for absolute, relative, is_dir in collect_members(app_dir):
-            arcname = "%s/%s" % (app_name, relative.replace("\\", "/"))
-            info = archive.gettarinfo(absolute, arcname=arcname)
-            info = normalise(info)
-            if is_dir:
-                archive.addfile(info)
-            else:
-                with open(absolute, "rb") as handle:
-                    archive.addfile(info, handle)
+            for absolute, relative, is_dir in collect_members(app_dir):
+                arcname = "%s/%s" % (app_name, relative.replace("\\", "/"))
+                info = archive.gettarinfo(absolute, arcname=arcname)
+                info = normalise(info)
+                if is_dir:
+                    archive.addfile(info)
+                else:
+                    with open(absolute, "rb") as handle:
+                        archive.addfile(info, handle)
+        os.replace(partial, target)
+    except BaseException:
+        # BaseException too: Ctrl-C mid-build should not leave the partial file.
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise
 
     return target
 
@@ -158,8 +200,8 @@ def main(argv=None):
     parser.add_argument("--all", action="store_true", help="package every app")
     parser.add_argument("--outdir", default=os.path.join(REPO_ROOT, "dist"))
     parser.add_argument(
-        "--source-date-epoch", type=int, default=None,
-        help="fixed mtime for reproducible archives",
+        "--source-date-epoch", type=parse_timestamp, default=None,
+        help="fixed mtime, so two builds of the same sources are byte-identical",
     )
     parser.add_argument(
         "--expect-version", default=None,

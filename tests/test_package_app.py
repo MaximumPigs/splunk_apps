@@ -4,7 +4,9 @@ These cover the invariants that block a bad release: the version a package
 claims, and the contents and file modes of the archive AppInspect will read.
 """
 
+import struct
 import tarfile
+import time
 
 import pytest
 
@@ -156,3 +158,106 @@ def test_package_is_reproducible_given_a_fixed_timestamp(apps_root):
     for member in _members(target).values():
         assert member.mtime == 1767225600
         assert member.uid == 0 and member.gid == 0
+
+
+def _gzip_header(path):
+    with open(path, "rb") as handle:
+        return handle.read(10)
+
+
+def test_package_bytes_are_identical_across_builds_with_a_fixed_timestamp(
+    apps_root, monkeypatch
+):
+    # gzip stamps its header with the wall clock unless told otherwise, so two
+    # builds with one --source-date-epoch differed in bytes 4-7. The clock is
+    # patched to two values instead of sleeping: same fault, no slow test.
+    _make_app(apps_root)
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    first = package_app.build_package(
+        "demo", str(apps_root / "dist1"), timestamp=1767225600
+    )
+    monkeypatch.setattr(time, "time", lambda: 5000.0)
+    second = package_app.build_package(
+        "demo", str(apps_root / "dist2"), timestamp=1767225600
+    )
+    with open(first, "rb") as a, open(second, "rb") as b:
+        assert a.read() == b.read()
+
+
+def test_gzip_header_carries_the_fixed_timestamp_and_no_file_name(apps_root):
+    _make_app(apps_root)
+    target = package_app.build_package(
+        "demo", str(apps_root / "dist"), timestamp=1767225600
+    )
+    head = _gzip_header(target)
+    assert struct.unpack("<I", head[4:8])[0] == 1767225600
+    # FLG bit 3 is FNAME: the output file name must not leak into the bytes.
+    assert head[3] == 0
+
+
+def test_gzip_header_matches_members_without_a_timestamp(apps_root, monkeypatch):
+    _make_app(apps_root)
+    monkeypatch.setattr(time, "time", lambda: 1767225601.7)
+    target = package_app.build_package("demo", str(apps_root / "dist"))
+    assert struct.unpack("<I", _gzip_header(target)[4:8])[0] == 1767225601
+    assert {m.mtime for m in _members(target).values()} == {1767225601}
+
+
+# ---------------------------------------------------------------------------
+# failed builds
+
+
+@pytest.mark.parametrize("timestamp", [-1, 4294967296])
+def test_timestamp_the_gzip_header_cannot_hold_is_refused_before_writing(
+    apps_root, timestamp
+):
+    # gzip stores the time in 32 unsigned bits; out of range it raised a bare
+    # struct.error mid-build and left a 4-byte file under the package's name.
+    _make_app(apps_root)
+    with pytest.raises(SystemExit, match="outside 0 to 4294967295"):
+        package_app.build_package("demo", str(apps_root / "dist"), timestamp=timestamp)
+    assert not (apps_root / "dist").exists()
+
+
+@pytest.mark.parametrize("value", ["-1", "4294967296", "soon"])
+def test_cli_refuses_a_source_date_epoch_it_cannot_write(apps_root, capsys, value):
+    _make_app(apps_root)
+    with pytest.raises(SystemExit) as exited:
+        package_app.main(
+            ["demo", "--outdir", str(apps_root / "dist"), "--source-date-epoch=" + value]
+        )
+    assert exited.value.code == 2
+    assert "--source-date-epoch" in capsys.readouterr().err
+    assert not (apps_root / "dist").exists()
+
+
+def test_cli_accepts_the_largest_timestamp_the_header_holds(apps_root, capsys):
+    _make_app(apps_root)
+    package_app.main(
+        ["demo", "--outdir", str(apps_root / "dist"), "--source-date-epoch", "4294967295"]
+    )
+    target = capsys.readouterr().out.strip()
+    assert struct.unpack("<I", _gzip_header(target)[4:8])[0] == 4294967295
+
+
+def test_failed_build_leaves_no_archive_and_keeps_the_previous_one(
+    apps_root, monkeypatch
+):
+    # A build that dies part way used to leave a truncated .spl under the real
+    # package name, which looks like a good build to anyone who uploads it.
+    _make_app(apps_root)
+    dist = apps_root / "dist"
+    good = package_app.build_package("demo", str(dist), timestamp=1767225600)
+    before = open(good, "rb").read()
+
+    real = package_app.collect_members
+
+    def vanishing(app_dir):
+        entries = list(real(app_dir))
+        return entries + [(str(apps_root / "gone.txt"), "gone.txt", False)]
+
+    monkeypatch.setattr(package_app, "collect_members", vanishing)
+    with pytest.raises(OSError):
+        package_app.build_package("demo", str(dist), timestamp=1767225601)
+    assert sorted(p.name for p in dist.iterdir()) == ["demo-1.2.3.spl"]
+    assert open(good, "rb").read() == before
