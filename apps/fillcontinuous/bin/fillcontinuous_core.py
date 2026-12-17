@@ -27,14 +27,17 @@ The bucket grid is anchored on the timestamps actually present in the data:
 synthetic buckets are only inserted *between* consecutive observed times, never
 computed from a fabricated origin. That keeps generated rows aligned with
 whatever binning produced the input. Day and week boundaries are not a constant
-number of seconds apart across a daylight-saving transition, so a gap of one
-span plus or minus the clock shift is counted by rounding: no bucket is ever
-added within the shift of a real one.
+number of seconds apart across a daylight-saving transition. Given the search
+user's UTC offsets (``utc_offset``), buckets of a whole number of days are
+stepped in whole local days, so they keep the local time of day of the real rows.
+Without them, a gap of one span plus or minus the clock shift is counted by
+rounding: no bucket is ever added within the shift of a real one.
 
 Nothing here imports splunklib, so the logic is unit testable without a Splunk
 install or the vendored SDK on sys.path.
 """
 
+import bisect
 import collections
 import math
 import re
@@ -51,6 +54,7 @@ __all__ = [
     "fill",
     "infer_span",
     "parse_span",
+    "parse_splunk_tz",
 ]
 
 # A grid this large is nearly always a mistaken span rather than an intended
@@ -282,13 +286,253 @@ def _interior_buckets(earlier, later, span, tolerance):
         step += 1
 
 
+# The search's timezone as splunkd serialises it into the `_tz` field of the
+# search's info.csv. Observed on Splunk 10.6.1 for tz=Europe/London,
+# Australia/Sydney and America/New_York users and for a UTC user:
+#
+#   ### SERIALIZED TIMEZONE FORMAT 1.0;Y-75 NW 4C 4D 54;Y3600 YS 42 53 54;...;
+#   @-37242000 5;@57722400 7;...;@2740006800 9;F;$
+#
+# After the header, ';' separates records: `Y<utc offset seconds> <two flag
+# letters> <abbreviation as hex bytes>` is a local-time type (numbered from 0 in
+# order), `@<epoch> <type>` says that type starts at that epoch (strictly
+# increasing; they run to the 2050s), `F` and `$` end the list. A zone with no
+# transitions (UTC) is `C0;Y0 NW 55 54 43;$`: one type, no `@` records.
+_TZ_HEADER = "### SERIALIZED TIMEZONE FORMAT 1.0;"
+# The real strings are about 2.5 KB. A cap keeps a damaged or hostile value from
+# being parsed at all.
+_TZ_MAX_CHARS = 64 * 1024
+_TZ_MAX_TYPES = 256
+_TZ_MAX_TRANSITIONS = 5000
+_TZ_MAX_OFFSET = 26 * 3600
+_TZ_INT = re.compile(r"-?[0-9]{1,15}\Z")
+_TZ_FLAGS = re.compile(r"[A-Z]{2}\Z")
+_TZ_HEX_BYTE = re.compile(r"[0-9A-Fa-f]{2}\Z")
+
+
+def parse_splunk_tz(text):
+    """Return a function from an epoch to the search's UTC offset, or None.
+
+    ``text`` is the ``_tz`` value of the search's info.csv. The result gives the
+    offset in seconds at an epoch, or None for an epoch the string does not
+    cover (before its first or from its last transition: the string lists
+    transitions into the 2050s but does not say what follows). The whole
+    string is checked first and anything that is not exactly the observed form
+    gives None, so the caller falls back to placing buckets without a zone.
+    Never raises.
+    """
+    try:
+        return _parse_splunk_tz(text)
+    except Exception:
+        return None
+
+
+def _tz_int(token):
+    if _TZ_INT.match(token) is None:
+        raise ValueError("not an integer")
+    return int(token)
+
+
+def _parse_splunk_tz(text):
+    if not isinstance(text, str) or len(text) > _TZ_MAX_CHARS:
+        return None
+    if not text.startswith(_TZ_HEADER) or not text.endswith(";$"):
+        return None
+    records = text[len(_TZ_HEADER):-2].split(";")
+
+    offsets = []
+    times = []
+    kinds = []
+    seen_constant = False
+    seen_final = False
+    for record in records:
+        if seen_final or not record:
+            return None
+        letter, rest = record[0], record[1:]
+        if letter == "C":
+            # Seen only as `C0` ahead of the single type of UTC.
+            _tz_int(rest)
+            if seen_constant or offsets:
+                return None
+            seen_constant = True
+        elif letter == "Y":
+            if times:
+                return None
+            fields = rest.split(" ")
+            if len(fields) < 3 or len(fields) > 10 or _TZ_FLAGS.match(fields[1]) is None:
+                return None
+            if any(_TZ_HEX_BYTE.match(item) is None for item in fields[2:]):
+                return None
+            offset = _tz_int(fields[0])
+            if abs(offset) > _TZ_MAX_OFFSET or len(offsets) >= _TZ_MAX_TYPES:
+                return None
+            offsets.append(offset)
+        elif letter == "@":
+            fields = rest.split(" ")
+            if len(fields) != 2:
+                return None
+            moment, kind = _tz_int(fields[0]), _tz_int(fields[1])
+            if not 0 <= kind < len(offsets):
+                return None
+            if times and moment <= times[-1]:
+                return None
+            if len(times) >= _TZ_MAX_TRANSITIONS:
+                return None
+            times.append(moment)
+            kinds.append(kind)
+        elif record == "F":
+            seen_final = True
+        else:
+            return None
+
+    if not offsets:
+        return None
+    if not times:
+        # No transitions: one offset for ever (UTC and the zones that never move).
+        if len(offsets) != 1:
+            return None
+        constant = offsets[0]
+        return lambda moment: constant if _finite(moment) else None
+    if seen_constant:
+        return None
+
+    def utc_offset(moment):
+        if not _finite(moment):
+            return None
+        position = bisect.bisect_right(times, moment) - 1
+        # Before the first transition the string names no type, and after the
+        # last it does not give the rule that carries on.
+        if position < 0 or position >= len(times) - 1:
+            return None
+        return offsets[kinds[position]]
+
+    return utc_offset
+
+
+def _finite(moment):
+    return isinstance(moment, (int, float)) and math.isfinite(moment)
+
+
+def _whole_days(span):
+    """Return ``span`` as a whole number of days (at least one), else None.
+
+    Only these spans are binned on the user's local midnight. 36h and the like
+    are left on the fixed-seconds rules: how Splunk aligns them has not been
+    observed.
+    """
+    if span < _DAY_SECONDS * (1 - 1e-9):
+        return None
+    days = span / _DAY_SECONDS
+    if abs(days - round(days)) > 1e-9:
+        return None
+    return int(round(days))
+
+
+def _local(utc_offset, moment):
+    """Wall-clock seconds for an epoch: the epoch plus the zone's offset."""
+    return moment + utc_offset(moment)
+
+
+def _epoch_of_local(utc_offset, wall, near):
+    """Return the epoch whose local wall-clock time is ``wall``.
+
+    ``near`` is a real row in the same stretch of time, whose offset starts the
+    search. Where the clocks fall back, a wall time that occurs twice gets its
+    first occurrence. Where they spring forward over it (a zone that changes at
+    midnight), no epoch has that wall time and the answer is the moment of the
+    change, the first instant of the new offset, so the bucket is neither lost
+    nor placed in the previous day.
+    """
+    guess = wall - utc_offset(near)
+    # Offsets either side of the guess. A change moves the clock by at most two
+    # hours, so four hours either side holds both sides of any one change.
+    offsets = sorted({
+        utc_offset(guess - 4 * 3600),
+        utc_offset(guess),
+        utc_offset(guess + 4 * 3600),
+    })
+    exact = [wall - offset for offset in offsets
+             if abs((wall - offset) + utc_offset(wall - offset) - wall) <= 1e-6]
+    if exact:
+        return min(exact)
+    return max(wall - offset for offset in offsets)
+
+
+class _NoOffset(Exception):
+    """The timezone does not say what the offset is at some time asked about."""
+
+
+def _checked(utc_offset):
+    """``utc_offset`` as a function that always returns an int, or raises _NoOffset."""
+    def offset(moment):
+        # A lookup that fails on an absurd epoch (a date outside the range the
+        # zone data covers) means "no answer", never a traceback for the user.
+        try:
+            value = utc_offset(moment)
+        except Exception:
+            raise _NoOffset()
+        if value is None:
+            raise _NoOffset()
+        return value
+    return offset
+
+
+def _rows_in_fixed_days(offset, ordered, span, tolerance):
+    """True when the real rows show they were not binned in this zone's days.
+
+    Rows a whole number of spans apart in seconds, but not in local wall-clock
+    time, straddle a clock change of this zone without following it: a summary
+    index written by a search in another timezone, read by a user in this one,
+    say. Stepping those in local days would put every filled bucket after the
+    change an hour from the real rows, so the grid keeps to fixed seconds.
+    Pairs the zone cannot answer for are no evidence either way.
+    """
+    for earlier, later in zip(ordered, ordered[1:]):
+        try:
+            wall_gap = _local(offset, later) - _local(offset, earlier)
+        except _NoOffset:
+            continue
+        gap = later - earlier
+        if (abs(gap - round(gap / span) * span) <= tolerance
+                and abs(wall_gap - round(wall_gap / span) * span) > tolerance):
+            return True
+    return False
+
+
+def _wall_clock_buckets(offset, earlier, later, span, tolerance):
+    """Yield the whole-day buckets strictly between two real rows, in local time.
+
+    Steps in whole local days from ``earlier``, so every bucket keeps the real
+    rows' local time of day across a clock change. ``offset`` is a _checked one.
+    """
+    wall_later = _local(offset, later)
+    wall_earlier = _local(offset, earlier)
+    step = 1
+    while True:
+        wall = wall_earlier + step * span
+        if wall >= wall_later - tolerance:
+            return
+        moment = _epoch_of_local(offset, wall, earlier)
+        # A candidate that fell on or past a real row is not a bucket of its own.
+        if earlier + tolerance < moment < later - tolerance:
+            yield moment
+        step += 1
+
+
 def build_grid(times, span, range_start=None, range_end=None,
-               max_buckets=DEFAULT_MAX_BUCKETS):
+               max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None):
     """Return the ordered bucket timestamps covering ``times``.
 
     Every observed timestamp is preserved exactly. Synthetic buckets are added
     into interior gaps, and beyond the observed range only as far as
     ``range_start`` and ``range_end`` ask for.
+
+    ``utc_offset`` is a function from an epoch to the search user's UTC offset
+    in seconds (None when it cannot say). With it, buckets of a whole number of
+    days are placed in whole local days, so they sit on the same local time as
+    the real rows across a daylight-saving change. Without it, for any other
+    span, or when the real rows themselves were binned in fixed 24-hour days
+    across a change of this zone, buckets are placed in fixed seconds as before.
     """
     # Before the empty-times return, so the core is safe on its own and the
     # answer does not depend on the data.
@@ -330,9 +574,37 @@ def build_grid(times, span, range_start=None, range_end=None,
 
     first, last = ordered[0], ordered[-1]
 
-    if range_start is not None and range_start < first - tolerance:
+    offset = None
+    if utc_offset is not None and _whole_days(span) is not None:
+        offset = _checked(utc_offset)
+        if _rows_in_fixed_days(offset, ordered, span, tolerance):
+            offset = None
+
+    def add(wall_clock, fixed):
+        """Append the buckets of one stretch, each checked against the limit.
+
+        ``wall_clock`` is the generator that places them in local days (None
+        without a zone); ``fixed`` places them in fixed seconds. When the zone
+        runs out part-way (a time its list of clock changes does not cover), the
+        stretch is redone with ``fixed``, so the zone only ever improves a
+        result and never fails a search.
+        """
+        mark = len(grid)
+        if wall_clock is not None:
+            try:
+                for bucket in wall_clock:
+                    grid.append(bucket)
+                    guard()
+                return
+            except _NoOffset:
+                del grid[mark:]
+        for bucket in fixed:
+            grid.append(bucket)
+            guard()
+
+    def leading_fixed():
         # How many whole spans fit between range_start and the first real
-        # bucket. range() stays lazy, so a wildly distant range_start trips the
+        # bucket. The range stays lazy, so a wildly distant range_start trips the
         # bucket guard rather than allocating.
         quotient = (first - range_start) / span
         # A finite start can still be unreachable: with a tiny span the
@@ -340,32 +612,65 @@ def build_grid(times, span, range_start=None, range_end=None,
         # past max_buckets would trip the guard on the way anyway, so say so now.
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
-        steps = int(quotient + _QUOTIENT_EPSILON)
-        for step in range(steps, 0, -1):
-            grid.append(first - step * span)
-            guard()
+        for step in range(int(quotient + _QUOTIENT_EPSILON), 0, -1):
+            yield first - step * span
+
+    def leading_wall_clock():
+        # Whole local days back from the first real row. One more than the
+        # count is tried, since the wall clocks of a day that is 25 hours long
+        # are a day further apart than its epochs suggest, and a candidate
+        # before range_start is dropped.
+        wall_first = _local(offset, first)
+        quotient = (wall_first - _local(offset, range_start)) / span
+        if not math.isfinite(quotient) or quotient > max_buckets:
+            raise too_many()
+        for step in range(int(quotient + _QUOTIENT_EPSILON) + 1, 0, -1):
+            moment = _epoch_of_local(offset, wall_first - step * span, first)
+            if range_start - tolerance <= moment < first - tolerance:
+                yield moment
+
+    def trailing_fixed():
+        step = 1
+        while last + step * span <= range_end + tolerance:
+            yield last + step * span
+            step += 1
+
+    def trailing_wall_clock():
+        wall_last = _local(offset, last)
+        previous = last
+        step = 1
+        while True:
+            moment = _epoch_of_local(offset, wall_last + step * span, last)
+            if moment > range_end + tolerance:
+                return
+            # Never a bucket on or before the one before it, whatever the zone says.
+            if moment > previous + tolerance:
+                previous = moment
+                yield moment
+            step += 1
+
+    if range_start is not None and range_start < first - tolerance:
+        add(leading_wall_clock() if offset is not None else None, leading_fixed())
 
     grid.append(first)
     for earlier, later in zip(ordered, ordered[1:]):
-        for bucket in _interior_buckets(earlier, later, span, tolerance):
-            grid.append(bucket)
-            guard()
+        add(
+            _wall_clock_buckets(offset, earlier, later, span, tolerance)
+            if offset is not None else None,
+            _interior_buckets(earlier, later, span, tolerance),
+        )
         grid.append(later)
         guard()
 
     if range_end is not None and range_end > last + tolerance:
-        step = 1
-        while last + step * span <= range_end + tolerance:
-            grid.append(last + step * span)
-            guard()
-            step += 1
+        add(trailing_wall_clock() if offset is not None else None, trailing_fixed())
 
     return grid
 
 
 def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
          range_end=None, marker_field=None, max_buckets=DEFAULT_MAX_BUCKETS,
-         max_rows=DEFAULT_MAX_ROWS):
+         max_rows=DEFAULT_MAX_ROWS, utc_offset=None):
     """Densify ``records`` so every series has a row in every time bucket.
 
     ``records`` is any iterable of mappings, as delivered by a search command.
@@ -374,7 +679,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     dropped, so nothing is silently lost. A multivalue group value (a list) is
     one series made of its values in order, and filled rows carry the same list.
     ``marker_field`` must be a new field: one the rows already carry is refused
-    rather than overwritten.
+    rather than overwritten. ``utc_offset`` is passed to ``build_grid``.
     """
     if span is not None and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
@@ -463,7 +768,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     grid = build_grid(
         observed_times, span, range_start=range_start, range_end=range_end,
-        max_buckets=max_buckets,
+        max_buckets=max_buckets, utc_offset=utc_offset,
     )
 
     # Checked before anything is materialised. The grid on its own may be well

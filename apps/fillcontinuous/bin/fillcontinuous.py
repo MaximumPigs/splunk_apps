@@ -50,6 +50,7 @@ from fillcontinuous_core import (  # noqa: E402
     field_names,
     fill,
     parse_span,
+    parse_splunk_tz,
 )
 
 
@@ -224,6 +225,7 @@ class FillContinuousCommand(EventingCommand):
                 marker_field=self.marker,
                 max_buckets=self.maxbuckets,
                 max_rows=self.maxrows,
+                utc_offset=self._search_timezone(),
             )
         except FillContinuousError as error:
             self.write_error("{}", str(error))
@@ -255,6 +257,34 @@ class FillContinuousCommand(EventingCommand):
 
         for record in result.records:
             yield record
+
+    def _search_timezone(self):
+        """The search user's UTC offset as a function of the epoch, or None.
+
+        Splunk bins day and week spans in the timezone the search runs in, and
+        writes it into the search's info.csv. Read from there, it needs no
+        timezone database in Splunk's Python and no extra call to splunkd. When
+        it is missing or not in the form this command understands the answer is
+        None, and day buckets are placed from the real rows as before: the
+        results are still right in any zone without daylight saving, so this is
+        only logged, never shown to the person searching.
+
+        Only ``tz`` is read: the same file holds the search's auth token.
+        """
+        if self._span_seconds is not None and self._span_seconds < 86400:
+            return None            # sub-day buckets are placed in fixed seconds
+        try:
+            serialised = getattr(self.search_results_info, "tz", None)
+        except Exception:
+            serialised = None
+        utc_offset = parse_splunk_tz(serialised)
+        if utc_offset is None:
+            # No value, path or file content: the text could hold anything.
+            self.logger.warning(
+                "fillcontinuous could not read the search's timezone; day and "
+                "week buckets are placed from the real rows"
+            )
+        return utc_offset
 
     def _resolve_group_fields(self):
         """Collect group-by fields from the by= option and the bare field list."""

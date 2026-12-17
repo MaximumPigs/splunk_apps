@@ -15,6 +15,7 @@ from fillcontinuous_core import (
     fill,
     infer_span,
     parse_span,
+    parse_splunk_tz,
 )
 
 HOUR = 3600.0
@@ -779,3 +780,341 @@ def test_check_marker_refuses_time_before_group_fields():
     with pytest.raises(FillContinuousError) as raised:
         check_marker("_time", ["_time"])
     assert "sets itself" in str(raised.value)
+
+
+# ---------------------------------------------------------------------------
+# Day and week buckets on the user's local midnight (item 250)
+# ---------------------------------------------------------------------------
+
+def _zone_offset(name):
+    """utc_offset function from the host's tz database (skips where it has none)."""
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        zone = zoneinfo.ZoneInfo(name)
+    except Exception:                       # no tz data on this host
+        pytest.skip("no tz database for %s" % name)
+    from datetime import datetime, timezone
+
+    def offset(moment):
+        return int(datetime.fromtimestamp(moment, zone).utcoffset().total_seconds())
+    return offset
+
+
+# Local midnights of Europe/London around the 2026 changes (as Splunk binned them).
+LONDON = {
+    ("oct", 22): 1792623600, ("oct", 23): 1792710000, ("oct", 24): 1792796400,
+    ("oct", 25): 1792882800, ("oct", 26): 1792972800, ("oct", 27): 1793059200,
+    ("oct", 28): 1793145600,
+    ("mar", 27): 1774569600, ("mar", 28): 1774656000, ("mar", 29): 1774742400,
+    ("mar", 30): 1774825200, ("mar", 31): 1774911600,
+}
+
+
+def _all_midnight(grid, offset):
+    return [(moment + offset(moment)) % 86400 for moment in grid]
+
+
+def test_whole_day_end_extension_stays_on_local_midnight_across_the_change():
+    london = _zone_offset("Europe/London")
+    real = [LONDON[("oct", 23)], LONDON[("oct", 24)]]
+    grid = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
+    assert grid == [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27, 28)]
+    # Without the zone the fixed 86400 s steps drift to 23:00 after the change.
+    drift = build_grid(real, DAY, range_end=LONDON[("oct", 28)])
+    assert drift[-3:] == [1792969200, 1793055600, 1793142000]
+
+
+def test_whole_day_start_extension_stays_on_local_midnight_across_the_change():
+    london = _zone_offset("Europe/London")
+    real = [LONDON[("mar", 30)], LONDON[("mar", 31)]]
+    grid = build_grid(real, DAY, range_start=LONDON[("mar", 27)], utc_offset=london)
+    assert grid == [LONDON[("mar", d)] for d in (27, 28, 29, 30, 31)]
+    assert build_grid(real, DAY, range_start=LONDON[("mar", 27)])[:2] == [1774652400, 1774738800]
+
+
+def test_whole_day_interior_run_across_the_change_is_five_local_midnights():
+    london = _zone_offset("Europe/London")
+    real = [LONDON[("oct", 22)], LONDON[("oct", 28)]]
+    grid = build_grid(real, DAY, utc_offset=london)
+    assert grid == [LONDON[("oct", d)] for d in (22, 23, 24, 25, 26, 27, 28)]
+    assert all(value == 0 for value in _all_midnight(grid, london))
+
+
+def test_whole_day_25_hour_day_adds_no_row():
+    london = _zone_offset("Europe/London")
+    assert build_grid([LONDON[("oct", 25)], LONDON[("oct", 26)]], DAY,
+                      utc_offset=london) == [LONDON[("oct", 25)], LONDON[("oct", 26)]]
+    # The 23-hour day too.
+    assert build_grid([LONDON[("mar", 29)], LONDON[("mar", 30)]], DAY,
+                      utc_offset=london) == [LONDON[("mar", 29)], LONDON[("mar", 30)]]
+
+
+def test_whole_week_buckets_keep_local_weekday_and_midnight():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    london = _zone_offset("Europe/London")
+    zone = zoneinfo.ZoneInfo("Europe/London")
+    # Mondays 00:00 local: 19 and 26 Oct (the clocks go back on 25 Oct), 2 and 9 Nov.
+    mondays = [int(datetime(2026, month, day, tzinfo=zone).timestamp())
+               for month, day in ((10, 19), (10, 26), (11, 2), (11, 9))]
+    assert build_grid([mondays[0], mondays[3]], WEEK, utc_offset=london) == mondays
+    assert build_grid([mondays[0]], WEEK, range_end=mondays[3], utc_offset=london) == mondays
+    assert build_grid([mondays[3]], WEEK, range_start=mondays[0], utc_offset=london) == mondays
+
+
+def test_whole_day_grid_ignores_the_zone_for_sub_day_and_non_day_spans():
+    london = _zone_offset("Europe/London")
+    for span in (HOUR, 12 * HOUR, 36 * HOUR):
+        args = ([LONDON[("oct", 23)], LONDON[("oct", 28)]], span)
+        assert build_grid(*args, utc_offset=london) == build_grid(*args)
+
+
+def test_a_utc_offset_of_zero_changes_nothing():
+    real = [0, 4 * DAY]
+    assert build_grid(real, DAY, range_end=7 * DAY, utc_offset=lambda m: 0) == \
+        build_grid(real, DAY, range_end=7 * DAY)
+
+
+def test_an_offset_function_that_cannot_answer_falls_back_to_the_fixed_rules():
+    real = [0, 4 * DAY + HOUR]
+    assert build_grid(real, DAY, range_end=6 * DAY, utc_offset=lambda m: None) == \
+        build_grid(real, DAY, range_end=6 * DAY)
+
+
+def _santiago_like(moment):
+    """A zone whose clocks go forward at local midnight on day 3 (epoch 3 * 86400 - 0)."""
+    # Offset 0 before epoch 3 * DAY, +1h from then on: local 00:00 of day 3 does not exist
+    # (the wall clock jumps from 24:00 to 01:00).
+    return 0 if moment < 3 * DAY else 3600
+
+
+def test_a_zone_that_changes_at_midnight_gets_one_bucket_per_local_day():
+    grid = build_grid([0, 6 * DAY - 3600], DAY, utc_offset=_santiago_like)
+    assert grid == sorted(set(grid))
+    # Day 3's midnight does not exist, so its bucket is the first moment after the change.
+    assert grid == [0, DAY, 2 * DAY, 3 * DAY, 4 * DAY - 3600, 5 * DAY - 3600, 6 * DAY - 3600]
+    ext = build_grid([0], DAY, range_end=5 * DAY, utc_offset=_santiago_like)
+    assert ext == sorted(set(ext))
+    assert len(ext) == 6
+
+
+def test_a_zone_that_falls_back_at_midnight_uses_the_first_midnight():
+    def havana(moment):
+        return 3600 if moment < 3 * DAY else 0
+    # Local 00:00 of day 3 happens twice (at 2 * DAY + 82800 ... and 3 * DAY); first one wins.
+    grid = build_grid([0], DAY, range_end=5 * DAY, utc_offset=havana)
+    assert grid == sorted(set(grid))
+    assert len(grid) == len(set(grid))
+
+
+def test_a_far_start_with_a_zone_still_trips_the_bucket_limit_lazily():
+    london = _zone_offset("Europe/London")
+    with pytest.raises(FillContinuousError, match="more than"):
+        build_grid([LONDON[("oct", 24)]], DAY, range_start=-1e12, utc_offset=london)
+    with pytest.raises(FillContinuousError, match="more than"):
+        build_grid([LONDON[("oct", 24)]], DAY, range_start=0, max_buckets=1000,
+                   utc_offset=london)
+
+
+def test_range_start_on_a_filled_local_midnight_is_included_and_one_second_later_is_not():
+    london = _zone_offset("Europe/London")
+    real = [LONDON[("mar", 30)]]
+    on = build_grid(real, DAY, range_start=LONDON[("mar", 28)], utc_offset=london)
+    assert on == [LONDON[("mar", 28)], LONDON[("mar", 29)], LONDON[("mar", 30)]]
+    after = build_grid(real, DAY, range_start=LONDON[("mar", 28)] + 1, utc_offset=london)
+    assert after == [LONDON[("mar", 29)], LONDON[("mar", 30)]]
+
+
+def test_range_end_is_never_exceeded():
+    london = _zone_offset("Europe/London")
+    grid = build_grid([LONDON[("oct", 24)]], DAY, range_end=LONDON[("oct", 27)] - 1, utc_offset=london)
+    assert grid[-1] == LONDON[("oct", 26)]
+
+
+def test_fill_places_the_filled_rows_on_local_midnight():
+    london = _zone_offset("Europe/London")
+    rows = [{"_time": str(LONDON[("oct", d)]), "host": h, "count": "1"}
+            for d, h in ((23, "a"), (24, "a"), (24, "b"))]
+    result = fill(rows, ["host"], span=DAY, range_end=LONDON[("oct", 27)], utc_offset=london)
+    by_host = {}
+    for row in result.records:
+        by_host.setdefault(row["host"], []).append(int(row["_time"]))
+    expected = [LONDON[("oct", d)] for d in (23, 24, 25, 26, 27)]
+    assert by_host["a"] == expected
+    assert by_host["b"] == expected
+    real = [row for row in result.records if row["count"] == "1"]
+    assert len(real) == 3
+
+
+# ---------------------------------------------------------------------------
+# parse_splunk_tz
+# ---------------------------------------------------------------------------
+
+def _captured_tz(name):
+    """A `_tz` string captured from Splunk 10.6.1 on 2026-12-17 as a user with that tz.
+
+    London, Sydney and New York were users with tz=Europe/London, Australia/Sydney
+    and America/New_York on a UTC server; utc was the admin user (tz unset).
+    """
+    import json
+    import os
+    path = os.path.join(os.path.dirname(__file__), "data", "fillcontinuous_tz.json")
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)[name]
+
+
+def test_parse_splunk_tz_reads_the_utc_string():
+    offset = parse_splunk_tz(_captured_tz("utc"))
+    assert [offset(0), offset(1792972800), offset(4102444800)] == [0, 0, 0]
+
+
+def test_parse_splunk_tz_reads_london_on_both_sides_of_both_changes():
+    offset = parse_splunk_tz(_captured_tz("london"))
+    assert offset(1792796400) == 3600      # 24 Oct 2026 00:00 +0100
+    assert offset(1792972800) == 0         # 26 Oct 00:00 +0000
+    assert offset(1792890000 - 1) == 3600  # the second before the clocks go back
+    assert offset(1792890000) == 0
+    assert offset(1774569600) == 0         # 27 Mar 2026
+    assert offset(1774825200) == 3600      # 30 Mar 00:00 +0100
+    assert offset(1910000000) == 3600      # July 2030, well past 2026: BST
+    assert offset(1921000000) == 0         # November 2030: GMT
+
+
+def test_parse_splunk_tz_reads_the_southern_hemisphere():
+    offset = parse_splunk_tz(_captured_tz("sydney"))
+    assert offset(1767225600) == 39600     # 1 Jan 2026: summer time, +11
+    assert offset(1782864000) == 36000     # 1 Jul 2026: +10
+
+
+def test_parse_splunk_tz_agrees_with_the_tz_database_for_every_captured_zone():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    for key, name in (("london", "Europe/London"), ("sydney", "Australia/Sydney"),
+                      ("new_york", "America/New_York")):
+        try:
+            zone = zoneinfo.ZoneInfo(name)
+        except Exception:
+            pytest.skip("no tz database")
+        offset = parse_splunk_tz(_captured_tz(key))
+        for moment in range(1500000000, 2000000000, 86400 * 7 + 3333):
+            assert offset(moment) == int(datetime.fromtimestamp(moment, zone).utcoffset().total_seconds()), (key, moment)
+
+
+def test_parse_splunk_tz_gives_no_answer_outside_the_listed_transitions():
+    offset = parse_splunk_tz(_captured_tz("london"))
+    assert offset(-1e12) is None
+    assert offset(4102444800) is None      # 2100, past the last listed transition
+    assert offset(float("nan")) is None
+    assert offset(float("inf")) is None
+    assert offset(None) is None
+
+
+_VALID = "### SERIALIZED TIMEZONE FORMAT 1.0;Y3600 YS 42 53 54;Y0 NW 47 4D 54;@100 1;@200 0;@300 1;F;$"
+
+
+def test_parse_splunk_tz_accepts_a_small_hand_written_string():
+    offset = parse_splunk_tz(_VALID)
+    assert [offset(150), offset(250), offset(100), offset(99), offset(300)] == [0, 3600, 0, None, None]
+
+
+@pytest.mark.parametrize("text", [
+    None,
+    "",
+    b"### SERIALIZED TIMEZONE FORMAT 1.0;C0;Y0 NW 55 54 43;$",
+    "### SERIALIZED TIMEZONE FORMAT 2.0;C0;Y0 NW 55 54 43;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;C0;Y0 NW 55 54 43",             # no terminator
+    "### SERIALIZED TIMEZONE FORMAT 1.0;C0;Y0 NW 55 54 43;$ extra",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Yabc NW 55;$",                  # offset not a number
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y1.5 NW 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y1e3 NW 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y1000000000 NW 55;$",           # absurd offset
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 nw 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW ZZ;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;Y0 NW 55;$",            # two types, no transitions
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 1;@200 0;$",       # type out of range
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 -1;@200 0;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@200 0;@100 0;$",       # decreasing
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 0;@100 0;$",       # repeated
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 0 0;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;@100 0;Y0 NW 55;$",              # transition before its type
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 0;Y0 NW 55;$",     # type after a transition
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 0;F;F;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;F;@100 0;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@100 0;Q1;$",           # unknown record
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;;@100 0;$",             # empty record
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;@" + "9" * 400 + " 0;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y" + "9" * 5000 + " NW 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;C0;Y0 NW 55;@100 0;$",           # C only with no transitions
+    "### SERIALIZED TIMEZONE FORMAT 1.0;C0;C0;Y0 NW 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Cx;Y0 NW 55;$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55 " + "AB " * 50 + ";$",
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y\u0663 NW 55;$",                # non-ASCII digit
+    "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;$" + "x" * (1024 * 1024),
+    _VALID.replace(";F;$", ";F;$\n"),
+    12345,
+    ["### SERIALIZED TIMEZONE FORMAT 1.0;C0;Y0 NW 55 54 43;$"],
+])
+def test_parse_splunk_tz_refuses_anything_it_does_not_fully_understand(text):
+    assert parse_splunk_tz(text) is None
+
+
+def test_parse_splunk_tz_refuses_too_many_types_and_transitions():
+    types = ";".join("Y0 NW 55" for _ in range(300))
+    assert parse_splunk_tz("### SERIALIZED TIMEZONE FORMAT 1.0;%s;@1 0;$" % types) is None
+    many = ";".join("@%d 0" % i for i in range(6000))
+    assert parse_splunk_tz("### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;%s;$" % many) is None
+
+
+def test_parse_splunk_tz_is_quick_on_the_longest_accepted_string():
+    import time
+    many = ";".join("@%d 0" % i for i in range(4000))
+    text = "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;%s;F;$" % many
+    start = time.time()
+    assert parse_splunk_tz(text) is not None
+    assert time.time() - start < 1.0
+
+
+def test_a_zone_that_runs_out_part_way_redoes_that_stretch_in_fixed_seconds():
+    def runs_out(moment):
+        return 0 if moment < 3 * DAY else None
+    real = [0, 2 * DAY]
+    # end= reaches into the part the zone does not cover: the whole extension is
+    # the fixed-seconds one, and the interior (inside the covered part) is unchanged.
+    assert build_grid(real, DAY, range_end=6 * DAY, utc_offset=runs_out) == \
+        build_grid(real, DAY, range_end=6 * DAY)
+
+
+def test_an_offset_function_that_raises_never_fails_the_grid():
+    def broken(moment):
+        raise OverflowError("out of range")
+    real = [0, 4 * DAY + HOUR]
+    assert build_grid(real, DAY, range_end=6 * DAY, range_start=-2 * DAY, utc_offset=broken) == \
+        build_grid(real, DAY, range_end=6 * DAY, range_start=-2 * DAY)
+
+
+# Midnights of UTC around London's clocks going back on 25 Oct 2026: rows binned by a
+# search in UTC (a summary index, say), then read by a London user.
+UTC_OCT = {d: 1792454400 + (d - 20) * 86400 for d in range(18, 31)}
+
+
+def test_rows_binned_in_utc_days_keep_fixed_steps_for_a_london_user():
+    london = parse_splunk_tz(_captured_tz("london"))
+    # A gap across the change: in local time 10 days less an hour, so the rows do
+    # not follow London's days. Local stepping would put the 26th to 29th at 01:00 UTC.
+    grid = build_grid([UTC_OCT[20], UTC_OCT[30]], DAY, utc_offset=london)
+    assert grid == [UTC_OCT[d] for d in range(20, 31)]
+    # Rows on both sides of the change say the same for the end= extension.
+    grid = build_grid([UTC_OCT[23], UTC_OCT[26]], DAY, range_start=UTC_OCT[20],
+                      range_end=UTC_OCT[29], utc_offset=london)
+    assert grid == [UTC_OCT[d] for d in range(20, 30)]
+
+
+def test_rows_on_london_midnight_on_both_sides_of_the_change_are_still_stepped_locally():
+    london = parse_splunk_tz(_captured_tz("london"))
+    real = [LONDON[("oct", 23)], LONDON[("oct", 26)]]
+    grid = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
+    assert grid == [LONDON[("oct", d)] for d in range(23, 29)]
