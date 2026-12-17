@@ -221,3 +221,51 @@ def test_the_table_shows_the_staged_disable_in_the_state_column(open_view, macro
     assert "will be disabled" in row.inner_text()
     assert "ea-deleted" not in (row.get_attribute("class") or "")
     shot(page, "app_management_table_staged_disable")
+
+
+STATE_MENU = ROOT + " select.ea-state-filter"
+
+
+def _choose_state(page, value):
+    """Pick a State and wait for the grid drawn with it."""
+    page.locator(STATE_MENU).select_option(value)
+    page.wait_for_function("([sel, text]) => { const w = document.querySelector(sel);"
+                           " return !!w && w.getAttribute('data-state-filter') === text; }",
+                           arg=[ROOT + " .ea-grid-wrap", value])
+
+
+def test_the_state_filter_lists_only_disabled_objects_then_only_enabled_ones(open_view, macros, sandbox_client, shot):
+    parked, live = macros(2)
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/disable" % q(parked), {})
+    page = _open(open_view)
+    _filter(page, "easyadmin_uidis_")
+    assert page.locator(STATE_MENU + " option").all_inner_texts() == ["Any state", "Disabled", "Enabled"]
+    assert _object(page, parked).count() == 1 and _object(page, live).count() == 1
+
+    _choose_state(page, "disabled")
+    assert _object(page, parked).count() == 1 and _object(page, live).count() == 0
+    sentence = page.locator(ROOT + " .ea-summary").inner_text().split(").")[0]
+    assert sentence.startswith("Showing 1 app and 1 object (") and sentence.endswith(", state Disabled"), sentence
+    shot(page, "app_management_state_disabled")
+
+    # The same list in the table, with the grey badge in the State column.
+    page.locator(ROOT + ' button[data-fid="view:table"]').click()
+    page.wait_for_selector(TABLE)
+    rows = page.locator(TABLE + " tr.ea-row .ea-object-name").all_inner_texts()
+    assert rows == [parked], rows
+    page.locator(ROOT + ' button[data-fid="view:boxes"]').click()
+    page.wait_for_selector(ROOT + " .ea-grid")
+
+    # A staged Enable does not take the object off the Disabled list: the saved state is what is tested.
+    _object(page, parked).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="enable-selected"]').click()
+    assert any(b.startswith("will be enabled") for b in _badges(_object(page, parked)))
+    assert _object(page, parked).count() == 1
+
+    _choose_state(page, "enabled")
+    assert _object(page, parked).count() == 0 and _object(page, live).count() == 1
+
+    # Nothing matches: the page says which filters are on.
+    _filter(page, "easyadmin_uidis_zzz")
+    assert 'No objects match the filters: "easyadmin_uidis_zzz", state Enabled' in page.locator(ROOT).inner_text()
+    _choose_state(page, "any")

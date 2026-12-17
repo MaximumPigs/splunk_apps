@@ -9,6 +9,7 @@ Everything lands on a throwaway role or user made through ``sandbox`` (``splktes
 """
 
 import pytest
+from playwright.sync_api import expect
 
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _as_set, _box, _classes, _open_tab, _role,
                                     _setting, _show_internal)
@@ -259,7 +260,7 @@ def test_saving_your_own_role_warns_in_the_review(roles_page, sandbox):
     _box(page, "admin", "_audit", field="srchIndexesDefault").check()
     _open_review(page)
     note = page.locator(REVIEW + " .ea-review-note").first
-    assert "This changes role(s) you hold yourself (admin)" in note.inner_text()
+    assert 'This changes role(s) you hold yourself ("admin")' in note.inner_text()
     assert note.get_attribute("role") == "alert"
     page.locator(REVIEW + " .ea-review-keep").click()
     page.locator(ROOT + " .ea-discard").click()
@@ -319,3 +320,22 @@ def test_the_x_cannot_leave_a_user_with_no_role(sandbox, open_view, user):
     assert users_ui._box(page, user, "user").is_checked()
     page.keyboard.press("Escape")
     assert _save_count(page, root) == "Save 1 change(s)"
+
+
+def test_the_review_says_how_many_users_a_role_save_reaches(roles_page, role, sandbox, shot):
+    """Item 205: one note under the question, in text, and no line to discard for it."""
+    page = roles_page
+    holder, _ = sandbox.create_user(roles=[role], label="easyadmin_rev1")
+    page.reload()
+    page.wait_for_selector(READY)
+    _show_internal(page)
+    _box(page, role, "_internal").check()
+    _open_review(page)
+    note = page.locator(REVIEW + " .ea-review-note", has_text="Takes effect immediately")
+    expect(note).to_have_text(
+        'Takes effect immediately for the users holding these roles directly: "%s" (1 user).' % role)
+    assert note.get_attribute("role") is None   # information, not an alert
+    assert _line(page, role).count() == 1       # the note is not a staged line
+    shot(page, "role_management-review-users")
+    page.locator(REVIEW + " .ea-review-keep").click()
+    page.locator(ROOT + " .ea-discard").click()

@@ -76,7 +76,7 @@ Open **Easy Admin > Role management**.
 | Control | What it does |
 | --- | --- |
 | **The user count after a role's name** | How many users hold the role **directly**, as `0 users`, `1 user` or `12 users`; a user who has it only through an imported role is not counted. Hover a count to see who: the first 50 names, then `and N more`. A count above 0 is a link that opens **User management** on those users (see "User management"). `0 users` is plain text, because there would be nothing to open. It is on every tab. A role you have staged with **New role** or **Clone** has none until it is saved. The count needs `edit_user` (see "Permissions and security"): without it every row reads `users not shown`, with the reason on hover. If Splunk refuses to list the users, the page still loads, the rows read `users not shown` and one line says why. |
-| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
+| **Filter roles** | Shows only the roles whose name contains the text, ignoring case, on every tab. Put a name in double quotes (`"power"`) to show only the role with exactly that name, ignoring case, as on User management; with no such role the page says `No role is called "power".` The review's `hidden by filter` tags, the export and the notes after staging a role follow the same rule. It is one filter for the whole page: the text and the narrowing stay as you move between tabs. It applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. Pending changes on a hidden role are kept and still counted in **Save**, and the review lists them tagged `hidden by filter`. |
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. Like **Filter roles** it applies after a short pause in typing, and the field keeps focus and the cursor meanwhile. When a filter leaves nothing, the page names the text: `No roles match "abc".`, `No columns match "abc".`, or both in one line. |
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
@@ -126,6 +126,15 @@ in it.
   (or, on User management, your own account) you hold yourself, in the error
   colours; a setting that cannot be saved as typed and is left out; and, on Role
   management, a New role or Clone form that is still open and so is not staged.
+  On Role management a change to saved roles also says who it reaches, in one note: `Takes
+  effect immediately for the users holding these roles directly: "power" (12 users), "user" (0
+  users).` The numbers are the counts beside the role names, so only direct holders; a second
+  note, `Roles that import these roles pass the change on to their own users too: "admin".`, names
+  the roles that import a changed role, directly or through another, without a number (a role
+  deleted in the same save is not named: it passes nothing on). A new
+  role, which nobody holds yet, and a staged deletion, whose line already says who holds the
+  role, are not counted. When your account cannot list users the note says so and gives the
+  reason instead of a number. These are notes, not lines, so they have no **x**.
   A deletion reads in the question too: `Create 1 new role(s), apply 4 change(s) to 2
   role(s) and delete 1 role(s)?`.
 - Below that is one line for every pending change, grouped under the role (or
@@ -185,7 +194,8 @@ is exported.
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
-- The export follows the filters: only the roles matching **Filter roles**, on
+- The export follows the filters: only the roles matching **Filter roles** (a
+  name in double quotes is exactly that role, and the page says so), on
   every tab, and on checkbox tabs only the columns matching **Filter columns**.
   It also follows the three hide boxes: what they hide is not in the file, and
   the page says how many roles or columns each left out (for example `7
@@ -976,6 +986,7 @@ added from the **Types** menu.
 | --- | --- |
 | **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
 | **Owner** and **Sharing** | Two more menus beside **Types**, each a single choice that starts on **Any owner** and **Any sharing**. **Owner** lists the owners of the objects Splunk lists for you (case ignored, `nobody` included), and **Sharing** lists Private, This app and All apps, and System only when some object has it. They combine with the name filter, **Types**, **Filter apps by name** and the other switches, in Boxes and in Table. The count line and the announced count name them ("Showing 1 app and 2 objects (all types, owner alice, sharing Private)."), and when nothing matches the page says which filters are on. They match each object's *saved* owner and sharing: an object whose owner you have only staged to change with **Edit permissions** stays on show under its old owner until you Apply, so it does not vanish mid-task. A staged clone follows the owner and sharing of the object it copies. After Apply or Reload the menus keep their choice, even when that owner no longer owns anything (the page then says nothing matches, so you can see the re-owning worked). |
+| **State** | A third menu after **Sharing**, a single choice that starts on **Any state**: **Disabled** lists only the objects whose `disabled` setting is on (the grey `disabled` badge), so you can review what was parked and re-enable it, and **Enabled** lists the rest. It combines with the other filters in Boxes and in Table, and the count line says it ("Showing 1 app and 3 objects (all types, state Disabled)."). It tests each object's *saved* state, as **Owner** and **Sharing** test theirs: an object you have only staged to enable stays on the **Disabled** list until you Apply, so it does not vanish mid-task, and a staged disable or enable that the menu keeps out of view is counted in the box's "hidden by the filters" line. A staged clone follows the state of the object it copies. Field extractions, field aliases, calculated fields and automatic lookups have no disabled setting in Splunk, so they are always on the **Enabled** list. After Apply or Reload the menu keeps its choice. To re-enable what you find: choose **Disabled**, tick the objects (select all in a box ticks what is shown), **Enable**, then Apply. |
 | **Owner no longer exists** | An entry at the top of the **Owner** menu that finds objects owned by someone who is not among the users Splunk lists, for example a shared report whose author has left (an owner who is gone also reads "name (no longer exists)" in the list, so you can pick one person). `nobody` and `splunk-system-user` are never counted. The entry is offered only to a caller who holds both `edit_user` and `admin_all_objects` and whose users list loaded: Splunk lists only the caller's own user without `edit_user`, and only the users the caller may grant with `edit_user` alone, so for anyone else every other owner would wrongly read as gone. Without it the menu's tooltip says which capabilities are needed. To re-own what you find: choose **Owner no longer exists**, tick the objects (select all in a box ticks what is shown), **Edit permissions**, set **Owner**, then Apply. **Limit:** Splunk stops listing the *private* objects of a deleted user altogether (on 10.6 they came back when the same account was created again), so this page cannot find them. Find a leaver's private objects first (Owner = them, Sharing = Private), re-own or share them, and only then delete the account. Objects shared with an app or all apps stay listed after their owner is deleted. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
 | **View: Boxes \| Table** | Boxes (the default) draws one box per app, for moving objects between apps. **Table** draws the same filtered objects as one sortable table. Not remembered between visits: the page always opens in Boxes. Every filter, and the staged changes, apply to both. See [The table view](#the-table-view). |
@@ -1014,7 +1025,7 @@ themselves, and the rest follow. An object's row moves to the top when a change
 is staged on it, and back to its place when the change is discarded.
 
 The filters narrow what a box lists, but a clone copies every type. Staged
-copies, moves, clones and deletions that the **Types** menu, **Owner**, **Sharing** or the name filter keep out
+copies, moves, clones and deletions that the **Types** menu, **Owner**, **Sharing**, **State** or the name filter keep out
 of a box are counted in a line at its foot ("1 staged copy and 1 staged move
 are hidden by the filters."): a copy or move in the box it is going to, a move
 away ("1 staged move away") and a deletion in the box the object is in. A box
@@ -1025,7 +1036,7 @@ that has such changes stays on show whatever the app filter says.
 **Table** answers questions that cut across apps ("everything owned by bob", "every
 private object", "all disabled reports") without scrolling through the boxes. It lists
 the objects the boxes would list under the same filters (the name filter, **Types**,
-**Owner**, **Sharing**, **Filter apps by name**, the built-in apps box and **Hide apps with no matching
+**Owner**, **Sharing**, **State**, **Filter apps by name**, the built-in apps box and **Hide apps with no matching
 objects**), one row each, with the same summary line above it.
 
 | Column | Shows |
@@ -1663,7 +1674,7 @@ everywhere. The explanation of the order is under **How the order works**.
 | --- | --- |
 | Configuration file | Which `.conf` file to show. `passwords.conf` is never read. |
 | **Filter stanzas** | Shows only stanzas whose name contains the text. |
-| App list | Shows only stanzas that app sets something in. |
+| App list | Shows only stanzas that app sets something in. The list is at most 200px wide, so a long app name is cut short with an ellipsis (the open list shows every name in full), and hovering over the chosen name shows all of it. The toolbar, **Reload** included, stays on one row at 1440px wide with `props.conf` chosen. |
 | **Include stanzas without conflicts** | Lists every stanza, not just those with conflicting values. |
 | **Show N more settings set in one place only** | In a stanza, also lists the settings only one file sets. |
 
@@ -2215,12 +2226,13 @@ The app ships its own icon in `static/`: a ticked checkbox with the MaximumPigs 
 from the MaximumPigs brand set, instead of Splunk's grey "App" placeholder. The
 four files carry Splunk's required names and sizes: `appIcon.png` and
 `appIconAlt.png` at 36x36, `appIcon_2x.png` and `appIconAlt_2x.png` at 72x72.
+Each is an opaque tile, not a transparent mark.
 
-- `appIcon` (the dark mark) is drawn in the sidebar of every easyadmin page and
-  beside the app in the home page's app list, in both themes.
-- `appIconAlt` (the light mark) is drawn in the Apps menu of the Splunk bar, in
-  both themes. In the light theme that menu is white, so the mark is faint there,
-  as is the icon of Splunk's own Upgrade Readiness App.
+- `appIcon` (a dark mark on a light tile) is drawn in the sidebar of every easyadmin
+  page and beside the app in the home page's app list, in both themes.
+- `appIconAlt` (a light mark on a dark tile) is drawn in the Apps menu of the Splunk
+  bar, in both themes. That menu is white in the light theme, so the dark tile is
+  what keeps the icon readable there; in the dark theme it sits on the near-black menu.
 
 They are copied unchanged from the brand set, so to change the icon, replace
 them with the brand set's files of the same names. The app has no

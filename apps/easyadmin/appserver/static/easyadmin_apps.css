@@ -764,6 +764,13 @@
     text-overflow: ellipsis;
 }
 
+/* App names can be long and the menu otherwise grows to its longest option, which pushes Reload onto
+   a second line at 1440px: cap it like the menus above. The chosen app's full name is the menu's title. */
+#easyadmin-apps .ea-toolbar .ea-conf-app {
+    max-width: 200px;
+    text-overflow: ellipsis;
+}
+
 /* Type menu: a drop-down of checkboxes under its button. */
 #easyadmin-apps .ea-types {
     position: relative;

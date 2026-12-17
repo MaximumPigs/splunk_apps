@@ -103,9 +103,9 @@ def test_icon_is_drawn_in_both_themes(sandbox, web, shot, theme):
     assert icons and (icons[0]["width"], icons[0]["height"]) == (36, 36)
     assert _is_packaged_icon(page, icons[0]), "the %s sidebar drew Splunk's placeholder" % theme
 
-    # Splunk draws the Alt file (the light version of the mark) in the Splunk bar's Apps menu in
-    # both themes, though that menu is white in the light theme; the sidebar and the launcher
-    # draw appIcon.png in both.
+    # Splunk draws the Alt file (a light mark on a dark tile) in the Splunk bar's Apps menu in
+    # both themes, though that menu is white in the light theme; the dark tile is what keeps it
+    # readable there. The sidebar and the launcher draw appIcon.png in both.
     page.locator('[data-test="apps-dropdown"]').first.click()
     page.wait_for_function("(js) => (%s)().some(i => /appIconAlt\\.png$/.test(i.src))" % ICONS.strip(),
                            timeout=15000)

@@ -160,10 +160,12 @@ require([
         filter: '',            // object name filter the grid shows
         appFilter: '',         // app name or label filter the grid shows
         filterDraft: '',       // what the field holds: becomes filter once typing pauses
-        // The Owner and Sharing menus: a choice made at once, with no draft. ownerFilter is 'any',
-        // 'missing' (owner no longer exists) or 'user:<name>'; sharingFilter is 'any' or a sharing id.
+        // The Owner, Sharing and State menus: a choice made at once, with no draft. ownerFilter is 'any',
+        // 'missing' (owner no longer exists) or 'user:<name>'; sharingFilter is 'any' or a sharing id;
+        // stateFilter is 'any', 'disabled' or 'enabled'.
         ownerFilter: 'any',
         sharingFilter: 'any',
+        stateFilter: 'any',
         knownUsers: newMap(),  // lower-cased user name -> true (the users Splunk listed)
         owners: [],            // the distinct owners of the listed objects, sorted
         hasSystemSharing: false,
@@ -1292,8 +1294,16 @@ require([
     }
 
     function objectFilterOn() {
-        return state.filter !== '' || state.ownerFilter !== 'any' || state.sharingFilter !== 'any';
+        return state.filter !== '' || state.ownerFilter !== 'any' || state.sharingFilter !== 'any' ||
+            state.stateFilter !== 'any';
     }
+
+    // Owner, Sharing or State is on (the name filter is not): the sentences then list the filters.
+    function menuFilterOn() {
+        return state.ownerFilter !== 'any' || state.sharingFilter !== 'any' || state.stateFilter !== 'any';
+    }
+
+    var STATE_LABELS = { disabled: 'Disabled', enabled: 'Enabled' };
 
     // The filters in words, for the count line and the empty message: '"perf", owner alice, sharing Private'.
     function filterWords(withName) {
@@ -1302,25 +1312,28 @@ require([
         if (state.ownerFilter === 'missing') { words.push('owner no longer exists'); }
         else if (state.ownerFilter !== 'any') { words.push('owner ' + state.ownerFilter.slice(5)); }
         if (state.sharingFilter !== 'any') { words.push('sharing ' + (SHARING_LABELS[state.sharingFilter] || state.sharingFilter)); }
+        if (state.stateFilter !== 'any') { words.push('state ' + (STATE_LABELS[state.stateFilter] || state.stateFilter)); }
         return words.join(', ');
     }
 
     // The one test of whether an object is on show, so boxes, table, hidden-change counts and
-    // select-all cannot disagree. Owner and sharing are the object's saved ones: an object whose
-    // owner is staged to change would vanish mid-task if the staged value were matched.
+    // select-all cannot disagree. Owner, sharing and state are the object's saved ones: an object whose
+    // owner is staged to change, or whose Enable is staged, would vanish mid-task if the staged value were matched.
     function matches(obj) {
         if (!state.types[obj.type]) { return false; }
         if (!ownerMatches(obj.owner || '') || (state.sharingFilter !== 'any' && obj.sharing !== state.sharingFilter)) {
             return false;
         }
+        if (state.stateFilter !== 'any' && !!obj.disabled !== (state.stateFilter === 'disabled')) { return false; }
         var needle = state.filter.toLowerCase();
         return !needle || obj.name.toLowerCase().indexOf(needle) !== -1;
     }
 
-    // A staged clone is made with its source's ACL (_make_copy), so it matches by the source's.
+    // A staged clone is made with its source's ACL (_make_copy) and settings, so it matches by the source's.
     function cloneMatches(clone) {
         var source = state.byKey[clone.source] || {};
-        return matches({ type: clone.type, name: clone.name, owner: source.owner, sharing: source.sharing });
+        return matches({ type: clone.type, name: clone.name, owner: source.owner, sharing: source.sharing,
+            disabled: source.disabled });
     }
 
     function appMatches(app) {
@@ -1790,7 +1803,7 @@ require([
         }));
 
         $bar.append(renderTypeMenu());
-        $bar.append(renderOwnerMenu(), renderSharingMenu());
+        $bar.append(renderOwnerMenu(), renderSharingMenu(), renderStateMenu());
 
         $bar.append(el('input', 'ea-app-filter').attr({
             type: 'text', placeholder: 'Filter apps by name', 'aria-label': 'Filter apps by name',
@@ -1866,7 +1879,7 @@ require([
         return $bar;
     }
 
-    // Owner and Sharing: single-choice menus (the usual task is one person or one level). A change
+    // Owner, Sharing and State: single-choice menus (the usual task is one person or one level). A change
     // redraws only the grid, so the menu keeps its focus and stays where it is. Every text reaches the
     // DOM as text: owner names come from splunkd and may hold markup.
     function filterMenu(cls, fid, label, title, entries, current, onChange) {
@@ -1908,6 +1921,14 @@ require([
         return filterMenu('ea-sharing-filter', 'sharing-filter', 'Filter objects by sharing',
             'Private, shared with the app, shared with all apps, or system', entries,
             state.sharingFilter, function (value) { state.sharingFilter = value; });
+    }
+
+    function renderStateMenu() {
+        return filterMenu('ea-state-filter', 'state-filter', 'Filter objects by state',
+            'Disabled objects are parked: Splunk keeps them but does not use them. The filter tests the saved ' +
+                'state, so a disable or enable you have only staged does not move an object.',
+            [['any', 'Any state'], ['disabled', STATE_LABELS.disabled], ['enabled', STATE_LABELS.enabled]],
+            state.stateFilter, function (value) { state.stateFilter = value; });
     }
 
     // A drop-down of checkboxes, one per object type, with shortcuts for the
@@ -2643,7 +2664,8 @@ require([
         // Names the filters it was drawn with: tests wait on these, as the redraw
         // after a pause in typing is not otherwise observable.
         var $wrap = el('div', 'ea-grid-wrap').attr({ 'data-filter': state.filter, 'data-app-filter': state.appFilter,
-            'data-owner-filter': state.ownerFilter, 'data-sharing-filter': state.sharingFilter });
+            'data-owner-filter': state.ownerFilter, 'data-sharing-filter': state.sharingFilter,
+            'data-state-filter': state.stateFilter });
         var builtinHidden = $.grep(state.data.apps, function (app) {
             return app.builtin && !state.showBuiltin && appMatches(app);
         }).length;
@@ -2673,8 +2695,8 @@ require([
         if (!typeCount) {
             $wrap.append(el('p', 'ea-message ea-info', 'No object types are selected. Choose some under "Types".'));
         } else if (objectFilterOn() && !shown) {
-            // The name filter alone keeps its sentence; with Owner or Sharing the filters are listed.
-            var named = state.ownerFilter === 'any' && state.sharingFilter === 'any' ?
+            // The name filter alone keeps its sentence; with Owner, Sharing or State the filters are listed.
+            var named = !menuFilterOn() ?
                 'No objects match the filter ' + quoted(state.filter) : 'No objects match the filters: ' + filterWords(true);
             $wrap.append(el('p', 'ea-message ea-info', named +
                 (builtinHidden || state.appFilter ? ' in the apps shown.' : '.') + (allTypes ? '' :
@@ -2684,7 +2706,7 @@ require([
             // The switch can hide every app: say so, rather than that none is visible.
             var none = state.appFilter ? 'No apps match the filter "' + state.appFilter + '"' +
                 (onShow.empty.length ? ' that have objects to list.' : '.') :
-                (onShow.empty.length ? (state.ownerFilter !== 'any' || state.sharingFilter !== 'any' ?
+                (onShow.empty.length ? (menuFilterOn() ?
                     'No app has objects matching the filters: ' + filterWords(true) + '.' :
                     state.filter !== '' ? 'No app has objects matching "' + state.filter + '".' :
                     'No app has any object to list.') :
@@ -4203,7 +4225,10 @@ require([
         $.each(apps.sort(), function (i, name) {
             $app.append(el('option', null, name === 'system' ? 'etc/system' : appText(name)).attr('value', name));
         });
-        $app.val(conf.app).on('change', function () {
+        $app.val(conf.app);
+        // The menu is capped in width, so a long name is cut short: the title gives all of it.
+        if ($app.val()) { $app.attr('title', $app.val() === 'system' ? 'etc/system' : appText($app.val())); }
+        $app.on('change', function () {
             conf.app = $(this).val();
             conf.focus = null;
             render();

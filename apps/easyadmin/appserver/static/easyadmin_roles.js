@@ -445,9 +445,11 @@ require([
         });
         var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
         if (own.length) {
-            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + own.join(', ') +
+            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + quoted(own).join(', ') +
                 '). Removing capabilities from them can lock you out of this page.' });
         }
+        var reach = reachNotes(roles);
+        for (var r = 0; r < reach.length; r += 1) { notes.push({ text: reach[r] }); }
         var refused = refusedNote();
         if (refused) { notes.push({ text: refused }); }
         if (state.form && state.form.name) {
@@ -456,6 +458,56 @@ require([
                 '" is still open: it is not staged, so it is not created.' });
         }
         return notes;
+    }
+
+    // Who a save reaches, for the saved roles it changes (``changed`` is a set of their names). One
+    // informational note, not review lines: a line is a staged change with a Discard button, and this
+    // is not one. Only direct holders are counted, as beside the role name; roles that import a
+    // changed role pass the change on to their own users, so they are named, without a number.
+    // Without the user list the note says so: silence would read as "nobody is affected". Names are
+    // quoted, as elsewhere on the page: a role called "user" would otherwise read as a word.
+    function reachNotes(changed) {
+        var names = [];
+        $.each(state.data.roles, function (i, role) {
+            if (changed[role.name]) { names.push(role.name); }
+        });
+        if (!names.length) { return []; }
+        var notes = [];
+        if (!state.data.users_shown) {
+            notes.push('Takes effect immediately for every user holding these roles directly (' +
+                cutNames(quoted(names), names.length) + '). ' + (state.data.users_note || USERS_NOT_SHOWN));
+        } else {
+            var counted = $.map(state.data.roles, function (role) {
+                return changed[role.name] ? '"' + role.name + '" (' + plural(role.users ? role.users.count : 0, 'user') + ')' : null;
+            });
+            notes.push('Takes effect immediately for the users holding these roles directly: ' +
+                cutNames(counted, counted.length) + '.');
+        }
+        var passed = passedOnTo(changed);
+        if (passed.length) {
+            notes.push('Roles that import these roles pass the change on to their own users too: ' +
+                cutNames(quoted(passed), passed.length) + '.');
+        }
+        return notes;
+    }
+
+    // The saved roles that import a changed role, directly or through another role, and are not
+    // changed themselves (their holders are already counted). A role staged for deletion in the
+    // same save passes nothing on: it is gone once the save is done.
+    function passedOnTo(changed) {
+        var reached = newMap();
+        var queue = [];
+        var name;
+        for (name in changed) { queue.push(name); }
+        while (queue.length) {
+            $.each(importersOf(queue.shift()), function (i, importer) {
+                if (changed[importer] || reached[importer] || state.deleteRoles[importer]) { return; }
+                reached[importer] = true;
+                queue.push(importer);
+            });
+        }
+        return $.grep($.map(state.data.roles, function (role) { return role.name; }),
+            function (roleName) { return reached[roleName]; });
     }
 
     // "Indexes / Included", or just "Capabilities" where the attribute is the tab's only one.
@@ -474,9 +526,8 @@ require([
                 where[field.name] = { tab: tab, tabIndex: ti, field: field, fieldIndex: fi };
             });
         });
-        var roleNeedle = state.roleFilter.toLowerCase();
         var roleHidden = function (name) {
-            return !!roleNeedle && name.toLowerCase().indexOf(roleNeedle) === -1;
+            return !!state.roleFilter && !roleFilterMatches(name);
         };
         var name;
         var parts;
@@ -529,6 +580,10 @@ require([
         if (!parts.length) { return ''; }
         var text = parts.join('; ');
         return text.charAt(0).toUpperCase() + text.slice(1) + '.';
+    }
+
+    function quoted(names) {
+        return $.map(names, function (name) { return '"' + name + '"'; });
     }
 
     function plural(count, one, many) {
@@ -748,7 +803,8 @@ require([
         var $roleFilter = el('input', 'ea-role-filter')
             .attr({
                 type: 'text', placeholder: 'Filter roles', 'aria-label': 'Filter roles',
-                title: 'Shows only the roles whose name contains the text, on every tab'
+                title: 'Shows only the roles whose name contains the text, on every tab. ' +
+                    'Put a name in double quotes to show only that role.'
             })
             .val(state.roleFilterDraft)
             .on('input', function () {
@@ -1010,11 +1066,40 @@ require([
         return list;
     }
 
-    // The roles the grid shows: every role whose name contains the role filter.
+    // The name a quoted Filter roles asks for, else null (the text is a substring then). The same
+    // rule User management follows, so the two pages read one input the same way.
+    function exactRoleFilter() {
+        var text = state.roleFilter;
+        if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+            return text.slice(1, -1).toLowerCase();
+        }
+        return null;
+    }
+
+    // Whether the role filter keeps this role. One rule for the grid, the review's hidden tags, the
+    // export and the notes after staging a role, so they cannot disagree.
+    function roleFilterMatches(name) {
+        var exact = exactRoleFilter();
+        if (exact !== null) { return name.toLowerCase() === exact; }
+        return name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) !== -1;
+    }
+
+    // The filter as the person typed it, in quotes once, for a message: a quoted filter already has them.
+    function roleFilterText() {
+        return exactRoleFilter() !== null ? state.roleFilter : '"' + state.roleFilter + '"';
+    }
+
+    // What the grid says when the role filter leaves no role.
+    function noRolesText() {
+        return exactRoleFilter() !== null
+            ? 'No role is called "' + state.roleFilter.slice(1, -1) + '"'
+            : 'No roles match "' + state.roleFilter + '"';
+    }
+
+    // The roles the grid shows: every role the role filter keeps.
     function visibleRoles() {
-        var needle = state.roleFilter.toLowerCase();
         return $.grep(allRoles(), function (role) {
-            return !needle || role.name.toLowerCase().indexOf(needle) !== -1;
+            return !state.roleFilter || roleFilterMatches(role.name);
         });
     }
 
@@ -1170,8 +1255,8 @@ require([
         if (!grid.namedRoles || !grid.namedColumns) {
             $wrap.append(el('p', 'ea-empty',
                 !grid.namedRoles && !grid.namedColumns
-                    ? 'No roles match "' + state.roleFilter + '" and no columns match "' + columnFilterText(tab) + '".'
-                    : !grid.namedRoles ? 'No roles match "' + state.roleFilter + '".'
+                    ? noRolesText() + ' and no columns match "' + columnFilterText(tab) + '".'
+                    : !grid.namedRoles ? noRolesText() + '.'
                         : 'No columns match "' + columnFilterText(tab) + '".'));
             return;
         }
@@ -1410,7 +1495,7 @@ require([
         var canEdit = state.data.can_edit;
         var roles = visibleRoles();
         if (!roles.length) {
-            $wrap.append(el('p', 'ea-empty', 'No roles match "' + state.roleFilter + '".'));
+            $wrap.append(el('p', 'ea-empty', noRolesText() + '.'));
             return;
         }
 
@@ -1670,7 +1755,9 @@ require([
         var lines = ['Exported ' + fileName + ': ' + (rows.length - 1) + ' role(s), ' +
             (rows[0].length - 1) + ' column(s).'];
         if (state.roleFilter) {
-            lines.push('Only the roles matching "' + state.roleFilter + '" were exported.');
+            lines.push(exactRoleFilter() !== null ?
+                'Only the role ' + state.roleFilter + ' was exported.' :
+                'Only the roles matching "' + state.roleFilter + '" were exported.');
         }
         if (columnFilterText(tab)) {
             lines.push('Only the columns matching "' + columnFilterText(tab) + '" were exported.');
@@ -2113,8 +2200,8 @@ require([
             lines[0] += ' Its default app, ' + fresh.leftBehind +
                 ', is not an app your account can see, so it is not copied.';
         }
-        if (state.roleFilter && fresh.name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) === -1) {
-            lines.push('The role filter "' + state.roleFilter + '" hides it. Clear the filter to see it.');
+        if (state.roleFilter && !roleFilterMatches(fresh.name)) {
+            lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');
         }
         state.message = { kind: 'info', lines: lines };
         render();
@@ -2459,8 +2546,8 @@ require([
         if (imports) { discarded.push(plural(imports, 'unsaved tick') + (imports === 1 ? ' that imports' : ' that import') + ' it'); }
         var lines = ['Staged the deletion of "' + name + '". Save to delete it.' +
             (discarded.length ? ' Discarded ' + discarded.join(' and ') + '.' : '')];
-        if (state.roleFilter && name.toLowerCase().indexOf(state.roleFilter.toLowerCase()) === -1) {
-            lines.push('The role filter "' + state.roleFilter + '" hides it. Clear the filter to see it.');
+        if (state.roleFilter && !roleFilterMatches(name)) {
+            lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');
         }
         state.message = { kind: 'info', lines: lines };
         render();

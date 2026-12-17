@@ -205,7 +205,11 @@ def test_a_new_role_can_be_imported_by_an_existing_role_in_the_same_save(roles_p
     column = page.locator('%s th.ea-column:has(.ea-column-name:text-is("%s"))' % (ROOT, name))
     assert column.count() == 1 and "new role" in column.inner_text()
     _box(page, importer, name, field="imported_roles").check()
-    assert _save(page) == "Create 1 new role(s) and apply 1 change(s) to 1 role(s)?"
+    # The question, then the note of who the save reaches (item 205): only the existing role is
+    # counted, the new one holds nobody yet.
+    assert _save(page) == ("Create 1 new role(s) and apply 1 change(s) to 1 role(s)?\n\n"
+                           'Takes effect immediately for the users holding these roles directly: "%s" (0 users).'
+                           % importer)
     assert page.locator(ROOT + " .ea-message.ea-success").inner_text().strip() == \
         "Created 1 role(s); updated 1 role(s)."
     assert _as_set(_role(splunk, importer)["imported_roles"]) == {name}
