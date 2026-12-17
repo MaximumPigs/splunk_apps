@@ -56,3 +56,25 @@ def test_the_counts_for_every_saved_role_match_a_search_of_the_users(splunk, sea
     for name, count in expected.items():
         assert shown.get(name) == count, (name, shown.get(name), count)
     assert all(count == 0 for name, count in shown.items() if name not in expected)
+
+
+def test_what_the_review_note_says_follows_from_the_model_and_splunks_own_answer(splunk, sandbox, search):
+    """Review changes (item 205) names the direct holders of a changed role and, without a number,
+    the roles that import it, from ``users.count`` and ``imported_roles``. Both are compared here
+    with searches of splunkd itself."""
+    base = sandbox.create_role(label="easyadmin_rn", imported_roles="user")
+    middle = sandbox.create_role(label="easyadmin_rnm", imported_roles=base)
+    outer = sandbox.create_role(label="easyadmin_rno", imported_roles=middle)
+    sandbox.create_user(roles=[base], label="easyadmin_rn1")
+    sandbox.create_user(roles=[middle], label="easyadmin_rn2")
+    sandbox.create_user(roles=[outer, "user"], label="easyadmin_rn3")
+
+    roles = dict((r["name"], r) for r in ea.model(splunk)["roles"])
+    assert roles[base]["users"]["count"] == 1   # the direct holder only, as the note says
+    rows = search('| rest /services/authorization/roles count=0 splunk_server=local '
+                  '| search imported_roles="%s" | fields title' % base)
+    assert [row["title"] for row in rows] == [middle]
+    assert base in roles[middle]["imported_roles"] and middle in roles[outer]["imported_roles"]
+    rows = search('| rest /services/authentication/users count=0 splunk_server=local '
+                  '| search roles="%s" | stats count AS holders' % base)
+    assert int(rows[0]["holders"]) == roles[base]["users"]["count"]

@@ -111,6 +111,13 @@ def _review_text(page):
     return "\n\n".join([summary] + notes)
 
 
+def _reach(question, role):
+    """The review's text for a save of one role nobody holds (item 205): the question, then the note
+    of who the save reaches. A sandbox role has no users, so the note says 0 users."""
+    return ('%s\n\nTakes effect immediately for the users holding these roles directly: "%s" (0 users).'
+            % (question, role))
+
+
 def _save(page, accept=True):
     """Click Save; read the review; Apply (or Keep editing). Returns the review's text."""
     page.locator(ROOT + " .ea-save").click()
@@ -220,7 +227,7 @@ def test_save_writes_the_change_to_splunkd(roles_page, role, sandbox_client, sho
     message = _save(page)
     shot(page, "edit-saved")
 
-    assert message == "Apply 1 change(s) to 1 role(s)?"
+    assert message == _reach("Apply 1 change(s) to 1 role(s)?", role)
     assert page.locator(ROOT + " .ea-message.ea-success").inner_text().strip() == "Updated 1 role(s)."
     box = _box(page, role, "_internal")
     assert box.is_checked() and "ea-changed" not in _classes(_cell(box))
@@ -240,7 +247,7 @@ def test_one_save_covers_every_tab(roles_page, role, sandbox_client):
     quota.fill("7")
     quota.press("Tab")
 
-    assert _save(page) == "Apply 4 change(s) to 1 role(s)?"
+    assert _save(page) == _reach("Apply 4 change(s) to 1 role(s)?", role)
     content = _role(sandbox_client, role)
     assert "_internal" in _as_set(content["srchIndexesAllowed"])
     assert "schedule_search" in _as_set(content["capabilities"])
@@ -321,7 +328,7 @@ def test_each_staged_setting_has_its_own_discard_button(roles_page, role, sandbo
     assert "ea-changed" in _classes(_cell(window))
     assert _discard(page, role, "srchTimeWin").count() == 1
 
-    assert _save(page) == "Apply 2 change(s) to 1 role(s)?"
+    assert _save(page) == _reach("Apply 2 change(s) to 1 role(s)?", role)
     content = _role(sandbox_client, role)
     assert str(content["srchTimeWin"]) == "1234"
     assert str(content["srchJobsQuota"]) == quota_before
@@ -474,7 +481,7 @@ def test_saving_your_own_role_warns_first(roles_page, sandbox):
     _box(page, "admin", "_audit", field="srchIndexesDefault").check()
 
     message = _save(page, accept=False)
-    assert "This changes role(s) you hold yourself (admin)" in message
+    assert 'This changes role(s) you hold yourself ("admin")' in message
     assert "can lock you out of this page" in message
     # Declining leaves the change pending, unsent.
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
@@ -1141,7 +1148,7 @@ def test_an_added_column_has_its_own_discard_button(roles_page, role, sandbox_cl
     assert page.locator(ROOT + " .ea-message.ea-info").inner_text().strip() == (
         'Discarded the added column "%s" and its 1 unsaved tick(s).' % long_name)
 
-    assert _save(page) == "Apply 2 change(s) to 1 role(s)?"
+    assert _save(page) == _reach("Apply 2 change(s) to 1 role(s)?", role)
     content = _as_set(_role(sandbox_client, role)["srchIndexesAllowed"])
     assert {"splktest_added_b", "_internal"} <= content
     assert long_name not in content
@@ -1256,7 +1263,7 @@ def test_the_test_hook_cannot_raise_the_cap_or_turn_it_off(web, page, role, cap)
     _open_capped(web, page, cap)
     assert _limit_in_force(page) == 16 * 1024 * 1024
     _box(page, role, "_internal").check()
-    assert _click_save_recording(page) == (["Apply 1 change(s) to 1 role(s)?"], [])
+    assert _click_save_recording(page) == ([_reach("Apply 1 change(s) to 1 role(s)?", role)], [])
     assert page.locator(ERROR).count() == 0
 
 
@@ -1264,7 +1271,7 @@ def test_a_shorter_change_set_saves_under_the_same_cap(web, page, role, sandbox_
     """Not a blanket refusal: a cap that fits the body lets the save through to the confirmation."""
     _open_capped(web, page, 4000)
     _box(page, role, "_internal").check()
-    assert _save(page) == "Apply 1 change(s) to 1 role(s)?"
+    assert _save(page) == _reach("Apply 1 change(s) to 1 role(s)?", role)
     assert page.locator(ERROR).count() == 0
     assert _as_set(_role(sandbox_client, role)["srchIndexesAllowed"]) == {"main", "_internal"}
 

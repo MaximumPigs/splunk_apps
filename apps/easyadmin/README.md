@@ -126,6 +126,15 @@ in it.
   (or, on User management, your own account) you hold yourself, in the error
   colours; a setting that cannot be saved as typed and is left out; and, on Role
   management, a New role or Clone form that is still open and so is not staged.
+  On Role management a change to saved roles also says who it reaches, in one note: `Takes
+  effect immediately for the users holding these roles directly: "power" (12 users), "user" (0
+  users).` The numbers are the counts beside the role names, so only direct holders; a second
+  note, `Roles that import these roles pass the change on to their own users too: "admin".`, names
+  the roles that import a changed role, directly or through another, without a number (a role
+  deleted in the same save is not named: it passes nothing on). A new
+  role, which nobody holds yet, and a staged deletion, whose line already says who holds the
+  role, are not counted. When your account cannot list users the note says so and gives the
+  reason instead of a number. These are notes, not lines, so they have no **x**.
   A deletion reads in the question too: `Create 1 new role(s), apply 4 change(s) to 2
   role(s) and delete 1 role(s)?`.
 - Below that is one line for every pending change, grouped under the role (or

@@ -2001,8 +2001,10 @@ def test_editing_a_role_you_hold_is_warned_about_in_the_review(node, tmp_path):
     page = run_page(node, tmp_path, "role_management", steps=steps + SAVE_ONLY, probe=[".ea-review-note"])
     assert page["errors"] == [], failures(page)
     notes = probe(page, ".ea-review-note")
-    assert len(notes) == 1 and "you hold yourself (admin)" in notes[0]["text"], notes
+    # The warning comes first, as an alert; the note of who the save reaches (item 205) follows it.
+    assert len(notes) == 2 and 'you hold yourself ("admin")' in notes[0]["text"], notes
     assert notes[0]["attrs"]["role"] == "alert"
+    assert notes[1]["text"].startswith("Takes effect immediately") and "role" not in notes[1]["attrs"]
 
 
 # ------------------------------------------- the legend: sample cells and "How this page works" (item 176)
@@ -3894,3 +3896,103 @@ def test_an_app_list_that_failed_is_said_on_the_disabled_button(node, tmp_path):
     page = indexes_page(node, tmp_path, [], model=model, probe=[".ea-new-index-open"])
     button = page["probes"][".ea-new-index-open"][0]
     assert button["disabled"] and "splunkd returned HTTP 503" in button["attrs"]["title"]
+
+
+# ------------------------------- how many users a role save reaches, in the review (item 205)
+
+REVIEW_NOTES = ".ea-review-note"
+TICK_IDLE_WEB = {"check": '.ea-cell input[data-role="idle"][data-field="srchIndexesAllowed"][data-item="web"]'}
+
+
+class IdleRoleGateway(RolesGateway):
+    """A role no user holds and no role imports."""
+
+    def list_roles(self):
+        return super(IdleRoleGateway, self).list_roles() + [{"name": "idle", "content": {}}]
+
+
+def review_notes(node, tmp_path, steps, gateway=None, view="role_management"):
+    model = _ok(core.handle_request("GET", None, gateway or RolesGateway()))
+    page = run_page(node, tmp_path, view, model=model, steps=list(steps) + SAVE_ONLY,
+                    probe=[REVIEW_NOTES, ".ea-review-line"])
+    assert page["errors"] == [], failures(page)
+    return [n["text"] for n in probe(page, REVIEW_NOTES)], page
+
+
+def test_the_review_says_how_many_users_hold_each_changed_role_directly(node, tmp_path):
+    notes, page = review_notes(node, tmp_path, [TICK_POWER_WEB, TICK_USER_WEB])
+    assert notes[0] == ('Takes effect immediately for the users holding these roles directly: '
+                        '"power" (1 user), "user" (2 users).')
+    # It is a note, not a staged change: no review line carries it, so nothing about it can be discarded.
+    assert [l["attrs"]["data-owner"] for l in lines(page)] == ["power", "user"]
+
+
+def test_a_role_nobody_holds_says_0_users_and_one_nobody_imports_adds_no_importer_note(node, tmp_path):
+    notes, _ = review_notes(node, tmp_path, [TICK_IDLE_WEB], IdleRoleGateway())
+    assert notes == ['Takes effect immediately for the users holding these roles directly: "idle" (0 users).']
+
+
+def test_roles_that_import_a_changed_role_are_named_without_a_number(node, tmp_path):
+    # admin imports power, power imports user: a change to user reaches both, through the chain.
+    notes, _ = review_notes(node, tmp_path, [TICK_USER_WEB])
+    assert notes == ['Takes effect immediately for the users holding these roles directly: "user" (2 users).',
+                     'Roles that import these roles pass the change on to their own users too: "admin", "power".']
+    # power is changed too, so its holders are counted and it is not named again as an importer.
+    notes, _ = review_notes(node, tmp_path, [TICK_USER_WEB, TICK_POWER_WEB])
+    assert notes[1] == 'Roles that import these roles pass the change on to their own users too: "admin".'
+
+
+def test_without_the_user_list_the_review_says_the_number_cannot_be_shown(node, tmp_path):
+    notes, _ = review_notes(node, tmp_path, [TICK_POWER_WEB], NoListGateway())
+    assert len(notes) == 2 and notes[0].startswith(
+        'Takes effect immediately for every user holding these roles directly ("power"). ')
+    assert "needs the edit_user capability" in notes[0]
+    assert "0 users" not in notes[0]
+
+
+def test_a_new_role_adds_no_user_count_note(node, tmp_path):
+    steps = [{"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "alpha"},
+             {"click": ".ea-new-role-stage"}]
+    notes, _ = review_notes(node, tmp_path, steps)
+    assert [n for n in notes if "Takes effect" in n] == []
+
+
+def deletion_review_notes(node, tmp_path, steps):
+    page = delete_page(node, tmp_path, steps=list(steps) + SAVE_ONLY, probe=[REVIEW_NOTES])
+    assert page["errors"] == [], failures(page)
+    return [n["text"] for n in probe(page, REVIEW_NOTES)]
+
+
+TICK_ANALYST_WEB = {"check": '.ea-cell input[data-role="analyst"][data-field="srchIndexesAllowed"][data-item="web"]'}
+
+
+def test_a_staged_deletion_alone_adds_no_user_count_note(node, tmp_path):
+    # Its own line already says who holds the role; a note would say it twice.
+    notes = deletion_review_notes(node, tmp_path, [open_delete("analyst"), STAGE_DELETE])
+    assert [n for n in notes if "Takes effect" in n or "pass the change on" in n] == [], notes
+
+
+def test_an_importer_staged_for_deletion_in_the_same_save_is_not_named(node, tmp_path):
+    # lead imports analyst: a change to analyst reaches lead's users, unless lead is deleted in the same save.
+    notes = deletion_review_notes(node, tmp_path, [TICK_ANALYST_WEB])
+    assert 'Roles that import these roles pass the change on to their own users too: "lead".' in notes, notes
+    notes = deletion_review_notes(node, tmp_path, [TICK_ANALYST_WEB, open_delete("lead"), STAGE_DELETE])
+    assert 'Takes effect immediately for the users holding these roles directly: "analyst" (1 user).' in notes
+    assert [n for n in notes if "pass the change on" in n] == [], notes
+
+
+def test_a_role_name_that_is_markup_is_a_note_of_text(node, tmp_path):
+    odd = {"check": '.ea-cell input[data-role="a&b c/<i>"][data-field="srchIndexesAllowed"][data-item="web"]'}
+    notes, page = review_notes(node, tmp_path, [odd], OddNamesGateway())
+    assert notes == ['Takes effect immediately for the users holding these roles directly: "a&b c/<i>" (2 users).']
+
+
+def test_a_long_list_of_changed_roles_is_cut_and_the_rest_counted(node, tmp_path):
+    class ManyRoles(RolesGateway):
+        def list_roles(self):
+            return super(ManyRoles, self).list_roles() + [
+                {"name": "bulk%02d" % n, "content": {}} for n in range(25)]
+    steps = [{"check": '.ea-cell input[data-role="bulk%02d"][data-field="srchIndexesAllowed"][data-item="web"]' % n}
+             for n in range(25)]
+    notes, _ = review_notes(node, tmp_path, steps, ManyRoles())
+    assert notes[0].endswith('"bulk19" (0 users), and 5 more.') and "bulk20" not in notes[0]
