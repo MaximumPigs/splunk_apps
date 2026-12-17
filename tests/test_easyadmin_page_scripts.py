@@ -4085,3 +4085,106 @@ def test_a_long_list_of_changed_roles_is_cut_and_the_rest_counted(node, tmp_path
              for n in range(25)]
     notes, _ = review_notes(node, tmp_path, steps, ManyRoles())
     assert notes[0].endswith('"bulk19" (0 users), and 5 more.') and "bulk20" not in notes[0]
+
+
+# ----------------------------------------------- the State filter on App management (item 207)
+
+STATE_MENU = "select.ea-state-filter"
+PARKED = {"Errors per hour": {"disabled": True}, "errors_only": {"disabled": True}}
+
+
+def test_the_state_menu_offers_any_disabled_and_enabled_and_says_what_it_tests(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED),
+                    probe=[STATE_MENU + " option", STATE_MENU])
+    assert page["errors"] == [], failures(page)
+    assert options(page, STATE_MENU) == [("any", "Any state"), ("disabled", "Disabled"), ("enabled", "Enabled")]
+    attrs = page["probes"][STATE_MENU][0]["attrs"]
+    assert attrs["aria-label"] == "Filter objects by state" and "saved state" in attrs["title"], attrs
+
+
+def test_choosing_disabled_shows_only_disabled_objects_in_boxes_and_table_and_says_so(node, tmp_path):
+    model = toggle_model(**PARKED)
+    steps = [pick(STATE_MENU, "disabled")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    probe=[BOX_NAMES, ".ea-grid-wrap", ".ea-summary"])
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "errors_only"], names(page, BOX_NAMES)
+    assert attr_of(page, ".ea-grid-wrap", "data-state-filter") == ["disabled"]
+    summary = names(page, ".ea-summary")[0]
+    assert summary.startswith("Showing 1 app and 2 objects (") and summary.split(").")[0].endswith(", state Disabled"), summary
+    table = run_page(node, tmp_path, "app_management", model=model, steps=[TO_TABLE] + steps, probe=[ROW_NAMES])
+    assert sorted(names(table)) == ["Errors per hour", "errors_only"], names(table)
+    enabled = run_page(node, tmp_path, "app_management", model=model, steps=[pick(STATE_MENU, "enabled")], probe=[BOX_NAMES])
+    assert names(enabled, BOX_NAMES) == ["Slow requests"], names(enabled, BOX_NAMES)
+
+
+def test_state_combines_with_the_name_filter_and_an_empty_result_names_it(node, tmp_path):
+    steps = [pick(STATE_MENU, "disabled"), {"fill": ".ea-filter", "value": "slow"}]
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED), steps=steps, probe=[".ea-info"])
+    assert page["errors"] == [], failures(page)
+    assert [i["text"] for i in page["probes"][".ea-info"] if "match" in i["text"]] == [
+        'No objects match the filters: "slow", state Disabled in the apps shown. Some types are hidden; '
+        'choose "All" under "Types" to search every type.'], page["probes"][".ea-info"]
+    table = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED), steps=[TO_TABLE] + steps,
+                     probe=["table.ea-objtable"])
+    assert table["probes"]["table.ea-objtable"] == []
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=[pick(STATE_MENU, "disabled")])
+    assert "No app has objects matching the filters: state Disabled." in page["root_text"], page["root_text"]
+
+
+def test_with_state_on_any_the_count_text_is_what_it_was(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED), probe=[".ea-summary"])
+    assert "state" not in names(page, ".ea-summary")[0].split(").")[0]
+
+
+def test_a_staged_enable_does_not_move_an_object_out_of_the_disabled_list(node, tmp_path):
+    model = toggle_model(**PARKED)
+    steps = [tick(node, tmp_path, "errors_only", model=model), {"click": ENABLE}, pick(STATE_MENU, "disabled")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "errors_only"], "still disabled until Apply"
+    assert "will be enabled" in page["root_text"]
+
+
+def test_a_staged_disable_the_enabled_filter_hides_is_not_hidden_either(node, tmp_path):
+    # Saved state again: the object being disabled stays on the Enabled list until Apply.
+    model = toggle_model(**PARKED)
+    steps = [tick(node, tmp_path, "Slow requests", model=model), {"click": DISABLE}, pick(STATE_MENU, "enabled")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BOX_NAMES])
+    assert names(page, BOX_NAMES) == ["Slow requests"], names(page, BOX_NAMES)
+
+
+def test_a_staged_toggle_the_filter_hides_is_counted_as_hidden(node, tmp_path):
+    model = toggle_model(**PARKED)
+    steps = [tick(node, tmp_path, "Slow requests", model=model), {"click": DISABLE}, pick(STATE_MENU, "disabled")]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_a_staged_clone_matches_by_its_sources_state(node, tmp_path):
+    model = toggle_model(**{"Errors per hour": {"disabled": True}})
+    key = key_of(model, "Errors per hour")
+    clone = [open_panel(key), {"click": 'button[data-fid="panel-clone"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, details=PANEL_DETAILS,
+                    steps=clone + [pick(STATE_MENU, "disabled")], probe=[".ea-clone"])
+    assert page["errors"] == [], failures(page)
+    assert "Errors per hour_clone1" in page["root_text"], page["root_text"]
+    page = run_page(node, tmp_path, "app_management", model=model, details=PANEL_DETAILS,
+                    steps=clone + [pick(STATE_MENU, "enabled")], probe=[".ea-clone"])
+    assert "1 staged clone is hidden by the filters." in page["root_text"], page["root_text"]
+
+
+def test_a_reload_keeps_the_state_choice(node, tmp_path):
+    model = toggle_model(**PARKED)
+    page = run_page(node, tmp_path, "app_management", model=model, later_models=[model],
+                    steps=[pick(STATE_MENU, "disabled"), RELOAD], probe=[".ea-grid-wrap", BOX_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert attr_of(page, ".ea-grid-wrap", "data-state-filter") == ["disabled"]
+    assert sorted(names(page, BOX_NAMES)) == ["Errors per hour", "errors_only"]
+
+
+def test_the_state_menu_keeps_focus_when_it_changes(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED),
+                    steps=[{"focus": STATE_MENU}, pick(STATE_MENU, "disabled")], probe=[".ea-toolbar"])
+    assert "ea-state-filter" in page["active"]["classes"], page["active"]
