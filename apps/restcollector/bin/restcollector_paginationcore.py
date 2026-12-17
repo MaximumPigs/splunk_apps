@@ -61,7 +61,8 @@ MAX_LINK_HEADER_BYTES = 64 * 1024
 DEFAULT_NEXT_RELATION = "next"
 
 SETTING_NAMES = (
-    "pagination_type", "response_attribute", "page_limit", "last_page_expression",
+    "pagination_type", "response_attribute", "next_parameter", "page_limit",
+    "last_page_expression",
     "next_relation", "current_relation", "offset_field", "starting_offset",
     "limit_field", "record_limit", "total_record_field", "page_field",
     "starting_page", "size_field", "total_page_field", "zero_based_index",
@@ -80,7 +81,7 @@ class PageRefused(core.ResponseError):
 
 
 Pagination = namedtuple("Pagination", [
-    "type", "response_attribute", "page_limit", "condition", "next_relation",
+    "type", "response_attribute", "next_parameter", "page_limit", "condition", "next_relation",
     "current_relation", "offset_field", "starting_offset", "limit_field",
     "record_limit", "total_record_field", "page_field", "starting_page",
     "size_field", "total_page_field", "zero_based_index", "stop_on_empty",
@@ -139,6 +140,27 @@ def _field(raw, name, default):
     return text
 
 
+def _parameter_name(raw, name):
+    """The request parameter that carries a next-page value: optional, blank
+    means unset. Whitespace of any kind (a no-break space, a line separator),
+    control characters (C0, DEL and C1), ``=`` and ``&`` are refused so the
+    name cannot become a second parameter or break a log line; brackets and
+    non-ASCII letters are fine, urlencode carries them. The message never
+    holds the value."""
+    text = _text(raw, name)
+    if not text:
+        return ""
+    if len(text) > MAX_FIELD_NAME_LENGTH:
+        raise SettingError(name, "must be at most %d characters" % MAX_FIELD_NAME_LENGTH)
+    # A lone surrogate passes every other check but cannot be encoded as
+    # UTF-8, so it would fail every run with an unexplained UnicodeEncodeError.
+    if any(c.isspace() or c in "=&" or ord(c) < 32 or 127 <= ord(c) <= 159
+           or 0xD800 <= ord(c) <= 0xDFFF for c in text):
+        raise SettingError(name, "must be a request parameter name such as cursor: no spaces, "
+                                 "'=', '&' or control characters")
+    return text
+
+
 def _dotted(raw, name, required):
     text = _text(raw, name)
     if not text:
@@ -184,7 +206,7 @@ def parse_pagination(raw, prefix=""):
         raise SettingError("pagination_type", "must be one of %s" % ", ".join(PAGINATION_TYPES))
 
     values = dict(
-        response_attribute="", page_limit=DEFAULT_PAGE_LIMIT, condition=None,
+        response_attribute="", next_parameter="", page_limit=DEFAULT_PAGE_LIMIT, condition=None,
         next_relation=DEFAULT_NEXT_RELATION, current_relation="", offset_field="offset",
         starting_offset=1, limit_field="limit", record_limit=DEFAULT_RECORD_LIMIT,
         total_record_field="", page_field="page", starting_page=1, size_field="size",
@@ -197,6 +219,7 @@ def parse_pagination(raw, prefix=""):
 
     if kind == "response_body":
         values["response_attribute"] = _dotted(raw, "response_attribute", True)
+        values["next_parameter"] = _parameter_name(raw, "next_parameter")
         expression = _text(raw, "last_page_expression")
         if expression:
             if len(expression) > MAX_EXPRESSION_LENGTH:
@@ -215,6 +238,7 @@ def parse_pagination(raw, prefix=""):
             raise SettingError("response_attribute", "must be a response header name such as "
                                                      "X-Next-Page")
         values["response_attribute"] = name
+        values["next_parameter"] = _parameter_name(raw, "next_parameter")
     elif kind == "rfc5988":
         values["next_relation"] = _relation(raw, "next_relation", DEFAULT_NEXT_RELATION)
         values["current_relation"] = _relation(raw, "current_relation", "")
@@ -396,6 +420,8 @@ class Pager(object):
 
     def _name_of_cursor(self):
         p = self.p
+        if p.type in ("response_body", "response_header") and p.next_parameter:
+            return p.next_parameter
         if p.type == "response_body":
             return p.response_attribute.split(".")[-1]
         if p.type == "response_header":
@@ -456,6 +482,12 @@ class Pager(object):
         if len(text) > MAX_CURSOR_LENGTH:
             raise PageRefused("the next-page value is longer than %d characters; the run was "
                               "stopped" % MAX_CURSOR_LENGTH)
+        # JSON may spell a lone surrogate ("\ud800"); it cannot be sent as
+        # UTF-8, and would otherwise fail the next request with an unexplained
+        # UnicodeEncodeError.
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in text):
+            raise PageRefused("the next-page value is not valid text (it holds an unpaired "
+                              "surrogate); the run was stopped")
         return text
 
     def _follow_value(self, request_url, text):

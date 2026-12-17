@@ -177,8 +177,13 @@ SCHEME_ARGUMENTS = (
         ("response_attribute", "Next-page attribute (response_attribute)", "response_body: the "
          "dotted path in the body (for example meta.paging.next); response_header: the header "
          "name (for example X-Next-Page). A full https:// URL is followed (same host as "
-         "collect_url only); anything else is sent as a parameter named after the last part. "
-         "Required for those two types.", False),
+         "collect_url only); anything else is sent as a parameter named by next_parameter, or "
+         "after the last part when that is blank. Required for those two types.", False),
+        ("next_parameter", "Next-page parameter (next_parameter)", "response_body and "
+         "response_header only, optional: the request parameter that carries a next-page value "
+         "that is not a URL (for example cursor, when the API returns next but reads cursor). "
+         "Blank: named after the last part of response_attribute. A value that is a URL is "
+         "followed and this is not used.", False),
         ("page_limit", "Page limit (page_limit)", "The most pages one run collects, 0 to 1000; 0 "
          "means every page up to 1000. Default 50. Used by every type except none.", False),
         ("last_page_expression", "Last page when (last_page_expression)", "response_body only: a "

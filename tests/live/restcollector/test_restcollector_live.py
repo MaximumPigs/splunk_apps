@@ -36,6 +36,10 @@ REFUSED = [
     ("plain http", {"collect_url": "http://example.invalid/x"}, "collect_url", "https://"),
     ("user info", {"collect_url": "https://user:pw@example.invalid/x"}, "collect_url", "user name"),
     ("not a url", {"collect_url": "example.invalid/x"}, "collect_url", "https://"),
+    ("next parameter with an equals sign", {"collect_url": "https://example.invalid/x",
+                                            "pagination_type": "response_body", "response_attribute": "next",
+                                            "next_parameter": "cur=sor"}, "next_parameter",
+     "request parameter name"),
     ("timeout zero", {"collect_url": "https://example.invalid/x", "request_timeout": "0"}, "request_timeout", "1 to 300"),
     ("timeout too high", {"collect_url": "https://example.invalid/x", "request_timeout": "301"}, "request_timeout", "1 to 300"),
     ("timeout text", {"collect_url": "https://example.invalid/x", "request_timeout": "abc"}, "request_timeout", "1 to 300"),
@@ -302,6 +306,11 @@ PAGED = {"total": 12, "limit": 5}
 PAGING_CASES = [
     ("body, next url", dict(pagination_type="response_body", response_attribute="next_url"), PAGED, 12, 3),
     ("header, next url", dict(pagination_type="response_header", response_attribute="X-Next-Url"), PAGED, 12, 3),
+    ("body, cursor by parameter", dict(pagination_type="response_body", response_attribute="next",
+                                       next_parameter="cursor"), PAGED, 12, 3),
+    ("header, cursor by parameter", dict(pagination_type="response_header",
+                                         response_attribute="X-Next-Cursor", next_parameter="cursor"),
+     PAGED, 12, 3),
     ("rfc5988", dict(pagination_type="rfc5988"), PAGED, 12, 3),
     ("offset and limit", dict(pagination_type="offset_limit", zero_based_index="true", record_limit="5",
                               total_record_field="total"), {"total": 12}, 12, 3),
@@ -358,6 +367,20 @@ def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, coll
     assert "10 records, 2 pages" in summary
     assert any("WARNING" in line and "repeated one already requested" in line for line in lines)
     assert len(indexed_ids(search, target, c)) == 10
+
+
+def test_a_cursor_handed_back_under_next_parameter_stops_the_run(collector, collector_log, search,
+                                                                 target, mock_url):
+    """repeat_cursor=1 with cursor=0 already in the URL: the API hands back the 0 the first request
+    sent, so the run stops after page 1 with the repeat WARNING instead of asking for it again."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5, cursor=0,
+                                                                  repeat_cursor=1)),
+                  data_field="items", pagination_type="response_body", response_attribute="next",
+                  next_parameter="cursor")
+    summary, lines = run_summary(collector_log, c)
+    assert "5 records, 1 page in" in summary, lines
+    assert any("WARNING" in line and "repeated one already requested" in line for line in lines), lines
+    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
 
 
 def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, search, target,

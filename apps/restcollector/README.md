@@ -44,6 +44,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
 | `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
+| `next_parameter` | blank | `response_body` and `response_header` only: the request parameter that carries a next-page value that is not a URL (`cursor`, for an API that returns `next` and reads `cursor`). Blank: named after the last part of `response_attribute`. See "Pagination". |
 | `page_limit` | `50` | The most pages one run collects, 0 to 1000; `0` means every page up to the ceiling of 1000. Every type except `none`. |
 | `last_page_expression` | blank | `response_body` only: a condition on the response body; when true the page is the last. |
 | `next_relation` | `next` | `rfc5988` only: the `Link` relation to follow. |
@@ -78,7 +79,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `discover_url` | | `http_request`: the `https://` URL that lists the items. Required then. |
 | `discover_method`, `discover_verb`, `discover_body`, `discover_params`, `discover_headers` | as `collect_` | `http_request`: the discover request, with the same values and limits as the `collect_` settings of the same name. |
 | `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
-| `discover_pagination_type` and the 16 other pagination settings with a `discover_` prefix | `none` | `http_request`: pages of the discover response, with the same types and rules as the collect pagination. |
+| `discover_pagination_type` and the 17 other pagination settings with a `discover_` prefix | `none` | `http_request`: pages of the discover response, with the same types and rules as the collect pagination. |
 | `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
 
 Example `inputs.conf` stanza:
@@ -228,6 +229,13 @@ pagination_type = response_body
 response_attribute = meta.paging.next
 last_page_expression = meta.paging.has_more == false
 
+[restcollector://orders_by_cursor_parameter]
+collect_url = https://api.example.com/v1/orders
+data_field = data
+pagination_type = response_body
+response_attribute = next
+next_parameter = cursor
+
 [restcollector://orders_by_offset]
 collect_url = https://api.example.com/v1/orders
 data_field = items
@@ -241,13 +249,22 @@ total_record_field = total
 full URL (it starts with a scheme and `://`), or that starts with `/` or `?`, is
 followed as a link; a relative one is resolved against the URL just requested.
 This means an opaque cursor that itself starts with `/` or `?` cannot be used.
-Any other value is a cursor: it is sent as a URL-encoded parameter named after the
-last part of `response_attribute` (`meta.paging.next` sends `next=<value>`; a
-header named `X-Next-Cursor` sends `X-Next-Cursor=<value>`), replacing a parameter
-of that name in `collect_url` and `collect_params`. A cursor goes wherever
+Any other value is a cursor: it is sent as a URL-encoded parameter named by
+`next_parameter`, or, when that is blank, after the last part of
+`response_attribute` (`meta.paging.next` sends `next=<value>`; a header named
+`X-Next-Cursor` sends `X-Next-Cursor=<value>`). It replaces a parameter of that name
+in `collect_url` and `collect_params`, so a name that `collect_params` uses for
+something else (an API key, say) is overwritten on the next page. Many APIs return
+a cursor under one name and read it under another: with `response_attribute = next`
+and `next_parameter = cursor`, a response of `"next": "5"` makes the next request
+carry `cursor=5`. `next_parameter` has no effect on a value that is a URL, which is
+followed as above. A name has at most 256 characters and no spaces or other
+whitespace, `=`, `&` or control characters (brackets, as in `page[cursor]`, are
+fine); a bad one is refused when the input is saved, naming the setting. A cursor goes wherever
 `collect_params` go for the method (the form body for `post`). A text or whole
 number is accepted; a value that is `true`/`false`, a fraction, an object or a list,
-or a cursor over 8192 characters, fails the run. The paging parameters of
+a cursor over 8192 characters, or one with an unpaired surrogate (a JSON `\ud800`
+with no partner), fails the run. The paging parameters of
 `offset_limit` and `page_size` also replace same-named parameters, and are sent on
 the first request too. A followed URL is used as given: the method, headers and
 body stay those of the first request.
@@ -477,7 +494,7 @@ that is not in that format fails discover:
 * `xml`: well-formed XML with no `DOCTYPE` (one is refused, which also rules out entities). The root element becomes an object: each child element becomes a field named after its tag, a repeated child becomes a list, an element that holds only text becomes that text, and an attribute becomes a field of the same name (a child element of that name wins). Namespaces are dropped from names. The text of an element that also has attributes or child elements is not kept. Walk to the records with `discover_data_field`: for `<items><item><id>a</id></item></items>` it is `item`. Nesting is limited to 64 levels and 200,000 elements.
 * `text`: one item per line, trimmed; blank lines are skipped. `discover_data_field` and `discover_item_field` must be blank.
 
-An `http_request` discover pages with `discover_pagination_type` and its 16 companions
+An `http_request` discover pages with `discover_pagination_type` and its 17 companions
 (`discover_response_attribute`, `discover_page_limit`, and so on), which mean what the
 collect settings of the same name mean (see "Pagination"). The collect pagination is
 never used for discover, and the next-page URL must be on the host and port of

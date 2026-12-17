@@ -578,6 +578,61 @@ def test_a_cursor_attribute_adds_a_parameter_to_the_first_request(env):
     assert second == API + "?keep=1&next=abc"
 
 
+def next_reply(records, cursor):
+    return Reply(json.dumps({"items": records, "next": cursor}).encode())
+
+
+def test_next_parameter_replaces_the_cursor_in_the_url_and_the_params(env):
+    transport = Transport(next_reply([1], "abc"), next_reply([2], None))
+    ok, _ = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor",
+                                   "collect_url": API + "?cursor=old&keep=1"})
+    assert ok
+    assert [r[0].full_url for r in transport.requests] == [
+        API + "?cursor=old&keep=1", API + "?keep=1&cursor=abc"]
+    transport = Transport(next_reply([1], "abc"), next_reply([2], None))
+    ok, _ = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor",
+                                   "collect_params": json.dumps([{"name": "cursor", "value": "0"}])})
+    assert ok
+    assert [r[0].full_url for r in transport.requests] == [
+        API + "?cursor=0", API + "?cursor=abc"]
+
+
+def test_next_parameter_goes_in_the_form_body_of_a_post(env):
+    transport = Transport(next_reply([1], "abc"), next_reply([2], None))
+    ok, _ = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor",
+                                   "collect_method": "post",
+                                   "collect_params": json.dumps([{"name": "q", "value": "x"}])})
+    assert ok
+    bodies = [urllib.parse.parse_qs(r[0].data.decode()) for r in transport.requests]
+    assert bodies == [{"q": ["x"]}, {"q": ["x"], "cursor": ["abc"]}]
+
+
+def test_next_parameter_for_a_header_cursor_and_a_followed_url(env):
+    first = page_reply([1], None, {"X-Next-Cursor": "c1"})
+    transport = Transport(first, page_reply([2], None))
+    ok, _ = paged(env, transport, {"pagination_type": "response_header",
+                                   "response_attribute": "X-Next-Cursor", "next_parameter": "cursor"})
+    assert ok and transport.requests[1][0].full_url == API + "?cursor=c1"
+    transport = Transport(next_reply([1], "/records?page=2"), next_reply([2], None))
+    ok, _ = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor"})
+    assert ok and transport.requests[1][0].full_url == API + "?page=2"
+
+
+def test_a_repeat_of_the_first_requests_cursor_stops_the_run(env):
+    transport = Transport(next_reply([1], "0"), next_reply([2], None))
+    ok, writer = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor",
+                                        "collect_url": API + "?cursor=0"})
+    assert ok and len(transport.requests) == 1 and len(writer.events) == 1
+    assert "repeated" in log_text(env)
+
+
+def test_a_cursor_with_a_lone_surrogate_fails_the_run_with_a_clear_reason(env):
+    transport = Transport(Reply(b'{"items": [1], "next": "\\ud800"}'), next_reply([2], None))
+    ok, writer = paged(env, transport, {"response_attribute": "next", "next_parameter": "cursor"})
+    assert not ok and len(transport.requests) == 1 and len(writer.events) == 1
+    assert "unpaired surrogate" in log_text(env) and "UnicodeEncodeError" not in log_text(env)
+
+
 def test_the_header_type_reads_the_response_headers(env):
     first = page_reply([1], None, {"X-Next-Url": "/records?c=1"})
     transport = Transport(first, page_reply([2], None))
@@ -648,6 +703,12 @@ def test_the_hard_ceiling_applies_with_page_limit_zero(env):
     ({"pagination_type": "sideways"}, "pagination_type"),
     ({"pagination_type": "response_body"}, "response_attribute"),
     ({"pagination_type": "rfc5988", "page_limit": "1001"}, "page_limit"),
+    ({"pagination_type": "response_body", "response_attribute": "n", "next_parameter": "a=b"},
+     "next_parameter"),
+    ({"discover_type": "http_request", "discover_url": "https://example.test/i",
+      "discover_pagination_type": "response_header",
+      "discover_response_attribute": "X-N", "discover_next_parameter": "a b"},
+     "discover_next_parameter"),
 ])
 def test_validate_input_refuses_bad_pagination_naming_the_setting(env, monkeypatch, tmp_path,
                                                                   parameters, setting):
@@ -1063,6 +1124,17 @@ def test_discover_pages_are_followed_and_collect_paginates_per_item(env):
                                "https://%s/records/a?cursor=1" % HOST, "https://%s/records/b" % HOST]
     assert [e.data for e in writer.events] == ["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"]
     assert "3 records from 2 discovered items, 3 pages in" in log_text(env)
+
+
+def test_discover_next_parameter_names_the_discover_cursor_parameter(env):
+    transport = Transport(next_reply(["a"], "p2"), next_reply(["b"], None),
+                          Reply(b"[]"), Reply(b"[]"))
+    ok, _ = discovered(env, transport, {
+        "discover_data_field": "items", "discover_pagination_type": "response_body",
+        "discover_response_attribute": "next", "discover_next_parameter": "after",
+        # The collect setting is not the discover one's fallback.
+        "next_parameter": "cursor"})
+    assert ok and urls(transport)[:2] == [ITEMS_URL, ITEMS_URL + "?after=p2"]
 
 
 def test_discover_paging_is_off_unless_its_own_type_is_set(env):

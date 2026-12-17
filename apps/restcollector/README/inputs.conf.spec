@@ -112,9 +112,21 @@ response_attribute = <string>
 * Required for those two types.
 * A value that is a full https:// URL, or starts with / or ?, is followed as a URL, which
 * must be on the same host and port as collect_url. Any other value is sent as a parameter
-* named after the last part of the path (meta.paging.next sends next=<value>), replacing
-* a parameter of that name in collect_url and collect_params.
+* named by next_parameter, or (when that is blank) after the last part of the path
+* (meta.paging.next sends next=<value>), replacing a parameter of that name in collect_url
+* and collect_params.
 * A missing, null or empty value is the last page.
+
+next_parameter = <string>
+* response_body and response_header only. Optional. The request parameter that carries a
+* next-page value that is not a URL, for an API that returns the cursor under one name and
+* reads it under another (returned as next, read as cursor: next_parameter = cursor).
+* Default: blank, which names the parameter after the last part of response_attribute
+* (meta.paging.next sends next=<value>; the header X-Next-Cursor sends X-Next-Cursor=<value>).
+* A value that is a URL is followed as a URL and next_parameter is not used.
+* A parameter of this name in collect_url and collect_params is replaced.
+* A name has at most 256 characters and no spaces or other whitespace, '=', '&' or
+* control characters; a bad one is refused when the input is saved.
 
 page_limit = <integer>
 * The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
@@ -315,6 +327,10 @@ discover_pagination_type = none | response_body | response_header | rfc5988 | of
 
 discover_response_attribute = <string>
 * As response_attribute, for the discover request. Default: as response_attribute.
+
+discover_next_parameter = <string>
+* As next_parameter, for the discover request. Default: blank; it is not taken from
+* next_parameter.
 
 discover_page_limit = <integer>
 * As page_limit, for the discover request. Default: as page_limit.
