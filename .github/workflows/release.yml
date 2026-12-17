@@ -26,6 +26,12 @@ jobs:
           # Full history and tags: needed to find the previous release of this
           # app and to scope the changelog to its directory.
           fetch-depth: 0
+          # The job holds `contents: write`. Left in .git/config, that token
+          # would be readable by the AppInspect Docker actions, which get this
+          # workspace mounted and name their image by a mutable tag. Nothing
+          # below authenticates through git: `git describe` and `git log` read
+          # local history, and the release action takes its own token input.
+          persist-credentials: false
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
@@ -60,7 +66,11 @@ jobs:
           pip install -r requirements-dev.txt
 
       - name: Run unit tests
-        run: pytest -q
+        # The same checks as the test job in ci.yml. CI has already run both
+        # Pythons on the commit being tagged, so this is one run on 3.13.
+        run: |
+          python -m compileall -q apps/*/bin scripts
+          pytest -q --ignore=tests/live --ignore=tests/ui
 
       - name: Build package
         id: build
@@ -138,6 +148,9 @@ jobs:
         shell: bash
         env:
           APP: ${{ steps.app.outputs.name }}
+          # 'true' only when the API step ran (and, as this step runs only
+          # after success, passed). Otherwise it was skipped.
+          API_VETTED: ${{ steps.creds.outputs.available }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -161,7 +174,14 @@ jobs:
               echo "First release of \`${APP}\`."
             fi
             echo
-            echo "Validated against Splunk AppInspect cloud checks before publishing."
+            # Say only what ran. The CLI step runs the complete check set, not
+            # only the cloud tag.
+            echo "Passed the complete Splunk AppInspect check set (local CLI) before publishing."
+            if [ "${API_VETTED}" = "true" ]; then
+              echo "Passed the AppInspect API (Splunk Cloud) vetting."
+            else
+              echo "AppInspect API (Splunk Cloud) vetting was skipped: no Splunk.com credentials were available."
+            fi
           } > release_notes.md
           echo "----- notes -----"
           cat release_notes.md

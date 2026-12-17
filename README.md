@@ -289,8 +289,9 @@ git tag fillcontinuous-v1.0.0
 git push origin fillcontinuous-v1.0.0
 ```
 
-[`release.yml`](.github/workflows/release.yml) then runs the tests, builds the
-package, runs the AppInspect CLI, and publishes a GitHub release with the
+[`release.yml`](.github/workflows/release.yml) then runs the same byte-compile and
+unit tests as CI (on Python 3.13 only; CI has already run both versions on the
+tagged commit), builds the package, runs the AppInspect CLI, and publishes a GitHub release with the
 `.spl` attached. `workflow_dispatch` does the same for a dry run without tagging.
 
 Two details exist because a monorepo breaks the usual assumptions:
@@ -307,7 +308,9 @@ Two details exist because a monorepo breaks the usual assumptions:
 
 It also runs the **AppInspect API** vetting, using the repository secrets
 `SPLUNK_COM_USERNAME` and `SPLUNK_COM_PASSWORD`. Without them the step is
-skipped with a warning rather than failing the release.
+skipped with a warning rather than failing the release. The release notes end
+with what actually ran: the complete local AppInspect check set, and either the
+API vetting or a line saying it was skipped for want of credentials.
 
 Since the API vetting also runs on every pull request, a release should hold no
 surprises. If the API's rate limits or runtime become a nuisance as the repo
@@ -343,6 +346,9 @@ Two honest limits on how far that protects us:
   (`ghcr.io/splunk/appinspect-cli-action/appinspect-cli-action:v2.15.0`), and an
   image tag is mutable too. Pinning the ref is still worth doing; it just does
   not pin the container.
+  Because those containers get the workspace mounted, `release.yml` checks out
+  with `persist-credentials: false`: its `contents: write` token is never
+  written to `.git/config` where an image could read it.
 - **The AppInspect API action handles the credential loosely.** Its entrypoint
   echoes it and passes it in `argv` to `python3 /main.py <user> <pass> …`.
   GitHub masks registered secrets in logs and the runner is ephemeral, so
