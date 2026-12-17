@@ -50,11 +50,17 @@ __all__ = [
     "build_grid",
     "check_marker",
     "check_range_bound",
+    "check_range_order",
     "field_names",
     "fill",
     "infer_span",
+    "parse_field_list",
+    "parse_field_name",
+    "parse_limit",
+    "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "shown",
 ]
 
 # A grid this large is nearly always a mistaken span rather than an intended
@@ -67,9 +73,23 @@ DEFAULT_MAX_BUCKETS = 100000
 # on the search head at once, so cap the product as well.
 #
 # Both limits are exposed as options that can be *lowered* but not raised - see
-# the validators in fillcontinuous.py. A ceiling the caller can switch off is
-# not a ceiling.
+# parse_limit, which the command calls from prepare(). A ceiling the caller can
+# switch off is not a ceiling.
 DEFAULT_MAX_ROWS = 1000000
+
+# What the SDK's Fieldname validator accepted, except that it ends with "$",
+# which lets a trailing newline through; \Z does not.
+_FIELD_NAME = re.compile(r"[_.a-zA-Z-][_.a-zA-Z0-9-]*\Z")
+
+# More characters than any accepted whole number needs (the largest ceiling is
+# seven digits). Checked before int(): Python 3.11+ refuses more than 4300
+# digits with a ValueError, 3.9 would spend time converting them.
+_MAX_LIMIT_CHARS = 20
+
+# How much of a refused value a message repeats.
+_SHOWN_CHARS = 40
+
+_FIELD_CHARS = "letters, digits, _, . and -, not starting with a digit"
 
 _SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 
@@ -138,7 +158,149 @@ def field_names(records):
 
 
 class FillContinuousError(ValueError):
-    """A user-facing configuration or input error, safe to show in SPL."""
+    """A user-facing configuration or input error, safe to show in SPL.
+
+    Keep the text under 256 characters: splunkd cuts a search command's error
+    there (observed on the dev Splunk, a message ended mid-word at 256), so
+    whatever follows, usually the advice, never reaches the person. The unit
+    suite holds every refusal to that, with the longest value it echoes.
+    """
+
+
+def shown(text):
+    """``text`` as it may appear in a message: control characters replaced, cut.
+
+    The value is whatever the person (or a dashboard token) typed, so it can be
+    thousands of characters long or hold newlines. A message repeats enough of
+    it to recognise (``-24h@h``) and no more.
+    """
+    text = "".join(c if c.isprintable() else "?" for c in str(text))
+    if len(text) > _SHOWN_CHARS:
+        text = text[:_SHOWN_CHARS] + "..."
+    return text
+
+
+def _empty(name, give):
+    return FillContinuousError(
+        "fillcontinuous %s= is empty. %s, or leave %s= out." % (name, give, name)
+    )
+
+
+def parse_limit(name, text, ceiling):
+    """Return the ``maxbuckets=`` or ``maxrows=`` value as a whole number.
+
+    ``None`` means not given: the ceiling. The value can lower the limit but
+    never raise it, so ``1..ceiling`` is the whole range: a ceiling the search
+    can switch off protects nothing on a shared search head. Forms the SDK's
+    Integer validator took are still taken (``+10``, ``1_0``, spaces), so a
+    dashboard that works today keeps working.
+    """
+    if text is None:
+        return ceiling
+    refusal = FillContinuousError(
+        "fillcontinuous %s=%s is not accepted. %s= must be a whole number from "
+        "1 to %d, for example %s=5000; it can lower the limit, not raise it."
+        % (name, shown(text), name, ceiling, name)
+    )
+    if isinstance(text, str):
+        text = text.strip()
+        if not text:
+            raise _empty(
+                name, "Give a whole number from 1 to %d" % ceiling
+            )
+        if len(text) > _MAX_LIMIT_CHARS:
+            raise refusal
+        try:
+            value = int(text)
+        except ValueError:
+            raise refusal
+    elif isinstance(text, int) and not isinstance(text, bool):
+        value = text
+    else:
+        raise refusal
+    if not 1 <= value <= ceiling:
+        raise refusal
+    return value
+
+
+def parse_range_bound(name, text):
+    """Return ``start=`` or ``end=`` as a finite float, or None when not given.
+
+    Epoch seconds only: the command has no search time context to resolve
+    ``-24h@h`` against, and the message says how to convert one. Anything
+    ``float()`` took is still taken, so no search that works today stops.
+    """
+    if text is None:
+        return None
+    if isinstance(text, str):
+        text = text.strip()
+        if not text:
+            raise _empty(
+                name, "Give epoch seconds, for example %s=1767225600" % name
+            )
+        try:
+            value = float(text)
+        except ValueError:
+            raise FillContinuousError(
+                "fillcontinuous %s=%s is not epoch seconds, for example "
+                "%s=1767225600. For a relative time, put a subsearch among the "
+                "options: [| makeresults | eval "
+                '%s=relative_time(now(), "-24h@h") | return %s]'
+                % (name, shown(text), name, name, name)
+            )
+    else:
+        value = text
+    return check_range_bound(name, value)
+
+
+def check_range_order(range_start, range_end):
+    """Refuse an ``end`` that is not later than ``start``.
+
+    ``end`` is exclusive, so an equal pair covers no time, and an inverted pair
+    used to be accepted and add rows nobody asked for.
+    """
+    if range_start is None or range_end is None or range_end > range_start:
+        return
+    raise FillContinuousError(
+        "fillcontinuous end=%s is not later than start=%s, so the range covers "
+        "no time (end= is exclusive); swap them if they were given the wrong "
+        "way round."
+        % (shown(_format_number(range_end)), shown(_format_number(range_start)))
+    )
+
+
+def parse_field_name(name, text):
+    """Return ``text`` if it can name a field the command writes, else raise."""
+    if text is None:
+        return None
+    if not text.strip():
+        raise _empty(name, "Give a field name, for example %s=was_filled" % name)
+    if not _FIELD_NAME.match(text):
+        raise FillContinuousError(
+            "fillcontinuous %s=%s is not a field name it can create. Use %s, "
+            "for example %s=was_filled." % (name, shown(text), _FIELD_CHARS, name)
+        )
+    return text
+
+
+def parse_field_list(text):
+    """Return the ``by=`` option as a list of field names (empty when not given)."""
+    if text is None:
+        return []
+    names = []
+    for part in str(text).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not _FIELD_NAME.match(part):
+            raise FillContinuousError(
+                "fillcontinuous by= cannot use the field name %s. by= takes "
+                "letters, digits, _, . and -; list any other name after the "
+                'options instead: fillcontinuous span=1h by "Cost Center"'
+                % shown(part)
+            )
+        names.append(part)
+    return names
 
 
 def check_range_bound(name, value):
@@ -176,19 +338,19 @@ def check_marker(marker_field, group_fields):
         raise FillContinuousError(
             "fillcontinuous marker=%s names a field the command sets itself. "
             "The marker is a new field, 1 on added rows and 0 on real ones. %s"
-            % (marker_field, suggestion)
+            % (shown(marker_field), suggestion)
         )
     if marker_field.startswith("__mv_"):
         raise FillContinuousError(
             "fillcontinuous marker=%s uses the __mv_ prefix, which Splunk "
             "reserves for the values of multivalue fields. %s"
-            % (marker_field, suggestion)
+            % (shown(marker_field), suggestion)
         )
     if marker_field in group_fields:
         raise FillContinuousError(
             "fillcontinuous marker=%s names a group-by field, so it would "
-            "replace every %s value with 0 or 1 and merge the series. %s"
-            % (marker_field, marker_field, suggestion)
+            "replace its values with 0 or 1 and merge the series. %s"
+            % (shown(marker_field), suggestion)
         )
     return marker_field
 
@@ -205,7 +367,7 @@ def parse_span(text):
     if match is None:
         raise FillContinuousError(
             "Could not read span '%s'. Use a number followed by a unit, "
-            "for example 30s, 5m, 1h or 1d." % (text,)
+            "for example 30s, 5m, 1h or 1d." % (shown(text),)
         )
 
     magnitude, unit = match.group(1), match.group(2).lower()
@@ -215,18 +377,25 @@ def parse_span(text):
             "Span '%s' uses a calendar unit. fillcontinuous supports fixed-width "
             "spans only (ms, cs, ds, s, m, h, d, w), because months, quarters and "
             "years have no constant length and stepping them as seconds would "
-            "misalign the generated buckets against Splunk's calendar binning." % (text,)
+            "misalign the generated buckets against Splunk's calendar binning." % (shown(text),)
         )
 
     if unit not in _UNIT_SECONDS:
         raise FillContinuousError(
             "Unknown span unit '%s' in '%s'. Supported units are ms, cs, ds, s, "
-            "m (minutes), h, d and w." % (unit, text)
+            "m (minutes), h, d and w." % (shown(unit), shown(text))
         )
 
     seconds = float(magnitude) * _UNIT_SECONDS[unit]
     if seconds <= 0:
-        raise FillContinuousError("Span '%s' must be greater than zero." % (text,))
+        raise FillContinuousError("Span '%s' must be greater than zero." % (shown(text),))
+    # float() turns a run of hundreds of digits into inf without complaint; an
+    # infinite span puts every row in one bucket and drops start= and end=.
+    if not math.isfinite(seconds):
+        raise FillContinuousError(
+            "Span '%s' is too large. Use a number followed by a unit, for "
+            "example 30s, 5m, 1h or 1d." % (shown(text),)
+        )
     return seconds
 
 
@@ -577,7 +746,7 @@ def build_grid(times, span, range_start=None, range_end=None,
     def too_many():
         return FillContinuousError(
             "Filling this range at span=%s would need more than %d time "
-            "buckets. %s" % (_format_number(span), max_buckets, advice)
+            "buckets. %s" % (_format_span(span), max_buckets, advice)
         )
 
     def guard():
@@ -713,6 +882,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         raise FillContinuousError("Span must be greater than zero.")
     check_range_bound("start", range_start)
     check_range_bound("end", range_end)
+    check_range_order(range_start, range_end)
     # Materialised first: an iterator of group fields would otherwise be used
     # up by the marker check, leaving no fields and merging every series.
     group_fields = list(group_fields)
@@ -777,10 +947,10 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     if marker_in_use:
         raise FillContinuousError(
-            "fillcontinuous marker=%s names a field the results already have, "
-            "so marking rows would overwrite its values with 0 and 1. Name a "
-            "field the results do not have, for example marker=was_filled, or "
-            "rename the existing field before this command." % marker_field
+            "fillcontinuous marker=%s names a field the results already have; "
+            "marking would overwrite it with 0 and 1. Name a new field, for "
+            "example marker=was_filled, or rename the existing field before this "
+            "command." % shown(marker_field)
         )
 
     if not originals:
@@ -935,6 +1105,14 @@ def _sortable(key):
 def _format_time(moment):
     """Render an epoch the way Splunk writes ``_time``."""
     return _format_number(moment)
+
+
+def _format_span(span):
+    """Render a span for a message; a tiny one must not read as span=0.0."""
+    text = _format_number(span)
+    if float(text) == 0 and span:
+        text = repr(float(span))
+    return shown(text)
 
 
 def _format_number(value):

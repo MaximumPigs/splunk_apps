@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.12.
+Last reviewed against app version 1.1.13.
 
 
 ===============================================================================
@@ -180,10 +180,10 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | --- | --- | --- |
 | `span` | inferred | Bucket width. Fixed-width units only: ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
-| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field: a name the results already use is refused. |
-| `start`, `end` | none | Finite epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start and end set to the search's earliest and latest give the buckets timechart shows. Infinity, nan and values such as 1e400 are rejected. |
-| `maxbuckets` | `100000` | Ceiling on time buckets. Can be lowered, not raised. |
-| `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. Can be lowered, not raised. |
+| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -: a name the results already use is refused. |
+| `start`, `end` | none | Finite epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start and end set to the search's earliest and latest give the buckets timechart shows. end must be later than start. Relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
+| `maxbuckets` | `100000` | Ceiling on time buckets. A whole number from 1 to 100000: can be lowered, not raised. |
+| `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
 
 The `by` keyword is optional, and field lists may be separated by commas or
 spaces.

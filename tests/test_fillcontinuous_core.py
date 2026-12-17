@@ -7,15 +7,22 @@ import pytest
 
 from fillcontinuous_core import (
     DEFAULT_MAX_BUCKETS,
+    DEFAULT_MAX_ROWS,
     FillContinuousError,
     build_grid,
     check_marker,
     check_range_bound,
+    check_range_order,
     field_names,
     fill,
     infer_span,
+    parse_field_list,
+    parse_field_name,
+    parse_limit,
+    parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    shown,
 )
 
 HOUR = 3600.0
@@ -1201,3 +1208,262 @@ def test_sub_second_edges_at_todays_epochs_are_neither_lost_nor_doubled(span, di
     # Still a microsecond apart is a different moment: the bucket before keeps it.
     assert len(build_grid([first], span, range_start=first - 1e-6)) == 2
     assert len(build_grid([first], span, range_end=first + span + 1e-6)) == 2
+
+
+# ---------------------------------------------------------------------------
+# Option parsing: every refused value says what the option accepts
+# ---------------------------------------------------------------------------
+
+_HUGE = "9" * 5000
+
+
+def _refusal(call, *args):
+    with pytest.raises(FillContinuousError) as caught:
+        call(*args)
+    text = str(caught.value)
+    assert "Illegal value" not in text
+    return text
+
+
+@pytest.mark.parametrize("name,ceiling", [
+    ("maxbuckets", DEFAULT_MAX_BUCKETS),
+    ("maxrows", DEFAULT_MAX_ROWS),
+])
+@pytest.mark.parametrize("value", [
+    "0", "-1", "abc", "10.5", "1e3", "inf", "nan", "{x}", "1 2",
+    "ten", _HUGE, "-" + _HUGE,
+])
+def test_parse_limit_refuses_a_value_outside_one_to_the_ceiling(name, ceiling, value):
+    text = _refusal(parse_limit, name, value, ceiling)
+    assert text.startswith("fillcontinuous %s=" % name)
+    assert "from 1 to %d" % ceiling in text
+    assert "lower" in text and "not raise" in text
+    assert len(text) < 400            # a 5000-digit value is not echoed in full
+
+
+@pytest.mark.parametrize("name,ceiling", [
+    ("maxbuckets", DEFAULT_MAX_BUCKETS),
+    ("maxrows", DEFAULT_MAX_ROWS),
+])
+@pytest.mark.parametrize("extra", [1, 10 ** 9])
+def test_parse_limit_cannot_be_raised(name, ceiling, extra):
+    assert "from 1 to %d" % ceiling in _refusal(
+        parse_limit, name, str(ceiling + extra), ceiling)
+    assert parse_limit(name, str(ceiling), ceiling) == ceiling
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_parse_limit_says_when_the_value_is_empty(value):
+    text = _refusal(parse_limit, "maxbuckets", value, 100000)
+    assert "is empty" in text and "leave" in text and "from 1 to 100000" in text
+
+
+def test_parse_limit_accepts_what_the_sdk_validator_accepted():
+    assert parse_limit("maxbuckets", None, 100000) == 100000
+    for value, expected in [("1", 1), ("100000", 100000), (" 10 ", 10),
+                            ("+10", 10), ("1_0", 10), (10, 10)]:
+        assert parse_limit("maxbuckets", value, 100000) == expected
+
+
+@pytest.mark.parametrize("value", [0, -5, 100001, 10 ** 9])
+def test_parse_limit_checks_numbers_too(value):
+    assert "from 1 to 100000" in _refusal(parse_limit, "maxbuckets", value, 100000)
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+@pytest.mark.parametrize("value", ["-24h@h", "now", "abc", "0x10", "@d", "{x}"])
+def test_parse_range_bound_explains_epoch_seconds(name, value):
+    text = _refusal(parse_range_bound, name, value)
+    assert text.startswith("fillcontinuous %s=" % name)
+    assert "epoch seconds" in text
+    assert "%s=1767225600" % name in text
+    assert "relative_time" in text and "-24h@h" in text
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+@pytest.mark.parametrize("value", ["", "  "])
+def test_parse_range_bound_says_when_the_value_is_empty(name, value):
+    text = _refusal(parse_range_bound, name, value)
+    assert "is empty" in text and "epoch seconds" in text and "leave" in text
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e400", _HUGE])
+def test_parse_range_bound_keeps_the_finite_refusal(name, value):
+    assert "finite" in _refusal(parse_range_bound, name, value)
+
+
+def test_parse_range_bound_accepts_what_float_accepted():
+    assert parse_range_bound("start", None) is None
+    for value, expected in [("1767225600", 1767225600.0), ("1767225600.5", 1767225600.5),
+                            ("-5", -5.0), (" 7 ", 7.0), (3, 3), (2.5, 2.5)]:
+        assert parse_range_bound("start", value) == expected
+
+
+def test_parse_range_bound_does_not_echo_a_long_value():
+    assert len(_refusal(parse_range_bound, "start", "x" * 5000)) < 700
+
+
+def test_the_relative_time_advice_is_one_runnable_search():
+    # The live test runs this text, so it must be the exact form observed to work.
+    text = _refusal(parse_range_bound, "start", "-24h@h")
+    assert ('[| makeresults | eval start=relative_time(now(), "-24h@h") '
+            '| return start]') in text
+
+
+@pytest.mark.parametrize("start,end", [(100, 100), (200, 100), (1767227000, 1767200000)])
+def test_check_range_order_refuses_an_end_that_is_not_later(start, end):
+    text = _refusal(check_range_order, start, end)
+    assert "later than" in text and "end=%d" % end in text and "start=%d" % start in text
+
+
+def test_check_range_order_accepts_everything_else():
+    assert check_range_order(None, None) is None
+    assert check_range_order(1, None) is None
+    assert check_range_order(None, 1) is None
+    assert check_range_order(1, 2) is None
+    assert check_range_order(1.5, 1.6) is None
+
+
+def test_fill_refuses_an_inverted_range():
+    rows = [{"_time": "1767225600", "host": "a"}]
+    with pytest.raises(FillContinuousError, match="later than"):
+        fill(rows, ["host"], span=3600, range_start=1767227000, range_end=1767200000)
+
+
+@pytest.mark.parametrize("value", ["", "a b", "1abc", "{x}", "a\n", "x y" * 2000, "a,b", "%s"])
+def test_parse_field_name_refuses_what_a_field_cannot_be_called(value):
+    text = _refusal(parse_field_name, "marker", value)
+    assert text.startswith("fillcontinuous marker=")
+    assert len(text) < 500
+    if value.strip():
+        assert "letters, digits" in text and "marker=was_filled" in text
+    else:
+        assert "is empty" in text
+
+
+@pytest.mark.parametrize("value", ["was_filled", "-x", ".x", "_x", "a-b.c_9"])
+def test_parse_field_name_accepts_what_the_sdk_accepted(value):
+    assert parse_field_name("marker", value) == value
+    assert parse_field_name("marker", None) is None
+
+
+def test_parse_field_list_splits_and_skips_empty_entries():
+    assert parse_field_list(None) == []
+    assert parse_field_list("host, sourcetype") == ["host", "sourcetype"]
+    assert parse_field_list("host,,x,") == ["host", "x"]
+
+
+@pytest.mark.parametrize("value", ["a b", "host, {y}", "1x"])
+def test_parse_field_list_refuses_a_bad_entry(value):
+    text = _refusal(parse_field_list, value)
+    assert text.startswith("fillcontinuous by=")
+    assert "letters, digits" in text and 'by "Cost Center"' in text
+
+
+def test_shown_cuts_and_cleans_a_value():
+    assert shown("abc") == "abc"
+    assert shown("a\nb\x00c") == "a?b?c"
+    assert shown("x" * 40) == "x" * 40
+    assert shown("x" * 41) == "x" * 40 + "..."
+    assert shown("9" * 5000) == "9" * 40 + "..."
+
+
+# splunkd cuts a search command's error text at 256 characters (observed on the
+# dev Splunk: the by= message ended mid-word), so the advice has to come before
+# that, even when the refused value is echoed at its longest.
+_SPLUNKD_MESSAGE_LIMIT = 256
+_LONG = "z" * 5000
+
+
+@pytest.mark.parametrize("name", ["maxbuckets", "maxrows"])
+@pytest.mark.parametrize("value", ["", "abc", "0", "-1", "1e3", _LONG, "9" * 5000, 10 ** 9, 2.5])
+def test_every_limit_refusal_fits_what_splunkd_shows(name, value):
+    text = _refusal(parse_limit, name, value, 1000000)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+@pytest.mark.parametrize("name", ["start", "end"])
+@pytest.mark.parametrize("value", ["", "-24h@h", _LONG, "inf", "nan", "1e400", "x\ny" * 100])
+def test_every_range_bound_refusal_fits_what_splunkd_shows(name, value):
+    text = _refusal(parse_range_bound, name, value)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    if value == "-24h@h" or value == _LONG:
+        # The advice is the last thing in the message: it is what a cut loses.
+        assert text.rstrip().endswith("return %s]" % name), text
+
+
+# A long run of letters is a valid name, so the long value holds a space.
+@pytest.mark.parametrize("value", ["", "a b", _LONG + " y", "{x}", "1x", "a\nb" * 100])
+def test_every_field_name_refusal_fits_what_splunkd_shows(value):
+    assert len(_refusal(parse_field_name, "marker", value)) < _SPLUNKD_MESSAGE_LIMIT
+    if value.strip():
+        text = _refusal(parse_field_list, value)
+        assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+        assert text.rstrip().endswith('by "Cost Center"'), text
+
+
+def test_the_range_order_refusal_fits_what_splunkd_shows():
+    text = _refusal(check_range_order, 1.7672256001234567e9, 1.7672256e-300)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+# Review of item 269: every message that echoes a value it was given, not only
+# the new option parsers, stays inside what splunkd shows.
+@pytest.mark.parametrize("start,end", [
+    (-1e300, -1e301), (1e300, 1e299), (1767225600.5, 1767225600.25),
+])
+def test_the_range_order_refusal_cuts_huge_bounds(start, end):
+    text = _refusal(check_range_order, start, end)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert text.rstrip().endswith("wrong way round."), text
+
+
+_LONG_NAME = "a" * 300
+
+
+@pytest.mark.parametrize("marker,group", [
+    ("__mv_" + _LONG_NAME, ["host"]),
+    (_LONG_NAME, [_LONG_NAME]),
+    ("_time", ["host"]),
+])
+def test_every_marker_refusal_fits_what_splunkd_shows(marker, group):
+    text = _refusal(check_marker, marker, group)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert text.rstrip().endswith("marker=was_filled."), text
+
+
+def test_a_marker_the_results_have_fits_what_splunkd_shows():
+    rows = [{"_time": "0", "host": "a", _LONG_NAME: "1"}]
+    text = _refusal(fill, rows, ["host"], 3600, "0", None, None, _LONG_NAME)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert text.rstrip().endswith("before this command."), text
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 300, "1" + "x" * 300, "1" + "mon" * 100, "0" * 300 + "s",
+    "a\nb" * 100, "{x}", "9" * 400 + "s",
+])
+def test_every_span_refusal_fits_what_splunkd_shows(value):
+    text = _refusal(parse_span, value)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert "\n" not in text
+
+
+@pytest.mark.parametrize("value", ["9" * 400 + "s", "9" * 310 + "w", "1e400"])
+def test_a_span_too_large_to_represent_is_refused(value):
+    # float() turns these into inf: one bucket, start= and end= dropped.
+    with pytest.raises(FillContinuousError):
+        parse_span(value)
+
+
+def test_a_tiny_span_is_not_shown_as_zero():
+    rows = [{"_time": "0", "host": "a"}]
+    text = _refusal(fill, rows, ["host"], 1e-10, "0", 0, 10)
+    assert "span=0.0 " not in text and "span=1e-10 " in text, text
+
+
+def test_a_huge_span_in_the_bucket_refusal_is_cut():
+    rows = [{"_time": "0", "host": "a"}]
+    text = _refusal(fill, rows, ["host"], 1e250, "0", -1e300, 1e300)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text

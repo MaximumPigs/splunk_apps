@@ -91,11 +91,11 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | --- | --- | --- |
 | `span` | inferred | Bucket width. Fixed-width units only: `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
-| `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
-| `start` | none | Finite epoch seconds. Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). `inf`, `nan` and values too large to represent, such as `1e400`, are rejected with an error. |
-| `end` | none | Finite epoch seconds. Extends the grid forwards, with day and week buckets on local midnight. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Rejected in the same way as `start`. |
-| `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. Can be lowered, not raised. |
-| `maxrows` | `1000000` | Ceiling on rows produced, which is buckets × series. Can be lowered, not raised. |
+| `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
+| `start` | none | Finite epoch seconds. Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). Relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
+| `end` | none | Finite epoch seconds. Extends the grid forwards, with day and week buckets on local midnight. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
+| `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. A whole number from 1 to 100000: it can be lowered, not raised. |
+| `maxrows` | `1000000` | Ceiling on rows produced, which is buckets × series. A whole number from 1 to 1000000: it can be lowered, not raised. |
 
 ### Resource limits
 
@@ -109,7 +109,14 @@ Both ceilings are capped at their defaults and can only be lowered. On a shared
 search head a limit one search can switch off is not a limit.
 
 The `by` keyword is optional — `fillcontinuous span=1h host, sourcetype` is
-equivalent — and field lists may be separated by commas or spaces.
+equivalent — and field lists may be separated by commas or spaces. In `by=`, a
+field name may use letters, digits, `_`, `.` and `-`; list any other name (one
+with a space, say) after the options instead, quoted:
+`fillcontinuous span=1h by "Cost Center"`.
+
+When an option is refused, the error names it and says what it accepts, with an
+example: the range of a whole number, the form of an epoch time, the characters
+of a field name. If several are wrong, the first is reported.
 
 ### Calendar spans are rejected, not approximated
 
@@ -191,6 +198,20 @@ window: `end` is exclusive, like `latest`, and the bucket that holds an unaligne
 `start` and `end` take literal epoch seconds, so they are most useful from a
 saved search or dashboard where the window is known, or via a token.
 
+A relative time such as `-24h@h` is refused, because the command cannot resolve
+it. A subsearch can turn one into epoch seconds, and the error message shows
+this form:
+
+```
+index=web
+| bin _time span=1h
+| stats count by _time, host
+| fillcontinuous span=1h [| makeresults | eval start=relative_time(now(), "-24h@h") | return start] by host
+```
+
+`start=[...]` does not work; the subsearch is placed where the option would be,
+and `return start` writes `start=<epoch>` itself. Use `end` in the same way.
+
 Fill with something other than zero, for a gauge where zero would be a lie:
 
 ```
@@ -207,6 +228,10 @@ want the field genuinely empty.
 
 ## Behaviour worth knowing
 
+- **`end` must be later than `start`.** From 1.1.13 an `end` that equals or
+  precedes `start` stops the search with an error, because the range covers no
+  time. Earlier versions accepted it and added rows for a range nobody asked for;
+  a search that relied on that now needs its two values swapped or one removed.
 - **`end` is exclusive and `start` includes its bucket.** The command adds every
   bucket that overlaps `[start, end)`, labelled by its start as `bin` does. From
   1.1.12 a search that uses these options therefore changes by one row at each edge
@@ -258,7 +283,7 @@ want the field genuinely empty.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.12: 80 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.13: 80 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files

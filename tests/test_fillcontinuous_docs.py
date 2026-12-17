@@ -74,3 +74,17 @@ def test_every_option_is_in_the_search_assistant_syntax(stanza):
     text = searchbnf_syntax(stanza)
     missing = [name for name in declared_options() if "(%s=" % name not in text]
     assert not missing, "searchbnf.conf [%s-command] syntax lacks %s" % (stanza, missing)
+
+
+@pytest.mark.parametrize("where", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("apps", "fillcontinuous", "default", "searchbnf.conf"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+])
+def test_the_documented_ranges_follow_the_ceilings(where):
+    # The ceilings are enforced in the core; a documented range that drifted
+    # from them would tell people the wrong thing to type.
+    text = read(*where)
+    for ceiling in (fillcontinuous.DEFAULT_MAX_BUCKETS, fillcontinuous.DEFAULT_MAX_ROWS):
+        assert re.search(r"from 1 to %d\b" % ceiling, re.sub(r"\\\n\s*", "", text)), \
+            "%s does not say 'from 1 to %d'" % ("/".join(where), ceiling)

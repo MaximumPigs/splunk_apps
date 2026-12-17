@@ -613,3 +613,91 @@ def test_start_and_end_give_timechart_buckets_at_a_millisecond_span(splunk):
     expected = [round(1767225600.119 + 0.001 * i, 3) for i in range(8)]
     assert [round(float(r["epoch"]), 3) for r in timechart] == expected, timechart
     assert [round(float(r["epoch"]), 3) for r in filled] == expected, filled
+
+
+# ---------------------------------------------------------------------------
+# A refused option says what it accepts (item 269)
+# ---------------------------------------------------------------------------
+
+# The recipe the start= message gives for a relative time. The unit suite pins
+# the same text in the message; the test below runs it, so the advice works.
+RELATIVE_START = '[| makeresults | eval start=relative_time(now(), "-3h@h") | return start]'
+
+
+def _refused(splunk, options, *, by="host"):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h %s by %s" % (options, by))
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+    return text
+
+
+@pytest.mark.parametrize("options,option,expected", [
+    ("maxbuckets=200000", "maxbuckets=", ["from 1 to 100000", "lower", "not raise"]),
+    ("maxbuckets=abc", "maxbuckets=", ["from 1 to 100000"]),
+    ("maxbuckets=0", "maxbuckets=", ["from 1 to 100000"]),
+    ('maxbuckets=""', "maxbuckets=", ["is empty", "leave maxbuckets= out"]),
+    ("maxbuckets=" + "9" * 5000, "maxbuckets=", ["from 1 to 100000", "..."]),
+    ("maxrows=0", "maxrows=", ["from 1 to 1000000"]),
+    ("maxrows=1000001", "maxrows=", ["from 1 to 1000000", "not raise"]),
+    ('marker="a b"', "marker=", ["letters, digits", "marker=was_filled"]),
+    ('marker="{x}"', "marker=", ["{x}", "letters, digits"]),
+    ('marker=""', "marker=", ["is empty"]),
+    ("start=-24h@h", "start=", ["epoch seconds", "start=1767225600", "-24h@h", "relative_time"]),
+    ("end=now", "end=", ["epoch seconds", "end=1767225600"]),
+    ('start=""', "start=", ["is empty", "epoch seconds"]),
+    ("start=1767227000 end=1767200000", "end=", ["later than", "swap"]),
+    ("start=1767225600 end=1767225600", "end=", ["later than", "no time"]),
+])
+def test_a_refused_option_says_what_it_accepts(splunk, options, option, expected):
+    text = _refused(splunk, options)
+    assert option in text, text
+    for part in expected:
+        assert part in text, text
+    assert len(text) < 1500, "a huge value must not be echoed in full"
+
+
+@pytest.mark.parametrize("by", ['"a b"', '"host, {y}"'])
+def test_a_by_field_name_that_cannot_be_used_says_how_to_list_it(splunk, by):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by=%s" % by)
+    assert "by=" in text and "letters, digits" in text, text
+    assert 'by "Cost Center"' in text, text
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_an_inverted_range_is_refused_and_returns_no_rows(splunk):
+    text = _error_text(
+        splunk, SPARSE + " | fillcontinuous span=1h start=%d end=%d by host" % (T0 + 9000, T0))
+    assert "later than" in text, text
+
+
+def test_the_relative_time_advice_in_the_message_works(search, splunk):
+    # The message must carry the recipe this test runs, word for word.
+    text = _refused(splunk, "start=-24h@h")
+    assert "[| makeresults | eval start=relative_time(now(), \"-24h@h\") | return start]" in text, text
+
+    rows = search(
+        "| makeresults | eval _time=relative_time(now(), \"-1h@h\"), host=\"a\", count=1 "
+        "| fillcontinuous span=1h %s by host | eval epoch=_time | table epoch host count"
+        % RELATIVE_START)
+    # -3h@h up to the row's hour is 3 buckets, 2 if the clock crossed an hour
+    # between the two now() calls.
+    assert len(rows) >= 2, rows
+    assert any(row["count"] == "0" for row in rows), rows
+
+
+def test_forms_the_sdk_validators_took_are_still_taken(search):
+    rows = search(
+        SPARSE + ' | fillcontinuous span=1h maxbuckets=" 10 " maxrows=+100 marker=-x '
+                 "by host | eval epoch=_time | table epoch host count")
+    assert len(rows) == 6, rows
+
+
+def test_a_span_too_large_to_represent_is_refused(splunk):
+    # float() turned 400 digits into inf, which put every row in one bucket and
+    # dropped start= and end= without a word (found in review of item 269).
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=%ss start=%d end=%d by host"
+                       % ("9" * 400, T0, T0 + 9000))
+    assert "too large" in text and "1h" in text, text
+    for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
+        assert banned not in text, text
