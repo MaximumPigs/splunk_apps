@@ -4203,7 +4203,10 @@ require([
         $.each(apps.sort(), function (i, name) {
             $app.append(el('option', null, name === 'system' ? 'etc/system' : appText(name)).attr('value', name));
         });
-        $app.val(conf.app).on('change', function () {
+        $app.val(conf.app);
+        // The menu is capped in width, so a long name is cut short: the title gives all of it.
+        if ($app.val()) { $app.attr('title', $app.val() === 'system' ? 'etc/system' : appText($app.val())); }
+        $app.on('change', function () {
             conf.app = $(this).val();
             conf.focus = null;
             render();

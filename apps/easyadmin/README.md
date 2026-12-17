@@ -1663,7 +1663,7 @@ everywhere. The explanation of the order is under **How the order works**.
 | --- | --- |
 | Configuration file | Which `.conf` file to show. `passwords.conf` is never read. |
 | **Filter stanzas** | Shows only stanzas whose name contains the text. |
-| App list | Shows only stanzas that app sets something in. |
+| App list | Shows only stanzas that app sets something in. The list is at most 200px wide, so a long app name is cut short with an ellipsis (the open list shows every name in full), and hovering over the chosen name shows all of it. The toolbar, **Reload** included, stays on one row at 1440px wide with `props.conf` chosen. |
 | **Include stanzas without conflicts** | Lists every stanza, not just those with conflicting values. |
 | **Show N more settings set in one place only** | In a stanza, also lists the settings only one file sets. |
 

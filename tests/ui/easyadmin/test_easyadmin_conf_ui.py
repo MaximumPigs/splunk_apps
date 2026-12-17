@@ -92,6 +92,33 @@ def test_app_filter_keeps_stanzas_that_app_sets(open_view, clashing_macro):
     assert clashing_macro in names
 
 
+def test_the_toolbar_stays_on_one_row_with_props_at_1440(open_view, shot):
+    """With props.conf chosen the app menu is capped at 200px, so Reload stays on the file menu's row.
+
+    The menu used to grow to its longest option, which pushed Reload under the other controls. A
+    cut-short name shows in full as the menu's title.
+    """
+    page = open_view(APP, VIEW, ready=READY)
+    page.set_viewport_size({"width": 1440, "height": 1200})
+    page.locator(ROOT + ' button[data-fid="tab:conf"]').click()
+    page.wait_for_selector(STANZAS)
+    page.locator(ROOT + " .ea-conf-file").select_option("props")
+    page.locator(ROOT + " .ea-busy").wait_for(state="detached")
+    page.wait_for_selector(STANZAS)
+    app_menu = page.locator(ROOT + " .ea-conf-app")
+    # The first named app: the longest name decides how wide the menu would grow.
+    names = [t for t in app_menu.locator("option").all_inner_texts() if t != "Any app"]
+    assert names
+    app_menu.select_option(label=max(names, key=len))
+    shot(page, "conf_toolbar_props_1440")
+    file_box = page.locator(ROOT + " .ea-conf-file").bounding_box()
+    app_box = app_menu.bounding_box()
+    reload_box = page.locator(ROOT + ' button[data-fid="conf-reload"]').bounding_box()
+    assert app_box["width"] <= 200
+    assert abs(reload_box["y"] - file_box["y"]) < file_box["height"] / 2
+    assert app_menu.get_attribute("title") == max(names, key=len)
+
+
 def test_stanzas_without_conflicts_are_listed_on_request(open_view, clashing_macro, sandbox_client):
     """Without a clash the stanza is hidden until "Include stanzas without conflicts" is ticked."""
     sandbox_client.request("DELETE", "/servicesNS/nobody/launcher/admin/macros/%s" % q(clashing_macro))
