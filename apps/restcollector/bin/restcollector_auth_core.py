@@ -15,7 +15,8 @@
 # the License.
 
 """Pure logic of authentication for the restcollector input: ``none``,
-``basic`` and ``login``, as the settings of an account.
+``basic``, ``login`` and ``google_service_account``, as the settings of an
+account.
 
 An account is defined once (restcollector_accounts.conf and the secrets in
 storage/passwords) and each collector names one. ``parse_account`` is the one
@@ -32,15 +33,22 @@ Rules that run through the module:
 * Every secret, token and credential header that is read or built is
   registered with the ``Redactor``, which masks it (and its URL-encoded, JSON
   and base64 forms) in each log record and each event.
+* The Google key's private key, the signed JWT and the access token are
+  registered with the ``Redactor`` before anything is sent, and the signer is
+  this module's own standard-library code (no third-party library).
 * A token or any other value that came from a response is only ever a value in
   a template's context. ``render`` never parses its output, so ``${...}``
   inside a token stays literal text.
 """
 
 import base64
+import hashlib
 import json
 import logging
+import math
 import re
+import secrets
+import time
 import urllib.parse
 from collections import namedtuple
 
@@ -59,6 +67,12 @@ DEFAULT_LOGIN_BODY = "username=${username|urlencode}&password=${password|urlenco
 MAX_TOKEN_LENGTH = 8192
 MAX_LOGIN_RESPONSE_BYTES = 1024 * 1024
 MAX_USERNAME_LENGTH = 256
+MAX_SCOPES_LENGTH = 4096
+MAX_SCOPES = 50
+MAX_SUBJECT_LENGTH = 254
+# The token request answer: a token is a few KiB, so anything bigger is not one.
+MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
+MAX_TOKEN_ERROR_BYTES = 4096
 # Masking a 1 to 3 character value everywhere would corrupt the text it is
 # found in, so a shorter secret is not masked (the README says so).
 MIN_REDACT_LENGTH = 4
@@ -73,10 +87,12 @@ ACCOUNT_SETTINGS = {
     "basic": ("username",),
     "login": ("username", "login_url", "login_body", "token_from_header", "token_attribute",
               "auth_header", "authorize_expression", "auth_request_headers"),
+    "google_service_account": ("scopes", "subject"),
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
 # The secret each type keeps under its own name (reported as ``<name>_set``).
-TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",)}
+TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",),
+                "google_service_account": ("service_account_key",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
 
 # How the account form shows each setting (the REST endpoint sends this with the
@@ -92,6 +108,12 @@ AUTH_TYPE_LABELS = {
                          "each request. ${token} is then also available in a collector's URL, "
                          "parameters, headers and body. A 401 answer causes one sign-in again "
                          "and one retry."),
+    "google_service_account": (
+        "Google service account",
+        "Signs a JWT with the service account's key and exchanges it at Google's token endpoint "
+        "once per run (and again before the token expires), then sends Authorization: Bearer "
+        "with each request. ${token} is then also available in a collector's URL, parameters, "
+        "headers and body. A 401 answer causes one new token and one retry."),
 }
 ACCOUNT_FIELDS = {
     "username": {"label": "Username", "kind": "text", "max_length": MAX_USERNAME_LENGTH,
@@ -123,6 +145,13 @@ ACCOUNT_FIELDS = {
                              "max_length": core.MAX_VALUE_LENGTH, "default": DEFAULT_AUTHORIZE,
                              "help": "The value of that header. It must contain ${token}, where "
                                      "the token goes. Blank uses Bearer ${token}."},
+    "scopes": {"label": "Scopes", "kind": "text", "max_length": MAX_SCOPES_LENGTH,
+               "help": "Required. The OAuth scopes the token is for, separated by spaces or "
+                       "commas, for example "
+                       "https://www.googleapis.com/auth/admin.directory.user.readonly."},
+    "subject": {"label": "Subject", "kind": "text", "max_length": MAX_SUBJECT_LENGTH,
+                "help": "Optional. The email address of the user the service account acts as "
+                        "(domain-wide delegation). Blank: the service account itself."},
     "auth_request_headers": {"label": "Sign-in request headers", "kind": "pairs",
                              "max_length": core.MAX_BODY_LENGTH,
                              "help": 'Headers sent with the sign-in request only: a JSON array of '
@@ -130,15 +159,21 @@ ACCOUNT_FIELDS = {
                                      '${username}, ${password} and ${secret:<name>} are replaced '
                                      'in values.'},
 }
-REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url")}
+REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url"),
+                     "google_service_account": ("scopes",)}
 SECRET_FIELDS = {
+    "service_account_key": {
+        "label": "Service account key (JSON)", "kind": "json_key",
+        "help": "The whole JSON key file of the service account, from the Google Cloud console. "
+                "Stored in Splunk's secret store and never shown again. Leave it blank when "
+                "editing to keep the stored one."},
     "password": {"label": "Password",
                  "help": "Stored in Splunk's secret store and never shown again. Leave it blank "
                          "when editing to keep the stored one."},
 }
 # Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
 # when its body or headers use ${password}, which the default body does.
-SECRET_REQUIRED = {"basic": ("password",)}
+SECRET_REQUIRED = {"basic": ("password",), "google_service_account": ("service_account_key",)}
 
 LOGIN_ROOTS = ("username", "password", "secret")
 AUTHORIZE_ROOTS = ("token", "secret")
@@ -259,8 +294,8 @@ class RedactingFilter(logging.Filter):
 AuthSettings = namedtuple("AuthSettings", [
     "type", "username", "login_url", "body_template", "login_headers",
     "token_from_header", "token_attribute", "auth_header", "authorize_template",
-    "uses_password",
-])
+    "uses_password", "scopes", "subject",
+], defaults=((), ""))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -348,6 +383,12 @@ def parse_account(raw):
     kind = account_type(raw)
     if kind == "none":
         return NO_AUTH
+    if kind == "google_service_account":
+        return NO_AUTH._replace(type=kind, scopes=parse_scopes(raw.get("scopes")),
+                                subject=parse_subject(raw.get("subject")),
+                                authorize_template=core.compile_template(
+                                    DEFAULT_AUTHORIZE, "authorize_expression",
+                                    roots=AUTHORIZE_ROOTS, no_state=core.SIGN_IN_NO_STATE))
     username = _text(raw, "username")
     if not username:
         raise core.SettingError("username", "is required when authentication is %s" % kind)
@@ -422,6 +463,8 @@ def required_secrets(auth):
     password of a basic account, and of a login one that uses ``${password}``."""
     if auth.type == "basic" or (auth.type == "login" and auth.uses_password):
         return ("password",)
+    if auth.type == "google_service_account":
+        return ("service_account_key",)
     return ()
 
 
@@ -435,6 +478,9 @@ def check_with_samples(auth):
     def sample(_name):
         return core.SAMPLE_VALUE
 
+    if auth.type == "google_service_account":
+        # Nothing here is templated by the admin: the header is Bearer ${token}.
+        return
     build_login_request(auth, core.SAMPLE_VALUE, sample)
     authorization_value(auth, core.SAMPLE_VALUE, sample)
 
@@ -511,6 +557,373 @@ def extract_token(auth, response):
     return _checked_token(template.to_text(value).strip())
 
 
+
+# ------------------------------------------------- Google service account
+
+# The only hosts a signed JWT may be sent to. A key file is text an admin
+# pastes (or that someone edits in storage/passwords later): without the pin an
+# edited ``token_uri`` would send a JWT, which Google accepts for up to an
+# hour, to a host the admin never meant to trust.
+ALLOWED_TOKEN_HOSTS = ("oauth2.googleapis.com", "accounts.google.com")
+JWT_LIFETIME = 3600
+# Renew when less than this is left of a token's lifetime (or of half of it,
+# for a short-lived token), so a long run never sends an expired one.
+RENEW_MARGIN = 300
+MIN_RSA_BITS = 2048
+# A larger key would not fit a stored secret (MAX_SECRET_CHARS) and bounds the
+# time one signature takes.
+MAX_RSA_BITS = 4096
+MAX_KEY_FILE_CHARS = 8192
+RSA_OID = bytes.fromhex("2a864886f70d010101")
+# DER prefix of DigestInfo for SHA-256 (RFC 8017, section 9.2 note 1).
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+\Z")
+SUBJECT_PATTERN = re.compile(r"[^@\s\x00-\x1f\x7f]+@[^@\s\x00-\x1f\x7f]+\.[^@\s\x00-\x1f\x7f]+\Z")
+KEY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+EMAIL_PATTERN = SUBJECT_PATTERN
+OAUTH_ERRORS = {
+    "invalid_grant": "check that the key is current and not deleted, that this server's clock is "
+                     "right, and, with subject, that domain-wide delegation is granted to the "
+                     "service account",
+    "invalid_client": "check that the service account exists and is enabled",
+    "unauthorized_client": "the service account may not impersonate subject or was not granted "
+                           "these scopes (domain-wide delegation)",
+    "invalid_scope": "check scopes",
+    "invalid_request": "check the key file and scopes",
+    "unsupported_grant_type": "the token endpoint did not accept the request type; check the key "
+                              "file's token_uri",
+    "access_denied": "the service account is not allowed to get this token",
+}
+KEY_UNUSABLE = ("private_key is not a usable RSA private key (2048 to 4096 bits, PEM)")
+TOKEN_URI_RULE = ("token_uri must be https://oauth2.googleapis.com/... or "
+                  "https://accounts.google.com/...; other hosts are refused")
+
+ServiceAccountKey = namedtuple("ServiceAccountKey", ["client_email", "token_uri", "key_id", "rsa"])
+RsaKey = namedtuple("RsaKey", ["n", "e", "d", "bits"])
+
+
+def parse_scopes(raw):
+    """The scopes of an account, in order, each once. Raises
+    ``core.SettingError`` naming ``scopes`` (never a value)."""
+    if raw is not None and not isinstance(raw, str):
+        raise core.SettingError("scopes", "must be text")
+    if raw and len(raw) > MAX_SCOPES_LENGTH * 4:
+        raise core.SettingError("scopes", "must be at most %d characters" % MAX_SCOPES_LENGTH)
+    text = _text({"scopes": raw}, "scopes") if raw is not None else ""
+    words = re.split(r"[ \t\r\n,]+", text.strip(" \t\r\n,"))
+    words = [w for w in words if w]
+    if not words:
+        raise core.SettingError("scopes", "is required when authentication is "
+                                          "google_service_account")
+    scopes = []
+    for word in words:
+        if not SCOPE_TOKEN.match(word) or '"' in word or "\\" in word:
+            raise core.SettingError("scopes", "holds a scope with a character an OAuth scope "
+                                              "cannot have (no quote, backslash, space or "
+                                              "control character); separate scopes with spaces "
+                                              "or commas")
+        if word not in scopes:
+            scopes.append(word)
+    if len(scopes) > MAX_SCOPES:
+        raise core.SettingError("scopes", "holds %d scopes; at most %d are accepted"
+                                % (len(scopes), MAX_SCOPES))
+    if len(" ".join(scopes)) > MAX_SCOPES_LENGTH:
+        raise core.SettingError("scopes", "must be at most %d characters" % MAX_SCOPES_LENGTH)
+    return tuple(scopes)
+
+
+def parse_subject(raw):
+    """The email address the service account acts as, or ``""``."""
+    if raw is not None and not isinstance(raw, str):
+        raise core.SettingError("subject", "must be text")
+    text = _text({"subject": raw}, "subject") if raw is not None else ""
+    if not text:
+        return ""
+    if len(text) > MAX_SUBJECT_LENGTH or not SUBJECT_PATTERN.match(text):
+        raise core.SettingError("subject", "must be one email address, such as "
+                                           "admin@example.com")
+    return text
+
+
+def _fail_key():
+    return core.SettingError("service_account_key", KEY_UNUSABLE)
+
+
+def _der(data, start, end):
+    """One DER element at ``start`` inside ``data[:end]``: ``(tag, body_start,
+    body_end)``. Definite, minimal lengths only; raises ``ValueError`` on
+    anything else (every read is bounds-checked, nothing is trusted)."""
+    if start + 2 > end:
+        raise ValueError("short")
+    tag = data[start]
+    length = data[start + 1]
+    pos = start + 2
+    if length & 0x80:
+        count = length & 0x7f
+        if count == 0 or count > 4 or pos + count > end:
+            raise ValueError("length")
+        length = int.from_bytes(data[pos:pos + count], "big")
+        if length < 0x80 or data[pos] == 0:
+            raise ValueError("not minimal")
+        pos += count
+    if pos + length > end:
+        raise ValueError("overrun")
+    return tag, pos, pos + length
+
+
+def _children(data, element):
+    """The elements inside a SEQUENCE, as ``(tag, body_start, body_end)``."""
+    tag, pos, stop = element
+    if tag != 0x30:
+        raise ValueError("shape")
+    children = []
+    while pos < stop:
+        child = _der(data, pos, stop)
+        children.append(child)
+        pos = child[2]
+    return children
+
+
+def _whole(data):
+    """The one element that is all of ``data`` (nothing after it)."""
+    element = _der(data, 0, len(data))
+    if element[2] != len(data):
+        raise ValueError("trailing bytes")
+    return element
+
+
+def _der_int(data, element):
+    tag, start, stop = element
+    if tag != 0x02 or stop <= start:
+        raise ValueError("integer")
+    raw = data[start:stop]
+    if raw[0] & 0x80:
+        raise ValueError("negative")
+    return int.from_bytes(raw, "big")
+
+
+def _rsa_from_der(der):
+    """The ``RsaKey`` of a PKCS#8 (or bare PKCS#1) private key, strictly parsed
+    and checked for consistency. Raises ``ValueError``."""
+    top = _children(der, _whole(der))
+    if len(top) == 3 and top[1][0] == 0x30:
+        # PKCS#8: version 0, AlgorithmIdentifier (rsaEncryption, NULL), OCTET STRING.
+        if _der_int(der, top[0]) != 0 or top[2][0] != 0x04:
+            raise ValueError("version")
+        algorithm = _children(der, top[1])
+        if len(algorithm) not in (1, 2) or algorithm[0][0] != 0x06 \
+                or der[algorithm[0][1]:algorithm[0][2]] != RSA_OID:
+            raise ValueError("not RSA")
+        if len(algorithm) == 2 and (algorithm[1][0] != 0x05 or algorithm[1][1] != algorithm[1][2]):
+            raise ValueError("parameters")
+        return _rsa_from_pkcs1(der[top[2][1]:top[2][2]])
+    return _rsa_from_pkcs1(der)
+
+
+def _rsa_from_pkcs1(der):
+    top = _children(der, _whole(der))
+    if len(top) != 9:
+        raise ValueError("fields")
+    values = [_der_int(der, element) for element in top]
+    version, n, e, d, p, q = values[:6]
+    if version != 0:
+        raise ValueError("version")
+    bits = n.bit_length()
+    if not MIN_RSA_BITS <= bits <= MAX_RSA_BITS:
+        raise ValueError("size")
+    if e < 3 or e % 2 == 0 or e >= n or d < 2 or d >= n or p < 2 or q < 2:
+        raise ValueError("values")
+    if p * q != n:
+        raise ValueError("inconsistent")
+    # d must undo e: a key whose parts do not fit together would sign nonsense.
+    if pow(pow(2, e, n), d, n) != 2:
+        raise ValueError("inconsistent")
+    return RsaKey(n, e, d, bits)
+
+
+def _rsa_from_pem(text):
+    """The ``RsaKey`` of a PEM private key (PKCS#8 or PKCS#1 labelled).
+    Raises ``core.SettingError`` with fixed text: nothing of the key."""
+    try:
+        match = re.fullmatch(r"\s*-----BEGIN ([A-Z ]+)-----([^-]*)-----END ([A-Z ]+)-----\s*", text)
+        if not match or match.group(1) != match.group(3) or match.group(1) not in (
+                "PRIVATE KEY", "RSA PRIVATE KEY"):
+            raise ValueError("pem")
+        body = "".join(match.group(2).split())
+        der = base64.b64decode(body.encode("ascii"), validate=True)
+        return _rsa_from_der(der)
+    except (ValueError, UnicodeError, IndexError, OverflowError, RecursionError):
+        raise _fail_key() from None
+
+
+def _pem_lines(text):
+    """The body lines of a PEM, for the redactor."""
+    return [line.strip() for line in text.splitlines()
+            if len(line.strip()) >= 16 and not line.strip().startswith("-----")]
+
+
+def _token_uri(value):
+    """A token URI that is https, on an allowed host and port 443, with no user
+    information. Raises ``core.SettingError``."""
+    try:
+        core.check_https_url(value, "service_account_key")
+        parts = urllib.parse.urlsplit(value)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("userinfo")
+    except (core.SettingError, ValueError):
+        raise core.SettingError("service_account_key", TOKEN_URI_RULE) from None
+    if host not in ALLOWED_TOKEN_HOSTS or port not in (None, 443) or "@" in parts.netloc:
+        raise core.SettingError("service_account_key", TOKEN_URI_RULE)
+    return value
+
+
+def parse_service_account_key(text):
+    """``(ServiceAccountKey, canonical_text)`` of a key file's content, or
+    ``core.SettingError`` for ``service_account_key`` with fixed text that
+    names what is wrong and never holds a byte of the key.
+
+    The canonical text is the whole file as compact ASCII JSON, so nothing is
+    lost and no raw newline or non-ASCII character can trip the secret store."""
+    if not isinstance(text, str):
+        raise core.SettingError("service_account_key", "must be text")
+    if len(text) > MAX_KEY_FILE_CHARS:
+        raise core.SettingError("service_account_key", "is over %d characters; paste the key "
+                                                       "file of one service account"
+                                % MAX_KEY_FILE_CHARS)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise core.SettingError("service_account_key", "is not valid JSON; paste the whole key "
+                                                       "file") from None
+    if "\x00" in text:
+        raise core.SettingError("service_account_key", "is not valid JSON; paste the whole key "
+                                                       "file")
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        raise core.SettingError("service_account_key", "is not valid JSON; paste the whole key "
+                                                       "file") from None
+    if not isinstance(data, dict) or data.get("type") != "service_account":
+        raise core.SettingError("service_account_key", 'is not a service account key file (its '
+                                                       '"type" must be "service_account")')
+    missing = [name for name in ("client_email", "private_key", "token_uri")
+               if not isinstance(data.get(name), str) or not data.get(name).strip()]
+    if missing:
+        raise core.SettingError("service_account_key", "the key file has no %s" % ", ".join(missing))
+    email = data["client_email"].strip()
+    if len(email) > MAX_SUBJECT_LENGTH or not email.isascii() or not EMAIL_PATTERN.match(email):
+        raise core.SettingError("service_account_key", "client_email is not an email address")
+    token_uri = _token_uri(data["token_uri"].strip())
+    rsa = _rsa_from_pem(data["private_key"])
+    key_id = data.get("private_key_id")
+    key_id = key_id if isinstance(key_id, str) and KEY_ID_PATTERN.match(key_id) else ""
+    try:
+        canonical = json.dumps(data, separators=(",", ":"), ensure_ascii=True)
+    except (ValueError, RecursionError):
+        raise core.SettingError("service_account_key", "is not valid JSON; paste the whole key "
+                                                       "file") from None
+    if len(canonical) > MAX_KEY_FILE_CHARS:
+        raise core.SettingError("service_account_key", "is over %d characters; paste the key "
+                                                       "file of one service account"
+                                % MAX_KEY_FILE_CHARS)
+    return ServiceAccountKey(email, token_uri, key_id, rsa), canonical
+
+
+def rs256_sign(rsa, data):
+    """RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017) over ``data``: the signature
+    of a JWT's ``<header>.<claims>``.
+
+    Two safeguards a hand-written signer needs: the private operation is
+    blinded (a random factor, so how long it takes does not depend on the key),
+    and the result is verified with the public exponent before it is returned,
+    so a fault yields an error rather than a signature that leaks a prime."""
+    size = (rsa.bits + 7) // 8
+    digest = SHA256_DIGEST_INFO + hashlib.sha256(data).digest()
+    padding = size - len(digest) - 3
+    message = int.from_bytes(b"\x00\x01" + b"\xff" * padding + b"\x00" + digest, "big")
+    while True:
+        blind = secrets.randbelow(rsa.n - 2) + 2
+        if math.gcd(blind, rsa.n) == 1:
+            break
+    blinded = message * pow(blind, rsa.e, rsa.n) % rsa.n
+    signature = pow(blinded, rsa.d, rsa.n) * pow(blind, -1, rsa.n) % rsa.n
+    if pow(signature, rsa.e, rsa.n) != message:
+        raise AuthError("the token request could not be signed; check the service account key")
+    return signature.to_bytes(size, "big")
+
+
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def build_assertion(key, scopes, subject, now):
+    """The signed JWT. Returns ``(jwt, signature_segment)``."""
+    issued = int(now)
+    header = {"alg": "RS256", "typ": "JWT"}
+    if key.key_id:
+        header["kid"] = key.key_id
+    claims = {"iss": key.client_email, "scope": " ".join(scopes), "aud": key.token_uri,
+              "iat": issued, "exp": issued + JWT_LIFETIME}
+    if subject:
+        claims["sub"] = subject
+    signing_input = "%s.%s" % (
+        _b64url(json.dumps(header, separators=(",", ":")).encode("ascii")),
+        _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8")))
+    signature = _b64url(rs256_sign(key.rsa, signing_input.encode("ascii")))
+    return "%s.%s" % (signing_input, signature), signature
+
+
+def token_request(key, assertion):
+    body = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion})
+    headers = [("Content-Type", "application/x-www-form-urlencoded"),
+               ("User-Agent", core.USER_AGENT), ("Accept", "application/json")]
+    return core.PreparedRequest("POST", key.token_uri, headers, body.encode("ascii"))
+
+
+def parse_token_response(response):
+    """``(token, lifetime_seconds | None)`` of a token answer. Raises ``AuthError``."""
+    try:
+        data = json.loads(response.body.decode("utf-8"))
+    except (ValueError, RecursionError, UnicodeError):
+        raise AuthError("the token response is not JSON")
+    if not isinstance(data, dict):
+        raise AuthError("the token response is not a JSON object")
+    token = data.get("access_token")
+    if not isinstance(token, str):
+        raise AuthError("the token response has no access_token")
+    kind = data.get("token_type")
+    if kind is not None and (not isinstance(kind, str) or kind.lower() != "bearer"):
+        raise AuthError("the token response is not a Bearer token")
+    token = _checked_token(token)
+    lifetime = data.get("expires_in")
+    if isinstance(lifetime, str) and lifetime.isascii() and lifetime.isdigit() and len(lifetime) <= 6:
+        lifetime = int(lifetime)
+    if isinstance(lifetime, bool) or not isinstance(lifetime, int) or not 1 <= lifetime <= 86400:
+        lifetime = None
+    return token, lifetime
+
+
+def token_refusal(exc):
+    """The run's message for a refused token request: the status and, when the
+    answer's OAuth ``error`` is one of a fixed list, what to check. The code is
+    only compared with the list; ``error_description`` is never read."""
+    code = ""
+    try:
+        data = json.loads(exc.body[:MAX_TOKEN_ERROR_BYTES].decode("utf-8")) if exc.body else None
+        if isinstance(data, dict) and isinstance(data.get("error"), str):
+            code = data["error"]
+    except (ValueError, RecursionError, UnicodeError):
+        code = ""
+    if exc.status in (400, 401) and code in OAUTH_ERRORS:
+        return ("the token request was refused (HTTP %d, %s); %s%s"
+                % (exc.status, code, OAUTH_ERRORS[code], core.retry_suffix(exc)))
+    return "the token request failed: the server answered HTTP %d%s" % (exc.status,
+                                                                        core.retry_suffix(exc))
+
+
 # ---------------------------------------------------------------- session
 
 class AuthSession(object):
@@ -523,7 +936,8 @@ class AuthSession(object):
     injected.
     """
 
-    def __init__(self, auth, account, read_secret, send, redactor):
+    def __init__(self, auth, account, read_secret, send, redactor, clock=time.monotonic,
+                 wall=time.time):
         self.auth = auth
         self.type = auth.type
         self.account = account
@@ -533,10 +947,21 @@ class AuthSession(object):
         self._secrets = {}
         self._token = ""
         self._header_value = ""
+        self._clock = clock
+        self._wall = wall
+        self._renew_at = None
 
     # secrets ---------------------------------------------------------
     def resolver(self, name):
         """For ``${secret:<name>}``: read once per run, then cached."""
+        if self.type == "google_service_account" and name == "service_account_key":
+            # The key only signs the token request: a template that could read
+            # it would send the private key to the API being collected.
+            raise AuthError("the secret service_account_key of a Google service account signs "
+                            "the token request only; it cannot be used in a template")
+        return self._named(name)
+
+    def _named(self, name):
         if name not in self._secrets:
             try:
                 value = self._read(name)
@@ -549,11 +974,78 @@ class AuthSession(object):
         return self._secrets[name]
 
     def _own_password(self):
-        return self.resolver("password")
+        return self._named("password")
 
     # sign-in ---------------------------------------------------------
+    def _register_key(self, text):
+        """Everything of the key that must never be printed. ``add`` already
+        covers the stored text; the PEM and each of its lines are what an error
+        from a library would show."""
+        try:
+            pem = json.loads(text)["private_key"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return
+        if isinstance(pem, str):
+            self._redactor.add(pem)
+            self._redactor.add(pem.strip())
+            lines = _pem_lines(pem)
+            for line in lines:
+                self._redactor.add(line)
+            self._redactor.add("".join(lines))
+
+    def _google_start(self):
+        # Read from the store each time (a replaced key is picked up) and checked
+        # again: the store can be edited after the account was saved.
+        self._secrets.pop("service_account_key", None)
+        text = self._named("service_account_key")
+        self._register_key(text)
+        try:
+            key = parse_service_account_key(text)[0]
+        except core.SettingError as exc:
+            raise AuthError("the account %s holds a service account key that is not valid: %s"
+                            % (self.account, exc.message)) from None
+        assertion, signature = build_assertion(key, self.auth.scopes, self.auth.subject,
+                                               self._wall())
+        self._redactor.add(assertion)
+        self._redactor.add(signature)
+        request = token_request(key, assertion)
+        # The JWT is in the request body only; its form-encoded copy is the
+        # same characters (base64url and dots), so the redactor covers it.
+        try:
+            response = self._send(request, "token_uri", MAX_TOKEN_RESPONSE_BYTES,
+                                  error_cap=MAX_TOKEN_ERROR_BYTES)
+        except core.HTTPStatusError as exc:
+            raise AuthError(token_refusal(exc))
+        except core.ResponseTooLarge:
+            raise AuthError("the token response is larger than 64 KiB")
+        except core.RedirectRefused:
+            raise AuthError("the token request was redirected, and a redirect of a token "
+                            "request is not followed")
+        except (core.SettingError, AuthError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - mapped to fixed text, never str(exc)
+            raise AuthError("the token request failed: " + core.describe_error(exc))
+        token, lifetime = parse_token_response(response)
+        self._token = token
+        self._redactor.add(token)
+        self._set_header(authorization_value(self.auth, token, self.resolver))
+        # Renewed before it runs out; without expires_in the server gave no
+        # lifetime, so none is assumed and a 401 renews it.
+        if lifetime is None:
+            self._renew_at = None
+        else:
+            self._renew_at = self._clock() + lifetime - min(RENEW_MARGIN, lifetime / 2.0)
+
+    def renew_if_due(self):
+        """Get a new token when the current one is about to expire."""
+        if self.type == "google_service_account" and self._renew_at is not None \
+                and self._clock() >= self._renew_at:
+            self.start()
+
     def start(self):
-        if self.type == "basic":
+        if self.type == "google_service_account":
+            self._google_start()
+        elif self.type == "basic":
             password = self._own_password()
             header = basic_header(self.auth.username, password)
             self._redactor.add("%s:%s" % (self.auth.username, password))
@@ -601,6 +1093,7 @@ class AuthSession(object):
         """Sign in again. A basic credential is read again, so a password
         changed since the run began is picked up."""
         self._secrets.pop("password", None)
+        self._secrets.pop("service_account_key", None)
         self.start()
 
     # use -------------------------------------------------------------
@@ -624,6 +1117,7 @@ def send_with_auth(session, build, send):
     ``AuthRejected``. With no authentication a 401 is an ordinary error.
     """
     for attempt in (0, 1):
+        session.renew_if_due()
         prepared = session.apply(build(session.context()))
         try:
             return send(prepared)

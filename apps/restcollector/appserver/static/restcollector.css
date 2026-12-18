@@ -547,3 +547,26 @@
         animation: none !important;
     }
 }
+
+/* ------------------------------------------- a key file chosen from disk */
+
+/* The real file input stays in the page (so the browser's chooser opens) but is not
+   drawn: the button beside the key field is what a person uses, and it is a real button. */
+#restcollector-configuration .rc-visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    border: 0;
+}
+
+#restcollector-configuration .rc-key-file-row {
+    margin: 4px 0 0;
+}
+
+#restcollector-configuration .rc-key-file-status:empty {
+    display: none;
+}

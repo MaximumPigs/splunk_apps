@@ -975,3 +975,115 @@ def test_the_edit_request_goes_to_the_accounts_own_path(node, tmp_path):
         {"click": ".rc-edit"}, {"click": ".rc-save"}], post_answers={ACCOUNTS + "/a-b_c": {"json": {"account": saved}}})
     assert [r["url"].split("?")[0] for r in posts(page)] == [ACCOUNTS + "/a-b_c"]
     assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "update", "authentication": "none"}]
+
+
+# --------------------------------------------- the Google service account type
+
+import restcollector_sa_testkeys as sa_keys  # noqa: E402
+
+GOOGLE_SELECT = {"fill": "#rc-f-authentication", "value": "google_service_account", "change": True}
+GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
+
+
+def google_account(held=True):
+    return accountscore.to_public(
+        "gsa", {"authentication": "google_service_account", "scopes": GOOGLE_SCOPE, "subject": "boss@example.com"},
+        {"service_account_key"} if held else set())
+
+
+def test_choosing_google_service_account_draws_scopes_subject_and_the_key_field_with_a_file_button(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, GOOGLE_SELECT], probe=[
+        FORM_FIELDS, "#rc-f-service_account_key", '[data-fid="key-file"]', "#rc-f-service_account_key-file",
+        ".rc-secret-line"])
+    assert page["errors"] == [], failures(page)
+    assert fields(page) == ["name", "authentication", "scopes", "subject", "service_account_key", "newname", "newvalue"]
+    key = probe(page, "#rc-f-service_account_key")[0]
+    assert key["attrs"]["type"] == "password" and key["attrs"]["autocomplete"] == "new-password"
+    assert "rc-f-service_account_key-file" in key["attrs"]["aria-describedby"]
+    assert texts(page, '[data-fid="key-file"]') == ["Choose key file"]
+    assert texts(page, ".rc-secret-line") == ["Not set"]
+
+
+def test_a_blank_google_form_asks_for_scopes_and_the_key_and_sends_nothing(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "gsa"}, GOOGLE_SELECT, {"click": ".rc-save"}],
+        probe=["#rc-f-scopes-error", "#rc-f-service_account_key-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-scopes-error") == ["Scopes is required."]
+    assert texts(page, "#rc-f-service_account_key-error") == ["Service account key (JSON) is required."]
+
+
+@pytest.mark.parametrize("pasted,words", [
+    ("{nope", "service_account_key: is not valid JSON; paste the whole key file"),
+    ("[]", 'is not a service account key file (its "type" must be "service_account")'),
+    (json.dumps({"type": "authorized_user"}), 'is not a service account key file'),
+    (json.dumps({"type": "service_account", "client_email": "a@b.cd"}), "the key file has no private_key, token_uri"),
+])
+def test_a_pasted_key_that_is_not_a_service_account_key_is_refused_beside_the_field(node, tmp_path, pasted, words):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "gsa"}, GOOGLE_SELECT,
+        {"fill": "#rc-f-scopes", "value": GOOGLE_SCOPE}, {"fill": "#rc-f-service_account_key", "value": pasted},
+        {"click": ".rc-save"}], probe=["#rc-f-service_account_key-error", "#rc-f-service_account_key"])
+    assert posts(page) == []
+    assert words in texts(page, "#rc-f-service_account_key-error")[0]
+    assert probe(page, "#rc-f-service_account_key")[0]["attrs"]["aria-invalid"] == "true"
+
+
+def test_a_valid_key_is_sent_as_typed_and_the_form_keeps_nothing_afterwards(node, tmp_path):
+    text = sa_keys.key_file_json(2048)
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "gsa"}, GOOGLE_SELECT,
+        {"fill": "#rc-f-scopes", "value": GOOGLE_SCOPE}, {"fill": "#rc-f-subject", "value": "boss@example.com"},
+        {"fill": "#rc-f-service_account_key", "value": text}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS: {"json": {"account": google_account()}}}, probe=[".rc-form", "tbody tr"])
+    assert page["errors"] == [], failures(page)
+    body = json.loads(posts(page)[0]["data"])
+    assert body == {"action": "create", "name": "gsa", "authentication": "google_service_account",
+                    "scopes": GOOGLE_SCOPE, "subject": "boss@example.com", "service_account_key": text}
+    assert probe(page, ".rc-form") == []
+    assert "gsa" in [p["attrs"]["data-name"] for p in probe(page, "tbody tr")]
+
+
+def test_editing_a_held_key_shows_set_and_a_blank_key_is_not_sent(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(google_account())
+    opened = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="gsa"] .rc-edit'}], probe=[".rc-secret-line", "#rc-f-service_account_key"])
+    assert texts(opened, ".rc-secret-line") == ["Set"]
+    assert "aria-required" not in probe(opened, "#rc-f-service_account_key")[0]["attrs"]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="gsa"] .rc-edit'}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/gsa": {"json": {"account": google_account()}}})
+    assert page["errors"] == [], failures(page)
+    assert json.loads(posts(page)[0]["data"]) == {
+        "action": "update", "authentication": "google_service_account", "scopes": GOOGLE_SCOPE,
+        "subject": "boss@example.com"}
+
+
+def test_the_list_row_shows_the_type_and_that_the_key_is_set(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(google_account())
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, probe=[
+        '[data-name="gsa"] .rc-auth', '[data-name="gsa"] .rc-secrets-cell'])
+    assert texts(page, '[data-name="gsa"] .rc-auth') == ["Google service account"]
+    assert texts(page, '[data-name="gsa"] .rc-secrets-cell') == ["Service account key (JSON): set"]
+
+
+def test_a_refusal_from_the_endpoint_is_shown_beside_the_key_field_and_the_typing_is_kept(node, tmp_path):
+    text = "service_account_key: token_uri must be https://oauth2.googleapis.com/... or https://accounts.google.com/...; other hosts are refused"
+    key = sa_keys.key_file_json(2048)
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "gsa"}, GOOGLE_SELECT,
+        {"fill": "#rc-f-scopes", "value": GOOGLE_SCOPE}, {"fill": "#rc-f-service_account_key", "value": key},
+        {"click": ".rc-save"}], post_answers={ACCOUNTS: error(text, 400)},
+        probe=[".rc-form-error", "#rc-f-service_account_key-error", "#rc-f-service_account_key"])
+    assert texts(page, ".rc-form-error") == [text] and texts(page, "#rc-f-service_account_key-error") == [text]
+    assert probe(page, "#rc-f-service_account_key")[0]["value"] == key
+
+
+def test_basic_and_login_still_draw_only_their_own_password_field(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-authentication", "value": "basic", "change": True}],
+        probe=["#rc-f-password", "#rc-f-service_account_key", '[data-fid="key-file"]'])
+    assert len(probe(page, "#rc-f-password")) == 1
+    assert probe(page, "#rc-f-service_account_key") == [] and probe(page, '[data-fid="key-file"]') == []

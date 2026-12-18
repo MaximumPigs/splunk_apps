@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+import restcollector_sa_testkeys as sa_keys
 from splk.rest import SplunkError
 
 ENDPOINT = "/services/restcollector/accounts"
@@ -124,6 +125,9 @@ def test_an_account_is_reachable_by_name_under_both_splunkd_paths(splunk, accoun
 # ---------------------------------------------------------------- refusals
 
 BIG = "x" * 8193
+GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
+GOOGLE_BODY = {"authentication": "google_service_account", "scopes": GOOGLE_SCOPE,
+               "service_account_key": sa_keys.key_file_json(2048)}
 
 
 REFUSALS = [
@@ -131,7 +135,7 @@ REFUSALS = [
     ("a name that is too long", {"name": "a" * 65, "authentication": "none"}, 400, "name: must be 1 to 64"),
     ("the reserved name", {"name": "Default", "authentication": "none"}, 400, "name: cannot be named default"),
     ("an unknown key", {"name": "splktest_x", "bogus": "1"}, 400, "bogus is not a setting of an account"),
-    ("an unknown type", {"authentication": "sideways"}, 400, "authentication: must be one of none, basic, login"),
+    ("an unknown type", {"authentication": "sideways"}, 400, "authentication: must be one of none, basic, login, google_service_account"),
     ("basic without a user", {"authentication": "basic", "password": PASSWORD}, 400, "username: is required"),
     ("basic without a password", {"authentication": "basic", "username": "u"}, 400,
      "password is required for basic"),
@@ -153,6 +157,28 @@ REFUSALS = [
      400, "at most 20"),
     ("a type secret in secrets", {"authentication": "none", "secrets": {"password": "x-12345"}}, 400,
      "password field"),
+    ("a service account key that is not JSON", dict(GOOGLE_BODY, service_account_key="{nope"), 400,
+     "service_account_key: is not valid JSON"),
+    ("a key file of another type", dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(2048, type="x")), 400,
+     "is not a service account key file"),
+    ("a key file with no token_uri", dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(2048, token_uri=None)),
+     400, "the key file has no token_uri"),
+    ("a token_uri over http", dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(
+        2048, token_uri="http://oauth2.googleapis.com/token")), 400, "token_uri must be https://oauth2.googleapis.com/"),
+    ("a token_uri on another host", dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(
+        2048, token_uri="https://example.invalid/token")), 400, "other hosts are refused"),
+    ("a private key that is not a PEM key", dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(
+        2048, private_key="-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")), 400,
+     "private_key is not a usable RSA private key (2048 to 4096 bits, PEM)"),
+    ("google scopes missing", dict(GOOGLE_BODY, scopes=""), 400, "scopes: is required"),
+    ("a subject that is not an email", dict(GOOGLE_BODY, subject="not an email"), 400, "subject: must be one email"),
+    ("google without a key", {"authentication": "google_service_account", "scopes": "a"}, 400,
+     "service_account_key is required for google_service_account"),
+    ("a key on a basic account", {"authentication": "basic", "username": "u", "password": PASSWORD,
+                                  "service_account_key": sa_keys.key_file_json(2048)}, 400,
+     "a basic account does not use a service account key"),
+    ("the key in secrets", {"authentication": "none", "secrets": {"service_account_key": "x-12345"}}, 400,
+     "service_account_key field"),
     ("a surrogate in a setting", {"authentication": "basic", "username": "caf\ud800", "password": PASSWORD}, 400,
      "username holds a character that cannot be stored"),
     ("a NUL in a secret", {"authentication": "none", "secrets": {"k": "a\x00b"}}, 400, "cannot be stored"),
@@ -170,6 +196,7 @@ def test_a_bad_request_is_refused_naming_the_field_and_nothing_is_stored(
     code, text = refused(lambda: account.create(**body))
     assert (code, words in text) == (status, True), text
     assert "caf" not in text and PASSWORD not in text
+    assert "MIIE" not in text and "BEGIN" not in text
     # nothing was kept: no stanza, no secret
     assert name in ("a b", "Default") or secret_names(name) == []
     code, _ = refused(lambda: splunk.request("GET", "%s/%s" % (ENDPOINT, "splktest_refused")))
@@ -259,3 +286,61 @@ def test_an_account_in_use_is_not_deleted_and_the_collectors_are_named_disabled_
     sandbox.delete_modinput("restcollector", stopped.stanza)
     assert account.delete(name) == {"deleted": name}
     assert secret_names(name) == []
+
+
+# ------------------------------------------------- Google service account
+
+def key_runs():
+    """Every 16-character run of the test key's private part: none may be in an answer."""
+    pem = sa_keys.pem(2048)
+    body = "".join(pem.splitlines()[1:-1])
+    return {text[i:i + 16] for text in (body, json.dumps(pem)[1:-1]) for i in range(0, len(text) - 16, 5)}
+
+
+def no_key_in(answer):
+    text = json.dumps(answer)
+    for run in key_runs():
+        assert run not in text, "key material is in an answer"
+    return text
+
+
+def test_a_google_account_saves_and_its_key_is_never_readable_back(account, splunk, secret_names):
+    name, created = account.create(**dict(GOOGLE_BODY, subject="boss@example.com"))
+    assert created["account"]["authentication"] == "google_service_account"
+    assert created["account"]["scopes"] == GOOGLE_SCOPE and created["account"]["subject"] == "boss@example.com"
+    assert created["account"]["service_account_key_set"] is True
+    assert created["account"]["secret_names"] == ["service_account_key"]
+    no_key_in(created)
+    # The conf holds the settings, never the key; the key is a secret of the account's realm.
+    content = conf_of(splunk, name)["entry"][0]["content"]
+    assert content["authentication"] == "google_service_account" and content["scopes"] == GOOGLE_SCOPE
+    no_key_in(conf_of(splunk, name))
+    assert secret_names(name) == ["service_account_key"]
+    # No answer of the endpoint holds it.
+    no_key_in(account.get(name))
+    listed = splunk.request("GET", ENDPOINT)
+    no_key_in(listed)
+    schema = {t["id"]: t for t in listed["schema"]["types"]}["google_service_account"]
+    assert [s["name"] for s in schema["settings"]] == ["scopes", "subject"]
+    assert schema["secrets"][0]["name"] == "service_account_key" and schema["secrets"][0]["kind"] == "json_key"
+
+
+def test_a_blank_key_is_kept_a_new_one_replaces_it_and_another_type_deletes_it(account, splunk, secret_names):
+    name, _ = account.create(**GOOGLE_BODY)
+    kept = account.update(name, authentication="google_service_account", scopes="a b", service_account_key="")
+    assert kept["account"]["scopes"] == "a b" and kept["account"]["service_account_key_set"] is True
+    replaced = account.update(name, authentication="google_service_account", scopes="a",
+                              service_account_key=sa_keys.key_file_json(4096))
+    no_key_in(replaced)
+    assert secret_names(name) == ["service_account_key"]
+    basic = account.update(name, authentication="basic", username="u", password=PASSWORD)
+    assert basic["account"]["secret_names"] == ["password"] and "service_account_key_set" not in basic["account"]
+    assert secret_names(name) == ["password"]
+    assert not conf_of(splunk, name)["entry"][0]["content"].get("scopes")
+
+
+def test_a_named_secret_called_service_account_key_on_another_type_survives_a_save(account, sandbox, secret_names):
+    name, _ = account.create(authentication="none")
+    sandbox.create_secret("restcollector", "restcollector_account_" + name, "service_account_key", "mine-1234567")
+    account.update(name, authentication="none")
+    assert secret_names(name) == ["service_account_key"]

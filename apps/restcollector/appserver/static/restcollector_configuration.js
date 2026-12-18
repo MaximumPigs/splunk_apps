@@ -306,17 +306,41 @@ require([
         return taken ? 'An account named "' + name + '" already exists. Choose another name, or edit that account.' : '';
     }
 
-    function passwordProblem(form) {
+    var MAX_KEY_FILE_BYTES = 64 * 1024;
+
+    // What a pasted service account key file is checked for here, with the endpoint's own words:
+    // a person is told before the request, and the endpoint still checks everything again.
+    function keyFileProblem(name, text) {
+        var data = null;
+        try { data = JSON.parse(text); } catch (error) { data = undefined; }
+        if (data === undefined) { return name + ': is not valid JSON; paste the whole key file'; }
+        if (!data || typeof data !== 'object' || $.isArray(data) || data.type !== 'service_account') {
+            return name + ': is not a service account key file (its "type" must be "service_account")';
+        }
+        var missing = [];
+        $.each(['client_email', 'private_key', 'token_uri'], function (i, field) {
+            if (typeof data[field] !== 'string' || !$.trim(data[field])) { missing.push(field); }
+        });
+        return missing.length ? name + ': the key file has no ' + missing.join(', ') : '';
+    }
+
+    // The checks of the secrets the chosen type keeps under their own names, as {name: problem}.
+    function typeSecretProblems(form) {
         var type = typeOf(form.auth);
-        var secret = null;
-        $.each((type && type.secrets) || [], function (i, s) { if (s.name === 'password') { secret = s; } });
-        if (secret && secret.required && !form.password && !form.held.password) {
-            return 'Password is required.';
-        }
-        if (form.password && form.password.length > state.accounts.schema.max_secret_chars) {
-            return 'Password must be at most ' + state.accounts.schema.max_secret_chars + ' characters.';
-        }
-        return '';
+        var found = {};
+        $.each((type && type.secrets) || [], function (i, secret) {
+            var typed = form.typed[secret.name] || '';
+            var max = secret.max_chars || state.accounts.schema.max_secret_chars;
+            if (secret.required && !typed && !form.held[secret.name]) {
+                found[secret.name] = secret.label + ' is required.';
+            } else if (typed && typed.length > max) {
+                found[secret.name] = secret.label + ' must be at most ' + max + ' characters.';
+            } else if (typed && secret.kind === 'json_key') {
+                var problem = keyFileProblem(secret.name, typed);
+                if (problem) { found[secret.name] = problem; }
+            }
+        });
+        return found;
     }
 
     function newSecretProblems(form) {
@@ -353,8 +377,7 @@ require([
             var message = settingProblem(setting, form.values[setting.name]);
             if (message) { found[setting.name] = message; }
         });
-        var pw = passwordProblem(form);
-        if (pw) { found.password = pw; }
+        $.each(typeSecretProblems(form), function (name, message) { found[name] = message; });
         var added = newSecretProblems(form);
         if (added.name) { found.newname = added.name; }
         if (added.value) { found.newvalue = added.value; }
@@ -375,7 +398,7 @@ require([
     }
 
     function snapshot(form) {
-        return JSON.stringify([form.name, form.auth, form.values, form.password, form.named, form.newName,
+        return JSON.stringify([form.name, form.auth, form.values, form.typed, form.named, form.newName,
             form.newValue]);
     }
 
@@ -436,26 +459,67 @@ require([
         return $control;
     }
 
+    // A write-only key file: pasted into a masked field, or read from a file the person chooses.
+    // The text is kept in the form model only, and never shown.
+    function keyFileControl(form, secret, $field, $control) {
+        var id = 'rc-f-' + secret.name;
+        var $chosen = el('div', 'rc-help rc-key-file-status').attr('id', id + '-file').attr('aria-live', 'polite');
+        var $file = el('input', 'rc-visually-hidden').attr('type', 'file')
+            .attr('accept', '.json,application/json').attr('tabindex', '-1').attr('aria-hidden', 'true')
+            .attr('data-fid', 'key-file-input');
+        var $choose = common.button('rc-choose-file', 'Choose key file', 'Choose the JSON key file of the service account',
+            'key-file');
+        $choose.on('click', function () { $file.trigger('click'); });
+        $file.on('change', function () {
+            var chosen = $file[0].files && $file[0].files[0];
+            if (!chosen) { return; }
+            if (chosen.size > MAX_KEY_FILE_BYTES) {
+                $chosen.text('The key file is over 64 KiB; choose the JSON key file of the service account.');
+                showProblem(form, secret.name, '');
+                $file.val('');
+                return;
+            }
+            var reader = new window.FileReader();
+            reader.onload = function () {
+                form.typed[secret.name] = String(reader.result || '');
+                $control.val('');
+                $chosen.text('Key file chosen: ' + chosen.name);
+                recheck(form, secret.name);
+                $file.val('');
+            };
+            reader.onerror = function () {
+                $chosen.text('The key file could not be read; paste its content instead.');
+                $file.val('');
+            };
+            reader.readAsText(chosen);
+        });
+        $control.attr('aria-describedby', ($control.attr('aria-describedby') || '') + ' ' + id + '-file');
+        $field.find('.rc-help').after($chosen);
+        $chosen.after(el('div', 'rc-key-file-row').append($choose, $file));
+        $control.on('input', function () { $chosen.text(''); });
+    }
+
     function drawSecrets(form) {
         var $box = form.$secrets;
         $box.empty();
         var type = typeOf(form.auth);
-        var passwordSecret = null;
-        $.each((type && type.secrets) || [], function (i, s) { if (s.name === 'password') { passwordSecret = s; } });
-        if (passwordSecret) {
-            var $pw = passwordControl(function (value) {
-                form.password = value;
-                recheck(form, 'password');
+        $.each((type && type.secrets) || [], function (i, secret) {
+            var name = secret.name;
+            var $control = passwordControl(function (value) {
+                form.typed[name] = value;
+                recheck(form, name);
             });
-            var help = passwordSecret.help || '';
-            if (form.held.password && !/blank/i.test(help)) { help += ' Leave it blank to keep the stored password.'; }
-            var $field = field(form, 'password', passwordSecret.label, $pw, $.trim(help), passwordSecret.required && !form.held.password);
+            $control.val(form.typed[name] || '');
+            var help = secret.help || '';
+            if (form.held[name] && !/blank/i.test(help)) { help += ' Leave it blank to keep the stored one.'; }
+            var $field = field(form, name, secret.label, $control, $.trim(help), secret.required && !form.held[name]);
             var $stateLine = el('div', 'rc-secret-line');
-            $stateLine.append(el('span', 'rc-secret ' + (form.held.password ? 'rc-secret-set' : 'rc-secret-unset'),
-                form.held.password ? 'Set' : 'Not set'));
+            $stateLine.append(el('span', 'rc-secret ' + (form.held[name] ? 'rc-secret-set' : 'rc-secret-unset'),
+                form.held[name] ? 'Set' : 'Not set'));
             $field.find('.rc-label').after($stateLine);
+            if (secret.kind === 'json_key') { keyFileControl(form, secret, $field, $control); }
             $box.append($field);
-        }
+        });
         // Named secrets: the ones held (replaceable, deletable) and one more to add.
         var $named = el('div', 'rc-named');
         $named.append(el('h4', 'rc-subtitle', 'Other secrets'));
@@ -549,10 +613,10 @@ require([
         $.each((type && type.settings) || [], function (i, setting) {
             body[setting.name] = form.values[setting.name] || '';
         });
-        var hasPassword = false;
-        $.each((type && type.secrets) || [], function (i, s) { if (s.name === 'password') { hasPassword = true; } });
         // A secret is sent only when typed; a blank one keeps the stored value.
-        if (hasPassword && form.password) { body.password = form.password; }
+        $.each((type && type.secrets) || [], function (i, secret) {
+            if (form.typed[secret.name]) { body[secret.name] = form.typed[secret.name]; }
+        });
         var secrets = Object.create(null);
         var any = false;
         $.each(form.named, function (name, item) {
@@ -568,7 +632,7 @@ require([
         var form = state.form;
         if (form) {
             // The typed secrets are dropped with the model, not left to be read from memory later.
-            form.password = '';
+            form.typed = {};
             form.newValue = '';
         }
         state.form = null;
@@ -612,7 +676,7 @@ require([
             live.status((form.mode === 'create' ? 'Created the account "' : 'Saved the account "') + form.name + '".');
             form.saving = false;
             state.form = null;
-            form.password = '';
+            form.typed = {};
             form.newValue = '';
             drawAccounts(form.mode === 'edit' ? 'edit:' + form.name : 'add-account');
         }).fail(function (xhr) {
@@ -630,10 +694,11 @@ require([
         var schema = state.accounts.schema;
         var form = {
             mode: mode, name: account ? account.name : '', auth: account ? account.authentication : 'none',
-            values: {}, password: '', named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
-            held: { password: !!(account && account.password_set) }, fields: Object.create(null), saving: false, initial: ''
+            values: {}, typed: {}, named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
+            held: Object.create(null), fields: Object.create(null), saving: false, initial: ''
         };
         if (!typeOf(form.auth)) { form.auth = schema.types.length ? schema.types[0].id : 'none'; }
+        $.each(secretNamesOfTypes(), function (name) { form.held[name] = !!(account && account[name + '_set'] === true); });
         if (account) {
             $.each(schema.types, function (i, type) {
                 $.each(type.settings, function (j, setting) {

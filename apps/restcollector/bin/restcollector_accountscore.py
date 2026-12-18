@@ -44,7 +44,7 @@ MAX_LISTED_COLLECTORS = 10
 SECRET_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 
 ACTIONS = ("create", "update", "delete")
-BASE_KEYS = ("action", "name", "authentication", "password", "secrets")
+BASE_KEYS = ("action", "name", "authentication", "secrets") + auth_core.TYPE_SECRET_NAMES
 FORBIDDEN = ("Only the admin and sc_admin roles, or a role with the admin_all_objects "
              "capability, can see and change accounts.")
 NO_SESSION = "Sign in to Splunk to see or change accounts."
@@ -151,8 +151,9 @@ def _named_secrets(data):
 
 
 def _account_settings(data):
-    """``(auth, raw, password)`` for a create or an update: the settings, parsed
-    with the input's own definition."""
+    """``(auth, raw, given)`` for a create or an update: the settings, parsed
+    with the input's own definition, and the type secrets the request carries
+    (``{name: text}``, canonical for a service account key)."""
     raw = {"authentication": _text_setting(data, "authentication")}
     for field in auth_core.ACCOUNT_SETTING_NAMES:
         raw[field] = _text_setting(data, field)
@@ -160,10 +161,18 @@ def _account_settings(data):
         auth = auth_core.parse_account(raw)
     except core.SettingError as exc:
         raise RequestError(400, str(exc))
-    password = data.get("password")
-    if password is not None:
-        _secret_value(password, "password")
-    return auth, raw, password or ""
+    if auth.type == "google_service_account":
+        # The normalised text is stored, so the conf never holds a newline or a double space.
+        raw["scopes"] = " ".join(auth.scopes)
+        raw["subject"] = auth.subject
+    given = {}
+    for field in auth_core.TYPE_SECRET_NAMES:
+        value = data.get(field)
+        if value is not None:
+            _secret_value(value, field)
+        if value:
+            given[field] = value
+    return auth, raw, given
 
 
 def _stored_settings(auth, raw, clear):
@@ -190,7 +199,7 @@ def account_schema():
     same tables ``parse_account`` reads, so the page and the endpoint cannot
     disagree. Holds no secret value."""
     types = []
-    for kind in ("none", "basic", "login"):
+    for kind in core.AUTH_TYPES:
         label, text = auth_core.AUTH_TYPE_LABELS[kind]
         settings = []
         for field in auth_core.ACCOUNT_SETTINGS[kind]:
@@ -203,6 +212,8 @@ def account_schema():
             entry = dict(auth_core.SECRET_FIELDS[field])
             entry["name"] = field
             entry["required"] = field in auth_core.SECRET_REQUIRED.get(kind, ())
+            entry.setdefault("kind", "password")
+            entry["max_chars"] = MAX_SECRET_CHARS
             secrets.append(entry)
         types.append({"id": kind, "label": label, "help": text, "settings": settings,
                       "secrets": secrets})
@@ -284,17 +295,34 @@ class _Empty(Exception):
     pass
 
 
-def _check_password(auth, password, held):
-    """Refuse a password the type does not use, and a missing one it needs."""
-    needed = "password" in auth_core.required_secrets(auth)
-    if password and not needed:
-        raise RequestError(400, "password: a %s account does not use a password%s."
-                           % (auth.type, " in its sign-in (login_body and auth_request_headers "
-                                         "do not use ${password})" if auth.type == "login" else ""))
-    if needed and not password and "password" not in held:
-        raise RequestError(400, "password is required for %s%s: set it with the password field."
-                           % (auth.type, " (its login_body or auth_request_headers uses "
-                                         "${password})" if auth.type == "login" else ""))
+def _check_type_secrets(auth, given, held):
+    """Refuse a type secret the type does not use, and a missing one it needs.
+    Returns ``given`` with a service account key in its canonical form."""
+    needed = auth_core.required_secrets(auth)
+    for field in sorted(given):
+        if field in needed:
+            continue
+        label = auth_core.SECRET_FIELDS[field]["label"]
+        if field == "password":
+            raise RequestError(400, "password: a %s account does not use a password%s."
+                               % (auth.type, " in its sign-in (login_body and auth_request_headers "
+                                             "do not use ${password})" if auth.type == "login" else ""))
+        raise RequestError(400, "%s: a %s account does not use a %s." % (
+            field, auth.type, label.lower().split(" (")[0]))
+    for field in needed:
+        if field not in given and field not in held:
+            raise RequestError(400, "%s is required for %s%s: set it with the %s field."
+                               % (field, auth.type,
+                                  " (its login_body or auth_request_headers uses ${password})"
+                                  if auth.type == "login" else "", field))
+    checked = dict(given)
+    if "service_account_key" in checked:
+        try:
+            checked["service_account_key"] = auth_core.parse_service_account_key(
+                checked["service_account_key"])[1]
+        except core.SettingError as exc:
+            raise RequestError(400, str(exc))
+    return checked
 
 
 def _create(data, gateway, audit, redactor):
@@ -302,15 +330,16 @@ def _create(data, gateway, audit, redactor):
     if any(existing.lower() == name.lower() for existing in gateway.all()):
         raise RequestError(409, "An account named %s already exists (names are compared ignoring "
                                 "case). Choose another name or change that account." % name)
-    auth, raw, password = _account_settings(data)
+    auth, raw, given = _account_settings(data)
     named = {field: value for field, value in _named_secrets(data).items() if value}
-    _check_password(auth, password, set())
-    _register(redactor, password, named)
+    _register(redactor, given, named)
+    given = _check_type_secrets(auth, given, set())
+    _register(redactor, given, {})
 
     gateway.create(name, _stored_settings(auth, raw, clear=False))
     written = []
     try:
-        for field, value in ([("password", password)] if password else []) + sorted(named.items()):
+        for field, value in sorted(given.items()) + sorted(named.items()):
             gateway.write_secret(name, field, value)
             written.append(field)
     except auth_core.AccountStoreError as error:
@@ -341,10 +370,23 @@ def _secrets_text(fields):
     return "; secrets set: %s" % ", ".join(sorted(fields)) if fields else ""
 
 
-def _register(redactor, password, named):
-    redactor.add(password)
-    for value in named.values():
+def _register(redactor, given, named):
+    """Before anything is logged or answered: every secret value of the request."""
+    for value in list(given.values()) + list(named.values()):
         redactor.add(value)
+        if isinstance(value, str) and "private_key" in value:
+            # A key file: its key, and the lines of it, are what a message could hold.
+            try:
+                pem = json.loads(value)["private_key"]
+            except (ValueError, KeyError, TypeError, RecursionError):
+                continue
+            if isinstance(pem, str):
+                redactor.add(pem)
+                redactor.add(pem.strip())
+                lines = auth_core._pem_lines(pem)
+                for line in lines:
+                    redactor.add(line)
+                redactor.add("".join(lines))
 
 
 def _update(name, data, gateway, audit, redactor):
@@ -352,16 +394,28 @@ def _update(name, data, gateway, audit, redactor):
     if data.get("name") not in (None, name):
         raise RequestError(400, "An account cannot be renamed. Create the new name and delete "
                                 "this one.")
-    if gateway.read(name) is None:
+    previous = gateway.read(name)
+    if previous is None:
         raise RequestError(404, "No account named %s. Create it first, or check the name." % name)
-    auth, raw, password = _account_settings(data)
+    auth, raw, given = _account_settings(data)
     named = _named_secrets(data)
     held = _held(gateway, name)
-    _check_password(auth, password, held)
-    _register(redactor, password, {k: v for k, v in named.items() if v})
+    _register(redactor, given, {k: v for k, v in named.items() if v})
+    given = _check_type_secrets(auth, given, held)
+    _register(redactor, given, {})
 
-    keep_named = held - set(auth_core.TYPE_SECRET_NAMES)
-    after = (keep_named - {f for f, v in named.items() if v is None}) | {f for f, v in named.items() if v}
+    # Only what this type keeps under its own name is a type secret: a named
+    # secret that happens to share the name of another type's secret is the
+    # admin's, and a save never deletes it.
+    wanted = set(auth_core.required_secrets(auth))
+    old = (previous.get("authentication") or "none").strip().lower()
+    if old not in auth_core.TYPE_SECRETS:
+        old = "none"
+    # The secrets of the type it had, that this type does not keep: deleted by
+    # this save, so not counted against the named-secret limit either.
+    dropped = held & set(auth_core.TYPE_SECRETS[old]) - wanted - set(named)
+    keep_named = held - set(auth_core.TYPE_SECRETS[auth.type]) - dropped
+    after =(keep_named - {f for f, v in named.items() if v is None}) | {f for f, v in named.items() if v}
     if len(after) > MAX_NAMED_SECRETS:
         raise RequestError(400, "An account holds at most %d named secrets; delete some first "
                                 "(a null value in secrets deletes one)." % MAX_NAMED_SECRETS)
@@ -369,13 +423,12 @@ def _update(name, data, gateway, audit, redactor):
     gateway.update(name, _stored_settings(auth, raw, clear=True))
     changed = []
     try:
-        wanted = set(auth_core.required_secrets(auth))
-        for field in sorted(held & set(auth_core.TYPE_SECRET_NAMES) - wanted):
+        for field in sorted(dropped):
             gateway.delete_secret(name, field)
             changed.append("deleted " + field)
-        if password:
-            gateway.write_secret(name, "password", password)
-            changed.append("password set")
+        for field, value in sorted(given.items()):
+            gateway.write_secret(name, field, value)
+            changed.append("%s set" % field)
         for field, value in sorted(named.items()):
             if value is None:
                 if field in held:

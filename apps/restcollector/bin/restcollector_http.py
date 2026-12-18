@@ -165,12 +165,25 @@ def _pairs(headers):
     return list(items()) if items else []
 
 
+def _error_body(exc, limit):
+    """At most ``limit`` bytes of an error answer's body, or ``b""``. Whatever
+    goes wrong reading it is not worth losing the status over: an
+    ``HTTPError`` built without a body behaves differently on 3.9 and 3.13."""
+    try:
+        reader = getattr(exc, "read", None)
+        data = reader(limit) if reader else b""
+        return data if isinstance(data, bytes) else b""
+    except Exception:  # noqa: BLE001 - the status is what matters
+        return b""
+
+
 def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.monotonic,
-          setting="collect_url"):
+          setting="collect_url", error_cap=0):
     """Send one prepared request; return ``Response`` for a 2xx answer.
 
     Any other outcome raises: ``HTTPStatusError`` (the body is discarded, never
-    kept or logged), ``RedirectRefused``, ``ResponseTooLarge``, or the transport's
+    logged; the first ``error_cap`` bytes of a 4xx body are kept on it when the
+    caller asks, for an API whose error code says what to fix), ``RedirectRefused``, ``ResponseTooLarge``, or the transport's
     own exception, which the caller describes with ``describe_error``.
     """
     # The last line of defence before bytes leave: the URL is re-checked here.
@@ -183,10 +196,11 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
         resp = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         status = exc.code
+        body = _error_body(exc, error_cap) if error_cap > 0 and 400 <= status < 500 else b""
         exc.close()
         if status in REDIRECT_CODES:
             raise RedirectRefused()
-        raise HTTPStatusError(status, _pairs(exc.headers))
+        raise HTTPStatusError(status, _pairs(exc.headers), body)
     try:
         status = getattr(resp, "status", None) or resp.getcode()
         body = _read_capped(resp, cap, clock)

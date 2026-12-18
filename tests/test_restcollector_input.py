@@ -58,7 +58,7 @@ class Transport:
             # A body stream, as the real opener always supplies: on Python 3.9 an
             # HTTPError built with fp=None raises KeyError from close().
             raise urllib.error.HTTPError(
-                request.full_url, answer.status, "scripted", answer.headers, io.BytesIO(b""))
+                request.full_url, answer.status, "scripted", answer.headers, io.BytesIO(answer.body.getvalue()))
         return answer
 
 

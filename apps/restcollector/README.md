@@ -13,7 +13,7 @@ stanza and nothing runs until you create one.
 This release has accounts (see "Accounts": credentials defined once and chosen by name in
 each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
-state"), and no OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
+state"), Google service account authentication (see "Authentication"), and no other OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
 
 ## Pages
 
@@ -623,8 +623,8 @@ collect_url = https://api.example.com/v1/${region}/orders
 
 ## Accounts
 
-An account holds the credentials of one API: an authentication type (`none`, `basic` or
-`login`), that type's settings, and its secrets. It is defined once, and each collector names
+An account holds the credentials of one API: an authentication type (`none`, `basic`, `login` or
+`google_service_account`), that type's settings, and its secrets. It is defined once, and each collector names
 it with `account = <name>`, so the same credentials are not typed again for every collector
 that calls the API, and rotating a password is done in one place. A collector with no
 `account` is not authenticated.
@@ -632,7 +632,8 @@ that calls the API, and rotating a password is done in one place. A collector wi
 **Where it is kept.** The settings are one stanza of `restcollector_accounts.conf` (see
 `README/restcollector_accounts.conf.spec`); the secrets are in `storage/passwords` under this
 app, with the realm `restcollector_account_<name>` and the secret's name as the user name:
-`password` for the password of `basic` and `login`, and any other name for a secret you use
+`password` for the password of `basic` and `login`, `service_account_key` for the key of
+`google_service_account`, and any other name for a secret you use
 through `${secret:<name>}` (an API key, for example). A secret is never in a conf file. The
 conf and the secrets can be read and changed only by `admin` and `sc_admin`
 (`metadata/default.meta`). A collector reads only its own account's realm, so `${secret:<name>}`
@@ -658,7 +659,7 @@ JSON, and a call is made with the signed-in user's own permissions:
 | `POST /services/restcollector/accounts/<name>` with `{"action": "delete"}` | 200 `{"deleted": "<name>"}`, or 409 when a collector uses it. |
 
 An account in an answer is its name, its `authentication`, the settings of that type, `password_set`
-(`true` or `false`, for a type that has a password) and `secret_names`, the names of the secrets it
+or `service_account_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
 holds:
 
 ```
@@ -682,13 +683,14 @@ one. Other secrets go in `secrets`, an object of names and values, where a value
 ```
 
 A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
-most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password` is set with
-the `password` field, not in `secrets`.
+most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password` and
+`service_account_key` are set with their own fields, not in `secrets`.
 
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
-password when the new type does not use it (`none`, or a `login` whose sign-in never uses
-`${password}`); named secrets are kept. `basic`, and `login` when its sign-in uses `${password}`,
+password (or the service account key) when the new type does not use it (`none`, or a `login`
+whose sign-in never uses `${password}`); named secrets are kept, including one that is called
+`password` or `service_account_key` on an account of another type. `basic`, and `login` when its sign-in uses `${password}`,
 cannot be created, or updated, with no password given or stored (`password is required for basic`).
 Every setting is checked with the same rules the input applies at the start of each run, and a
 refusal names the setting and never its value, for example `login_url: must start with https://`.
@@ -708,8 +710,8 @@ never a value (`accounts endpoint: alice created account orders_api (basic; secr
 
 **In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
 account does not exist is refused (`account: no account named orders_api exists; create it first`),
-and so is using `${token}` with an account that does not sign in (`login`), `${secret:<name>}` with no
-account, or an `Authorization` header with a `basic` or `login` account. If the session that saves
+and so is using `${token}` with an account that does not sign in (`login` or `google_service_account`), `${secret:<name>}` with no
+account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account. If the session that saves
 the collector cannot read the accounts, those checks that need the account are left to the run. The
 account is read at the start of every run, before any request, so a change to it, a replaced
 password included, reaches every collector that uses it on its next run, with no restart.
@@ -764,14 +766,91 @@ JSON body needs `|json` on each value inside a string
 password holding a `"` or a `\` makes the body invalid JSON.
 `auth_request_headers` are sent with the sign-in request only.
 
+**`google_service_account`.** For Google APIs that take a service account. The account holds
+`scopes` (one or more, separated by spaces or commas), an optional `subject` (the email address of
+the user the service account acts as, for domain-wide delegation), and the secret
+`service_account_key`: the whole JSON key file from the Google Cloud console, which is stored in
+`storage/passwords` and is write-only like a password. Each run the input builds a JWT (`iss` the
+key's `client_email`, `scope`, `aud` the key's `token_uri`, `iat`, `exp` one hour later, `sub` when
+`subject` is set), signs it RS256 with the key's private key, POSTs it to `token_uri` with
+`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, and sends the access token it gets back as
+`Authorization: Bearer <token>`. `${token}` is available as for `login`. The token is used for the
+whole run and replaced before a request when less than 5 minutes of its life remain (or less than
+half of it, for a token that lives under 10 minutes); a 401 gets one new token and one retry, and a
+second 401 ends the run as for `login`. Without `expires_in` in the answer there is no early renewal.
+
+```
+[gsuite]
+authentication = google_service_account
+scopes = https://www.googleapis.com/auth/admin.directory.user.readonly
+subject = admin@example.com
+```
+
+```
+POST /services/restcollector/accounts
+{"action": "create", "name": "gsuite", "authentication": "google_service_account",
+ "scopes": "https://www.googleapis.com/auth/admin.directory.user.readonly",
+ "subject": "admin@example.com", "service_account_key": "<the key file's content>"}
+```
+
+On the Configuration page choose "Google service account", then paste the key file into the masked
+field or press "Choose key file" (a file over 64 KiB is refused without being read). The collector:
+
+```
+[restcollector://gsuite_users]
+collect_url = https://admin.googleapis.com/admin/directory/v1/users?customer=my_customer
+data_field = users
+account = gsuite
+```
+
+The key is checked when it is entered and again at every run (the store can be edited): it must be
+JSON of `"type": "service_account"` with `client_email`, `private_key` and `token_uri`, and the
+private key an RSA key of 2048 to 4096 bits in PEM. The key is stored as compact ASCII JSON, whole.
+Each refusal names what is missing or wrong and never repeats the key. **`token_uri` is pinned to
+Google's token hosts**: it must be `https://oauth2.googleapis.com/...` or
+`https://accounts.google.com/...` (port 443, no user information), and anything else is refused
+with a message naming the two hosts. This is deliberate: a key file is text anyone can edit, and
+without the pin an edited `token_uri` would send a signed JWT, which Google accepts for up to an
+hour, to a host you never meant to trust. The private key, the JWT and the access token are never
+written to a log, an event, an error message or the page. `${secret:service_account_key}` cannot
+be used in a collector's templates, because it would send the private key to the API being
+collected: saving such a collector is not refused, but each run ends with `the secret
+service_account_key of a Google service account signs the token request only; it cannot be used
+in a template` before any collect request is sent (`${secret:<other name>}` still works).
+
+A refused token request ends the run with one ERROR line: `the token request was refused (HTTP 400,
+invalid_grant); check ...` names Google's OAuth error code and what to check, but only for the codes
+the app knows (`invalid_grant`, `invalid_client`, `unauthorized_client`, `invalid_scope`,
+`invalid_request`, `unsupported_grant_type`, `access_denied`); any other answer shows only the HTTP
+status, and Google's `error_description` is never read or shown. A key edited in `storage/passwords`
+to an invalid one fails the run with `the account <name> holds a service account key that is not
+valid: <why>` and no request is sent.
+
+**The signer.** RS256 is not in Python's standard library, and the app uses no third-party library
+for it: the signing is a few hundred lines of the app's own standard-library code in
+`restcollector_auth_core.py` (a strict DER reader for the PKCS#8 or PKCS#1 key, the PKCS#1 v1.5
+padding with SHA-256, and a modular exponentiation). It blinds the private operation and checks each
+signature with the public key before the request is sent, so a fault gives an error rather than a
+bad or revealing signature. The licence is unchanged and there is nothing vendored for it. The
+signer's output is compared byte for byte with OpenSSL's for generated 2048 and 4096 bit test keys
+in the unit tests (the test keys are generated for the tests and are not real keys).
+
+**What was observed.** Saving the type, that the key is stored as a secret and is never in any
+answer of the endpoint, the conf or the page, the refusals, and the page itself were observed on a
+live Splunk (the live and UI tests). The exchange with Google (the token request, the renewal and the
+401 path) was tested against a stubbed token endpoint only and has **not** been observed against
+Google: no real service account was available. Treat the first run against Google as the real test
+and read `restcollector.log` for the line that names the code.
+
 **API keys.** An account of type `none` that holds the key as a named secret, say `apikey`, and a
 collector that uses it with `account = <name>` and
 `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:apikey}"}]` (any header name
 works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
 collector with no account cannot use it. A secret is read once per run.
 
-**When a request is answered 401.** The input signs in again (`login`) or reads the
-password again (`basic`, so a changed password is picked up) and retries that one
+**When a request is answered 401.** The input signs in again (`login`), gets a new token with the key read
+again (`google_service_account`) or reads the password again (`basic`, so a changed password is
+picked up) and retries that one
 request once. A second 401 ends the run with `the server answered HTTP 401 again
 after signing in again; check the credentials`, and the time range does not move.
 With `authentication = none` a 401 is an ordinary HTTP error. The sign-in request
@@ -792,7 +871,7 @@ app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop 
 reading them. The input reads its account and secrets with its own session, so collecting needs no
 extra role.
 
-Out of scope for now: OAuth and request signing (HMAC) are not built yet.
+Out of scope for now: OAuth with refresh tokens and request signing (HMAC) are not built yet.
 
 ## Logging
 

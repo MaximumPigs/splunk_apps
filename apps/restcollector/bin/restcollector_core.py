@@ -102,13 +102,13 @@ AVAILABLE_ROOTS = ("earliest", "latest")
 # same name never replaces one, or an API response could change which secret
 # or token is sent.
 RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
-TOKEN_TYPES = ("login",)
-AUTH_TYPES = ("none", "basic", "login")
+TOKEN_TYPES = ("login", "google_service_account")
+AUTH_TYPES = ("none", "basic", "login", "google_service_account")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
-    "token": "uses ${token}, which needs an account with authentication = login (see the "
-             "README's Accounts)",
+    "token": "uses ${token}, which needs an account with authentication = login or "
+             "google_service_account (see the README's Accounts)",
     "secret": "uses ${secret:<name>}, which needs an account (see the README's Accounts)",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
@@ -156,12 +156,16 @@ MAX_ERROR_HEADERS = 100
 
 class HTTPStatusError(Exception):
     """A non-2xx answer. ``setting`` (set when the request is sent) names the
-    request in messages; ``headers`` is a tuple of (name, value)."""
+    request in messages; ``headers`` is a tuple of (name, value). ``body`` is
+    the start of the answer's body, kept only when the caller asked for it
+    (``error_cap``): the token request's OAuth error code is read from it.
+    Never logged and never part of a message."""
 
-    def __init__(self, status, headers=()):
+    def __init__(self, status, headers=(), body=b""):
         Exception.__init__(self, "HTTP %d" % status)
         self.status = status
         self.headers = tuple(headers)[:MAX_ERROR_HEADERS]
+        self.body = body if isinstance(body, bytes) else b""
         self.setting = None
 
 

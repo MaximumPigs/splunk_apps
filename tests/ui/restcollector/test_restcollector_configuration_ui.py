@@ -14,6 +14,7 @@ Accounts are ``splktest_*`` names, removed afterwards through the endpoint (see 
 """
 
 import json
+import os
 
 import pytest
 from playwright.sync_api import expect
@@ -21,6 +22,7 @@ from playwright.sync_api import expect
 from splk import ui as splk_ui
 from splk.sandbox import new_name
 
+import restcollector_sa_testkeys as sa_keys
 from restcollector_ui_helpers import APP, error_answer
 
 VIEW = "configuration"
@@ -204,6 +206,114 @@ def test_the_servers_refusal_is_shown_in_the_form_and_the_typing_is_kept(open_vi
     expect(page.locator(ROOT + " .rc-save")).to_be_enabled()
     expect(page.locator("#rc-f-password")).to_have_value(PASSWORD)
     assert accounts.stanza(name) is None
+
+
+# ----------------------------------------------- Google service account
+
+GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
+KEY_RUNS = None
+
+
+def _key_runs():
+    pem = sa_keys.pem(2048)
+    body = "".join(pem.splitlines()[1:-1])
+    return [body[i:i + 16] for i in range(0, len(body) - 16, 40)]
+
+
+def _fill_google(page, name):
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("google_service_account")
+    page.locator("#rc-f-scopes").fill(GOOGLE_SCOPE)
+
+
+def test_a_google_account_is_made_by_pasting_the_key_and_the_key_is_never_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    key = page.locator("#rc-f-service_account_key")
+    expect(key).to_have_attribute("type", "password")
+    expect(page.locator(ROOT + ' [data-fid="key-file"]')).to_have_text("Choose key file")
+    shot(page, "configuration-account-form-google")
+    # A key of the wrong kind is refused beside the field, before anything is sent.
+    key.fill(json.dumps({"type": "authorized_user"}))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_contain_text("is not a service account key file")
+    assert accounts.stanza(name) is None
+    key.fill(sa_keys.key_file_json(2048))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("Google service account")
+    expect(row.locator(".rc-secrets-cell")).to_have_text("Service account key (JSON): set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "google_service_account" and stored["scopes"] == GOOGLE_SCOPE
+    assert accounts.secret_names(name) == ["service_account_key"]
+    content = page.content()
+    for run in _key_runs():
+        assert run not in content
+    # Editing: the key shows as set, never its value, and a blank field keeps it.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-service_account_key")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line")).to_have_text("Set")
+    page.locator("#rc-f-subject").fill("boss@example.com")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["subject"] == "boss@example.com"
+    assert accounts.secret_names(name) == ["service_account_key"]
+    for run in _key_runs():
+        assert run not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_a_google_account_is_made_with_the_choose_key_file_button(open_view, accounts, tmp_path):
+    name = new_name("acct")
+    accounts.track(name)
+    path = os.path.join(str(tmp_path), "key.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(sa_keys.key_file_json(2048))
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    page.locator(ROOT + ' [data-fid="key-file-input"]').set_input_files(path)
+    expect(page.locator("#rc-f-service_account_key-file")).to_have_text("Key file chosen: key.json")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    assert accounts.secret_names(name) == ["service_account_key"]
+    for run in _key_runs():
+        assert run not in page.content()
+
+
+def test_a_key_file_over_64_kib_is_refused_without_being_read(open_view, accounts, tmp_path):
+    name = new_name("acct")
+    accounts.track(name)
+    path = os.path.join(str(tmp_path), "big.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(" " * (64 * 1024 + 1))
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    page.locator(ROOT + ' [data-fid="key-file-input"]').set_input_files(path)
+    expect(page.locator("#rc-f-service_account_key-file")).to_contain_text("is over 64 KiB")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_have_text("Service account key (JSON) is required.")
+    assert accounts.stanza(name) is None
+
+
+def test_the_servers_refusal_of_a_key_is_shown_beside_the_key_field(open_view, accounts):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    # Passes the page's own checks; only the endpoint refuses it (a token_uri on another host).
+    page.locator("#rc-f-service_account_key").fill(
+        sa_keys.key_file_json(2048, token_uri="https://example.invalid/token"))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_contain_text("other hosts are refused")
+    expect(page.locator(ROOT + " .rc-save")).to_be_enabled()
+    assert accounts.stanza(name) is None
+    for run in _key_runs():
+        assert run not in page.locator(ROOT + " .rc-form-error").inner_text()
 
 
 # ------------------------------------------------------------------ logging

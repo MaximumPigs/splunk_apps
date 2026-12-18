@@ -795,14 +795,15 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             log.info("collector %s: the %s request %s; retry %d of %d in %.1f s",
                      name, setting, retry.cause_text(exc, kind), number, of, seconds)
 
-        def send(prepared, setting="collect_url", cap=core.MAX_RESPONSE_BYTES):
+        def send(prepared, setting="collect_url", cap=core.MAX_RESPONSE_BYTES, error_cap=0):
             def attempt():
                 # A stop request raises only while a request is on the wire, so
                 # a page being written is always finished.
                 stop.in_flight = True
                 began = clock()
                 try:
-                    response = http.fetch(prepared, timeout, opener, cap=cap, setting=setting)
+                    response = http.fetch(prepared, timeout, opener, cap=cap, setting=setting,
+                                          error_cap=error_cap)
                     # The setting's name, never the URL, a header or a value.
                     log.debug("collector %s: the %s request answered HTTP %d, %d bytes in %.1f s",
                               name, setting, response.status, len(response.body or b""),
@@ -822,7 +823,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         # Before the first request of any kind, so a store that cannot be read
         # costs nothing but this run (a collector with discover reads per item).
         unit = tracking.begin() if tracking and discover.type == "none" else None
-        session = auth_core.AuthSession(auth, account, read_secret or unreadable, send, redactor)
+        session = auth_core.AuthSession(auth, account, read_secret or unreadable, send, redactor,
+                                        clock=clock, wall=wall)
         session.start()
         path = os.path.join(checkpoint_dir, core.checkpoint_name(stanza))
         now = int(time.time()) if now is None else int(now)

@@ -447,8 +447,9 @@ def test_an_account_of_each_type_is_parsed_with_the_settings_it_reads():
 
 def test_the_settings_each_type_reads_cover_every_account_setting():
     assert set(auth.ACCOUNT_SETTINGS) == set(core.AUTH_TYPES)
-    assert set(auth.ACCOUNT_SETTING_NAMES) == set(auth.ACCOUNT_SETTINGS["login"])
-    assert auth.TYPE_SECRET_NAMES == ("password",)
+    assert set(auth.ACCOUNT_SETTING_NAMES) == (set(auth.ACCOUNT_SETTINGS["login"])
+                                               | set(auth.ACCOUNT_SETTINGS["google_service_account"]))
+    assert auth.TYPE_SECRET_NAMES == ("password", "service_account_key")
     assert auth.ACCOUNT_SETTINGS["basic"] == ("username",) and auth.ACCOUNT_SETTINGS["none"] == ()
 
 
