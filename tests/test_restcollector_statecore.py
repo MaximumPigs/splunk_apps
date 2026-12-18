@@ -510,3 +510,46 @@ def test_each_change_is_audited_without_a_value():
     assert lines == ['state endpoint: alice set the saved state of collector "orders" (1 record)',
                      'state endpoint: alice deleted the saved state of collector "orders" (1 record)']
     assert not any("s3cretvalue" in line for line in lines)
+
+
+# ------------------------------------------------------- lone surrogates
+# JSON accepts "\ud800"; UTF-8 cannot carry it. Built at run time: pytest cannot
+# rewrite an assert holding one.
+LONE = "a" + chr(0xD800)
+
+
+def test_a_lone_surrogate_cannot_be_held_or_observed():
+    assert not sc.valid_value(LONE)
+    observer = observe([{"v": LONE}, {"v": "ok"}], state_update_expression="k=v")
+    assert observer.flushed == {"k": "ok"} and observer.skipped == {"k": 1}
+
+
+def test_a_stored_record_holding_a_lone_surrogate_reads_as_unreadable_not_as_state():
+    assert sc.decode_record({"state": '{"a":"a\\ud800"}'}) == ({}, False)
+
+
+def test_set_with_a_lone_surrogate_value_is_a_400_naming_the_key():
+    """It raised UnicodeEncodeError from the size check, so the endpoint answered 500."""
+    gateway = Gateway()
+    body = '{"action":"set","collector":"orders","state":{"cursor":"x\\ud800"}}'
+    status, payload = sc.handle_request("POST", [], body, gateway)
+    assert status == 400
+    assert message(payload) == ("The value of cursor is not valid text (it holds an unpaired "
+                                "surrogate); remove it.")
+    assert not gateway.documents
+    with pytest.raises(sc.RequestError):
+        sc.validate_state({"cursor": LONE})
+
+
+@pytest.mark.parametrize("method,query,body", [
+    ("GET", [["collector", LONE]], None),
+    ("POST", [], '{"action":"set","collector":"a\\ud800","state":{"k":1}}'),
+    ("POST", [], '{"action":"delete","collector":"a\\ud800"}'),
+])
+def test_a_collector_name_with_a_lone_surrogate_is_a_400_before_the_store_is_called(
+        method, query, body):
+    """The adapter quotes the name into a URL, which raises; that read as a store failure."""
+    gateway = Gateway()
+    status, payload = sc.handle_request(method, query, body, gateway)
+    assert status == 400 and "collector must be" in message(payload)
+    assert gateway.calls == []

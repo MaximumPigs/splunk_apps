@@ -125,6 +125,9 @@ def test_the_endpoint_refuses_what_it_should_naming_the_problem(tracked, splunk,
 
     status, text = refused(action="set", collector=c.stanza, state={"a": True})
     assert status == 400 and "The value of a must be" in text
+    # JSON's "\ud800" (sent as that escape) used to raise UnicodeEncodeError: a 500.
+    status, text = refused(action="set", collector=c.stanza, state={"a": "x" + chr(0xD800)})
+    assert status == 400 and "The value of a is not valid text" in text
     status, text = refused(action="set", collector="splktest_no_such_collector", state={})
     assert status == 404 and "There is no collector named" in text
     status, text = refused(action="set", collector=c.stanza, key="0" * 64, state={})

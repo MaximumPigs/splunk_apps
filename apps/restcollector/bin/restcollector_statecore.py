@@ -154,14 +154,26 @@ def parse_state(raw):
 
 # ------------------------------------------------------------------- values
 
+def _encodable(text):
+    """False for text holding a lone surrogate: JSON accepts ``"\\ud800"``, but
+    UTF-8 cannot carry it, so the record could never be measured or written."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def valid_value(value):
     """True for what state may hold: text of at most 2048 characters with no
-    control character but tab, or a finite number (not a boolean)."""
+    control character but tab and no lone surrogate, or a finite number (not a
+    boolean)."""
     if isinstance(value, bool):
         return False
     if isinstance(value, str):
         return (len(value) <= MAX_VALUE_CHARS
-                and not any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in value))
+                and not any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in value)
+                and _encodable(value))
     if isinstance(value, int):
         return -MAX_INTEGER <= value <= MAX_INTEGER
     if isinstance(value, float):
@@ -369,7 +381,10 @@ def query_dict(pairs):
 
 def _check_collector(value):
     if (not isinstance(value, str) or not 1 <= len(value) <= MAX_COLLECTOR_CHARS
-            or value in (".", "..") or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+            or value in (".", "..") or any(ord(c) < 32 or ord(c) == 127 for c in value)
+            or not _encodable(value)):
+        # A lone surrogate would otherwise fail in the KV store adapter's URL
+        # quoting and be reported as a store failure.
         raise RequestError(400, "collector must be the name of a collector: 1 to %d characters "
                                 "and no control character." % MAX_COLLECTOR_CHARS)
     return value
@@ -392,6 +407,9 @@ def validate_state(state):
         if not _key_ok(key):
             raise RequestError(400, "A state key must be 1 to 64 letters, digits, _ or -, "
                                     "starting with a letter or _ and not with __.")
+        if isinstance(value, str) and not _encodable(value):
+            raise RequestError(400, "The value of %s is not valid text (it holds an unpaired "
+                                    "surrogate); remove it." % key)
         if not valid_value(value):
             raise RequestError(400, "The value of %s must be text of at most %d characters (no "
                                     "control character) or a finite number." % (key, MAX_VALUE_CHARS))
