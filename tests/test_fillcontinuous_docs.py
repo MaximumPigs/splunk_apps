@@ -88,3 +88,28 @@ def test_the_documented_ranges_follow_the_ceilings(where):
     for ceiling in (fillcontinuous.DEFAULT_MAX_BUCKETS, fillcontinuous.DEFAULT_MAX_ROWS):
         assert re.search(r"from 1 to %d\b" % ceiling, re.sub(r"\\\n\s*", "", text)), \
             "%s does not say 'from 1 to %d'" % ("/".join(where), ceiling)
+
+
+@pytest.mark.parametrize("where", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+    ("apps", "fillcontinuous", "bin", "fillcontinuous.py"),
+])
+def test_the_synopsis_shows_the_search_window_keywords(where):
+    text = synopsis(read(*where))
+    assert "start=<epoch>|earliest" in text and "end=<epoch>|latest" in text
+
+
+@pytest.mark.parametrize("stanza", ["fillcontinuous", "fillgaps"])
+def test_the_search_assistant_syntax_shows_the_search_window_keywords(stanza):
+    text = searchbnf_syntax(stanza)
+    assert "(start=(<epoch>|earliest))?" in text and "(end=(<epoch>|latest))?" in text
+
+
+@pytest.mark.parametrize("where", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+    ("apps", "fillcontinuous", "default", "searchbnf.conf"),
+])
+def test_the_documents_use_the_keywords_in_their_example(where):
+    assert "start=earliest end=latest" in read(*where)

@@ -82,7 +82,7 @@ treated as one.
 
 ```
 fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
-               [start=<epoch>] [end=<epoch>]
+               [start=<epoch>|earliest] [end=<epoch>|latest]
                [maxbuckets=<int>] [maxrows=<int>]
                [by] <field>, ...
 ```
@@ -92,8 +92,8 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `span` | inferred | Bucket width. Fixed-width units only: `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
-| `start` | none | Finite epoch seconds. Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). Relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
-| `end` | none | Finite epoch seconds. Extends the grid forwards, with day and week buckets on local midnight. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
+| `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
+| `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time. Extends the grid forwards, with day and week buckets on local midnight. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
 | `maxbuckets` | `100000` | Ceiling on grid size, guarding against a mistaken span. A whole number from 1 to 100000: it can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets × series. A whole number from 1 to 1000000: it can be lowered, not raised. |
 
@@ -117,6 +117,22 @@ with a space, say) after the options instead, quoted:
 When an option is refused, the error names it and says what it accepts, with an
 example: the range of a whole number, the form of an epoch time, the characters
 of a field name. If several are wrong, the first is reported.
+
+An option the command does not take is refused the same way, with the closest
+option name when there is one and the options the command does take:
+`fillcontinuous span=1h maxbucket=10 by host` stops with `Unrecognized option:
+maxbucket=10 (did you mean maxbuckets?). fillcontinuous takes these options:
+span, fillvalue, marker, start, end, maxbuckets, maxrows, by.` Every unknown
+option is named in the one message, as many as fit with the list (splunkd shows
+255 characters of it; the rest are counted), and a brace in an option's name or
+value is shown as typed.
+
+The options every Splunk Python SDK command takes are checked too, and say what
+they take: `record=` and `show_configuration=` take true or false, and
+`logging_level=` a level such as `DEBUG`. `logging_configuration=` takes only
+the name of a file in the app's `local` or `default` folder: a path, absolute
+or with `..`, is refused before anything is read, so a search cannot have the
+command read other files on the search head.
 
 ### Calendar spans are rejected, not approximated
 
@@ -184,23 +200,38 @@ Cover the whole search window, including leading and trailing buckets in which
 nothing at all was logged:
 
 ```
+index=web earliest=-24h@h latest=@h
+| bin _time span=1h
+| stats count by _time, host, sourcetype
+| fillcontinuous span=1h start=earliest end=latest by host, sourcetype
+```
+
+`start=earliest` and `end=latest` take the window the search ran over: the time
+picker's range, or an `earliest=` and `latest=` written in the search itself, as
+here. Every series gets the same buckets that `timechart span=1h` shows for that
+window: `end` is exclusive, like `latest`, and the bucket that holds an unaligned
+`start` is included. Either keyword can be mixed with epoch seconds
+(`start=earliest end=1767312000`), and the words are not case sensitive.
+`start=latest` and `end=earliest` are refused.
+
+A search over All time has no earliest or latest time, so there is nothing to fill
+out to: `start=earliest` then begins at the first bucket with data, and
+`end=latest` ends at the last one, and the search ends with an info message saying
+which. A search with an earliest time and no latest time falls back on `end` only.
+The bucket and row limits apply to the window as they do to any other range.
+
+Epoch seconds are still accepted, for a window the search does not have:
+
+```
 index=web earliest=1767225600 latest=1767312000
 | bin _time span=1h
 | stats count by _time, host, sourcetype
 | fillcontinuous span=1h start=1767225600 end=1767312000 by host, sourcetype
 ```
 
-With `start` and `end` set to the search's earliest and latest times, as here, every
-series gets the same 24 hourly buckets that `timechart span=1h` shows for that
-window: `end` is exclusive, like `latest`, and the bucket that holds an unaligned
-`start` is included.
-
-`start` and `end` take literal epoch seconds, so they are most useful from a
-saved search or dashboard where the window is known, or via a token.
-
-A relative time such as `-24h@h` is refused, because the command cannot resolve
-it. A subsearch can turn one into epoch seconds, and the error message shows
-this form:
+Any other relative time, such as `-24h@h` typed into `start=`, is refused,
+because the command cannot resolve it. A subsearch can turn one into epoch
+seconds, and the error message shows this form:
 
 ```
 index=web
@@ -228,6 +259,10 @@ want the field genuinely empty.
 
 ## Behaviour worth knowing
 
+- **`start=earliest` and `end=latest` on an All time search fill nothing outside
+  the data.** The bound that has no time to read falls back to the first or last
+  bucket with data, and an info message says so. Pick a time range, or give epoch
+  seconds, to fill the edges.
 - **`end` must be later than `start`.** From 1.1.13 an `end` that equals or
   precedes `start` stops the search with an error, because the range covers no
   time. Earlier versions accepted it and added rows for a range nobody asked for;
@@ -256,6 +291,22 @@ want the field genuinely empty.
 - **Output is ordered by `_time`, then by the group-by values**, matching the
   ordering of the `stats by _time, ...` that almost always precedes it.
 
+## App icon
+
+The app ships its own icon in `static/`: a clock, from the MaximumPigs brand set,
+instead of Splunk's grey "App" placeholder. The four files carry Splunk's required
+names and sizes: `appIcon.png` and `appIconAlt.png` at 36x36, `appIcon_2x.png` and
+`appIconAlt_2x.png` at 72x72. They are opaque square tiles.
+
+The app has no pages (`is_visible = false`), so Splunk Web draws the icon nowhere:
+the Apps menu and the home page's app list show only apps with pages, and
+**Manage apps** shows no icon for any app (seen on Splunk Enterprise 10.6.1).
+Splunk still serves the files, at
+`/splunkd/__raw/servicesNS/<user>/fillcontinuous/static/appIcon.png`, so they
+are in place should the app gain a page. To change the icon, replace the files
+with the brand set's files of the same names. There is no `appLogo.png`:
+a square tile does not fit the 160x40 banner.
+
 ## Compatibility
 
 - Splunk Enterprise 9.3 or later, including 10.x, and Splunk Cloud Platform.
@@ -283,7 +334,7 @@ want the field genuinely empty.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.13: 80 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.16: 81 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files
