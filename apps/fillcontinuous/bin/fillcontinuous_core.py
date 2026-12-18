@@ -62,6 +62,7 @@ __all__ = [
     "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "check_group_fields_present",
     "refused_options_message",
     "shown",
 ]
@@ -1084,6 +1085,64 @@ def build_grid(times, span, range_start=None, range_end=None,
     return grid
 
 
+def check_group_fields_present(group_fields, seen, candidates):
+    """Refuse the group-by fields that are on no timed row, naming the closest real ones.
+
+    ``seen`` is the group-by fields at least one row with a numeric ``_time``
+    carries; ``candidates`` the other fields those rows have, the ones that would
+    otherwise get the fill value. A field on no such row cannot tell series
+    apart: every row reads it as absent, so the series it should split merge,
+    and the real field (the one the person meant) is filled as if it were a
+    count. ``stats ... by f`` drops rows where f is null, so a real group-by
+    field is always on some row and an absent one is almost always a
+    misspelling or the wrong case.
+
+    Every missing field is named in the one message, each with its closest
+    candidate. When one has none, the fields the rows do have are listed, as
+    many as fit: that list is what the person needs to correct it. The text is
+    kept to what splunkd shows (``_MESSAGE_CHARS``), the advice last.
+    """
+    missing = []
+    for field in group_fields:
+        if field not in seen and field not in missing:
+            missing.append(field)
+    if not missing:
+        return
+
+    lowered = {}
+    for name in candidates:
+        lowered.setdefault(str(name).lower(), name)
+    parts = []
+    unmatched = False
+    for field in missing:
+        # Case-folded, like the option names: Host for host is a slip of the
+        # shift key. Other group-by fields are never offered: they are used.
+        close = difflib.get_close_matches(str(field).lower(), list(lowered), n=1)
+        part = shown(field)
+        if close:
+            part += " (did you mean %s?)" % shown(lowered[close[0]])
+        else:
+            unmatched = True
+        parts.append(part)
+
+    head = "fillcontinuous cannot group by "
+    middle = ": no row with a _time has %s, so %s cannot tell series apart." % (
+        ("that field", "it") if len(missing) == 1 else ("these fields", "they"))
+    check = " Check the spelling and case." if unmatched else ""
+    named = _fitted(parts, _MESSAGE_CHARS - len(head) - len(middle) - len(check))
+    text = head + named + middle
+    if unmatched and candidates:
+        room = _MESSAGE_CHARS - len(text) - len(" The rows have: .")
+        listed = "%s The rows have: %s." % (
+            text, _fitted([shown(name) for name in candidates], room))
+        # _fitted always names the first field; when even that does not fit
+        # beside long names, the general advice is what is left room for.
+        if len(listed) <= _MESSAGE_CHARS:
+            check = listed[len(text):]
+    text += check
+    raise FillContinuousError(text)
+
+
 def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
          range_end=None, marker_field=None, max_buckets=DEFAULT_MAX_BUCKETS,
          max_rows=DEFAULT_MAX_ROWS, utc_offset=None):
@@ -1128,6 +1187,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     span_field_present = False
 
     group_lookup = set(group_fields)
+    group_seen = set()
 
     marker_in_use = False
 
@@ -1154,7 +1214,9 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         for field in record:
             if field == "_span":
                 span_field_present = True
-            elif field == "_time" or field in group_lookup:
+            elif field in group_lookup:
+                group_seen.add(field)
+            elif field == "_time":
                 continue
             elif field.startswith("_"):
                 # Other internal fields carry no meaningful zero, so they are
@@ -1174,6 +1236,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     if not originals:
         return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough))
+
+    check_group_fields_present(group_fields, group_seen, value_fields)
 
     if span is None:
         span = infer_span(observed_times)

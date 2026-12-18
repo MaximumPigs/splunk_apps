@@ -998,3 +998,25 @@ def test_the_script_answers_a_wrong_option_with_one_readable_error(tmp_path, arg
     else:
         assert expected in messages[0]
         assert "fillcontinuous takes these options" in messages[0] or "Illegal" in messages[0]
+
+
+def test_a_group_field_on_no_row_is_one_readable_error_even_beside_a_brace(command):
+    # The refusal lists the fields the rows have, which are data, not the
+    # person's typing: a brace in one would raise inside str.format if the
+    # message were the template, and the search would fail with a traceback.
+    command.fieldnames = ["by", "zzzzzz"]
+    command.span = "1h"
+    command.prepare()
+
+    command._finished = True
+    rows = [
+        {"_time": "0", "host": "A", "{x}": "1"},
+        {"_time": "7200", "host": "B", "{x}": "3"},
+    ]
+    assert list(command.transform(iter(rows))) == []
+
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert errors == [
+        "fillcontinuous cannot group by zzzzzz: no row with a _time has that field, "
+        "so it cannot tell series apart. The rows have: host, {x}."
+    ], command.messages

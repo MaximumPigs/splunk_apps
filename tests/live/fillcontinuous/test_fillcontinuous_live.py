@@ -872,3 +872,47 @@ def test_an_end_before_the_searchs_earliest_is_refused(splunk):
     assert "later than" in texts and not body.get("results"), body
     assert "end=%d is not later than start=earliest" % T0 in texts, body
     assert "(%d)" % (T0 + 7200) in texts and "swap" not in texts, body
+
+
+# ---------------------------------------------------------------------------
+# A group-by field that is on no row
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("typed,suggestion", [("hots", "host"), ("Host", "host")])
+def test_a_group_by_field_on_no_row_is_refused_and_the_real_one_suggested(
+        splunk, typed, suggestion):
+    """Without it every series merged and the real host column was filled with 0."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by %s" % typed)
+    assert "cannot group by %s (did you mean %s?)" % (typed, suggestion) in text, text
+    assert "no row with a _time has that field" in text, text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_every_group_by_field_on_no_row_is_named_in_one_message(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by hots, zzzzzz")
+    assert "cannot group by hots (did you mean host?), zzzzzz:" in text, text
+    assert "no row with a _time has these fields" in text, text
+
+
+def test_a_group_by_field_with_no_close_name_lists_the_fields_the_rows_have(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by zzzzzz")
+    assert "cannot group by zzzzzz:" in text, text
+    assert text.rstrip().endswith("The rows have: host, count."), text
+
+
+def test_the_group_by_refusal_is_whole_in_what_splunkd_shows(splunk):
+    # splunkd cuts a command's error at 256 characters; the advice comes last.
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by %s" % ("h" * 200))
+    assert "cannot group by" in text and "..." in text, text
+    assert text.rstrip().endswith("The rows have: host, count."), text
+
+
+def test_a_group_by_field_on_only_some_rows_still_fills(search):
+    rows = search(
+        SPARSE + " | eval region=if(host==\"web01\", \"eu\", null()) "
+        "| fillcontinuous span=1h by host, region | eval epoch=_time | table epoch host region")
+    # Two series (web01 in eu, web02 with no region) over three buckets.
+    assert len(rows) == 6, rows
+    assert all(r.get("region") == "eu" for r in rows if r["host"] == "web01"), rows
+    assert not any(r.get("region") for r in rows if r["host"] == "web02"), rows

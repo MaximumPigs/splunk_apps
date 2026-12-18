@@ -372,10 +372,13 @@ def test_fill_keeps_an_absent_group_field_absent():
     records = [
         {"_time": "100", "host": "A", "count": "1"},
         {"_time": "300", "host": "A", "count": "3"},
+        {"_time": "100", "host": "B", "sourcetype": "x", "count": "5"},
     ]
     result = fill(records, ["host", "sourcetype"], span=100)
 
-    gap = [r for r in result.records if r["_time"] == "200"][0]
+    # The field is on one row, so it is a real group-by field; host A has no
+    # value for it, and its filled row keeps that rather than inventing one.
+    gap = [r for r in result.records if r["_time"] == "200" and r["host"] == "A"][0]
     assert "sourcetype" not in gap
 
 
@@ -1705,3 +1708,129 @@ def test_a_bare_file_name_is_one(value):
 ])
 def test_a_path_is_not_a_bare_file_name(value):
     assert not is_bare_file_name(value)
+
+
+# ---------------------------------------------------------------------------
+# A group-by field that is on no row (a misspelling or the wrong case)
+# ---------------------------------------------------------------------------
+
+def _absent_rows():
+    return [
+        {"_time": "1767225600", "host": "web01", "count": "10"},
+        {"_time": "1767225600", "host": "web02", "count": "20"},
+        {"_time": "1767232800", "host": "web01", "count": "30"},
+    ]
+
+
+@pytest.mark.parametrize("typed,suggested", [("hots", "host"), ("Host", "host"), ("HOST", "host")])
+def test_a_group_field_on_no_row_is_refused_with_the_closest_real_field(typed, suggested):
+    with pytest.raises(FillContinuousError) as raised:
+        fill(_absent_rows(), [typed], span=3600)
+    text = str(raised.value)
+    assert text == (
+        "fillcontinuous cannot group by %s (did you mean %s?): no row with a _time "
+        "has that field, so it cannot tell series apart." % (typed, suggested)), text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_a_group_field_on_no_row_with_no_close_field_lists_the_fields_the_rows_have():
+    with pytest.raises(FillContinuousError) as raised:
+        fill(_absent_rows(), ["zzzzzz"], span=3600)
+    text = str(raised.value)
+    assert "zzzzzz" in text and "did you mean" not in text, text
+    # host is a real field the person may have meant, so it is offered too.
+    assert text.endswith("The rows have: host, count."), text
+
+
+def test_the_second_of_two_group_fields_is_checked_too():
+    with pytest.raises(FillContinuousError) as raised:
+        fill(_absent_rows(), ["host", "sourcetype"], span=3600)
+    assert "group by sourcetype:" in str(raised.value)
+
+
+def test_every_missing_group_field_is_named_in_one_message_with_its_match():
+    rows = [dict(r, region="eu") for r in _absent_rows()]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(rows, ["hots", "regoin", "zzz", "hots"], span=3600)
+    text = str(raised.value)
+    assert text.startswith(
+        "fillcontinuous cannot group by hots (did you mean host?), regoin (did you "
+        "mean region?), zzz: no row with a _time has these fields, so they cannot "
+        "tell series apart."), text
+    # Named once although typed twice; the list is there for the one with no match.
+    assert text.count("hots") == 1, text
+    assert text.endswith("The rows have: host, count, region."), text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_a_group_field_only_on_rows_without_a_time_is_refused():
+    # Those rows are passed through, not filled: the filled rows would still
+    # merge every series, so the field is as absent as a misspelt one.
+    rows = _absent_rows() + [{"host": "web03", "region": "eu"}]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(rows, ["host", "region"], span=3600)
+    assert "group by region: no row with a _time has that field" in str(raised.value)
+
+
+def test_a_missing_group_field_with_no_other_field_to_list_says_what_to_check():
+    rows = [{"_time": "1767225600", "host": "a"}, {"_time": "1767232800", "host": "b"}]
+    with pytest.raises(FillContinuousError) as raised:
+        fill(rows, ["host", "zzz"], span=3600)
+    assert str(raised.value).endswith("tell series apart. Check the spelling and case.")
+
+
+def test_a_group_field_on_only_some_rows_is_still_a_series_and_stays_absent():
+    rows = _absent_rows()
+    rows[0]["region"] = "eu"
+    result = fill(rows, ["host", "region"], span=3600)
+    assert result.filled_count > 0
+    assert any("region" not in r for r in result.records if r["host"] == "web02")
+
+
+def test_a_group_field_that_is_empty_on_every_row_is_present_not_absent():
+    rows = [dict(r, region="") for r in _absent_rows()]
+    assert fill(rows, ["host", "region"], span=3600).filled_count > 0
+
+
+def test_a_group_field_missing_is_not_refused_when_no_row_has_a_time():
+    rows = [{"host": "a"}, {"host": "b"}]
+    result = fill(rows, ["hots"], span=3600)
+    assert result.records == rows and result.skipped_count == 2
+
+
+def test_an_empty_input_is_not_refused_for_its_group_field():
+    assert fill([], ["hots"], span=3600).records == []
+
+
+def test_the_suggestion_is_never_another_group_field():
+    # host is already a group-by field, so offering it again would not help.
+    with pytest.raises(FillContinuousError) as raised:
+        fill(_absent_rows(), ["host", "hots"], span=3600)
+    text = str(raised.value)
+    assert "did you mean" not in text and text.endswith("The rows have: count."), text
+
+
+_LONG_NAME = "m" * 60
+
+
+@pytest.mark.parametrize("typed,reals", [
+    (["h" * 300], ["host"]),
+    (["hots"], ["x" * 300]),
+    (["a\nb" * 100, "zzz"], ["q" * 100]),
+    (["zzz"], ["f%03d%s" % (i, "x" * 80) for i in range(200)]),
+    # A long match beside an unmatched name: no room for the list, so the
+    # general advice comes last instead.
+    ([_LONG_NAME[:-1] + "x", _LONG_NAME[:-2] + "yy", "zzz"], [_LONG_NAME, "n" * 60]),
+    (["%s%d" % ("k" * 50, i) for i in range(50)], ["host"]),
+])
+def test_the_group_field_refusal_fits_what_splunkd_shows_with_its_advice_last(typed, reals):
+    rows = [{"_time": "1767225600", "host": "a"}, {"_time": "1767232800", "host": "b"}]
+    for row in rows:
+        row.update((real, "v") for real in reals)
+    with pytest.raises(FillContinuousError) as raised:
+        fill(rows, typed, span=3600)
+    text = str(raised.value)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, (len(text), text)
+    assert "\n" not in text
+    assert text.endswith("tell series apart.") or text.endswith("Check the spelling and case.") \
+        or " The rows have: " in text and text.endswith("."), text
