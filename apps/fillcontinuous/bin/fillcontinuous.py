@@ -48,6 +48,7 @@ from fillcontinuous_core import (  # noqa: E402
     SEARCH_BOUND_KEYWORDS,
     FillContinuousError,
     all_time_note,
+    bare_field_tokens,
     check_marker,
     check_range_order,
     field_names,
@@ -62,6 +63,7 @@ from fillcontinuous_core import (  # noqa: E402
     parse_splunk_tz,
     refused_options_message,
     search_bound,
+    split_field_token,
 )
 
 
@@ -170,7 +172,8 @@ class FillContinuousCommand(EventingCommand):
         doc="""**Syntax:** **by=***<field-list>*
         **Description:** Comma-separated group-by fields, of letters, digits,
         _, . and -. The bare form, `fillcontinuous span=1h by host,
-        sourcetype`, is equivalent and takes any field name, quoted.""",
+        sourcetype`, is equivalent and takes any field name, quoted, commas
+        and spaces included: `by "Region, Zone", host`.""",
         require=False,
     )
 
@@ -451,22 +454,38 @@ class FillContinuousCommand(EventingCommand):
         """Collect group-by fields from the by= option and the bare field list."""
         names = []
 
-        def add(token):
-            for part in str(token).split(","):
+        def add(parts):
+            for part in parts:
                 part = part.strip()
                 if part and part not in names:
                     names.append(part)
 
         for name in parse_field_list(self.by):
-            add(name)
+            add(str(name).split(","))
 
         tokens = list(self.fieldnames or [])
+        # splunkd removes the double quotes from the arguments the SDK parses,
+        # so a quoted name that holds a comma ("Region, Zone") would be split in
+        # two here. Only raw_args still has the quotes. It is read for that one
+        # thing, where a comma separates names, and only when it lines up with
+        # args word for word; otherwise (None) every comma splits, as before.
+        searchinfo = getattr(self._metadata, "searchinfo", None)
+        raw = bare_field_tokens(
+            getattr(searchinfo, "args", None),
+            getattr(searchinfo, "raw_args", None),
+            tokens,
+        )
         # SPL reads better with the `by` keyword, but the SDK hands it over as
         # just another bare word, so drop a leading one.
         if tokens and tokens[0].strip().lower() == "by":
             tokens = tokens[1:]
-        for token in tokens:
-            add(token)
+            if raw is not None:
+                raw = raw[1:]
+        for position, token in enumerate(tokens):
+            if raw is not None:
+                add(split_field_token(raw[position]))
+            else:
+                add(str(token).split(","))
 
         # Grouping by _time would make every row its own series and fill
         # nothing, which is a confusing no-op rather than an obvious error.

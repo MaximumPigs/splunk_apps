@@ -916,3 +916,68 @@ def test_a_group_by_field_on_only_some_rows_still_fills(search):
     assert len(rows) == 6, rows
     assert all(r.get("region") == "eu" for r in rows if r["host"] == "web01"), rows
     assert not any(r.get("region") for r in rows if r["host"] == "web02"), rows
+
+
+# ---------------------------------------------------------------------------
+# A quoted group-by field name that contains a comma stays one field (#300)
+# ---------------------------------------------------------------------------
+
+def _two_rows_on(field):
+    """x at T0 and y at T0+2h, on a field whose name holds a comma."""
+    return (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), \"%s\"=if(n==1, \"x\", \"y\"), count=1 "
+        "| fields - n" % (T0, field))
+
+
+def _series_grid(rows, field):
+    grid = {}
+    for row in rows:
+        key = (int(float(row["epoch"])), row[field])
+        assert key not in grid, "duplicate row for %s" % (key,)
+        grid[key] = row["count"]
+    return grid
+
+
+@pytest.mark.parametrize("field", ["Region, Zone", "Region,Zone"])
+def test_a_quoted_group_by_name_with_a_comma_is_one_field(search, field):
+    """Without it the name was split in two and the search was refused (1.1.17)."""
+    rows = search(
+        _two_rows_on(field) + " | fillcontinuous span=1h by \"%s\" "
+        "| eval epoch=_time | table epoch \"%s\" count" % (field, field))
+    expected = {(T0 + h * 3600, v): "0" for h in range(3) for v in ("x", "y")}
+    expected[(T0, "x")] = "1"
+    expected[(T0 + 7200, "y")] = "1"
+    assert len(rows) == 6, rows
+    assert _series_grid(rows, field) == expected, rows
+
+
+def test_a_quoted_name_with_a_comma_may_be_listed_with_other_fields(search):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), \"Region, Zone\"=\"x\", "
+        "host=if(n==1, \"a\", \"b\"), count=1 | fields - n" % T0)
+    for by in ('"Region, Zone", host', 'host, "Region, Zone"', 'host "Region, Zone"'):
+        rows = search(
+            spl + " | fillcontinuous span=1h by %s | eval epoch=_time "
+            "| table epoch \"Region, Zone\" host count" % by)
+        assert len(rows) == 6, (by, rows)
+        assert {(int(float(r["epoch"])), r["host"]) for r in rows} == {
+            (T0 + h * 3600, v) for h in range(3) for v in ("a", "b")}, (by, rows)
+        assert all(r["Region, Zone"] == "x" for r in rows), (by, rows)
+
+
+def test_a_misspelt_quoted_name_is_refused_with_the_name_quoted_as_it_is_typed(splunk):
+    text = _error_text(
+        splunk, _two_rows_on("Region, Zone") + ' | fillcontinuous span=1h by "Region, Zon"')
+    assert 'cannot group by "Region, Zon" (did you mean "Region, Zone"?)' in text, text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_the_unquoted_comma_list_still_splits(search):
+    rows = search(
+        SPARSE + " | eval region=\"eu\" | fillcontinuous span=1h by host,region "
+        "| eval epoch=_time | table epoch host region")
+    assert len(rows) == 6, rows
+    assert {r["region"] for r in rows} == {"eu"}, rows

@@ -12,7 +12,9 @@ from fillcontinuous_core import (
     DEFAULT_MAX_ROWS,
     FillContinuousError,
     all_time_note,
+    bare_field_tokens,
     build_grid,
+    check_group_fields_present,
     check_marker,
     check_range_bound,
     check_range_order,
@@ -30,6 +32,8 @@ from fillcontinuous_core import (
     is_bare_file_name,
     refused_options_message,
     shown,
+    split_field_token,
+    unquoted,
 )
 
 HOUR = 3600.0
@@ -1834,3 +1838,114 @@ def test_the_group_field_refusal_fits_what_splunkd_shows_with_its_advice_last(ty
     assert "\n" not in text
     assert text.endswith("tell series apart.") or text.endswith("Check the spelling and case.") \
         or " The rows have: " in text and text.endswith("."), text
+
+
+# ---------------------------------------------------------------------------
+# quoted group-by names (#300)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected", [
+    ("host", ["host"]),
+    ("host,sourcetype", ["host", "sourcetype"]),
+    (" host , sourcetype ", ["host", "sourcetype"]),
+    ('"Region, Zone"', ["Region, Zone"]),
+    ('"Region,Zone"', ["Region,Zone"]),
+    ('"Cost Center",', ["Cost Center"]),
+    ('"Cost Center",host', ["Cost Center", "host"]),
+    ('a,"b,c"', ["a", "b,c"]),
+    ('"a\\"b"', ['a"b']),
+    ('"a\\\\b"', ["a\\b"]),
+    ('""', []),
+    (",,", []),
+    ('"a,b', ["a,b"]),
+    ('"a\\', ["a\\"]),
+])
+def test_split_field_token_keeps_a_quoted_name_whole(raw, expected):
+    assert split_field_token(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("host", "host"),
+    ('"a b"', "a b"),
+    ('zz="a b"', "zz=a b"),
+    ('"Region, Zone"', "Region, Zone"),
+    ('"a\\"b"', 'a"b'),
+])
+def test_unquoted_is_what_splunkd_puts_in_args(raw, expected):
+    assert unquoted(raw) == expected
+
+
+def test_bare_field_tokens_returns_the_raw_text_of_the_bare_words():
+    args = ["span=1h", "by", "Region, Zone"]
+    raw = ["span=1h", "by", '"Region, Zone"']
+    assert bare_field_tokens(args, raw, ["by", "Region, Zone"]) == ["by", '"Region, Zone"']
+
+
+def test_bare_field_tokens_skips_an_option_with_a_quoted_value():
+    args = ["zz=a b", "host"]
+    raw = ['zz="a b"', "host"]
+    assert bare_field_tokens(args, raw, ["host"]) == ["host"]
+
+
+def test_bare_field_tokens_accepts_a_leading_command_name_in_raw_args_only():
+    args = ["span=1h", "host"]
+    raw = ["fillcontinuous", "span=1h", "host"]
+    assert bare_field_tokens(args, raw, ["host"]) == ["host"]
+
+
+@pytest.mark.parametrize("args,raw,fieldnames", [
+    (None, None, ["host"]),
+    (["host"], None, ["host"]),
+    (["host"], "host", ["host"]),
+    (["host"], [], ["host"]),
+    (["a", "b"], ["a"], ["a", "b"]),
+    (["host"], ["other"], ["host"]),
+    (["host"], [1], ["host"]),
+    (["host"], ["host"], ["something else"]),
+    ("host", ["host"], ["host"]),
+    (["host"], ["host"], None),
+])
+def test_bare_field_tokens_says_fall_back_when_the_lists_do_not_line_up(args, raw, fieldnames):
+    assert bare_field_tokens(args, raw, fieldnames) is None
+
+
+def test_a_field_name_with_a_comma_or_space_is_shown_as_it_must_be_typed():
+    with pytest.raises(FillContinuousError) as caught:
+        check_group_fields_present(["Region, Zon"], set(), ["Region, Zone", "count"])
+    assert str(caught.value).startswith(
+        'fillcontinuous cannot group by "Region, Zon" (did you mean "Region, Zone"?): ')
+
+
+def test_the_rows_have_list_quotes_the_names_that_need_it():
+    with pytest.raises(FillContinuousError) as caught:
+        check_group_fields_present(["zzzz"], set(), ["Region, Zone", "count"])
+    assert 'The rows have: "Region, Zone", count.' in str(caught.value)
+
+
+def test_names_with_long_quoted_candidates_still_fit_what_splunkd_shows():
+    names = ["Cost Center %d, Zone" % n for n in range(40)]
+    with pytest.raises(FillContinuousError) as caught:
+        check_group_fields_present(["zzzz"], set(), names)
+    assert len(str(caught.value)) <= 255
+    assert str(caught.value).endswith(".")
+
+
+def test_split_field_token_trims_a_long_run_of_spaces_in_linear_time():
+    # splunkd splits arguments at ASCII spaces but not at a non-breaking one, so
+    # one argument can start with a long run of them. Trimming that with
+    # pop(0) took over five seconds for 300,000; the scan is meant to be linear.
+    import time
+    started = time.monotonic()
+    assert split_field_token("\u00a0" * 300000 + "a") == ["a"]
+    assert split_field_token("a" + "\u00a0" * 300000 + ",b") == ["a", "b"]
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.parametrize("raw", [
+    None, 5, "", '"', '""""', "\\", '"\\', "\ud800", '"\ud800,x"', "a" * 100000,
+    '"' + "," * 50000, "\x00,\x00", "\u2028,\u00a0", ('"a",' * 20000),
+])
+def test_the_quote_scanner_never_raises_on_hostile_text(raw):
+    assert isinstance(split_field_token(raw), list)
+    assert isinstance(unquoted(raw), str)
+    bare_field_tokens([raw], [raw], [raw])    # must not raise either

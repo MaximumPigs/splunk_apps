@@ -953,7 +953,7 @@ def test_a_bare_field_name_is_not_an_option(command):
 # The real script, through the SDK's protocol: the unit tests above stand in for
 # splunkd, this one is the process splunkd would start. It is what showed that
 # the crash came out of the SDK's own loop, before prepare() could run.
-def _run_getinfo(tmp_path, *arguments):
+def _run_getinfo(tmp_path, *arguments, raw_args=None):
     import json
     import os
     import subprocess
@@ -961,8 +961,10 @@ def _run_getinfo(tmp_path, *arguments):
 
     script = os.path.join(os.path.dirname(fillcontinuous.__file__), "fillcontinuous.py")
     metadata = json.dumps({"action": "getinfo", "preview": False, "searchinfo": {
-        "args": ["fillcontinuous"] + list(arguments),
-        "raw_args": ["fillcontinuous"] + list(arguments),
+        # Observed live: splunkd's args hold only what was typed after the
+        # command name, with double quotes already removed.
+        "args": list(arguments),
+        "raw_args": list(arguments if raw_args is None else raw_args),
         "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
         "search": "x", "sid": "1", "username": "u", "app": "a",
         "maxresultrows": 50000, "splunk_version": "9.3.0"}}).encode()
@@ -1020,3 +1022,58 @@ def test_a_group_field_on_no_row_is_one_readable_error_even_beside_a_brace(comma
         "fillcontinuous cannot group by zzzzzz: no row with a _time has that field, "
         "so it cannot tell series apart. The rows have: host, {x}."
     ], command.messages
+
+
+# --- a quoted group-by name that holds a comma (#300) ----------------------
+
+def _with_args(command, args, raw_args, fieldnames):
+    import types
+    command._metadata = types.SimpleNamespace(
+        searchinfo=types.SimpleNamespace(args=args, raw_args=raw_args))
+    command.fieldnames = fieldnames
+
+
+def test_a_quoted_name_with_a_comma_stays_one_field(command):
+    _with_args(command, ["span=1h", "by", "Region, Zone"],
+               ["span=1h", "by", '"Region, Zone"'], ["by", "Region, Zone"])
+    assert command._resolve_group_fields() == ["Region, Zone"]
+
+
+def test_a_quoted_name_without_a_space_stays_one_field(command):
+    _with_args(command, ["by", "Region,Zone"], ["by", '"Region,Zone"'],
+               ["by", "Region,Zone"])
+    assert command._resolve_group_fields() == ["Region,Zone"]
+
+
+def test_a_quoted_name_may_be_listed_with_others(command):
+    _with_args(command, ["by", "Cost Center,", "host"], ["by", '"Cost Center",', "host"],
+               ["by", "Cost Center,", "host"])
+    assert command._resolve_group_fields() == ["Cost Center", "host"]
+    _with_args(command, ["by", "host,", "Region, Zone"], ["by", "host,", '"Region, Zone"'],
+               ["by", "host,", "Region, Zone"])
+    assert command._resolve_group_fields() == ["host", "Region, Zone"]
+
+
+@pytest.mark.parametrize("raw_args", [None, "by", ["by"], ["by", "Region, Zone"]])
+def test_without_usable_raw_args_the_comma_split_is_as_before(command, raw_args):
+    # raw_args missing, of another length, or with no quotes to read: keep the
+    # split of 1.1.17 rather than refuse a search that works today.
+    _with_args(command, ["by", "Region, Zone"], raw_args, ["by", "Region, Zone"])
+    assert command._resolve_group_fields() == ["Region", "Zone"]
+
+
+def test_the_script_accepts_a_quoted_name_with_a_comma(tmp_path):
+    # marker=Zone is refused during getinfo only when Zone is a group-by field,
+    # which it is when "Region, Zone" is split at its comma: the one way the
+    # real process shows, before any rows, how it read the name.
+    run, messages = _run_getinfo(
+        tmp_path, "span=1h", "marker=Zone", "by", "Region, Zone",
+        raw_args=["span=1h", "marker=Zone", "by", '"Region, Zone"'])
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    assert messages == [], messages
+
+
+def test_the_script_without_the_quotes_still_splits_at_the_comma(tmp_path):
+    run, messages = _run_getinfo(tmp_path, "span=1h", "marker=Zone", "by", "Region, Zone")
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    assert len(messages) == 1 and "marker=Zone names a group-by field" in messages[0], messages

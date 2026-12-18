@@ -48,6 +48,7 @@ __all__ = [
     "DEFAULT_MAX_ROWS",
     "FillContinuousError",
     "FillResult",
+    "bare_field_tokens",
     "build_grid",
     "check_marker",
     "check_range_bound",
@@ -65,6 +66,9 @@ __all__ = [
     "check_group_fields_present",
     "refused_options_message",
     "shown",
+    "shown_field",
+    "split_field_token",
+    "unquoted",
 ]
 
 # A grid this large is nearly always a mistaken span rather than an intended
@@ -182,6 +186,115 @@ def shown(text):
     if len(text) > _SHOWN_CHARS:
         text = text[:_SHOWN_CHARS] + "..."
     return text
+
+
+def shown_field(name):
+    """A field name as it must be typed to be taken whole: quoted when it needs it.
+
+    ``Region, Zone`` printed bare reads as two names, and quoted is the only way
+    the person can give it back, so a refusal that names it shows it quoted.
+    """
+    text = shown(name)
+    if any(c == "," or c.isspace() for c in str(name)):
+        return '"%s"' % text.replace('"', '\\"')
+    return text
+
+
+def _scan(raw):
+    """``raw`` as (character, was_quoted) pairs with the quotes themselves removed.
+
+    A comma or space inside double quotes belongs to the name; ``\\"`` and
+    ``\\\\`` inside them are an escaped quote and backslash. An unterminated
+    quote runs to the end, and a trailing backslash is kept: the scan never
+    raises, whatever the text.
+    """
+    out = []
+    quoted = False
+    i = 0
+    text = str(raw)
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            quoted = not quoted
+        elif quoted and c == "\\" and i + 1 < len(text) and text[i + 1] in '"\\':
+            out.append((text[i + 1], True))
+            i += 1
+        else:
+            out.append((c, quoted))
+        i += 1
+    return out
+
+
+def unquoted(raw):
+    """What splunkd puts in ``args`` for the argument typed as ``raw``."""
+    return "".join(c for c, _ in _scan(raw))
+
+
+def split_field_token(raw):
+    """The field names in one argument as typed, splitting only at commas outside quotes.
+
+    ``host,sourcetype`` is two names, ``"Region, Zone"`` one, and
+    ``"Cost Center",host`` two (the comma after the closing quote separates, so
+    the README's "commas or spaces" lists keep working). Unquoted names are
+    stripped of whitespace as before; a quoted one is kept as typed. Empty names
+    are dropped.
+    """
+    names = []
+    current = []
+
+    def flush():
+        # Trimmed by index: pop(0) per leading space was quadratic on a long
+        # run of non-breaking spaces, which splunkd does not split at.
+        start, end = 0, len(current)
+        while start < end and current[start][0].isspace() and not current[start][1]:
+            start += 1
+        while end > start and current[end - 1][0].isspace() and not current[end - 1][1]:
+            end -= 1
+        if start < end:
+            names.append("".join(c for c, _ in current[start:end]))
+        del current[:]
+
+    for char, quoted in _scan(raw):
+        if char == "," and not quoted:
+            flush()
+        else:
+            current.append((char, quoted))
+    flush()
+    return names
+
+
+def bare_field_tokens(args, raw_args, fieldnames):
+    """The text of each bare word in ``fieldnames`` as typed, or None to fall back.
+
+    splunkd hands the command its arguments twice: ``args`` with the double
+    quotes removed (what the SDK parses, so the quoting is lost) and
+    ``raw_args`` as typed. Only the second says which commas were inside a quoted
+    name. It is trusted for nothing else, and only when it lines up with
+    ``args`` word for word (allowing one extra leading element, in case the
+    command name is ever included) and the words that are not options are the
+    SDK's ``fieldnames``; any doubt returns None and the caller splits at every
+    comma, as before.
+    """
+    try:
+        if not isinstance(args, (list, tuple)) or not isinstance(raw_args, (list, tuple)):
+            return None
+        if fieldnames is None:
+            return None
+        args, raw_args, fieldnames = list(args), list(raw_args), list(fieldnames)
+        if len(raw_args) == len(args) + 1:
+            raw_args = raw_args[1:]
+        if len(raw_args) != len(args):
+            return None
+        if not all(isinstance(x, str) for x in args + raw_args + fieldnames):
+            return None
+        if any(unquoted(raw) != arg for raw, arg in zip(raw_args, args)):
+            return None
+        bare = [raw for raw, arg in zip(raw_args, args) if "=" not in arg]
+        if [unquoted(raw) for raw in bare] != fieldnames:
+            return None
+        return bare
+    except Exception:
+        return None
 
 
 # The most of an error splunkd shows (see FillContinuousError): a refusal of
@@ -1118,9 +1231,9 @@ def check_group_fields_present(group_fields, seen, candidates):
         # Case-folded, like the option names: Host for host is a slip of the
         # shift key. Other group-by fields are never offered: they are used.
         close = difflib.get_close_matches(str(field).lower(), list(lowered), n=1)
-        part = shown(field)
+        part = shown_field(field)
         if close:
-            part += " (did you mean %s?)" % shown(lowered[close[0]])
+            part += " (did you mean %s?)" % shown_field(lowered[close[0]])
         else:
             unmatched = True
         parts.append(part)
@@ -1134,7 +1247,7 @@ def check_group_fields_present(group_fields, seen, candidates):
     if unmatched and candidates:
         room = _MESSAGE_CHARS - len(text) - len(" The rows have: .")
         listed = "%s The rows have: %s." % (
-            text, _fitted([shown(name) for name in candidates], room))
+            text, _fitted([shown_field(name) for name in candidates], room))
         # _fitted always names the first field; when even that does not fit
         # beside long names, the general advice is what is left room for.
         if len(listed) <= _MESSAGE_CHARS:
