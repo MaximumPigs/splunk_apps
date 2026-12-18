@@ -208,6 +208,45 @@ class SplunkdGateway(object):
         self._request("/services/authorization/roles/%s" % quote(name, safe=""),
                       method="POST", postargs=self._postargs(fields))
 
+    def list_role_prefs(self):
+        """Every role's user-prefs stanza (where its default app is kept), with its acl.
+
+        One request lists them all (observed on 10.6.1: 1,769 stanzas in 0.1 s). splunkd works
+        ``acl.can_write`` out for the caller, so it is right for an account that can write
+        through admin_all_objects or an imported role, which a comparison of names is not. A role
+        with no default app has no stanza; a deleted role's stanza stays behind. f=disabled
+        drops what the page does not need; the acl still comes.
+        """
+        document = self._request(
+            "/servicesNS/nobody/user-prefs/configs/conf-user-prefs",
+            getargs={"count": 0, "search": "name=role_*", "f": "disabled"})
+        # An answer of another shape is a GatewayError, which the caller logs and ignores: any
+        # other exception would fail the whole page for a lookup that only adds a courtesy lock.
+        entries = document.get("entry") if isinstance(document, dict) else None
+        if entries is None and isinstance(document, dict):
+            entries = []
+        if not isinstance(entries, list):
+            raise core.GatewayError("splunkd returned an unexpected list of user preferences",
+                                    status=502)
+        return [{"name": entry.get("name"), "acl": entry.get("acl") or {}}
+                for entry in entries if isinstance(entry, dict)]
+
+    def role_prefs_acl(self, role):
+        """One role's user-prefs acl, or None when it has no stanza (observed: 404) or the answer
+        has no acl. Called after a write was refused, so it must not raise anything but a
+        GatewayError: the save's other results are already written."""
+        try:
+            document = self._request("/servicesNS/nobody/user-prefs/configs/conf-user-prefs/%s"
+                                     % quote("role_" + role, safe=""))
+        except core.GatewayError as error:
+            if error.status != 404:
+                raise
+            return None
+        entries = document.get("entry") if isinstance(document, dict) else None
+        first = entries[0] if isinstance(entries, list) and entries else None
+        acl = first.get("acl") if isinstance(first, dict) else None
+        return acl if isinstance(acl, dict) and acl else None
+
     def delete_role(self, name):
         # With the caller's own token, so splunkd's edit_roles check applies. The name is quoted
         # into one path segment; core has already refused "." and "..".
@@ -240,8 +279,11 @@ class SplunkdGateway(object):
 
     def create_role(self, name, fields):
         # One POST to the collection with the caller's own token, so splunkd's own checks
-        # (edit_roles, or edit_roles_grantable and its limits) decide, and a refused create
-        # leaves no role behind (observed). The name is in the body, never in a path.
+        # (edit_roles, or edit_roles_grantable and its limits) decide, and a create refused for
+        # its own checks leaves no role behind (observed). A create that carries defaultApp
+        # (kept in user-prefs, which only some roles can write) was refused with HTTP 403
+        # and still made the role (observed), so core never sends defaultApp here: it writes
+        # it afterwards. The name is in the body, never in a path.
         postargs = self._postargs(fields)
         postargs["name"] = name
         self._request("/services/authorization/roles", method="POST", postargs=postargs)

@@ -431,7 +431,58 @@ def _matrix_tab(tab, roles, known_columns):
     }
 
 
-def _settings_tab(tab, roles):
+DEFAULT_APP_FIELD = "defaultApp"
+
+# A role's default app is the default_namespace of the stanza [role_<name>] in user-prefs.conf of
+# the app user-prefs (observed on 10.6.1), whose objects only some roles can write.
+_USER_PREFS_APP = "user-prefs"
+_USER_PREFS_STANZA = "role_"
+
+
+def _acl_writers(acl):
+    """The role names splunkd's acl lists as able to write, without "*" and cut to a short line."""
+    perms = acl.get("perms") if isinstance(acl, dict) else None
+    writers = as_list(perms.get("write")) if isinstance(perms, dict) else []
+    text = ", ".join(name for name in writers if name != "*")
+    # A hand-made acl could list many roles; the page needs a hint, not the list.
+    return text[:_REFUSAL_VALUE_CHARS] + "..." if len(text) > _REFUSAL_VALUE_CHARS else text
+
+
+def default_app_lock_text(acl):
+    """Why a role's default app cannot be changed, from the acl of its user-prefs object.
+
+    The roles come from splunkd, so the text reads right wherever the permission lies (Splunk
+    Cloud was not observed). Without a role name (an empty list, or "*") the parenthesis is left out.
+    """
+    writers = _acl_writers(acl)
+    return "Only roles that can write user preferences%s can change a role's default app." % (
+        " (%s)" % writers if writers else "")
+
+
+def default_app_locks(prefs_entries, role_names):
+    """``{role: reason}`` for each role in ``role_names`` whose default app the caller cannot write.
+
+    ``prefs_entries`` are ``list_role_prefs`` entries. Only a user-prefs stanza ``role_<name>``
+    whose ``acl.can_write`` is exactly False locks its role: a role with no stanza has no object
+    to refuse, and anything unexpected leaves the field editable (a refused save explains itself).
+    splunkd's own can_write is used because it is true for an account that holds admin_all_objects
+    or imports a writer role, which comparing role names would lock out (observed).
+    """
+    wanted = set(role_names)
+    locks = {}
+    for entry in prefs_entries or []:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        acl = entry.get("acl") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name.startswith(_USER_PREFS_STANZA) \
+                or not isinstance(acl, dict) or acl.get("app") != _USER_PREFS_APP:
+            continue
+        role = name[len(_USER_PREFS_STANZA):]
+        if role in wanted and acl.get("can_write") is False:
+            locks[role] = default_app_lock_text(acl)
+    return locks
+
+
+def _settings_tab(tab, roles, locks=None):
     """Build one settings tab: every role's current and imported values."""
     values = OrderedDict()
     for role in roles:
@@ -446,6 +497,8 @@ def _settings_tab(tab, roles):
                 imported = as_text(content.get("imported_" + field)) if (
                     "imported_" + field) in content else None
             per_field[field] = {"value": value, "imported": imported}
+            if kind == "app" and role["name"] in (locks or {}):
+                per_field[field]["locked"] = locks[role["name"]]
         values[role["name"]] = per_field
     fields = []
     for name, label, kind in tab["fields"]:
@@ -609,7 +662,8 @@ def _delete_state(name, role_contents, context, holders, defaults):
 
 
 def build_model(role_entries, index_entries, capability_names, context,
-                holders=None, holders_note=None, defaults=None, app_names=(), apps_note=None):
+                holders=None, holders_note=None, defaults=None, app_names=(), apps_note=None,
+                default_app_locks=None):
     """Shape roles, indexes and capabilities into the payload the page renders.
 
     ``holders`` is ``role_holders`` output, or None when the caller's account cannot list users.
@@ -617,6 +671,8 @@ def build_model(role_entries, index_entries, capability_names, context,
     read (every role then carries the fail-closed reason). ``app_names`` are the apps the caller
     can see, offered as the choice for a default app; ``apps_note`` says why they could not be
     listed (the page then offers each role's saved value only, and does not call it not found).
+    ``default_app_locks`` is ``{role: reason}`` for the roles whose default app the caller cannot
+    change (see the module's ``default_app_locks``), or None when none is known.
     """
     roles = []
     for entry in role_entries:
@@ -642,7 +698,7 @@ def build_model(role_entries, index_entries, capability_names, context,
     }
 
     tabs = [_matrix_tab(tab, roles, known[tab["columns"]]) for tab in MATRIX_TABS]
-    tabs.extend(_settings_tab(tab, roles) for tab in SETTINGS_TABS)
+    tabs.extend(_settings_tab(tab, roles, default_app_locks) for tab in SETTINGS_TABS)
 
     context = context or {}
     can_edit = any(cap in EDIT_CAPABILITIES for cap in as_list(context.get("capabilities")))
@@ -695,6 +751,15 @@ def read_model(gateway):
         except Exception as error:  # pylint: disable=broad-except
             # Fail closed: without the list no role may look deletable. The page still loads.
             logger.warning("Role management: default authorize.conf not read: %s", error)
+    locks = None
+    if any(cap in EDIT_CAPABILITIES for cap in as_list((context or {}).get("capabilities"))):
+        try:
+            locks = default_app_locks(gateway.list_role_prefs(),
+                                      [entry["name"] for entry in role_entries if entry.get("name")])
+        except GatewayError as error:
+            # Left editable and silent: a refused save explains itself, and locking on a guess
+            # could shut out an account that may write it.
+            logger.warning("Role management: user preferences not listed for default apps: %s", error)
     apps_note = None
     try:
         app_names = [entry["name"] for entry in gateway.list_apps()]
@@ -709,7 +774,7 @@ def read_model(gateway):
                      "apps (%s). Reload the page to choose another." % str(error).rstrip(". "))
     return build_model(role_entries, index_entries, capability_names, context,
                        holders=holders, holders_note=note, defaults=defaults,
-                       app_names=app_names, apps_note=apps_note)
+                       app_names=app_names, apps_note=apps_note, default_app_locks=locks)
 
 
 # ------------------------------------------------------------------ changes
@@ -1050,9 +1115,56 @@ def _staged_matrix(plan, name, new_names, blocked=()):
 
 
 def _staged_settings(plan, name):
+    """A new role's staged settings for the create, without its default app.
+
+    A default app is written afterwards: a create that carried one was refused with HTTP 403 for an
+    account that cannot write user preferences, and still made the role (observed on 10.6.1).
+    """
     entry = plan.get(name)
-    return OrderedDict((field, value) for field, (value, _previous) in entry["settings"].items()) \
-        if entry else OrderedDict()
+    return OrderedDict((field, value) for field, (value, _previous) in entry["settings"].items()
+                       if field != DEFAULT_APP_FIELD) if entry else OrderedDict()
+
+
+def _staged_default_app(plan, name):
+    """The default app staged for a new role, or "" when none is (an empty one changes nothing)."""
+    entry = plan.get(name)
+    return entry["settings"][DEFAULT_APP_FIELD][0] if entry and DEFAULT_APP_FIELD in entry["settings"] else ""
+
+
+def default_app_refusal(gateway, role, error, saved_other):
+    """Why a default app was not written, as a clause that follows "Not saved: " or similar.
+
+    A 403 is looked into: when the role's user-prefs object says the caller cannot write it, the
+    reason is the page's own words; when that cannot be read, splunkd's text is kept and the
+    reason named. Any other error is passed on as it is. ``saved_other`` picks "it" or "the
+    default app" for the sentence: the first when the role's other changes were saved too.
+    """
+    if error.status != 403:
+        return str(error)
+    acl = None
+    try:
+        acl = gateway.role_prefs_acl(role)
+    except GatewayError as again:
+        logger.warning("role=%s default app acl not read: %s", role, again)
+    if isinstance(acl, dict) and acl.get("can_write") is False:
+        text = default_app_lock_text(acl)
+        return text[:1].lower() + text[1:]
+    return ("Splunk refused %s for your account (%s). A role's default app is kept in user "
+            "preferences, which only some roles can write."
+            % ("it" if saved_other else "the default app", plain_refusal(error)))
+
+
+def _write_default_app(gateway, role, value, saved_other):
+    """Write a role's default app on its own. Returns (None, None), or (reason, GatewayError).
+
+    On its own and last because splunkd was observed to write a request's other attributes and
+    then answer 403 for the default app, so the page reported saved changes as failed.
+    """
+    try:
+        gateway.update_role(role, OrderedDict([(DEFAULT_APP_FIELD, value)]))
+    except GatewayError as error:
+        return default_app_refusal(gateway, role, error, saved_other), error
+    return None, None
 
 
 # A copied value longer than this is cut in the refusal message: a deny list can be long, and the
@@ -1133,13 +1245,14 @@ _FINISH_NOTE = (" The new role may hold the five capabilities Splunk gives every
                 "check it on Settings > Roles.")
 
 
-def _finish_new_role(gateway, name, info, plan, failed_new):
+def _finish_new_role(gateway, name, info, plan, failed_new, user="unknown"):
     """Step 2: make a created role match what was staged. Returns the result for it.
 
     A clone's matrix lists are set to exactly its staged grants, which removes the five
     capabilities splunkd adds to every new role when the source does not hold them (a clone must
     not be more permissive than its source). A plain new role keeps splunkd's defaults and only
     gains what is still to add. Imports of roles that could not be created are dropped and said.
+    The staged default app is written last, on its own (see ``_write_default_app``).
     """
     skipped = [item for item in info["later"] if item in failed_new]
     try:
@@ -1163,10 +1276,19 @@ def _finish_new_role(gateway, name, info, plan, failed_new):
         return {"role": name, "status": "error", "created": True,
                 "message": "Created, but not everything was saved: %s%s" % (error, _FINISH_NOTE
                                                                            if info["clone"] else "")}
+    app = _staged_default_app(plan, name)
+    refused = _write_default_app(gateway, name, app, True)[0] if app else None
+    if refused is not None:
+        logger.warning("user=%s role=%s default app not saved: %s", user, name, refused)
     if skipped:
+        message = ("Created, but not everything was saved: it would import %s, "
+                   "which could not be created." % ", ".join(skipped))
+        if refused is not None:
+            message += " Its default app was not saved either: %s" % refused
+        return {"role": name, "status": "error", "created": True, "message": message}
+    if refused is not None:
         return {"role": name, "status": "error", "created": True,
-                "message": "Created, but not everything was saved: it would import %s, "
-                           "which could not be created." % ", ".join(skipped)}
+                "message": "Created, but its default app was not saved: %s" % refused}
     return {"role": name, "status": "created", "message": ""}
 
 
@@ -1253,6 +1375,9 @@ def _delete_roles(gateway, names, user, results):
 def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw_delete_roles=None):
     """Apply a validated save: create the new roles, then change roles, one write per role.
 
+    A changed default app is a second write, made last: splunkd was observed to write a request's
+    other attributes and then answer 403 for it, which the page reported as the whole role failing.
+
     Order: every new role is created (one POST each); each is then finished (matrix lists made
     exact, imports of other new roles added); then the existing roles are changed. A new role can
     therefore be imported by an existing one, or import another new one, in the same save.
@@ -1280,7 +1405,7 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw
     results = []
 
     created, failed_new = _create_new_roles(gateway, new_roles, plan, new_names, user, results)
-    finished = dict((name, _finish_new_role(gateway, name, info, plan, failed_new))
+    finished = dict((name, _finish_new_role(gateway, name, info, plan, failed_new, user))
                     for name, info in created.items())
     # Results follow the request's order of new roles, errors from step 1 included.
     by_name = dict((r["role"], r) for r in results)
@@ -1309,15 +1434,33 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw
                 results.append({"role": role, "status": "unchanged",
                                 "message": "Role already matched the requested state."})
                 continue
-            gateway.update_role(role, update)
+            # The default app goes in a request of its own, after the rest (see _write_default_app).
+            app_update = update.pop(DEFAULT_APP_FIELD, None)
+            if update:
+                gateway.update_role(role, update)
         except GatewayError as error:
             logger.warning("user=%s role=%s update refused: status=%s %s",
                            user, role, error.status, error)
             results.append({"role": role, "status": "error", "message": str(error)})
             continue
+        refused = None
+        if app_update is not None:
+            refused, refusal = _write_default_app(gateway, role, app_update, bool(update))
+            if refused is None:
+                update[DEFAULT_APP_FIELD] = app_update
+            else:
+                logger.warning("user=%s role=%s default app refused: status=%s %s",
+                               user, role, refusal.status, refusal)
         # An audit trail of who changed which role, in the app's own log.
-        logger.info("user=%s role=%s updated %s", user, role, json.dumps(update, sort_keys=True))
-        results.append({"role": role, "status": "updated", "message": ""})
+        if update:
+            logger.info("user=%s role=%s updated %s", user, role, json.dumps(update, sort_keys=True))
+        if refused is None:
+            results.append({"role": role, "status": "updated", "message": ""})
+        else:
+            others = [field for field in update if field != DEFAULT_APP_FIELD]
+            results.append({"role": role, "status": "error", "message":
+                            ("Saved, except its default app: %s" if others else "Not saved: %s")
+                            % refused})
 
     _delete_roles(gateway, delete_names, user, results)
 

@@ -1850,3 +1850,35 @@ def test_the_default_app_is_a_choice_that_stages_and_saves(open_view, app_role, 
     select.blur()
     _save(page)
     assert _role(sandbox_client, app_role)["defaultApp"] == "launcher"
+
+
+# ------------------------------------------------- a default app the account cannot change (item 228)
+
+def test_a_default_app_the_account_cannot_change_is_disabled_and_says_why(sandbox, web, shot):
+    """An account that holds edit_roles but cannot write user preferences sees the role's saved
+    default app locked, with the reason, while the role's other settings stay editable. A role
+    with no default app keeps its choice (there is no object to refuse)."""
+    target = sandbox.create_role(label="easyadmin_ui_dapp", srchIndexesAllowed="main", defaultApp="search")
+    editor_role = sandbox.create_role(label="easyadmin_ui_dappe", imported_roles="user",
+                                      capabilities="edit_roles")
+    # The app is for administrators; read access is what lets this user open the page at all.
+    acl = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    sandbox.set_app_permissions(APP, read=list((acl.get("perms") or {}).get("read") or []) + [editor_role])
+    name, password = sandbox.create_user(roles=[editor_role], label="easyadmin_ui_dappu")
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the editor failed: %s" % exc)
+    _show_internal(page)
+    _open_tab(page, "Resources")
+    _role_filter(page, target)
+    select = _setting(page, target, "defaultApp")
+    assert select.is_disabled()
+    assert select.input_value() == "search"
+    note = _cell(select).locator(".ea-setting-note")
+    assert note.inner_text().startswith("Only roles that can write user preferences (")
+    assert note.inner_text().endswith(") can change a role's default app.")
+    assert select.get_attribute("aria-describedby") == note.get_attribute("id")
+    assert _setting(page, target, "cumulativeSrchJobsQuota").is_enabled()
+    shot(page, "role_management-default-app-locked")

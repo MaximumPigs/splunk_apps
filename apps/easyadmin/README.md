@@ -326,6 +326,35 @@ default app change does not list the apps. If Splunk does not list the apps when
 the page says so, offers only each role's saved value and calls none of them not found; reload
 to choose another.
 
+A role's default app is kept in Splunk's user preferences (the `user-prefs` app), and only some
+accounts can write it. On the instance this was observed on (Splunk Enterprise 10.6.1) an
+account that holds `edit_roles` but not `admin` is refused with HTTP 403 (`cannot write:
+/nobody/user-prefs/user-prefs/role_<name>`), while `admin`, and an account that holds
+`admin_all_objects` or imports `admin`, can write it. The page asks Splunk for each role's
+answer (`can_write` of its user-prefs object, for your own session) and, where Splunk says you
+cannot, shows the **Default app** list **disabled**, with the saved app still selected and a
+note under it: *Only roles that can write user preferences (admin) can change a role's default
+app.* The role names come from Splunk's own permissions for the object, so the page follows
+what Splunk reports, not a fixed role (Splunk Cloud's `sc_admin` was not observed). The role's
+other settings stay editable. A role with no default app has no such object, so its list stays
+enabled; if a save is then refused, the result says why (below). If Splunk cannot list the
+objects when the page loads, nothing is locked, the page says nothing and the reason shows when
+a save is refused. A clone does not copy a default app you cannot change, and says so when you
+stage it (`Its default app, "<name>", is not copied: only roles that can write user preferences
+(admin) can change a role's default app.`). A default app you staged that a reload then finds
+locked is dropped, with a line saying so.
+
+**A refused default app does not lose the role's other changes.** Splunk was observed to write
+the other attributes of a request and then answer 403 for the default app, so the page used to
+report the whole role as not saved while its other changes were in fact saved. The default app
+is now written in a request of its own, after the rest. When it is refused the role's result
+reads `<role>: Saved, except its default app: only roles that can write user preferences
+(admin) can change a role's default app.`, or `Not saved: ...` when the default app was all
+that was staged; where Splunk's permissions for the object cannot be read it keeps Splunk's
+reason (`Splunk refused it for your account (...)`). The role's other changes are applied, the
+default app stays staged unless the reload finds it locked, and other roles in the save are
+written as before.
+
 **Values that cannot be saved.** Easy Admin saves at most 4,096 characters in one setting
 value, and at most 1,000 values in a list. A whole number must also be digits
 (with a leading minus sign where the field may be negative; spaces around it
@@ -528,7 +557,13 @@ page asks first, looks at what the role touches, and refuses what would lock som
   role you cannot see holds the name), nothing staged for that name is written to the role that
   has it, and an existing role that would import it is not written either. The result lists
   `x: Not created: <Splunk's reason>`; the other roles are still attempted. A refused
-  create leaves no role behind. When Splunk answers a **clone** with HTTP 403 (a user who holds only
+  create leaves no role behind, with one exception that is why a **default app** is never sent
+  in the create: Splunk was observed to answer a create that carried a default app with HTTP 403
+  (for an account that cannot write user preferences) and still make the role. The default app
+  is written afterwards, and a refusal of it is reported as `Created, but its default app was
+  not saved: ...` (the role exists and nothing is sent again). A new role has no object to read
+  the permission from, so its list is always enabled; if finishing the role fails first, its
+  default app is not attempted. When Splunk answers a **clone** with HTTP 403 (a user who holds only
   `edit_roles_grantable` cannot set a hidden attribute such as `srchIndexesDisallowed=_audit`), the
   message names the attributes the clone copied from its source with their values (long ones
   shortened), says the clone is not created without them because it would be more permissive than
@@ -539,7 +574,8 @@ page asks first, looks at what the role touches, and refuses what would lock som
 - **Deletions come last**, one request each, after the creates and edits, and every check of
   "Deleting roles" is made again first. A refusal does not stop the others. A role deleted
   here can be cloned in the same save (the clone reads it first).
-- **One write per role**, however many tabs the changes were on.
+- **One write per role**, however many tabs the changes were on, plus a second request for a
+  changed **default app**, written last (see Default app).
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
   Providers tab) takes at most 1000 values. The page refuses a larger save at
   the click on **Save changes**, before the review opens: it says "Nothing
@@ -1792,6 +1828,13 @@ capabilities:
 - Role management lists the apps (`/services/apps/local`, as User management does) with
   your own session, for the Default app choice and to check a name; Splunk leaves out apps
   your account cannot read.
+- A role's default app is written to Splunk's user preferences (`user-prefs`), which on the instance
+  observed only `admin` (and accounts holding `admin_all_objects`) could write. The page reads each role's object with your own session (it is
+  readable by everyone, observed) and locks the field only where Splunk reports `can_write`
+  false; the lock is a courtesy, never a check: the endpoint sends every write with your session
+  and Splunk's own permissions decide, so a hand-made request is refused the same way and is
+  reported accurately. Only `role_*` objects are read, and only the answer and the role names
+  Splunk lists as writers reach the page.
 - With `edit_roles_grantable`, Splunk limits which roles and values the user
   may grant, exactly as it does in Settings. Refusals are reported per role.
 - Saving on User management needs `edit_user`. Without it the page is

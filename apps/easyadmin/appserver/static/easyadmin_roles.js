@@ -198,6 +198,25 @@ require([
         return found;
     }
 
+    // Why the caller cannot change this setting of a saved role (a default app kept in user
+    // preferences that the caller may not write), or null. The text is from the server.
+    function settingLocked(role, field) {
+        var found = null;
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type === 'settings' && tab.values[role] && tab.values[role][field] &&
+                    tab.values[role][field].locked) {
+                found = tab.values[role][field].locked;
+            }
+        });
+        return found;
+    }
+
+    // The server's sentence ("Only roles that ... can change a role's default app.") as the end of
+    // another one, after a colon.
+    function lowerFirst(text) {
+        return text.charAt(0).toLowerCase() + text.slice(1);
+    }
+
     // What a setting field starts from: the saved value, or for a staged new role its starting
     // value (a clone's copy of the source, nothing for New role). Staging compares with this.
     function settingBase(role, field, kind) {
@@ -299,13 +318,31 @@ require([
                     delete state.settingsRefused[name];
                 }
             }
+            var locked = [];
             for (name in state.settingsPending) {
                 var parts = name.split(SEP);
                 var now = settingValue(parts[0], parts[1]);
                 var wanted = state.settingsPending[name].value;
                 if (now !== null && ($.isArray(now) ? sameList(now, wanted) : now === wanted)) {
                     delete state.settingsPending[name];
+                } else if (settingLocked(parts[0], parts[1])) {
+                    // A save found the default app locked for this account (or it became so): it
+                    // cannot be saved, so it does not stay staged, and the person is told.
+                    locked.push('The staged default app of "' + parts[0] + '" was dropped: ' +
+                        lowerFirst(settingLocked(parts[0], parts[1])));
+                    delete state.settingsPending[name];
                 }
+            }
+            if (locked.length) {
+                if (state.message && state.message.unsavedHead && !pendingCount() &&
+                        !size(state.settingsRefused)) {
+                    // Nothing the save left staged still shows: the first line must not say it does.
+                    state.message.lines[0] = state.message.lines[0]
+                        .replace(/ and still show as unsaved:$/, ':');
+                }
+                state.message = state.message ?
+                    { kind: state.message.kind, lines: state.message.lines.concat(locked) } :
+                    { kind: 'info', lines: locked };
             }
         }).fail(function (xhr) {
             state.message = { kind: 'error', lines: [errorText(xhr)] };
@@ -724,7 +761,9 @@ require([
             if (body.failed) {
                 lines.unshift((said.length ? said.join('; ') + '; ' : '') + body.failed + ' could not be ' +
                     (newRoles.length || deletes.length ? 'saved' : 'updated') + ' and still show as unsaved:');
-                state.message = { kind: 'error', lines: lines };
+                // unsavedHead: load() may drop what was left (a default app found locked), and then
+                // takes back "still show as unsaved".
+                state.message = { kind: 'error', lines: lines, unsavedHead: true };
             } else {
                 state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
             }
@@ -1545,10 +1584,21 @@ require([
                 if (field.kind === 'int' && field.minimum !== undefined) {
                     $input.attr({ 'data-minimum': field.minimum, 'data-maximum': field.maximum });
                 }
+                var lockedText = role.isNew ? null : settingLocked(role.name, field.name);
+                if (lockedText) { $input.prop('disabled', true); }
                 var $row = el('div', 'ea-setting-row').append($input);
                 if (pending || refused) { $row.append(discardButton(role.name, field)); }
                 $td.append($row);
                 if (refused) { markProblem($input); }
+                var describedBy = [];
+                if (lockedText && canEdit) {
+                    // Said in words, since a disabled select is skipped by Tab. Not shown on a page
+                    // that cannot edit, where every field is disabled already.
+                    problemSeq += 1;
+                    $td.append(el('div', 'ea-setting-note', lockedText)
+                        .attr('id', 'ea-setting-note-' + problemSeq));
+                    describedBy.push('ea-setting-note-' + problemSeq);
+                }
                 if (field.kind === 'app' && loaded.value !== '' && !appKnown(loaded.value)) {
                     // Plain muted text, not an alert: the role is not wrong, the list is just what
                     // this account can see. A counter, never a role name, makes the id. Where the
@@ -1558,8 +1608,9 @@ require([
                         'Not an app your account can see: it is not installed, or its permissions ' +
                         'hide it.' + ($input.prop('disabled') ? '' : ' Pick another to change it.'))
                         .attr('id', 'ea-setting-note-' + problemSeq));
-                    $input.attr('aria-describedby', 'ea-setting-note-' + problemSeq);
+                    describedBy.push('ea-setting-note-' + problemSeq);
                 }
+                if (describedBy.length) { $input.attr('aria-describedby', describedBy.join(' ')); }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
                 if (loaded.imported !== null && loaded.imported !== undefined &&
@@ -2173,6 +2224,11 @@ require([
                         fresh.leftBehind = loaded.value;
                         return;
                     }
+                    // A copy would always be refused, and with it the clone's other changes.
+                    if (appFields[field] && loaded.locked && loaded.value !== '') {
+                        fresh.leftBehindLocked = { name: loaded.value, reason: loaded.locked };
+                        return;
+                    }
                     fresh.initial[field] = $.isArray(loaded.value) ? loaded.value.slice() : loaded.value;
                 });
             }
@@ -2197,8 +2253,12 @@ require([
                 '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
         }
         if (fresh.leftBehind !== undefined) {
-            lines[0] += ' Its default app, ' + fresh.leftBehind +
-                ', is not an app your account can see, so it is not copied.';
+            lines[0] += ' Its default app, "' + fresh.leftBehind +
+                '", is not an app your account can see, so it is not copied.';
+        }
+        if (fresh.leftBehindLocked !== undefined) {
+            lines[0] += ' Its default app, "' + fresh.leftBehindLocked.name + '", is not copied: ' +
+                lowerFirst(fresh.leftBehindLocked.reason);
         }
         if (state.roleFilter && !roleFilterMatches(fresh.name)) {
             lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');

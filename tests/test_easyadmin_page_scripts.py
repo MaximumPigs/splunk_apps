@@ -129,6 +129,10 @@ class RolesGateway(GatewayBase):
     def list_apps(self):
         return [{"name": name, "content": {}} for name in ("search", "launcher", "Search_Helper")]
 
+    def list_role_prefs(self):
+        # Where each role's default app is kept; none here, so no default app is locked.
+        return []
+
 
 class UsersGateway(GatewayBase):
     def list_users(self):
@@ -899,7 +903,7 @@ def test_a_clone_leaves_behind_a_default_app_the_account_cannot_see(node, tmp_pa
     assert page["errors"] == [], failures(page)
     assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == []
     page = default_app_page(node, tmp_path, steps=steps)
-    assert "Its default app, gone_app, is not an app your account can see, so it is not copied." \
+    assert 'Its default app, "gone_app", is not an app your account can see, so it is not copied.' \
         in page["root_text"]
     # One that is listed is copied, as before.
     steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
@@ -929,6 +933,115 @@ def test_a_default_app_choice_is_disabled_without_the_right_to_edit(node, tmp_pa
     # The choice cannot be used, so the note does not say to pick another.
     assert [n["text"] for n in probe(page, ".ea-setting-note")] == [
         "Not an app your account can see: it is not installed, or its permissions hide it."]
+
+
+# ------------------------------------------- a default app the account cannot change (item 228)
+
+LOCK_TEXT = "Only roles that can write user preferences (admin) can change a role's default app."
+
+
+class LockedAppGateway(DefaultAppGateway):
+    """power's default app is kept in a user-prefs object the signed-in account cannot write."""
+
+    def list_role_prefs(self):
+        acl = {"app": "user-prefs", "can_write": False, "perms": {"read": ["*"], "write": ["admin"]}}
+        return [{"name": "role_power", "acl": acl}]
+
+
+def locked_page(node, tmp_path, steps=(), probe=(), model=None, **overrides):
+    model = model or _ok(core.handle_request("GET", None, LockedAppGateway()))
+    return run_page(node, tmp_path, "role_management", steps=[RESOURCES] + list(steps), model=model,
+                    probe=list(probe), **overrides)
+
+
+POWER_QUOTA = 'input.ea-setting-input[data-role="power"][data-field="cumulativeSrchJobsQuota"]'
+
+
+def test_a_default_app_the_account_cannot_change_is_disabled_and_says_why(node, tmp_path):
+    page = locked_page(node, tmp_path, probe=[POWER_APP, USER_APP, POWER_QUOTA, ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    power = probe(page, POWER_APP)[0]
+    assert power["disabled"] is True
+    notes = probe(page, ".ea-setting-note")
+    assert [n["text"] for n in notes].count(LOCK_TEXT) == 1
+    note = [n for n in notes if n["text"] == LOCK_TEXT][0]
+    assert power["attrs"]["aria-describedby"] == note["attrs"]["id"]
+    # Another role's choice and the same role's other settings stay usable.
+    assert probe(page, USER_APP)[0]["disabled"] is False
+    assert probe(page, POWER_QUOTA)[0]["disabled"] is False
+
+
+def test_a_locked_default_app_that_is_also_not_found_shows_both_notes(node, tmp_path):
+    class Both(LockedAppGateway):
+        def list_role_prefs(self):
+            acl = {"app": "user-prefs", "can_write": False, "perms": {"write": ["admin"]}}
+            return [{"name": "role_user", "acl": acl}]
+    model = _ok(core.handle_request("GET", None, Both()))
+    page = locked_page(node, tmp_path, model=model, probe=[USER_APP, ".ea-setting-note"])
+    assert page["errors"] == [], failures(page)
+    texts = [n["text"] for n in probe(page, ".ea-setting-note")]
+    assert LOCK_TEXT in texts
+    assert "Not an app your account can see: it is not installed, or its permissions hide it." in texts
+    assert len(probe(page, USER_APP)[0]["attrs"]["aria-describedby"].split()) == 2
+
+
+def test_a_page_that_cannot_edit_does_not_add_the_lock_note(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, LockedAppGateway()))
+    model["can_edit"] = False
+    page = locked_page(node, tmp_path, model=model, probe=[POWER_APP])
+    assert page["errors"] == [], failures(page)
+    assert LOCK_TEXT not in page["root_text"]
+    assert probe(page, POWER_APP)[0]["disabled"] is True
+
+
+def test_a_clone_does_not_copy_a_default_app_the_account_cannot_change(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="power"]'}, {"click": ".ea-new-role-stage"}]
+    page = locked_page(node, tmp_path, steps=steps + SAVE)
+    assert page["errors"] == [], failures(page)
+    assert [c for c in posted(page)[0]["changes"] if c["field"] == "defaultApp"] == []
+    page = locked_page(node, tmp_path, steps=steps)
+    assert 'Its default app, "search", is not copied: only roles that can write user preferences (admin) ' \
+        "can change a role's default app." in page["root_text"]
+    # A role whose default app is free to change is copied, as before.
+    steps = [{"click": '.ea-clone[data-role="user"]'}, {"click": ".ea-new-role-stage"}]
+    page = locked_page(node, tmp_path, steps=steps)
+    assert "only roles that can write user preferences" not in page["root_text"]
+
+
+def test_a_staged_default_app_is_dropped_with_a_line_when_the_reload_finds_it_locked(node, tmp_path):
+    free = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    locked = _ok(core.handle_request("GET", None, LockedAppGateway()))
+    answer = {"results": [{"role": "power", "status": "error", "message":
+                           "Not saved: " + LOCK_TEXT[0].lower() + LOCK_TEXT[1:]}],
+              "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 1}
+    pick = {"fill": POWER_APP, "value": "launcher", "change": True}
+    page = locked_page(node, tmp_path, model=free, steps=[pick] + SAVE, post_answer=answer,
+                       later_models=[locked], probe=[POWER_APP, ".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert 'The staged default app of "power" was dropped: only roles that can write user preferences ' \
+        "(admin) can change a role's default app." in page["root_text"]
+    assert probe(page, ".ea-discard-one") == []
+    assert probe(page, POWER_APP)[0]["disabled"] is True
+    # Nothing is left staged, so the save's first line no longer says it still shows as unsaved.
+    assert "Updated 0 role(s); 1 could not be updated:" in page["root_text"]
+    assert "still show as unsaved" not in page["root_text"]
+
+
+def test_a_dropped_default_app_keeps_still_unsaved_while_another_failed_change_is_staged(node, tmp_path):
+    free = _ok(core.handle_request("GET", None, DefaultAppGateway()))
+    locked = _ok(core.handle_request("GET", None, LockedAppGateway()))
+    answer = {"results": [{"role": "power", "status": "error", "message":
+                           "Not saved: " + LOCK_TEXT[0].lower() + LOCK_TEXT[1:]},
+                          {"role": "user", "status": "error", "message": "Not saved: splunkd is busy"}],
+              "created": 0, "updated": 0, "deleted": 0, "unchanged": 0, "failed": 2}
+    picks = [{"fill": POWER_APP, "value": "launcher", "change": True},
+             {"fill": USER_APP, "value": "launcher", "change": True}]
+    page = locked_page(node, tmp_path, model=free, steps=picks + SAVE, post_answer=answer,
+                       later_models=[locked], probe=[".ea-discard-one"])
+    assert page["errors"] == [], failures(page)
+    assert "2 could not be updated and still show as unsaved:" in page["root_text"]
+    assert 'The staged default app of "power" was dropped' in page["root_text"]
+    assert len(probe(page, ".ea-discard-one")) == 1
 
 
 class AppsNotListedGateway(DefaultAppGateway):

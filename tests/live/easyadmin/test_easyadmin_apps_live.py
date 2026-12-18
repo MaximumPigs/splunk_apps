@@ -752,8 +752,11 @@ def test_no_easyadmin_endpoint_reads_the_theme_preference(splunk, sandbox, objec
     assert context, "no current-context request by %s in splunkd_access within 90s" % user
     marker_rows = ea.wait_for_marker(client, search, user)
     assert marker_rows, "the marker request never reached splunkd_access in 90s"
+    # Role management's own listing of the role_* stanzas (where a role's default app is kept, item 228)
+    # is a read of user-prefs too, but of those objects, not of the user's theme: it is left out.
     prefs = search('search index=_internal sourcetype=splunkd_access user="%s" uri="/servicesNS/*/user-prefs/*"'
-                   ' | table _time uri' % user, earliest="-15m", latest="now")
+                   ' NOT uri="*search=name%%3Drole_%%2A*" | table _time uri' % user,
+                   earliest="-15m", latest="now")
     assert prefs == [], "the theme preference was read: %s" % prefs
 
 
