@@ -431,6 +431,11 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   permissive: a user who holds only `edit_roles_grantable` was refused the clone of a role
   with `srchIndexesDisallowed=_audit` with Splunk's `[HTTP 403] Client is not authorized to
   perform requested action`, and no role was created.
+  The message lists the copied attributes that can be the cause first (there,
+  `srchIndexesDisallowed=_audit`), then, under "which every new role already has", the copied
+  values Splunk gives every new role (`queuedSearchQuota=0`, `srchMinScheduleInterval=0`,
+  `srchAllowAdvancedCron=1`), so you know which attribute to ask about. If every copied value is
+  one of those, they are all listed together as the attributes.
 - **A staged role can be imported** by an existing role, or import another staged role, in
   the same save: it appears as a column on the Inheritance tab, marked `new role`.
 - **Export CSV** never contains a staged role, and its message says how many unsaved

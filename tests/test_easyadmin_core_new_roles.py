@@ -357,6 +357,49 @@ def test_a_403_on_a_clone_names_the_copied_attributes_and_what_to_do():
     assert "copy" not in gateway.roles
 
 
+def test_a_403_on_a_clone_lists_values_every_new_role_has_after_the_others():
+    # Item 229: the three values a fresh role already holds cannot be why Splunk refused.
+    gateway = RefusingGateway({"deny": {
+        "srchIndexesDisallowed": ["_audit"], "queuedSearchQuota": "0",
+        "srchMinScheduleInterval": "0", "srchAllowAdvancedCron": "1"}})
+    summary = core.submit_changes(gateway, [], raw_new_roles=[new("copy", "deny")])
+    message = summary["results"][0]["message"]
+    first, _, rest = message.partition("every new role already has")
+    assert "srchIndexesDisallowed=_audit" in first
+    for name in ("queuedSearchQuota=0", "srchMinScheduleInterval=0", "srchAllowAdvancedCron=1"):
+        assert name not in first and name in rest, message
+    assert rest.index("queuedSearchQuota=0") < rest.index("Splunk said: ")
+    assert message.endswith("Splunk said: " + GENERIC_403)
+    assert [kind for kind, _ in gateway.calls if kind == "create"] == ["create"]
+
+
+def test_a_default_looking_name_with_another_value_is_listed_with_the_others():
+    message = core.clone_refusal_message(
+        "deny", OrderedDictOf(queuedSearchQuota="5", srchMinScheduleInterval="0", srchAllowAdvancedCron="0"),
+        GENERIC_403)
+    head = message.split("every new role already has")[0]
+    assert "queuedSearchQuota=5" in head and "srchAllowAdvancedCron=0" in head
+    assert "srchMinScheduleInterval=0" not in head
+    assert "srchMinScheduleInterval=0" in message
+
+
+def test_when_every_copied_value_is_a_default_they_are_all_listed_as_before():
+    copied = OrderedDictOf(queuedSearchQuota="0", srchMinScheduleInterval="0", srchAllowAdvancedCron="1")
+    message = core.clone_refusal_message("deny", copied, GENERIC_403)
+    assert "every new role already has" not in message
+    assert ("copies these hidden attributes from it: queuedSearchQuota=0; srchMinScheduleInterval=0; "
+            "srchAllowAdvancedCron=1.") in message
+
+
+def test_without_a_default_among_them_the_message_has_no_second_list():
+    message = core.clone_refusal_message("deny", OrderedDictOf(grantable_roles=["user"]), GENERIC_403)
+    assert "every new role already has" not in message and "grantable_roles=user" in message
+
+
+def test_the_defaults_are_only_attributes_a_clone_copies():
+    assert set(core.NEW_ROLE_DEFAULTS) <= set(core.CLONE_COPIES)
+
+
 def test_a_403_on_a_clone_with_nothing_copied_keeps_the_plain_message():
     gateway = RefusingGateway({"plain": {"srchJobsQuota": "9"}})
     summary = core.submit_changes(gateway, [], raw_new_roles=[new("copy", "plain")])

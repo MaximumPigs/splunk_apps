@@ -350,7 +350,10 @@ def test_a_clone_splunk_refuses_for_a_grant_only_user_says_what_it_copied(web, s
     text = error.inner_text()
     assert error.get_attribute("role") == "alert"
     assert '%s: Not created: Splunk refused to create the clone of "%s".' % (clone, source) in text, text
-    assert "srchIndexesDisallowed=_audit" in text, text
+    # Item 229: the attribute that can be the cause comes first; the values every new role has, after.
+    own, _, defaults = text.partition("every new role already has")
+    assert "srchIndexesDisallowed=_audit" in own and "queuedSearchQuota" not in own, text
+    assert "queuedSearchQuota=0" in defaults and "srchAllowAdvancedCron=1" in defaults, text
     assert "Ask someone with edit_roles to make the clone" in text, text
     assert "Splunk said: " in text, text
     # Refused, not lost: the clone is still staged so it can be discarded or retried.

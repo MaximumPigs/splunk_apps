@@ -7,6 +7,7 @@ landed is read back from splunkd's own authorization/roles, never from the app's
 
 import pytest
 
+import easyadmin_core as core
 import easyadmin_live_support as ea
 from splk.rest import SplunkError
 from splk.sandbox import new_name
@@ -155,6 +156,35 @@ def test_a_name_that_exists_leaves_that_role_alone_and_blocks_importers(splunk, 
     assert {name: ea.role_content(splunk, name) for name in (taken, importer)} == before
 
 
+def test_the_defaults_a_refusal_lists_last_are_what_splunk_gives_a_new_role(splunk, sandbox):
+    """Item 229: NEW_ROLE_DEFAULTS is what a role created bare reads back, on this Splunk."""
+    name = new_name("easyadmin_bare_defaults")
+    sandbox.track("role", name)
+    assert ea.submit_json(splunk, {"new_roles": [{"name": name, "clone_of": None}]})["created"] == 1
+    content = ea.role_content(splunk, name)
+    for field, value in core.NEW_ROLE_DEFAULTS.items():
+        assert core.as_text(content.get(field)) == value, (field, content.get(field))
+
+
+def test_a_user_who_may_only_grant_can_clone_a_role_whose_copies_are_all_defaults(splunk, sandbox):
+    """Item 229: the refusal says the default values cannot be the cause; here they are sent alone."""
+    source = sandbox.create_role(label="easyadmin_plainsrc", imported_roles="user")
+    copied = core._clone_fields(ea.role_content(splunk, source))
+    # The clone sends copied values, and every one of them is a new role's default.
+    assert copied and all(core.NEW_ROLE_DEFAULTS.get(k) == core.as_text(v) for k, v in copied.items()), copied
+    grantor = sandbox.create_role(label="easyadmin_grantor", imported_roles="user",
+                                  capabilities="edit_roles_grantable", grantable_roles="user")
+    splunk.request("POST", "/services/authorization/roles/%s" % grantor,
+                   {"grantable_roles": ["user", source]})
+    user, password = sandbox.create_user(roles=[grantor], label="easyadmin_grantor")
+    name = new_name("easyadmin_defclone")
+    summary = create(splunk.as_user(user, password), sandbox, [{"name": name, "clone_of": source}],
+                     [ea.grant(name, "user", field="imported_roles")])
+    # Only the create is the claim: splunkd accepted the copied defaults from this user.
+    assert not summary["results"][0]["message"].startswith("Not created"), summary
+    assert name in [r["name"] for r in ea.model(splunk)["roles"]], summary
+
+
 def test_a_user_who_may_only_grant_cannot_clone_a_role_that_denies_an_index(splunk, sandbox):
     """Splunk's own checks decide: the clone's hidden deny list is not silently dropped."""
     source = sandbox.create_role(label="easyadmin_deny", imported_roles="user", srchIndexesDisallowed="_audit")
@@ -174,6 +204,10 @@ def test_a_user_who_may_only_grant_cannot_clone_a_role_that_denies_an_index(splu
     # Item 194: the refusal names the copied hidden attribute and keeps splunkd's own words.
     assert "srchIndexesDisallowed=_audit" in message, summary
     assert "Ask someone with edit_roles" in message and "Splunk said: " in message, summary
+    # Item 229: the values every new role already has come after the one that can be the cause.
+    own, _, defaults = message.partition("every new role already has")
+    assert "srchIndexesDisallowed=_audit" in own and "queuedSearchQuota" not in own, summary
+    assert "queuedSearchQuota=0" in defaults and "srchAllowAdvancedCron=1" in defaults, summary
     assert name not in [r["name"] for r in ea.model(splunk)["roles"]]
     # What it may do works: a plain role importing user.
     plain = new_name("easyadmin_plain")

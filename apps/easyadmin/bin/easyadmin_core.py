@@ -208,6 +208,15 @@ CLONE_COPIES = (
     "fieldFilterExemption",
 )
 
+# What a role created with no attributes holds for the CLONE_COPIES that have a default. Observed on
+# 10.6.1 (a role created bare, then read back; the live test checks it again): a clone's copy of
+# these values cannot be what splunkd refused, so a refusal lists them last. Not read from splunkd's
+# [default] authorize stanza on each refusal: that is one more request, which a grant-only user may
+# not be allowed to make, just to word an error.
+NEW_ROLE_DEFAULTS = {
+    "queuedSearchQuota": "0", "srchMinScheduleInterval": "0", "srchAllowAdvancedCron": "1",
+}
+
 INT_RE = re.compile(r"^-?[0-9]+$")
 
 # The largest whole number the app saves, either way. Observed on the dev
@@ -1180,18 +1189,26 @@ def clone_refusal_message(source_name, copied, error_text):
     not be sent again without them, since it would be more permissive than its source, so the
     message names them, says what to do instead and keeps splunkd's own words at the end.
     """
-    parts = []
+    # Split by what the value is: one that differs from a new role's default may be why Splunk
+    # refused; one that equals it cannot be. When all are defaults, list them all as the
+    # attributes, so the sentence never names an empty set.
+    own, defaults = [], []
     for name, value in copied.items():
         text = ",".join(value) if isinstance(value, (list, tuple)) else str(value)
+        is_default = NEW_ROLE_DEFAULTS.get(name) == as_text(value)
         if len(text) > _REFUSAL_VALUE_CHARS:
             text = text[:_REFUSAL_VALUE_CHARS] + "..."
-        parts.append("%s=%s" % (name, text))
+        (defaults if is_default else own).append("%s=%s" % (name, text))
+    if not own:
+        own, defaults = defaults, []
+    also = (" It also copies these, which every new role already has: %s." % "; ".join(defaults)
+            if defaults else "")
     # Quoted (UX W4): a role named "user" or "power" must read as a name inside the sentence.
     return ("Splunk refused to create the clone of \"%s\". The clone copies these hidden attributes "
-            "from it: %s. Splunk refused the combination for your account, and the role is not created "
+            "from it: %s.%s Splunk refused the combination for your account, and the role is not created "
             "without them because it would be more permissive than \"%s\". Ask someone with edit_roles "
             "to make the clone, or create a new role and grant what you can. Splunk said: %s"
-            % (source_name, "; ".join(parts), source_name, error_text))
+            % (source_name, "; ".join(own), also, source_name, error_text))
 
 
 def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
