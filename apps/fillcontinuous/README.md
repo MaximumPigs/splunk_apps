@@ -112,7 +112,9 @@ The `by` keyword is optional — `fillcontinuous span=1h host, sourcetype` is
 equivalent — and field lists may be separated by commas or spaces. In `by=`, a
 field name may use letters, digits, `_`, `.` and `-`; list any other name (one
 with a space, say) after the options instead, quoted:
-`fillcontinuous span=1h by "Cost Center"`.
+`fillcontinuous span=1h by "Cost Center"`. A quoted name is one field even when
+it holds a comma, and it may sit in a list with others:
+`fillcontinuous span=1h by "Region, Zone", host`.
 
 When an option is refused, the error names it and says what it accepts, with an
 example: the range of a whole number, the form of an epoch time, the characters
@@ -278,8 +280,27 @@ want the field genuinely empty.
   so nothing is silently lost if the input is not what the command expected.
 - **Duplicate rows are preserved.** The command never deduplicates real data; it
   only adds rows where a `(series, bucket)` pair is absent.
-- **A group-by field that was absent on the real rows stays absent** on the
-  synthesised ones, rather than being invented as an empty string.
+- **A quoted group-by name that holds a comma is one field.** From 1.1.18
+  `by "Region, Zone"` groups by the single field `Region, Zone`; 1.1.17 split it
+  at the comma and refused both halves, and earlier versions merged every series
+  and filled the real field with 0. A comma outside the quotes still separates
+  names, so `by "Cost Center", host` is two fields. Only double quotes group a
+  name: single quotes are part of it.
+- **A group-by field that no row has is refused.** From 1.1.17 `by hots` (or
+  `by Host`) over results whose field is `host` stops the search with an error
+  that names the field and, when one is close, the real one
+  (`hots (did you mean host?)`). Every such field is named in the one message;
+  when one has no close match, the error lists the fields the rows do have. A
+  name that holds a comma or a space is shown in double quotes, as it has to be
+  typed (`"Region, Zon" (did you mean "Region, Zone"?)`).
+  Earlier versions ran, merged every series into one and filled the real `host`
+  column with the fill value; a search that relied on that now needs its field
+  name corrected. `stats ... by f` drops rows where `f` is null, so a real
+  group-by field is always on some row. Only rows with a numeric `_time` count,
+  as they are the rows that are filled, and input with none is passed through
+  as before.
+- **A group-by field that is absent on some real rows stays absent** on the
+  synthesised ones for that series, rather than being invented as an empty string.
 - **Aggregate fields are collected across all rows**, so a field that only
   appears on some rows still gets a fill value everywhere and the result set has
   consistent columns.
@@ -334,7 +355,7 @@ a square tile does not fit the 160x40 banner.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.16: 81 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.18: 81 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files

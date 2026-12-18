@@ -872,3 +872,236 @@ def test_an_end_before_the_searchs_earliest_is_refused(splunk):
     assert "later than" in texts and not body.get("results"), body
     assert "end=%d is not later than start=earliest" % T0 in texts, body
     assert "(%d)" % (T0 + 7200) in texts and "swap" not in texts, body
+
+
+# ---------------------------------------------------------------------------
+# A group-by field that is on no row
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("typed,suggestion", [("hots", "host"), ("Host", "host")])
+def test_a_group_by_field_on_no_row_is_refused_and_the_real_one_suggested(
+        splunk, typed, suggestion):
+    """Without it every series merged and the real host column was filled with 0."""
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by %s" % typed)
+    assert "cannot group by %s (did you mean %s?)" % (typed, suggestion) in text, text
+    assert "no row with a _time has that field" in text, text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_every_group_by_field_on_no_row_is_named_in_one_message(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by hots, zzzzzz")
+    assert "cannot group by hots (did you mean host?), zzzzzz:" in text, text
+    assert "no row with a _time has these fields" in text, text
+
+
+def test_a_group_by_field_with_no_close_name_lists_the_fields_the_rows_have(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by zzzzzz")
+    assert "cannot group by zzzzzz:" in text, text
+    assert text.rstrip().endswith("The rows have: host, count."), text
+
+
+def test_the_group_by_refusal_is_whole_in_what_splunkd_shows(splunk):
+    # splunkd cuts a command's error at 256 characters; the advice comes last.
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by %s" % ("h" * 200))
+    assert "cannot group by" in text and "..." in text, text
+    assert text.rstrip().endswith("The rows have: host, count."), text
+
+
+def test_a_group_by_field_on_only_some_rows_still_fills(search):
+    rows = search(
+        SPARSE + " | eval region=if(host==\"web01\", \"eu\", null()) "
+        "| fillcontinuous span=1h by host, region | eval epoch=_time | table epoch host region")
+    # Two series (web01 in eu, web02 with no region) over three buckets.
+    assert len(rows) == 6, rows
+    assert all(r.get("region") == "eu" for r in rows if r["host"] == "web01"), rows
+    assert not any(r.get("region") for r in rows if r["host"] == "web02"), rows
+
+
+# ---------------------------------------------------------------------------
+# A quoted group-by field name that contains a comma stays one field (#300)
+# ---------------------------------------------------------------------------
+
+def _two_rows_on(field):
+    """x at T0 and y at T0+2h, on a field whose name holds a comma."""
+    return (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), \"%s\"=if(n==1, \"x\", \"y\"), count=1 "
+        "| fields - n" % (T0, field))
+
+
+def _series_grid(rows, field):
+    grid = {}
+    for row in rows:
+        key = (int(float(row["epoch"])), row[field])
+        assert key not in grid, "duplicate row for %s" % (key,)
+        grid[key] = row["count"]
+    return grid
+
+
+@pytest.mark.parametrize("field", ["Region, Zone", "Region,Zone"])
+def test_a_quoted_group_by_name_with_a_comma_is_one_field(search, field):
+    """Without it the name was split in two and the search was refused (1.1.17)."""
+    rows = search(
+        _two_rows_on(field) + " | fillcontinuous span=1h by \"%s\" "
+        "| eval epoch=_time | table epoch \"%s\" count" % (field, field))
+    expected = {(T0 + h * 3600, v): "0" for h in range(3) for v in ("x", "y")}
+    expected[(T0, "x")] = "1"
+    expected[(T0 + 7200, "y")] = "1"
+    assert len(rows) == 6, rows
+    assert _series_grid(rows, field) == expected, rows
+
+
+def test_a_quoted_name_with_a_comma_may_be_listed_with_other_fields(search):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), \"Region, Zone\"=\"x\", "
+        "host=if(n==1, \"a\", \"b\"), count=1 | fields - n" % T0)
+    for by in ('"Region, Zone", host', 'host, "Region, Zone"', 'host "Region, Zone"'):
+        rows = search(
+            spl + " | fillcontinuous span=1h by %s | eval epoch=_time "
+            "| table epoch \"Region, Zone\" host count" % by)
+        assert len(rows) == 6, (by, rows)
+        assert {(int(float(r["epoch"])), r["host"]) for r in rows} == {
+            (T0 + h * 3600, v) for h in range(3) for v in ("a", "b")}, (by, rows)
+        assert all(r["Region, Zone"] == "x" for r in rows), (by, rows)
+
+
+def test_a_misspelt_quoted_name_is_refused_with_the_name_quoted_as_it_is_typed(splunk):
+    text = _error_text(
+        splunk, _two_rows_on("Region, Zone") + ' | fillcontinuous span=1h by "Region, Zon"')
+    assert 'cannot group by "Region, Zon" (did you mean "Region, Zone"?)' in text, text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_the_unquoted_comma_list_still_splits(search):
+    rows = search(
+        SPARSE + " | eval region=\"eu\" | fillcontinuous span=1h by host,region "
+        "| eval epoch=_time | table epoch host region")
+    assert len(rows) == 6, rows
+    assert {r["region"] for r in rows} == {"eu"}, rows
+
+
+# ---------------------------------------------------------------------------
+# README promises that had no live test (#301): fillvalue, a bare quoted name
+# with a space, the inferred span, rows without a numeric _time, and _time in
+# the by list.
+# ---------------------------------------------------------------------------
+
+REAL_KEYS = {(T0, "web01"), (T0, "web02"), (T0 + 7200, "web01")}
+
+
+def test_a_fillvalue_is_written_as_the_literal_text_on_synthesised_rows_only(search):
+    rows = search(SPARSE + ' | fillcontinuous span=1h fillvalue="N/A" by host '
+                           "| eval epoch=_time | table epoch host count")
+    grid = _grid(rows)
+    assert len(grid) == 6, rows
+    real = {(T0, "web01"): "10", (T0, "web02"): "20", (T0 + 7200, "web01"): "30"}
+    for key, row in grid.items():
+        assert row["count"] == real.get(key, "N/A"), (key, row)
+
+
+def test_the_word_null_as_a_fillvalue_is_text_not_a_null(search):
+    rows = search(SPARSE + ' | fillcontinuous span=1h fillvalue="null" by host '
+                           "| eval epoch=_time, was_null=if(isnull(count), 1, 0) "
+                           "| table epoch host count was_null")
+    filled = [r for key, r in _grid(rows).items() if key not in REAL_KEYS]
+    assert len(filled) == 3, rows
+    assert {r["count"] for r in filled} == {"null"}, filled
+    assert {r["was_null"] for r in filled} == {"0"}, filled
+
+
+def test_an_empty_fillvalue_leaves_the_field_genuinely_null(search):
+    rows = search(SPARSE + ' | fillcontinuous span=1h fillvalue="" by host '
+                           "| eval epoch=_time, was_null=if(isnull(count), 1, 0) "
+                           "| table epoch host count was_null")
+    grid = _grid(rows)
+    assert len(grid) == 6, rows
+    for key, row in grid.items():
+        assert row["was_null"] == ("0" if key in REAL_KEYS else "1"), (key, row)
+
+
+def _cost_centers(by):
+    """a at T0 and T0+2h, b at T0+1h: a on a field whose name holds a space."""
+    return (
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + 3600*case(n==1, 0, n==2, 2, true(), 1), "
+        "\"Cost Center\"=if(n==3, \"b\", \"a\"), host=\"h\", count=n | fields - n "
+        "| fillcontinuous span=1h by %s | eval epoch=_time "
+        "| table epoch \"Cost Center\" count" % (T0, by))
+
+
+@pytest.mark.parametrize("by", ['"Cost Center"', 'host, "Cost Center"'])
+def test_a_quoted_group_by_name_with_a_space_is_filled_per_series(search, by):
+    rows = search(_cost_centers(by))
+    # Series a has rows at hours 0 and 2, b at hour 1: each gets the other hours.
+    assert _series_grid(rows, "Cost Center") == {
+        (T0, "a"): "1", (T0 + 3600, "a"): "0", (T0 + 7200, "a"): "2",
+        (T0, "b"): "0", (T0 + 3600, "b"): "3", (T0 + 7200, "b"): "0",
+    }, rows
+
+
+def test_the_span_is_inferred_from_the_most_common_gap_when_left_out(search):
+    """Rows at hours 0, 2, 4, 8 and 9: gaps of 2, 2, 4 and 1 hours.
+
+    The most common gap (2h) is the span, so only hour 6 is filled. The one
+    1h gap means a smallest-gap or common-divisor rule would fill hours 1, 3,
+    5, 6 and 7 instead, so this tells the README's rule from those.
+    """
+    rows = search(
+        "| makeresults count=5 | streamstats count as n "
+        "| eval _time=%d + 3600*case(n==1, 0, n==2, 2, n==3, 4, n==4, 8, true(), 9), "
+        "host=\"a\", count=n | fields - n "
+        "| fillcontinuous marker=was_filled by host "
+        "| eval epoch=_time | table epoch host count was_filled" % T0)
+    assert [int(float(r["epoch"])) for r in rows] == [
+        T0 + h * 3600 for h in (0, 2, 4, 6, 8, 9)], rows
+    assert [r["was_filled"] for r in rows] == ["0", "0", "0", "1", "0", "0"], rows
+    assert rows[3]["count"] == "0", rows
+
+
+def _with_unusable_times(bad_time):
+    """Two rows with no usable _time, written first, then the SPARSE rows."""
+    return (
+        "| makeresults count=5 | streamstats count as n "
+        "| eval _time=case(n<=2, %s, n==5, %d, true(), %d), "
+        "host=if(n==4, \"web02\", \"web01\"), count=n*10, tag=if(n<=2, \"p\".n, null()) "
+        "| fillcontinuous span=1h by host "
+        "| eval epoch=_time | table epoch host count tag" % (bad_time, T0 + 7200, T0))
+
+
+@pytest.mark.parametrize("bad_time", ["null()", '"garbage"'])
+def test_rows_without_a_numeric_time_come_after_the_sorted_rows_unchanged(splunk, bad_time):
+    body = _run(splunk, _with_unusable_times(bad_time))
+    rows = body.get("results", [])
+    # Real rows: web01 at T0 (n=3), web02 at T0 (n=4), web01 at T0+2h (n=5), 3 filled.
+    assert len(rows) == 8, rows
+    sorted_part, passed = rows[:6], rows[6:]
+    assert all(r.get("epoch", "").isdigit() for r in sorted_part), rows
+    times = [int(r["epoch"]) for r in sorted_part]
+    assert times == sorted(times), rows
+    assert [(r["host"], r["count"], r["tag"]) for r in passed] == [
+        ("web01", "10", "p1"), ("web01", "20", "p2")], rows
+    # Still without a numeric _time: not given a bucket on the way through.
+    assert not any(r.get("epoch", "").isdigit() for r in passed), rows
+    # And the person is told, with what to do about it.
+    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
+    assert "passed through 2 row(s) with no numeric _time" in texts, body
+    assert "run bin or stats before this command" in texts, body
+
+
+def _texts(body):
+    return " ".join(m.get("text", "") for m in body.get("messages", []))
+
+
+def test_time_in_the_by_list_is_ignored_and_the_person_is_told(splunk):
+    spl = SPARSE + " | fillcontinuous span=1h by %s | eval epoch=_time | table epoch host count"
+    plain = _run(splunk, spl % "host")
+    by_host = plain.get("results", [])
+    assert len(by_host) == 6, by_host
+    assert "ignored _time" not in _texts(plain), plain
+    for by in ("_time, host", "host, _time", "_time host"):
+        body = _run(splunk, spl % by)
+        assert body.get("results", []) == by_host, (by, body)
+        assert "ignored _time in the group-by list" in _texts(body), (by, body)

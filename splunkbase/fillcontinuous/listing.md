@@ -257,8 +257,12 @@ where the search has no such window.
   dropped, and the command tells you how many. Nothing is silently lost.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
-- A group-by field absent from the real rows stays absent on added rows, rather
-  than being invented as an empty string.
+- From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,
+  or the wrong case) is refused with an error that suggests the closest real
+  field, or lists the fields the rows have, instead of merging every series into
+  one.
+- A group-by field absent from some real rows stays absent on added rows for that
+  series, rather than being invented as an empty string.
 - A group-by field holding several values is one series made of all its values
   in their order, so `a` then `b` and `b` then `a` are two series. Use
   `eval host=mvsort(host)` first to treat them as one.

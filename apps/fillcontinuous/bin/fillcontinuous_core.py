@@ -48,6 +48,7 @@ __all__ = [
     "DEFAULT_MAX_ROWS",
     "FillContinuousError",
     "FillResult",
+    "bare_field_tokens",
     "build_grid",
     "check_marker",
     "check_range_bound",
@@ -62,8 +63,12 @@ __all__ = [
     "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "check_group_fields_present",
     "refused_options_message",
     "shown",
+    "shown_field",
+    "split_field_token",
+    "unquoted",
 ]
 
 # A grid this large is nearly always a mistaken span rather than an intended
@@ -181,6 +186,115 @@ def shown(text):
     if len(text) > _SHOWN_CHARS:
         text = text[:_SHOWN_CHARS] + "..."
     return text
+
+
+def shown_field(name):
+    """A field name as it must be typed to be taken whole: quoted when it needs it.
+
+    ``Region, Zone`` printed bare reads as two names, and quoted is the only way
+    the person can give it back, so a refusal that names it shows it quoted.
+    """
+    text = shown(name)
+    if any(c == "," or c.isspace() for c in str(name)):
+        return '"%s"' % text.replace('"', '\\"')
+    return text
+
+
+def _scan(raw):
+    """``raw`` as (character, was_quoted) pairs with the quotes themselves removed.
+
+    A comma or space inside double quotes belongs to the name; ``\\"`` and
+    ``\\\\`` inside them are an escaped quote and backslash. An unterminated
+    quote runs to the end, and a trailing backslash is kept: the scan never
+    raises, whatever the text.
+    """
+    out = []
+    quoted = False
+    i = 0
+    text = str(raw)
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            quoted = not quoted
+        elif quoted and c == "\\" and i + 1 < len(text) and text[i + 1] in '"\\':
+            out.append((text[i + 1], True))
+            i += 1
+        else:
+            out.append((c, quoted))
+        i += 1
+    return out
+
+
+def unquoted(raw):
+    """What splunkd puts in ``args`` for the argument typed as ``raw``."""
+    return "".join(c for c, _ in _scan(raw))
+
+
+def split_field_token(raw):
+    """The field names in one argument as typed, splitting only at commas outside quotes.
+
+    ``host,sourcetype`` is two names, ``"Region, Zone"`` one, and
+    ``"Cost Center",host`` two (the comma after the closing quote separates, so
+    the README's "commas or spaces" lists keep working). Unquoted names are
+    stripped of whitespace as before; a quoted one is kept as typed. Empty names
+    are dropped.
+    """
+    names = []
+    current = []
+
+    def flush():
+        # Trimmed by index: pop(0) per leading space was quadratic on a long
+        # run of non-breaking spaces, which splunkd does not split at.
+        start, end = 0, len(current)
+        while start < end and current[start][0].isspace() and not current[start][1]:
+            start += 1
+        while end > start and current[end - 1][0].isspace() and not current[end - 1][1]:
+            end -= 1
+        if start < end:
+            names.append("".join(c for c, _ in current[start:end]))
+        del current[:]
+
+    for char, quoted in _scan(raw):
+        if char == "," and not quoted:
+            flush()
+        else:
+            current.append((char, quoted))
+    flush()
+    return names
+
+
+def bare_field_tokens(args, raw_args, fieldnames):
+    """The text of each bare word in ``fieldnames`` as typed, or None to fall back.
+
+    splunkd hands the command its arguments twice: ``args`` with the double
+    quotes removed (what the SDK parses, so the quoting is lost) and
+    ``raw_args`` as typed. Only the second says which commas were inside a quoted
+    name. It is trusted for nothing else, and only when it lines up with
+    ``args`` word for word (allowing one extra leading element, in case the
+    command name is ever included) and the words that are not options are the
+    SDK's ``fieldnames``; any doubt returns None and the caller splits at every
+    comma, as before.
+    """
+    try:
+        if not isinstance(args, (list, tuple)) or not isinstance(raw_args, (list, tuple)):
+            return None
+        if fieldnames is None:
+            return None
+        args, raw_args, fieldnames = list(args), list(raw_args), list(fieldnames)
+        if len(raw_args) == len(args) + 1:
+            raw_args = raw_args[1:]
+        if len(raw_args) != len(args):
+            return None
+        if not all(isinstance(x, str) for x in args + raw_args + fieldnames):
+            return None
+        if any(unquoted(raw) != arg for raw, arg in zip(raw_args, args)):
+            return None
+        bare = [raw for raw, arg in zip(raw_args, args) if "=" not in arg]
+        if [unquoted(raw) for raw in bare] != fieldnames:
+            return None
+        return bare
+    except Exception:
+        return None
 
 
 # The most of an error splunkd shows (see FillContinuousError): a refusal of
@@ -1084,6 +1198,64 @@ def build_grid(times, span, range_start=None, range_end=None,
     return grid
 
 
+def check_group_fields_present(group_fields, seen, candidates):
+    """Refuse the group-by fields that are on no timed row, naming the closest real ones.
+
+    ``seen`` is the group-by fields at least one row with a numeric ``_time``
+    carries; ``candidates`` the other fields those rows have, the ones that would
+    otherwise get the fill value. A field on no such row cannot tell series
+    apart: every row reads it as absent, so the series it should split merge,
+    and the real field (the one the person meant) is filled as if it were a
+    count. ``stats ... by f`` drops rows where f is null, so a real group-by
+    field is always on some row and an absent one is almost always a
+    misspelling or the wrong case.
+
+    Every missing field is named in the one message, each with its closest
+    candidate. When one has none, the fields the rows do have are listed, as
+    many as fit: that list is what the person needs to correct it. The text is
+    kept to what splunkd shows (``_MESSAGE_CHARS``), the advice last.
+    """
+    missing = []
+    for field in group_fields:
+        if field not in seen and field not in missing:
+            missing.append(field)
+    if not missing:
+        return
+
+    lowered = {}
+    for name in candidates:
+        lowered.setdefault(str(name).lower(), name)
+    parts = []
+    unmatched = False
+    for field in missing:
+        # Case-folded, like the option names: Host for host is a slip of the
+        # shift key. Other group-by fields are never offered: they are used.
+        close = difflib.get_close_matches(str(field).lower(), list(lowered), n=1)
+        part = shown_field(field)
+        if close:
+            part += " (did you mean %s?)" % shown_field(lowered[close[0]])
+        else:
+            unmatched = True
+        parts.append(part)
+
+    head = "fillcontinuous cannot group by "
+    middle = ": no row with a _time has %s, so %s cannot tell series apart." % (
+        ("that field", "it") if len(missing) == 1 else ("these fields", "they"))
+    check = " Check the spelling and case." if unmatched else ""
+    named = _fitted(parts, _MESSAGE_CHARS - len(head) - len(middle) - len(check))
+    text = head + named + middle
+    if unmatched and candidates:
+        room = _MESSAGE_CHARS - len(text) - len(" The rows have: .")
+        listed = "%s The rows have: %s." % (
+            text, _fitted([shown_field(name) for name in candidates], room))
+        # _fitted always names the first field; when even that does not fit
+        # beside long names, the general advice is what is left room for.
+        if len(listed) <= _MESSAGE_CHARS:
+            check = listed[len(text):]
+    text += check
+    raise FillContinuousError(text)
+
+
 def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
          range_end=None, marker_field=None, max_buckets=DEFAULT_MAX_BUCKETS,
          max_rows=DEFAULT_MAX_ROWS, utc_offset=None):
@@ -1128,6 +1300,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     span_field_present = False
 
     group_lookup = set(group_fields)
+    group_seen = set()
 
     marker_in_use = False
 
@@ -1154,7 +1327,9 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         for field in record:
             if field == "_span":
                 span_field_present = True
-            elif field == "_time" or field in group_lookup:
+            elif field in group_lookup:
+                group_seen.add(field)
+            elif field == "_time":
                 continue
             elif field.startswith("_"):
                 # Other internal fields carry no meaningful zero, so they are
@@ -1174,6 +1349,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     if not originals:
         return FillResult(list(passthrough), span, 0, 0, 0, len(passthrough))
+
+    check_group_fields_present(group_fields, group_seen, value_fields)
 
     if span is None:
         span = infer_span(observed_times)
