@@ -24,6 +24,8 @@ Must remain valid on Python 3.9 as well as 3.13 - see python.required in
 default/commands.conf. No match statements, no "X | Y" annotations.
 """
 
+import csv
+import io
 import os
 import sys
 
@@ -43,17 +45,21 @@ from splunklib.searchcommands import (  # noqa: E402  (must follow the sys.path 
 from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
+    SEARCH_BOUND_KEYWORDS,
     FillContinuousError,
+    all_time_note,
     check_marker,
     check_range_order,
     field_names,
     fill,
+    is_search_bound,
     parse_field_list,
     parse_field_name,
     parse_limit,
     parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    search_bound,
 )
 
 
@@ -65,7 +71,7 @@ class FillContinuousCommand(EventingCommand):
 
     .. code-block::
         fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
-                       [start=<epoch>] [end=<epoch>]
+                       [start=<epoch>|earliest] [end=<epoch>|latest]
                        [maxbuckets=<int>] [maxrows=<int>]
                        [by] <field>, ...
 
@@ -110,20 +116,25 @@ class FillContinuousCommand(EventingCommand):
     )
 
     start = Option(
-        doc="""**Syntax:** **start=***<epoch>*
-        **Description:** Finite epoch seconds. Extends the grid backwards, for
-        leading buckets that contain no events at all. The bucket that holds
-        start is included, even when start is not on a bucket boundary.
-        Relative times such as -24h@h are not accepted.""",
+        doc="""**Syntax:** **start=***<epoch>|earliest*
+        **Description:** Finite epoch seconds, or the word earliest for the
+        search's own earliest time (the time picker, or an earliest= in the
+        search). Extends the grid backwards, for leading buckets that contain no
+        events at all. The bucket that holds start is included, even when start
+        is not on a bucket boundary. An All time search has no earliest, so
+        start=earliest then begins at the first bucket with data. Other
+        relative times such as -24h@h are not accepted.""",
         require=False,
     )
 
     end = Option(
-        doc="""**Syntax:** **end=***<epoch>*
-        **Description:** Finite epoch seconds. Extends the grid forwards.
-        Exclusive, like the search's latest time: a bucket that starts at end
-        is not added. Must be later than start. Relative times such as -24h@h
-        are not accepted.""",
+        doc="""**Syntax:** **end=***<epoch>|latest*
+        **Description:** Finite epoch seconds, or the word latest for the
+        search's own latest time. Extends the grid forwards. Exclusive, like
+        the search's latest time: a bucket that starts at end is not added. Must
+        be later than start. A search with no latest time has none to give, so
+        end=latest then ends at the last bucket with data. Other relative times
+        such as -24h@h are not accepted.""",
         require=False,
     )
 
@@ -173,6 +184,10 @@ class FillContinuousCommand(EventingCommand):
         self._marker = None
         self._start = None
         self._end = None
+        # The bounds that asked for the search's own time and found none (All
+        # time): the data's range stands in, and the person is told.
+        self._all_time = []
+        self._search_bounds = []
         self._max_buckets = DEFAULT_MAX_BUCKETS
         self._max_rows = DEFAULT_MAX_ROWS
 
@@ -211,8 +226,18 @@ class FillContinuousCommand(EventingCommand):
             )
             if self.span is not None:
                 self._span_seconds = parse_span(self.span)
-            self._start = parse_range_bound("start", self.start)
-            self._end = parse_range_bound("end", self.end)
+            # start=earliest / end=latest are resolved on the last chunk, not
+            # here: during getinfo the search's info.csv does not yet hold its
+            # window (_search_et / _search_lt), and splunklib keeps what it read.
+            self._all_time = []
+            self._search_bounds = [
+                name for name, text in (("start", self.start), ("end", self.end))
+                if is_search_bound(name, text)
+            ]
+            self._start = (None if "start" in self._search_bounds
+                           else parse_range_bound("start", self.start))
+            self._end = (None if "end" in self._search_bounds
+                         else parse_range_bound("end", self.end))
             check_range_order(self._start, self._end)
             self._max_buckets = parse_limit(
                 "maxbuckets", self.maxbuckets, DEFAULT_MAX_BUCKETS
@@ -220,6 +245,60 @@ class FillContinuousCommand(EventingCommand):
             self._max_rows = parse_limit("maxrows", self.maxrows, DEFAULT_MAX_ROWS)
         except FillContinuousError as error:
             self._fail(str(error))
+
+    def _resolve_window(self):
+        """The window to fill, as ``(start, end)`` epoch seconds or None.
+
+        A bound given as epoch seconds was parsed in prepare(). ``earliest`` and
+        ``latest`` are read from the search's info.csv now, on the last chunk:
+        splunkd writes the search's window (``_search_et``, ``_search_lt``) after
+        getinfo, so a read in prepare() sees an All time search whatever the
+        picker says. The file is read again here, not through splunklib's
+        ``search_results_info``, which keeps its getinfo-time copy. A bound the
+        file leaves out is All time, and falls back on the data's own range.
+        """
+        start, end = self._start, self._end
+        self._all_time = []
+        if not self._search_bounds:
+            return start, end
+        raw = self._read_search_window(self._search_bounds[0])
+        for name in self._search_bounds:
+            bound = search_bound(name, raw[name])
+            if bound is None:
+                self._all_time.append(name)
+            if name == "start":
+                start = bound
+            else:
+                end = bound
+        check_range_order(start, end, self._search_bounds)
+        return start, end
+
+    def _read_search_window(self, name):
+        """``{"start": text, "end": text}`` from info.csv; None when a field is left out.
+
+        Only the two window columns are kept: the row also holds the search's
+        auth token, which must never reach a message, a log line or a record.
+        """
+        try:
+            path = os.path.join(self._metadata.searchinfo.dispatch_dir, "info.csv")
+            with io.open(path, "r", newline="", encoding="utf-8") as handle:
+                reader = csv.reader(handle)
+                header = next(reader)
+                row = next(reader)
+            columns = dict(zip(header, row))
+            return {"start": columns.get("_search_et"), "end": columns.get("_search_lt")}
+        except Exception:
+            # No path, error text or file content: it could hold anything.
+            self.logger.error(
+                "fillcontinuous could not read the search's info file for %s=%s",
+                name, SEARCH_BOUND_KEYWORDS[name],
+            )
+            raise FillContinuousError(
+                "fillcontinuous %s=%s needs the search's time range, but the "
+                "search's info file could not be read. Give epoch seconds "
+                "instead, for example %s=1767225600."
+                % (name, SEARCH_BOUND_KEYWORDS[name], name)
+            )
 
     def transform(self, records):
         self._buffered.extend(records)
@@ -232,13 +311,14 @@ class FillContinuousCommand(EventingCommand):
             return
 
         try:
+            range_start, range_end = self._resolve_window()
             result = fill(
                 self._buffered,
                 self._group_fields,
                 span=self._span_seconds,
                 fillvalue=self.fillvalue,
-                range_start=self._start,
-                range_end=self._end,
+                range_start=range_start,
+                range_end=range_end,
                 marker_field=self._marker,
                 max_buckets=self._max_buckets,
                 max_rows=self._max_rows,
@@ -251,6 +331,11 @@ class FillContinuousCommand(EventingCommand):
             self._buffered = []
 
         # Placeholders are {}, not %s: splunklib renders these with str.format.
+        # Said even when nothing was filled: the person asked for the search's
+        # window and should know it was not available.
+        for name in self._all_time:
+            self.write_info("{}", all_time_note(name))
+
         if result.skipped_count:
             self.write_warning(
                 "fillcontinuous passed through {} row(s) with no numeric _time; "

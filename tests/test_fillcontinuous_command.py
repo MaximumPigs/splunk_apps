@@ -507,14 +507,23 @@ def _tz_fixture(name):
         return json.load(handle)[name]
 
 
-def _with_info_csv(command, tmp_path, tz, token="SECRET-SESSION-TOKEN"):
-    """Point the command at a dispatch directory whose info.csv carries ``tz``."""
+def _with_info_csv(command, tmp_path, tz, token="SECRET-SESSION-TOKEN",
+                   search_et="0", search_lt=None):
+    """Point the command at a dispatch directory whose info.csv carries ``tz``.
+
+    ``search_et`` and ``search_lt`` are the search's window as the file holds
+    it; None leaves the column out, which is what an All time search writes.
+    """
     import types
     if tz is not None:
+        columns = [("_sid", "1"), ("_auth_token", token), ("_tz", tz)]
+        columns += [(name, value) for name, value in
+                    (("_search_et", search_et), ("_search_lt", search_lt))
+                    if value is not None]
         with open(str(tmp_path / "info.csv"), "w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["_sid", "_auth_token", "_tz", "_search_et"])
-            writer.writerow(["1", token, tz, "0"])
+            writer.writerow([name for name, _ in columns])
+            writer.writerow([value for _, value in columns])
     command._protocol_version = 2
     command._metadata = types.SimpleNamespace(
         searchinfo=types.SimpleNamespace(dispatch_dir=str(tmp_path)))
@@ -582,3 +591,235 @@ def test_a_sub_day_span_does_not_read_the_timezone(command, tmp_path):
     command._search_results_info = None
     command._span_seconds = 3600.0
     assert command._search_timezone() is None
+
+
+# ---------------------------------------------------------------------------
+# start=earliest and end=latest (item 270)
+# ---------------------------------------------------------------------------
+
+T0 = 1767225600
+
+
+def _windowed(command, tmp_path, start, end, search_et, search_lt, span="1h"):
+    command.fieldnames = ["host"]
+    command.span = span
+    command.start = start
+    command.end = end
+    _with_info_csv(command, tmp_path, "", search_et=search_et, search_lt=search_lt)
+    command.prepare()
+    # The search's window is read on the last chunk, from the file as it is
+    # then: splunkd writes _search_et / _search_lt after getinfo.
+
+
+def _window(command):
+    return command._resolve_window()
+
+
+def _final_message(command):
+    """Run the last chunk; it must stop with exactly one ERROR, whose text is returned."""
+    command.prepare()
+    command._finished = True
+    assert list(command.transform(iter([{"_time": str(T0), "host": "a"}]))) == []
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1
+    return errors[0]
+
+
+def _epochs(command, times):
+    command._finished = True
+    rows = [{"_time": str(t), "host": "a", "count": "1"} for t in times]
+    return [int(float(r["_time"])) for r in command.transform(iter(rows))]
+
+
+def test_start_earliest_and_end_latest_cover_the_searchs_window(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest",
+              "1767225600.000000000", "1767312000.000000000")
+    assert _window(command) == (float(T0), float(T0 + 86400))
+    assert _epochs(command, [T0 + 7200]) == [T0 + 3600 * i for i in range(24)]
+    assert [m for m in command.messages if m[0] != "INFO"] == []
+
+
+def test_an_unaligned_window_includes_the_bucket_that_holds_start(command, tmp_path):
+    _windowed(command, tmp_path, " Earliest ", "LATEST",
+              "1767225600.500000000", "1767232800.000000000")
+    assert _window(command)[0] == T0 + 0.5
+    assert _epochs(command, [T0 + 3600]) == [T0, T0 + 3600]
+
+
+def test_a_keyword_mixes_with_an_epoch(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", str(T0 + 7200),
+              "1767225600.000000000", "1767312000.000000000")
+    assert _window(command) == (float(T0), float(T0 + 7200))
+    command.messages[:] = []
+    _windowed(command, tmp_path, str(T0 + 7200), "latest",
+              "1767225600.000000000", "1767312000.000000000")
+    assert _window(command) == (float(T0 + 7200), float(T0 + 86400))
+
+
+def test_an_all_time_search_fills_only_the_datas_own_range_and_says_so(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", None, None)
+    assert _window(command) == (None, None)
+    assert _epochs(command, [T0, T0 + 10800]) == [T0 + 3600 * i for i in range(4)]
+    infos = [text for level, text in command.messages if level == "INFO"]
+    assert infos[:2] == [fillcontinuous.all_time_note("start"),
+                         fillcontinuous.all_time_note("end")]
+
+
+def test_the_all_time_note_is_written_even_when_nothing_was_filled(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", None, None)
+    assert _epochs(command, [T0, T0 + 3600]) == [T0, T0 + 3600]
+    infos = [text for level, text in command.messages if level == "INFO"]
+    assert infos[:2] == [fillcontinuous.all_time_note("start"),
+                         fillcontinuous.all_time_note("end")]
+
+
+def test_only_the_missing_end_falls_back(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", "1767225600.000000000", None)
+    assert _window(command) == (float(T0), None)
+    assert _epochs(command, [T0 + 7200]) == [T0, T0 + 3600, T0 + 7200]
+    infos = [text for level, text in command.messages if level == "INFO"]
+    assert infos[0] == fillcontinuous.all_time_note("end") and len(infos) == 2
+
+
+def test_a_zero_earliest_and_infinite_latest_are_all_time(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", "0.000000000", "+Infinity")
+    assert _window(command) == (None, None)
+
+
+def test_a_window_that_ends_before_a_literal_start_is_refused(command, tmp_path):
+    command.fieldnames = ["host"]
+    command.start = str(T0 + 86400)
+    command.end = "latest"
+    _with_info_csv(command, tmp_path, "", search_et=str(T0), search_lt=str(T0 + 3600))
+    message = _final_message(command)
+    assert "end=latest, the search's latest time (%d)" % (T0 + 3600) in message
+    assert "later than start=%d" % (T0 + 86400) in message and "swap" not in message
+
+
+def test_a_literal_end_before_the_searchs_earliest_names_start_earliest(command, tmp_path):
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    command.end = str(T0)
+    _with_info_csv(command, tmp_path, "", search_et=str(T0 + 7200), search_lt=str(T0 + 86400))
+    message = _final_message(command)
+    assert "end=%d is not later than start=earliest" % T0 in message
+    assert "(%d)" % (T0 + 7200) in message and "swap" not in message
+
+
+def test_a_wide_window_meets_the_bucket_limit(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest",
+              str(T0), str(T0 + 7 * 86400), span="1s")
+    command._finished = True
+    list(command.transform(iter([{"_time": str(T0), "host": "a"}])))
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1 and "100000" in errors[0]
+
+
+_NO_INFO = "fillcontinuous start=earliest needs the search's time range, but the " \
+    "search's info file could not be read. Give epoch seconds instead, for " \
+    "example start=1767225600."
+
+
+def test_a_missing_info_file_stops_the_search_with_the_fix(command, tmp_path):
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    _with_info_csv(command, tmp_path, None)       # a directory with no info.csv
+    assert _final_message(command) == _NO_INFO
+
+
+def test_an_empty_info_file_stops_the_search_with_the_fix(command, tmp_path):
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    _with_info_csv(command, tmp_path, None)
+    (tmp_path / "info.csv").write_text("")
+    assert _final_message(command) == _NO_INFO
+
+
+def test_an_unreadable_info_file_stops_the_search_with_the_fix(command):
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    command._metadata = None            # no dispatch directory to read from
+    message = _final_message(command)
+    assert message == _NO_INFO
+
+
+@pytest.mark.parametrize("option,column,field,keyword,bad", [
+    (option, column, field, keyword, bad)
+    for option, column, field, keyword, extra in (
+        ("start", "search_et", "_search_et", "earliest", "+Infinity"),
+        ("end", "search_lt", "_search_lt", "latest", "-Infinity"))
+    for bad in ["abc", "nan", "x" * 500, extra]
+])
+def test_a_malformed_window_value_names_the_field(command, tmp_path, option, column,
+                                                  field, keyword, bad):
+    command.fieldnames = ["host"]
+    setattr(command, option, keyword)
+    good = {"search_et": str(T0), "search_lt": str(T0 + 3600)}
+    good[column] = bad
+    _with_info_csv(command, tmp_path, "", search_et=good["search_et"],
+                   search_lt=good["search_lt"])
+    message = _final_message(command)
+    assert "%s=%s" % (option, keyword) in message and field in message
+    assert "epoch seconds" in message and len(message) < 256
+    assert "x" * 100 not in message
+
+
+def test_the_auth_token_reaches_no_message_and_no_log(command, tmp_path, caplog):
+    import logging
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    _with_info_csv(command, tmp_path, "", search_et="abc")
+    with caplog.at_level(logging.DEBUG):
+        command.logger.addHandler(caplog.handler)
+        try:
+            message = _final_message(command)
+        finally:
+            command.logger.removeHandler(caplog.handler)
+    assert "SECRET-SESSION-TOKEN" not in message + caplog.text
+    assert str(tmp_path) not in message + caplog.text
+
+
+def test_a_failed_read_is_logged_without_the_path(command, tmp_path, caplog):
+    import logging
+    command.fieldnames = ["host"]
+    command.start = "earliest"
+    _with_info_csv(command, tmp_path, None)
+    with caplog.at_level(logging.DEBUG):
+        command.logger.addHandler(caplog.handler)
+        try:
+            _final_message(command)
+        finally:
+            command.logger.removeHandler(caplog.handler)
+    # The SDK logs the path itself, in search.log; this command's own lines
+    # must not repeat it.
+    ours = [r.getMessage() for r in caplog.records if r.filename == "fillcontinuous.py"]
+    assert any("info file" in line for line in ours)
+    assert str(tmp_path) not in " ".join(ours)
+
+
+@pytest.mark.parametrize("option,value", [
+    ("start", "latest"), ("end", "earliest"), ("start", "-24h@h"), ("end", "now"),
+])
+def test_other_words_are_still_refused_and_the_message_names_the_keyword(
+        command, tmp_path, option, value):
+    command.fieldnames = ["host"]
+    setattr(command, option, value)
+    _with_info_csv(command, tmp_path, "", search_et=str(T0), search_lt=str(T0 + 3600))
+    message = _prepare_message(command)
+    keyword = "earliest" if option == "start" else "latest"
+    assert "%s=%s for the search's own time" % (option, keyword) in message
+    assert len(message) < 256
+
+
+def test_the_window_is_read_as_the_file_is_on_the_last_chunk_not_at_getinfo(command, tmp_path):
+    """splunkd writes _search_et / _search_lt after getinfo (seen live: a search
+    with a picker window read as All time when the file was read in prepare())."""
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.start, command.end = "earliest", "latest"
+    _with_info_csv(command, tmp_path, "", search_et=None, search_lt=None)   # getinfo
+    command.prepare()
+    _with_info_csv(command, tmp_path, "", search_et=str(T0), search_lt=str(T0 + 7200))
+    assert _epochs(command, [T0 + 3600]) == [T0, T0 + 3600]
+    assert not [text for level, text in command.messages
+                if level == "INFO" and "All time" in text]

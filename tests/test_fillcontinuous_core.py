@@ -9,6 +9,7 @@ from fillcontinuous_core import (
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     FillContinuousError,
+    all_time_note,
     build_grid,
     check_marker,
     check_range_bound,
@@ -16,12 +17,14 @@ from fillcontinuous_core import (
     field_names,
     fill,
     infer_span,
+    is_search_bound,
     parse_field_list,
     parse_field_name,
     parse_limit,
     parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    search_bound,
     shown,
 )
 
@@ -1317,6 +1320,26 @@ def test_check_range_order_refuses_an_end_that_is_not_later(start, end):
     assert "later than" in text and "end=%d" % end in text and "start=%d" % start in text
 
 
+@pytest.mark.parametrize("bounds,typed,absent", [
+    (("start",), ["end=1767200000", "start=earliest", "1767227000", "later end="],
+     ["start=1767227000", "swap"]),
+    (("end",), ["end=latest", "start=1767227000", "1767200000", "earlier start="],
+     ["end=1767200000", "swap"]),
+    (("start", "end"), ["start=earliest end=latest", "1767200000", "1767227000"],
+     ["start=1767227000", "end=1767200000", "swap"]),
+])
+def test_check_range_order_names_the_keyword_for_a_bound_read_from_the_search(
+        bounds, typed, absent):
+    """The person typed start=earliest, not a number, and cannot swap a keyword."""
+    text = _refusal(check_range_order, 1767227000, 1767200000, bounds)
+    assert "later than" in text and len(text) < 256, text
+    for part in typed:
+        assert part in text, text
+    for part in absent:
+        assert part not in text, text
+    assert check_range_order(1, 2, bounds) is None
+
+
 def test_check_range_order_accepts_everything_else():
     assert check_range_order(None, None) is None
     assert check_range_order(1, None) is None
@@ -1467,3 +1490,86 @@ def test_a_huge_span_in_the_bucket_refusal_is_cut():
     rows = [{"_time": "0", "host": "a"}]
     text = _refusal(fill, rows, ["host"], 1e250, "0", -1e300, 1e300)
     assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+# ---------------------------------------------------------------------------
+# start=earliest and end=latest (item 270)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name,text", [
+    ("start", "earliest"), ("start", "EARLIEST"), ("start", " earliest "),
+    ("end", "latest"), ("end", "Latest"), ("end", "\tlatest\n"),
+])
+def test_is_search_bound_takes_the_keyword_for_its_own_option(name, text):
+    assert is_search_bound(name, text) is True
+
+
+@pytest.mark.parametrize("name,text", [
+    ("start", "latest"), ("end", "earliest"), ("start", ""), ("start", None),
+    ("start", "1767225600"), ("end", "-24h@h"), ("start", "now"),
+    ("start", 5), ("end", ["latest"]), ("start", "earliest now"),
+])
+def test_is_search_bound_refuses_everything_else(name, text):
+    assert is_search_bound(name, text) is False
+
+
+@pytest.mark.parametrize("name,value,expected", [
+    ("start", 1797458400.0, 1797458400.0),
+    ("start", "1797458400.000000000", 1797458400.0),
+    ("start", "1767225600.123000000", 1767225600.123),
+    ("end", 1797541200, 1797541200.0),
+    ("end", "1797541200.000000000", 1797541200.0),
+    ("start", None, None), ("start", "", None), ("end", None, None), ("end", "", None),
+    ("start", 0, None), ("start", "0.000", None), ("start", -1, None),
+    ("end", "+Infinity", None), ("end", float("inf"), None), ("end", "inf", None),
+])
+def test_search_bound_reads_what_the_info_file_holds(name, value, expected):
+    assert search_bound(name, value) == expected
+
+
+@pytest.mark.parametrize("name,value", [
+    ("start", "abc"), ("start", "nan"), ("end", "nan"), ("start", True), ("end", False),
+    ("start", [1]), ("end", {"a": 1}), ("start", "9" * 5000), ("end", "x\ny" * 100),
+    ("start", "1e400"), ("start", "+Infinity"), ("end", "-inf"), ("end", "-Infinity"),
+    ("start", "\ud800"), ("end", "\ud800"), ("start", b"12"), ("start", 1e400),
+])
+def test_search_bound_refuses_a_hostile_value_by_name(name, value):
+    field = {"start": "_search_et", "end": "_search_lt"}[name]
+    text = _refusal(search_bound, name, value)
+    assert field in text and "epoch seconds" in text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert "\ud800" not in text and "9" * 50 not in text and "\n" not in text
+
+
+def test_search_bound_echoes_the_bad_value_it_was_given():
+    text = _refusal(search_bound, "start", "abc")
+    assert text == (
+        "fillcontinuous start=earliest cannot use the search's earliest time, "
+        "_search_et=abc: it is not epoch seconds. Give epoch seconds instead, "
+        "for example start=1767225600.")
+    assert "_search_lt=abc" in _refusal(search_bound, "end", "abc")
+    assert "end=latest" in _refusal(search_bound, "end", "abc")
+
+
+@pytest.mark.parametrize("name,keyword", [("start", "earliest"), ("end", "latest")])
+def test_the_refusal_of_a_relative_time_names_the_keyword(name, keyword):
+    text = _refusal(parse_range_bound, name, "-24h@h")
+    assert ("fillcontinuous %s=-24h@h is not epoch seconds. Use %s=1767225600, "
+            "%s=%s for the search's own time, or a subsearch: [| makeresults"
+            % (name, name, name, keyword)) in text
+    assert text.endswith("return %s]" % name)
+
+
+@pytest.mark.parametrize("name,keyword", [("start", "earliest"), ("end", "latest")])
+def test_the_core_never_treats_the_keyword_as_a_number(name, keyword):
+    # Only the command can resolve it, from the search's info file.
+    assert "epoch seconds" in _refusal(parse_range_bound, name, keyword)
+
+
+def test_all_time_notes_say_which_end_fell_back_and_why():
+    assert all_time_note("start") == (
+        "fillcontinuous start=earliest: the search has no earliest time "
+        "(All time), so filling starts at the first bucket with data.")
+    assert all_time_note("end") == (
+        "fillcontinuous end=latest: the search has no latest time "
+        "(All time), so filling ends at the last bucket with data.")

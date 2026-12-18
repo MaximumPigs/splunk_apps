@@ -642,8 +642,11 @@ def _refused(splunk, options, *, by="host"):
     ('marker="a b"', "marker=", ["letters, digits", "marker=was_filled"]),
     ('marker="{x}"', "marker=", ["{x}", "letters, digits"]),
     ('marker=""', "marker=", ["is empty"]),
-    ("start=-24h@h", "start=", ["epoch seconds", "start=1767225600", "-24h@h", "relative_time"]),
-    ("end=now", "end=", ["epoch seconds", "end=1767225600"]),
+    ("start=-24h@h", "start=", ["epoch seconds", "start=1767225600", "-24h@h", "relative_time",
+                                "start=earliest"]),
+    ("end=now", "end=", ["epoch seconds", "end=1767225600", "end=latest"]),
+    ("start=latest", "start=", ["epoch seconds", "start=earliest", "relative_time"]),
+    ("end=earliest", "end=", ["epoch seconds", "end=latest", "relative_time"]),
     ('start=""', "start=", ["is empty", "epoch seconds"]),
     ("start=1767227000 end=1767200000", "end=", ["later than", "swap"]),
     ("start=1767225600 end=1767225600", "end=", ["later than", "no time"]),
@@ -701,3 +704,132 @@ def test_a_span_too_large_to_represent_is_refused(splunk):
     assert "too large" in text and "1h" in text, text
     for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
         assert banned not in text, text
+
+
+# ---------------------------------------------------------------------------
+# start=earliest and end=latest read the search's own time range (item 270)
+# ---------------------------------------------------------------------------
+
+def _run(splunk, spl, earliest=None, latest=None):
+    """The whole oneshot response: ``results`` and the ``messages`` a user sees."""
+    params = {"search": spl, "exec_mode": "oneshot", "count": 0}
+    if earliest is not None:
+        params["earliest_time"] = earliest
+    if latest is not None:
+        params["latest_time"] = latest
+    return splunk.request("POST", "/services/search/jobs", params)
+
+
+@pytest.mark.parametrize("start,end", WINDOWS)
+def test_start_earliest_and_end_latest_give_the_same_buckets_as_timechart(splunk, start, end):
+    """The time picker's window, with no epoch typed, is timechart's window."""
+    timechart = splunk.oneshot(
+        ONE_ROW + "| timechart span=1h count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = splunk.oneshot(
+        ONE_ROW + "| stats count by _time host "
+        "| fillcontinuous span=1h start=earliest end=latest by host "
+        "| eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    expected = [T0 + 3600 * i for i in range(24)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_the_keywords_take_the_searchs_own_earliest_and_latest_modifiers(splunk):
+    """earliest=-3h@h latest=-1h@h in the search string beats the time picker.
+
+    addinfo, after the command, reports the window the search ran over, so the
+    expected buckets come from the same search and no clock is compared.
+    """
+    rows = splunk.oneshot(
+        "search index=_internal earliest=-3h@h latest=-1h@h | head 1 "
+        "| eval host=\"a\" | bin _time span=1h | stats count by _time host "
+        "| fillcontinuous span=1h start=earliest end=latest by host "
+        "| addinfo | eval epoch=_time, lo=info_min_time, hi=info_max_time "
+        "| table epoch lo hi",
+        earliest="-24h", latest="now")
+    lo, hi = int(float(rows[0]["lo"])), int(float(rows[0]["hi"]))
+    assert hi - lo == 7200 and lo % 3600 == 0, rows
+    assert _epochs(rows) == [lo, lo + 3600], rows
+
+
+@pytest.mark.parametrize("options", [
+    "start=earliest end=%d" % (T0 + 86400),
+    "start=%d end=latest" % T0,
+    'start=" Earliest " end=LATEST',
+])
+def test_a_keyword_mixes_with_epoch_seconds_and_ignores_case(splunk, options):
+    rows = splunk.oneshot(
+        ONE_ROW + "| stats count by _time host "
+        "| fillcontinuous span=1h %s by host | eval epoch=_time | table epoch" % options,
+        earliest=str(T0), latest=str(T0 + 86400))
+    assert _epochs(rows) == [T0 + 3600 * i for i in range(24)], rows
+
+
+def test_the_keywords_give_the_same_local_days_as_timechart(splunk, sandbox):
+    start, end = LONDON_MIDNIGHT[("mar", 28)] + 1, LONDON_MIDNIGHT[("mar", 31)]
+    london = _london(splunk, sandbox)
+    row = "| makeresults | eval _time=%d, host=\"web01\", count=1 " % (
+        LONDON_MIDNIGHT[("mar", 30)] + 12 * 3600)
+    timechart = london.oneshot(
+        row + "| timechart span=1d count | eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    filled = london.oneshot(
+        row + "| bin _time span=1d | stats count by _time host "
+        "| fillcontinuous span=1d start=earliest end=latest by host "
+        "| eval epoch=_time | table epoch",
+        earliest=str(start), latest=str(end))
+    expected = [LONDON_MIDNIGHT[("mar", d)] for d in (28, 29, 30)]
+    assert _epochs(timechart) == expected, timechart
+    assert _epochs(filled) == expected, filled
+
+
+def test_the_keywords_keep_milliseconds_at_a_millisecond_span(splunk):
+    start, end = "1767225600.119", "1767225600.127"
+    row = "| makeresults | eval _time=1767225600.123, host=\"web01\", count=1 "
+    filled = splunk.oneshot(
+        row + "| stats count by _time host "
+        "| fillcontinuous span=1ms start=earliest end=latest by host "
+        "| eval epoch=_time | table epoch",
+        earliest=start, latest=end)
+    expected = [round(1767225600.119 + 0.001 * i, 3) for i in range(8)]
+    assert [round(float(r["epoch"]), 3) for r in filled] == expected, filled
+
+
+def test_an_all_time_search_fills_only_between_the_datas_own_buckets(splunk):
+    """No earliest and no latest: nothing to fill outside the data, and it says so."""
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1h start=earliest end=latest by host"
+                " | eval epoch=_time | table epoch host count")
+    rows = body.get("results", [])
+    assert len(rows) == 6, body
+    assert sorted(set(_epochs(rows))) == [T0, T0 + 3600, T0 + 7200], rows
+    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
+    assert "start=earliest: the search has no earliest time (All time)" in texts, body
+    assert "end=latest: the search has no latest time (All time)" in texts, body
+
+
+def test_a_search_with_an_earliest_and_no_latest_falls_back_on_end_only(splunk):
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1h start=earliest end=latest by host"
+                " | eval epoch=_time | table epoch host count", earliest=str(T0 - 7200))
+    rows = body.get("results", [])
+    assert sorted(set(_epochs(rows))) == [T0 - 7200 + 3600 * i for i in range(5)], rows
+    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
+    assert "end=latest: the search has no latest time" in texts, body
+    assert "start=earliest: the search has no earliest" not in texts, body
+
+
+def test_the_window_still_meets_the_bucket_limit(splunk):
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1s start=earliest end=latest by host",
+                earliest="-7d", latest="now")
+    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
+    assert "more than 100000 time buckets" in texts and not body.get("results"), body
+
+
+def test_an_end_before_the_searchs_earliest_is_refused(splunk):
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1h start=earliest end=%d by host" % T0,
+                earliest=str(T0 + 7200), latest=str(T0 + 86400))
+    texts = " ".join(m.get("text", "") for m in body.get("messages", []))
+    assert "later than" in texts and not body.get("results"), body
+    assert "end=%d is not later than start=earliest" % T0 in texts, body
+    assert "(%d)" % (T0 + 7200) in texts and "swap" not in texts, body

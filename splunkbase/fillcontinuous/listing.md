@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.14.
+Last reviewed against app version 1.1.15.
 
 
 ===============================================================================
@@ -171,7 +171,7 @@ an alias if you prefer the shorter name.
 
 ```spl
 fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
-               [start=<epoch>] [end=<epoch>]
+               [start=<epoch>|earliest] [end=<epoch>|latest]
                [maxbuckets=<int>] [maxrows=<int>]
                [by] <field>, ...
 ```
@@ -181,7 +181,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `span` | inferred | Bucket width. Fixed-width units only: ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -: a name the results already use is refused. |
-| `start`, `end` | none | Finite epoch seconds. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start and end set to the search's earliest and latest give the buckets timechart shows. end must be later than start. Relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
+| `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. A whole number from 1 to 100000: can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
 
@@ -216,11 +216,15 @@ want the field genuinely empty.
 **Cover the whole window, including buckets with no events at all**
 
 ```spl
-index=web earliest=1767225600 latest=1767312000
+index=web earliest=-24h@h latest=@h
 | bin _time span=1h
 | stats count by _time, host, sourcetype
-| fillcontinuous span=1h start=1767225600 end=1767312000 by host, sourcetype
+| fillcontinuous span=1h start=earliest end=latest by host, sourcetype
 ```
+
+start=earliest and end=latest use the window the search ran over, from the time
+picker or from earliest= and latest= in the search. Epoch seconds still work
+where the search has no such window.
 
 ### How it works
 
@@ -260,6 +264,9 @@ index=web earliest=1767225600 latest=1767312000
   `eval host=mvsort(host)` first to treat them as one.
 - Aggregate fields are collected across all rows, so a field present on only
   some rows still gets a fill value everywhere and the columns stay consistent.
+- start=earliest and end=latest on an All time search fill nothing outside the
+  data: the bound with no time to read falls back to the first or last bucket
+  with data, and an info message says so.
 - Every run over rows with a numeric `_time` reports how many rows it added,
   across how many buckets and series.
 

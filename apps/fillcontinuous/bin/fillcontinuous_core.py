@@ -223,12 +223,102 @@ def parse_limit(name, text, ceiling):
     return value
 
 
+# The keyword each option takes for "the search's own time", and the info.csv
+# field it is read from. The names in messages are the file's (_search_et), not
+# the SDK's (search_et), so a person can look them up.
+SEARCH_BOUND_KEYWORDS = {"start": "earliest", "end": "latest"}
+_SEARCH_BOUND_FIELDS = {"start": "_search_et", "end": "_search_lt"}
+
+# A real epoch is under 20 characters. Longer text is refused before float()
+# sees it, so a huge value is never parsed.
+_MAX_BOUND_CHARS = 64
+
+
+def is_search_bound(name, text):
+    """True when ``text`` is the keyword that ``name=`` resolves from the search."""
+    return (
+        isinstance(text, str)
+        and text.strip().lower() == SEARCH_BOUND_KEYWORDS.get(name)
+    )
+
+
+def all_time_note(name):
+    """The message for a bound that fell back to the data's own range."""
+    if name == "start":
+        return (
+            "fillcontinuous start=earliest: the search has no earliest time "
+            "(All time), so filling starts at the first bucket with data."
+        )
+    return (
+        "fillcontinuous end=latest: the search has no latest time "
+        "(All time), so filling ends at the last bucket with data."
+    )
+
+
+def search_bound(name, value):
+    """The search's earliest or latest as float epoch seconds, or None.
+
+    ``value`` is the text of the search's info.csv column (``_search_et`` /
+    ``_search_lt``), or None when the column is left out. None means the search has no such bound:
+    All time leaves ``_search_et`` out (or writes 0) and ``_search_lt`` out (or
+    writes +Infinity). Anything that is not a finite epoch is refused with the
+    field's name, because a person cannot fix the file but can give epoch
+    seconds instead. The value reaches the message only through ``shown``.
+    """
+    field = _SEARCH_BOUND_FIELDS[name]
+
+    def refuse(echo):
+        return FillContinuousError(
+            "fillcontinuous %s=%s cannot use the search's %s time, %s%s: it is "
+            "not epoch seconds. Give epoch seconds instead, for example "
+            "%s=1767225600."
+            % (name, SEARCH_BOUND_KEYWORDS[name], SEARCH_BOUND_KEYWORDS[name],
+               field, echo, name)
+        )
+
+    if value is None or value == "":
+        return None
+    # bool is an int: True would read as 1 second after the epoch.
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise refuse("")
+    if isinstance(value, str):
+        text = value.strip()
+        try:
+            # A lone surrogate would fail later, when the text is written out.
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise refuse("")
+        if len(text) > _MAX_BOUND_CHARS:
+            raise refuse("=" + shown(text))
+        try:
+            number = float(text)
+        except ValueError:
+            raise refuse("=" + shown(text))
+    else:
+        number = float(value)
+    if math.isnan(number):
+        raise refuse("=" + shown(value))
+    if name == "start":
+        if number <= 0:
+            return None           # All time: earliest 0, or -inf
+        if math.isinf(number):
+            raise refuse("=" + shown(value))
+        return number
+    if number == math.inf:
+        return None               # All time: latest +Infinity
+    if number == -math.inf:
+        raise refuse("=" + shown(value))
+    return number
+
+
 def parse_range_bound(name, text):
     """Return ``start=`` or ``end=`` as a finite float, or None when not given.
 
-    Epoch seconds only: the command has no search time context to resolve
-    ``-24h@h`` against, and the message says how to convert one. Anything
-    ``float()`` took is still taken, so no search that works today stops.
+    Epoch seconds only: this function has no search to resolve ``-24h@h``
+    against, so it points to the keyword that does (the command resolves
+    ``start=earliest`` and ``end=latest`` itself, from the search's info file)
+    and to a subsearch for any other relative time. Anything ``float()`` took
+    is still taken, so no search that works today stops.
     """
     if text is None:
         return None
@@ -242,25 +332,49 @@ def parse_range_bound(name, text):
             value = float(text)
         except ValueError:
             raise FillContinuousError(
-                "fillcontinuous %s=%s is not epoch seconds, for example "
-                "%s=1767225600. For a relative time, put a subsearch among the "
-                "options: [| makeresults | eval "
-                '%s=relative_time(now(), "-24h@h") | return %s]'
-                % (name, shown(text), name, name, name)
+                "fillcontinuous %s=%s is not epoch seconds. Use %s=1767225600, "
+                "%s=%s for the search's own time, or a subsearch: [| makeresults "
+                '| eval %s=relative_time(now(), "-24h@h") | return %s]'
+                % (name, shown(text), name, name, SEARCH_BOUND_KEYWORDS[name],
+                   name, name)
             )
     else:
         value = text
     return check_range_bound(name, value)
 
 
-def check_range_order(range_start, range_end):
+def check_range_order(range_start, range_end, search_bounds=()):
     """Refuse an ``end`` that is not later than ``start``.
 
     ``end`` is exclusive, so an equal pair covers no time, and an inverted pair
-    used to be accepted and add rows nobody asked for.
+    used to be accepted and add rows nobody asked for. ``search_bounds`` names
+    the bounds read from the search (``start=earliest``, ``end=latest``): the
+    message then names the keyword the person typed, not a number they never
+    saw, and does not suggest swapping, since ``start=latest`` is refused.
     """
     if range_start is None or range_end is None or range_end > range_start:
         return
+    start_text = shown(_format_number(range_start))
+    end_text = shown(_format_number(range_end))
+    if "start" in search_bounds and "end" in search_bounds:
+        raise FillContinuousError(
+            "fillcontinuous start=earliest end=latest: the search's latest time "
+            "(%s) is not later than its earliest (%s), so the range covers no "
+            "time. Pick a time range that ends after it starts."
+            % (end_text, start_text)
+        )
+    if "start" in search_bounds:
+        raise FillContinuousError(
+            "fillcontinuous end=%s is not later than start=earliest, the search's "
+            "earliest time (%s), so the range covers no time. Give a later end=, "
+            "or pick a time range that starts earlier." % (end_text, start_text)
+        )
+    if "end" in search_bounds:
+        raise FillContinuousError(
+            "fillcontinuous end=latest, the search's latest time (%s), is not "
+            "later than start=%s, so the range covers no time. Give an earlier "
+            "start=, or pick a time range that ends later." % (end_text, start_text)
+        )
     raise FillContinuousError(
         "fillcontinuous end=%s is not later than start=%s, so the range covers "
         "no time (end= is exclusive); swap them if they were given the wrong "
