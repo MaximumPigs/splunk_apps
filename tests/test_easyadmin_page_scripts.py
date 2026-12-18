@@ -1703,6 +1703,80 @@ def test_a_ticked_object_a_filter_hides_stays_selected(node, tmp_path):
     assert "2 objects selected" in page["root_text"], "the hidden ones are still counted, as in Boxes"
 
 
+BAR = ".ea-selection"
+
+
+def bar_text(page):
+    bars = page["probes"][BAR]
+    assert len(bars) == 1, bars
+    return bars[0]["text"]
+
+
+def test_the_bar_says_how_many_selected_objects_the_name_filter_hides(node, tmp_path):
+    both = [TO_TABLE, {"check": SHOWN_TICK}]
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow], probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
+    # One hidden reads as one; the same in Boxes.
+    one = {"fill": ".ea-filter", "value": "errors"}
+    page = run_page(node, tmp_path, "app_management", steps=both + [one], probe=[BAR])
+    assert "3 objects selected (1 hidden by the filters)" in bar_text(page), bar_text(page)
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"click": 'button[data-fid="view:boxes"]'}],
+                    probe=[BAR])
+    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
+    # Widening the filter again, or never narrowing it: the bar reads as it always did.
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"fill": ".ea-filter", "value": ""}],
+                    probe=[BAR])
+    assert "3 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
+    page = run_page(node, tmp_path, "app_management", steps=both, probe=[BAR])
+    assert "hidden" not in bar_text(page), bar_text(page)
+
+
+def test_the_bar_counts_every_selected_object_when_the_filters_hide_them_all(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "no_such_object_zz"}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    assert "3 objects selected (3 hidden by the filters)" in bar_text(page), bar_text(page)
+
+
+def test_the_bar_counts_objects_in_apps_the_app_filter_hides(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-app-filter", "value": "myapp"}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
+
+
+def test_the_bar_counts_objects_in_built_in_apps_the_tick_box_hides(node, tmp_path):
+    # Launcher is the fixture's built-in app: give it an object, show it, select everything, then
+    # untick "Show Splunk's built-in apps". Its object is still selected, and now out of sight.
+    gateway = AppsGateway()
+    gateway.objects["admin/macros"] = gateway.objects["admin/macros"] + [
+        knowledge_object("macro", "launcher_macro", "launcher")]
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    builtin = 'input[data-fid="builtin"]'
+    steps = [{"check": builtin}, TO_TABLE, {"check": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    assert "4 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"uncheck": builtin}],
+                    probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    assert "4 objects selected (1 hidden by the filters)" in bar_text(page), bar_text(page)
+
+
+def test_a_selected_object_in_a_box_the_page_keeps_on_show_is_not_counted_hidden(node, tmp_path):
+    # Slow requests has a staged deletion: its app stays on show whatever the app filter says, so
+    # the row is drawn and the bar must not call it hidden.
+    slow = select_fid(node, tmp_path, "Slow requests")
+    steps = [{"check": '.ea-select[data-fid="%s"]' % slow}, {"click": BAR_DELETE},
+             {"fill": ".ea-app-filter", "value": "search"}]
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR, ".ea-object-name"])
+    assert page["errors"] == [], failures(page)
+    assert "Slow requests" in [p["text"] for p in page["probes"][".ea-object-name"]], "premise: it is drawn"
+    assert "1 object selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
+
+
 def test_a_staged_clone_row_has_no_tick_box(node, tmp_path):
     clone = [{"click": ".ea-object-name"}, {"click": 'button[data-fid="panel-clone"]'}]
     page = run_page(node, tmp_path, "app_management", steps=clone + [TO_TABLE], details=PANEL_DETAILS,

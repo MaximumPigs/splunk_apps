@@ -1976,6 +1976,32 @@ require([
         return $wrap.append($menu);
     }
 
+    // How many selected objects are not on show: the filters (matches) or the app filter and built-in
+    // switch hide them. The bar's buttons act on every selected object, hidden or not, so the bar says
+    // how many that is. Each object goes through matches() and appsOnShow(), the tests that draw
+    // the page, so the count cannot disagree with it. Walking the selection is O(selected); the O(model)
+    // appsOnShow runs only when a selected object's app is one the app filter or built-in switch hides,
+    // because a box with staged changes stays on show whatever those say.
+    function hiddenSelectedCount() {
+        var shownApps = null;
+        var hiddenCount = 0;
+        $.each(keys(state.selected), function (i, objKey) {
+            var obj = state.byKey[objKey];
+            if (!obj) { return; }
+            if (!matches(obj)) { hiddenCount += 1; return; }
+            var app = state.apps[appOf(obj)];
+            if (!app || (appMatches(app) && !(app.builtin && !state.showBuiltin))) { return; }
+            if (!shownApps) {
+                shownApps = newMap();
+                $.each(appsOnShow(objectsByApp(), hiddenStagedByApp()).shown, function (j, shown) {
+                    shownApps[shown.name] = true;
+                });
+            }
+            if (!shownApps[app.name]) { hiddenCount += 1; }
+        });
+        return hiddenCount;
+    }
+
     function renderSelectionBar() {
         var count = size(state.selected);
         var $bar = el('div', 'ea-selection').attr('aria-label', 'Selected objects');
@@ -1992,7 +2018,9 @@ require([
                 'another app (hold Ctrl, or Cmd on a Mac, to copy instead of moving).'));
             return $bar;
         }
-        $bar.append(el('strong', null, plural(count, 'object') + ' selected'));
+        var hiddenCount = hiddenSelectedCount();
+        $bar.append(el('strong', null, plural(count, 'object') + ' selected' +
+            (hiddenCount ? ' (' + hiddenCount + ' hidden by the filters)' : '')));
         var $target = appOptions(el('select', 'ea-move-target').attr({ 'aria-label': 'Move or copy selected objects to app',
             'data-fid': 'move-target' }), '', 'To app...');
         $bar.append($target);
@@ -4480,6 +4508,10 @@ require([
         var fid = active && old.contains(active) ? active.getAttribute('data-fid') : null;
         var next = renderGrid()[0];
         old.parentNode.replaceChild(next, old);
+        // The bar counts the selected objects the filters hide, so a new filter changes it (with nothing
+        // selected it only holds a hint). jQuery's replaceWith, as selectionChanged does: its buttons
+        // have directly bound handlers.
+        if (size(state.selected)) { $root.find('.ea-selection').first().replaceWith(renderSelectionBar()); }
         $(next).find('.ea-objects').each(function () {
             var top = scroll[this.getAttribute('data-app')];
             if (top) { this.scrollTop = top; }

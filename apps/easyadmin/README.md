@@ -1083,7 +1083,10 @@ delete several at once, or click an object's name to see and change it.`
   then reads `Select all 1000 objects shown`). It is half-ticked when only some of them are ticked.
   Unticking it unticks those rows only.
 - An object you ticked that a filter later hides stays selected, and the bar still counts it, as in
-  Boxes.
+  Boxes. The bar then says how many are out of sight, for example `3 objects selected (2 hidden by the
+  filters)`, because its buttons act on every selected object, hidden or not. The note counts an
+  object as hidden when the name, owner, sharing or state filter, the type menu, the app filter or the
+  built-in apps box keeps it off the page, and goes away when the filters show it again.
 - A staged clone is not an object yet, so its row has an empty cell instead of a tick box.
 - Nothing can be dragged from the table; use **To app...**.
 

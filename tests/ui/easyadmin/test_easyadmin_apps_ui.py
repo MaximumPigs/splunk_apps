@@ -2905,6 +2905,30 @@ def test_table_ticks_select_rows_and_the_header_selects_what_is_shown(open_view,
     assert header.evaluate("n => n.indeterminate && !n.checked") is True
 
 
+def test_the_bar_says_how_many_selected_objects_the_filters_hide(open_view, macro, shot):
+    first, second = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    page.locator(TABLE + " .ea-select-shown").check()
+    assert _bar_text(page) == "2 objects selected", "nothing is hidden: the bar reads as it always did"
+    # Narrowing to one object: the other is still selected, and the bar says it is out of sight.
+    _filter(page, second)
+    assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
+    shot(page, "app_management_bar_hidden_selection")
+    # The same in Boxes, and with the app filter hiding the app the objects are in.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
+    _filter(page, "easyadmin_ui_")
+    assert _bar_text(page) == "2 objects selected"
+    _app_filter(page, "launcher")
+    assert _bar_text(page) == "2 objects selected (2 hidden by the filters)"
+    _app_filter(page, "")
+    assert _bar_text(page) == "2 objects selected"
+    assert _object(page, "search", first).locator(".ea-select").is_checked()
+
+
 def test_table_keeps_the_filters_and_redraws_after_a_pause(open_view, macro):
     first, second = macro(), macro()
     page = _open(open_view)
