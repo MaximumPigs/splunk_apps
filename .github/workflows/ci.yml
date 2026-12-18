@@ -141,8 +141,8 @@ jobs:
           echo "Scanning ${package}"
 
       - name: AppInspect (complete check set)
-        # No included_tags, so every check runs. Filtering to `cloud` covers 246
-        # of 252, and the six it skips are where a Splunkbase-rejecting bug hid:
+        # No included_tags, so every check runs. Filtering to `cloud` leaves out
+        # six checks, and those six are where a Splunkbase-rejecting bug hid:
         # check_for_updates_disabled is tagged private_app, not cloud, so a
         # clean cloud run let a package through that Splunkbase refused.
         #
