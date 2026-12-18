@@ -356,8 +356,9 @@ record is what is indexed, so a discovered item's fields count (a discovered ite
 time, which today is the end of the run for every event (see "Results"); a record field that is
 itself called `_time` cannot be reached. The default is `latestTime=_time`: the end of the last run
 that collected anything. A record without the path adds nothing. Values are text of at most 2048
-characters (no control character but tab) or finite numbers; a boolean, object, list or longer
-text is skipped, and the run logs one warning per key with the count. A collector keeps at most
+characters (no control character but tab, and no unpaired surrogate such as a JSON `\ud800` with
+no partner) or finite numbers; a boolean, object, list, longer text or text with an unpaired
+surrogate is skipped, and the run logs one warning per key with the count. A collector keeps at most
 24 keys, named with letters, digits, `_` or `-`, starting with a letter or `_`. A record holds at
 most 24 keys and 64 KB, keys set through the endpoint included: a value that would put it over is
 not saved, that key keeps its old value, the rest are saved, and the run logs a warning naming the

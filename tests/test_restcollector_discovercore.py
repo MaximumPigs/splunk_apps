@@ -425,6 +425,18 @@ def test_remove_discover_fields_wildcards_and_limits():
             discover.compile_removals(bad)
 
 
+
+@pytest.mark.parametrize("value", [5, 10 ** 400, float("nan"), ["Log*"], [None], {"a": None}],
+                         ids=["int", "huge int", "nan", "list", "list of None", "object of None"])
+def test_remove_discover_fields_that_is_not_text_is_refused_not_crashed_on(value):
+    """A JSON body can carry any shape; like every other setting it is refused as
+    "must be text", not an AttributeError on ``.strip()`` (found by the hostile sweep)."""
+    with pytest.raises(SettingError) as info:
+        discover.compile_removals(value)
+    assert str(info.value) == "remove_discover_fields: must be text"
+    assert refused({"remove_discover_fields": value}, PLAIN) == "remove_discover_fields: must be text"
+    assert discover.compile_removals(None) == ()
+
 def test_a_pathological_wildcard_pattern_is_matched_quickly():
     patterns = discover.compile_removals("*a" * 120 + "b")
     assert not discover.is_removed("a" * 5000, patterns)

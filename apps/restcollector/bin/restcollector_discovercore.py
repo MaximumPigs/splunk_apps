@@ -121,6 +121,10 @@ def _static_text(raw, name, kind):
 def compile_removals(text):
     """``remove_discover_fields``: comma-separated names, ``*`` matches any run of
     characters. Returns the names; ``is_removed`` matches them."""
+    if text is not None and not isinstance(text, str):
+        # A setting is text from the conf or the form; a number or list from a
+        # JSON body is refused like every other setting, not crashed on.
+        raise SettingError("remove_discover_fields", "must be text")
     text = (text or "").strip()
     if not text:
         return ()
