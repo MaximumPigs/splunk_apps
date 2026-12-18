@@ -52,6 +52,7 @@ from fillcontinuous_core import (  # noqa: E402
     check_range_order,
     field_names,
     fill,
+    is_bare_file_name,
     is_search_bound,
     parse_field_list,
     parse_field_name,
@@ -59,6 +60,7 @@ from fillcontinuous_core import (  # noqa: E402
     parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    refused_options_message,
     search_bound,
 )
 
@@ -190,6 +192,59 @@ class FillContinuousCommand(EventingCommand):
         self._search_bounds = []
         self._max_buckets = DEFAULT_MAX_BUCKETS
         self._max_rows = DEFAULT_MAX_ROWS
+        # Options splunklib would have refused, as (kind, name, value): see
+        # _protocol_v2_option_parser.
+        self._refused_options = []
+
+    def _protocol_v2_option_parser(self, arg):
+        """Keep a wrong option away from splunklib's own refusal.
+
+        splunklib answers an unknown name, or a value its setter refuses, with
+        "Unrecognized option" / "Illegal value" and a str.format call on the
+        text it typed. That says nothing of what the command takes, and a brace
+        in the name or value raises inside the renderer, so the search died with
+        only "exited unexpectedly". Such an argument is noted here and handed to
+        the SDK as a bare word, which it takes without complaint; prepare()
+        reports it, through write_error's arguments, before anything else.
+        """
+        result = super(FillContinuousCommand, self)._protocol_v2_option_parser(arg)
+        if len(result) == 1:
+            return result
+        name, value = result
+        option = self.options.get(str(name))
+        if option is None:
+            self._refused_options.append(("unknown", name, value))
+            return [arg]
+        if str(name) == "logging_configuration" and not is_bare_file_name(value):
+            # splunklib takes any path here, absolute or with .., and hands the
+            # file to logging's fileConfig: any search user could have it parse
+            # a file anywhere on the search head, and its parse error puts the
+            # file's first line (from $SPLUNK_HOME/etc/passwd, a password hash)
+            # in search.log. A bare name is looked up only in the app's own
+            # local/ and default/ folders, which only an admin can write.
+            self._refused_options.append(("illegal", name, value))
+            return [arg]
+        try:
+            # The SDK applies it again right after; the setters are idempotent.
+            option.value = value
+        except Exception:
+            # Not only ValueError: a logging configuration file that does not
+            # parse raises RuntimeError, KeyError and more from fileConfig, which
+            # splunklib would report as a bare traceback with no message.
+            self._refused_options.append(("illegal", name, value))
+            return [arg]
+        return result
+
+    def _option_names(self):
+        """``(listed, unlisted)``: this command's options, then the SDK's own."""
+        # splunklib copies its own options onto every subclass, so "declared in
+        # this class" is not enough: one a base class also declares is the SDK's.
+        bases = type(self).__mro__[1:]
+        own = [
+            item.name for key, item in vars(type(self)).items()
+            if isinstance(item, Option) and not any(key in vars(base) for base in bases)
+        ]
+        return own, [name for name in self.options if name not in own]
 
     def _fail(self, message):
         """Report a fatal, user-facing error and stop.
@@ -209,6 +264,10 @@ class FillContinuousCommand(EventingCommand):
         Only the first wrong option is reported, in a fixed order: splunkd
         shows one error message of the search anyway.
         """
+        if self._refused_options:
+            listed, unlisted = self._option_names()
+            self._fail(refused_options_message(self._refused_options, listed, unlisted))
+
         try:
             self._group_fields = self._resolve_group_fields()
         except FillContinuousError as error:

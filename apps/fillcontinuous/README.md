@@ -118,6 +118,22 @@ When an option is refused, the error names it and says what it accepts, with an
 example: the range of a whole number, the form of an epoch time, the characters
 of a field name. If several are wrong, the first is reported.
 
+An option the command does not take is refused the same way, with the closest
+option name when there is one and the options the command does take:
+`fillcontinuous span=1h maxbucket=10 by host` stops with `Unrecognized option:
+maxbucket=10 (did you mean maxbuckets?). fillcontinuous takes these options:
+span, fillvalue, marker, start, end, maxbuckets, maxrows, by.` Every unknown
+option is named in the one message, as many as fit with the list (splunkd shows
+255 characters of it; the rest are counted), and a brace in an option's name or
+value is shown as typed.
+
+The options every Splunk Python SDK command takes are checked too, and say what
+they take: `record=` and `show_configuration=` take true or false, and
+`logging_level=` a level such as `DEBUG`. `logging_configuration=` takes only
+the name of a file in the app's `local` or `default` folder: a path, absolute
+or with `..`, is refused before anything is read, so a search cannot have the
+command read other files on the search head.
+
 ### Calendar spans are rejected, not approximated
 
 `span=1mon`, `span=1q` and `span=1y` raise an error rather than being treated as
@@ -318,7 +334,7 @@ a square tile does not fit the 160x40 banner.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.15: 81 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.16: 81 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files

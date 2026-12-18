@@ -39,6 +39,7 @@ install or the vendored SDK on sys.path.
 
 import bisect
 import collections
+import difflib
 import math
 import re
 
@@ -54,12 +55,14 @@ __all__ = [
     "field_names",
     "fill",
     "infer_span",
+    "is_bare_file_name",
     "parse_field_list",
     "parse_field_name",
     "parse_limit",
     "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "refused_options_message",
     "shown",
 ]
 
@@ -178,6 +181,108 @@ def shown(text):
     if len(text) > _SHOWN_CHARS:
         text = text[:_SHOWN_CHARS] + "..."
     return text
+
+
+# The most of an error splunkd shows (see FillContinuousError): a refusal of
+# options is built to fit, so the list of options, which comes last, is seen.
+_MESSAGE_CHARS = 255
+
+# What splunklib's own options take. Theirs are the only setters that refuse a
+# value (the command's own options are checked in prepare()), so these are the
+# only names an "Illegal value" can carry.
+_SDK_OPTION_FORMS = {
+    "record": "true or false",
+    "show_configuration": "true or false",
+    "logging_level": "DEBUG, INFO, WARNING, ERROR, CRITICAL or NOTSET",
+    "logging_configuration": "a file name in the app's local or default folder",
+}
+
+
+def refused_options_message(refused, valid, also=()):
+    """The one error for options the command does not take or will not accept.
+
+    ``refused`` is a list of ``(kind, name, value)``: kind ``"unknown"`` for a
+    name the command has no option for, ``"illegal"`` for a name it has with a
+    value its setter refused. ``valid`` is the option names to offer, in the
+    order they are documented; ``also`` are names it takes but does not list
+    (splunklib's own ``record`` and ``logging_level``), which may still be
+    suggested. splunklib's own text is only "Unrecognized
+    option: name=value", which neither says what the command does take nor
+    notices a slip of one letter.
+
+    Unknown names are reported before illegal values, as the command's other
+    refusals report only the first wrong option: both in one message would not
+    fit in what splunkd shows. As many refusals are named as fit in
+    ``_MESSAGE_CHARS`` with the advice, and the rest are counted.
+
+    The name and value are whatever was typed, so they are cleaned and cut by
+    ``shown`` like every other echoed value. The caller must pass the result to
+    ``write_error`` as a format *argument*: splunklib renders messages with
+    str.format, so a brace in it would raise if it were the template.
+    """
+    unknown = [item for item in refused if item[0] == "unknown"]
+    if unknown:
+        lowered = {name.lower(): name for name in list(valid) + list(also)}
+        parts = []
+        for _, name, value in unknown:
+            part = shown("%s=%s" % (name, value))
+            # Case-folded: option names are lower case, so Span= is a slip of
+            # the shift key, and the suggestion should say so.
+            close = difflib.get_close_matches(str(name).lower(), list(lowered), n=1)
+            if close:
+                part += " (did you mean %s?)" % lowered[close[0]]
+            parts.append(part)
+        head = "Unrecognized option%s: " % ("s" if len(parts) > 1 else "")
+        # The whole list, not only the nearest name: when nothing is close, or
+        # the slip is not a spelling one, the list is what the person needs.
+        tail = ". fillcontinuous takes these options: %s." % ", ".join(valid)
+    else:
+        parts = []
+        for _, name, value in refused:
+            part = shown("%s=%s" % (name, value))
+            form = _SDK_OPTION_FORMS.get(str(name))
+            if form:
+                part += " (use %s)" % form
+            parts.append(part)
+        head = "Illegal value%s: " % ("s" if len(parts) > 1 else "")
+        tail = "."
+    return head + _fitted(parts, _MESSAGE_CHARS - len(head) - len(tail)) + tail
+
+
+def is_bare_file_name(value):
+    """Whether ``value`` names a file without saying where it is.
+
+    For splunklib's ``logging_configuration=``: a bare name is looked up only in
+    the app's own local/ and default/ folders, but splunklib also takes an
+    absolute path or one with ``..``, which reaches any file on the host.
+    """
+    text = str(value)
+    return (
+        text not in ("", ".", "..")
+        and "/" not in text
+        and "\\" not in text
+        and ":" not in text
+        and all(c.isprintable() for c in text)
+    )
+
+
+def _fitted(parts, room):
+    """``parts`` joined, as many as fit in ``room`` with a count of the rest.
+
+    The first is always named: one cut value and its suggestion fit by design,
+    which the unit suite holds with the longest name and value.
+    """
+    named = parts[:1]
+    for part in parts[1:]:
+        left = len(parts) - len(named) - 1
+        if len(", ".join(named + [part]) + _more(left)) > room:
+            break
+        named.append(part)
+    return ", ".join(named) + _more(len(parts) - len(named))
+
+
+def _more(count):
+    return " and %d more" % count if count > 0 else ""
 
 
 def _empty(name, give):

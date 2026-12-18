@@ -3,6 +3,8 @@
 These exercise the pure core only, so they run without Splunk or splunklib.
 """
 
+import re
+
 import pytest
 
 from fillcontinuous_core import (
@@ -25,6 +27,8 @@ from fillcontinuous_core import (
     parse_span,
     parse_splunk_tz,
     search_bound,
+    is_bare_file_name,
+    refused_options_message,
     shown,
 )
 
@@ -1573,3 +1577,131 @@ def test_all_time_notes_say_which_end_fell_back_and_why():
     assert all_time_note("end") == (
         "fillcontinuous end=latest: the search has no latest time "
         "(All time), so filling ends at the last bucket with data.")
+
+
+# ---------------------------------------------------------------------------
+# Options the command does not take, or takes with a value it refuses (item 273)
+# ---------------------------------------------------------------------------
+
+VALID_OPTIONS = ["span", "fillvalue", "marker", "start", "end", "maxbuckets", "maxrows", "by"]
+
+
+def test_an_unknown_option_gets_the_closest_name_and_the_whole_list():
+    text = refused_options_message([("unknown", "maxbucket", "10")], VALID_OPTIONS)
+    assert text.startswith("Unrecognized option: maxbucket=10 (did you mean maxbuckets?).")
+    assert text.endswith("fillcontinuous takes these options: " + ", ".join(VALID_OPTIONS) + ".")
+
+
+def test_an_unknown_option_with_no_close_name_still_gets_the_list():
+    text = refused_options_message([("unknown", "zzzzzz", "1")], VALID_OPTIONS)
+    assert "did you mean" not in text
+    assert text.startswith("Unrecognized option: zzzzzz=1.")
+    assert ", ".join(VALID_OPTIONS) in text
+
+
+def test_the_closest_name_ignores_case():
+    text = refused_options_message([("unknown", "Span", "1h")], VALID_OPTIONS)
+    assert "did you mean span?" in text
+
+
+def test_several_unknown_options_are_reported_together_once():
+    text = refused_options_message(
+        [("unknown", "maxbucket", "10"), ("unknown", "zzzzzz", "1"), ("unknown", "fillvalu", "x")],
+        VALID_OPTIONS,
+    )
+    assert text.startswith("Unrecognized options: maxbucket=10 (did you mean maxbuckets?), "
+                           "zzzzzz=1, fillvalu=x (did you mean fillvalue?).")
+    assert text.count("fillcontinuous takes these options") == 1
+
+
+def test_a_long_run_of_unknown_options_is_cut_and_counted():
+    refused = [("unknown", "o%d" % n, "1") for n in range(40)]
+    text = refused_options_message(refused, VALID_OPTIONS)
+    assert "o0=1" in text and "o39=1" not in text
+    assert re.search(r"o\d+=1 and \d+ more\. fillcontinuous takes", text), text
+    named = len(re.findall(r"o\d+=1", text))
+    assert "and %d more" % (40 - named) in text
+    assert len(text) <= 255
+    assert text.endswith(", ".join(VALID_OPTIONS) + ".")
+
+
+# splunkd shows 255 characters of an error: the list of options, which is the
+# advice, comes last and must survive the longest names, values and suggestions.
+LONGEST = "x" * 300
+
+
+@pytest.mark.parametrize("refused", [
+    [("unknown", "logging_configuratio" + LONGEST, LONGEST)],
+    [("unknown", "logging_configuratio", LONGEST)] * 2,
+    [("unknown", "show_configuratio", LONGEST), ("unknown", "logging_configuratio", LONGEST)]
+    + [("unknown", "maxbucket", LONGEST)] * 30,
+    [("illegal", "logging_level", LONGEST)] * 10,
+    [("illegal", "logging_configuration", LONGEST), ("illegal", "record", LONGEST)],
+])
+def test_a_refusal_of_options_fits_what_splunkd_shows_with_its_advice_last(refused):
+    text = refused_options_message(refused, VALID_OPTIONS, ["record", "logging_level",
+                                                              "logging_configuration",
+                                                              "show_configuration"])
+    assert len(text) <= 255, (len(text), text)
+    if refused[0][0] == "unknown":
+        assert text.endswith("fillcontinuous takes these options: "
+                             + ", ".join(VALID_OPTIONS) + ".")
+        if len(refused[0][1]) < 40:
+            assert "(did you mean logging_configuration?)" in text \
+                or "(did you mean show_configuration?)" in text, text
+    else:
+        assert re.search(r"\(use [^)]+\)( and \d+ more)?\.$", text), text
+    if len(refused) > 1:
+        assert re.search(r" and \d+ more", text) or text.count("x...") == len(refused), text
+
+
+def test_an_illegal_value_is_named_with_what_the_option_takes():
+    assert refused_options_message([("illegal", "record", "maybe")], VALID_OPTIONS) == (
+        "Illegal value: record=maybe (use true or false).")
+    assert refused_options_message([("illegal", "logging_level", "x}")], VALID_OPTIONS) == (
+        "Illegal value: logging_level=x} "
+        "(use DEBUG, INFO, WARNING, ERROR, CRITICAL or NOTSET).")
+    assert "a file name in the app's local or default folder" in refused_options_message(
+        [("illegal", "logging_configuration", "/etc/passwd")], VALID_OPTIONS)
+
+
+def test_several_illegal_values_are_said_together():
+    text = refused_options_message(
+        [("illegal", "record", "maybe"), ("illegal", "show_configuration", "no{")],
+        VALID_OPTIONS)
+    assert text == ("Illegal values: record=maybe (use true or false), "
+                    "show_configuration=no{ (use true or false).")
+
+
+def test_an_unknown_option_is_reported_before_an_illegal_value():
+    # Both would not fit in what splunkd shows; the command's other refusals
+    # report the first wrong option too.
+    text = refused_options_message(
+        [("illegal", "record", "maybe"), ("unknown", "maxbucket", "10")], VALID_OPTIONS)
+    assert "Illegal" not in text
+    assert text.startswith("Unrecognized option: maxbucket=10 (did you mean maxbuckets?).")
+
+
+def test_a_hostile_name_or_value_is_cleaned_and_cut():
+    text = refused_options_message(
+        [("unknown", "a\nb" + "x" * 500, "9" * 5000)], VALID_OPTIONS)
+    assert "\n" not in text
+    assert len(text) <= 255
+    assert "{" not in refused_options_message([("unknown", "a", "1")], VALID_OPTIONS)
+    text = refused_options_message([("unknown", "a\ud800", "\u2028\x85")], VALID_OPTIONS)
+    assert text.startswith("Unrecognized option: a?=??.")
+
+
+@pytest.mark.parametrize("value", [
+    "logging.conf", "fillcontinuous.logging.conf", "my conf.ini", "..conf",
+])
+def test_a_bare_file_name_is_one(value):
+    assert is_bare_file_name(value)
+
+
+@pytest.mark.parametrize("value", [
+    "", ".", "..", "/etc/passwd", "../../../etc/passwd", "local/logging.conf",
+    "..\\..\\x.conf", "C:x.conf", "a\x00b", "a\nb", "\ud800",
+])
+def test_a_path_is_not_a_bare_file_name(value):
+    assert not is_bare_file_name(value)

@@ -823,3 +823,178 @@ def test_the_window_is_read_as_the_file_is_on_the_last_chunk_not_at_getinfo(comm
     assert _epochs(command, [T0 + 3600]) == [T0, T0 + 3600]
     assert not [text for level, text in command.messages
                 if level == "INFO" and "All time" in text]
+
+
+# ---------------------------------------------------------------------------
+# An option the command does not take (item 273)
+# ---------------------------------------------------------------------------
+
+OWN_OPTIONS = "span, fillvalue, marker, start, end, maxbuckets, maxrows, by"
+
+
+def _parse(command, *arguments):
+    """Feed arguments through the SDK's own option loop, as getinfo does.
+
+    The loop is the SDK's (process_protocol_v2); only its first three lines are
+    repeated here, so what is under test is the command's parser override.
+    """
+    for argument in arguments:
+        result = command._protocol_v2_option_parser(argument)
+        if len(result) == 1:
+            command.fieldnames.append(str(result[0]))
+        else:
+            name, value = result
+            try:
+                command.options[str(name)].value = value
+            except KeyError:
+                raise AssertionError("an unknown option reached the SDK: " + argument)
+            except ValueError:
+                raise AssertionError("an illegal value reached the SDK: " + argument)
+
+
+def _refused(command, *arguments):
+    command.fieldnames = []
+    command._refused_options = []
+    command.messages[:] = []
+    _parse(command, *arguments)
+    with pytest.raises(SystemExit):
+        command.prepare()
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1, errors
+    return errors[0]
+
+
+def test_a_misspelled_option_is_reported_with_a_suggestion_and_the_options(command):
+    message = _refused(command, "span=1h", "maxbucket=10", "by", "host")
+    assert "Unrecognized option: maxbucket=10 (did you mean maxbuckets?)" in message
+    assert message.endswith(OWN_OPTIONS + ".")
+
+
+def test_a_brace_in_an_unknown_option_name_or_value_is_reported_as_typed(command):
+    assert "max{x}=10" in _refused(command, "max{x}=10", "by", "host")
+    assert "bogus=}{" in _refused(command, "span=1h", "bogus=}{", "by", "host")
+    assert "bogus={0}" in _refused(command, "bogus={0}", "by", "host")
+
+
+def test_several_unknown_options_are_reported_together(command):
+    message = _refused(command, "maxbucket=10", "maxrow=5", "by", "host")
+    assert "Unrecognized options: maxbucket=10 (did you mean maxbuckets?), maxrow=5" in message
+
+
+def test_an_illegal_value_for_an_sdk_option_is_reported_as_typed(command):
+    message = _refused(command, "record=a{b", "by", "host")
+    assert message.startswith("Illegal value: record=a{b")
+    assert "Illegal value: logging_level=x}" in _refused(command, "logging_level=x}", "by", "host")
+
+
+@pytest.mark.parametrize("value", [
+    "/etc/passwd", "../../../../../../etc/passwd", "local/../../../x.conf", "", "..",
+])
+def test_a_logging_configuration_outside_the_app_is_never_loaded(command, monkeypatch, value):
+    # splunklib takes any path and hands it to logging's fileConfig, whose
+    # parse error put the file's first line in search.log.
+    from splunklib.searchcommands import environment
+    loaded = []
+    monkeypatch.setattr(environment, "configure_logging",
+                        lambda *args: loaded.append(args) or (None, None))
+    message = _refused(command, "logging_configuration=" + value, "by", "host")
+    assert loaded == []
+    assert message.startswith("Illegal value: logging_configuration=")
+    assert message.endswith("(use a file name in the app's local or default folder).")
+
+
+def test_a_logging_configuration_that_does_not_load_is_an_illegal_value(command, monkeypatch):
+    # fileConfig raises RuntimeError (and KeyError and more), not ValueError:
+    # splunklib let it out as a bare traceback with no message.
+    from splunklib.searchcommands import environment
+
+    def broken(*args):
+        raise RuntimeError("logging.conf is invalid: {0} root:x:0:0")
+    monkeypatch.setattr(environment, "configure_logging", broken)
+    message = _refused(command, "logging_configuration=logging.conf", "by", "host")
+    assert message == ("Illegal value: logging_configuration=logging.conf "
+                       "(use a file name in the app's local or default folder).")
+
+
+def test_a_logging_configuration_in_the_app_is_still_taken(command, monkeypatch):
+    from splunklib.searchcommands import environment
+    loaded = []
+    monkeypatch.setattr(environment, "configure_logging",
+                        lambda *args: loaded.append(args) or (command.logger, "x"))
+    command.fieldnames = []
+    command._refused_options = []
+    _parse(command, "logging_configuration=fillcontinuous.logging.conf", "by", "host")
+    assert loaded and loaded[0][1] == "fillcontinuous.logging.conf"
+    assert command._refused_options == []
+
+
+def test_the_options_the_command_and_the_sdk_take_are_still_taken(command):
+    command.fieldnames = []
+    _parse(command, "span=1h", "maxbuckets=10", "logging_level=DEBUG", "record=f", "by", "host")
+    assert command.span == "1h" and command.maxbuckets == "10"
+    command.prepare()
+    assert command._max_buckets == 10
+
+
+def test_a_value_with_an_equals_sign_stays_whole(command):
+    command.fieldnames = []
+    _parse(command, "fillvalue=a=b", "by", "host")
+    assert command.fillvalue == "a=b"
+
+
+def test_a_bare_field_name_is_not_an_option(command):
+    command.fieldnames = []
+    _parse(command, "by", "host", "sourcetype")
+    assert command.fieldnames == ["by", "host", "sourcetype"]
+    command.prepare()
+    assert command._group_fields == ["host", "sourcetype"]
+
+
+# The real script, through the SDK's protocol: the unit tests above stand in for
+# splunkd, this one is the process splunkd would start. It is what showed that
+# the crash came out of the SDK's own loop, before prepare() could run.
+def _run_getinfo(tmp_path, *arguments):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = os.path.join(os.path.dirname(fillcontinuous.__file__), "fillcontinuous.py")
+    metadata = json.dumps({"action": "getinfo", "preview": False, "searchinfo": {
+        "args": ["fillcontinuous"] + list(arguments),
+        "raw_args": ["fillcontinuous"] + list(arguments),
+        "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
+        "search": "x", "sid": "1", "username": "u", "app": "a",
+        "maxresultrows": 50000, "splunk_version": "9.3.0"}}).encode()
+    run = subprocess.run(
+        [sys.executable, script],
+        input=b"chunked 1.0,%d,0\n" % len(metadata) + metadata,
+        capture_output=True, timeout=60,
+    )
+    reply = run.stdout.decode("utf-8", "replace")
+    body = json.loads(reply[reply.index("{"):]) if "{" in reply else {}
+    messages = [text for level, text in body.get("inspector", {}).get("messages", [])
+                if level == "ERROR"]
+    return run, messages
+
+
+@pytest.mark.parametrize("arguments,expected", [
+    (("span=1h", "maxbucket=10", "by", "host"), "did you mean maxbuckets?"),
+    (("span=1h", "max{x}=10", "by", "host"), "max{x}=10"),
+    (("span=1h", "maxbuckets=}{", "by", "host"), None),
+    (("record=a{b", "by", "host"), "Illegal value: record=a{b (use true or false)."),
+    (("logging_configuration=/etc/passwd", "by", "host"),
+     "Illegal value: logging_configuration=/etc/passwd (use a file name"),
+    (("logging_configuration=../../../../../../../../etc/passwd", "by", "host"),
+     "Illegal value: logging_configuration="),
+])
+def test_the_script_answers_a_wrong_option_with_one_readable_error(tmp_path, arguments, expected):
+    run, messages = _run_getinfo(tmp_path, *arguments)
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    assert b"root:" not in run.stderr + run.stdout, run.stderr.decode()
+    assert len(messages) == 1, (messages, run.stderr.decode())
+    if expected is None:
+        assert "maxbuckets=" in messages[0]      # refused in prepare(), as before
+    else:
+        assert expected in messages[0]
+        assert "fillcontinuous takes these options" in messages[0] or "Illegal" in messages[0]

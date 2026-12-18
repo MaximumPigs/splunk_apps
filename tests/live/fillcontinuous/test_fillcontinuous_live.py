@@ -707,6 +707,45 @@ def test_a_span_too_large_to_represent_is_refused(splunk):
 
 
 # ---------------------------------------------------------------------------
+# An option the command does not take (item 273)
+# ---------------------------------------------------------------------------
+
+LISTED = "span, fillvalue, marker, start, end, maxbuckets, maxrows, by"
+
+
+@pytest.mark.parametrize("option,expected", [
+    ("maxbucket=10", ["Unrecognized option: maxbucket=10", "did you mean maxbuckets?"]),
+    ("Span=1h", ["did you mean span?"]),
+    ("zzzzzz=1", ["Unrecognized option: zzzzzz=1"]),
+    ("max{x}=10", ["Unrecognized option: max{x}=10"]),
+    ("bogus={0}", ["Unrecognized option: bogus={0}"]),
+    ('bogus="}{"', ["bogus=}{"]),
+    ("record=a{b", ["Illegal value: record=a{b (use true or false)."]),
+    ("logging_configuration=/etc/passwd",
+     ["Illegal value: logging_configuration=/etc/passwd (use a file name in the app's "
+      "local or default folder)."]),
+    ("logging_configuration=../../../../../../../../etc/passwd",
+     ["Illegal value: logging_configuration=", "local or default folder)."]),
+])
+def test_a_wrong_option_says_what_the_command_takes(splunk, option, expected):
+    # Before item 273 the first said only "Unrecognized option: maxbucket=10"
+    # and the others ended in "External search command exited unexpectedly".
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h %s by host" % option)
+    for banned in ("Traceback", "exited unexpectedly", "root:"):
+        assert banned not in text, text
+    for part in expected:
+        assert part in text, text
+    if "Illegal" not in text:
+        assert LISTED in text, text
+
+
+def test_two_unknown_options_are_reported_in_one_message(splunk):
+    text = _error_text(
+        splunk, SPARSE + " | fillcontinuous span=1h maxbucket=10 maxrow=5 by host")
+    assert "Unrecognized options: maxbucket=10 (did you mean maxbuckets?), maxrow=5" in text, text
+
+
+# ---------------------------------------------------------------------------
 # start=earliest and end=latest read the search's own time range (item 270)
 # ---------------------------------------------------------------------------
 
