@@ -47,7 +47,8 @@ import restcollector_template_core as template
 MAX_URL_LENGTH = 8192
 MAX_BODY_LENGTH = 65536
 MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50,
-             "discover_params": 100, "discover_headers": 50}
+             "discover_params": 100, "discover_headers": 50, "auth_request_params": 50,
+             "refresh_grant_params": 50}
 MAX_NAME_LENGTH = 256
 MAX_VALUE_LENGTH = 8192
 MAX_DATA_FIELD_LENGTH = 1024
@@ -102,13 +103,13 @@ AVAILABLE_ROOTS = ("earliest", "latest")
 # same name never replaces one, or an API response could change which secret
 # or token is sent.
 RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
-TOKEN_TYPES = ("login", "google_service_account")
-AUTH_TYPES = ("none", "basic", "login", "google_service_account")
+TOKEN_TYPES = ("login", "oauth", "google_service_account")
+AUTH_TYPES = ("none", "basic", "login", "oauth", "google_service_account")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
-    "token": "uses ${token}, which needs an account with authentication = login or "
-             "google_service_account (see the README's Accounts)",
+    "token": "uses ${token}, which needs an account with authentication = login, "
+             "oauth or google_service_account (see the README's Accounts)",
     "secret": "uses ${secret:<name>}, which needs an account (see the README's Accounts)",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
@@ -302,13 +303,15 @@ SIGN_IN_NO_STATE = ("uses ${state.<key>}, which the sign-in settings cannot use:
 
 
 def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False,
-                     no_state=None):
+                     no_state=None, reasons=None):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
     Every root is checked here, not in the parser, so a later feature adds its
     own without touching it. With ``item_fields`` a name that is not a root is a
     field of the discovered item; the reserved names keep their meaning.
+    ``reasons`` replaces the reason ``LATER_ROOTS`` gives for a root, for a setting
+    where that advice would be wrong (it tells a sign-in request to use a token type).
     """
     prefix = where + ": " if where else ""
     try:
@@ -320,7 +323,8 @@ def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields
             continue
         if item_fields and root not in RESERVED_ROOTS:
             continue
-        reason = no_state if root == "state" and no_state else LATER_ROOTS.get(root)
+        reason = (no_state if root == "state" and no_state
+                  else (reasons or {}).get(root) or LATER_ROOTS.get(root))
         if reason is None:
             reason = ("unknown placeholder; the placeholders are %s" % ", ".join(roots))
         raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
@@ -388,7 +392,7 @@ def _url_authority(url):
 HEADER_SETTINGS = ("collect_headers", "auth_request_headers", "discover_headers")
 
 
-def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
+def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False, reasons=None):
     """Parse ``collect_params`` / ``collect_headers``: a JSON array of
     ``{"name": ..., "value": ...}`` objects, in order. Returns ``[(name, value)]``.
     """
@@ -434,7 +438,8 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
             # ${secret:...}, so no credential is typed into a plain input.
             if name.lower() in REFUSED_HEADERS and not (
                     name.lower() == "authorization" and "secret" in compile_template(
-                        value, setting, "%s: the value" % where, roots, item_fields).roots):
+                        value, setting, "%s: the value" % where, roots, item_fields,
+                        reasons=reasons).roots):
                 raise SettingError(
                     setting, "%s: this header is not accepted (credentials do not belong in "
                     "a plain input: Authorization is accepted only with a ${secret:<name>} in its "
@@ -449,8 +454,10 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
         # Header names stay literal (the name check above refuses "{"); a
         # parameter name may hold placeholders.
         if not headers:
-            compile_template(name, setting, "%s: the name" % where, roots, item_fields)
-        compile_template(value, setting, "%s: the value" % where, roots, item_fields)
+            compile_template(name, setting, "%s: the name" % where, roots, item_fields,
+                             reasons=reasons)
+        compile_template(value, setting, "%s: the value" % where, roots, item_fields,
+                         reasons=reasons)
         pairs.append((name, value))
     return pairs
 

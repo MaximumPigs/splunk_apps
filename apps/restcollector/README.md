@@ -623,7 +623,7 @@ collect_url = https://api.example.com/v1/${region}/orders
 
 ## Accounts
 
-An account holds the credentials of one API: an authentication type (`none`, `basic`, `login` or
+An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth` or
 `google_service_account`), that type's settings, and its secrets. It is defined once, and each collector names
 it with `account = <name>`, so the same credentials are not typed again for every collector
 that calls the API, and rotating a password is done in one place. A collector with no
@@ -632,8 +632,8 @@ that calls the API, and rotating a password is done in one place. A collector wi
 **Where it is kept.** The settings are one stanza of `restcollector_accounts.conf` (see
 `README/restcollector_accounts.conf.spec`); the secrets are in `storage/passwords` under this
 app, with the realm `restcollector_account_<name>` and the secret's name as the user name:
-`password` for the password of `basic` and `login`, `service_account_key` for the key of
-`google_service_account`, and any other name for a secret you use
+`password` for the password of `basic` and `login`, `client_secret` and `refresh_token` for `oauth`,
+`service_account_key` for the key of `google_service_account`, and any other name for a secret you use
 through `${secret:<name>}` (an API key, for example). A secret is never in a conf file. The
 conf and the secrets can be read and changed only by `admin` and `sc_admin`
 (`metadata/default.meta`). A collector reads only its own account's realm, so `${secret:<name>}`
@@ -658,8 +658,8 @@ JSON, and a call is made with the signed-in user's own permissions:
 | `POST /services/restcollector/accounts/<name>` with `{"action": "update", ...}` | Replaces the account's settings: 200 with `{"account": {...}}`. |
 | `POST /services/restcollector/accounts/<name>` with `{"action": "delete"}` | 200 `{"deleted": "<name>"}`, or 409 when a collector uses it. |
 
-An account in an answer is its name, its `authentication`, the settings of that type, `password_set`
-or `service_account_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
+An account in an answer is its name, its `authentication`, the settings of that type, `password_set`,
+`client_secret_set` and `refresh_token_set`, or `service_account_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
 holds:
 
 ```
@@ -683,12 +683,12 @@ one. Other secrets go in `secrets`, an object of names and values, where a value
 ```
 
 A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
-most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password` and
-`service_account_key` are set with their own fields, not in `secrets`.
+most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password`, `client_secret`,
+`refresh_token` and `service_account_key` are set with their own fields, not in `secrets`.
 
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
-password (or the service account key) when the new type does not use it (`none`, or a `login`
+password (or the client secret and refresh token, or the service account key) when the new type does not use it (`none`, or a `login`
 whose sign-in never uses `${password}`); named secrets are kept, including one that is called
 `password` or `service_account_key` on an account of another type. `basic`, and `login` when its sign-in uses `${password}`,
 cannot be created, or updated, with no password given or stored (`password is required for basic`).
@@ -765,6 +765,55 @@ JSON body needs `|json` on each value inside a string
 (`{"username":"${username|json}","password":"${password|json}"}`): without it a
 password holding a `"` or a `\` makes the body invalid JSON.
 `auth_request_headers` are sent with the sign-in request only.
+
+**`oauth`.** For an API whose token comes from an OAuth 2.0 token endpoint. The account holds
+`login_url` (shown as "Token URL" on the page; https only, no placeholders) and the secret
+`client_secret` (required). Each run gets one access token and sends it as `auth_header` with
+`authorize_expression` (`Authorization: Bearer <token>` by default), and `${token}` is available in a
+collector's templates as for `login`. `token_attribute` (default `access_token`) is the dotted path of
+the token in the JSON answer.
+
+```
+[idp]
+authentication = oauth
+login_url = https://idp.example.com/oauth/token
+auth_request_params = [{"name":"grant_type","value":"client_credentials"},{"name":"client_id","value":"my-client"}]
+```
+
+The client secret is stored with the endpoint (`"client_secret": "..."`; see "Accounts") and is never
+returned. **The token request** is a POST to `login_url`, form-encoded, whose fields are
+`auth_request_params` (a JSON array of name and value objects, up to 50; blank sends
+`grant_type=client_credentials`; the client id goes here) and then the client secret, which the app
+adds itself under the name `client_secret_param` (default `client_secret`; it cannot be `refresh_token`). A parameter with that name is
+refused when the account is saved, as is one that repeats a name, and so is a run whose `${secret:...}` in a parameter name comes out as that name. `auth_request_headers` are sent with
+the token and refresh requests only.
+
+**Refresh.** When the account holds a `refresh_token` secret (an administrator may set one on the
+account), a run asks for its token with a **refresh request**: a POST to `refresh_url` (default
+`login_url`) with `refresh_grant_params` (blank sends `grant_type=refresh_token`), then the stored
+`refresh_token=` and the client secret, as RFC 6749 section 6 asks of a confidential client. If the
+server refuses the refresh token (HTTP 400, 401 or 403) the run logs one WARNING (`the stored refresh
+token of the account idp was refused (HTTP 401, invalid_token); getting a token with auth_request_params
+instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
+answer that is not JSON or has no token) ends the run. A refresh token that the server returns is read
+from `refresh_token_field` (default `refresh_token`; a dotted path) and used for the rest of the run.
+
+**Rotation.** With `rotate_refresh_token = true` (a checkbox on the page; default false), each refresh
+token the server returns that differs from the one held is saved to the account's `refresh_token` secret,
+so the next run starts from it; the first one a token request returns is saved too. With rotation off
+the app never writes to `storage/passwords`. If a save fails the run logs one ERROR (`the new refresh
+token of the account idp could not be saved to storage/passwords (HTTP 403); ...`) and carries on with
+the new token for that run, so it still counts as successful; the next run falls back to the token
+request if the old refresh token no longer works. Collectors that share an account share its refresh
+token: with a server that revokes the old token on rotation, one that rotated first makes another's
+refresh be refused, which it recovers from with the token request. Changing `login_url` or
+`refresh_url` of an account removes its stored refresh token (unless the same save sets a new one), so
+a token issued by one server is never sent to another.
+
+**Secrets cannot be used in templates.** `${secret:client_secret}` and `${secret:refresh_token}` are
+refused in every template of an account of this type and of its collectors (the run ends before any
+request, with `... is sent with the token request only; it cannot be used in a template`): the app
+sends both to the token server itself. The tokens are masked in logs and events like every secret.
 
 **`google_service_account`.** For Google APIs that take a service account. The account holds
 `scopes` (one or more, separated by spaces or commas), an optional `subject` (the email address of
@@ -848,7 +897,7 @@ collector that uses it with `account = <name>` and
 works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
 collector with no account cannot use it. A secret is read once per run.
 
-**When a request is answered 401.** The input signs in again (`login`), gets a new token with the key read
+**When a request is answered 401.** The input signs in again (`login`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
 again (`google_service_account`) or reads the password again (`basic`, so a changed password is
 picked up) and retries that one
 request once. A second 401 ends the run with `the server answered HTTP 401 again
@@ -864,14 +913,19 @@ has no password or no secret that the run uses (`the account orders_api has no p
 it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
 refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
-or the sign-in response is over 1 MiB.
+or the sign-in response is over 1 MiB. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
 **What a role needs.** Accounts and their secrets are limited to `admin` and `sc_admin` by this
 app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop other roles from
 reading them. The input reads its account and secrets with its own session, so collecting needs no
-extra role.
+extra role. The one write the input makes is the save of a rotated refresh token (`oauth` with
+`rotate_refresh_token` on; with it off the input never writes). It is made with the input's own session
+and needs the same write access to this app's secrets that `admin` and `sc_admin` have: on the dev Splunk
+the save worked with the input's session, a role holding only `edit_storage_passwords`, or only
+`admin_all_objects`, was refused, and a role holding both (with `list_storage_passwords`) was allowed. When the save is refused the
+run says so in one ERROR line and carries on with the new token.
 
-Out of scope for now: OAuth with refresh tokens and request signing (HMAC) are not built yet.
+Out of scope for now: request signing (HMAC) is not built yet. For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
 
 ## Logging
 

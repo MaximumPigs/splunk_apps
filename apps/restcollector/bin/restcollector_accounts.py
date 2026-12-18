@@ -135,9 +135,6 @@ class Accounts(object):
         self._call(remove)
 
     # secrets ---------------------------------------------------------
-    def _entity_key(self, account, field):
-        return _quoted(entity_name(account_realm(account), field))
-
     def all_secret_names(self):
         """``{account: {secret name}}``, and never a value.
 
@@ -161,20 +158,12 @@ class Accounts(object):
         return self.all_secret_names().get(account, set())
 
     def write_secret(self, account, field, value):
-        """Create the secret, or replace it when it exists. This is the call a
-        rotated token (a later authentication type) is saved with."""
+        """Create the secret, or replace it when it exists (the call a rotated
+        refresh token is saved with too: ``restcollector_secrets.write_entry``)."""
         realm = account_realm(account)
 
         def write():
-            try:
-                self._service.storage_passwords.create(value, field, realm)
-            except binding.HTTPError as exc:
-                if exc.status != 409:
-                    raise
-                client.StoragePassword(
-                    self._service,
-                    binding.UrlEncoded("storage/passwords/", skip_encode=True)
-                    + self._entity_key(account, field), skip_refresh=True).update(password=value)
+            secrets.write_entry(self._service, realm, field, value)
         self._call(write)
 
     def delete_secret(self, account, field):

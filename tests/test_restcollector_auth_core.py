@@ -52,10 +52,10 @@ def login(**more):
     (login(authorize_expression="${token} ${earliest}"), "authorize_expression", "unknown placeholder"),
     (login(login_body="x" * 65537), "login_body", "at most 65536"),
     (login(login_body="a=${nope}"), "login_body", "unknown placeholder"),
-    (login(login_body="a=${token}"), "login_body", "authentication = login"),
+    (login(login_body="a=${token}"), "login_body", "the sign-in request cannot use"),
     (login(auth_request_headers="not json"), "auth_request_headers", "JSON array"),
     (login(auth_request_headers='[{"name":"Host","value":"x"}]'), "auth_request_headers", "not accepted"),
-    (login(auth_request_headers='[{"name":"X","value":"${token}"}]'), "auth_request_headers", "authentication = login"),
+    (login(auth_request_headers='[{"name":"X","value":"${token}"}]'), "auth_request_headers", "the sign-in request cannot use"),
     ({"authentication": "BASIC", "username": "a" * 257}, "username", "at most 256"),
     ({"authentication": "basic", "username": "a\nb"}, "username", "control characters"),
     ({"authentication": "basic", "username": 5}, "username", "must be text"),
@@ -448,8 +448,10 @@ def test_an_account_of_each_type_is_parsed_with_the_settings_it_reads():
 def test_the_settings_each_type_reads_cover_every_account_setting():
     assert set(auth.ACCOUNT_SETTINGS) == set(core.AUTH_TYPES)
     assert set(auth.ACCOUNT_SETTING_NAMES) == (set(auth.ACCOUNT_SETTINGS["login"])
+                                               | set(auth.ACCOUNT_SETTINGS["oauth"])
                                                | set(auth.ACCOUNT_SETTINGS["google_service_account"]))
-    assert auth.TYPE_SECRET_NAMES == ("password", "service_account_key")
+    assert auth.TYPE_SECRET_NAMES == ("client_secret", "password", "refresh_token",
+                                      "service_account_key")
     assert auth.ACCOUNT_SETTINGS["basic"] == ("username",) and auth.ACCOUNT_SETTINGS["none"] == ()
 
 

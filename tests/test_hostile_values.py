@@ -35,6 +35,7 @@ import restcollector_auth_core as auth_core
 import restcollector_collectorscore as collectorscore
 import restcollector_core as rc
 import restcollector_discovercore as discover
+import restcollector_http as rc_http
 import restcollector_paginationcore as paging
 import restcollector_retrycore as retry
 import restcollector_settingscore as settingscore
@@ -124,6 +125,23 @@ REGISTRY = {
     "restcollector_auth_core.parse_account": reader(
         lambda v: auth_core.parse_account(v), takes=OBJECT_ONLY, refusals=SETTING,
         fields=("authentication",) + auth_core.ACCOUNT_SETTING_NAMES),
+    "restcollector_auth_core.parse_scopes": reader(
+        lambda v: auth_core.parse_scopes(v), takes=TEXT_OR_NONE, refusals=SETTING),
+    "restcollector_auth_core.parse_subject": reader(
+        lambda v: auth_core.parse_subject(v), takes=TEXT_OR_NONE, refusals=SETTING),
+    "restcollector_auth_core.parse_service_account_key": reader(
+        lambda v: auth_core.parse_service_account_key(v), takes=TEXT_ONLY, refusals=SETTING),
+    # A token answer is bytes off the wire; its refusal is an AuthError with fixed text.
+    "restcollector_auth_core.parse_oauth_answer": reader(
+        lambda v: auth_core.parse_oauth_answer(
+            auth_core.parse_account({"authentication": "oauth",
+                                     "login_url": "https://idp.example.test/token"}),
+            rc_http.Response(200, "application/json", v, ())),
+        takes=BODY, refusals=(auth_core.AuthError,)),
+    "restcollector_auth_core.parse_token_response": reader(
+        lambda v: auth_core.parse_token_response(
+            rc_http.Response(200, "application/json", v, ())),
+        takes=BODY, refusals=(auth_core.AuthError,)),
     "restcollector_core.parse_flag": reader(
         lambda v: rc.parse_flag(v, "flag", True), takes=OBJECT_ONLY, refusals=SETTING,
         fields=("flag",)),

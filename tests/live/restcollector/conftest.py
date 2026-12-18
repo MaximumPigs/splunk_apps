@@ -215,3 +215,15 @@ def mock_credentials(mock_url):
                     "this is a failure, not a skip: authentication was not observed.")
     return user, password
 
+
+
+@pytest.fixture(scope="session")
+def mock_client(mock_url):
+    """(client id, client secret) the mock's OAuth token endpoint accepts, from the
+    environment; never printed."""
+    client_id = os.environ.get("RESTCOLLECTOR_MOCK_CLIENT_ID", "")
+    secret = os.environ.get("RESTCOLLECTOR_MOCK_CLIENT_SECRET", "")
+    if not client_id or not secret:
+        pytest.fail("RESTCOLLECTOR_MOCK_CLIENT_ID and RESTCOLLECTOR_MOCK_CLIENT_SECRET are not set; "
+                    "this is a failure, not a skip: OAuth was not observed.")
+    return client_id, secret

@@ -436,7 +436,21 @@ require([
         showProblem(form, key, found[key] || '');
     }
 
+    // A true/false setting: a checkbox that stores the words the conf holds. The stored word is what it
+    // was opened with, so ticking and unticking again leaves the form as it was.
+    function flagControl(form, setting) {
+        var started = form.values[setting.name] || '';
+        var $box = el('input', 'rc-checkbox').attr('type', 'checkbox');
+        $box.prop('checked', /^(?:true|1|yes|t|on)$/i.test($.trim(started)));
+        $box.on('change', function () {
+            form.values[setting.name] = $box.prop('checked') ? 'true' : (/^(?:true|1|yes|t|on)$/i.test($.trim(started)) ? 'false' : started);
+            recheck(form, setting.name);
+        });
+        return $box;
+    }
+
     function settingControl(form, setting) {
+        if (setting.kind === 'flag') { return flagControl(form, setting); }
         var $control = setting.kind === 'textarea' || setting.kind === 'pairs'
             ? el('textarea', 'rc-input rc-textarea').attr('rows', setting.kind === 'pairs' ? '4' : '5')
             : el('input', 'rc-input').attr('type', 'text');

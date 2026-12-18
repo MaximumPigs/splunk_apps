@@ -727,13 +727,14 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
 
 def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush=None,
             read_secret=None, clock=time.monotonic, wall=time.time, stop=None, open_store=None,
-            read_account=None):
+            read_account=None, write_secret=None):
     """One run of one collector. Returns True when it succeeded.
 
     The collector's ``account`` is resolved first, before any request:
     ``read_account(name)`` returns the account's settings or None, and
     ``read_secret(name)`` a secret of that account or None (called only when the
-    run needs one).
+    run needs one). ``write_secret(name, value)`` saves a rotated refresh token (called
+    only by an OAuth account with Rotate refresh token on).
 
     Never raises: the SDK would write ``str(exception)`` (and a traceback) to
     splunkd.log, and an exception's text can hold the URL.
@@ -823,8 +824,13 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         # Before the first request of any kind, so a store that cannot be read
         # costs nothing but this run (a collector with discover reads per item).
         unit = tracking.begin() if tracking and discover.type == "none" else None
+        def say(level, text):
+            # What a run says about its token: the session knows no collector name.
+            log.log(level, "collector %s: %s", name, text)
+
         session = auth_core.AuthSession(auth, account, read_secret or unreadable, send, redactor,
-                                        clock=clock, wall=wall)
+                                        clock=clock, wall=wall, write_secret=write_secret,
+                                        report=say)
         session.start()
         path = os.path.join(checkpoint_dir, core.checkpoint_name(stanza))
         now = int(time.time()) if now is None else int(now)
@@ -986,6 +992,18 @@ class RestCollector(Script):
                 return readers[account](name)
             return read_secret
 
+        writers = {}
+
+        def secret_writer(account):
+            # Built on first use: only a rotation that finds a new token calls it.
+            def write_secret(name, value):
+                if account not in writers:
+                    writers[account] = secrets.make_writer(
+                        inputs.metadata.get("server_uri"), inputs.metadata.get("session_key"),
+                        account)
+                return writers[account](name, value)
+            return write_secret
+
         store = []
 
         def open_store():
@@ -1017,7 +1035,8 @@ class RestCollector(Script):
                     break
                 account = (params.get("account") or "").strip() if isinstance(params.get("account"), str) else ""
                 collect(stanza, params, checkpoint_dir, ew, read_secret=secret_reader(account),
-                        read_account=read_account, open_store=open_store)
+                        read_account=read_account, open_store=open_store,
+                        write_secret=secret_writer(account))
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)

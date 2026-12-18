@@ -263,6 +263,13 @@
     width: 280px;
 }
 
+#restcollector-configuration .rc-checkbox {
+    width: 18px;
+    height: 18px;
+    margin: 2px 0;
+    accent-color: var(--rc-accent);
+}
+
 #restcollector-configuration .rc-textarea {
     max-width: 720px;
     font-family: monospace;

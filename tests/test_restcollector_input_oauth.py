@@ -1,0 +1,343 @@
+"""Whole runs of a collector whose account is OAuth (a fake transport and a fake token
+server and secret store): the token and refresh requests, the 401 path, rotation and its
+write-back, and that no secret or token reaches a log record, an event or the last-run
+record."""
+import json
+import logging
+import os
+import urllib.parse
+
+import pytest
+
+import restcollector as rc
+import restcollector_auth_core as auth_core
+import restcollector_core as core
+from test_restcollector_input import (  # noqa: F401  (env is a fixture)
+    FakeWriter, Reply, Transport, env, log_text, run, sent, state_file)
+
+API = "https://api.example.test/records"
+TOKEN_URL = "https://idp.example.test/oauth/token"
+REFRESH_URL = "https://idp.example.test/oauth/refresh"
+OAUTH = {"collect_url": API, "authentication": "oauth", "login_url": TOKEN_URL,
+         "auth_request_params": '[{"name":"grant_type","value":"client_credentials"},'
+                                '{"name":"client_id","value":"cid-1"}]',
+         "refresh_grant_params": '[{"name":"grant_type","value":"refresh_token"},'
+                                 '{"name":"client_id","value":"cid-1"}]',
+         "retry_type": "disabled"}
+CLIENT_SECRET = "client-secret-Q7x9"
+STORED_RT = "stored-refresh-AAAA1111"
+NEW_RT = "rotated-refresh-BBBB2222"
+
+
+def token_reply(access="access-0001", refresh=None, **more):
+    body = {"access_token": access, "token_type": "Bearer", "expires_in": 300}
+    if refresh is not None:
+        body["refresh_token"] = refresh
+    body.update(more)
+    return Reply(json.dumps(body).encode())
+
+
+def refusal(status, code="invalid_grant", description="SECRET-DETAIL"):
+    return Reply(json.dumps({"error": code, "error_description": description}).encode(),
+                 status=status)
+
+
+class Store:
+    """A dict-backed secret store whose writes are recorded."""
+
+    def __init__(self, **held):
+        self.values = dict({"client_secret": CLIENT_SECRET}, **held)
+        self.writes = []
+        self.fail = None
+
+    def write(self, name, value):
+        if self.fail is not None:
+            raise self.fail
+        self.writes.append((name, value))
+        self.values[name] = value
+
+
+def go(env, answers, params=None, store=None, **kwargs):
+    store = store or Store()
+    transport = Transport(*answers)
+    ok, writer = run(env, transport, dict(OAUTH, **(params or {})), secrets=store.values,
+                     write_secret=store.write, **kwargs)
+    return ok, writer, transport, store
+
+
+def form_of(transport, index):
+    return urllib.parse.parse_qsl(sent(transport, index)[3], keep_blank_values=True)
+
+
+def test_without_a_stored_refresh_token_one_token_request_then_the_token_is_sent(env):
+    ok, writer, transport, store = go(env, [token_reply(refresh=NEW_RT), Reply(b'[{"id":1},{"id":2}]')])
+    assert ok and len(writer.events) == 2 and len(transport.requests) == 2
+    method, url, headers, _ = sent(transport, 0)
+    assert (method, url) == ("POST", TOKEN_URL)
+    assert headers["content-type"] == "application/x-www-form-urlencoded"
+    assert form_of(transport, 0) == [("grant_type", "client_credentials"), ("client_id", "cid-1"),
+                                     ("client_secret", CLIENT_SECRET)]
+    assert sent(transport, 1)[1] == API
+    assert sent(transport, 1)[2]["authorization"] == "Bearer access-0001"
+    # rotation is off: a refresh token the server returns is never written
+    assert store.writes == []
+
+
+def test_a_stored_refresh_token_is_used_first_at_the_refresh_url(env):
+    params = {"refresh_url": REFRESH_URL}
+    ok, writer, transport, store = go(env, [token_reply("fresh-9999"), Reply(b'[{"id":1}]')], params,
+                                      Store(refresh_token=STORED_RT))
+    assert ok and len(transport.requests) == 2
+    assert sent(transport, 0)[1] == REFRESH_URL
+    assert form_of(transport, 0) == [("grant_type", "refresh_token"), ("client_id", "cid-1"),
+                                     ("refresh_token", STORED_RT), ("client_secret", CLIENT_SECRET)]
+    assert sent(transport, 1)[2]["authorization"] == "Bearer fresh-9999"
+    assert store.writes == []
+
+
+def test_the_refresh_goes_to_the_token_url_when_there_is_no_refresh_url(env):
+    ok, _, transport, _ = go(env, [token_reply(), Reply()], store=Store(refresh_token=STORED_RT))
+    assert ok and sent(transport, 0)[1] == TOKEN_URL
+    assert ("refresh_token", STORED_RT) in form_of(transport, 0)
+
+
+def test_rotation_writes_the_new_refresh_token_once(env):
+    ok, _, transport, store = go(env, [token_reply(refresh=NEW_RT), Reply()],
+                                 {"rotate_refresh_token": "true"}, Store(refresh_token=STORED_RT))
+    assert ok and store.writes == [("refresh_token", NEW_RT)]
+    assert "saved the new refresh token of the account orders" in log_text(env)
+    assert NEW_RT not in log_text(env)
+
+
+def test_rotation_writes_the_first_token_a_token_request_returns(env):
+    ok, _, _, store = go(env, [token_reply(refresh=NEW_RT), Reply()], {"rotate_refresh_token": "true"})
+    assert ok and store.writes == [("refresh_token", NEW_RT)]
+
+
+def test_the_same_refresh_token_back_is_not_written_again(env):
+    ok, _, _, store = go(env, [token_reply(refresh=STORED_RT), Reply()],
+                         {"rotate_refresh_token": "true"}, Store(refresh_token=STORED_RT))
+    assert ok and store.writes == []
+
+
+def test_an_answer_without_a_refresh_token_keeps_the_stored_one(env):
+    ok, _, _, store = go(env, [token_reply(), Reply()], {"rotate_refresh_token": "true"},
+                         Store(refresh_token=STORED_RT))
+    assert ok and store.writes == [] and store.values["refresh_token"] == STORED_RT
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_a_refused_stored_refresh_token_falls_back_to_the_token_request_once(env, status):
+    ok, writer, transport, store = go(
+        env, [refusal(status, "invalid_token"), token_reply("access-2"), Reply(b'[{"id":1}]')],
+        store=Store(refresh_token=STORED_RT))
+    assert ok and len(writer.events) == 1 and len(transport.requests) == 3
+    assert ("refresh_token", STORED_RT) in form_of(transport, 0)
+    assert ("grant_type", "client_credentials") in form_of(transport, 1)
+    assert sent(transport, 2)[2]["authorization"] == "Bearer access-2"
+    text = log_text(env)
+    assert ("WARNING collector my_collector: the stored refresh token of the account orders was "
+            "refused (HTTP %d, invalid_token); getting a token with auth_request_params "
+            "instead" % status) in text
+    assert "SECRET-DETAIL" not in text and STORED_RT not in text
+
+
+def test_a_token_request_refused_after_the_fallback_ends_the_run_with_fixed_text(env):
+    ok, writer, transport, _ = go(
+        env, [refusal(401, "invalid_token"), refusal(401, "invalid_client")],
+        store=Store(refresh_token=STORED_RT))
+    assert not ok and writer.events == [] and len(transport.requests) == 2
+    text = log_text(env)
+    assert "the token request was refused (HTTP 401, invalid_client); check the client secret of " \
+           "the account orders" in text
+    assert "SECRET-DETAIL" not in text and CLIENT_SECRET not in text
+    assert not os.path.exists(state_file(env))
+
+
+@pytest.mark.parametrize("answer", [Reply(status=500), Reply(b"junk"), Reply(b'{"x":1}'),
+                                    Reply(status=429)])
+def test_other_refresh_failures_end_the_run_without_a_fallback(env, answer):
+    ok, writer, transport, _ = go(env, [answer], store=Store(refresh_token=STORED_RT))
+    assert not ok and writer.events == [] and len(transport.requests) == 1
+    assert not os.path.exists(state_file(env))
+
+
+def test_a_wrong_client_secret_names_the_account_and_indexes_nothing(env):
+    ok, writer, transport, _ = go(env, [refusal(401, "invalid_client")])
+    assert not ok and writer.events == [] and len(transport.requests) == 1
+    assert "invalid_client" in log_text(env) and "account orders" in log_text(env)
+
+
+def test_a_missing_client_secret_names_the_account_and_sends_nothing(env):
+    store = Store()
+    del store.values["client_secret"]
+    ok, _, transport, _ = go(env, [], store=store)
+    assert not ok and transport.requests == []
+    assert "the account orders has no secret client_secret" in log_text(env)
+
+
+PAGED = {"data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url"}
+
+
+def page(records, next_url=None):
+    return Reply(json.dumps({"items": records, "next_url": next_url}).encode())
+
+
+@pytest.mark.parametrize("failing", [0, 1, 2])
+def test_a_401_on_any_page_refreshes_once_and_retries_that_page(env, failing):
+    pages = [page([1, 2], "/records?cursor=2"), page([3, 4], "/records?cursor=4"), page([5])]
+    answers = [token_reply("access-1", refresh=STORED_RT)]
+    for number, reply in enumerate(pages):
+        if number == failing:
+            answers += [Reply(status=401), token_reply("access-2"), reply]
+        else:
+            answers.append(reply)
+    ok, writer, transport, _ = go(env, answers, PAGED)
+    assert ok and [e.data for e in writer.events] == ["1", "2", "3", "4", "5"]
+    # token, then the pages; the failing one asked again after one refresh with the token in hand
+    refresh = failing + 2
+    assert ("grant_type", "refresh_token") in form_of(transport, refresh)
+    assert ("refresh_token", STORED_RT) in form_of(transport, refresh)
+    assert sent(transport, refresh + 1)[2]["authorization"] == "Bearer access-2"
+    assert "a request was answered HTTP 401; got a new token (with the refresh token)" in log_text(env)
+
+
+def test_a_401_without_a_refresh_token_asks_for_a_new_token_once(env):
+    answers = [token_reply("access-1"), Reply(status=401), token_reply("access-2"), Reply(b'[{"a":1}]')]
+    ok, writer, transport, _ = go(env, answers)
+    assert ok and len(writer.events) == 1
+    assert ("grant_type", "client_credentials") in form_of(transport, 2)
+    assert sent(transport, 3)[2]["authorization"] == "Bearer access-2"
+    assert "got a new token (with auth_request_params)" in log_text(env)
+
+
+def test_a_refused_refresh_on_the_401_path_falls_back_to_the_token_request(env):
+    answers = [token_reply("access-1", refresh=STORED_RT), Reply(status=401), refusal(400, "invalid_grant"),
+               token_reply("access-3"), Reply(b'[{"a":1}]')]
+    ok, writer, transport, _ = go(env, answers)
+    assert ok and len(writer.events) == 1
+    assert ("grant_type", "client_credentials") in form_of(transport, 3)
+    assert sent(transport, 4)[2]["authorization"] == "Bearer access-3"
+
+
+def test_a_second_401_fails_the_run_and_does_not_move_the_range(env):
+    answers = [token_reply("access-1"), Reply(status=401), token_reply("access-2"), Reply(status=401)]
+    ok, writer, _, _ = go(env, answers)
+    assert not ok and writer.events == []
+    assert "HTTP 401 again after signing in again" in log_text(env)
+    assert not os.path.exists(state_file(env))
+
+
+def test_a_rotated_token_got_on_the_401_path_is_written_and_used_next(env):
+    answers = [token_reply("access-1", refresh="rt-one-1111"), Reply(status=401),
+               token_reply("access-2", refresh="rt-two-2222"), Reply(b"[]")]
+    store = Store()
+    go(env, answers, {"rotate_refresh_token": "true"}, store)
+    assert store.writes == [("refresh_token", "rt-one-1111"), ("refresh_token", "rt-two-2222")]
+
+
+@pytest.mark.parametrize("failure", [auth_core.SecretStoreError(403), auth_core.SecretStoreError(0)])
+def test_a_failed_write_back_is_one_error_line_and_the_run_carries_on(env, failure):
+    store = Store(refresh_token=STORED_RT)
+    store.fail = failure
+    ok, writer, transport, _ = go(env, [token_reply(refresh=NEW_RT), Reply(b'[{"id":1}]')],
+                                  {"rotate_refresh_token": "true"}, store)
+    assert ok and len(writer.events) == 1
+    assert sent(transport, 1)[2]["authorization"] == "Bearer access-0001"
+    lines = [line for line in log_text(env).splitlines() if "could not be saved" in line]
+    assert len(lines) == 1 and " ERROR collector my_collector: " in lines[0]
+    assert "the new refresh token of the account orders could not be saved to storage/passwords" in lines[0]
+    # Only a refusal says what the session lacks.
+    assert (auth_core.WRITE_ACCESS in lines[0]) == (failure.status == 403)
+    assert ("(HTTP 403)" in lines[0]) == (failure.status == 403)
+    assert NEW_RT not in log_text(env)
+
+
+def test_the_token_can_be_used_in_a_template_and_the_two_secrets_cannot(env):
+    ok, _, transport, _ = go(env, [token_reply("access-1"), Reply(b"[]")],
+                             {"collect_params": '[{"name":"t","value":"${token}"}]'})
+    assert ok and sent(transport, 1)[1].endswith("t=access-1")
+    for name in ("client_secret", "refresh_token"):
+        params = {"collect_headers": '[{"name":"X-Leak","value":"${secret:%s}"}]' % name}
+        ok, _, transport, _ = go(env, [token_reply("access-1")], params, Store(refresh_token=STORED_RT))
+        assert not ok
+        assert "cannot be used in a template" in log_text(env)
+        # only the token request was sent: the collect request failed while it was built
+        assert len(transport.requests) == 1
+        assert sent(transport, 0)[1] == TOKEN_URL
+
+
+def test_a_named_secret_in_the_token_request_is_sent(env):
+    params = {"auth_request_params": '[{"name":"audience","value":"${secret:aud}"}]'}
+    store = Store(aud="https://aud.example.test")
+    ok, _, transport, _ = go(env, [token_reply(), Reply()], params, store)
+    assert ok and ("audience", "https://aud.example.test") in form_of(transport, 0)
+
+
+class Capture(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+        if record.exc_info:
+            self.messages.append(repr(record.exc_info[1]))
+
+
+MATERIAL = [CLIENT_SECRET, STORED_RT, NEW_RT, "access-1", "access-2", "Bearer access-1", "Bearer access-2",
+            urllib.parse.quote(CLIENT_SECRET)]
+SCENARIOS = [
+    ("ok", {}, lambda: [token_reply("access-1", refresh=NEW_RT), Reply(b'[{"id":1}]')], {}),
+    ("rotation", {"rotate_refresh_token": "true"},
+     lambda: [token_reply("access-1", refresh=NEW_RT), Reply(b'[{"id":1}]')], {"refresh_token": STORED_RT}),
+    ("rotation write fails", {"rotate_refresh_token": "true"},
+     lambda: [token_reply("access-1", refresh=NEW_RT), Reply(b'[{"id":1}]')], {"fail": True}),
+    ("refresh refused", {}, lambda: [refusal(401, "invalid_token", STORED_RT + CLIENT_SECRET),
+                                     token_reply("access-1"), Reply(b"[]")], {"refresh_token": STORED_RT}),
+    ("token refused", {}, lambda: [refusal(401, "invalid_client", CLIENT_SECRET)], {}),
+    ("401 twice", {}, lambda: [token_reply("access-1", refresh=STORED_RT), Reply(status=401),
+                               token_reply("access-2"), Reply(status=401)], {}),
+    ("bad answer", {}, lambda: [Reply(b"junk")], {}),
+    ("echoing server", {}, lambda: [token_reply("access-1"),
+                                    Reply(json.dumps({"a": "Bearer access-1", "b": CLIENT_SECRET}).encode())], {}),
+]
+
+
+@pytest.mark.parametrize("name,params,answers,held", SCENARIOS, ids=[s[0] for s in SCENARIOS])
+def test_no_log_record_event_or_status_holds_a_secret_or_token(env, name, params, answers, held):
+    """A capturing handler placed before the redacting filter fails if any code path formats a
+    value into a record (the filter is only the second layer)."""
+    capture = Capture()
+    rc.log.handlers.insert(0, capture)
+    level = rc.log.level
+    rc.log.setLevel(logging.DEBUG)
+    store = Store(**{k: v for k, v in held.items() if k != "fail"})
+    if held.get("fail"):
+        store.fail = auth_core.SecretStoreError(403)
+    try:
+        ok, writer, transport, _ = go(env, answers(), params, store)
+    finally:
+        rc.log.setLevel(level)
+        rc.log.removeHandler(capture)
+    assert capture.messages
+    blob = "\n".join(capture.messages + [e.data for e in writer.events] + [log_text(env)])
+    status = os.path.join(env["checkpoints"], core.status_name("restcollector://my_collector"))
+    if os.path.exists(status):
+        blob += open(status, encoding="utf-8").read()
+    for value in MATERIAL:
+        assert value not in blob, (name, value[:8])
+
+
+def test_the_values_do_not_carry_over_to_the_next_run(env):
+    go(env, [token_reply(refresh=NEW_RT), Reply()])
+    assert not rc.redactor.active
+
+
+def test_an_old_refresh_token_does_not_stay_in_the_session_of_the_next_run(env):
+    # Two runs of one collector: the second starts from what the store holds, not from memory.
+    store = Store()
+    go(env, [token_reply(refresh=NEW_RT), Reply()], {"rotate_refresh_token": "true"}, store)
+    assert store.values["refresh_token"] == NEW_RT
+    _, _, transport, _ = go(env, [token_reply("access-2"), Reply()], {"rotate_refresh_token": "true"}, store)
+    assert ("refresh_token", NEW_RT) in form_of(transport, 0)

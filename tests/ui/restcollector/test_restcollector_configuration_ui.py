@@ -322,6 +322,69 @@ def _level(client):
     return client.request("GET", "/services/restcollector/settings")["logging"]["loglevel"]
 
 
+# ----------------------------------------------------------- OAuth
+
+CLIENT_SECRET = "ui-client-secret-7391"
+
+
+def test_an_oauth_account_is_made_with_the_rotation_box_and_no_secret_is_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("oauth")
+    expect(page.locator('label[for="rc-f-login_url"]')).to_contain_text("Token URL")
+    box = page.locator("#rc-f-rotate_refresh_token")
+    expect(box).to_have_attribute("type", "checkbox")
+    expect(box).not_to_be_checked()
+    expect(page.locator("#rc-f-client_secret")).to_have_attribute("type", "password")
+    shot(page, "configuration-account-form-oauth")
+    # The token URL and the client secret are required: nothing is sent without them.
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-login_url-error")).to_have_text("Token URL is required.")
+    expect(page.locator("#rc-f-client_secret-error")).to_have_text("Client secret is required.")
+    assert accounts.stanza(name) is None
+    page.locator("#rc-f-login_url").fill("https://idp.example.test/oauth/token")
+    page.locator("#rc-f-client_secret").fill(CLIENT_SECRET)
+    box.check()
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("OAuth")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Client secret: set")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Refresh token: not set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "oauth" and stored["rotate_refresh_token"] in ("true", "1")  # the conf REST shows a boolean as 1
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    # Editing shows the box ticked and the secret as set, never its value.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-rotate_refresh_token")).to_be_checked()
+    expect(page.locator("#rc-f-client_secret")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line").first).to_have_text("Set")
+    page.locator("#rc-f-rotate_refresh_token").uncheck()
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["rotate_refresh_token"] in ("false", "0")
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_the_rotation_box_is_reached_with_tab_and_toggled_with_space(open_view, accounts):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-authentication").select_option("oauth")
+    box = page.locator("#rc-f-rotate_refresh_token")
+    box.focus()
+    page.keyboard.press("Space")
+    expect(box).to_be_checked()
+    page.keyboard.press("Space")
+    expect(box).not_to_be_checked()
+
+
 def test_saving_the_log_level_posts_the_choice_and_says_when_it_applies(open_view, sandbox, shot):
     before = _level(sandbox.client)
     wanted = "WARNING" if before != "WARNING" else "ERROR"

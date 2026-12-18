@@ -1087,3 +1087,80 @@ def test_basic_and_login_still_draw_only_their_own_password_field(node, tmp_path
         probe=["#rc-f-password", "#rc-f-service_account_key", '[data-fid="key-file"]'])
     assert len(probe(page, "#rc-f-password")) == 1
     assert probe(page, "#rc-f-service_account_key") == [] and probe(page, '[data-fid="key-file"]') == []
+
+
+# ------------------------------------------------------------- the OAuth type
+
+OAUTH_SELECT = {"fill": "#rc-f-authentication", "value": "oauth", "change": True}
+
+
+def oauth_account(rotate="true", held=("client_secret", "refresh_token")):
+    return accountscore.to_public(
+        "idp", {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+                "rotate_refresh_token": rotate}, set(held))
+
+
+def test_choosing_oauth_draws_its_fields_with_a_checkbox_for_rotation(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, OAUTH_SELECT], probe=[
+        FORM_FIELDS, "#rc-f-rotate_refresh_token", 'label[for="rc-f-login_url"]', "#rc-f-client_secret"])
+    assert page["errors"] == [], failures(page)
+    assert fields(page) == [
+        "name", "authentication", "login_url", "auth_request_params", "client_secret_param", "token_attribute",
+        "auth_header", "authorize_expression", "auth_request_headers", "refresh_token_field",
+        "rotate_refresh_token", "refresh_url", "refresh_grant_params", "client_secret", "refresh_token",
+        "newname", "newvalue"]
+    box = probe(page, "#rc-f-rotate_refresh_token")[0]
+    assert box["attrs"]["type"] == "checkbox"
+    assert "rc-f-rotate_refresh_token-help" in box["attrs"]["aria-describedby"]
+    assert texts(page, 'label[for="rc-f-login_url"]')[0].startswith("Token URL")
+    assert probe(page, "#rc-f-client_secret")[0]["attrs"]["type"] == "password"
+
+
+def test_an_oauth_form_asks_for_the_token_url_and_the_client_secret_and_sends_nothing(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT, {"click": ".rc-save"}],
+        probe=["#rc-f-login_url-error", "#rc-f-client_secret-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-login_url-error") == ["Token URL is required."]
+    assert texts(page, "#rc-f-client_secret-error") == ["Client secret is required."]
+
+
+def test_ticking_rotation_sends_true_and_leaving_it_alone_sends_nothing_checked(node, tmp_path):
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT,
+             {"fill": "#rc-f-login_url", "value": "https://idp.example.test/token"},
+             {"fill": "#rc-f-client_secret", "value": "the-client-secret"}]
+    saved = {ACCOUNTS: {"json": {"account": oauth_account()}}}
+    page = configuration(node, tmp_path, steps=steps + [{"check": "#rc-f-rotate_refresh_token"}, {"click": ".rc-save"}],
+                         post_answers=saved)
+    body = json.loads(posts(page)[0]["data"])
+    assert body["rotate_refresh_token"] == "true" and body["client_secret"] == "the-client-secret"
+    assert body["authentication"] == "oauth" and "refresh_token" not in body
+    page = configuration(node, tmp_path, steps=steps + [{"click": ".rc-save"}], post_answers=saved)
+    assert json.loads(posts(page)[0]["data"])["rotate_refresh_token"] == ""
+    page = configuration(node, tmp_path, steps=steps + [{"check": "#rc-f-rotate_refresh_token"},
+                                                       {"uncheck": "#rc-f-rotate_refresh_token"}, {"click": ".rc-save"}],
+                         post_answers=saved)
+    assert json.loads(posts(page)[0]["data"])["rotate_refresh_token"] == ""
+
+
+def test_editing_an_oauth_account_shows_the_box_ticked_and_the_secrets_as_set(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(oauth_account())
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="idp"] .rc-edit'}],
+                         probe=["#rc-f-rotate_refresh_token:checked", ".rc-secret-line"])
+    assert len(probe(page, "#rc-f-rotate_refresh_token:checked")) == 1
+    assert texts(page, ".rc-secret-line") == ["Set", "Set"]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="idp"] .rc-edit'}, {"uncheck": "#rc-f-rotate_refresh_token"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/idp": {"json": {"account": oauth_account("false")}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["rotate_refresh_token"] == "false" and "client_secret" not in body and "refresh_token" not in body
+
+
+def test_an_oauth_account_that_has_rotation_off_shows_the_box_unticked(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(oauth_account("false"))
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="idp"] .rc-edit'}],
+                         probe=["#rc-f-rotate_refresh_token:checked", "#rc-f-rotate_refresh_token"])
+    assert probe(page, "#rc-f-rotate_refresh_token:checked") == []
+    assert len(probe(page, "#rc-f-rotate_refresh_token")) == 1

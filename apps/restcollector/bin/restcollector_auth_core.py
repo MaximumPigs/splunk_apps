@@ -15,8 +15,8 @@
 # the License.
 
 """Pure logic of authentication for the restcollector input: ``none``,
-``basic``, ``login`` and ``google_service_account``, as the settings of an
-account.
+``basic``, ``login``, ``oauth`` and ``google_service_account``, as the
+settings of an account.
 
 An account is defined once (restcollector_accounts.conf and the secrets in
 storage/passwords) and each collector names one. ``parse_account`` is the one
@@ -87,11 +87,16 @@ ACCOUNT_SETTINGS = {
     "basic": ("username",),
     "login": ("username", "login_url", "login_body", "token_from_header", "token_attribute",
               "auth_header", "authorize_expression", "auth_request_headers"),
+    "oauth": ("login_url", "auth_request_params", "client_secret_param", "token_attribute",
+              "auth_header", "authorize_expression", "auth_request_headers",
+              "refresh_token_field", "rotate_refresh_token", "refresh_url",
+              "refresh_grant_params"),
     "google_service_account": ("scopes", "subject"),
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
 # The secret each type keeps under its own name (reported as ``<name>_set``).
 TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",),
+                "oauth": ("client_secret", "refresh_token"),
                 "google_service_account": ("service_account_key",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
 
@@ -108,6 +113,11 @@ AUTH_TYPE_LABELS = {
                          "each request. ${token} is then also available in a collector's URL, "
                          "parameters, headers and body. A 401 answer causes one sign-in again "
                          "and one retry."),
+    "oauth": ("OAuth", "Gets an access token at the token URL once per run: with the stored refresh "
+                       "token when the account holds one, else with the token request parameters "
+                       "and the client secret. ${token} is then also available in a collector's "
+                       "URL, parameters, headers and body. A 401 answer causes one refresh (or one "
+                       "new token request) and one retry."),
     "google_service_account": (
         "Google service account",
         "Signs a JWT with the service account's key and exchanges it at Google's token endpoint "
@@ -159,8 +169,68 @@ ACCOUNT_FIELDS = {
                                      '${username}, ${password} and ${secret:<name>} are replaced '
                                      'in values.'},
 }
+DEFAULT_TOKEN_PARAMS = '[{"name": "grant_type", "value": "client_credentials"}]'
+DEFAULT_REFRESH_PARAMS = '[{"name": "grant_type", "value": "refresh_token"}]'
+DEFAULT_CLIENT_SECRET_PARAM = "client_secret"
+DEFAULT_ACCESS_TOKEN_FIELD = "access_token"
+DEFAULT_REFRESH_TOKEN_FIELD = "refresh_token"
+ACCOUNT_FIELDS.update({
+    "auth_request_params": {
+        "label": "Token request parameters", "kind": "pairs", "max_length": core.MAX_BODY_LENGTH,
+        "help": 'Form fields sent with the token request: a JSON array of {"name": "...", '
+                '"value": "..."} objects, up to 50. Put the client id here. ${secret:<name>} is '
+                'replaced in values. The client secret is added by the app. Blank sends '
+                'grant_type=client_credentials.'},
+    "client_secret_param": {
+        "label": "Client secret field name", "kind": "text", "max_length": core.MAX_NAME_LENGTH,
+        "default": DEFAULT_CLIENT_SECRET_PARAM,
+        "help": "The name of the form field the client secret is sent as, in the token request "
+                "and in the refresh request. Blank uses client_secret."},
+    "refresh_token_field": {
+        "label": "Refresh token attribute", "kind": "text",
+        "max_length": core.MAX_DATA_FIELD_LENGTH, "default": DEFAULT_REFRESH_TOKEN_FIELD,
+        "help": "The dotted path of the refresh token in the JSON answer. Blank uses "
+                "refresh_token."},
+    "rotate_refresh_token": {
+        "label": "Rotate refresh token", "kind": "flag", "max_length": 5,
+        "help": "Tick it when the server issues a new refresh token with each refresh: every new "
+                "one is saved to the account's secrets, so the next run starts from it. Off, "
+                "nothing is ever written back."},
+    "refresh_url": {
+        "label": "Refresh URL", "kind": "url", "max_length": core.MAX_URL_LENGTH,
+        "help": "Optional. The https:// URL a refresh is sent to (POST). Blank uses the token "
+                "URL. It takes no ${...} placeholders."},
+    "refresh_grant_params": {
+        "label": "Refresh request parameters", "kind": "pairs", "max_length": core.MAX_BODY_LENGTH,
+        "help": 'Form fields sent with the refresh request: a JSON array of {"name": "...", '
+                '"value": "..."} objects, up to 50. The refresh token and the client secret are '
+                'added by the app. Blank sends grant_type=refresh_token.'},
+})
+# What an OAuth account shows differently from the sign-in type that shares the field.
+TYPE_FIELD_OVERRIDES = {"oauth": {
+    "login_url": {"label": "Token URL",
+                  "help": "Required. The https:// URL the token request is sent to (POST). It "
+                          "takes no ${...} placeholders."},
+    "token_attribute": {"default": DEFAULT_ACCESS_TOKEN_FIELD,
+                        "help": "The dotted path of the access token in the JSON answer, for "
+                                "example data.token. Blank uses access_token."},
+    "auth_request_headers": {"label": "Token request headers",
+                             "help": 'Headers sent with the token and refresh requests only: a '
+                                     'JSON array of {"name": "...", "value": "..."} objects, up '
+                                     'to 50. ${secret:<name>} is replaced in values.'},
+}}
+
+
+def field_for(kind, field):
+    """The form's description of one setting of an account type: the shared one,
+    with what that type words differently."""
+    entry = dict(ACCOUNT_FIELDS[field])
+    entry.update(TYPE_FIELD_OVERRIDES.get(kind, {}).get(field, {}))
+    return entry
+
+
 REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url"),
-                     "google_service_account": ("scopes",)}
+                     "oauth": ("login_url",), "google_service_account": ("scopes",)}
 SECRET_FIELDS = {
     "service_account_key": {
         "label": "Service account key (JSON)", "kind": "json_key",
@@ -170,13 +240,44 @@ SECRET_FIELDS = {
     "password": {"label": "Password",
                  "help": "Stored in Splunk's secret store and never shown again. Leave it blank "
                          "when editing to keep the stored one."},
+    "client_secret": {
+        "label": "Client secret",
+        "help": "Stored in Splunk's secret store and never shown again. Leave it blank when "
+                "editing to keep the stored one."},
+    "refresh_token": {
+        "label": "Refresh token",
+        "help": "Optional. A refresh token to start from. Stored in Splunk's secret store and "
+                "never shown again. With Rotate refresh token on, each new one the server "
+                "returns is saved here. Leave it blank when editing to keep the stored one."},
 }
 # Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
 # when its body or headers use ${password}, which the default body does.
-SECRET_REQUIRED = {"basic": ("password",), "google_service_account": ("service_account_key",)}
+SECRET_REQUIRED = {"basic": ("password",), "oauth": ("client_secret",),
+                   "google_service_account": ("service_account_key",)}
 
 LOGIN_ROOTS = ("username", "password", "secret")
 AUTHORIZE_ROOTS = ("token", "secret")
+# An OAuth account's requests have no user name or password: only secrets.
+OAUTH_ROOTS = ("secret",)
+REFRESH_FIELD = "refresh_token"
+# What a placeholder these requests cannot use is told instead of core.LATER_ROOTS, whose advice
+# (use an account of a token type) is wrong for the request that gets the token.
+SIGN_IN_REASONS = {"token": "uses ${token}, which the sign-in request cannot use: it is the "
+                            "request that gets the token"}
+OAUTH_REASONS = {
+    "token": "uses ${token}, which the token and refresh requests cannot use: they are the "
+             "requests that get the token",
+    "username": "uses ${username}, which an OAuth account does not have; type the client id "
+                "into the token request parameters",
+    "password": "uses ${password}, which an OAuth account does not have; the app adds the "
+                "client secret to the token and refresh requests itself",
+}
+# What the write-back of a rotated refresh token needs of the input's session. Observed on a live
+# Splunk (see the README's "What a role needs"): a role that holds only one of the
+# capabilities (edit_storage_passwords, admin_all_objects) is refused with HTTP 403, because this
+# app's [passwords] write access is admin and sc_admin; both together are allowed, and so is the
+# input's own session.
+WRITE_ACCESS = "write access to this app's storage/passwords (the admin and sc_admin roles have it)"
 
 
 # ---------------------------------------------------------------- errors
@@ -294,8 +395,9 @@ class RedactingFilter(logging.Filter):
 AuthSettings = namedtuple("AuthSettings", [
     "type", "username", "login_url", "body_template", "login_headers",
     "token_from_header", "token_attribute", "auth_header", "authorize_template",
-    "uses_password", "scopes", "subject",
-], defaults=((), ""))
+    "uses_password", "scopes", "subject", "client_secret_param", "token_params", "refresh_url",
+    "refresh_params", "refresh_token_field", "rotate",
+], defaults=((), "", "", [], "", [], "", False))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -389,6 +491,8 @@ def parse_account(raw):
                                 authorize_template=core.compile_template(
                                     DEFAULT_AUTHORIZE, "authorize_expression",
                                     roots=AUTHORIZE_ROOTS, no_state=core.SIGN_IN_NO_STATE))
+    if kind == "oauth":
+        return _parse_oauth(raw)
     username = _text(raw, "username")
     if not username:
         raise core.SettingError("username", "is required when authentication is %s" % kind)
@@ -417,14 +521,16 @@ def parse_account(raw):
     if len(body_text) > core.MAX_BODY_LENGTH:
         raise core.SettingError("login_body", "must be at most %d characters" % core.MAX_BODY_LENGTH)
     _storable(body_text, "login_body")
-    body_template = core.compile_template(body_text, "login_body", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE)
+    body_template = core.compile_template(body_text, "login_body", roots=LOGIN_ROOTS,
+                                          no_state=core.SIGN_IN_NO_STATE, reasons=SIGN_IN_REASONS)
 
     headers = core.parse_pairs(_text(raw, "auth_request_headers"), "auth_request_headers",
-                               LOGIN_ROOTS)
+                               LOGIN_ROOTS, reasons=SIGN_IN_REASONS)
     uses_password = "password" in body_template.roots
     for _, value in headers:
         uses_password = uses_password or "password" in core.compile_template(
-            value, "auth_request_headers", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE).roots
+            value, "auth_request_headers", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE,
+            reasons=SIGN_IN_REASONS).roots
 
     from_header = _header_name(raw, "token_from_header")
     attribute = _text(raw, "token_attribute")
@@ -458,6 +564,107 @@ def parse_account(raw):
     return result
 
 
+def _dotted_path(raw, name, default):
+    """A dotted path into a JSON answer (blank: ``default``)."""
+    path = _text(raw, name) or default
+    if len(path) > core.MAX_DATA_FIELD_LENGTH or any(
+            not part or any(ord(c) < 32 or ord(c) == 127 for c in part)
+            for part in path.split(".")):
+        raise core.SettingError(name, "must be a dotted path such as data.token with no empty "
+                                      "part, at most %d characters" % core.MAX_DATA_FIELD_LENGTH)
+    return path
+
+
+def _form_pairs(raw, name, default, reserved):
+    """The form fields of a token or refresh request: ``[(name, value)]``.
+    ``reserved`` are the names the app adds itself from the account's secrets, which
+    a pair must not replace (a second copy would be sent beside the real one)."""
+    text = _text(raw, name)
+    pairs = core.parse_pairs(text or default, name, OAUTH_ROOTS, reasons=OAUTH_REASONS)
+    seen = set()
+    for number, (key, value) in enumerate(pairs, 1):
+        _storable(key, name)
+        _storable(value, name)
+        if key in reserved and not text:
+            # The clash is with a default the admin did not type: name what they did type.
+            raise core.SettingError("client_secret_param", "%s is already sent by the default "
+                                                           "of %s; choose another name"
+                                    % (key, name))
+        if key in reserved:
+            raise core.SettingError(name, "entry %d: %s is added by the app from the account's "
+                                          "secret; remove it" % (number, key))
+        if key in seen:
+            raise core.SettingError(name, "entry %d: this name is listed twice" % number)
+        seen.add(key)
+    return pairs
+
+
+def _parse_authorize(raw):
+    """``(auth_header, authorize_template)`` of a type that sends a token in a header."""
+    auth_header = _header_name(raw, "auth_header", DEFAULT_AUTH_HEADER)
+    if auth_header.lower() in HOP_BY_HOP:
+        raise core.SettingError("auth_header", "is set by the request itself and cannot carry "
+                                               "the token")
+    authorize = _text(raw, "authorize_expression") or DEFAULT_AUTHORIZE
+    if len(authorize) > core.MAX_VALUE_LENGTH:
+        raise core.SettingError("authorize_expression", "must be at most %d characters"
+                                % core.MAX_VALUE_LENGTH)
+    template_ = core.compile_template(authorize, "authorize_expression", roots=AUTHORIZE_ROOTS,
+                                      no_state=core.SIGN_IN_NO_STATE, reasons=OAUTH_REASONS)
+    if "token" not in template_.roots:
+        raise core.SettingError("authorize_expression", "must contain ${token}, where the token "
+                                                        "goes")
+    return auth_header, template_
+
+
+def _https_setting(raw, name):
+    url = _text(raw, name)
+    if "${" in url:
+        raise core.SettingError(name, "position %d: takes no placeholders; type the URL out"
+                                % (url.index("${") + 1))
+    if url:
+        core.check_https_url(url, name)
+    return url
+
+
+def _parse_oauth(raw):
+    login_url = _https_setting(raw, "login_url")
+    if not login_url:
+        # Say what the setting must be, as the sign-in type does for an empty one.
+        core.check_https_url(login_url, "login_url")
+    refresh_url = _https_setting(raw, "refresh_url")
+    secret_param = _text(raw, "client_secret_param") or DEFAULT_CLIENT_SECRET_PARAM
+    if len(secret_param) > core.MAX_NAME_LENGTH:
+        raise core.SettingError("client_secret_param", "must be at most %d characters"
+                                % core.MAX_NAME_LENGTH)
+    if any(ord(c) < 32 or ord(c) == 127 for c in secret_param):
+        raise core.SettingError("client_secret_param", "must not contain control characters")
+    if secret_param == REFRESH_FIELD:
+        # The refresh request would carry two refresh_token fields, one of them the client
+        # secret, and a server that reads that one would take the secret for the token.
+        raise core.SettingError("client_secret_param", "cannot be refresh_token: the refresh "
+                                                       "request sends the refresh token under "
+                                                       "that name")
+    token_params = _form_pairs(raw, "auth_request_params", DEFAULT_TOKEN_PARAMS, (secret_param,))
+    refresh_params = _form_pairs(raw, "refresh_grant_params", DEFAULT_REFRESH_PARAMS,
+                                 (secret_param, REFRESH_FIELD))
+    attribute = _dotted_path(raw, "token_attribute", DEFAULT_ACCESS_TOKEN_FIELD)
+    refresh_field = _dotted_path(raw, "refresh_token_field", DEFAULT_REFRESH_TOKEN_FIELD)
+    rotate = core.parse_flag(raw, "rotate_refresh_token", False)
+    headers = core.parse_pairs(_text(raw, "auth_request_headers"), "auth_request_headers",
+                               OAUTH_ROOTS, reasons=OAUTH_REASONS)
+    for _, value in headers:
+        _storable(value, "auth_request_headers")
+    auth_header, authorize_template = _parse_authorize(raw)
+    result = NO_AUTH._replace(
+        type="oauth", login_url=login_url, login_headers=headers, token_attribute=attribute,
+        auth_header=auth_header, authorize_template=authorize_template,
+        client_secret_param=secret_param, token_params=token_params, refresh_url=refresh_url,
+        refresh_params=refresh_params, refresh_token_field=refresh_field, rotate=rotate)
+    check_with_samples(result)
+    return result
+
+
 def required_secrets(auth):
     """The type secrets an account must hold for its settings to work: the
     password of a basic account, and of a login one that uses ``${password}``."""
@@ -465,7 +672,15 @@ def required_secrets(auth):
         return ("password",)
     if auth.type == "google_service_account":
         return ("service_account_key",)
+    if auth.type == "oauth":
+        return ("client_secret",)
     return ()
+
+
+def optional_secrets(auth):
+    """The type secrets an account may hold and works without: an OAuth account's
+    refresh token (a save keeps it, and an admin may set it)."""
+    return ("refresh_token",) if auth.type == "oauth" else ()
 
 
 def check_with_samples(auth):
@@ -481,11 +696,33 @@ def check_with_samples(auth):
     if auth.type == "google_service_account":
         # Nothing here is templated by the admin: the header is Bearer ${token}.
         return
+    if auth.type == "oauth":
+        build_token_request(auth, core.SAMPLE_VALUE, sample)
+        build_refresh_request(auth, core.SAMPLE_VALUE, core.SAMPLE_VALUE, sample)
+        authorization_value(auth, core.SAMPLE_VALUE, sample)
+        return
     build_login_request(auth, core.SAMPLE_VALUE, sample)
     authorization_value(auth, core.SAMPLE_VALUE, sample)
 
 
 # ------------------------------------------------------------------ login
+
+def _render_headers(pairs, context, roots):
+    """The headers of a token or sign-in request, their values rendered. A header
+    whose value is only placeholders that came out empty is left out."""
+    headers = []
+    for number, (name, value) in enumerate(pairs, 1):
+        where = "entry %d" % number
+        value_template = core.compile_template(value, "auth_request_headers", roots=roots,
+                                               no_state=core.SIGN_IN_NO_STATE)
+        text = core._header_value(
+            core.render_template(value_template, context, "auth_request_headers",
+                                 where + ": the value"), where, "auth_request_headers")
+        if text == "" and value_template.has_placeholders:
+            continue
+        headers.append((name, text))
+    return headers
+
 
 def build_login_request(auth, password, resolver):
     """The sign-in POST. ``resolver`` serves ``${secret:...}``."""
@@ -494,16 +731,7 @@ def build_login_request(auth, password, resolver):
     if len(body) > core.MAX_BODY_LENGTH:
         raise core.SettingError("login_body", "must be at most %d characters after replacement"
                                 % core.MAX_BODY_LENGTH)
-    headers = []
-    for number, (name, value) in enumerate(auth.login_headers, 1):
-        where = "entry %d" % number
-        value_template = core.compile_template(value, "auth_request_headers", roots=LOGIN_ROOTS, no_state=core.SIGN_IN_NO_STATE)
-        text = core._header_value(
-            core.render_template(value_template, context, "auth_request_headers", where + ": the value"),
-            where, "auth_request_headers")
-        if text == "" and value_template.has_placeholders:
-            continue
-        headers.append((name, text))
+    headers = _render_headers(auth.login_headers, context, LOGIN_ROOTS)
     present = {name.lower() for name, _ in headers}
     if "content-type" not in present:
         headers.append(("Content-Type", "application/json" if body.lstrip()[:1] in ("{", "[")
@@ -513,6 +741,146 @@ def build_login_request(auth, password, resolver):
     if "accept" not in present:
         headers.append(("Accept", core.DEFAULT_ACCEPT))
     return core.PreparedRequest("POST", auth.login_url, headers, body.encode("utf-8"))
+
+
+# ------------------------------------------------------------------ oauth
+
+def _render_fields(pairs, setting, resolver, reserved):
+    """``[(name, value)]`` of a form with every placeholder replaced; a field
+    whose name comes out empty is left out. A name that comes out as one of
+    ``reserved`` is refused, as a typed one is when the account is saved."""
+    context = {"secret": resolver}
+    fields = []
+    for number, (name, value) in enumerate(pairs, 1):
+        parts = []
+        for text, what in ((name, "the name"), (value, "the value")):
+            where = "entry %d: %s" % (number, what)
+            parsed = core.compile_template(text, setting, where, roots=OAUTH_ROOTS,
+                                           no_state=core.SIGN_IN_NO_STATE)
+            parts.append(core.render_template(parsed, context, setting, where))
+        if parts[0] in reserved:
+            raise core.SettingError(setting, "entry %d: the name comes out as %s, which the app "
+                                             "adds itself; change it" % (number, parts[0]))
+        if parts[0]:
+            fields.append((parts[0], parts[1]))
+    return fields
+
+
+def _oauth_request(auth, url, fields, setting, resolver):
+    context = {"secret": resolver}
+    try:
+        body = urllib.parse.urlencode(fields).encode("ascii")
+    except UnicodeEncodeError:
+        # A secret read from the store can hold what JSON allowed and UTF-8 cannot.
+        raise core.SettingError(setting, "holds a character that cannot be sent (an unpaired "
+                                         "surrogate)") from None
+    if len(body) > core.MAX_BODY_LENGTH:
+        raise core.SettingError(setting, "must be at most %d characters after replacement"
+                                % core.MAX_BODY_LENGTH)
+    headers = _render_headers(auth.login_headers, context, OAUTH_ROOTS)
+    present = {name.lower() for name, _ in headers}
+    if "content-type" not in present:
+        headers.append(("Content-Type", "application/x-www-form-urlencoded"))
+    if "user-agent" not in present:
+        headers.append(("User-Agent", core.USER_AGENT))
+    if "accept" not in present:
+        headers.append(("Accept", core.DEFAULT_ACCEPT))
+    return core.PreparedRequest("POST", url, headers, body)
+
+
+def build_token_request(auth, client_secret, resolver):
+    """The token POST: the account's parameters, then the client secret under
+    the account's field name, form-urlencoded."""
+    fields = _render_fields(auth.token_params, "auth_request_params", resolver,
+                            (auth.client_secret_param,))
+    fields.append((auth.client_secret_param, client_secret))
+    return _oauth_request(auth, auth.login_url, fields, "auth_request_params", resolver)
+
+
+def build_refresh_request(auth, client_secret, refresh_token, resolver):
+    """The refresh POST: the account's refresh parameters, the refresh token and
+    the client secret (RFC 6749, section 6: a confidential client signs in on a
+    refresh as it does for a token)."""
+    fields = _render_fields(auth.refresh_params, "refresh_grant_params", resolver,
+                            (auth.client_secret_param, REFRESH_FIELD))
+    fields.append((REFRESH_FIELD, refresh_token))
+    fields.append((auth.client_secret_param, client_secret))
+    return _oauth_request(auth, auth.refresh_url or auth.login_url, fields,
+                          "refresh_grant_params", resolver)
+
+
+def _oauth_value(value, setting):
+    """A token from an answer: text a header and a form can carry."""
+    if not isinstance(value, str):
+        raise AuthError("%s: not found in the token response, or not text" % setting)
+    if not value:
+        raise AuthError("%s: the token response holds an empty value" % setting)
+    if len(value) > MAX_TOKEN_LENGTH:
+        raise AuthError("%s: the token response holds a value longer than %d characters"
+                        % (setting, MAX_TOKEN_LENGTH))
+    if any(ord(c) > 126 or ord(c) < 32 for c in value):
+        raise AuthError("%s: the token response holds a character a header cannot carry"
+                        % setting)
+    return value
+
+
+def parse_oauth_answer(auth, response):
+    """``(access_token, refresh_token | None)`` of a token or refresh answer.
+    Raises ``AuthError`` with fixed text naming the setting, never a value."""
+    try:
+        data = json.loads(response.body.decode(core._charset(response.content_type)))
+    except (ValueError, RecursionError, UnicodeError, LookupError):
+        raise AuthError("the token response is not JSON")
+    if not isinstance(data, dict):
+        raise AuthError("the token response is not a JSON object")
+    access = _oauth_value(template.lookup(data, auth.token_attribute.split(".")),
+                          "token_attribute")
+    refresh = template.lookup(data, auth.refresh_token_field.split("."))
+    if refresh is not None:
+        refresh = _oauth_value(refresh, "refresh_token_field")
+    return access, refresh
+
+
+# What a refusal's OAuth error code says to check: the codes of RFC 6749 section 5.2 and
+# RFC 6750's invalid_token. Anything else the server sent is not repeated.
+OAUTH_REFUSALS = {
+    "invalid_client": "check the client secret of the account %(a)s and the client id in its "
+                      "token request parameters",
+    "invalid_grant": "the grant was refused; check the token request parameters of the account "
+                     "%(a)s",
+    "unauthorized_client": "the client may not use this grant; check the token request "
+                           "parameters of the account %(a)s",
+    "invalid_scope": "check the scope in the token request parameters of the account %(a)s",
+    "invalid_request": "check the token request parameters of the account %(a)s",
+    "unsupported_grant_type": "check grant_type in the token request parameters of the account "
+                              "%(a)s",
+    "access_denied": "the client is not allowed to get this token; check the account %(a)s",
+    "invalid_token": "the server did not accept the token; check the account %(a)s",
+}
+
+
+def oauth_code(exc):
+    """The OAuth ``error`` of a refused answer when it is one of the fixed list,
+    else ``""``. ``error_description`` is never read."""
+    try:
+        data = json.loads(exc.body[:MAX_TOKEN_ERROR_BYTES].decode("utf-8")) if exc.body else None
+    except (ValueError, RecursionError, UnicodeError):
+        return ""
+    code = data.get("error") if isinstance(data, dict) else None
+    return code if isinstance(code, str) and code in OAUTH_REFUSALS else ""
+
+
+def oauth_refusal(exc, account, refresh):
+    """The run's message for a token or refresh request that failed: the status
+    and, for a refusal (400, 401, 403) with a code from the fixed list, what to check."""
+    what = "refresh" if refresh else "token"
+    code = oauth_code(exc) if exc.status in (400, 401, 403) else ""
+    if code:
+        return ("the %s request was refused (HTTP %d, %s); %s%s"
+                % (what, exc.status, code, OAUTH_REFUSALS[code] % {"a": account},
+                   core.retry_suffix(exc)))
+    return "the %s request failed: the server answered HTTP %d%s" % (what, exc.status,
+                                                                     core.retry_suffix(exc))
 
 
 def authorization_value(auth, token, resolver):
@@ -933,11 +1301,13 @@ class AuthSession(object):
     ``read_secret(name)`` returns the account's stored secret or None and may
     raise ``SecretStoreError``. ``send(prepared, setting, cap)`` returns a
     response or raises what ``restcollector_http.fetch`` raises. Both are
-    injected.
+    injected. ``write_secret(name, value)`` saves a rotated refresh token (it may
+    raise ``SecretStoreError``); ``report(level, text)`` receives the lines a run
+    says about its token (the caller adds the collector's name), never a value.
     """
 
     def __init__(self, auth, account, read_secret, send, redactor, clock=time.monotonic,
-                 wall=time.time):
+                 wall=time.time, write_secret=None, report=None):
         self.auth = auth
         self.type = auth.type
         self.account = account
@@ -950,6 +1320,11 @@ class AuthSession(object):
         self._clock = clock
         self._wall = wall
         self._renew_at = None
+        self._write = write_secret
+        self._report = report or (lambda level, text: None)
+        # The refresh token this run holds: the stored one, then whatever the
+        # server last returned.
+        self._refresh_token = None
 
     # secrets ---------------------------------------------------------
     def resolver(self, name):
@@ -959,6 +1334,11 @@ class AuthSession(object):
             # it would send the private key to the API being collected.
             raise AuthError("the secret service_account_key of a Google service account signs "
                             "the token request only; it cannot be used in a template")
+        if self.type == "oauth" and name in ("client_secret", "refresh_token"):
+            # Both are sent to the token server by the app itself: a template that
+            # could read one would send it to the API being collected.
+            raise AuthError("the secret %s of an OAuth account is sent with the token request "
+                            "only; it cannot be used in a template" % name)
         return self._named(name)
 
     def _named(self, name):
@@ -1036,6 +1416,98 @@ class AuthSession(object):
         else:
             self._renew_at = self._clock() + lifetime - min(RENEW_MARGIN, lifetime / 2.0)
 
+    # oauth -----------------------------------------------------------
+    def _stored_refresh_token(self):
+        """The refresh token in storage/passwords, or None. Read each time it is
+        needed at the start of a run, so one another collector saved is used."""
+        try:
+            value = self._read("refresh_token")
+        except SecretStoreError as exc:
+            raise SecretStoreError(exc.status, self.account) from None
+        if not isinstance(value, str) or not value.strip():
+            return None
+        self._redactor.add(value)
+        return value
+
+    def _oauth_send(self, request, setting):
+        """The answer to a token or refresh request. A refusal is raised as
+        ``HTTPStatusError`` for the caller to judge; every other failure ends the run."""
+        what = "refresh" if setting == "refresh_url" else "token"
+        try:
+            return self._send(request, setting, MAX_TOKEN_RESPONSE_BYTES,
+                              error_cap=MAX_TOKEN_ERROR_BYTES)
+        except core.ResponseTooLarge:
+            raise AuthError("the %s response is larger than 64 KiB" % what)
+        except core.RedirectRefused:
+            raise AuthError("the %s request was redirected, and a redirect of a token request "
+                            "is not followed" % what)
+        except (core.SettingError, AuthError, core.HTTPStatusError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - mapped to fixed text, never str(exc)
+            raise AuthError("the %s request failed: %s" % (what, core.describe_error(exc)))
+
+    def _oauth_obtain(self, refresh_token, stored):
+        """Get an access token: with ``refresh_token`` when there is one, and when the
+        server refuses it (400, 401 or 403) with the token request, once. Returns
+        how it was got. A timeout, a 5xx or an unusable answer ends the run: the
+        token request would most likely fail the same way."""
+        secret = self._named("client_secret")
+        answer = None
+        how = "with the refresh token"
+        if refresh_token is not None:
+            request = build_refresh_request(self.auth, secret, refresh_token, self.resolver)
+            try:
+                answer = self._oauth_send(request, "refresh_url")
+            except core.HTTPStatusError as exc:
+                if exc.status not in (400, 401, 403):
+                    raise AuthError(oauth_refusal(exc, self.account, True))
+                code = oauth_code(exc)
+                # Not tried again this run: a token that was refused is not worth a second ask.
+                self._refresh_token = None
+                self._report(logging.WARNING, "the %srefresh token of the account %s was refused "
+                                              "(HTTP %d%s); getting a token with "
+                                              "auth_request_params instead"
+                             % ("stored " if stored else "", self.account, exc.status,
+                                ", " + code if code else ""))
+        if answer is None:
+            how = "with auth_request_params"
+            request = build_token_request(self.auth, secret, self.resolver)
+            try:
+                answer = self._oauth_send(request, "login_url")
+            except core.HTTPStatusError as exc:
+                raise AuthError(oauth_refusal(exc, self.account, False))
+        access, refresh = parse_oauth_answer(self.auth, answer)
+        # Before anything is logged or sent with them.
+        self._redactor.add(access)
+        if refresh is not None:
+            self._redactor.add(refresh)
+        self._token = access
+        self._set_header(authorization_value(self.auth, access, self.resolver))
+        if refresh is not None:
+            self._keep_refresh_token(refresh)
+        return how
+
+    def _keep_refresh_token(self, new):
+        changed = new != self._refresh_token
+        self._refresh_token = new
+        if not (changed and self.auth.rotate):
+            return
+        try:
+            if self._write is None:
+                raise SecretStoreError(0)
+            self._write("refresh_token", new)
+        except SecretStoreError as exc:
+            # Only a refusal says what the session lacks: a 5xx or a dropped connection does not.
+            needs = ("; the session the input runs with needs %s" % WRITE_ACCESS
+                     if exc.status in (401, 403) else "")
+            self._report(logging.ERROR, "the new refresh token of the account %s could not be "
+                                        "saved to storage/passwords%s%s; this run carries on "
+                                        "with the new token"
+                         % (self.account, " (HTTP %d)" % exc.status if exc.status else "", needs))
+        else:
+            self._report(logging.INFO, "saved the new refresh token of the account %s"
+                         % self.account)
+
     def renew_if_due(self):
         """Get a new token when the current one is about to expire."""
         if self.type == "google_service_account" and self._renew_at is not None \
@@ -1052,6 +1524,9 @@ class AuthSession(object):
             # The bare base64 credential too: an API may echo it without "Basic ".
             self._redactor.add(header[len("Basic "):])
             self._set_header(header)
+        elif self.type == "oauth":
+            self._refresh_token = self._stored_refresh_token()
+            self._oauth_obtain(self._refresh_token, True)
         elif self.type == "login":
             password = self._own_password() if self.auth.uses_password else ""
             request = build_login_request(self.auth, password, self.resolver)
@@ -1094,6 +1569,13 @@ class AuthSession(object):
         changed since the run began is picked up."""
         self._secrets.pop("password", None)
         self._secrets.pop("service_account_key", None)
+        if self.type == "oauth":
+            # The client secret is read again, so one changed since the run began is used.
+            self._secrets.pop("client_secret", None)
+            how = self._oauth_obtain(self._refresh_token, False)
+            self._report(logging.INFO, "a request was answered HTTP 401; got a new token (%s) "
+                                       "and retried it once" % how)
+            return
         self.start()
 
     # use -------------------------------------------------------------

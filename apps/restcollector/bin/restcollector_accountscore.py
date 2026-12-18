@@ -165,6 +165,9 @@ def _account_settings(data):
         # The normalised text is stored, so the conf never holds a newline or a double space.
         raw["scopes"] = " ".join(auth.scopes)
         raw["subject"] = auth.subject
+    if auth.type == "oauth":
+        # Stored as the words the conf spec names, whatever the caller typed (yes, 1, ON).
+        raw["rotate_refresh_token"] = "true" if auth.rotate else "false"
     given = {}
     for field in auth_core.TYPE_SECRET_NAMES:
         value = data.get(field)
@@ -203,7 +206,7 @@ def account_schema():
         label, text = auth_core.AUTH_TYPE_LABELS[kind]
         settings = []
         for field in auth_core.ACCOUNT_SETTINGS[kind]:
-            entry = dict(auth_core.ACCOUNT_FIELDS[field])
+            entry = auth_core.field_for(kind, field)
             entry["name"] = field
             entry["required"] = field in auth_core.REQUIRED_SETTINGS[kind]
             settings.append(entry)
@@ -299,8 +302,9 @@ def _check_type_secrets(auth, given, held):
     """Refuse a type secret the type does not use, and a missing one it needs.
     Returns ``given`` with a service account key in its canonical form."""
     needed = auth_core.required_secrets(auth)
+    allowed = needed + auth_core.optional_secrets(auth)
     for field in sorted(given):
-        if field in needed:
+        if field in allowed:
             continue
         label = auth_core.SECRET_FIELDS[field]["label"]
         if field == "password":
@@ -389,6 +393,13 @@ def _register(redactor, given, named):
                 redactor.add("".join(lines))
 
 
+def _token_servers(settings):
+    """Where an OAuth account's tokens come from: the token URL and the refresh URL (blank: the
+    token URL), as the conf holds them."""
+    login = (settings.get("login_url") or "").strip()
+    return login, (settings.get("refresh_url") or "").strip() or login
+
+
 def _update(name, data, gateway, audit, redactor):
     name = _path_name(name)
     if data.get("name") not in (None, name):
@@ -407,13 +418,19 @@ def _update(name, data, gateway, audit, redactor):
     # Only what this type keeps under its own name is a type secret: a named
     # secret that happens to share the name of another type's secret is the
     # admin's, and a save never deletes it.
-    wanted = set(auth_core.required_secrets(auth))
+    wanted = set(auth_core.required_secrets(auth)) | set(auth_core.optional_secrets(auth))
     old = (previous.get("authentication") or "none").strip().lower()
     if old not in auth_core.TYPE_SECRETS:
         old = "none"
     # The secrets of the type it had, that this type does not keep: deleted by
     # this save, so not counted against the named-secret limit either.
     dropped = held & set(auth_core.TYPE_SECRETS[old]) - wanted - set(named)
+    # A refresh token was issued by one server: when the account now points at another, it is
+    # not kept (and so never sent there), unless this save sets a new one.
+    stale = ("refresh_token" in held and "refresh_token" not in given and old == "oauth"
+             and auth.type == "oauth" and _token_servers(previous) != _token_servers(raw))
+    if stale:
+        dropped = dropped | {"refresh_token"}
     keep_named = held - set(auth_core.TYPE_SECRETS[auth.type]) - dropped
     after =(keep_named - {f for f, v in named.items() if v is None}) | {f for f, v in named.items() if v}
     if len(after) > MAX_NAMED_SECRETS:
@@ -425,7 +442,8 @@ def _update(name, data, gateway, audit, redactor):
     try:
         for field in sorted(dropped):
             gateway.delete_secret(name, field)
-            changed.append("deleted " + field)
+            changed.append("deleted " + field + (" (the token URL changed)"
+                                                 if stale and field == "refresh_token" else ""))
         for field, value in sorted(given.items()):
             gateway.write_secret(name, field, value)
             changed.append("%s set" % field)

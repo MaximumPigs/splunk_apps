@@ -135,7 +135,7 @@ REFUSALS = [
     ("a name that is too long", {"name": "a" * 65, "authentication": "none"}, 400, "name: must be 1 to 64"),
     ("the reserved name", {"name": "Default", "authentication": "none"}, 400, "name: cannot be named default"),
     ("an unknown key", {"name": "splktest_x", "bogus": "1"}, 400, "bogus is not a setting of an account"),
-    ("an unknown type", {"authentication": "sideways"}, 400, "authentication: must be one of none, basic, login, google_service_account"),
+    ("an unknown type", {"authentication": "sideways"}, 400, "authentication: must be one of none, basic, login, oauth, google_service_account"),
     ("basic without a user", {"authentication": "basic", "password": PASSWORD}, 400, "username: is required"),
     ("basic without a password", {"authentication": "basic", "username": "u"}, 400,
      "password is required for basic"),

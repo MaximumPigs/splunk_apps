@@ -29,3 +29,11 @@ ready = "#restcollector-configuration .rc-form"
 name = "logging"
 click = ['#rc-tab-logging']
 ready = "#restcollector-configuration #rc-loglevel"
+
+# The account form with the OAuth type chosen (select_option on the type): the token fields, the
+# rotation checkbox and the two secrets, in both themes.
+[[views.configuration.states]]
+name = "account-form-oauth"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'oauth']]
+ready = "#rc-f-rotate_refresh_token"
