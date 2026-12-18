@@ -4262,3 +4262,162 @@ def test_the_state_menu_keeps_focus_when_it_changes(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", model=toggle_model(**PARKED),
                     steps=[{"focus": STATE_MENU}, pick(STATE_MENU, "disabled")], probe=[".ea-toolbar"])
     assert "ea-state-filter" in page["active"]["classes"], page["active"]
+
+
+# ------------------------- Shift-click ticks a range of rows in the table (item 227)
+
+STATUS = '.ea-sr-only[role="status"]'
+
+
+def tick_step(nth, shift=False, selector=TABLE_TICKS):
+    return {"tick": selector, "nth": nth, "shift": shift}
+
+
+def ticked_rows(page):
+    """The positions (in drawn order) of the table rows whose box is ticked."""
+    drawn = [p["attrs"]["data-fid"] for p in page["probes"][TABLE_TICKS]]
+    ticked = {p["attrs"]["data-fid"] for p in page["probes"][TABLE_TICKED]}
+    return [i for i, fid in enumerate(drawn) if fid in ticked]
+
+
+def range_page(node, tmp_path, steps, extra=(), model=None, **overrides):
+    page = run_page(node, tmp_path, "app_management", model=model or big_model(6),
+                    steps=[TO_TABLE] + list(steps),
+                    probe=[TABLE_TICKS, TABLE_TICKED, SHOWN_TICK, SHOWN_TICK + ":checked", BAR, STATUS] + list(extra), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def status_text(page):
+    return page["probes"][STATUS][0]["text"]
+
+
+def test_the_premise_of_the_range_tests_the_table_draws_eight_rows(node, tmp_path):
+    page = range_page(node, tmp_path, [], extra=[ROW_NAMES])
+    assert names(page) == ["Errors per hour"] + ["m000%d" % i for i in range(6)] + ["Slow requests"]
+    assert len(page["probes"][TABLE_TICKS]) == 8
+
+
+def test_a_shift_click_ticks_every_table_row_between_it_and_the_last_click(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(1), tick_step(4, shift=True)])
+    assert ticked_rows(page) == [1, 2, 3, 4]
+    assert bar_text(page).startswith("4 objects selected")
+    assert "4 objects ticked; 4 objects selected." in status_text(page)
+    assert page["probes"][SHOWN_TICK + ":checked"] == [], "a part of the rows: the header box is not fully ticked"
+    assert page["active"]["attrs"]["data-fid"] == page["probes"][TABLE_TICKS][4]["attrs"]["data-fid"]
+
+
+def test_a_shift_click_ranges_upward_and_unticks_to_match_the_clicked_box(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(5), tick_step(2, shift=True)])
+    assert ticked_rows(page) == [2, 3, 4, 5]
+    # Row 3 is ticked, so a Shift-click on it unticks; the anchor is still row 5.
+    page = range_page(node, tmp_path, [tick_step(5), tick_step(2, shift=True), tick_step(3, shift=True)])
+    assert ticked_rows(page) == [2]
+    assert "3 objects unticked; 1 object selected." in status_text(page), status_text(page)
+    # The anchor did not move: another Shift-click goes to row 5 again, row 7 here.
+    page = range_page(node, tmp_path, [tick_step(5), tick_step(2, shift=True), tick_step(3, shift=True), tick_step(7, shift=True)])
+    assert ticked_rows(page) == [2, 5, 6, 7]
+
+
+def test_a_range_that_unticks_everything_says_nothing_is_selected(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(1), tick_step(3, shift=True), tick_step(3, shift=True)])
+    # Row 3 is ticked; the Shift-click on it unticks 1..3 (the anchor is row 1).
+    assert ticked_rows(page) == []
+    assert "3 objects unticked; nothing selected." in status_text(page), status_text(page)
+    assert "Tick objects to move" in bar_text(page)
+
+
+def test_a_shift_click_with_no_anchor_acts_as_a_plain_click_and_becomes_the_anchor(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(2, shift=True)])
+    assert ticked_rows(page) == [2]
+    assert bar_text(page).startswith("1 object selected")
+    page = range_page(node, tmp_path, [tick_step(2, shift=True), tick_step(4, shift=True)])
+    assert ticked_rows(page) == [2, 3, 4]
+
+
+def test_a_plain_click_after_a_range_moves_the_anchor_and_ticks_one_row(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(1), tick_step(3, shift=True), tick_step(6)])
+    assert ticked_rows(page) == [1, 2, 3, 6]
+    page = range_page(node, tmp_path, [tick_step(1), tick_step(3, shift=True), tick_step(6), tick_step(7, shift=True)])
+    assert ticked_rows(page) == [1, 2, 3, 6, 7]
+
+
+def test_a_shift_click_when_the_anchor_is_filtered_away_acts_as_a_plain_click(node, tmp_path):
+    steps = [tick_step(0), {"fill": ".ea-filter", "value": "m00"}, tick_step(2, shift=True)]
+    page = range_page(node, tmp_path, steps)
+    assert len(page["probes"][TABLE_TICKS]) == 6
+    assert ticked_rows(page) == [2]
+    assert bar_text(page).startswith("2 objects selected (1 hidden by the filters)"), bar_text(page)
+    page = range_page(node, tmp_path, steps + [tick_step(4, shift=True)])
+    assert ticked_rows(page) == [2, 3, 4]
+
+
+def test_a_shift_click_ranges_over_the_order_drawn_now(node, tmp_path):
+    # The table starts in name order, so one click on the Name header reverses it.
+    descending = [{"click": 'button[data-sort="name"]'}]
+    page = range_page(node, tmp_path, descending + [tick_step(1), tick_step(3, shift=True)], extra=[ROW_NAMES])
+    shown = names(page)
+    assert shown[0] == "Slow requests" and shown[-1] == "Errors per hour", shown
+    assert ticked_rows(page) == [1, 2, 3]
+    # The anchor row stays the anchor when the sort changes after it: the range follows the new order.
+    page = range_page(node, tmp_path, [tick_step(0)] + descending + [tick_step(2, shift=True)], extra=[ROW_NAMES])
+    shown = names(page)
+    anchor = shown.index("Errors per hour")
+    assert ticked_rows(page) == list(range(2, anchor + 1)), (shown, ticked_rows(page))
+
+
+def test_a_shift_click_range_skips_a_staged_clone_row(node, tmp_path):
+    clone = [{"click": ".ea-object-name"}, {"click": 'button[data-fid="panel-clone"]'}]
+    page = run_page(node, tmp_path, "app_management", details=PANEL_DETAILS,
+                    steps=clone + [TO_TABLE, tick_step(0), tick_step(2, shift=True)],
+                    probe=[TABLE_TICKS, TABLE_TICKED, SHOWN_TICK, BAR, STATUS, "tr.ea-ghost", "tr.ea-ghost .ea-select"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"]["tr.ea-ghost"]) == 1 and page["probes"]["tr.ea-ghost .ea-select"] == []
+    assert ticked_rows(page) == [0, 1, 2]
+    assert bar_text(page).startswith("3 objects selected")
+
+
+def test_a_shift_click_range_stays_inside_the_1000_rows_drawn(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(0), tick_step(999, shift=True)], model=big_model(1200))
+    assert len(page["probes"][TABLE_TICKS]) == 1000
+    assert len(page["probes"][TABLE_TICKED]) == 1000
+    assert bar_text(page).startswith("1000 objects selected")
+
+
+def test_a_shift_click_in_boxes_ticks_one_box_and_sets_no_table_anchor(node, tmp_path):
+    boxes = ".ea-object .ea-select"
+    page = run_page(node, tmp_path, "app_management", model=big_model(6),
+                    steps=[tick_step(0, selector=boxes), tick_step(3, shift=True, selector=boxes)],
+                    probe=[boxes + ":checked", BAR])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][boxes + ":checked"]) == 2
+    # Table anchor: Boxes clicks set none, so the first Shift-click in the table is a plain click.
+    page = run_page(node, tmp_path, "app_management", model=big_model(6),
+                    steps=[tick_step(0, selector=boxes), TO_TABLE, tick_step(5, shift=True)],
+                    probe=[TABLE_TICKS, TABLE_TICKED, BAR])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][TABLE_TICKED]) == 2, "the one from Boxes and the one clicked"
+
+
+def test_the_header_box_and_a_plain_change_do_not_set_the_anchor(node, tmp_path):
+    steps = [{"check": SHOWN_TICK}, {"uncheck": SHOWN_TICK}, tick_step(4, shift=True)]
+    page = range_page(node, tmp_path, steps)
+    assert ticked_rows(page) == [4]
+
+
+def test_a_range_redraws_the_bar_only_and_the_hint_names_the_shortcut(node, tmp_path):
+    page = range_page(node, tmp_path, [], extra=[".ea-grid-wrap"])
+    assert "Shift-click a second box to tick every row between." in bar_text(page)
+    boxes = run_page(node, tmp_path, "app_management", probe=[BAR])
+    assert "Shift-click" not in bar_text(boxes)
+    steps = [tick_step(1), tick_step(3, shift=True)]
+    page = range_page(node, tmp_path, steps, extra=[".ea-grid-wrap"])
+    assert "Shift-click" not in bar_text(page)
+    assert "ea-checked-by-test" not in page["root_text"]
+
+
+def test_the_harness_tick_step_flips_the_box_and_sends_click_then_change(node, tmp_path):
+    page = range_page(node, tmp_path, [tick_step(2)])
+    assert ticked_rows(page) == [2]
+    page = range_page(node, tmp_path, [tick_step(2), tick_step(2)])
+    assert ticked_rows(page) == []

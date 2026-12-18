@@ -1077,8 +1077,18 @@ same selection as Boxes: tick in one view, switch to the other, and the same obj
 have: **To app...** with **Move** or **Copy**, **Edit permissions**, **Disable**, **Enable**, **Export...**,
 **Delete** and **Clear selection**, so you can sort by Owner and then re-permission everything a
 person owns. With nothing ticked it says `Tick objects to move, copy, re-permission, disable or
-delete several at once, or click an object's name to see and change it.`
+delete several at once, or click an object's name to see and change it. Shift-click a second box to
+tick every row between.`
 
+- **Shift-click** a row's box (or press **Shift+Space** on a focused box) to tick every row drawn
+  between it and the last box you clicked without Shift, both rows included. The rows take the state
+  of the box you clicked, so a Shift-click on a ticked box unticks the range. The range follows the
+  rows as they are drawn now (the current sort and filters, at most the first 1000) and skips a staged
+  clone, which has no box. A Shift-click leaves the anchor where it was, and Clear selection does not
+  reset it. With no earlier click, or when that row is no longer drawn (a filter hides it), a
+  Shift-click ticks only its own row, which becomes the new anchor. A range of two or more rows is
+  announced to screen readers, for example `4 objects ticked; 4 objects selected.`. Boxes keeps single
+  clicks, and the header box does not set the anchor.
 - The header box acts on the rows drawn: after every filter, and at most the first 1000 (its label
   then reads `Select all 1000 objects shown`). It is half-ticked when only some of them are ticked.
   Unticking it unticks those rows only.

@@ -2009,7 +2009,7 @@ require([
             // No drag in the table: To app... on the bar is the way to move or copy.
             $bar.append(el('span', 'ea-muted',
                 'Tick objects to move, copy, re-permission, disable or delete several at once, or click an ' +
-                'object\'s name to see and change it.'));
+                'object\'s name to see and change it. Shift-click a second box to tick every row between.'));
             return $bar;
         }
         if (!count) {
@@ -4555,13 +4555,62 @@ require([
 
     // --------------------------------------------------------------- events
 
+    // Range selection is the table's only (the Boxes view keeps single clicks). The anchor is the object
+    // key of the last row box clicked without Shift; it is not state: nothing draws from it. A change
+    // event carries no shiftKey, but the browser sends a click (with it, from a mouse or from Shift+Space)
+    // just before it, so the click leaves a note for the change that follows.
+    var tableAnchor = null;
+    var tickClick = null;
+
+    $root.on('click', '.ea-objtable .ea-select', function (event) {
+        tickClick = { box: this, shift: !!event.shiftKey };
+    });
+
+    // Gives every tick from ``from`` to ``to`` (positions in ``ticks``, either way round) the state
+    // ``on``, and returns how many it set. A clone's row has no tick, so it is never in the list.
+    function tickRange(ticks, from, to, on) {
+        var low = Math.min(from, to);
+        var high = Math.max(from, to);
+        for (var i = low; i <= high; i += 1) {
+            var key = $(ticks[i]).closest('[data-key]').attr('data-key');
+            ticks[i].checked = on;
+            if (on) { state.selected[key] = true; } else { delete state.selected[key]; }
+        }
+        return high - low + 1;
+    }
+
     $root.on('change', '.ea-select', function () {
         // The box's li and the table's tr both carry the object's key; a clone's row has no tick.
         var objKey = $(this).closest('[data-key]').attr('data-key');
-        if (this.checked) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
+        var table = $(this).closest('.ea-objtable')[0];
+        var shift = !!(tickClick && tickClick.box === this && tickClick.shift);
+        tickClick = null;
+        var counted = 0;
+        if (table && shift && tableAnchor !== null) {
+            // Keys hold quotes and spaces, so the anchor is found by comparing, not by a selector.
+            var ticks = $(table).find('.ea-select').toArray();
+            var anchorFid = 'sel:' + tableAnchor;
+            var from = -1;
+            var to = ticks.indexOf(this);
+            for (var i = 0; i < ticks.length; i += 1) {
+                if (ticks[i].getAttribute('data-fid') === anchorFid) { from = i; break; }
+            }
+            // An anchor no longer drawn (a filter, a new order's cap) leaves a plain click.
+            if (from !== -1 && to !== -1) { counted = tickRange(ticks, from, to, this.checked); }
+        }
+        if (!counted) {
+            if (this.checked) { state.selected[objKey] = true; } else { delete state.selected[objKey]; }
+        }
+        if (table && !(shift && counted)) { tableAnchor = objKey; }
         // Not flushFilters(): as with a select-all, a tick acts on the list the person
         // can see; a pending filter redraws the grid later from state.selected.
         selectionChanged($(this).closest('.ea-app, .ea-objtable')[0]);
+        if (counted > 1) {
+            // Only the box clicked speaks for itself; the others in the range change silently.
+            var left = size(state.selected);
+            announceCount(plural(counted, 'object') + (this.checked ? ' ticked; ' : ' unticked; ') +
+                (left ? plural(left, 'object') + ' selected.' : 'nothing selected.'));
+        }
     });
 
     // Left and Right move between the tabs, as in any tab list.

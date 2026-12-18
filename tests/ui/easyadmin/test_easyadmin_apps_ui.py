@@ -12,6 +12,7 @@ import urllib.parse
 
 import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from playwright.sync_api import expect
 
 from splk import ux as splk_ux
 from splk.rest import SplunkError
@@ -3143,3 +3144,40 @@ def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_vi
             sandbox_client.request("DELETE", "/servicesNS/admin/search/admin/macros/%s" % q(private))
         except SplunkError:
             pass
+
+
+def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, macro, shot):
+    """Shift-click on a row's box ticks every row from the last box clicked; Shift+Space does the same."""
+    for _ in range(4):
+        macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _to_table(page)
+    ticks = page.locator(TABLE + " tr.ea-row .ea-select")
+    header = page.locator(TABLE + " .ea-select-shown")
+    assert ticks.count() == 4, "the filter leaves the four objects this test made"
+    _watch_redraws(page)
+    ticks.nth(0).click()
+    ticks.nth(2).click(modifiers=["Shift"])
+    assert [ticks.nth(i).is_checked() for i in range(4)] == [True, True, True, False]
+    assert _bar_text(page) == "3 objects selected"
+    assert header.evaluate("n => n.indeterminate && !n.checked") is True
+    assert _same_focus(page, ticks.nth(2)), "the box clicked keeps the keyboard"
+    expect(page.locator(ROOT + ' [role="status"]')).to_contain_text("3 objects ticked; 3 objects selected.")
+    # From the keyboard: Shift+Space on a focused box ranges from the anchor (row 0) to it, and the
+    # box is ticked, so row 1 is ticked too; Shift+Space on a ticked box unticks the rows between.
+    ticks.nth(1).focus()
+    page.keyboard.press("Shift+Space")
+    assert [ticks.nth(i).is_checked() for i in range(4)] == [False, False, True, False]
+    assert _bar_text(page) == "1 object selected"
+    expect(page.locator(ROOT + ' [role="status"]')).to_contain_text("2 objects unticked; 1 object selected.")
+    assert _redraws(page)["grids"] == 0, "a range redraws nothing but the bar"
+    shot(page, "app_management_table_range")
+    # Clear selection leaves the anchor: the next Shift-click still ranges from row 0.
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
+    ticks.nth(3).click(modifiers=["Shift"])
+    assert [ticks.nth(i).is_checked() for i in range(4)] == [True, True, True, True]
+    # The Boxes view keeps single clicks.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    assert page.locator(ROOT + " .ea-object .ea-select:checked").count() == 4
