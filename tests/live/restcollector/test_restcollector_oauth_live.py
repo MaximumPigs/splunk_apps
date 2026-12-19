@@ -92,7 +92,9 @@ def test_a_token_that_expires_during_the_run_is_refreshed_and_the_request_retrie
         collector, events, collector_log, mock_url, mock_client, account):
     """The token lives 1 s (?ttl=1) and the discover request takes 2 s, so the collect request is
     answered 401 token_expired: the run refreshes (a 300 s token) and retries it once."""
-    name, _ = oauth(account, mock_url, mock_client, token_query="?ttl=1")
+    # The refresh goes to refresh_url (login_url would hand out another 0-1 s token that can be
+    # expired again when the retry arrives), so give it its own long-lived token.
+    name, _ = oauth(account, mock_url, mock_client, token_query="?ttl=1", refresh_query="?ttl=300")
     c = collector(discover_type="http_request", discover_url="%s/delay/2?total=1" % mock_url,
                   discover_data_field="items",
                   collect_url="%s/auth/bearer?total=2&group=${id|urlencode}" % mock_url,
