@@ -1403,7 +1403,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
 
     _box(page, user, second).check()
     note = page.locator(PANEL + " .ea-unsaved-note")
-    assert note.inner_text() == "Includes unsaved role changes: adds %s." % second
+    assert note.inner_text() == 'Includes unsaved role changes: adds "%s".' % second
     shot(page, "user_management-access-unsaved")
     assert "(unsaved)" in _panel_item(page, "_audit").inner_text()
     assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
@@ -1424,7 +1424,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
     _box(page, user, "user").check()
     _box(page, user, first).uncheck()
     assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
-        "Includes unsaved role changes: adds user; removes %s." % first
+        'Includes unsaved role changes: adds "user"; removes "%s".' % first
     removed = _panel_item(page, "_internal")
     assert "removed by an unsaved change" in removed.inner_text()
     assert "ea-blocked" in _classes(removed)

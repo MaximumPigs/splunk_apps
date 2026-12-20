@@ -1441,12 +1441,22 @@ def test_a_users_name_opens_their_effective_access(node, tmp_path):
     assert "3, from user" in text and "Includes unsaved role changes" not in text
 
 
+def test_the_unsaved_role_note_quotes_each_role_name(node, tmp_path):
+    # A role named after an ordinary word ("user") must read as a name; each name has its own quotes
+    # and the lists keep their commas and semicolon (item 232).
+    cell = '.ea-cell input[data-user="alice"][data-item="%s"]'
+    steps = OPEN_ALICE + [{"check": cell % "power"}, {"check": cell % "admin"}, {"uncheck": cell % "user"}]
+    page = run_page(node, tmp_path, "user_management", steps=steps, model=access_model())
+    assert page["errors"] == [], failures(page)
+    assert 'Includes unsaved role changes: adds "admin", "power"; removes "user".' in panel_text(page)
+
+
 def test_a_staged_tick_shows_in_the_open_panel(node, tmp_path):
     tick = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'}]
     page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE + tick, model=access_model())
     assert page["errors"] == [], failures(page)
     text = panel_text(page)
-    assert "Includes unsaved role changes: adds power." in text
+    assert 'Includes unsaved role changes: adds "power".' in text
     assert "schedule_search from power (unsaved)" in text
     assert "10, from power(unsaved; was 3, from user)" in text
 
@@ -1546,7 +1556,7 @@ def test_a_role_tick_and_a_default_app_change_share_the_note(node, tmp_path):
                     steps=OPEN_BOB + [tick, SETTINGS, pick_app("bob", "")])
     assert page["errors"] == [], failures(page)
     text = panel_of(page, "bob")
-    assert "Includes unsaved role changes: adds admin. Includes an unsaved default app change: " \
+    assert 'Includes unsaved role changes: adds "admin". Includes an unsaved default app change: ' \
         "clears the user's own, so their roles decide." in text
     assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
 

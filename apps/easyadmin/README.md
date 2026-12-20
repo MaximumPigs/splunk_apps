@@ -760,7 +760,7 @@ The sections are:
 
 The panel follows the roles you have ticked but not saved. With the panel open, tick or untick a
 role for that user (a cell or a header box) and it updates at once: it says `Includes unsaved role
-changes: adds <roles>; removes <roles>.`, marks each value that only the change brings in
+changes: adds "<role>", "<role>"; removes "<role>".`, marks each value that only the change brings in
 `(unsaved)`, strikes through what it takes away and says so in words, and shows `was` beside a
 limit that changes. Undoing the tick, **Discard changes** or a save returns it
 to the saved state.

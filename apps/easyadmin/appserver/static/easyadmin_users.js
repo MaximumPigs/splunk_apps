@@ -1657,6 +1657,10 @@ require([
         }));
     }
 
+    function quotedList(names) {
+        return $.map(names, function (name) { return '"' + name + '"'; }).join(', ');
+    }
+
     // The note's role sentence: which roles the staged ticks add and remove.
     function roleChangeSentence(user, held) {
         var savedSet = newMap();
@@ -1672,8 +1676,9 @@ require([
         $.each(user.roles.slice().sort(), function (i, role) {
             if (!heldSet[role]) { removed.push(role); }
         });
-        if (added.length) { parts.push('adds ' + added.join(', ')); }
-        if (removed.length) { parts.push('removes ' + removed.join(', ')); }
+        // Each role is quoted on its own so a role named after an ordinary word ("user") reads as a name.
+        if (added.length) { parts.push('adds ' + quotedList(added)); }
+        if (removed.length) { parts.push('removes ' + quotedList(removed)); }
         return 'Includes unsaved role changes: ' + parts.join('; ') + '.';
     }
 
