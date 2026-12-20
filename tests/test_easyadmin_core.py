@@ -16,7 +16,8 @@ class FakeGateway(object):
 
     def __init__(self, roles=None, indexes=None, capabilities=(),
                  user_capabilities=("edit_roles",), user_roles=("admin",), refuse=(),
-                 default_roles=(), apps=("search", "launcher"), apps_error=None):
+                 default_roles=(), apps=("search", "launcher"), apps_error=None,
+                 prefs=(), prefs_error=None, refuse_default_app=()):
         self.roles = {name: dict(content) for name, content in (roles or {}).items()}
         self.indexes = list(indexes or [])
         self.capabilities = list(capabilities)
@@ -27,6 +28,27 @@ class FakeGateway(object):
         self.apps = list(apps)
         self.apps_error = apps_error
         self.list_apps_calls = 0
+        # user-prefs stanzas as list_role_prefs returns them, [{"name": "role_x", "acl": {...}}].
+        self.prefs = list(prefs)
+        self.prefs_error = prefs_error
+        self.list_prefs_calls = 0
+        # Roles whose defaultApp splunkd refuses with 403. Like splunkd (observed on 10.6.1) the
+        # other attributes of the same request are written first and the refusal comes after.
+        self.refuse_default_app = set(refuse_default_app)
+
+    def list_role_prefs(self):
+        self.list_prefs_calls += 1
+        if self.prefs_error:
+            raise self.prefs_error
+        return list(self.prefs)
+
+    def role_prefs_acl(self, role):
+        if self.prefs_error:
+            raise self.prefs_error
+        for entry in self.prefs:
+            if entry["name"] == "role_" + role:
+                return entry["acl"]
+        return None
 
     def list_roles(self):
         return [{"name": name, "content": content} for name, content in self.roles.items()]
@@ -58,8 +80,14 @@ class FakeGateway(object):
     def update_role(self, name, fields):
         if name in self.refuse:
             raise core.GatewayError("You do not have permission to edit %s." % name, status=403)
-        self.writes.append((name, dict(fields)))
-        self.roles[name].update(fields)
+        refused = "defaultApp" in fields and name in self.refuse_default_app
+        written = {key: value for key, value in fields.items() if not refused or key != "defaultApp"}
+        if written:
+            self.writes.append((name, dict(written)))
+            self.roles[name].update(written)
+        if refused:
+            raise core.GatewayError("User 'u' cannot write: /nobody/user-prefs/user-prefs/role_%s "
+                                    "{ read : [ * ], write : [ admin ] }" % name, status=403)
 
 
 def grant(role, item, on=True, field="srchIndexesAllowed"):

@@ -198,6 +198,25 @@ require([
         return found;
     }
 
+    // Why the caller cannot change this setting of a saved role (a default app kept in user
+    // preferences that the caller may not write), or null. The text is from the server.
+    function settingLocked(role, field) {
+        var found = null;
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type === 'settings' && tab.values[role] && tab.values[role][field] &&
+                    tab.values[role][field].locked) {
+                found = tab.values[role][field].locked;
+            }
+        });
+        return found;
+    }
+
+    // The server's sentence ("Only roles that ... can change a role's default app.") as the end of
+    // another one, after a colon.
+    function lowerFirst(text) {
+        return text.charAt(0).toLowerCase() + text.slice(1);
+    }
+
     // What a setting field starts from: the saved value, or for a staged new role its starting
     // value (a clone's copy of the source, nothing for New role). Staging compares with this.
     function settingBase(role, field, kind) {
@@ -299,13 +318,31 @@ require([
                     delete state.settingsRefused[name];
                 }
             }
+            var locked = [];
             for (name in state.settingsPending) {
                 var parts = name.split(SEP);
                 var now = settingValue(parts[0], parts[1]);
                 var wanted = state.settingsPending[name].value;
                 if (now !== null && ($.isArray(now) ? sameList(now, wanted) : now === wanted)) {
                     delete state.settingsPending[name];
+                } else if (settingLocked(parts[0], parts[1])) {
+                    // A save found the default app locked for this account (or it became so): it
+                    // cannot be saved, so it does not stay staged, and the person is told.
+                    locked.push('The staged default app of "' + parts[0] + '" was dropped: ' +
+                        lowerFirst(settingLocked(parts[0], parts[1])));
+                    delete state.settingsPending[name];
                 }
+            }
+            if (locked.length) {
+                if (state.message && state.message.unsavedHead && !pendingCount() &&
+                        !size(state.settingsRefused)) {
+                    // Nothing the save left staged still shows: the first line must not say it does.
+                    state.message.lines[0] = state.message.lines[0]
+                        .replace(/ and still show as unsaved:$/, ':');
+                }
+                state.message = state.message ?
+                    { kind: state.message.kind, lines: state.message.lines.concat(locked) } :
+                    { kind: 'info', lines: locked };
             }
         }).fail(function (xhr) {
             state.message = { kind: 'error', lines: [errorText(xhr)] };
@@ -724,7 +761,9 @@ require([
             if (body.failed) {
                 lines.unshift((said.length ? said.join('; ') + '; ' : '') + body.failed + ' could not be ' +
                     (newRoles.length || deletes.length ? 'saved' : 'updated') + ' and still show as unsaved:');
-                state.message = { kind: 'error', lines: lines };
+                // unsavedHead: load() may drop what was left (a default app found locked), and then
+                // takes back "still show as unsaved".
+                state.message = { kind: 'error', lines: lines, unsavedHead: true };
             } else {
                 state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
             }
@@ -1308,18 +1347,14 @@ require([
         // Built detached and attached once: a large grid is tens of thousands
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
+        var inherited = inheritanceModel(field);   // a ticked box is never shaded; see inheritanceModel
         $.each(roles, function (j, role) {
             var $tr = el('tr').attr('data-row', role.name).append(roleHeader(role, true));
-            // A staged clone imports what its source imports, so what its source inherits is what it
-            // will inherit; a staged new role, with no source, inherits nothing until it is saved.
-            // As for a saved role, the shading is what the server saved, not the imports staged since.
-            var cell = (tab.cells[role.isNew ? role.cloneOf : role.name] || {})[field] ||
-                { explicit: [], effective: {} };
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
                 var explicit = state.explicit[cellKey] === true;
                 var checked = cellKey in state.matrixPending ? state.matrixPending[cellKey] : explicit;
-                var reason = cell.effective[column.name];
+                var reason = checked ? '' : inherited.reason(role.name, column.name);
                 var $td = el('td', 'ea-cell');
                 var locked = deletionLock(role.name, field, column.name);
                 var $box = el('input').attr({
@@ -1349,6 +1384,191 @@ require([
         $wrap.append($table);
         fitColumnHeads($table[0]);
         common.gridReady($table[0], tab.id + SEP + field);
+    }
+
+    // ------------------------------------------------- what each role will have after Save
+    //
+    // The shading says what a role gets without listing it: through an imported role, or a wildcard.
+    // The server's own map (tab.cells[role][field].effective) is what is saved, and leaves out every
+    // name the role lists itself, so it cannot say that an unticked box is still inherited, nor
+    // follow an import, a deletion or a clone staged on the page. This works the same answer out in
+    // the browser from the saved lists and the staged ticks. It reads each role's own list only:
+    // splunkd's imported_* lists were seen equal to the union of those lists over the roles reached
+    // through imported_roles (the UI test test_the_page_shades_what_the_server_says_when_nothing_is_staged
+    // holds the shading to it on a real Splunk), and the reasons are the server's words
+    // (easyadmin_core._effective_by_import and _inherited_roles, which it mirrors) so, with nothing
+    // staged, the page and the CSV export agree (shadingLeftOutCount says when they do not). A role the page does not list contributes nothing.
+
+    // The attributes that take * wildcards (MATRIX_TABS "wildcards" on the server).
+    var WILDCARD_FIELDS = { srchIndexesAllowed: true, srchIndexesDefault: true };
+
+    function savedList(role, field) {
+        var found = [];
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type === 'matrix' && tab.cells[role] && tab.cells[role][field]) {
+                found = tab.cells[role][field].explicit;
+            }
+        });
+        return found;
+    }
+
+    // Built once per draw or refresh and no more: the staged ticks are grouped by role in one pass
+    // and each role's list and reach are worked out when first asked for. `asSaved` leaves every
+    // staged tick and deletion out, for comparing with what the CSV export holds.
+    function inheritanceModel(field, asSaved) {
+        var wild = WILDCARD_FIELDS[field] === true;
+        var pending = asSaved ? newMap() : state.matrixPending;
+        var deleting = asSaved ? newMap() : state.deleteRoles;
+        var staged = newMap();      // role -> attribute -> item -> true / false, as staged
+        var lists = newMap();       // role -> attribute -> the role's own entries as they will be
+        var reaches = newMap();     // role -> {role reached: the directly imported role it comes through}
+        var contexts = newMap();    // role -> what its cells need, for one attribute
+        var name;
+
+        for (name in pending) {
+            var parts = name.split(SEP);
+            if (parts[1] !== field && parts[1] !== 'imported_roles') { continue; }
+            staged[parts[0]] = staged[parts[0]] || newMap();
+            staged[parts[0]][parts[1]] = staged[parts[0]][parts[1]] || newMap();
+            staged[parts[0]][parts[1]][parts[2]] = pending[name];
+        }
+
+        function own(role, attribute) {
+            var byRole = lists[role] = lists[role] || newMap();
+            if (byRole[attribute]) { return byRole[attribute]; }
+            var changes = (staged[role] && staged[role][attribute]) || newMap();
+            var list = [];
+            var listed = newMap();
+            $.each(savedList(role, attribute), function (i, item) {
+                if (changes[item] !== false && !listed[item]) { listed[item] = true; list.push(item); }
+            });
+            var stagedItem;
+            for (stagedItem in changes) {
+                if (changes[stagedItem] === true && !listed[stagedItem]) {
+                    listed[stagedItem] = true;
+                    list.push(stagedItem);
+                }
+            }
+            byRole[attribute] = list;
+            return list;
+        }
+
+        // A role staged for deletion is not imported by anyone at Save, and imports nothing itself.
+        function imports(role) {
+            if (deleting[role]) { return []; }
+            return $.grep(own(role, 'imported_roles'), function (item) { return !deleting[item]; });
+        }
+
+        // _inherited_roles: the roles reached through imports of imports, each with the direct import
+        // it comes through (the first, in the order imported), and cycle-safe.
+        function chain(role) {
+            if (reaches[role]) { return reaches[role]; }
+            var reasons = newMap();
+            $.each(imports(role), function (i, direct) {
+                var stack = imports(direct).slice();
+                var seen = newMap();
+                seen[role] = true;
+                seen[direct] = true;
+                while (stack.length) {
+                    var current = stack.pop();
+                    if (seen[current]) { continue; }
+                    seen[current] = true;
+                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + direct; }
+                    $.each(imports(current), function (j, next) { stack.push(next); });
+                }
+            });
+            reaches[role] = reasons;
+            return reasons;
+        }
+
+        function context(role) {
+            if (contexts[role]) { return contexts[role]; }
+            var ctx = { ticked: newMap(), inherited: newMap(), ownPatterns: [], importedPatterns: [] };
+            $.each(own(role, field), function (i, item) {
+                ctx.ticked[item] = true;
+                if (wild && item.indexOf('*') >= 0) { ctx.ownPatterns.push(item); }
+            });
+            var reached = [];
+            $.each(imports(role), function (i, direct) { reached.push(direct); });
+            var through = chain(role);
+            var via;
+            for (via in through) { reached.push(via); }
+            $.each(reached, function (i, other) {
+                if (other === role) { return; }
+                $.each(own(other, field), function (j, item) {
+                    if (ctx.inherited[item]) { return; }
+                    ctx.inherited[item] = true;
+                    if (wild && item.indexOf('*') >= 0) { ctx.importedPatterns.push(item); }
+                });
+            });
+            contexts[role] = ctx;
+            return ctx;
+        }
+
+        function firstMatch(patterns, item) {
+            var found = '';
+            $.each(patterns, function (i, pattern) {
+                if (common.globMatch(pattern, item)) { found = pattern; return false; }
+            });
+            return found;
+        }
+
+        return {
+            // Why the role will have `item` without listing it, or '' (also when it lists it).
+            reason: function (role, item) {
+                if (deleting[role]) { return ''; }
+                if (field === 'imported_roles') {
+                    var through = chain(role);
+                    return !context(role).ticked[item] && item in through ? through[item] : '';
+                }
+                var ctx = context(role);
+                if (ctx.ticked[item]) { return ''; }
+                if (ctx.inherited[item]) { return 'Inherited from an imported role'; }
+                if (!wild || item.indexOf('*') >= 0) { return ''; }   // a wildcard column is only effective when listed
+                var match = firstMatch(ctx.ownPatterns, item);
+                if (match) { return 'Matched by wildcard ' + match + ' on this role'; }
+                match = firstMatch(ctx.importedPatterns, item);
+                return match ? 'Matched by wildcard ' + match + ' inherited from an imported role' : '';
+            },
+            // Does a change to `changed` (a map of role names) alter what `role` will have?
+            reaches: function (role, changed) {
+                if (changed[role]) { return true; }
+                var through = chain(role);
+                var other;
+                for (other in through) {
+                    if (changed[other]) { return true; }
+                }
+                var hit = false;
+                $.each(imports(role), function (i, direct) { if (changed[direct]) { hit = true; } });
+                return hit;
+            }
+        };
+    }
+
+    // After boxes changed on the grid on show: brings the shading of the rows the change can reach up
+    // to date without drawing the table again (the scroll, the focus and the column highlight stay).
+    // `changed` maps the names of the roles whose boxes flipped.
+    function refreshShading(changed) {
+        var tab = currentTab();
+        if (!tab || tab.type !== 'matrix') { return; }
+        var model = inheritanceModel(state.fieldByTab[tab.id]);
+        $.each($root.find('table.ea-table tbody tr'), function (i, tr) {
+            if (!model.reaches(tr.getAttribute('data-row'), changed)) { return; }
+            var role = tr.getAttribute('data-row');
+            var j;
+            for (j = 1; j < tr.cells.length; j += 1) {
+                var td = tr.cells[j];
+                var input = td.querySelector('input');
+                var reason = input.checked ? '' : model.reason(role, input.getAttribute('data-item'));
+                var locked = deletionLock(role, input.getAttribute('data-field'), input.getAttribute('data-item'));
+                if (reason) { td.classList.add('ea-effective'); } else { td.classList.remove('ea-effective'); }
+                if (locked || reason) {
+                    td.setAttribute('title', locked || reason);
+                } else {
+                    td.removeAttribute('title');
+                }
+            }
+        });
     }
 
     // ------------------------------------------------- tick boxes in headers
@@ -1545,10 +1765,21 @@ require([
                 if (field.kind === 'int' && field.minimum !== undefined) {
                     $input.attr({ 'data-minimum': field.minimum, 'data-maximum': field.maximum });
                 }
+                var lockedText = role.isNew ? null : settingLocked(role.name, field.name);
+                if (lockedText) { $input.prop('disabled', true); }
                 var $row = el('div', 'ea-setting-row').append($input);
                 if (pending || refused) { $row.append(discardButton(role.name, field)); }
                 $td.append($row);
                 if (refused) { markProblem($input); }
+                var describedBy = [];
+                if (lockedText && canEdit) {
+                    // Said in words, since a disabled select is skipped by Tab. Not shown on a page
+                    // that cannot edit, where every field is disabled already.
+                    problemSeq += 1;
+                    $td.append(el('div', 'ea-setting-note', lockedText)
+                        .attr('id', 'ea-setting-note-' + problemSeq));
+                    describedBy.push('ea-setting-note-' + problemSeq);
+                }
                 if (field.kind === 'app' && loaded.value !== '' && !appKnown(loaded.value)) {
                     // Plain muted text, not an alert: the role is not wrong, the list is just what
                     // this account can see. A counter, never a role name, makes the id. Where the
@@ -1558,8 +1789,9 @@ require([
                         'Not an app your account can see: it is not installed, or its permissions ' +
                         'hide it.' + ($input.prop('disabled') ? '' : ' Pick another to change it.'))
                         .attr('id', 'ea-setting-note-' + problemSeq));
-                    $input.attr('aria-describedby', 'ea-setting-note-' + problemSeq);
+                    describedBy.push('ea-setting-note-' + problemSeq);
                 }
+                if (describedBy.length) { $input.attr('aria-describedby', describedBy.join(' ')); }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
                 if (loaded.imported !== null && loaded.imported !== undefined &&
@@ -1738,6 +1970,28 @@ require([
         return count;
     }
 
+    // How many exported cells the page shades differently from the file's I, because of unsaved
+    // changes leftOutCount does not count: a tick on another tab (an import), on a role the filter
+    // hides, or a deletion. Both sides are worked out in the browser, so a role the account cannot
+    // see (which the server's map does count) never makes them differ. Cells whose own box is
+    // staged, and the rows of staged roles and deletions, are counted by leftOutCount already.
+    function shadingLeftOutCount(tab) {
+        if (tab.type !== 'matrix' || !state.exportInheritance) { return 0; }
+        var field = state.fieldByTab[tab.id];
+        var now = inheritanceModel(field);
+        var saved = inheritanceModel(field, true);
+        var count = 0;
+        $.each(exportRoles(tab), function (i, role) {
+            if (state.deleteRoles[role.name]) { return; }
+            $.each(exportColumns(tab), function (j, column) {
+                var cellKey = key(role.name, field, column.name);
+                if (cellKey in state.matrixPending || state.explicit[cellKey] === true) { return; }
+                if (!now.reason(role.name, column.name) !== !saved.reason(role.name, column.name)) { count += 1; }
+            });
+        });
+        return count;
+    }
+
     function exportCsv(tab) {
         if (exportIsEmpty(tab)) { return; }
         var rows = tab.type === 'matrix' ? matrixRows(tab) : settingsRows(tab);
@@ -1778,6 +2032,11 @@ require([
         if (left) {
             lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
         }
+        var shadedOtherwise = shadingLeftOutCount(tab);
+        if (shadedOtherwise) {
+            lines.push(shadedOtherwise + ' cell(s) are shaded differently on the page because of unsaved ' +
+                'changes elsewhere: the file\'s I cells are what Splunk has saved.');
+        }
         state.message = { kind: 'info', lines: lines };
         render();
     }
@@ -1792,6 +2051,7 @@ require([
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
                 'effective through an imported role or a wildcard (hover for the reason). ' +
+                'Shading follows unsaved changes: it shows what the role will have after Save. ' +
                 'An outlined cell is an unsaved change. A highlighted column was added here and is ' +
                 'not saved yet: tick it for a role and save, or discard it with the \u00d7 before its name. ' +
                 'Click an outlined cell again to undo that change. The box in a column ' +
@@ -1957,6 +2217,9 @@ require([
     $root.on('change', '.ea-cell input[data-item]', function () {
         stageCell(this);
         lineChanged(this);
+        var changedRole = newMap();
+        changedRole[this.getAttribute('data-role')] = true;
+        refreshShading(changedRole);
         refreshTabCounts();
     });
 
@@ -1970,12 +2233,15 @@ require([
             : columnCells(table, parseInt(this.getAttribute('data-col-index'), 10));
         var cells = $.grep(inputs, cellEligible);
         var target = !(cells.length && $.grep(cells, function (input) { return !input.checked; }).length === 0);
+        var changedRoles = newMap();
         $.each(cells, function (i, input) {
             if (input.checked !== target) {
                 input.checked = target;
                 stageCell(input);
+                changedRoles[input.getAttribute('data-role')] = true;
             }
         });
+        refreshShading(changedRoles);
         refreshSelectBoxes(table);
         refreshTabCounts();
     });
@@ -2173,6 +2439,11 @@ require([
                         fresh.leftBehind = loaded.value;
                         return;
                     }
+                    // A copy would always be refused, and with it the clone's other changes.
+                    if (appFields[field] && loaded.locked && loaded.value !== '') {
+                        fresh.leftBehindLocked = { name: loaded.value, reason: loaded.locked };
+                        return;
+                    }
                     fresh.initial[field] = $.isArray(loaded.value) ? loaded.value.slice() : loaded.value;
                 });
             }
@@ -2197,8 +2468,12 @@ require([
                 '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
         }
         if (fresh.leftBehind !== undefined) {
-            lines[0] += ' Its default app, ' + fresh.leftBehind +
-                ', is not an app your account can see, so it is not copied.';
+            lines[0] += ' Its default app, "' + fresh.leftBehind +
+                '", is not an app your account can see, so it is not copied.';
+        }
+        if (fresh.leftBehindLocked !== undefined) {
+            lines[0] += ' Its default app, "' + fresh.leftBehindLocked.name + '", is not copied: ' +
+                lowerFirst(fresh.leftBehindLocked.reason);
         }
         if (state.roleFilter && !roleFilterMatches(fresh.name)) {
             lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');

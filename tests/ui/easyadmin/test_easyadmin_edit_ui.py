@@ -1850,3 +1850,113 @@ def test_the_default_app_is_a_choice_that_stages_and_saves(open_view, app_role, 
     select.blur()
     _save(page)
     assert _role(sandbox_client, app_role)["defaultApp"] == "launcher"
+
+
+# ------------------------------------------------- a default app the account cannot change (item 228)
+
+def test_a_default_app_the_account_cannot_change_is_disabled_and_says_why(sandbox, web, shot):
+    """An account that holds edit_roles but cannot write user preferences sees the role's saved
+    default app locked, with the reason, while the role's other settings stay editable. A role
+    with no default app keeps its choice (there is no object to refuse)."""
+    target = sandbox.create_role(label="easyadmin_ui_dapp", srchIndexesAllowed="main", defaultApp="search")
+    editor_role = sandbox.create_role(label="easyadmin_ui_dappe", imported_roles="user",
+                                      capabilities="edit_roles")
+    # The app is for administrators; read access is what lets this user open the page at all.
+    acl = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    sandbox.set_app_permissions(APP, read=list((acl.get("perms") or {}).get("read") or []) + [editor_role])
+    name, password = sandbox.create_user(roles=[editor_role], label="easyadmin_ui_dappu")
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the editor failed: %s" % exc)
+    _show_internal(page)
+    _open_tab(page, "Resources")
+    _role_filter(page, target)
+    select = _setting(page, target, "defaultApp")
+    assert select.is_disabled()
+    assert select.input_value() == "search"
+    note = _cell(select).locator(".ea-setting-note")
+    assert note.inner_text().startswith("Only roles that can write user preferences (")
+    assert note.inner_text().endswith(") can change a role's default app.")
+    assert select.get_attribute("aria-describedby") == note.get_attribute("id")
+    assert _setting(page, target, "cumulativeSrchJobsQuota").is_enabled()
+    shot(page, "role_management-default-app-locked")
+
+
+# ------------------------------------------- shading follows what is staged (item 230)
+
+def _is_shaded(page, role, item, field="srchIndexesAllowed"):
+    return "ea-effective" in _classes(_cell(_box(page, role, item, field=field)))
+
+
+def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(open_view, sandbox, shot):
+    """The role keeps `main` through its import after Save, so unticking it must not look like a removal."""
+    parent = sandbox.create_role(label="easyadmin_ui_par", srchIndexesAllowed="main")
+    child = sandbox.create_role(label="easyadmin_ui_kid", srchIndexesAllowed="main", imported_roles=parent)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    box = _box(page, child, "main")
+    cell = _cell(box)
+    assert box.is_checked() and not _is_shaded(page, child, "main"), "premise: ticked, so not shaded"
+    box.uncheck()
+    assert not box.is_checked()
+    assert "ea-changed" in _classes(cell)
+    assert "ea-effective" in _classes(cell)
+    assert cell.get_attribute("title") == "Inherited from an imported role"
+    shot(page, "role_management-unticked-but-inherited")
+    box.check()
+    assert "ea-changed" not in _classes(cell) and "ea-effective" not in _classes(cell)
+    assert not cell.get_attribute("title")
+
+
+def test_ticking_an_import_shades_what_it_gives_without_a_save(open_view, sandbox):
+    """Staging an import shades its capabilities on the Capabilities tab and its imports on Inheritance."""
+    plain = sandbox.create_role(label="easyadmin_ui_plain", srchIndexesAllowed="main")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _open_tab(page, "Inheritance")
+    assert not _is_shaded(page, plain, "user", field="imported_roles"), "premise"
+    _box(page, plain, "power", field="imported_roles").check()
+    # power imports user: the page works that out from the roles' own lists, before any save.
+    shaded = _cell(_box(page, plain, "user", field="imported_roles"))
+    assert "ea-effective" in _classes(shaded)
+    assert shaded.get_attribute("title") == "Inherited through power"
+    _open_tab(page, "Capabilities")
+    assert _is_shaded(page, plain, "schedule_search", field="capabilities")
+    _open_tab(page, "Inheritance")
+    _box(page, plain, "power", field="imported_roles").uncheck()
+    assert not _is_shaded(page, plain, "user", field="imported_roles")
+
+
+def test_the_page_shades_what_the_server_says_when_nothing_is_staged(open_view, sandbox):
+    """On real splunkd, every drawn cell is shaded exactly as the server's own inheritance map says."""
+    parent = sandbox.create_role(label="easyadmin_ui_pp", srchIndexesAllowed="main", srchIndexesDefault="main",
+                                 capabilities="search")
+    sandbox.create_role(label="easyadmin_ui_pc", srchIndexesAllowed="main,web*", imported_roles=parent)
+    model = sandbox.client.request("GET", "/services/easyadmin/roles")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    imported_family = ("Inherited from an imported role",)
+
+    def same_reason(drawn, expected):
+        # splunkd may expand an imported wildcard into names, so the page names the wildcard
+        # where the server says "Inherited from an imported role": the same shading either way.
+        family = lambda text: text in imported_family or (
+            text.startswith("Matched by wildcard ") and text.endswith(" inherited from an imported role"))
+        return drawn == expected or (family(drawn) and family(expected))
+
+    for tab in model["tabs"]:
+        if tab["type"] != "matrix":
+            continue
+        _open_tab(page, tab["label"])
+        for field in tab["fields"]:
+            if len(tab["fields"]) > 1:
+                page.locator(ROOT + " select.ea-field").select_option(field["name"])
+                page.wait_for_selector(READY)
+            drawn = page.locator(ROOT + " .ea-cell input[data-item]").evaluate_all(
+                """boxes => boxes.map(b => [b.getAttribute('data-role'), b.getAttribute('data-item'),
+                    b.closest('td').classList.contains('ea-effective'), b.closest('td').getAttribute('title') || ''])""")
+            assert drawn, (tab["id"], field["name"])
+            for role, item, shaded, title in drawn:
+                expected = tab["cells"].get(role, {}).get(field["name"], {}).get("effective", {}).get(item)
+                assert shaded == bool(expected), (tab["id"], field["name"], role, item, title, expected)
+                if expected:
+                    assert same_reason(title, expected), (role, item, title, expected)

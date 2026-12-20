@@ -140,6 +140,24 @@ def test_a_created_role_is_listed_as_created(splunk, search, sandbox, me):
     assert (rows[0]["user"], rows[0]["action"], rows[0]["result"]) == (me, "create_role", "Applied")
 
 
+@pytest.mark.parametrize("zone", ["Australia/Sydney", "America/Los_Angeles"])
+def test_a_change_by_a_user_in_another_time_zone_is_logged_at_the_time_it_was_made(splunk, search, sandbox, zone):
+    """splunkd runs a request in its user's zone; the log's clock must not follow it.
+
+    The owner's admin moved to Australia/Sydney and every line it caused was indexed 11 hours
+    ahead, so no search up to now found it (23 live tests red on 2026-12-19).
+    """
+    target = sandbox.create_role(label="easyadmin_rctz", srchIndexesAllowed="main")
+    editor = sandbox.create_role(label="easyadmin_rctzed", imported_roles="user", capabilities="edit_roles")
+    name, password = sandbox.create_user(roles=[editor], label="easyadmin_rctzu", tz=zone)
+    client = splunk.as_user(name, password)
+    assert ea.submit(client, [ea.grant(target, "_audit")])["updated"] == 1
+    rows = wait_for_rows(search, '`easyadmin_audit` | search object="%s" | eval ago=now()-_time | table _time ago user action' % target)
+    assert rows, "no easyadmin.log line for %s up to now: a line dated ahead of now reads as missing" % target
+    assert (rows[0]["user"], rows[0]["action"]) == (name, "edit_role")
+    assert -30 <= float(rows[0]["ago"]) <= 300, rows[0]
+
+
 def test_a_deleted_role_is_listed_as_deleted(splunk, search, sandbox, me):
     name = sandbox.create_role(label="easyadmin_rcdel")
     assert ea.submit_json(splunk, {"delete_roles": [name]})["deleted"] == 1

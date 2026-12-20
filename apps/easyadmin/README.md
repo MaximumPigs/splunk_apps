@@ -183,7 +183,10 @@ is exported.
 - **Checkbox tabs** (Indexes, Capabilities, Inheritance): one column per item.
   A cell says `X` where the box is ticked (the item is listed on the role).
   With **Show inheritance in CSV** on, a shaded cell says `I` (inherited).
-  Anything else is blank.
+  Anything else is blank. The file holds what Splunk has saved, while the
+  page's shading follows unsaved changes: when an unsaved change (an import
+  ticked on the Inheritance tab, say) shades exported cells differently, the
+  message after the export says how many.
 - **Settings tabs** (Providers, Restrictions, Resources): one column per
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
@@ -223,6 +226,14 @@ closes again on the next visit. The text below says the same in full.
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
   Hover over the cell for the reason. Unticking cannot remove inherited
   access: change the role it comes from.
+- **Shading follows unsaved changes.** It shows what the role will have after
+  Save, not what is saved. Untick an entry a role lists itself and also gets
+  through an imported role, and the box stays shaded and outlined: the role
+  keeps it. Tick or untick an import, a capability or an index on a role, and
+  every row that imports it (through any number of roles) is shaded again at
+  once; stage a role's deletion, and the rows that imported it stop shading
+  what came through it. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
+  as on the Inheritance tab and in User management.
 - **Outlined** means an unsaved change.
 - **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself.
 - **Highlighted column** (amber, with an `added here` badge) is a column you
@@ -326,6 +337,35 @@ default app change does not list the apps. If Splunk does not list the apps when
 the page says so, offers only each role's saved value and calls none of them not found; reload
 to choose another.
 
+A role's default app is kept in Splunk's user preferences (the `user-prefs` app), and only some
+accounts can write it. On the instance this was observed on (Splunk Enterprise 10.6.1) an
+account that holds `edit_roles` but not `admin` is refused with HTTP 403 (`cannot write:
+/nobody/user-prefs/user-prefs/role_<name>`), while `admin`, and an account that holds
+`admin_all_objects` or imports `admin`, can write it. The page asks Splunk for each role's
+answer (`can_write` of its user-prefs object, for your own session) and, where Splunk says you
+cannot, shows the **Default app** list **disabled**, with the saved app still selected and a
+note under it: *Only roles that can write user preferences (admin) can change a role's default
+app.* The role names come from Splunk's own permissions for the object, so the page follows
+what Splunk reports, not a fixed role (Splunk Cloud's `sc_admin` was not observed). The role's
+other settings stay editable. A role with no default app has no such object, so its list stays
+enabled; if a save is then refused, the result says why (below). If Splunk cannot list the
+objects when the page loads, nothing is locked, the page says nothing and the reason shows when
+a save is refused. A clone does not copy a default app you cannot change, and says so when you
+stage it (`Its default app, "<name>", is not copied: only roles that can write user preferences
+(admin) can change a role's default app.`). A default app you staged that a reload then finds
+locked is dropped, with a line saying so.
+
+**A refused default app does not lose the role's other changes.** Splunk was observed to write
+the other attributes of a request and then answer 403 for the default app, so the page used to
+report the whole role as not saved while its other changes were in fact saved. The default app
+is now written in a request of its own, after the rest. When it is refused the role's result
+reads `<role>: Saved, except its default app: only roles that can write user preferences
+(admin) can change a role's default app.`, or `Not saved: ...` when the default app was all
+that was staged; where Splunk's permissions for the object cannot be read it keeps Splunk's
+reason (`Splunk refused it for your account (...)`). The role's other changes are applied, the
+default app stays staged unless the reload finds it locked, and other roles in the save are
+written as before.
+
 **Values that cannot be saved.** Easy Admin saves at most 4,096 characters in one setting
 value, and at most 1,000 values in a list. A whole number must also be digits
 (with a leading minus sign where the field may be negative; spaces around it
@@ -381,12 +421,13 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   sent.
 - **A clone** starts with the ticks and settings set on the source role itself, on every
   tab, shown as unsaved changes you can edit before saving. Inherited values are not
-  copied: the clone imports the same roles, and its row shows them as the shaded cells its
-  source's row has, with the same reason on hover, so you can see everything the clone will
-  have before you save. The shading is the source's as saved: if you change the clone's
-  imported roles before saving, it does not follow (a saved role's shading does not follow
-  staged changes either). A role staged with **New role** has no shaded cells, because it
-  imports nothing until it is saved. Unsaved changes to the source are not copied
+  copied: the clone imports the same roles, and its row shades what they give, with the
+  same reason on hover as its source's row, so you can see everything the clone will have
+  before you save. The shading follows what is staged for the clone: untick one of its
+  imports and what came through that import stops being shaded in the clone's row, while the
+  source's row keeps it. A clone does not import a role that is staged for deletion. A
+  role staged with **New role** has no shaded cells until you tick an import for it; its row
+  then shades what that import gives. Unsaved changes to the source are not copied
   either, and the form says how many there are. Every setting the clone shows is written, so
   an emptied list means none. The five capabilities Splunk adds to every new role are
   removed again when the source does not hold them (the stock `power` and `admin` roles do
@@ -402,6 +443,11 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   permissive: a user who holds only `edit_roles_grantable` was refused the clone of a role
   with `srchIndexesDisallowed=_audit` with Splunk's `[HTTP 403] Client is not authorized to
   perform requested action`, and no role was created.
+  The message lists the copied attributes that can be the cause first (there,
+  `srchIndexesDisallowed=_audit`), then, under "which every new role already has", the copied
+  values Splunk gives every new role (`queuedSearchQuota=0`, `srchMinScheduleInterval=0`,
+  `srchAllowAdvancedCron=1`), so you know which attribute to ask about. If every copied value is
+  one of those, they are all listed together as the attributes.
 - **A staged role can be imported** by an existing role, or import another staged role, in
   the same save: it appears as a column on the Inheritance tab, marked `new role`.
 - **Export CSV** never contains a staged role, and its message says how many unsaved
@@ -528,7 +574,13 @@ page asks first, looks at what the role touches, and refuses what would lock som
   role you cannot see holds the name), nothing staged for that name is written to the role that
   has it, and an existing role that would import it is not written either. The result lists
   `x: Not created: <Splunk's reason>`; the other roles are still attempted. A refused
-  create leaves no role behind. When Splunk answers a **clone** with HTTP 403 (a user who holds only
+  create leaves no role behind, with one exception that is why a **default app** is never sent
+  in the create: Splunk was observed to answer a create that carried a default app with HTTP 403
+  (for an account that cannot write user preferences) and still make the role. The default app
+  is written afterwards, and a refusal of it is reported as `Created, but its default app was
+  not saved: ...` (the role exists and nothing is sent again). A new role has no object to read
+  the permission from, so its list is always enabled; if finishing the role fails first, its
+  default app is not attempted. When Splunk answers a **clone** with HTTP 403 (a user who holds only
   `edit_roles_grantable` cannot set a hidden attribute such as `srchIndexesDisallowed=_audit`), the
   message names the attributes the clone copied from its source with their values (long ones
   shortened), says the clone is not created without them because it would be more permissive than
@@ -539,7 +591,8 @@ page asks first, looks at what the role touches, and refuses what would lock som
 - **Deletions come last**, one request each, after the creates and edits, and every check of
   "Deleting roles" is made again first. A refusal does not stop the others. A role deleted
   here can be cloned in the same save (the clone reads it first).
-- **One write per role**, however many tabs the changes were on.
+- **One write per role**, however many tabs the changes were on, plus a second request for a
+  changed **default app**, written last (see Default app).
 - **Size limits.** One save can send at most 16 MB, and one list setting (the
   Providers tab) takes at most 1000 values. The page refuses a larger save at
   the click on **Save changes**, before the review opens: it says "Nothing
@@ -1077,13 +1130,26 @@ same selection as Boxes: tick in one view, switch to the other, and the same obj
 have: **To app...** with **Move** or **Copy**, **Edit permissions**, **Disable**, **Enable**, **Export...**,
 **Delete** and **Clear selection**, so you can sort by Owner and then re-permission everything a
 person owns. With nothing ticked it says `Tick objects to move, copy, re-permission, disable or
-delete several at once, or click an object's name to see and change it.`
+delete several at once, or click an object's name to see and change it. Shift-click a second box to
+tick every row between.`
 
+- **Shift-click** a row's box (or press **Shift+Space** on a focused box) to tick every row drawn
+  between it and the last box you clicked without Shift, both rows included. The rows take the state
+  of the box you clicked, so a Shift-click on a ticked box unticks the range. The range follows the
+  rows as they are drawn now (the current sort and filters, at most the first 1000) and skips a staged
+  clone, which has no box. A Shift-click leaves the anchor where it was, and Clear selection does not
+  reset it. With no earlier click, or when that row is no longer drawn (a filter hides it), a
+  Shift-click ticks only its own row, which becomes the new anchor. A range of two or more rows is
+  announced to screen readers, for example `4 objects ticked; 4 objects selected.`. Boxes keeps single
+  clicks, and the header box does not set the anchor.
 - The header box acts on the rows drawn: after every filter, and at most the first 1000 (its label
   then reads `Select all 1000 objects shown`). It is half-ticked when only some of them are ticked.
   Unticking it unticks those rows only.
 - An object you ticked that a filter later hides stays selected, and the bar still counts it, as in
-  Boxes.
+  Boxes. The bar then says how many are out of sight, for example `3 objects selected (2 hidden by the
+  filters)`, because its buttons act on every selected object, hidden or not. The note counts an
+  object as hidden when the name, owner, sharing or state filter, the type menu, the app filter or the
+  built-in apps box keeps it off the page, and goes away when the filters show it again.
 - A staged clone is not an object yet, so its row has an empty cell instead of a tick box.
 - Nothing can be dragged from the table; use **To app...**.
 
@@ -1779,6 +1845,13 @@ capabilities:
 - Role management lists the apps (`/services/apps/local`, as User management does) with
   your own session, for the Default app choice and to check a name; Splunk leaves out apps
   your account cannot read.
+- A role's default app is written to Splunk's user preferences (`user-prefs`), which on the instance
+  observed only `admin` (and accounts holding `admin_all_objects`) could write. The page reads each role's object with your own session (it is
+  readable by everyone, observed) and locks the field only where Splunk reports `can_write`
+  false; the lock is a courtesy, never a check: the endpoint sends every write with your session
+  and Splunk's own permissions decide, so a hand-made request is refused the same way and is
+  reported accurately. Only `role_*` objects are read, and only the answer and the role names
+  Splunk lists as writers reach the page.
 - With `edit_roles_grantable`, Splunk limits which roles and values the user
   may grant, exactly as it does in Settings. Refusals are reported per role.
 - Saving on User management needs `edit_user`. Without it the page is
