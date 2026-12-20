@@ -418,13 +418,13 @@ def test_the_searchs_timezone_string_reads_like_the_offsets_splunk_uses(splunk, 
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 
-def _error_text(splunk, spl):
-    """The error text a user sees when a search fails, however splunkd reports it.
+def _refusal(splunk, spl):
+    """(the error text a user sees, the rows returned) for a search that fails.
 
     A runtime error from a search command arrives either as an HTTP error
-    (the text is in the exception) or as a normal response whose ``messages``
-    carry it; both are folded into one string so the test asserts on what the
-    user reads, not on the transport.
+    (the text is in the exception, and no rows) or as a normal response whose
+    ``messages`` carry it beside its ``results``; both are folded into one
+    string so the test asserts on what the user reads, not on the transport.
     """
     try:
         body = splunk.request(
@@ -433,8 +433,14 @@ def _error_text(splunk, spl):
              "earliest_time": "-24h", "latest_time": "now"},
         )
     except SplunkError as exc:
-        return "%s %s" % (exc, exc.body or "")
-    return " ".join(m.get("text", "") for m in body.get("messages", []))
+        return "%s %s" % (exc, exc.body or ""), []
+    text = " ".join(m.get("text", "") for m in body.get("messages", []))
+    return text, body.get("results", [])
+
+
+def _error_text(splunk, spl):
+    """The error text a user sees when a search fails, however splunkd reports it."""
+    return _refusal(splunk, spl)[0]
 
 
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
@@ -669,6 +675,39 @@ def test_a_by_field_name_that_cannot_be_used_says_how_to_list_it(splunk, by):
     assert 'by "Cost Center"' in text, text
     for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
         assert banned not in text, text
+
+
+def test_a_fill_past_maxrows_is_refused_whole_with_both_factors_and_no_rows(splunk):
+    # SPARSE at 1h is 3 buckets over 2 hosts: 6 rows, over a limit of 4.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous span=1h maxrows=4 by host")
+    assert "would produce 6 rows" in text, text
+    assert "3 bucket(s) across 2 series" in text, text
+    assert "over the 4 row limit" in text, text
+    # The advice comes last and splunkd cuts a command's error at 256 characters.
+    assert text.rstrip().endswith("group by fewer or lower-cardinality fields."), text
+    assert "Widen the span" in text and "narrow the time range" in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_a_fill_exactly_at_maxrows_still_runs(search):
+    rows = search(SPARSE + " | fillcontinuous span=1h maxrows=6 by host")
+    assert len(rows) == 6, rows
+
+
+def test_a_single_time_bucket_without_a_span_is_refused_with_the_example_and_no_rows(splunk):
+    text, rows = _refusal(splunk, SPARSE + " | head 1 | fillcontinuous by host")
+    assert "Cannot infer a span from a single time bucket" in text, text
+    assert "fillcontinuous span=1h by host" in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_a_single_time_bucket_with_a_span_is_not_refused(search):
+    rows = search(SPARSE + " | head 1 | fillcontinuous span=1h by host")
+    assert len(rows) == 1, rows
 
 
 def test_an_inverted_range_is_refused_and_returns_no_rows(splunk):

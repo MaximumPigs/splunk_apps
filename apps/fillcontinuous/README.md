@@ -389,8 +389,7 @@ a square tile does not fit the 160x40 banner.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.19: 81 passed, 3 warnings). All three warnings are
-deliberate:
+no manual checks**, and three warnings. All three are deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files
   should work on Python 2 and 3 for Splunk 8.0. The app targets Splunk 9.3 and
