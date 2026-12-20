@@ -76,8 +76,10 @@ def test_a_change_is_listed_and_the_filters_narrow_the_table(sandbox, role, open
     assert cells[2:6] == ["Role management", "Edit role", role, "Applied"], cells
     assert cells[6].startswith("updated ") and "srchFilter" in cells[6]
     # The count says how many, with a thousands separator, and the Time cell stays on one line.
-    assert re.fullmatch(r"[\d,]+ changes? in this time range, newest first\..*",
-                        page.locator('p:has-text("in this time range, newest first")').first.inner_text(), re.S)
+    # The count is set when the search is done, which can be just after the rows show: wait for
+    # the visible line (a hidden one still holds the raw $ea_count_text$ token).
+    expect(page.locator('p:visible:has-text("in this time range, newest first")').first).to_contain_text(
+        re.compile(r"^[\d,]+ changes? in this time range, newest first\."))
     time_cell = row.locator("td").first
     assert time_cell.evaluate("el => getComputedStyle(el).whiteSpace") == "nowrap"
     assert time_cell.bounding_box()["height"] < 2 * row.locator("td").nth(1).bounding_box()["height"] + 40
