@@ -1006,7 +1006,7 @@ function writeResult() {
         probes[selector] = document.querySelectorAll(selector).map(function (el) {
             var attrs = {};
             el.attrs.forEach(function (value, name) { attrs[name] = value; });
-            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled,
+            return { text: el.textContent, attrs: attrs, disabled: !!el.disabled, checked: !!el.checked,
                 value: typeof el.value === 'string' ? el.value : null };
         });
     });

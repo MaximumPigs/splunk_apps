@@ -408,14 +408,16 @@
 
 /* ------------------------------------------------------------ tabs */
 
-#restcollector-configuration .rc-tablist {
+#restcollector-configuration .rc-tablist,
+#restcollector-inputs .rc-tablist {
     display: flex;
     gap: 4px;
     margin: 0 0 12px;
     border-bottom: 1px solid var(--rc-border);
 }
 
-#restcollector-configuration .rc-tab {
+#restcollector-configuration .rc-tab,
+#restcollector-inputs .rc-tab {
     margin: 0 0 -1px;
     padding: 6px 16px;
     font: inherit;
@@ -426,7 +428,8 @@
     cursor: pointer;
 }
 
-#restcollector-configuration .rc-tab.rc-tab-on {
+#restcollector-configuration .rc-tab.rc-tab-on,
+#restcollector-inputs .rc-tab.rc-tab-on {
     color: var(--rc-fg);
     font-weight: 600;
     background: var(--rc-bg);
@@ -434,7 +437,8 @@
     border-bottom-color: var(--rc-bg);
 }
 
-#restcollector-configuration .rc-tab:focus-visible {
+#restcollector-configuration .rc-tab:focus-visible,
+#restcollector-inputs .rc-tab:focus-visible {
     outline: 2px solid var(--rc-focus);
     outline-offset: -2px;
 }
@@ -680,6 +684,38 @@
 #restcollector-inputs .rc-textarea {
     max-width: 720px;
     font-family: monospace;
+}
+
+/* The JSON view: the text area is code, so it is wide, never wraps, and (as every control Splunk styles by tag)
+   takes its colours from the palette. */
+#restcollector-inputs .rc-json {
+    max-width: 100%;
+    min-height: 320px;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+    color: var(--rc-input-fg);
+    background: var(--rc-input-bg);
+}
+
+#restcollector-inputs .rc-json-error:not(:empty) {
+    margin: 8px 0 12px;
+    padding: 8px 12px;
+    background: var(--rc-error-bg);
+    border: 1px solid var(--rc-error-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-json-summary {
+    margin: 0 0 4px;
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-json-problems {
+    margin: 0;
+    padding-left: 18px;
 }
 
 #restcollector-inputs .rc-input[aria-invalid="true"] {

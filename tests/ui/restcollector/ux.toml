@@ -32,6 +32,12 @@ click = ['#restcollector-inputs .rc-add']
 select = [['#rc-f-discover_type', 'http_request']]
 ready = "#rc-f-discover_url"
 
+# The collector form's "Configure as JSON" view, with its defaults, in both themes.
+[[views.inputs.states]]
+name = "collector-json"
+click = ['#restcollector-inputs .rc-add', '#rc-view-json']
+ready = "#rc-json-text"
+
 [views.configuration]
 # The accounts panel after its data arrived: the table, the empty message or the refusal.
 ready = "#restcollector-configuration #rc-panel-accounts table, #restcollector-configuration #rc-panel-accounts .rc-empty, #restcollector-configuration #rc-panel-accounts .rc-forbidden"

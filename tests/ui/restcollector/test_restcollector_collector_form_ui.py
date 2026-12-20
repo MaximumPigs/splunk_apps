@@ -189,6 +189,9 @@ def test_the_form_can_be_completed_with_the_keyboard_alone(open_view, sandbox, i
     page.locator(ROOT + " .rc-add").focus()
     page.keyboard.press("Enter")
     expect(page.locator(ROOT + " .rc-form-title")).to_be_focused()
+    # The two views are one tab stop (the selected tab), then the form's first field.
+    page.keyboard.press("Tab")
+    expect(page.locator("#rc-view-form")).to_be_focused()
     page.keyboard.press("Tab")
     expect(_field(page, "name")).to_be_focused()
     page.keyboard.type(name)

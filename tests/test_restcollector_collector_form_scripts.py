@@ -164,7 +164,7 @@ def test_every_setting_has_a_label_its_setting_name_help_and_a_place_for_a_probl
     page = form(node, tmp_path, probe=["label", ".rc-help", ".rc-field-error", ".rc-setting-name", ".rc-input", ".rc-checkbox"])
     assert page["errors"] == [], failures(page)
     labels = {p["attrs"]["for"] for p in probe(page, "label")}
-    assert labels == {"rc-f-" + n for n in ["name"] + NAMES}
+    assert labels == {"rc-f-" + n for n in ["name"] + NAMES} | {"rc-json-text"}
     # Each control is joined to its help and its problem, so a screen reader reads them with it.
     described = {p["attrs"]["id"]: p["attrs"]["aria-describedby"] for p in probe(page, ".rc-input") + probe(page, ".rc-checkbox")}
     assert described["rc-f-collect_url"] == "rc-f-collect_url-help rc-f-collect_url-error"

@@ -67,8 +67,8 @@ and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "No
 filter box narrows the list by name, host, index or account.
 
 * **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
-  collector form" below). The address becomes `#add`, `#edit=<name>` or `#clone=<name>`, so
-  reloading the page reopens the form.
+  collector form" below), with a **Configure as JSON** view of the same settings. The address becomes
+  `#add`, `#edit=<name>` or `#clone=<name>`, so reloading the page reopens the form.
 * **Enable toggle** turns a collector on or off.
 * **Delete** asks first, then removes the collector and its last-run record. Its saved state and
   its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
@@ -115,6 +115,58 @@ the settings table below and in messages) and its help text.
 * Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
   first.
 * The page works by keyboard and in both themes.
+
+#### Configure as JSON
+
+Above the sections are two tabs, **Form** and **Configure as JSON** (Left and Right arrow, Home and End
+move between them). The second shows the same collector as JSON, in a text area, and its Save button
+is the form's: there is no separate Apply, and Save saves from whichever view is open. A user who may
+not change collectors has neither tab: the read-only view shows the same few values as before.
+
+```json
+{
+  "name": "orders",
+  "settings": {
+    "interval": "300",
+    "collect_url": "https://api.example.com/v1/orders",
+    "collect_method": "get",
+    "collect_headers": [{"name": "Accept", "value": "application/json"}],
+    "account": "shop"
+  }
+}
+```
+
+* The document is the whole collector: `name` and `settings`, with every setting the chosen types
+  use (as the form shows them), in the form's order. A blank setting is `""`; a setting you leave
+  out is blank, as an empty field on the form is. A setting a chosen type does not use is not
+  listed. Choosing another type in the JSON (`"pagination_type": "offset_limit"`) and listing its
+  settings is how you use them.
+* Every value is text, as on the server, so a number goes in quotes (`"interval": "300"`). The one
+  exception is a setting that holds JSON: the parameters and headers (of the collect and of the
+  discover request), the discover items list and the discover result are shown, and accepted, as a
+  JSON array or object, not as a string with the JSON escaped inside it. A discover result that is a
+  single value (`"42"`) stays text. A list you did not change is saved with exactly the text it had.
+* Nothing secret is in it. A collector holds no secret: the account it names in `account` holds the
+  credentials, and the collector refers to a named secret only as a `${secret:<name>}` template,
+  which is shown as typed. The account's secrets are not listed, not even as "set", because they
+  belong to the account's own form.
+* Save reads the JSON first, with the checks the form makes (the same settings file, the same
+  words), and sends nothing if anything is wrong. Each problem is listed with its path, at most
+  20 and then "and N more": text that is not JSON (with the browser's own message), a top level
+  that is not an object, a key other than `name` and `settings`, an unknown setting, a value that
+  is not text, a setting the chosen types do not use (it says which setting decides, for example
+  `pagination_type`; a blank one is accepted), a value the form would refuse, a name that is
+  missing, in use or invalid, and a name other than the collector's own on an edit (on an edit the
+  name may be left out). An unknown or unused setting is refused, never dropped, so a mistyped name
+  cannot silently disappear. The server checks the same save again.
+* The text is limited to 4,194,304 bytes, the most the server accepts in a save; a longer one is
+  refused before it is read. A list nested more than 64 levels deep is refused.
+* Choosing **Form** puts what you typed in the JSON into the form, without saving; a value the
+  form would refuse is marked at its field, as if typed, and above the form "The JSON is in the
+  form but not saved: one field needs attention. Each is marked below." says how many. If the
+  JSON cannot be read, the switch is refused, the Configure as JSON tab stays open with your text,
+  and the problem is shown. Choosing **Configure as JSON** again builds the text from the form.
+  Cancel and leaving by address ask first when the text was edited, even if it was never read.
 
 **Configuration** (`/app/restcollector/configuration`) has two tabs (the address ends in
 `#accounts` or `#logging`):
