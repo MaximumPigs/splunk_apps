@@ -1,9 +1,10 @@
 # The restcollector modular input: one stanza is one collector. Every setting
 # is validated when the stanza is saved (and again on every run).
 #
-# Use the app's Inputs page to list, enable, disable, clone and delete collectors; Add and Edit
-# there open Splunk's own input form under Settings > Data inputs, until the app's own collector
-# form is released. Collectors stay ordinary inputs, visible under Settings > Data inputs.
+# Use the app's Inputs page to list, add, edit, clone, enable, disable and delete collectors. Its
+# form is drawn from appserver/static/restcollector_collector_schema.json, the one definition of
+# these settings that the input also reads. Collectors stay ordinary inputs, visible under
+# Settings > Data inputs.
 
 [restcollector://<name>]
 collect_url = <https URL>

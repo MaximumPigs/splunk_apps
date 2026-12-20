@@ -35,10 +35,11 @@ import re
 from collections import namedtuple
 
 import restcollector_core as core
+import restcollector_schema as schema
 import restcollector_template_core as template
 
-DEFAULT_UPDATE = "latestTime=_time"
-DEFAULT_MERGE = "latestTime=greatest"
+DEFAULT_UPDATE = schema.default("state_update_expression")
+DEFAULT_MERGE = schema.default("state_merge_expression")
 RULES = ("greatest", "least", "latest_written")
 DEFAULT_RULE = "latest_written"
 TIME_PATH = "_time"

@@ -39,26 +39,26 @@ import urllib.parse
 from collections import namedtuple
 
 import restcollector_core as core
+import restcollector_schema as schema
 import restcollector_template_core as template
 from restcollector_core import SettingError
 
 # ---------------------------------------------------------------- limits
 
-PAGINATION_TYPES = ("none", "response_body", "response_header", "rfc5988",
-                    "offset_limit", "page_size")
-DEFAULT_PAGE_LIMIT = 50
+PAGINATION_TYPES = schema.choices("pagination_type")
+DEFAULT_PAGE_LIMIT = int(schema.default("page_limit"))
 # The most pages one run fetches, even with page_limit = 0 ("all pages").
-MAX_PAGES_PER_RUN = 1000
-DEFAULT_RECORD_LIMIT = 50
-MAX_RECORD_LIMIT = 100000
-MAX_START = 10 ** 12
+MAX_PAGES_PER_RUN = schema.bounds("page_limit")[1]
+DEFAULT_RECORD_LIMIT = int(schema.default("record_limit"))
+MAX_RECORD_LIMIT = schema.bounds("record_limit")[1]
+MAX_START = schema.bounds("starting_offset")[1]
 MAX_CURSOR_LENGTH = 8192
-MAX_FIELD_NAME_LENGTH = 256
-MAX_EXPRESSION_LENGTH = 4096
+MAX_FIELD_NAME_LENGTH = schema.max_length("offset_field")
+MAX_EXPRESSION_LENGTH = schema.max_length("last_page_expression")
 # A Link header is parsed in one pass, but the parse is still bounded.
 MAX_LINK_HEADER_BYTES = 64 * 1024
 
-DEFAULT_NEXT_RELATION = "next"
+DEFAULT_NEXT_RELATION = schema.default("next_relation")
 
 SETTING_NAMES = (
     "pagination_type", "response_attribute", "next_parameter", "page_limit",

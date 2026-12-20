@@ -265,3 +265,154 @@ def test_the_accounts_list_carries_the_form_schema_with_no_secret(splunk, accoun
     assert "Pw-live-9915-aB" not in json.dumps(answer)
     login = answer["schema"]["types"][2]
     assert {"login_url", "username", "auth_header"} <= {s["name"] for s in login["settings"]}
+
+
+# ------------------------------------------------- the collector form: read, create, update
+
+URL = "https://api.example.invalid/v1/items"
+
+
+@pytest.fixture
+def made(splunk, sandbox):
+    """``make(name, settings)`` creates a collector through the endpoint and tracks it straight away,
+    so cleanup removes it whatever the test then asserts. ``make.name()`` is a sweepable name."""
+    from splk.sandbox import modinput_name, new_name
+
+    def make(name=None, settings=None, client=None):
+        name = name or new_name("rcform")
+        # Lower case: a name that exists in any case is the same input, and only sandbox names are tracked.
+        sandbox.track("modinput", modinput_name("restcollector", name.lower()))
+        answer = (client or splunk).request("POST", ENDPOINT, json_body={
+            "action": "create", "name": name, "settings": dict({"collect_url": URL, "interval": "3600"}, **(settings or {}))})
+        return name, answer
+    make.name = lambda: new_name("rcform")
+    return make
+
+
+def save(client, action, name, settings):
+    return client.request("POST", ENDPOINT, json_body={"action": action, "name": name, "settings": settings})
+
+
+def test_a_collector_created_from_the_form_holds_exactly_the_shown_settings_enabled_in_this_app(made, splunk, target):
+    name, answer = made(settings={"collect_method": "get", "pagination_type": "none", "index": target.test_index,
+                                  "retry_type": "disabled", "retry_limit": "not a number"})
+    assert answer["collector"]["name"] == name and answer["collector"]["enabled"] is True
+    held = entity(splunk, name)
+    content = held["content"]
+    assert held["acl"]["app"] == "restcollector" and str(content["disabled"]).lower() in ("0", "false")
+    assert content["collect_url"] == URL and content["interval"] == "3600" and content["index"] == target.test_index
+    assert content["pagination_type"] == "none" and content["retry_type"] == "disabled"
+    # A setting of a type that is not chosen was not sent, so the stanza holds none of it.
+    assert content.get("retry_limit") in (None, "5") and content.get("retry_limit") != "not a number"
+    assert content.get("page_limit") in (None, "50")
+
+
+def test_the_form_can_read_what_it_edits_and_a_reader_gets_only_the_public_row(made, splunk, sandbox):
+    name, _ = made(settings={"collect_url": URL + "?key=%s" % MARKER, "collect_method": "post", "page_limit": "7",
+                             "pagination_type": "response_header", "response_attribute": "X-Next"})
+    full = splunk.request("GET", ENDPOINT, {"name": name})
+    assert full["can_edit"] is True and isinstance(full["indexes"], list)
+    settings = full["collector"]["settings"]
+    assert settings["collect_url"] == URL + "?key=%s" % MARKER and settings["collect_method"] == "post"
+    assert settings["page_limit"] == "7" and settings["response_attribute"] == "X-Next"
+    assert settings["discover_url"] == "" and "disabled" not in settings
+    form = splunk.request("GET", ENDPOINT, {"form": "1"})
+    assert form["can_edit"] is True and form["indexes"] == sorted(form["indexes"])
+    user, password = sandbox.create_user(roles=["user"], label="rc_form_read")
+    client = splunk.as_user(user, password)
+    reader = client.request("GET", ENDPOINT, {"name": name})
+    assert reader["can_edit"] is False and "settings" not in reader["collector"] and MARKER not in json.dumps(reader)
+    assert client.request("GET", ENDPOINT, {"form": "1"}) == {"can_edit": False, "indexes": []}
+    assert refused(lambda: splunk.request("GET", ENDPOINT, {"name": "splktest_no_such_collector"}))[0] == 404
+
+
+def test_an_update_that_changes_the_type_leaves_nothing_of_the_old_one_and_keeps_it_enabled(made, splunk, sandbox):
+    name, _ = made(settings={"pagination_type": "offset_limit", "record_limit": "25", "offset_field": "off",
+                             "limit_field": "lim", "interval": "3600"})
+    content = entity(splunk, name)["content"]
+    assert content["record_limit"] == "25" and content["offset_field"] == "off"
+    sandbox.disable_modinput("restcollector", name)
+    answer = save(splunk, "update", name, {"collect_url": URL, "interval": "7200", "pagination_type": "none"})
+    assert answer["collector"]["name"] == name and answer["collector"]["interval"] == 7200
+    held = entity(splunk, name)
+    content = held["content"]
+    # Blank in splunkd, and the stanza is still in its own app: the write went where the collector lives.
+    assert content["pagination_type"] == "none" and content["interval"] == "7200"
+    assert content["record_limit"] in ("", None) and content["offset_field"] in ("", None)
+    assert held["acl"]["app"] == "restcollector" and str(content["disabled"]).lower() in ("1", "true")
+    assert splunk.request("GET", ENDPOINT, {"name": name})["collector"]["settings"]["record_limit"] == ""
+
+
+def test_a_collector_edited_in_the_form_still_indexes_with_its_own_source_host_and_index(
+        made, splunk, target, mock_url, events):
+    # Created with a URL that cannot answer, so nothing is indexed until the edit points it at the mock.
+    name, _ = made(settings={"collect_url": "https://api.example.invalid/none", "index": target.test_index})
+    # What the form sends on Save after an edit: every setting the chosen types show, as it read them. An
+    # update sends a blank for every other setting, and the source the collector never set is sent as read, so
+    # this proves the events still get Splunk's own source, host and source type, not empty ones.
+    form = splunk.request("GET", ENDPOINT, {"name": name})["collector"]["settings"]
+    shown = {key: form[key] for key in ("interval", "collect_url", "collect_method", "pagination_type", "account",
+                                        "retry_type", "state_tracking", "discover_type", "index", "sourcetype",
+                                        "host", "source")}
+    shown["collect_url"] = "%s/records?total=3&wrap=none" % mock_url
+    save(splunk, "update", name, shown)
+
+    class Edited:
+        stanza = name
+        source = "restcollector://%s" % name
+    # Found by index and source, so both are the collector's own.
+    rows = events(Edited, 3, timeout=240, fields=("host",))
+    assert all(row["host"] for row in rows) and all(row["sourcetype"] == "restcollector" for row in rows)
+
+
+def test_a_template_splunk_refuses_is_a_400_naming_the_setting_and_nothing_is_created(made, splunk):
+    name = made.name()
+    status, text = refused(lambda: made(name, {"collect_url": URL + "/${nope}"}))
+    assert status == 400 and text.startswith("collect_url: position") and "nope" not in text.split(":")[0]
+    assert entity(splunk, name) is None
+
+
+def test_a_name_that_exists_in_any_case_is_409_and_a_bad_name_400(made, splunk):
+    name, _ = made()
+    status, text = refused(lambda: made(name.upper()))
+    assert status == 409 and text == 'A collector named "%s" already exists.' % name.upper()
+    for bad in ("-bad", "has space", "x" * 101, ""):
+        assert refused(lambda: save(splunk, "create", bad, {"collect_url": URL}))[0] == 400, bad
+
+
+def test_a_user_without_admin_cannot_create_or_update_and_nothing_changes(made, splunk, sandbox):
+    name, _ = made()
+    user, password = sandbox.create_user(roles=["user"], label="rc_form_write")
+    client = splunk.as_user(user, password)
+    other = made.name()
+    for action, target_name in (("create", other), ("update", name)):
+        status, text = refused(lambda: save(client, action, target_name, {"collect_url": "https://changed.example.invalid/"}))
+        assert status == 403 and text == FORBIDDEN
+    assert entity(splunk, other) is None and entity(splunk, name)["content"]["collect_url"] == URL
+
+
+def test_a_secret_is_never_returned_by_any_answer_of_the_form(made, splunk, account):
+    account_name, _ = account.create(authentication="basic", username="u", password=MARKER + "-pw",
+                                     secrets={"apikey": MARKER + "-named"})
+    header = json.dumps([{"name": "X-Api-Key", "value": "${secret:apikey}"}])
+    name, created = made(settings={"account": account_name, "collect_headers": header})
+    updated = save(splunk, "update", name, {"collect_url": URL, "account": account_name, "collect_headers": header})
+    answers = [created, updated, splunk.request("GET", ENDPOINT), splunk.request("GET", ENDPOINT, {"name": name}),
+               splunk.request("GET", ENDPOINT, {"form": "1"})]
+    for answer in answers:
+        assert MARKER not in json.dumps(answer)
+    # The collector names the account and the secret by name; it holds no value.
+    assert entity(splunk, name)["content"]["account"] == account_name
+    assert MARKER not in json.dumps(entity(splunk, name))
+
+
+def test_a_save_is_refused_over_its_size_and_a_body_that_is_not_a_collector_is_400(splunk):
+    huge = {"collect_url": URL, "collect_body": "x" * (4 * 1024 * 1024)}
+    assert refused(lambda: save(splunk, "create", "splktest_toobig", huge))[0] == 413
+    for body, status in [({"action": "create", "name": "splktest_x", "settings": "no"}, 400),
+                         ({"action": "create", "name": "splktest_x", "settings": {"nope": "1"}}, 400),
+                         ({"action": "create", "name": "splktest_x", "settings": {"collect_url": 5}}, 400),
+                         ({"action": "create", "name": "splktest_x", "settings": {"collect_url": "https://a\ud800.example"}}, 400),
+                         ({"action": "create", "name": "splktest_x", "extra": 1}, 400)]:
+        assert refused(lambda: splunk.request("POST", ENDPOINT, json_body=body))[0] == status, body
+    assert entity(splunk, "splktest_x") is None

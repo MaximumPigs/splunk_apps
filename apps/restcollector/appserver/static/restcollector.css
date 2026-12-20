@@ -577,3 +577,150 @@
 #restcollector-configuration .rc-key-file-status:empty {
     display: none;
 }
+
+/* ------------------------------------------- the collector form (Inputs page) */
+
+/* The form opens in place of the list; the list is kept, only hidden, so Cancel returns to the
+   same filter and place. [hidden] is repeated because a class that sets display would win. */
+#restcollector-inputs [hidden],
+#restcollector-inputs .rc-hidden {
+    display: none !important;
+}
+
+#restcollector-inputs .rc-form {
+    max-width: 760px;
+}
+
+#restcollector-inputs .rc-form-title {
+    margin: 0 0 8px;
+    font-size: 16px;
+}
+
+#restcollector-inputs .rc-form-error:not(:empty),
+#restcollector-inputs .rc-save-error:not(:empty) {
+    margin: 0 0 12px;
+    padding: 8px 12px;
+    background: var(--rc-error-bg);
+    border: 1px solid var(--rc-error-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-section {
+    margin: 0 0 18px;
+    padding: 8px 12px 4px;
+    min-width: 0;
+    border: 1px solid var(--rc-grid);
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-legend {
+    width: auto;
+    margin: 0;
+    padding: 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: inherit;
+    border: 0;
+}
+
+#restcollector-inputs .rc-section-help {
+    margin: 0 0 10px;
+    color: var(--rc-muted);
+    max-width: 80ch;
+}
+
+#restcollector-inputs .rc-field {
+    margin: 0 0 14px;
+}
+
+#restcollector-inputs .rc-label {
+    display: block;
+    margin: 0 0 3px;
+    font-weight: 600;
+}
+
+/* Splunk's stylesheet gives every <code> a light background and border; both are set here from
+   the palette, or the dark theme's muted text lands on a light chip. */
+#restcollector-inputs .rc-setting-name {
+    margin-left: 8px;
+    padding: 0 4px;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--rc-muted);
+    background: var(--rc-head);
+    border: 1px solid var(--rc-grid);
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-required {
+    color: var(--rc-muted);
+    font-weight: 400;
+}
+
+#restcollector-inputs .rc-field-error:not(:empty) {
+    margin: 3px 0 0;
+    color: var(--rc-danger);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-field-warn:not(:empty) {
+    margin: 3px 0 0;
+    color: var(--rc-muted);
+    font-style: italic;
+}
+
+#restcollector-inputs .rc-hint {
+    margin: 2px 0 0;
+    color: var(--rc-muted);
+    font-size: 12px;
+}
+
+#restcollector-inputs .rc-textarea {
+    max-width: 720px;
+    font-family: monospace;
+}
+
+#restcollector-inputs .rc-input[aria-invalid="true"] {
+    border-color: var(--rc-error-edge);
+    border-width: 2px;
+}
+
+#restcollector-inputs .rc-input[readonly] {
+    opacity: 0.8;
+}
+
+#restcollector-inputs .rc-checkbox {
+    width: 18px;
+    height: 18px;
+    margin: 2px 0;
+    accent-color: var(--rc-accent);
+}
+
+#restcollector-inputs .rc-account-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 0;
+}
+
+#restcollector-inputs .rc-form-buttons {
+    margin: 16px 0 0;
+}
+
+#restcollector-inputs .rc-facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 16px;
+    margin: 0 0 12px;
+}
+
+#restcollector-inputs .rc-facts dt {
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-facts dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+}

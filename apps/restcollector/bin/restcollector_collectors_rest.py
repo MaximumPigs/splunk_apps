@@ -15,7 +15,8 @@
 # the License.
 
 """REST endpoint /services/restcollector/collectors: list the collectors the
-caller can see, and enable, disable, delete or clone one (the Inputs page).
+caller can see, read one for the form, and create, update, enable, disable, delete or
+clone one (the Inputs page).
 
 A thin wrapper, as the accounts endpoint: validation, the answers and the audit
 line are in restcollector_collectorscore, the calls to splunkd in
@@ -113,7 +114,8 @@ class CollectorsHandler(PersistentServerConnectionApplication):
                         request.get("method"), request.get("payload"),
                         collector_store.make_collectors(uri, token),
                         collector_store.LastRuns(status_directory()),
-                        user=session.get("user") or "unknown", log=logger.info)
+                        user=session.get("user") or "unknown", log=logger.info,
+                        query=statecore.query_dict(request.get("query")))
         except Exception as exc:  # pylint: disable=broad-except
             # Never leak a traceback to the browser. The log gets the kind of
             # error only.

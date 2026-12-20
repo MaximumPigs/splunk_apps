@@ -221,7 +221,8 @@ def test_every_view_with_a_script_is_in_the_page_table():
 @pytest.mark.parametrize("view", sorted(PAGES))
 def test_the_view_lists_the_common_script_first(view):
     scripts, root_id, _loading = read_view(view)
-    assert [os.path.basename(s) for s in scripts] == ["restcollector_common.js", "restcollector_%s.js" % view]
+    extra = ["restcollector_collector_form.js"] if view == "inputs" else []
+    assert [os.path.basename(s) for s in scripts] == ["restcollector_common.js"] + extra + ["restcollector_%s.js" % view]
     assert root_id == PAGES[view]
 
 
@@ -251,7 +252,7 @@ def test_no_page_script_writes_html(path):
 def test_inputs_loads_and_draws(node, tmp_path):
     page = run_page(node, tmp_path, "inputs", probe=[
         "tbody tr", ".rc-switch", ".rc-host", ".rc-schedule", ".rc-index", ".rc-account", ".rc-result", ".rc-count",
-        ".rc-add", ".rc-edit", ".rc-run"])
+        ".rc-add", ".rc-edit", ".rc-clone", ".rc-run"])
     assert page["errors"] == [], failures(page)
     assert [r["url"] for r in page["requests"]] == [PREFS, COLLECTORS]
     assert all(r["method"] == "GET" for r in page["requests"])
@@ -274,14 +275,14 @@ def test_inputs_loads_and_draws(node, tmp_path):
         ("switch", "true", "Enable alpha-orders"), ("switch", "false", "Enable beta-users"),
         ("switch", "true", "Enable gamma-events")]
     # Add and Edit open Splunk's own input form until the app has its own.
-    assert probe(page, ".rc-add")[0]["attrs"]["href"] == \
-        "/en-US/manager/restcollector/data/inputs/restcollector/_new?action=edit"
-    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
-        "/en-US/manager/restcollector/data/inputs/restcollector/alpha-orders?action=edit"
+    # Add, Edit and Clone open the app's own form in place of the list: they are links to an address.
+    assert probe(page, ".rc-add")[0]["attrs"]["href"] == "#add"
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == "#edit=alpha-orders"
+    assert probe(page, ".rc-clone")[0]["attrs"]["href"] == "#clone=alpha-orders"
     assert any(r["role"] == "status" for r in page["roles"]) and any(r["role"] == "alert" for r in page["roles"])
 
 
-def test_inputs_groups_big_counts_and_a_blank_app_still_links_to_an_app(node, tmp_path):
+def test_inputs_groups_big_counts_and_a_blank_app_still_shows_a_name(node, tmp_path):
     answer = {"can_edit": True, "collectors": [
         collector("big", app="", last_run={"finished": time.time() - 60, "ok": True, "records": 1234567,
                                            "pages": 1000, "message": ""})]}
@@ -289,8 +290,7 @@ def test_inputs_groups_big_counts_and_a_blank_app_still_links_to_an_app(node, tm
                     probe=[".rc-result", ".rc-edit", ".rc-app"])
     assert page["errors"] == [], failures(page)
     assert texts(page, ".rc-result") == ["1,234,567 records, 1,000 pages"]
-    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
-        "/en-US/manager/restcollector/data/inputs/restcollector/big?action=edit"
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == "#edit=big"
     assert texts(page, ".rc-app") == ["Unknown"]
 
 
@@ -307,10 +307,10 @@ def test_inputs_the_count_is_announced_and_the_table_scrolls_from_the_keyboard(n
 def test_inputs_quotes_a_name_in_the_edit_link(node, tmp_path):
     answer = collectors_answer()
     answer["collectors"] = [collector("a b/c?d#e", app="other app")]
-    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=[".rc-edit"])
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=[".rc-edit", ".rc-clone"])
     assert page["errors"] == [], failures(page)
-    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == \
-        "/en-US/manager/other%20app/data/inputs/restcollector/a%20b%2Fc%3Fd%23e?action=edit"
+    assert probe(page, ".rc-edit")[0]["attrs"]["href"] == "#edit=a%20b%2Fc%3Fd%23e"
+    assert probe(page, ".rc-clone")[0]["attrs"]["href"] == "#clone=a%20b%2Fc%3Fd%23e"
 
 
 def test_inputs_shows_a_markup_name_as_text(node, tmp_path):
@@ -467,30 +467,6 @@ def test_inputs_a_pending_toggle_is_disabled_and_a_second_click_sends_nothing(no
                                                      {"click": '[data-name="alpha-orders"] .rc-switch', "drain": False}],
                     probe=[".rc-switch"])
     assert len(posts(page)) == 1
-
-
-def test_inputs_clone_adds_the_copy_disabled_and_says_what_to_do(node, tmp_path):
-    copy = collector("alpha-orders-CLONE", False, "api.example.com", 300, "main", "shop")
-    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-clone'}],
-                    post_answers={COLLECTORS: {"status": 201, "json": {"collector": copy}}},
-                    probe=["tbody tr", '[data-name="alpha-orders-CLONE"] .rc-state', ".rc-status", ".rc-count"])
-    assert page["errors"] == [], failures(page)
-    assert [json.loads(r["data"]) for r in posts(page)] == [{"action": "clone", "name": "alpha-orders"}]
-    assert [p["attrs"]["data-name"] for p in probe(page, "tbody tr")] == [
-        "alpha-orders", "alpha-orders-CLONE", "beta-users", "gamma-events"]
-    assert texts(page, '[data-name="alpha-orders-CLONE"] .rc-state') == ["Disabled"]
-    assert texts(page, ".rc-status") == [
-        'Cloned "alpha-orders" as "alpha-orders-CLONE". The copy is disabled and starts with no saved state: '
-        "check its settings, then enable it."]
-    assert texts(page, ".rc-count") == ["4 of 4 collectors"]
-
-
-def test_inputs_a_refused_clone_says_why_and_adds_nothing(node, tmp_path):
-    text = 'A collector named "alpha-orders-CLONE" already exists. Rename or delete it, then clone again.'
-    page = run_page(node, tmp_path, "inputs", steps=[{"click": '[data-name="alpha-orders"] .rc-clone'}],
-                    post_answers={COLLECTORS: error(text, 409)}, probe=["tbody tr", ".rc-alert-text"])
-    assert texts(page, ".rc-alert-text") == [text]
-    assert len(probe(page, "tbody tr")) == 3
 
 
 def test_inputs_delete_asks_first_and_removes_the_row(node, tmp_path):

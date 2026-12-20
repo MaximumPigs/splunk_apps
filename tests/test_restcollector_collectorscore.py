@@ -74,6 +74,31 @@ class Gateway:
         self._maybe("caller")
         return self.context
 
+    accounts = {}
+    index_names = ["main", "_internal"]
+
+    def account_reader(self):
+        return lambda name: self.accounts.get(name)
+
+    def indexes(self):
+        self.calls.append("indexes")
+        self._maybe("indexes")
+        return list(self.index_names)
+
+    def create(self, name, settings):
+        self.calls.append("create " + name)
+        self._maybe("create")
+        self.created_with = dict(settings)
+        made = {"name": name, "app": "restcollector", "disabled": False, "content": dict(settings)}
+        self.entries.append(made)
+        return made
+
+    def update(self, e, settings):
+        self.calls.append("update " + e["name"])
+        self._maybe("update")
+        self.updated_with = dict(settings)
+        e["content"].update(settings)
+
 
 class Statuses:
     def __init__(self, **records):
@@ -90,10 +115,10 @@ class Statuses:
         self.records.pop(name, None)
 
 
-def run(gateway, method="GET", body=None, statuses=None, log=None):
+def run(gateway, method="GET", body=None, statuses=None, log=None, query=None):
     if isinstance(body, dict):
         body = json.dumps(body)
-    return cs.handle_request(method, body, gateway, statuses or Statuses(), user="alice", log=log)
+    return cs.handle_request(method, body, gateway, statuses or Statuses(), user="alice", log=log, query=query)
 
 
 def post(gateway, action, name, **kwargs):
@@ -207,6 +232,10 @@ def test_a_store_failure_is_503_with_the_status_and_never_splunkds_text():
 def test_methods_other_than_get_and_post_are_405():
     for method in ("PUT", "DELETE", "PATCH", None):
         assert run(Gateway(), method)[0] == 405
+    # The answer names every action the endpoint takes, create and update included.
+    text = run(Gateway(), "PUT")[1]["messages"][0]["text"]
+    for word in ("list", "read", "create", "update", "enable", "disable", "delete", "clone"):
+        assert word in text, word
 
 
 @pytest.mark.parametrize("body,status", [
@@ -443,3 +472,218 @@ def test_a_last_run_round_trips_and_a_hostile_record_is_none():
         assert core.decode_last_run(text) is None, text if not isinstance(text, str) else text[:60]
     assert core.decode_last_run('{"finished": 1, "ok": true}') == {
         "finished": 1, "ok": True, "records": None, "pages": None, "message": ""}
+
+
+# ------------------------------------------------- the form: read one, create, update
+
+URL = "https://api.example.com/items"
+
+
+def save(gateway, action, name, settings, **kwargs):
+    return run(gateway, "POST", {"action": action, "name": name, "settings": settings}, **kwargs)
+
+
+def test_get_form_gives_what_add_needs_and_only_to_an_editor():
+    status, payload = run(Gateway(), query={"form": "1"})
+    assert (status, payload) == (200, {"can_edit": True, "indexes": ["_internal", "main"]})
+    status, payload = run(Gateway(context=PLAIN), query={"form": "1"})
+    assert (status, payload) == (200, {"can_edit": False, "indexes": []})
+
+
+def test_the_index_list_is_sorted_capped_and_never_fails_the_answer():
+    gateway = Gateway()
+    gateway.index_names = ["b", "a", "b", "", 5, None] + ["i%04d" % n for n in range(1500)]
+    status, payload = run(gateway, query={"form": "1"})
+    assert status == 200 and payload["indexes"][:3] == ["a", "b", "i0000"] and len(payload["indexes"]) == cs.MAX_INDEXES
+    gateway.fail["indexes"] = 500
+    assert run(gateway, query={"form": "1"}) == (200, {"can_edit": True, "indexes": []})
+
+
+def test_get_one_collector_gives_every_setting_as_text_to_an_editor():
+    gateway = Gateway(entry("orders", collect_method="post", account="acme", page_limit="7"))
+    status, payload = run(gateway, query={"name": "orders"})
+    assert status == 200 and payload["can_edit"] is True
+    settings = payload["collector"]["settings"]
+    assert set(settings) == set(cs.CLONE_KEYS)
+    assert settings["collect_url"].startswith("https://api.example.com/")
+    assert settings["collect_method"] == "post" and settings["page_limit"] == "7" and settings["collect_verb"] == ""
+    assert payload["collector"]["name"] == "orders" and payload["indexes"] == ["_internal", "main"]
+
+
+def test_get_one_collector_gives_a_reader_only_the_public_row():
+    gateway = Gateway(entry("orders", collect_headers='[{"name":"X","value":"HDR-SECRET"}]'), context=PLAIN)
+    status, payload = run(gateway, query={"name": "orders"})
+    assert status == 200 and payload["can_edit"] is False and "settings" not in payload["collector"]
+    assert "SECRET" not in json.dumps(payload) and "/items" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize("name", ["", "a\nb", "x" * 2000, "a\x00b"])
+def test_get_one_collector_refuses_a_bad_name(name):
+    assert run(Gateway(), query={"name": name})[0] == 400
+
+
+def test_get_one_collector_that_is_gone_is_404():
+    status, payload = run(Gateway(), query={"name": "nope"})
+    assert status == 404 and "No collector named" in message(payload)
+
+
+def test_create_writes_only_the_shown_non_blank_settings_in_this_app():
+    gateway = Gateway()
+    logged = []
+    settings = {"collect_url": URL, "collect_method": "get", "collect_verb": "NOPE", "pagination_type": "none",
+                "page_limit": "zzz", "interval": "60", "index": "", "retry_type": "disabled", "retry_limit": "x"}
+    status, payload = save(gateway, "create", "new-one", settings, log=logged.append)
+    assert status == 201, payload
+    assert gateway.created_with == {"collect_url": URL, "collect_method": "get", "pagination_type": "none",
+                                    "interval": "60", "retry_type": "disabled"}
+    assert payload["collector"]["name"] == "new-one" and payload["collector"]["enabled"] is True
+    assert logged and all(URL not in line for line in logged) and any("new-one" in line for line in logged)
+
+
+def test_the_audit_line_names_settings_never_values():
+    logged = []
+    gateway = Gateway()
+    save(gateway, "create", "n", {"collect_url": URL + "?key=MARKER-VALUE", "collect_params": '[{"name":"k","value":"MARKER2"}]'},
+         log=logged.append)
+    assert logged and not any("MARKER" in line for line in logged)
+    assert any("collect_url" in line for line in logged)
+
+
+def test_a_non_editor_is_refused_before_anything_is_read_or_written():
+    gateway = Gateway(context=PLAIN)
+    for action in ("create", "update"):
+        status, payload = save(gateway, action, "x", {"collect_url": URL})
+        assert status == 403 and message(payload) == cs.FORBIDDEN
+    assert not any(c.startswith(("create", "update", "all", "read")) for c in gateway.calls)
+
+
+@pytest.mark.parametrize("name,ok", [("a", True), ("A", True), ("a" * 100, True), ("a.b-c_d", True), ("a" * 101, False),
+                                    ("", False), ("-a", False), (".a", False), ("a b", False), ("a/b", False),
+                                    ("a\nb", False), ("\ud800", False), ("é", False)])
+def test_a_new_name_follows_the_name_rule(name, ok):
+    gateway = Gateway()
+    status, payload = save(gateway, "create", name, {"collect_url": URL})
+    assert (status == 201) is ok, payload
+    if not ok:
+        assert status == 400 and "create " + name not in gateway.calls
+
+
+def test_creating_a_name_that_exists_in_another_case_is_409_and_writes_nothing():
+    gateway = Gateway(entry("Orders"))
+    status, payload = save(gateway, "create", "orders", {"collect_url": URL})
+    assert status == 409 and message(payload) == 'A collector named "orders" already exists.'
+    assert not any(c.startswith("create") for c in gateway.calls)
+    # created between the check and the write
+    gateway = Gateway()
+    gateway.fail["create"] = 409
+    assert save(gateway, "create", "orders", {"collect_url": URL})[0] == 409
+
+
+@pytest.mark.parametrize("settings,why", [
+    ("text", "settings must be an object"), (["a"], "settings must be an object"), (None, "settings must be an object"),
+    ({"nope": "x"}, "is not a setting of a collector"), ({"collect_url": 5}, "collect_url: must be text"),
+    ({"collect_url": None}, "collect_url: must be text"), ({"collect_url": ["a"]}, "collect_url: must be text"),
+    ({"collect_url": "https://a\x00b.example"}, "cannot be stored"), ({"collect_url": "https://a\ud800.example"}, "cannot be stored"),
+    ({"collect_url": "http://api.example.com"}, "collect_url: must start with https://"),
+    ({"collect_url": ""}, "collect_url: is required"),
+    ({"collect_url": URL, "request_timeout": "301"}, "request_timeout: must be a whole number of seconds from 1 to 300"),
+    ({"collect_url": URL, "interval": "9" * 30}, "interval: must be a whole number of seconds"),
+    ({"collect_url": URL + "/${nope}"}, "collect_url: position"),
+    ({"collect_url": URL, "collect_method": "other"}, "collect_verb: is required when collect_method is other"),
+    ({"collect_url": URL, "index": "Bad Index"}, "index: must be an index name"),
+    ({"collect_url": URL, "account": "ghost"}, "account: no account named ghost exists"),
+])
+def test_a_save_that_the_rules_refuse_is_400_names_the_setting_and_writes_nothing(settings, why):
+    gateway = Gateway()
+    status, payload = save(gateway, "create", "n", settings)
+    assert status == 400 and why in message(payload), payload
+    assert not any(c.startswith("create") for c in gateway.calls)
+    if isinstance(settings, dict):
+        # a refusal never repeats a value
+        for value in settings.values():
+            if isinstance(value, str) and len(value) > 8:
+                assert value not in message(payload)
+
+
+def test_a_key_that_is_not_a_setting_is_named_only_when_it_is_safe_to_show():
+    status, payload = save(Gateway(), "create", "n", {"collect_url": URL, "x" * 200: "1"})
+    assert status == 400 and "A key is not a setting" in message(payload)
+    status, payload = save(Gateway(), "create", "n", {"collect_url": URL, "bogus_key": "1"})
+    assert "bogus_key is not a setting" in message(payload)
+
+
+def test_an_unknown_body_key_is_refused_and_a_save_may_carry_settings_only_for_a_save():
+    status, payload = run(Gateway(), "POST", {"action": "create", "name": "n", "settings": {"collect_url": URL}, "x": 1})
+    assert status == 400 and "x is not accepted: send only action, name and settings" in message(payload)
+    status, payload = run(Gateway(entry("a")), "POST", {"action": "enable", "name": "a", "settings": {}})
+    assert status == 400 and "send only action and name" in message(payload)
+
+
+def test_a_save_may_be_large_but_everything_else_keeps_its_small_limit():
+    big = {"collect_url": URL, "collect_body": "x" * 60000, "collect_method": "post_with_body",
+           "collect_params": json.dumps([{"name": "n%d" % i, "value": "v" * 8000} for i in range(90)])}
+    assert len(json.dumps(big)) > cs.MAX_REQUEST_BYTES
+    assert save(Gateway(), "create", "n", big)[0] == 201
+    status, payload = save(Gateway(), "create", "n", {"collect_url": URL, "collect_body": "x" * cs.MAX_SAVE_BYTES})
+    assert status == 413 and str(cs.MAX_SAVE_BYTES) in message(payload)
+    status, payload = run(Gateway(entry("a")), "POST", '{"action": "enable", "name": "a", "pad": "%s"}' % ("x" * cs.MAX_REQUEST_BYTES))
+    assert status == 413 and str(cs.MAX_REQUEST_BYTES) in message(payload)
+
+
+def test_update_sends_every_other_setting_blank_so_a_type_that_is_not_chosen_leaves_nothing():
+    gateway = Gateway(entry("orders", pagination_type="offset_limit", record_limit="25", offset_field="off"))
+    status, payload = save(gateway, "update", "orders", {"collect_url": URL, "pagination_type": "none"})
+    assert status == 200, payload
+    sent = gateway.updated_with
+    assert set(sent) == set(cs.CLONE_KEYS)
+    assert sent["collect_url"] == URL and sent["pagination_type"] == "none"
+    assert sent["record_limit"] == "" and sent["offset_field"] == "" and sent["discover_url"] == ""
+    assert "disabled" not in sent
+
+
+def test_update_of_a_missing_collector_is_404_and_an_ambiguous_one_409():
+    gateway = Gateway()
+    status, payload = save(gateway, "update", "ghost", {"collect_url": URL})
+    assert status == 404 and "No collector named" in message(payload)
+    gateway = Gateway(entry("dup"))
+    error = cs.CollectorStoreError(409)
+    error.ambiguous = True
+    gateway.read = lambda name: (_ for _ in ()).throw(error)
+    assert save(gateway, "update", "dup", {"collect_url": URL})[0] == 409
+
+
+def test_update_checks_an_existing_name_as_the_other_actions_do():
+    assert save(Gateway(), "update", "a\nb", {"collect_url": URL})[0] == 400
+
+
+def test_splunkd_refusing_a_save_is_passed_on_as_printable_text_cut_short():
+    gateway = Gateway()
+    error = cs.CollectorStoreError(400)
+    error.message = "Argument validation: collect_url: must name a host after https://"
+    gateway.create = lambda name, settings: (_ for _ in ()).throw(error)
+    status, payload = save(gateway, "create", "n", {"collect_url": URL})
+    assert status == 400 and message(payload) == "Splunk refused the collector: " + error.message
+    gateway = Gateway(entry("o"))
+    gateway.update = lambda e, settings: (_ for _ in ()).throw(error)
+    assert save(gateway, "update", "o", {"collect_url": URL})[0] == 400
+    # any other status keeps the generic words
+    for status_code in (403, 500):
+        gateway = Gateway()
+        gateway.fail["create"] = status_code
+        assert save(gateway, "create", "n", {"collect_url": URL})[0] in (403, 503)
+
+
+def test_the_account_a_collector_names_is_read_with_the_callers_own_reader():
+    gateway = Gateway()
+    gateway.accounts = {"acme": {"authentication": "none"}}
+    status, payload = save(gateway, "create", "n", {"collect_url": URL, "account": "acme"})
+    assert status == 201, payload
+    assert gateway.created_with["account"] == "acme"
+
+
+def test_update_never_leaves_the_schedule_or_the_source_type_blank():
+    gateway = Gateway(entry("orders"))
+    status, payload = save(gateway, "update", "orders", {"collect_url": URL, "interval": "  ", "sourcetype": "", "host": ""})
+    assert status == 200, payload
+    assert gateway.updated_with["interval"] == "300" and gateway.updated_with["sourcetype"] == "restcollector"
+    assert gateway.updated_with["host"] == ""

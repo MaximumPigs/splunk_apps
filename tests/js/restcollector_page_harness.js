@@ -667,7 +667,8 @@ function Deferred() {
             flush();
             return api;
         },
-        abort: function () {}
+        abort: function () {},
+        promise: function () { return api; }
     };
     function settle(kind, values) {
         if (state !== 'pending') { return; }
@@ -707,13 +708,15 @@ function ajax(options) {
                 xhr.status = 500;
                 deferred.reject(xhr, 'error', 'Internal Server Error');
             }
-        } else if (method === 'GET' && config.get_answers && Object.prototype.hasOwnProperty.call(config.get_answers, url)) {
+        } else if (method === 'GET' && config.get_answers && (Object.prototype.hasOwnProperty.call(config.get_answers, String(options.url)) ||
+                Object.prototype.hasOwnProperty.call(config.get_answers, url))) {
             // Another page endpoint the page reads (the Delete panel asks App management's): {status, json}.
-            var other = config.get_answers[url];
+            var key = Object.prototype.hasOwnProperty.call(config.get_answers, String(options.url)) ? String(options.url) : url;
+            var other = config.get_answers[key];
             // A list is a run of answers to the first, second... GET of that URL; the last repeats.
             if (Array.isArray(other)) {
-                answerCounts[url] = (answerCounts[url] || 0) + 1;
-                other = other[Math.min(answerCounts[url], other.length) - 1];
+                answerCounts[key] = (answerCounts[key] || 0) + 1;
+                other = other[Math.min(answerCounts[key], other.length) - 1];
             }
             xhr.status = other.status || 200;
             if (other.pending) {
@@ -845,6 +848,23 @@ $.extend = function (target) {
     return target;
 };
 $.ajax = ajax;
+$.Deferred = Deferred;
+// $.when(a, b): done with each one's value once all are done; failed as soon as one fails.
+$.when = function () {
+    var list = Array.prototype.slice.call(arguments);
+    var all = Deferred();
+    var values = [];
+    var left = list.length;
+    if (!left) { all.resolve(); return all; }
+    list.forEach(function (d, i) {
+        d.done(function () {
+            values[i] = arguments.length > 1 ? Array.prototype.slice.call(arguments) : arguments[0];
+            left -= 1;
+            if (!left) { all.resolve.apply(null, values); }
+        }).fail(function () { all.reject.apply(null, arguments); });
+    });
+    return all;
+};
 // Same guard as the prototype: a static helper the stub lacks must fail loudly.
 var jq = new Proxy($, {
     get: function (target, name, receiver) {
@@ -909,11 +929,16 @@ var prefsUrl = '/en-US/splunkd/__raw/servicesNS/admin/user-prefs/data/user-prefs
 
 // ---------------------------------------------------------------- window and run
 
+var pageHash = config.hash || '';
+
 var windowObject = {
     document: document,
-    location: { search: config.search || '', pathname: '/en-US/app/easyadmin/view', hash: config.hash || '', href: '',
+    location: { search: config.search || '', pathname: '/en-US/app/easyadmin/view', href: '',
         replace: function (url) { reloads.push(String(url)); } },
-    history: { replaceState: function () {} },
+    history: { replaceState: function (state, title, url) {
+        // The address changes and no hashchange fires, as in a browser.
+        pageHash = String(url || '').indexOf('#') >= 0 ? String(url).slice(String(url).indexOf('#')) : '';
+    } },
     navigator: { userAgent: 'restcollector-page-harness' },
     getComputedStyle: function (el) {
         return { backgroundColor: el === document.body ? config.background : 'rgba(0, 0, 0, 0)' };
@@ -939,8 +964,22 @@ windowObject.window = windowObject;
 windowObject.self = windowObject;
 windowObject.define.amd = true;
 windowObject.location.href = windowObject.location.pathname;
+// Setting location.hash changes the address and, when it is a change, fires hashchange later.
+Object.defineProperty(windowObject.location, 'hash', {
+    enumerable: true,
+    get: function () { return pageHash; },
+    set: function (value) {
+        var next = String(value);
+        if (next && next.charAt(0) !== '#') { next = '#' + next; }
+        if (next === pageHash) { return; }
+        pageHash = next;
+        later(function () { dispatch(pageWindow, 'hashchange'); }, 0);
+    }
+});
 
 var context = vm.createContext(windowObject);
+// What the page's own `window` is: not the sandbox object, so a listener it adds to the window is found here.
+var pageWindow = vm.runInContext('window', context);
 
 // A promise callback runs as a microtask, after this script's synchronous part, and a rejection
 // nobody handles reaches here as an uncaught exception. Both are noted, never lost.
@@ -1027,6 +1066,12 @@ var lastHover = null;   // the element the last hover step pointed at
             drain();
             return;
         }
+        if (step.hash !== undefined) {
+            // The person (or Back) changes the address.
+            windowObject.location.hash = step.hash;
+            drain();
+            return;
+        }
         var selector = step.click || step.check || step.uncheck || step.fill || step.toggle
             || step.hover || step.focus;
         var target = document.querySelectorAll(selector)[step.nth || 0];
@@ -1059,7 +1104,14 @@ var lastHover = null;   // the element the last hover step pointed at
             target.open = target.hasAttribute('open');
             dispatch(target, 'toggle');
         }
-        else { dispatch(target, 'click'); }
+        else {
+            var clicked = dispatch(target, 'click');
+            // A link to an address in the page goes there unless the page took the click.
+            var href = target.getAttribute && target.getAttribute('href');
+            if (!clicked.defaultPrevented && target.tagName.toLowerCase() === 'a' && href && href.charAt(0) === '#') {
+                windowObject.location.hash = href;
+            }
+        }
     } catch (err) {
         note(err);
     }

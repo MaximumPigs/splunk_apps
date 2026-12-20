@@ -1,0 +1,428 @@
+[
+ [
+  "collect_url",
+  "URL (collect_url)",
+  "The https:// URL to call. ${...} templates (for example ${earliest|iso8601}) are replaced on each run; see the README. Required; plain http is refused.",
+  true
+ ],
+ [
+  "collect_method",
+  "Method (collect_method)",
+  "get (default), post (parameters in the body), post_with_body (collect_body as the body) or other (the verb in collect_verb).",
+  false
+ ],
+ [
+  "collect_verb",
+  "Verb (collect_verb)",
+  "The HTTP verb when the method is other: GET, POST, PUT, PATCH, DELETE or OPTIONS.",
+  false
+ ],
+ [
+  "collect_body",
+  "Request body (collect_body)",
+  "The body for post_with_body and other. ${...} templates are replaced on each run. Up to 65536 characters.",
+  false
+ ],
+ [
+  "collect_params",
+  "Parameters (collect_params)",
+  "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects sent as request parameters; ${...} templates are replaced on each run, and a value that comes out empty is not sent. A name already in the URL keeps the URL's value.",
+  false
+ ],
+ [
+  "collect_headers",
+  "Headers (collect_headers)",
+  "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects sent as request headers; ${...} templates in a value are replaced on each run, and a value that comes out empty is not sent. Authorization is accepted only with a ${secret:<name>} (a secret of the collector's account) in its value; Proxy-Authorization and Cookie are refused.",
+  false
+ ],
+ [
+  "account",
+  "Account (account)",
+  "The name of an account that holds the credentials (its authentication type and secrets), defined once and chosen here by name; see the README's Accounts. Blank: no authentication. ${token} and ${secret:<name>} in the settings below read this account.",
+  false
+ ],
+ [
+  "request_timeout",
+  "Timeout in seconds (request_timeout)",
+  "Seconds to wait for the server, 1 to 300. Default 30.",
+  false
+ ],
+ [
+  "data_field",
+  "Records field (data_field)",
+  "The key, as a dotted path (for example data.items), that holds the records. Blank: the body itself is the array or the single record.",
+  false
+ ],
+ [
+  "pagination_type",
+  "Pagination type (pagination_type)",
+  "none (default: one request), response_body, response_header, rfc5988, offset_limit or page_size. Each type uses only the settings below that name it; see the README.",
+  false
+ ],
+ [
+  "response_attribute",
+  "Next-page attribute (response_attribute)",
+  "response_body: the dotted path in the body (for example meta.paging.next); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as collect_url only); anything else is sent as a parameter named by next_parameter, or after the last part when that is blank. Required for those two types.",
+  false
+ ],
+ [
+  "next_parameter",
+  "Next-page parameter (next_parameter)",
+  "response_body and response_header only, optional: the request parameter that carries a next-page value that is not a URL (for example cursor, when the API returns next but reads cursor). Blank: named after the last part of response_attribute. A value that is a URL is followed and this is not used.",
+  false
+ ],
+ [
+  "page_limit",
+  "Page limit (page_limit)",
+  "The most pages one run collects, 0 to 1000; 0 means every page up to 1000. Default 50. Used by every type except none.",
+  false
+ ],
+ [
+  "last_page_expression",
+  "Last page when (last_page_expression)",
+  "response_body only: a condition on the response body, such as more == false or meta.next == null; when it is true the page is the last. Blank: the attribute alone decides.",
+  false
+ ],
+ [
+  "next_relation",
+  "Next link relation (next_relation)",
+  "rfc5988 only: the Link header relation to follow. Default next.",
+  false
+ ],
+ [
+  "current_relation",
+  "Current link relation (current_relation)",
+  "rfc5988 only, optional: the Link relation that names the page just fetched (for example self). A next link equal to it stops the run.",
+  false
+ ],
+ [
+  "offset_field",
+  "Offset parameter (offset_field)",
+  "offset_limit only: the parameter that carries the offset. Default offset.",
+  false
+ ],
+ [
+  "starting_offset",
+  "Starting offset (starting_offset)",
+  "offset_limit only: the first offset. Default 1, or 0 when zero_based_index is on.",
+  false
+ ],
+ [
+  "limit_field",
+  "Limit parameter (limit_field)",
+  "offset_limit only: the parameter that carries the page size. Default limit.",
+  false
+ ],
+ [
+  "record_limit",
+  "Records per page (record_limit)",
+  "offset_limit and page_size: the number of records asked for per page, 1 to 100000. Default 50. A shorter page is the last.",
+  false
+ ],
+ [
+  "total_record_field",
+  "Total records field (total_record_field)",
+  "offset_limit and page_size: optional dotted path of the total record count in the body; paging stops when it is reached.",
+  false
+ ],
+ [
+  "page_field",
+  "Page parameter (page_field)",
+  "page_size only: the parameter that carries the page number. Default page.",
+  false
+ ],
+ [
+  "starting_page",
+  "Starting page (starting_page)",
+  "page_size only: the first page. Default 1, or 0 when zero_based_index is on.",
+  false
+ ],
+ [
+  "size_field",
+  "Size parameter (size_field)",
+  "page_size only: the parameter that carries the page size. Default size.",
+  false
+ ],
+ [
+  "total_page_field",
+  "Total pages field (total_page_field)",
+  "page_size only: optional dotted path of the total page count in the body; paging stops when it is reached.",
+  false
+ ],
+ [
+  "zero_based_index",
+  "Zero-based index (zero_based_index)",
+  "offset_limit and page_size: true when the API counts from 0, which makes the default start 0. Default false.",
+  false
+ ],
+ [
+  "stop_on_empty_results",
+  "Stop on empty page (stop_on_empty_results)",
+  "Every type except none: stop when a page holds no records. Default true.",
+  false
+ ],
+ [
+  "retry_type",
+  "Retry type (retry_type)",
+  "backoff (default: each wait is longer), static (the same wait every time) or disabled. Applies to every request of the collector.",
+  false
+ ],
+ [
+  "retry_interval_ms",
+  "Retry interval in ms (retry_interval_ms)",
+  "The first wait before a retry, 0 to 20000. 0 retries at once. Default 1000.",
+  false
+ ],
+ [
+  "retry_limit",
+  "Retry limit (retry_limit)",
+  "The most retries of one request, 0 to 20. 0 means none. Default 5.",
+  false
+ ],
+ [
+  "retry_multiplier",
+  "Retry multiplier (retry_multiplier)",
+  "backoff only: each wait is the one before times this, 1 to 10. Default 2.",
+  false
+ ],
+ [
+  "retry_max_interval_ms",
+  "Longest retry wait in ms (retry_max_interval_ms)",
+  "The longest single wait, 0 to 900000, at least retry_interval_ms. Default 20000.",
+  false
+ ],
+ [
+  "retry_codes",
+  "Retry on status codes (retry_codes)",
+  "Comma-separated HTTP status codes that are retried, for example 429,503 (the default). A 2xx code is refused.",
+  false
+ ],
+ [
+  "honor_retry_after",
+  "Honour Retry-After (honor_retry_after)",
+  "true (default): wait as long as the server asks, up to 20 seconds; a longer request is not waited for and the next run tries again.",
+  false
+ ],
+ [
+  "retry_after_header",
+  "Retry-After header (retry_after_header)",
+  "The response header that holds the wait. Default Retry-After.",
+  false
+ ],
+ [
+  "retry_connection_timeout",
+  "Retry a timeout (retry_connection_timeout)",
+  "true (default): a request that timed out is retried once.",
+  false
+ ],
+ [
+  "retry_connection_reset",
+  "Retry a reset (retry_connection_reset)",
+  "true (default): a connection closed before the response was complete is retried.",
+  false
+ ],
+ [
+  "state_tracking",
+  "Saved state (state_tracking)",
+  "true or false (default false). When true, the collector keeps values from its records between runs (in the KV store), and ${state.<key>} in the collect settings is replaced by them; empty on the first run. See the README.",
+  false
+ ],
+ [
+  "state_update_expression",
+  "State values (state_update_expression)",
+  "Which value of each record is kept: comma-separated key=path, where the path is dotted into the record (for example cursor=data.next), or _time for the event time. Default: latestTime=_time.",
+  false
+ ],
+ [
+  "state_merge_expression",
+  "State merge (state_merge_expression)",
+  "How a new value replaces the old one: comma-separated key=rule with the rules greatest, least and latest_written (a key with no rule is latest_written). Default: latestTime=greatest.",
+  false
+ ],
+ [
+  "discover_type",
+  "Discover (discover_type)",
+  "none (default), item_list (discover_items), json_response (discover_result) or http_request (discover_url). With a type, the run first works out a list of items and then collects once per item; each item is ${id} (or its fields ${name}) in the collect settings. At most 1000 items per run.",
+  false
+ ],
+ [
+  "discover_items",
+  "Items (discover_items)",
+  "item_list: a JSON array of text, numbers or objects, one collect per entry. Up to 1000 entries and 262144 characters.",
+  false
+ ],
+ [
+  "discover_result",
+  "Result (discover_result)",
+  "json_response: a hard-coded JSON value that holds the items (see discover_data_field). Up to 262144 characters.",
+  false
+ ],
+ [
+  "discover_data_field",
+  "Items field (discover_data_field)",
+  "json_response and http_request: the dotted path of the items in the result or response. Blank: the value itself is the array (or the single item). Must be blank for ndjson and text.",
+  false
+ ],
+ [
+  "discover_item_field",
+  "Item field (discover_item_field)",
+  "json_response and http_request: a dotted path (for example LogFile) to take from each discovered record as the item. Blank: the record itself is the item. A record without a usable value is skipped.",
+  false
+ ],
+ [
+  "discover_url",
+  "Discover URL (discover_url)",
+  "http_request: the https:// URL to call to find the items. Required then. ${earliest}, ${latest}, ${secret:<name>} and ${token} are replaced; item fields are not available yet.",
+  false
+ ],
+ [
+  "discover_method",
+  "Discover method (discover_method)",
+  "get (default), post, post_with_body or other, as collect_method.",
+  false
+ ],
+ [
+  "discover_verb",
+  "Discover verb (discover_verb)",
+  "The HTTP verb when discover_method is other, as collect_verb.",
+  false
+ ],
+ [
+  "discover_body",
+  "Discover body (discover_body)",
+  "The body for post_with_body and other, as collect_body. Up to 65536 characters.",
+  false
+ ],
+ [
+  "discover_params",
+  "Discover parameters (discover_params)",
+  "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects sent as parameters of the discover request, as collect_params.",
+  false
+ ],
+ [
+  "discover_headers",
+  "Discover headers (discover_headers)",
+  "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects sent as headers of the discover request, as collect_headers.",
+  false
+ ],
+ [
+  "discover_response_format",
+  "Response format (discover_response_format)",
+  "http_request: json (default), ndjson, xml or text. The body must be in that format, whatever its Content-Type says, or discover fails.",
+  false
+ ],
+ [
+  "remove_discover_fields",
+  "Fields not added to events (remove_discover_fields)",
+  "Comma-separated names of discovered item fields that are not added to events; * matches any run of characters. Up to 100 names. The fields can still be used in templates.",
+  false
+ ],
+ [
+  "discover_pagination_type",
+  "Discover pagination type (discover_pagination_type)",
+  "For the discover request. none (default: one request), response_body, response_header, rfc5988, offset_limit or page_size. Each type uses only the settings below that name it; see the README.",
+  false
+ ],
+ [
+  "discover_response_attribute",
+  "Discover next-page attribute (discover_response_attribute)",
+  "For the discover request. response_body: the dotted path in the body (for example meta.paging.next); response_header: the header name (for example X-Next-Page). A full https:// URL is followed (same host as discover_url only); anything else is sent as a parameter named by discover_next_parameter, or after the last part when that is blank. Required for those two types.",
+  false
+ ],
+ [
+  "discover_next_parameter",
+  "Discover next-page parameter (discover_next_parameter)",
+  "For the discover request. response_body and response_header only, optional: the request parameter that carries a next-page value that is not a URL (for example cursor, when the API returns next but reads cursor). Blank: named after the last part of discover_response_attribute. A value that is a URL is followed and this is not used.",
+  false
+ ],
+ [
+  "discover_page_limit",
+  "Discover page limit (discover_page_limit)",
+  "For the discover request. The most pages one run collects, 0 to 1000; 0 means every page up to 1000. Default 50. Used by every type except none.",
+  false
+ ],
+ [
+  "discover_last_page_expression",
+  "Discover last page when (discover_last_page_expression)",
+  "For the discover request. response_body only: a condition on the response body, such as more == false or meta.next == null; when it is true the page is the last. Blank: the attribute alone decides.",
+  false
+ ],
+ [
+  "discover_next_relation",
+  "Discover next link relation (discover_next_relation)",
+  "For the discover request. rfc5988 only: the Link header relation to follow. Default next.",
+  false
+ ],
+ [
+  "discover_current_relation",
+  "Discover current link relation (discover_current_relation)",
+  "For the discover request. rfc5988 only, optional: the Link relation that names the page just fetched (for example self). A next link equal to it stops the run.",
+  false
+ ],
+ [
+  "discover_offset_field",
+  "Discover offset parameter (discover_offset_field)",
+  "For the discover request. offset_limit only: the parameter that carries the offset. Default offset.",
+  false
+ ],
+ [
+  "discover_starting_offset",
+  "Discover starting offset (discover_starting_offset)",
+  "For the discover request. offset_limit only: the first offset. Default 1, or 0 when discover_zero_based_index is on.",
+  false
+ ],
+ [
+  "discover_limit_field",
+  "Discover limit parameter (discover_limit_field)",
+  "For the discover request. offset_limit only: the parameter that carries the page size. Default limit.",
+  false
+ ],
+ [
+  "discover_record_limit",
+  "Discover records per page (discover_record_limit)",
+  "For the discover request. offset_limit and page_size: the number of records asked for per page, 1 to 100000. Default 50. A shorter page is the last.",
+  false
+ ],
+ [
+  "discover_total_record_field",
+  "Discover total records field (discover_total_record_field)",
+  "For the discover request. offset_limit and page_size: optional dotted path of the total record count in the body; paging stops when it is reached.",
+  false
+ ],
+ [
+  "discover_page_field",
+  "Discover page parameter (discover_page_field)",
+  "For the discover request. page_size only: the parameter that carries the page number. Default page.",
+  false
+ ],
+ [
+  "discover_starting_page",
+  "Discover starting page (discover_starting_page)",
+  "For the discover request. page_size only: the first page. Default 1, or 0 when discover_zero_based_index is on.",
+  false
+ ],
+ [
+  "discover_size_field",
+  "Discover size parameter (discover_size_field)",
+  "For the discover request. page_size only: the parameter that carries the page size. Default size.",
+  false
+ ],
+ [
+  "discover_total_page_field",
+  "Discover total pages field (discover_total_page_field)",
+  "For the discover request. page_size only: optional dotted path of the total page count in the body; paging stops when it is reached.",
+  false
+ ],
+ [
+  "discover_zero_based_index",
+  "Discover zero-based index (discover_zero_based_index)",
+  "For the discover request. offset_limit and page_size: true when the API counts from 0, which makes the default start 0. Default false.",
+  false
+ ],
+ [
+  "discover_stop_on_empty_results",
+  "Discover stop on empty page (discover_stop_on_empty_results)",
+  "For the discover request. Every type except none: stop when a page holds no records. Default true.",
+  false
+ ]
+]

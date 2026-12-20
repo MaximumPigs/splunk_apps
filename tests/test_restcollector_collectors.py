@@ -329,3 +329,54 @@ def test_the_caller_is_read_with_their_own_session():
         "roles": [], "capabilities": []}
     with pytest.raises(cs.CollectorStoreError):
         collectors(Transport(500, b"x")).caller()
+
+
+# ------------------------------------------------- create / update / indexes (the form)
+
+def test_create_posts_one_input_to_this_app_owner_nobody_enabled_and_returns_it():
+    transport = Transport(body=feed(entry("fresh", {"disabled": "0"}, app="restcollector")))
+    made = collectors(transport).create("fresh", {"collect_url": "https://a.example/x", "interval": "60"})
+    (url, message), = transport.requests
+    assert "/servicesNS/nobody/restcollector/data/inputs/restcollector" in url and message["method"] == "POST"
+    assert form(message) == {"name": "fresh", "collect_url": "https://a.example/x", "interval": "60"}
+    assert "disabled" not in form(message)
+    assert made["name"] == "fresh" and made["app"] == "restcollector" and made["disabled"] is False
+
+
+def test_update_posts_every_setting_to_the_entry_in_its_own_app_and_a_blank_clears_one():
+    transport = Transport(body=b"<response/>")
+    entry_ = {"name": "or ders", "app": "other", "disabled": False, "content": {}}
+    collectors(transport).update(entry_, {"collect_url": "https://a.example/x", "page_limit": ""})
+    (url, message), = transport.requests
+    assert "/servicesNS/nobody/other/data/inputs/restcollector/or%20ders" in url and message["method"] == "POST"
+    assert form(message) == {"collect_url": "https://a.example/x", "page_limit": ""}
+
+
+def test_a_refused_write_keeps_splunkds_words_for_a_400_only_and_never_its_path():
+    body = b'<response><messages><msg type="ERROR">In handler &apos;x&apos;: collect_url: must name a host ' \
+           b'after https:// \xc3\xa9\x07</msg></messages></response>'
+    with pytest.raises(cs.CollectorStoreError) as info:
+        collectors(Transport(400, body)).create("n", {"collect_url": "https://a.example"})
+    assert info.value.status == 400
+    assert info.value.message == "In handler 'x': collect_url: must name a host after https:// ??"
+    with pytest.raises(cs.CollectorStoreError) as info:
+        collectors(Transport(500, body)).create("n", {"collect_url": "https://a.example"})
+    assert not getattr(info.value, "message", "")
+    with pytest.raises(cs.CollectorStoreError) as info:
+        collectors(Transport(400, b"no xml here")).create("n", {})
+    assert info.value.message == ""
+    long = b"<response><msg>" + b"x" * 5000 + b"</msg></response>"
+    with pytest.raises(cs.CollectorStoreError) as info:
+        collectors(Transport(400, long)).create("n", {})
+    assert len(info.value.message) == 500
+
+
+def test_indexes_lists_event_indexes_only_with_the_callers_session():
+    transport = Transport(body=feed(entry("main", {"datatype": "event"}, path="data/indexes"),
+                                    entry("metrics1", {"datatype": "metric"}, path="data/indexes"),
+                                    entry("_audit", {}, path="data/indexes")))
+    assert collectors(transport).indexes() == ["main", "_audit"]
+    (url, message), = transport.requests
+    assert "/data/indexes" in url and dict(message["headers"])["Authorization"] == "Splunk sess-key-123"
+    with pytest.raises(cs.CollectorStoreError):
+        collectors(Transport(500, b"<response/>")).indexes()

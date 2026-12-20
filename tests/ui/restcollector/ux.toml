@@ -12,6 +12,26 @@ ready = "#restcollector-inputs table, #restcollector-inputs .rc-empty"
 scope = "#restcollector-inputs"
 settle_ms = 1500
 
+# The collector form (Add collector is clicked; nothing is typed or saved), with its defaults; then with
+# a pagination type chosen (the offset settings), and with discover by request chosen (the discover
+# request and its own pagination type), in both themes.
+[[views.inputs.states]]
+name = "collector-form"
+click = ['#restcollector-inputs .rc-add']
+ready = "#restcollector-inputs .rc-collector-form #rc-f-collect_url"
+
+[[views.inputs.states]]
+name = "collector-form-paged"
+click = ['#restcollector-inputs .rc-add']
+select = [['#rc-f-pagination_type', 'offset_limit']]
+ready = "#rc-f-record_limit"
+
+[[views.inputs.states]]
+name = "collector-form-discover"
+click = ['#restcollector-inputs .rc-add']
+select = [['#rc-f-discover_type', 'http_request']]
+ready = "#rc-f-discover_url"
+
 [views.configuration]
 # The accounts panel after its data arrived: the table, the empty message or the refusal.
 ready = "#restcollector-configuration #rc-panel-accounts table, #restcollector-configuration #rc-panel-accounts .rc-empty, #restcollector-configuration #rc-panel-accounts .rc-forbidden"

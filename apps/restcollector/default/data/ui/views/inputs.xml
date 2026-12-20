@@ -1,12 +1,12 @@
 <!--
   Simple XML hosting the page script: the collector list is an interactive page
-  (switches, clone, delete), which Dashboard Studio cannot express. version="1.1"
+  (switches, the collector form, delete), which Dashboard Studio cannot express. version="1.1"
   selects the current jQuery, which AppInspect requires of a dashboard with custom
   JavaScript. restcollector_common.js (the helpers both pages share) must come
   first in script=: the page script asks for its module by id. ASCII only, and no
   XML declaration (both break dark mode).
 -->
-<dashboard version="1.1" script="restcollector_common.js, restcollector_inputs.js" stylesheet="restcollector.css" hideEdit="true">
+<dashboard version="1.1" script="restcollector_common.js, restcollector_collector_form.js, restcollector_inputs.js" stylesheet="restcollector.css" hideEdit="true">
   <label>Inputs</label>
   <description>The collectors that call REST APIs on a schedule and index what they return.</description>
   <row>

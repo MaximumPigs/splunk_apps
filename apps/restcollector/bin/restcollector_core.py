@@ -40,26 +40,27 @@ import urllib.error
 import urllib.parse
 from collections import namedtuple
 
+import restcollector_schema as schema
 import restcollector_template_core as template
 
 # ---------------------------------------------------------------- limits
 
-MAX_URL_LENGTH = 8192
-MAX_BODY_LENGTH = 65536
+# What the form and the input share (one definition: the collector settings schema).
+MAX_URL_LENGTH = schema.max_length("collect_url")
+MAX_BODY_LENGTH = schema.max_length("collect_body")
 MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50,
              "discover_params": 100, "discover_headers": 50, "auth_request_params": 50,
              "refresh_grant_params": 50}
 MAX_NAME_LENGTH = 256
 MAX_VALUE_LENGTH = 8192
-MAX_DATA_FIELD_LENGTH = 1024
+MAX_DATA_FIELD_LENGTH = schema.max_length("data_field")
 # One year: far beyond any sensible poll, short of absurd values.
-MAX_INTERVAL = 365 * 24 * 3600
+MAX_INTERVAL = schema.bounds("interval")[1]
 
-DEFAULT_METHOD = "get"
-DEFAULT_TIMEOUT = 30
-MIN_TIMEOUT = 1
-MAX_TIMEOUT = 300
-DEFAULT_INTERVAL = 300
+DEFAULT_METHOD = schema.default("collect_method")
+DEFAULT_TIMEOUT = int(schema.default("request_timeout"))
+MIN_TIMEOUT, MAX_TIMEOUT = schema.bounds("request_timeout")
+DEFAULT_INTERVAL = int(schema.default("interval"))
 
 # The response is read into memory, so it is capped. Fixed rather than a
 # setting: truncated JSON cannot be split into records, so a partial read has
@@ -71,9 +72,9 @@ MAX_REDIRECTS = 5
 # answer, not a redirect, and is reported as its status.
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 
-METHODS = ("get", "post", "post_with_body", "other")
+METHODS = schema.choices("collect_method")
 # TRACE and CONNECT are left out on purpose: neither collects data.
-VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+VERBS = schema.choices("collect_verb")
 
 # Credentials belong in storage/passwords, not in a plain inputs.conf; the
 # others are set by the request itself and a second copy would split the
@@ -528,6 +529,10 @@ def parse_settings(raw, item_fields=False, prefix="collect", authentication="non
         raise SettingError(body_name, "must be at most %d characters" % MAX_BODY_LENGTH)
     if "\x00" in body:
         raise SettingError(body_name, "must not contain a NUL character")
+    # A lone surrogate passes every check above and then cannot be sent: UTF-8 has no bytes for it.
+    if any("\ud800" <= char <= "\udfff" for char in body):
+        raise SettingError(body_name, "must not contain an unpaired surrogate (a character that "
+                                      "cannot be encoded)")
     compile_template(body, body_name, roots=roots, item_fields=item_fields)
 
     params = parse_pairs(_text(raw, params_name), params_name, roots, item_fields)

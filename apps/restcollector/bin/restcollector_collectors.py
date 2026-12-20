@@ -28,7 +28,9 @@ can hold the request path): it becomes ``CollectorStoreError`` with the HTTP
 status only.
 """
 
+import html
 import os
+import re
 import urllib.parse
 
 from splunklib import binding, client
@@ -43,6 +45,7 @@ KIND = "restcollector"
 STANZA_PREFIX = KIND + "://"
 PATH_KIND = "data/inputs/" + KIND
 PATH_INPUTS_CONF = "configs/conf-inputs"
+MAX_INDEX_LIST = 1000
 
 
 def _quoted(text):
@@ -60,14 +63,31 @@ def _entry(name, app, content, entity=None):
             "content": content, "_entity": entity}
 
 
+_MESSAGE = re.compile(rb"<msg[^>]*>(.*?)</msg>", re.S)
+
+
+def _refusal_text(body):
+    """The text splunkd gave for a 400 (``<msg type="ERROR">...</msg>``), as printable text. It
+    names the setting and never repeats a value (the input's validation says so), and is cut so
+    it cannot fill a page. Anything unreadable is no text."""
+    if not isinstance(body, (bytes, bytearray)):
+        return ""
+    found = _MESSAGE.search(bytes(body)[:65536])
+    if not found:
+        return ""
+    text = html.unescape(found.group(1).decode("utf-8", "replace"))
+    return "".join(c if 32 <= ord(c) < 127 else "?" for c in text)[:500].strip()
+
+
 class Collectors(object):
-    """all / read / enable / disable / delete / clone / caller, as
+    """all / read / create / update / enable / disable / delete / clone / caller / indexes, as
     ``collectorscore.handle_request`` needs them."""
 
-    def __init__(self, service_all, statuses, service_in):
+    def __init__(self, service_all, statuses, service_in, account_reader=None):
         self._all = service_all
         self._statuses = statuses
         self._service_in = service_in  # app -> a Service in owner nobody, that app
+        self._account_reader = account_reader
 
     def _call(self, action):
         del self._statuses[:]
@@ -76,7 +96,11 @@ class Collectors(object):
         except CollectorStoreError:
             raise
         except binding.HTTPError as exc:
-            raise CollectorStoreError(exc.status) from None
+            error = CollectorStoreError(exc.status)
+            if exc.status == 400:
+                # Only a refused save has words worth passing on: they say which setting.
+                error.message = _refusal_text(getattr(exc, "body", None))
+            raise error from None
         except Exception:
             # A malformed answer raises a varied set (ValueError, KeyError,
             # TypeError, ParseError in the SDK) and the connection OSError or ssl
@@ -114,6 +138,38 @@ class Collectors(object):
                 raise error from None
             return _entry(name, entity.access.app, dict(entity.content), entity)
         return self._call(get)
+
+    def account_reader(self):
+        """``read(name) -> dict | None`` for the accounts, with the caller's own session."""
+        return self._account_reader
+
+    def indexes(self):
+        """The names of the event indexes the caller can see."""
+        def read():
+            return [entity.name for entity in self._all.indexes.list(count=MAX_INDEX_LIST)
+                    if str(entity.content.get("datatype", "event")).lower() == "event"]
+        return self._call(read)
+
+    def create(self, name, settings):
+        """Create ``name`` in this app, owner nobody (shared in the app), enabled, as Splunk's own
+        Add does. splunkd runs the input's own validation on it."""
+        def make():
+            # A plain POST, as the clone makes: the SDK's create would read the input back, and a read
+            # that failed after the write would report an error for a collector that exists.
+            self._service_in(auth_core.APP).post(PATH_KIND, name=name, **settings)
+        self._call(make)
+        return _entry(name, auth_core.APP, dict(settings))
+
+    def update(self, entry, settings):
+        """Write ``settings`` into the collector, in the app that holds it. A blank value clears
+        the setting."""
+        app = entry["app"] or auth_core.APP
+
+        def write():
+            path = binding.UrlEncoded(PATH_KIND + "/", skip_encode=True) + _quoted(entry["name"])
+            service = self._service_in(app)
+            service.post(path, **settings)
+        self._call(write)
 
     def enable(self, entry):
         self._call(lambda: entry["_entity"].enable())
@@ -192,7 +248,8 @@ def make_collectors(server_uri, session_key, transport=None):
     def service_in(app):
         return secrets.make_service(server_uri, session_key, CollectorStoreError, transport,
                                     statuses, owner="nobody", app=app)
-    return Collectors(service_all, statuses, service_in)
+    return Collectors(service_all, statuses, service_in,
+                      accounts.make_account_reader(server_uri, session_key, transport))
 
 
 class LastRuns(object):

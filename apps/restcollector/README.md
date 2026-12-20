@@ -26,14 +26,10 @@ any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whet
 and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
 filter box narrows the list by name, host, index or account.
 
-* **Add** and **Edit** open Splunk's own input form under Settings > Data inputs (the app's own
-  collector form comes in a later release).
+* **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
+  collector form" below). The address becomes `#add`, `#edit=<name>` or `#clone=<name>`, so
+  reloading the page reopens the form.
 * **Enable toggle** turns a collector on or off.
-* **Clone** creates `<name>-CLONE` with the same settings, including the account's name, in the
-  same app. The copy is **disabled** (it is created that way, in one write, so it never runs before
-  you have looked at it) and starts with no saved state and no last run: no secret is copied,
-  because the credentials stay in the account. If a collector with that name already exists
-  (compared ignoring case) nothing is created.
 * **Delete** asks first, then removes the collector and its last-run record. Its saved state and
   its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
   same name carries on from them.
@@ -41,7 +37,44 @@ filter box narrows the list by name, host, index or account.
   collector whose URL starts with a template shows no host.
 * A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
   saying who can add, change or delete collectors, and no controls. The endpoint refuses their
-  changes too.
+  changes too. If they open an `#edit=<name>` address they see the note and the values the list
+  already shows (name, host, schedule, index, source type, account), and no other setting: a URL's
+  query or a header can hold a key.
+
+### The collector form
+
+The form has nine sections, in this order: **General** (name, interval), **Collect** (URL, method,
+verb, body, parameters, headers, records field), **Discover**, **Pagination**, **Authentication**
+(the account), **Retries**, **State**, **Results** (index, source type, host, source) and
+**Advanced** (request timeout). Every setting shows its label, its setting name (the name used in
+the settings table below and in messages) and its help text.
+
+* Only the settings of the chosen types are shown: the verb for method `other`, the body for
+  `post_with_body` and `other`, each pagination type's own settings, the discover settings of the
+  chosen discover type (and, for `http_request`, its own pagination block), the retry settings
+  unless the retry type is `disabled`, and the two state expressions when saved state is on.
+  Settings you typed for a type you then switch away from come back if you switch back, but are
+  not saved: a new collector is created without them, and a saved edit blanks them in the stanza.
+* What you type is checked as you type, against the same settings file the input reads
+  (`appserver/static/restcollector_collector_schema.json`), with the same words the server uses
+  (`request_timeout: must be a whole number of seconds from 1 to 300`). Save with a problem sends
+  nothing, marks every field and moves to the first. What only the server can judge (a template
+  or condition, whether the account exists) comes back from the save and is shown beside its
+  field and above the Save button, and nothing you typed is lost; a refusal by splunkd is shown
+  above the Save button too, with its reason.
+* A collector's name is fixed once it is created. A new name is 1 to 100 letters, digits, `_`, `.`
+  or `-`, starting with a letter or digit, and must not match an existing name in any case.
+* **Authentication** is a choice of account by name (each shown with its type), with **Add an
+  account** (the Configuration page's Accounts tab, in a new tab) and **Reload** to refresh the
+  list. There is no secret field on this form; credentials live in the account.
+* The index field suggests the indexes you can see. A name that is not among them only shows a
+  warning, because whether an index exists differs between search heads and indexers.
+* A new collector (Add or Clone) is created in this app, enabled. Clone opens the form filled with
+  the source's settings and a blank name; nothing of the source's saved state or last run is
+  copied. An edit leaves a collector enabled or disabled as it was.
+* Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
+  first.
+* The page works by keyboard and in both themes.
 
 **Configuration** (`/app/restcollector/configuration`) has two tabs (the address ends in
 `#accounts` or `#logging`):
@@ -57,8 +90,8 @@ filter box narrows the list by name, host, index or account.
 
 Every setting is checked when the input is saved, with a message that names the
 setting, and again on every run (a stanza edited by hand skips the first check).
-The form under **Settings > Data inputs** shows each setting's name in brackets
-beside its label, so a message such as `request_timeout: must be a whole number
+The form under **Settings > Data inputs** and the app's own collector form
+(see "The collector form") show each setting's name beside its label, so a message such as `request_timeout: must be a whole number
 of seconds from 1 to 300` points at the field to correct.
 
 | Setting | Default | Meaning |

@@ -1,0 +1,214 @@
+"""UI tests for the collector form of restcollector's Inputs page, in a real browser.
+
+The node harness tests (tests/test_restcollector_collector_form_scripts.py) prove the form's logic
+against made-up answers, and tests/test_restcollector_schema.py that the browser and the server
+check a value alike. These prove what only a browser against a real splunkd shows: Splunk Web serves
+the schema file the form is drawn from, a collector made or changed in the form is what splunkd then
+holds, a refusal of the server lands beside its field, and the form is usable with the keyboard.
+
+Every collector the form makes is tracked before the save is clicked (``splktest_`` names), so a
+failure part-way still removes it.
+"""
+
+import pytest
+from playwright.sync_api import expect
+
+from splk.sandbox import modinput_name, new_name
+
+from restcollector_ui_helpers import APP, SCHEME, is_disabled
+
+VIEW = "inputs"
+ROOT = "#restcollector-inputs"
+READY = "%s table, %s .rc-empty" % (ROOT, ROOT)
+URL = "https://splktest.invalid/v1/items"
+READ_ONLY = ("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with "
+             "the admin_all_objects capability, can add, change or delete collectors.")
+
+
+def _row(page, stanza):
+    return page.locator('%s tr[data-name="%s"]' % (ROOT, stanza))
+
+
+def _field(page, name):
+    return page.locator("#rc-f-" + name)
+
+
+def _new_name(sandbox):
+    name = new_name("rcform")
+    sandbox.track("modinput", modinput_name(SCHEME, name))
+    return name
+
+
+def test_the_form_opens_from_add_with_every_section_and_serves_its_schema(open_view, shot, page_log):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
+    expect(page.locator(ROOT + " legend")).to_have_text(
+        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced"])
+    expect(page.locator(ROOT + " .rc-list")).to_be_hidden()
+    expect(_field(page, "collect_url")).to_be_visible()
+    # Only the settings of the chosen types: no offset or verb on a fresh form.
+    expect(_field(page, "record_limit")).to_be_hidden()
+    expect(_field(page, "collect_verb")).to_be_hidden()
+    expect(page.locator(ROOT + ' input[type="password"]')).to_have_count(0)
+    shot(page, "collector-form")
+    assert page_log(page).page_errors == []
+
+
+def test_create_with_a_wrong_value_fixed_as_typed_then_saved(open_view, sandbox, inputs, target, shot):
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "pagination_type").select_option("offset_limit")
+    _field(page, "record_limit").fill("0")
+    expect(page.locator("#rc-f-record_limit-error")).to_have_text(
+        "record_limit: must be a whole number from 1 to 100000")
+    shot(page, "collector-form-paged")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-form-error")).to_contain_text("The collector was not saved: one field needs attention.")
+    expect(_field(page, "record_limit")).to_be_focused()
+    _field(page, "record_limit").fill("25")
+    _field(page, "index").fill(target.test_index)
+    _field(page, "interval").fill("7200")
+    page.locator(ROOT + " .rc-save").click()
+    expect(_row(page, name)).to_have_count(1)
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created "%s".' % name)
+    held = inputs(name)
+    assert held is not None and not is_disabled(held)
+    assert held["collect_url"] == URL and held["pagination_type"] == "offset_limit"
+    assert held["record_limit"] == "25" and held["interval"] == "7200" and held["index"] == target.test_index
+
+
+def test_edit_keeps_the_name_and_blanks_what_a_type_no_longer_uses(collector, open_view, inputs):
+    made = collector(pagination_type="offset_limit", record_limit="25", offset_field="off")
+    page = open_view(APP, VIEW, ready=READY)
+    _row(page, made.stanza).locator(".rc-edit").click()
+    expect(_field(page, "name")).to_have_value(made.stanza)
+    expect(_field(page, "name")).to_have_attribute("readonly", "readonly")
+    expect(_field(page, "record_limit")).to_have_value("25")
+    expect(_field(page, "collect_url")).to_have_value("https://splktest.invalid/v1/items?apikey=%s" % made.marker)
+    _field(page, "interval").fill("900")
+    _field(page, "pagination_type").select_option("none")
+    expect(_field(page, "record_limit")).to_be_hidden()
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved "%s".' % made.stanza)
+    expect(_row(page, made.stanza).locator(".rc-schedule")).to_have_text("Every 15 minutes")
+    held = inputs(made.stanza)
+    assert held["interval"] == "900" and held["pagination_type"] == "none"
+    assert held["record_limit"] in ("", None) and held["offset_field"] in ("", None)
+    assert not is_disabled(held)
+
+
+def test_clone_opens_filled_with_a_blank_name_and_leaves_the_source_alone(collector, open_view, sandbox, inputs):
+    made = collector(interval="1800")
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    _row(page, made.stanza).locator(".rc-clone").click()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text('Clone the collector "%s"' % made.stanza)
+    expect(_field(page, "name")).to_have_value("")
+    expect(_field(page, "interval")).to_have_value("1800")
+    _field(page, "name").fill(name)
+    page.locator(ROOT + " .rc-save").click()
+    expect(_row(page, name)).to_have_count(1)
+    copy, source = inputs(name), inputs(made.stanza)
+    assert copy["collect_url"] == source["collect_url"] and copy["interval"] == "1800"
+    assert not is_disabled(copy) and not is_disabled(source)
+
+
+def test_a_template_the_server_refuses_lands_beside_the_url_and_keeps_what_was_typed(open_view, sandbox, inputs, shot):
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL + "/${nope}")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-collect_url-error")).to_contain_text("collect_url: position")
+    expect(page.locator(ROOT + " .rc-form-buttons .rc-save-error")).to_contain_text("collect_url: position")
+    expect(_field(page, "collect_url")).to_have_value(URL + "/${nope}")
+    expect(_field(page, "collect_url")).to_have_attribute("aria-invalid", "true")
+    shot(page, "collector-form-refused")
+    assert inputs(name) is None
+
+
+def test_cancel_asks_only_when_something_was_typed(open_view):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator(ROOT + " .rc-cancel").click()
+    expect(page.locator(ROOT + " .rc-form")).to_have_count(0)
+    expect(page.locator(ROOT + " .rc-add")).to_be_focused()
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill("half")
+    asked = []
+    page.once("dialog", lambda dialog: (asked.append(dialog.message), dialog.dismiss()))
+    page.locator(ROOT + " .rc-cancel").click()
+    assert asked == ["Discard what you typed? The collector has not been saved."]
+    expect(_field(page, "name")).to_have_value("half")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator(ROOT + " .rc-cancel").click()
+    expect(page.locator(ROOT + " .rc-form")).to_have_count(0)
+
+
+def test_a_new_account_is_chosen_by_name_and_an_unknown_index_only_warns(open_view, accounts):
+    name = accounts.create(authentication="basic", username="u", password="Pw-ui-form-8841-qZ")
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    option = _field(page, "account").locator('option[value="%s"]' % name)
+    expect(option).to_have_text("%s (Basic)" % name)
+    expect(page.locator(ROOT + " .rc-add-account")).to_have_attribute("target", "_blank")
+    _field(page, "index").fill("splktest_no_such_index")
+    expect(page.locator(ROOT + " .rc-field-warn")).to_contain_text("No index of this name is visible to you")
+    assert "Pw-ui-form-8841-qZ" not in page.content()
+
+
+def test_the_form_can_be_completed_with_the_keyboard_alone(open_view, sandbox, inputs):
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator(ROOT + " .rc-form-title")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(_field(page, "name")).to_be_focused()
+    page.keyboard.type(name)
+    visited = []
+    for _ in range(80):
+        page.keyboard.press("Tab")
+        visited.append(page.evaluate("document.activeElement && (document.activeElement.id || document.activeElement.getAttribute('data-fid') || '')"))
+        if visited[-1] == "save":
+            break
+    assert visited[-1] == "save", visited
+    # The order follows the sections of the form, and each control is one a person can name.
+    assert visited.index("rc-f-interval") < visited.index("rc-f-collect_url") < visited.index("rc-f-pagination_type") \
+        < visited.index("rc-f-account") < visited.index("rc-f-retry_type") < visited.index("rc-f-index") \
+        < visited.index("rc-f-request_timeout") < visited.index("save")
+    _field(page, "collect_url").fill(URL)
+    page.locator(ROOT + " .rc-save").focus()
+    page.keyboard.press("Enter")
+    expect(_row(page, name)).to_have_count(1)
+    assert inputs(name)["collect_url"] == URL
+
+
+def test_a_user_who_may_not_change_collectors_sees_values_only(collector, reader_page, web):
+    made = collector()
+    page = reader_page("rcui_form_ro")
+    web.open_view(page, APP, VIEW, ready_selector=ROOT + " .rc-note.rc-on")
+    page.goto(page.url.split("#")[0] + "#edit=%s" % made.stanza)
+    expect(page.locator(ROOT + " .rc-collector-readonly")).to_have_count(1)
+    # The list (and its own copy of the note) is hidden while the collector is shown, so the note is read in the view.
+    expect(page.locator(ROOT + " .rc-list")).to_be_hidden()
+    expect(page.locator(ROOT + " .rc-collector-readonly .rc-note")).to_have_text(READ_ONLY)
+    expect(page.locator(ROOT + " .rc-collector-readonly dd").first).to_have_text(made.stanza)
+    expect(page.locator(ROOT + " .rc-save")).to_have_count(0)
+    expect(page.locator(ROOT + " .rc-field")).to_have_count(0)
+    assert made.marker not in page.content()
+
+
+def test_a_missing_schema_file_says_so_and_the_list_still_works(open_view, collector):
+    made = collector()
+    page = open_view(APP, VIEW, ready=READY)
+    page.route("**/restcollector_collector_schema.json*", lambda route: route.fulfill(status=404, body="nope"))
+    page.locator(ROOT + " .rc-add").click()
+    expect(page.locator(ROOT + " .rc-alert-text")).to_contain_text("settings file did not load")
+    expect(page.locator(ROOT + " .rc-retry")).to_be_visible()
+    expect(_row(page, made.stanza)).to_have_count(1)

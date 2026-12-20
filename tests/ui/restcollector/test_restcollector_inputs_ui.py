@@ -2,7 +2,7 @@
 
 The node harness tests (tests/test_restcollector_page_scripts.py) prove the page's logic and
 wording against made-up answers; these prove what only a browser against a real splunkd shows:
-the list draws the collectors splunkd holds (host only, never the query), the switch, clone and
+the list draws the collectors splunkd holds (host only, never the query), the switch and
 delete change splunkd, a user without the admin role gets a read-only list, and the palette
 follows the user's theme.
 
@@ -10,14 +10,12 @@ Every collector is created through ``sandbox`` (``splktest_*``, deleted after ea
 found by the page's own ``data-name`` attribute, never by a substring of a row's text.
 """
 
-import urllib.parse
 import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
-from splk.sandbox import modinput_name
 
-from restcollector_ui_helpers import APP, SCHEME, error_answer, is_disabled
+from restcollector_ui_helpers import APP, error_answer, is_disabled
 
 VIEW = "inputs"
 ROOT = "#restcollector-inputs"
@@ -97,19 +95,20 @@ def test_the_count_and_the_filter_narrow_the_table_after_a_pause(collector, open
     expect(page.locator(ROOT + " .rc-filter")).to_have_value("no-such-collector-anywhere")
 
 
-def test_add_and_edit_point_at_splunks_own_input_form(collector, open_view, web):
+def test_add_edit_and_clone_are_links_that_open_the_apps_own_form(collector, open_view):
     made = collector()
     page = open_view(APP, VIEW, ready=READY)
-    add = page.locator(ROOT + " .rc-add").get_attribute("href")
-    assert add.endswith("/manager/restcollector/data/inputs/restcollector/_new?action=edit"), add
-    edit = _row(page, made.stanza).locator(".rc-edit")
-    expect(edit).to_have_attribute("aria-label", "Edit %s" % made.stanza)
-    href = edit.get_attribute("href")
-    assert href.endswith("/manager/restcollector/data/inputs/restcollector/%s?action=edit" % made.stanza), href
-    # Until the app has its own form, the links must lead somewhere that exists.
-    # The link already carries the locale, so it is joined to the page's own address.
-    response = page.goto(urllib.parse.urljoin(page.url, href))
-    assert response is not None and response.status < 400, href
+    expect(page.locator(ROOT + " .rc-add")).to_have_attribute("href", "#add")
+    row = _row(page, made.stanza)
+    expect(row.locator(".rc-edit")).to_have_attribute("aria-label", "Edit %s" % made.stanza)
+    expect(row.locator(".rc-edit")).to_have_attribute("href", "#edit=%s" % made.stanza)
+    expect(row.locator(".rc-clone")).to_have_attribute("href", "#clone=%s" % made.stanza)
+    row.locator(".rc-edit").click()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text('Edit the collector "%s"' % made.stanza)
+    # The address names the form, so a reload reopens it.
+    assert page.url.endswith("#edit=%s" % made.stanza), page.url
+    page.reload()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text('Edit the collector "%s"' % made.stanza)
 
 
 # ------------------------------------------------------------------ the switch
@@ -144,33 +143,6 @@ def test_a_refused_switch_stays_as_it_was_and_says_why(collector, open_view, inp
     expect(switch).to_have_attribute("aria-checked", "true")
     expect(switch).to_be_enabled()
     assert not is_disabled(inputs(made.stanza))
-
-
-# ------------------------------------------------------------------ clone
-
-def test_a_clone_is_a_disabled_copy_with_the_same_settings(collector, sandbox, open_view, inputs, shot):
-    made = collector()
-    clone = made.stanza + "-CLONE"
-    # Tracked before the click, so a failure part-way still removes it.
-    sandbox.track("modinput", modinput_name(SCHEME, clone))
-    page = open_view(APP, VIEW, ready=READY)
-    _row(page, made.stanza).locator(".rc-clone").click()
-    expect(_row(page, clone)).to_have_count(1)
-    expect(page.locator(ROOT + " .rc-status")).to_have_text(
-        'Cloned "%s" as "%s". The copy is disabled and starts with no saved state: check its settings, then '
-        "enable it." % (made.stanza, clone))
-    expect(_row(page, clone).locator(".rc-switch")).to_have_attribute("aria-checked", "false")
-    expect(_row(page, clone).locator(".rc-result")).to_have_text("Not run yet")
-    shot(page, "inputs-after-clone")
-    copy, source = inputs(clone), inputs(made.stanza)
-    assert copy is not None and is_disabled(copy)
-    assert not is_disabled(source)
-    assert copy["collect_url"] == source["collect_url"] and copy["interval"] == source["interval"]
-    # A second clone is refused, and nothing new appears.
-    _row(page, made.stanza).locator(".rc-clone").click()
-    expect(page.locator(ROOT + " .rc-alert-text")).to_have_text(
-        'A collector named "%s" already exists. Rename or delete it, then clone again.' % clone)
-    expect(_row(page, clone)).to_have_count(1)
 
 
 # ------------------------------------------------------------------ delete

@@ -34,14 +34,24 @@ import re
 
 import restcollector_accountscore as accountscore
 import restcollector_core as core
+import restcollector_schema as schema
+import restcollector_validation as validation
 import restcollector_statecore as statecore
 from restcollector_statecore import RequestError, error_payload
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_NAME_LENGTH = 1024
 CLONE_SUFFIX = "-CLONE"
-ACTIONS = ("enable", "disable", "delete", "clone")
+ACTIONS = ("enable", "disable", "delete", "clone", "create", "update")
+SAVE_ACTIONS = ("create", "update")
 BODY_KEYS = ("action", "name")
+SAVE_BODY_KEYS = ("action", "name", "settings")
+# The largest legal form: four lists of up to 100 or 50 pairs of 256 + 8192 characters, two bodies
+# of 65536, two JSON values of 262144, and the rest at their own limits, with room for the
+# escapes JSON adds. Checked on the raw body before it is parsed.
+MAX_SAVE_BYTES = 4 * 1024 * 1024
+MAX_INDEXES = 1000
+MAX_REFUSAL = 500
 FORBIDDEN = ("You can see the collectors but not change them: only the admin and sc_admin "
              "roles, or a role with the admin_all_objects capability, can add, "
              "change or delete collectors.")
@@ -51,27 +61,9 @@ NO_SESSION = "Sign in to Splunk to see or change collectors."
 # input's own four. Never ``disabled`` (a clone is created disabled), ``eai:*``
 # or ``python.*`` (splunkd's own keys). tests/test_restcollector_collectorscore.py
 # asserts this equals the scheme's argument names, so a setting added to the
-# input cannot be left out of a clone.
-SCHEME_SETTINGS = (
-    "collect_url", "collect_method", "collect_verb", "collect_body", "collect_params",
-    "collect_headers", "account", "request_timeout", "data_field", "pagination_type",
-    "response_attribute", "next_parameter", "page_limit", "last_page_expression", "next_relation",
-    "current_relation", "offset_field", "starting_offset", "limit_field", "record_limit",
-    "total_record_field", "page_field", "starting_page", "size_field", "total_page_field",
-    "zero_based_index", "stop_on_empty_results", "retry_type", "retry_interval_ms", "retry_limit",
-    "retry_multiplier", "retry_max_interval_ms", "retry_codes", "honor_retry_after",
-    "retry_after_header", "retry_connection_timeout", "retry_connection_reset", "state_tracking",
-    "state_update_expression", "state_merge_expression", "discover_type", "discover_items",
-    "discover_result", "discover_data_field", "discover_item_field", "discover_url",
-    "discover_method", "discover_verb", "discover_body", "discover_params", "discover_headers",
-    "discover_response_format", "remove_discover_fields", "discover_pagination_type",
-    "discover_response_attribute", "discover_next_parameter", "discover_page_limit",
-    "discover_last_page_expression", "discover_next_relation", "discover_current_relation",
-    "discover_offset_field", "discover_starting_offset", "discover_limit_field",
-    "discover_record_limit", "discover_total_record_field", "discover_page_field",
-    "discover_starting_page", "discover_size_field", "discover_total_page_field",
-    "discover_zero_based_index", "discover_stop_on_empty_results")
-COMMON_SETTINGS = ("interval", "index", "sourcetype", "host", "source")
+# input cannot be left out of a clone. Both come from the settings schema file.
+SCHEME_SETTINGS = tuple(name for name in schema.names() if name not in schema.COMMON_SETTINGS)
+COMMON_SETTINGS = schema.COMMON_SETTINGS
 CLONE_KEYS = SCHEME_SETTINGS + COMMON_SETTINGS
 
 
@@ -104,16 +96,24 @@ def check_name(name):
 
 def parse_request(body):
     """``(action, name)`` from a POST body, or ``RequestError``."""
-    data = accountscore.parse_body(body, MAX_REQUEST_BYTES)
-    for key in data:
-        if not isinstance(key, str) or key not in BODY_KEYS:
-            # The key is the caller's own text: print only what is safe to show.
-            shown = key if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "A key"
-            raise RequestError(400, "%s is not accepted: send only action and name." % shown)
+    data = accountscore.parse_body(body, MAX_SAVE_BYTES)
     action = data.get("action")
     if action not in ACTIONS:
-        raise RequestError(400, "action must be enable, disable, delete or clone.")
-    return action, check_name(data.get("name"))
+        raise RequestError(400, "action must be create, update, enable, disable, delete or clone.")
+    if action not in SAVE_ACTIONS:
+        # Only a save may be large; everything else keeps its small limit.
+        size = len(body) if isinstance(body, bytes) else len(str(body).encode("utf-8", "replace"))
+        if size > MAX_REQUEST_BYTES:
+            raise RequestError(413, "The request is %d bytes; at most %d are accepted. Send shorter "
+                                    "values." % (size, MAX_REQUEST_BYTES))
+    allowed = SAVE_BODY_KEYS if action in SAVE_ACTIONS else BODY_KEYS
+    for key in data:
+        if not isinstance(key, str) or key not in allowed:
+            # The key is the caller's own text: print only what is safe to show.
+            shown = key if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "A key"
+            raise RequestError(400, "%s is not accepted: send only %s." % (
+                shown, "action, name and settings" if action in SAVE_ACTIONS else "action and name"))
+    return action, check_name(data.get("name")), data.get("settings")
 
 
 # ----------------------------------------------------------------- output
@@ -161,6 +161,47 @@ def to_public(entry, last_run):
         "account": _text(content, "account"),
         "last_run": last_run,
     }
+
+
+def _printable_text(text):
+    return "".join(c if 32 <= ord(c) < 127 else "?" for c in text)[:MAX_REFUSAL]
+
+
+def form_settings(entry):
+    """Every setting of the schema as text, for the form: what the collector holds, blank for
+    what it does not. Only for a caller who may change collectors."""
+    content = entry.get("content") or {}
+    return {name: content[name] if isinstance(content.get(name), str) else ""
+            for name in CLONE_KEYS}
+
+
+def check_settings(settings, create):
+    """The settings of a save as ``{name: text}`` of the settings the chosen types use. Refuses
+    anything but an object of known names with text values. On an update every other setting of
+    the schema is sent blank, so the stanza holds nothing for a type that is not chosen."""
+    if not isinstance(settings, dict):
+        raise RequestError(400, "settings must be an object of setting names and text values.")
+    known = set(schema.names())
+    for key, value in settings.items():
+        if not isinstance(key, str) or key not in known:
+            shown = key if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "A key"
+            raise RequestError(400, "%s is not a setting of a collector." % shown)
+        if not isinstance(value, str):
+            raise RequestError(400, "%s: must be text" % key)
+        if accountscore._unstorable(value):
+            raise RequestError(400, "%s: holds a character that cannot be stored (a NUL or an "
+                                    "unpaired surrogate); remove it." % key)
+    applies = set(schema.shown(settings))
+    kept = {name: settings.get(name, "") for name in applies}
+    if create:
+        # A blank setting is left out, so the input's own default applies.
+        return {name: value for name, value in kept.items() if value.strip() != ""}
+    # splunkd itself reads these two, and a blank one is not "the default" to it: the schedule and the
+    # source type must always have a value, so a blank is saved as the input's own default.
+    for name in ("interval", "sourcetype"):
+        if name in kept and kept[name].strip() == "":
+            kept[name] = schema.default(name)
+    return dict({name: "" for name in known}, **kept)
 
 
 def clone_settings(entry):
@@ -248,7 +289,79 @@ def _privileged(gateway):
     return statecore.holds_state_access(context) if isinstance(context, dict) else None
 
 
-def handle_request(method, body, gateway, statuses, user="unknown", log=None):
+def _indexes(gateway):
+    """The event indexes the caller can see, for the form's suggestions; a failure is no
+    suggestions, never a failed answer."""
+    try:
+        found = gateway.indexes()
+    except Exception:  # noqa: BLE001 - suggestions are a courtesy
+        return []
+    names = sorted({n for n in found if isinstance(n, str) and n}) if isinstance(found, (list, tuple, set)) else []
+    return names[:MAX_INDEXES]
+
+
+def _form(gateway, statuses, query, privileged):
+    """GET ``?form=1`` (what Add needs) or ``?name=<n>`` (one collector for Edit and Clone)."""
+    wanted = query.get("name")
+    if wanted is None:
+        return 200, {"can_edit": privileged, "indexes": _indexes(gateway) if privileged else []}
+    name = check_name(wanted)
+    entry = gateway.read(name)
+    if entry is None:
+        raise _missing(name)
+    row = to_public(entry, _last_run(statuses, name))
+    if not privileged:
+        # The public row only: a URL's query or a header can hold a key.
+        return 200, {"collector": row, "can_edit": False, "indexes": []}
+    row["settings"] = form_settings(entry)
+    return 200, {"collector": row, "can_edit": True, "indexes": _indexes(gateway)}
+
+
+def _refused(error):
+    return RequestError(400, "Splunk refused the collector: %s" % error.message)
+
+
+def _save(gateway, statuses, action, name, settings, audit):
+    create = action == "create"
+    if create:
+        problem = schema.check_name(name)
+        if problem:
+            raise RequestError(400, "name: %s" % problem)
+    values = check_settings(settings, create)
+    try:
+        validation.check_collector(values, gateway.account_reader())
+    except core.SettingError as exc:
+        audit("refused to %s %s: %s" % (action, name, exc.setting))
+        # The message names the setting and never its value.
+        raise RequestError(400, str(exc))
+    if create:
+        if any(_same(existing["name"], name) for existing in gateway.all()):
+            raise RequestError(409, "A collector named \"%s\" already exists." % name)
+        try:
+            made = gateway.create(name, values)
+        except CollectorStoreError as error:
+            if error.status == 409:
+                raise RequestError(409, "A collector named \"%s\" already exists." % name)
+            if error.status == 400 and getattr(error, "message", ""):
+                raise _refused(error)
+            raise
+        audit("created %s with %s" % (name, ", ".join(sorted(k for k, v in values.items() if v)) or "no settings"))
+        return 201, {"collector": to_public(made, None)}
+    entry = gateway.read(name)
+    if entry is None:
+        raise _missing(name)
+    try:
+        gateway.update(entry, values)
+    except CollectorStoreError as error:
+        if error.status == 400 and getattr(error, "message", ""):
+            raise _refused(error)
+        raise
+    audit("updated %s: %s" % (name, ", ".join(sorted(k for k, v in values.items() if v)) or "no settings"))
+    after = gateway.read(name) or entry
+    return 200, {"collector": to_public(after, _last_run(statuses, name))}
+
+
+def handle_request(method, body, gateway, statuses, user="unknown", log=None, query=None):
     """``(status, payload)`` for one request, never raising for a request the
     caller got wrong. ``gateway`` is ``restcollector_collectors.Collectors``;
     ``statuses`` reads and deletes a collector's last-run record by name;
@@ -264,6 +377,11 @@ def handle_request(method, body, gateway, statuses, user="unknown", log=None):
 
     try:
         if method == "GET":
+            if query and ("name" in query or "form" in query):
+                privileged = _privileged(gateway)
+                if privileged is None:
+                    raise CollectorStoreError(0)
+                return _form(gateway, statuses, query, privileged)
             try:
                 collectors = _list(gateway, statuses)
             except CollectorStoreError as error:
@@ -277,15 +395,17 @@ def handle_request(method, body, gateway, statuses, user="unknown", log=None):
                 raise CollectorStoreError(0)
             return 200, {"collectors": collectors, "can_edit": privileged}
         if method != "POST":
-            return 405, error_payload("Use GET to list collectors and POST to enable, disable, "
-                                      "delete or clone one.")
-        action, name = parse_request(body)
+            return 405, error_payload("Use GET to list or read collectors and POST to create, update, "
+                                      "enable, disable, delete or clone one.")
+        action, name, settings = parse_request(body)
         privileged = _privileged(gateway)
         if privileged is None:
             raise CollectorStoreError(0)
         if not privileged:
             audit("was refused %s: the caller holds neither admin nor sc_admin" % action)
             return 403, error_payload(FORBIDDEN)
+        if action in SAVE_ACTIONS:
+            return _save(gateway, statuses, action, name, settings, audit)
         if action in ("enable", "disable"):
             return _set_enabled(gateway, statuses, name, action == "enable", audit)
         if action == "delete":

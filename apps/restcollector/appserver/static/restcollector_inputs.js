@@ -3,8 +3,9 @@
  *
  * The list of collectors (modular input stanzas restcollector://<name>) the signed-in user can
  * see: name, the URL's host, schedule, index, account, app, whether it is enabled, and what its
- * last run did. An administrator can switch one on or off, clone it or delete it; anyone else
- * sees the list read-only. Add and Edit open Splunk's own input form until the app has its own.
+ * last run did. An administrator can switch one on or off, delete it, or add, edit or clone one in
+ * the form of restcollector_collector_form.js, which opens in place of the list (the address becomes
+ * #add, #edit=<name> or #clone=<name>, so a reload reopens it); anyone else sees the list read-only.
  *
  * Everything goes through /services/restcollector/collectors with the signed-in user's own
  * permissions; the endpoint never returns a URL's path or query (it can hold a key) or a secret.
@@ -16,13 +17,13 @@ require([
     'jquery',
     'splunk.util',
     'restcollector_common',
+    'restcollector_collector_form',
     'splunkjs/mvc/simplexml/ready!'
-], function ($, splunkUtil, common) {
+], function ($, splunkUtil, common, collectorForm) {
     'use strict';
 
     var el = common.el;
     var $root = $('#restcollector-inputs');
-    var NEW_PATH = '/manager/restcollector/data/inputs/restcollector/_new?action=edit';
     var READ_ONLY_NOTE = 'You can see the collectors but not change them: only the admin and sc_admin roles, ' +
         'or a role with the admin_all_objects capability, can add, ' +
         'change or delete collectors.';
@@ -35,7 +36,11 @@ require([
         loading: true,
         loadFailed: false,
         filter: '',
-        busy: Object.create(null)
+        busy: Object.create(null),
+        form: null,          // the open form (restcollector_collector_form), or null
+        route: null,         // the address the open form belongs to
+        opening: false,
+        hash: ''
     };
 
     var live;
@@ -44,6 +49,8 @@ require([
     var $count;
     var $filter;
     var $wrap;
+    var $listArea;
+    var $formHost;
 
     // ---------------------------------------------------------------- the list
 
@@ -74,19 +81,27 @@ require([
 
     // ---------------------------------------------------------------- drawing
 
-    function editHref(row) {
-        // A row always names its app; were one ever blank, the app's own namespace is where a
-        // collector is created, rather than a URL with an empty segment.
-        return splunkUtil.make_url('/manager/' + encodeURIComponent(row.app || 'restcollector') +
-            '/data/inputs/restcollector/' +
-            encodeURIComponent(row.name) + '?action=edit');
+    function hashFor(mode, name) {
+        return mode === 'add' ? '#add' : '#' + mode + '=' + encodeURIComponent(name);
+    }
+
+    // The form the address names: {mode: 'add'} or {mode: 'edit' | 'clone', name}, else null (the list).
+    function parseHash(hash) {
+        if (hash === '#add') { return { mode: 'add' }; }
+        var match = /^#(edit|clone)=(.+)$/.exec(hash || '');
+        if (!match) { return null; }
+        try {
+            return { mode: match[1], name: decodeURIComponent(match[2]) };
+        } catch (error) {
+            return null;
+        }
     }
 
     function drawToolbar() {
         $addSlot.empty();
         if (state.loaded && state.canEdit) {
             var $add = el('a', 'rc-button rc-primary rc-add', 'Add collector')
-                .attr('href', splunkUtil.make_url(NEW_PATH))
+                .attr('href', hashFor('add'))
                 .attr('data-fid', 'add');
             $addSlot.append($add);
         }
@@ -118,16 +133,15 @@ require([
         if (!state.canEdit) { return $cell; }
         var busy = !!state.busy[row.name];
         var $edit = el('a', 'rc-button rc-edit', 'Edit')
-            .attr('href', editHref(row))
+            .attr('href', hashFor('edit', row.name))
             .attr('aria-label', 'Edit ' + row.name)
             .attr('data-fid', 'edit:' + row.name);
-        var $clone = common.button('rc-clone', 'Clone', 'Clone ' + row.name, 'clone:' + row.name);
+        var $clone = el('a', 'rc-button rc-clone', 'Clone')
+            .attr('href', hashFor('clone', row.name))
+            .attr('aria-label', 'Clone ' + row.name)
+            .attr('data-fid', 'clone:' + row.name);
         var $delete = common.button('rc-delete', 'Delete', 'Delete ' + row.name, 'delete:' + row.name);
-        if (busy) {
-            $clone.prop('disabled', true);
-            $delete.prop('disabled', true);
-        }
-        $clone.on('click', function () { clone(row.name); });
+        if (busy) { $delete.prop('disabled', true); }
         $delete.on('click', function () { remove(row.name); });
         return $cell.append($edit, $clone, $delete);
     }
@@ -241,6 +255,11 @@ require([
             state.loading = false;
             drawToolbar();
             drawTable();
+            if (state.loaded && !state.form) {
+                var route = parseHash(window.location.hash || '');
+                state.hash = window.location.hash || '';
+                if (route) { openRoute(route); }
+            }
         });
     }
 
@@ -252,7 +271,7 @@ require([
         if (state.busy[name]) { return; }
         live.clear();
         // Said before the answer, so a screen reader user knows the click did something.
-        live.status(({ enable: 'Enabling "', disable: 'Disabling "', delete: 'Deleting "', clone: 'Cloning "' })[action] + name +
+        live.status(({ enable: 'Enabling "', disable: 'Disabling "', delete: 'Deleting "' })[action] + name +
             '"...');
         state.busy[name] = true;
         drawTable(fid);
@@ -285,15 +304,6 @@ require([
         }, 'toggle:' + name);
     }
 
-    function clone(name) {
-        act(name, 'clone', function (body) {
-            replaceRow(body.collector);
-            var copy = body.collector && body.collector.name ? body.collector.name : name + '-CLONE';
-            live.status('Cloned "' + name + '" as "' + copy + '". The copy is disabled and starts with no saved ' +
-                'state: check its settings, then enable it.');
-        }, 'clone:' + name);
-    }
-
     function remove(name) {
         var question = 'Delete the collector "' + name + '"? It stops collecting and its settings are removed. ' +
             'Events already indexed stay. Its saved state is kept and is used again by a new collector with ' +
@@ -314,8 +324,11 @@ require([
         live = common.liveRegions($root);
         $root.append(el('p', 'rc-intro', 'Each collector calls a REST API on a schedule and indexes one event per ' +
             'record. Collectors are ordinary inputs, so they also appear under Settings > Data inputs.'));
+        $listArea = el('div', 'rc-list');
+        $formHost = el('div', 'rc-form-host');
+        $root.append($listArea, $formHost);
         $note = el('p', 'rc-note');
-        $root.append($note);
+        $listArea.append($note);
         var $toolbar = el('div', 'rc-toolbar');
         $addSlot = el('span', 'rc-add-slot');
         $filter = el('input', 'rc-filter').attr('type', 'search').attr('placeholder', 'Filter by name, host, index or account')
@@ -323,10 +336,10 @@ require([
         $count = el('span', 'rc-count').attr('aria-live', 'polite');
         var $refresh = common.button('rc-refresh', 'Refresh', 'Refresh the list of collectors', 'refresh');
         $toolbar.append($addSlot, $filter, $count, $refresh);
-        $root.append($toolbar);
+        $listArea.append($toolbar);
         $wrap = el('div', 'rc-table-wrap').attr('tabindex', '0').attr('role', 'region')
             .attr('aria-label', 'Collectors');
-        $root.append($wrap);
+        $listArea.append($wrap);
 
         var applyFilter = common.debounced(function () {
             state.filter = $filter.val();
@@ -337,10 +350,179 @@ require([
         drawTable();
     }
 
+    // ---------------------------------------------------------------- the form
+
+    function showList(returnFid) {
+        $listArea.prop('hidden', false);
+        $listArea.toggleClass('rc-hidden', false);
+        drawToolbar();
+        drawTable(returnFid);
+        if (returnFid) { common.focusFid($listArea, returnFid); }
+    }
+
+    function hideList() {
+        $listArea.prop('hidden', true);
+        $listArea.toggleClass('rc-hidden', true);
+    }
+
+    // The address without a form. replaceState rather than "#": the list keeps its place and the
+    // Back button does not step through a form that was just closed.
+    function clearHash() {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        state.hash = '';
+    }
+
+    function closeForm(returnFid) {
+        if (state.form) { state.form.destroy(); }
+        state.form = null;
+        state.route = null;
+        clearHash();
+        showList(returnFid);
+        // Again after the event that closed the form: focus can fall to the body while the form's own
+        // control is being removed.
+        window.setTimeout(function () {
+            if (!state.form && returnFid) { common.focusFid($listArea, returnFid); }
+        }, 0);
+    }
+
+    function accountsFor() {
+        var done = $.Deferred();
+        function read() {
+            var inner = $.Deferred();
+            common.request('GET', 'accounts').done(function (body) {
+                var list = body && $.isArray(body.accounts) ? body.accounts : [];
+                var types = body && body.schema && $.isArray(body.schema.types) ? body.schema.types : [];
+                inner.resolve({ list: list, types: types });
+            }).fail(function () {
+                // A role that cannot read accounts still gets a form; the select holds what the collector names.
+                inner.resolve({ list: [], types: [], failed: true });
+            });
+            return inner.promise();
+        }
+        read().done(function (found) {
+            found.reload = function () {
+                var again = $.Deferred();
+                common.request('GET', 'accounts').done(function (body) {
+                    again.resolve({ list: body && $.isArray(body.accounts) ? body.accounts : [],
+                        types: body && body.schema && $.isArray(body.schema.types) ? body.schema.types : [] });
+                }).fail(function () { again.reject(); });
+                return again.promise();
+            };
+            done.resolve(found);
+        });
+        return done.promise();
+    }
+
+    function sourceFor(route) {
+        if (route.mode === 'add') { return common.request('GET', 'collectors?form=1'); }
+        return common.request('GET', 'collectors?name=' + encodeURIComponent(route.name));
+    }
+
+    function failOpen(text, retry) {
+        state.opening = false;
+        state.route = null;
+        clearHash();
+        showList();
+        live.status('');
+        live.alert(text, retry);
+    }
+
+    function openRoute(route) {
+        if (!state.loaded || state.form || state.opening) { return; }
+        live.clear();
+        if (route.mode !== 'edit' && !state.canEdit) {
+            // Only an administrator adds or clones.
+            clearHash();
+            showList();
+            return;
+        }
+        var row = route.name ? state.collectors[indexOf(route.name)] : null;
+        if (!state.canEdit) {
+            // The values the list already shows, and no settings.
+            if (!row) { clearHash(); showList(); return; }
+            hideList();
+            state.route = route;
+            state.form = collectorForm.openReadOnly({ $host: $formHost, row: row, note: READ_ONLY_NOTE,
+                onCancel: function () { closeForm('edit:' + row.name); } });
+            return;
+        }
+        state.opening = true;
+        live.status('Loading the collector form...');
+        var retry = function () { openRoute(route); };
+        $.when(collectorForm.loadSchema(), accountsFor()).done(function (schema, accounts) {
+            sourceFor(route).done(function (body) {
+                state.opening = false;
+                live.status('');
+                if (!body || (route.mode !== 'add' && (!body.collector || !body.collector.settings))) {
+                    failOpen('The collectors endpoint answered something this page cannot read. Reload the page; if ' +
+                        'this keeps happening, reinstall the REST API Collector app.', retry);
+                    return;
+                }
+                if (body.can_edit !== true) {
+                    state.canEdit = false;
+                    failOpen(READ_ONLY_NOTE);
+                    return;
+                }
+                var names = [];
+                $.each(state.collectors, function (i, item) { names.push(item.name); });
+                hideList();
+                state.route = route;
+                state.form = collectorForm.open({
+                    $host: $formHost, schema: schema, mode: route.mode, source: route.mode === 'add' ? null : body.collector,
+                    existing: names, indexes: body.indexes || [], accounts: accounts, live: live,
+                    onCancel: function () {
+                        closeForm(route.mode === 'add' ? 'add' : (route.mode + ':' + route.name));
+                    },
+                    onSaved: function (collector, created, name) {
+                        state.form = null;
+                        replaceRow(collector);
+                        var shown = collector && collector.name ? collector.name : name;
+                        closeForm(created ? 'add' : 'edit:' + shown);
+                        live.status((created ? 'Created "' : 'Saved "') + shown + '".');
+                    }
+                });
+            }).fail(function (xhr) {
+                failOpen(common.errorText(xhr), retry);
+            });
+        }).fail(function () {
+            failOpen(collectorForm.LOAD_FAILED, retry);
+        });
+    }
+
+    // The address changed (a link, Back, a reload): open, change or close the form it names. A form
+    // with typing in it asks first; "Cancel" puts the address back.
+    function onHash() {
+        var hash = window.location.hash || '';
+        if (hash === state.hash) { return; }
+        var route = parseHash(hash);
+        if (state.form) {
+            if (state.form.isSaving()) { window.location.hash = state.hash; return; }
+            if (state.form.dirty() && !window.confirm(collectorForm.DISCARD)) {
+                window.location.hash = state.hash;
+                return;
+            }
+            state.form.destroy();
+            state.form = null;
+            state.route = null;
+            showList();
+        }
+        state.hash = hash;
+        if (route) { openRoute(route); } else if (state.loaded) { showList(); }
+    }
+
+    $(window).on('hashchange', onHash);
+    // Closing the tab with a collector half typed asks first.
+    $(window).on('beforeunload', function () {
+        if (state.form && state.form.dirty()) { return collectorForm.DISCARD; }
+        return undefined;
+    });
+
     common.start($root, function () {
         common.applyTheme($root);
         build();
-    }, load);
+    }, function () {
+        load();
+    });
 }, function (err) {
     // A script this page needs did not load: most often restcollector_common.js, the helpers it
     // shares with the Configuration page (an interrupted download, or a Splunk Web that ran this
