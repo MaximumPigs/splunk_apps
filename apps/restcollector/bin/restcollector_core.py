@@ -104,7 +104,7 @@ AVAILABLE_ROOTS = ("earliest", "latest")
 # or token is sent.
 RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
 TOKEN_TYPES = ("login", "oauth", "google_service_account")
-AUTH_TYPES = ("none", "basic", "login", "oauth", "google_service_account")
+AUTH_TYPES = ("none", "basic", "login", "oauth", "google_service_account", "hmac")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {

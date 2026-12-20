@@ -40,6 +40,7 @@ import re
 import xml.parsers.expat
 from collections import namedtuple
 
+import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_paginationcore as paging
 import restcollector_template_core as template
@@ -341,9 +342,12 @@ def parse_discover(raw, settings, auth=None):
         raise _renamed(exc, "", "")
     pagination = paging.parse_pagination(raw, "discover_")
     if auth is not None and auth.type != "none":
-        if any(name.lower() == auth.auth_header.lower() for name, _ in request.headers):
-            raise SettingError("discover_headers", "the %s header is set by authentication; "
-                                                   "remove it from the headers" % auth.auth_header)
+        taken = {name.lower() for name in auth_core.auth_headers(auth)}
+        for name, _ in request.headers:
+            if name.lower() in taken:
+                shown = [h for h in auth_core.auth_headers(auth) if h.lower() == name.lower()][0]
+                raise SettingError("discover_headers", "the %s header is set by authentication; "
+                                                       "remove it from the headers" % shown)
     return Discover(kind, None, data_field, item_field, request, pagination, fmt, removals, uses)
 
 

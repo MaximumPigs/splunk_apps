@@ -1164,3 +1164,108 @@ def test_an_oauth_account_that_has_rotation_off_shows_the_box_unticked(node, tmp
                          probe=["#rc-f-rotate_refresh_token:checked", "#rc-f-rotate_refresh_token"])
     assert probe(page, "#rc-f-rotate_refresh_token:checked") == []
     assert len(probe(page, "#rc-f-rotate_refresh_token")) == 1
+
+
+# --------------------------------------------------------------- the HMAC type
+
+HMAC_SELECT = {"fill": "#rc-f-authentication", "value": "hmac", "change": True}
+HMAC_FIELD_NAMES = [
+    "name", "authentication", "hmac_algorithm", "hmac_encoding", "hmac_string_to_sign",
+    "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header",
+    "hmac_key", "newname", "newvalue"]
+
+
+def hmac_account(**more):
+    settings = {"authentication": "hmac", "hmac_algorithm": "sha512", "hmac_encoding": "base64"}
+    settings.update(more)
+    return accountscore.to_public("signer", settings, {"hmac_key"})
+
+
+def test_choosing_hmac_draws_two_selects_labelled_and_described_and_the_masked_key(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, HMAC_SELECT], probe=[
+        FORM_FIELDS, "#rc-f-hmac_algorithm", "#rc-f-hmac_algorithm option", "#rc-f-hmac_encoding option",
+        'label[for="rc-f-hmac_algorithm"]', "#rc-f-hmac_encoding", "#rc-f-hmac_key",
+        "#rc-f-hmac_string_to_sign"])
+    assert page["errors"] == [], failures(page)
+    assert fields(page) == HMAC_FIELD_NAMES
+    algorithm = probe(page, "#rc-f-hmac_algorithm")[0]
+    assert algorithm["value"] == "sha256" and "rc-f-hmac_algorithm-help" in algorithm["attrs"]["aria-describedby"]
+    assert texts(page, "#rc-f-hmac_algorithm option") == ["SHA-256", "SHA-512", "SHA-1"]
+    assert texts(page, "#rc-f-hmac_encoding option") == ["Hex (lower case)", "Base64"]
+    assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "hex"
+    assert texts(page, 'label[for="rc-f-hmac_algorithm"]') == ["Algorithm"]
+    assert probe(page, "#rc-f-hmac_key")[0]["attrs"]["type"] == "password"
+    # the default string to sign is a placeholder, so a blank field is not an empty setting
+    assert probe(page, "#rc-f-hmac_string_to_sign")[0]["attrs"]["placeholder"].startswith("${method}")
+
+
+def test_an_hmac_form_asks_for_the_key_and_sends_nothing_without_it(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT, {"click": ".rc-save"}],
+        probe=["#rc-f-hmac_key-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-hmac_key-error") == ["HMAC key is required."]
+
+
+def test_the_chosen_words_and_the_key_are_posted_once_and_a_blank_choice_stays_blank(node, tmp_path):
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT,
+             {"fill": "#rc-f-hmac_key", "value": "the-hmac-key"}]
+    saved = {ACCOUNTS: {"json": {"account": hmac_account()}}}
+    page = configuration(node, tmp_path, steps=steps + [
+        {"fill": "#rc-f-hmac_algorithm", "value": "sha512", "change": True},
+        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True}, {"click": ".rc-save"}],
+        post_answers=saved)
+    body = json.loads(posts(page)[0]["data"])
+    assert len(posts(page)) == 1
+    assert body["hmac_algorithm"] == "sha512" and body["hmac_encoding"] == "base64"
+    assert body["hmac_key"] == "the-hmac-key" and body["authentication"] == "hmac"
+    page = configuration(node, tmp_path, steps=steps + [{"click": ".rc-save"}], post_answers=saved)
+    body = json.loads(posts(page)[0]["data"])
+    assert body["hmac_algorithm"] == "" and body["hmac_encoding"] == ""
+
+
+def test_editing_an_hmac_account_shows_the_stored_words_and_the_key_as_set_never_its_value(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(hmac_account())
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="signer"] .rc-edit'}],
+                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_encoding", ".rc-secret-line", "#rc-f-hmac_key"])
+    assert probe(page, "#rc-f-hmac_algorithm")[0]["value"] == "sha512"
+    assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "base64"
+    assert texts(page, ".rc-secret-line") == ["Set"]
+    assert probe(page, "#rc-f-hmac_key")[0]["value"] == ""
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="signer"] .rc-edit'}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/signer": {"json": {"account": hmac_account()}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["hmac_algorithm"] == "sha512" and "hmac_key" not in body
+
+
+def test_a_stored_word_the_list_does_not_know_is_shown_as_it_is(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(hmac_account(hmac_algorithm="md5"))
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="signer"] .rc-edit'}],
+                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_algorithm option"])
+    assert probe(page, "#rc-f-hmac_algorithm")[0]["value"] == "md5"
+    assert texts(page, "#rc-f-hmac_algorithm option") == ["SHA-256", "SHA-512", "SHA-1", "md5"]
+
+
+def test_a_server_refusal_of_an_hmac_setting_is_shown_beside_it(node, tmp_path):
+    refusal = error("hmac_string_to_sign: position 3: unknown placeholder; the placeholders are method", 400)
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT,
+        {"fill": "#rc-f-hmac_key", "value": "the-hmac-key"},
+        {"fill": "#rc-f-hmac_string_to_sign", "value": "${foo}"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS: refusal}, probe=["#rc-f-hmac_string_to_sign-error"])
+    assert texts(page, "#rc-f-hmac_string_to_sign-error") == [
+        "hmac_string_to_sign: position 3: unknown placeholder; the placeholders are method"]
+
+
+def test_a_stored_word_longer_than_the_list_allows_is_sent_for_the_server_to_judge(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(hmac_account(hmac_algorithm="SHA-256-LONG"))
+    refusal = error("hmac_algorithm: must be one of sha256, sha512, sha1", 400)
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="signer"] .rc-edit'}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/signer": refusal}, probe=["#rc-f-hmac_algorithm-error"])
+    assert len(posts(page)) == 1 and json.loads(posts(page)[0]["data"])["hmac_algorithm"] == "SHA-256-LONG"
+    assert texts(page, "#rc-f-hmac_algorithm-error") == ["hmac_algorithm: must be one of sha256, sha512, sha1"]

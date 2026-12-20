@@ -62,6 +62,9 @@ log = logging.getLogger(LOGGER_NAME)
 # Every secret and token of the run in progress. Cleared when a run starts and
 # ends, so one collector's values never mask (or outlive into) another's.
 redactor = auth_core.Redactor()
+# The requests an HMAC account signs: the collector's own. Its token, sign-in and key requests
+# go to a server the account names, which knows nothing of this signature.
+SIGNED_SETTINGS = ("collect_url", "discover_url")
 # Set when Splunk asks the input to stop (SIGTERM, see stream_events).
 STOP = retry.StopSignal()
 
@@ -796,14 +799,22 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             log.info("collector %s: the %s request %s; retry %d of %d in %.1f s",
                      name, setting, retry.cause_text(exc, kind), number, of, seconds)
 
+        # The session that signs, once it exists (an HMAC account); see ``attempt``.
+        signer = []
+
         def send(prepared, setting="collect_url", cap=core.MAX_RESPONSE_BYTES, error_cap=0):
             def attempt():
+                # Signed here, not once per page: every retry of this request is a new
+                # attempt, and a stale timestamp or a repeated nonce is what a signed API
+                # refuses. Only the collector's own requests are signed (not a token request).
+                request = (signer[0](prepared) if signer and setting in SIGNED_SETTINGS
+                           else prepared)
                 # A stop request raises only while a request is on the wire, so
                 # a page being written is always finished.
                 stop.in_flight = True
                 began = clock()
                 try:
-                    response = http.fetch(prepared, timeout, opener, cap=cap, setting=setting,
+                    response = http.fetch(request, timeout, opener, cap=cap, setting=setting,
                                           error_cap=error_cap)
                     # The setting's name, never the URL, a header or a value.
                     log.debug("collector %s: the %s request answered HTTP %d, %d bytes in %.1f s",
@@ -832,6 +843,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                                         clock=clock, wall=wall, write_secret=write_secret,
                                         report=say)
         session.start()
+        signer.append(session.sign)
         path = os.path.join(checkpoint_dir, core.checkpoint_name(stanza))
         now = int(time.time()) if now is None else int(now)
         previous = read_state(path)

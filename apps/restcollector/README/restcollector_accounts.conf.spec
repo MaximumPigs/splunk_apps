@@ -7,12 +7,12 @@
 #
 # Secrets are never in this file. They live in storage/passwords in this app's
 # namespace, with the realm restcollector_account_<name> and the secret's name as the
-# user name (`password`, `client_secret`, `refresh_token`, `service_account_key`, or a named secret such as `apikey`). Create, change and delete
+# user name (`password`, `client_secret`, `refresh_token`, `service_account_key`, `hmac_key`, or a named secret such as `apikey`). Create, change and delete
 # accounts with the app's REST endpoint (/services/restcollector/accounts), which takes
 # the secrets and never returns them; see the README's Accounts.
 
 [<name>]
-authentication = none | basic | login | oauth | google_service_account
+authentication = none | basic | login | oauth | google_service_account | hmac
 * How each request of a collector that uses this account is authenticated. Default: none.
 * none: no authentication. The account may still hold named secrets (an API key, for
 * example), which a collector's templates read as ${secret:<name>}.
@@ -29,6 +29,12 @@ authentication = none | basic | login | oauth | google_service_account
 * at the key's token_uri for an access token once per run, and sends Authorization: Bearer
 * with each request. The token is renewed before it expires on a long run. ${token} is
 * available as for login. The key is the secret service_account_key (see below).
+* hmac: signs each request of a collector with an HMAC of its method, path, query, body and a
+* timestamp, keyed with the secret hmac_key, and sends the signature and the timestamp in headers
+* (hmac_signature_header, hmac_timestamp_header, and hmac_nonce_header when set). Every
+* request is signed again with a new timestamp and nonce, so each page and each retry has its
+* own. Nothing is signed in at, and ${token} is not available. A 401 answer causes the key to
+* be read again and one retry. Only the collector's own requests are signed.
 
 username = <string>
 * Used by basic and login. Required for them. For basic it must not hold a colon.
@@ -111,3 +117,40 @@ refresh_grant_params = <JSON array>
 * The secrets of an oauth account are `client_secret` (required) and `refresh_token` (optional,
 * an admin may set it, and a run saves each new one with rotate_refresh_token = true).
 * Neither can be used as ${secret:...} in a template: the app sends them to the token server only.
+
+hmac_algorithm = sha256 | sha512 | sha1
+* Used by hmac. The hash the signature is made with. Case does not matter. Default: sha256
+
+hmac_encoding = hex | base64
+* Used by hmac. How the signature is written: hex is lower-case hexadecimal, base64 is
+* standard base64 with padding. Default: hex
+
+hmac_string_to_sign = <string>
+* Used by hmac. The text that is signed, up to 8192 characters, on one line. ${method} (upper
+* case), ${path} (the URL's path as sent, / when empty), ${query} (the query with its
+* parameters sorted by name, then value, and URL-encoded with + for a space), ${body} (the
+* request body, empty when there is none), ${body_sha256} (the hex SHA-256 of the body's
+* bytes, of nothing when there is no body), ${timestamp} (epoch seconds), ${nonce} (32
+* random hex characters, new for each request) and ${secret:<name>} are replaced. A line
+* break is typed as \n and a backslash as \\, in the typed text only: a value that holds a
+* backslash and an n is never changed. A real line break in the setting is refused.
+* ${secret:hmac_key} cannot be used.
+* Default: ${method}\n${path}\n${query}\n${timestamp}\n${body_sha256}
+
+hmac_signature_header = <header name>
+* Used by hmac. The request header the signature is sent in. Default: X-Signature
+
+hmac_signature_expression = <string>
+* Used by hmac. The value of hmac_signature_header. It must contain ${signature}; ${timestamp}
+* and ${nonce} are also replaced. Example: HMAC ${signature}. Default: ${signature}
+
+hmac_timestamp_header = <header name>
+* Used by hmac. The request header the timestamp (epoch seconds) is sent in. It always is.
+* Default: X-Timestamp
+
+hmac_nonce_header = <header name>
+* Used by hmac. Optional. The request header the nonce is sent in. Blank: no nonce header.
+* When hmac_string_to_sign uses ${nonce}, this must be set or hmac_signature_expression must
+* hold ${nonce}, or the account is refused: the server could not check the signature.
+* The key of an hmac account is the secret `hmac_key` (required). Its text is used as typed
+* (its UTF-8 bytes), and it cannot be used as ${secret:...} in a template.

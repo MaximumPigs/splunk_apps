@@ -227,3 +227,14 @@ def mock_client(mock_url):
         pytest.fail("RESTCOLLECTOR_MOCK_CLIENT_ID and RESTCOLLECTOR_MOCK_CLIENT_SECRET are not set; "
                     "this is a failure, not a skip: OAuth was not observed.")
     return client_id, secret
+
+
+@pytest.fixture(scope="session")
+def mock_hmac_secret(mock_url):
+    """The key the mock's /auth/hmac route verifies signatures with, from the environment;
+    never printed."""
+    key = os.environ.get("RESTCOLLECTOR_MOCK_HMAC_SECRET", "")
+    if not key:
+        pytest.fail("RESTCOLLECTOR_MOCK_HMAC_SECRET is not set; this is a failure, not a skip: "
+                    "HMAC signing was not observed.")
+    return key

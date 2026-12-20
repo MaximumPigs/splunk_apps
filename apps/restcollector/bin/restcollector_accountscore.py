@@ -168,6 +168,10 @@ def _account_settings(data):
     if auth.type == "oauth":
         # Stored as the words the conf spec names, whatever the caller typed (yes, 1, ON).
         raw["rotate_refresh_token"] = "true" if auth.rotate else "false"
+    if auth.type == "hmac":
+        # The words the conf spec names, whatever the caller typed (SHA512, Base64).
+        raw["hmac_algorithm"] = auth.hmac_algorithm
+        raw["hmac_encoding"] = auth.hmac_encoding
     given = {}
     for field in auth_core.TYPE_SECRET_NAMES:
         value = data.get(field)

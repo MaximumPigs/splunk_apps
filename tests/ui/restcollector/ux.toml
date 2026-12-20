@@ -37,3 +37,11 @@ name = "account-form-oauth"
 click = ['#restcollector-configuration .rc-add']
 select = [['#rc-f-authentication', 'oauth']]
 ready = "#rc-f-rotate_refresh_token"
+
+# The account form with the HMAC type chosen: the two selects, the string to sign and the header
+# settings, and the write-only key, in both themes.
+[[views.configuration.states]]
+name = "account-form-hmac"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'hmac']]
+ready = "#rc-f-hmac_algorithm"

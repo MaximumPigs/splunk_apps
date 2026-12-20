@@ -491,3 +491,76 @@ def test_the_page_follows_the_users_theme_and_loads_its_data_once(open_view):
     assert len(fetched) == 1, "the accounts were fetched %d times: %r" % (len(fetched), fetched)
     classes = (page.locator(ROOT).get_attribute("class") or "").split()
     assert ("rc-dark" in classes) == (preference == "dark"), classes
+
+
+# ------------------------------------------------------------------- HMAC
+
+HMAC_KEY = "ui-hmac-key-5527-Qz"
+
+
+def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    algorithm = page.locator("#rc-f-hmac_algorithm")
+    encoding = page.locator("#rc-f-hmac_encoding")
+    expect(page.locator('label[for="rc-f-hmac_algorithm"]')).to_contain_text("Algorithm")
+    expect(algorithm).to_have_value("sha256")
+    expect(encoding).to_have_value("hex")
+    expect(page.locator("#rc-f-hmac_key")).to_have_attribute("type", "password")
+    expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_attribute("placeholder", "${method}\\n${path}\\n${query}\\n${timestamp}\\n${body_sha256}")
+    shot(page, "configuration-account-form-hmac")
+    # The key is required: nothing is sent without it.
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text("HMAC key is required.")
+    assert accounts.stanza(name) is None
+    # From the keyboard: Tab-focus the select, then the arrows choose.
+    algorithm.focus()
+    page.keyboard.press("ArrowDown")
+    expect(algorithm).to_have_value("sha512")
+    encoding.focus()
+    page.keyboard.press("ArrowDown")
+    expect(encoding).to_have_value("base64")
+    page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("HMAC signature")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("HMAC key: set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "hmac"
+    assert stored["hmac_algorithm"] == "sha512" and stored["hmac_encoding"] == "base64"
+    assert accounts.secret_names(name) == ["hmac_key"]
+    assert HMAC_KEY not in page.content() and HMAC_KEY not in json.dumps(stored)
+    # Editing shows the stored words in the selects and the key as set, never its value.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-hmac_algorithm")).to_have_value("sha512")
+    expect(page.locator("#rc-f-hmac_encoding")).to_have_value("base64")
+    expect(page.locator("#rc-f-hmac_key")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line").first).to_have_text("Set")
+    page.locator("#rc-f-hmac_algorithm").select_option("sha1")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["hmac_algorithm"] == "sha1"
+    assert accounts.secret_names(name) == ["hmac_key"]
+    assert HMAC_KEY not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_the_servers_refusal_of_an_hmac_setting_is_shown_beside_it_and_the_typing_is_kept(open_view, accounts):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
+    page.locator("#rc-f-hmac_string_to_sign").fill("${nope}")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-hmac_string_to_sign-error")).to_contain_text("unknown placeholder")
+    expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_value("${nope}")
+    assert accounts.stanza(name) is None

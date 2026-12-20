@@ -496,7 +496,7 @@ def test_a_caller_that_cannot_be_looked_up_gets_the_plain_answer():
 
 def test_the_schema_covers_exactly_the_settings_and_secrets_the_types_use():
     schema = ac.account_schema()
-    assert [t["id"] for t in schema["types"]] == ["none", "basic", "login", "oauth", "google_service_account"]
+    assert [t["id"] for t in schema["types"]] == ["none", "basic", "login", "oauth", "google_service_account", "hmac"]
     for kind in schema["types"]:
         assert tuple(s["name"] for s in kind["settings"]) == auth.ACCOUNT_SETTINGS[kind["id"]]
         assert tuple(s["name"] for s in kind["secrets"]) == auth.TYPE_SECRETS[kind["id"]]
@@ -510,9 +510,14 @@ def test_every_entry_has_a_label_help_kind_and_limit_the_page_can_draw():
     for kind in ac.account_schema()["types"]:
         for setting in kind["settings"]:
             assert setting["label"] and len(setting["help"]) > 20
-            assert setting["kind"] in ("text", "url", "header_name", "textarea", "pairs", "flag")
+            assert setting["kind"] in ("text", "url", "header_name", "textarea", "pairs", "flag", "choice")
             assert isinstance(setting["max_length"], int) and 0 < setting["max_length"]
             assert isinstance(setting["required"], bool)
+            if setting["kind"] == "choice":
+                # What the select draws: [value, label] pairs, one of them the default.
+                assert all(len(pair) == 2 and all(isinstance(t, str) and t for t in pair)
+                           for pair in setting["choices"])
+                assert setting["default"] in [pair[0] for pair in setting["choices"]]
         for secret in kind["secrets"]:
             assert secret["label"] and secret["help"] and isinstance(secret["required"], bool)
             assert secret["kind"] in ("password", "json_key") and secret["max_chars"] == ac.MAX_SECRET_CHARS

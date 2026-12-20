@@ -268,7 +268,7 @@ require([
         if (!$.trim(text)) {
             return setting.required ? label + ' is required.' : '';
         }
-        if (setting.max_length && text.length > setting.max_length) {
+        if (setting.kind !== 'choice' && setting.max_length && text.length > setting.max_length) {
             return label + ' must be at most ' + setting.max_length + ' characters.';
         }
         if (setting.kind === 'url' && !/^https:\/\/[^\s\/?#]+\S*$/.test($.trim(text))) {
@@ -449,8 +449,30 @@ require([
         return $box;
     }
 
+    // A setting with a fixed list of words: a select showing each word's name and storing the word.
+    // A blank value (an account saved without it) shows the default and stays blank until the person
+    // chooses, so opening and closing the form changes nothing; a stored word that is not in the list
+    // is shown as it is, and the server's refusal says what is allowed.
+    function choiceControl(form, setting) {
+        var $select = el('select', 'rc-input');
+        var stored = $.trim(form.values[setting.name] || '');
+        var known = false;
+        $.each(setting.choices || [], function (i, pair) {
+            $select.append(el('option', null, pair[1]).attr('value', pair[0]));
+            if (pair[0] === stored) { known = true; }
+        });
+        if (stored && !known) { $select.append(el('option', null, stored).attr('value', stored)); }
+        $select.val(stored || setting.default || '');
+        $select.on('change input', function () {
+            form.values[setting.name] = $select.val();
+            recheck(form, setting.name);
+        });
+        return $select;
+    }
+
     function settingControl(form, setting) {
         if (setting.kind === 'flag') { return flagControl(form, setting); }
+        if (setting.kind === 'choice') { return choiceControl(form, setting); }
         var $control = setting.kind === 'textarea' || setting.kind === 'pairs'
             ? el('textarea', 'rc-input rc-textarea').attr('rows', setting.kind === 'pairs' ? '4' : '5')
             : el('input', 'rc-input').attr('type', 'text');

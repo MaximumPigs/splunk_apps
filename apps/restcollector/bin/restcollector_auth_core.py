@@ -15,7 +15,7 @@
 # the License.
 
 """Pure logic of authentication for the restcollector input: ``none``,
-``basic``, ``login``, ``oauth`` and ``google_service_account``, as the
+``basic``, ``login``, ``oauth``, ``google_service_account`` and ``hmac``, as the
 settings of an account.
 
 An account is defined once (restcollector_accounts.conf and the secrets in
@@ -43,6 +43,7 @@ Rules that run through the module:
 
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -92,12 +93,14 @@ ACCOUNT_SETTINGS = {
               "refresh_token_field", "rotate_refresh_token", "refresh_url",
               "refresh_grant_params"),
     "google_service_account": ("scopes", "subject"),
+    "hmac": ("hmac_algorithm", "hmac_encoding", "hmac_string_to_sign", "hmac_signature_header",
+             "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header"),
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
 # The secret each type keeps under its own name (reported as ``<name>_set``).
 TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",),
                 "oauth": ("client_secret", "refresh_token"),
-                "google_service_account": ("service_account_key",)}
+                "google_service_account": ("service_account_key",), "hmac": ("hmac_key",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
 
 # How the account form shows each setting (the REST endpoint sends this with the
@@ -124,6 +127,11 @@ AUTH_TYPE_LABELS = {
         "once per run (and again before the token expires), then sends Authorization: Bearer "
         "with each request. ${token} is then also available in a collector's URL, parameters, "
         "headers and body. A 401 answer causes one new token and one retry."),
+    "hmac": ("HMAC signature",
+             "Signs each request with an HMAC of its method, path, query, body and a timestamp, "
+             "keyed with the account's HMAC key, and sends the signature and the timestamp in "
+             "headers. Every page and every retry is signed again. A 401 answer causes the key "
+             "to be read again and one retry."),
 }
 ACCOUNT_FIELDS = {
     "username": {"label": "Username", "kind": "text", "max_length": MAX_USERNAME_LENGTH,
@@ -169,6 +177,23 @@ ACCOUNT_FIELDS = {
                                      '${username}, ${password} and ${secret:<name>} are replaced '
                                      'in values.'},
 }
+# The string to sign of an HMAC account, typed with \n for a line break: the layout the
+# mock API's /auth/hmac route checks and most signed APIs use.
+DEFAULT_STRING_TO_SIGN = "${method}\\n${path}\\n${query}\\n${timestamp}\\n${body_sha256}"
+DEFAULT_SIGNATURE_HEADER = "X-Signature"
+DEFAULT_SIGNATURE_EXPRESSION = "${signature}"
+DEFAULT_TIMESTAMP_HEADER = "X-Timestamp"
+# Algorithm and encoding words, each with the name the form shows.
+HMAC_ALGORITHMS = (("sha256", "SHA-256"), ("sha512", "SHA-512"), ("sha1", "SHA-1"))
+HMAC_ENCODINGS = (("hex", "Hex (lower case)"), ("base64", "Base64"))
+HMAC_DIGESTS = {"sha256": hashlib.sha256, "sha512": hashlib.sha512, "sha1": hashlib.sha1}
+# What a string to sign can read; the signature header's value reads the others.
+HMAC_ROOTS = ("method", "path", "query", "body", "body_sha256", "timestamp", "nonce", "secret")
+HMAC_VALUE_ROOTS = ("signature", "timestamp", "nonce", "secret")
+HMAC_KEY_IN_TEMPLATE = ("the secret hmac_key of an HMAC account signs requests only; it cannot be "
+                        "used in a template")
+HMAC_REASONS = {"token": "uses ${token}, which an HMAC account does not have: nothing is signed "
+                         "in at; the key signs each request"}
 DEFAULT_TOKEN_PARAMS = '[{"name": "grant_type", "value": "client_credentials"}]'
 DEFAULT_REFRESH_PARAMS = '[{"name": "grant_type", "value": "refresh_token"}]'
 DEFAULT_CLIENT_SECRET_PARAM = "client_secret"
@@ -206,6 +231,46 @@ ACCOUNT_FIELDS.update({
                 '"value": "..."} objects, up to 50. The refresh token and the client secret are '
                 'added by the app. Blank sends grant_type=refresh_token.'},
 })
+ACCOUNT_FIELDS.update({
+    "hmac_algorithm": {
+        "label": "Algorithm", "kind": "choice", "max_length": 6, "default": "sha256",
+        "choices": [list(pair) for pair in HMAC_ALGORITHMS],
+        "help": "The hash the signature is made with. Use SHA-256 unless the API says "
+                "otherwise; SHA-1 is only for an API that requires it."},
+    "hmac_encoding": {
+        "label": "Signature encoding", "kind": "choice", "max_length": 6, "default": "hex",
+        "choices": [list(pair) for pair in HMAC_ENCODINGS],
+        "help": "How the signature's bytes are written: lower-case hexadecimal, or standard "
+                "base64 with padding."},
+    "hmac_string_to_sign": {
+        "label": "String to sign", "kind": "text", "max_length": core.MAX_VALUE_LENGTH,
+        "default": DEFAULT_STRING_TO_SIGN,
+        "help": "The text that is signed. ${method}, ${path}, ${query} (parameters sorted by "
+                "name, URL-encoded), ${body}, ${body_sha256} (hex), ${timestamp} (epoch "
+                "seconds), ${nonce} (32 random hex characters, new for each request) and "
+                "${secret:<name>} are replaced. Type \\n for a line break and \\\\ for a "
+                "backslash. Blank uses the default."},
+    "hmac_signature_header": {
+        "label": "Signature header", "kind": "header_name", "max_length": core.MAX_NAME_LENGTH,
+        "default": DEFAULT_SIGNATURE_HEADER,
+        "help": "The request header the signature is sent in. Blank uses X-Signature."},
+    "hmac_signature_expression": {
+        "label": "Signature header value", "kind": "text", "max_length": core.MAX_VALUE_LENGTH,
+        "default": DEFAULT_SIGNATURE_EXPRESSION,
+        "help": "The value of that header. It must contain ${signature}; ${timestamp} and "
+                "${nonce} are also available, for example HMAC ${signature}. Blank uses "
+                "${signature}."},
+    "hmac_timestamp_header": {
+        "label": "Timestamp header", "kind": "header_name", "max_length": core.MAX_NAME_LENGTH,
+        "default": DEFAULT_TIMESTAMP_HEADER,
+        "help": "The request header the timestamp (epoch seconds) is sent in. Blank uses "
+                "X-Timestamp."},
+    "hmac_nonce_header": {
+        "label": "Nonce header", "kind": "header_name", "max_length": core.MAX_NAME_LENGTH,
+        "help": "Optional. The request header the nonce is sent in. Blank: no nonce header. "
+                "Needed when the string to sign uses ${nonce}, unless ${nonce} is in the "
+                "signature header value."},
+})
 # What an OAuth account shows differently from the sign-in type that shares the field.
 TYPE_FIELD_OVERRIDES = {"oauth": {
     "login_url": {"label": "Token URL",
@@ -230,7 +295,8 @@ def field_for(kind, field):
 
 
 REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url"),
-                     "oauth": ("login_url",), "google_service_account": ("scopes",)}
+                     "oauth": ("login_url",), "google_service_account": ("scopes",),
+                     "hmac": ()}
 SECRET_FIELDS = {
     "service_account_key": {
         "label": "Service account key (JSON)", "kind": "json_key",
@@ -244,6 +310,10 @@ SECRET_FIELDS = {
         "label": "Client secret",
         "help": "Stored in Splunk's secret store and never shown again. Leave it blank when "
                 "editing to keep the stored one."},
+    "hmac_key": {
+        "label": "HMAC key",
+        "help": "Stored in Splunk's secret store and never shown again. The key is used as typed "
+                "(its UTF-8 bytes). Leave it blank when editing to keep the stored one."},
     "refresh_token": {
         "label": "Refresh token",
         "help": "Optional. A refresh token to start from. Stored in Splunk's secret store and "
@@ -253,7 +323,7 @@ SECRET_FIELDS = {
 # Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
 # when its body or headers use ${password}, which the default body does.
 SECRET_REQUIRED = {"basic": ("password",), "oauth": ("client_secret",),
-                   "google_service_account": ("service_account_key",)}
+                   "google_service_account": ("service_account_key",), "hmac": ("hmac_key",)}
 
 LOGIN_ROOTS = ("username", "password", "secret")
 AUTHORIZE_ROOTS = ("token", "secret")
@@ -291,9 +361,9 @@ class AuthError(Exception):
 
 
 class AuthRejected(AuthError):
-    def __init__(self):
-        AuthError.__init__(self, "the server answered HTTP 401 again after signing in again; "
-                                 "check the credentials")
+    def __init__(self, text=None):
+        AuthError.__init__(self, text or "the server answered HTTP 401 again after signing in "
+                                         "again; check the credentials")
 
 
 class SecretMissing(AuthError):
@@ -397,7 +467,9 @@ AuthSettings = namedtuple("AuthSettings", [
     "token_from_header", "token_attribute", "auth_header", "authorize_template",
     "uses_password", "scopes", "subject", "client_secret_param", "token_params", "refresh_url",
     "refresh_params", "refresh_token_field", "rotate",
-], defaults=((), "", "", [], "", [], "", False))
+    "hmac_algorithm", "hmac_encoding", "sign_template", "signature_header", "signature_template",
+    "timestamp_header", "nonce_header",
+], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", ""))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -457,6 +529,14 @@ def _refuse_header_clash(settings, auth_header):
                                                    "remove it from the headers" % auth_header)
 
 
+def auth_headers(auth):
+    """Every header an account sets on the collector's requests."""
+    if auth.type == "hmac":
+        return [name for name in (auth.signature_header, auth.timestamp_header, auth.nonce_header)
+                if name]
+    return [auth.auth_header]
+
+
 def account_type(raw):
     """The ``authentication`` type of an account's raw settings."""
     kind = _text(raw, "authentication").lower() or "none"
@@ -472,7 +552,8 @@ def check_against_collector(auth, settings):
 
     ``settings`` is the collector's ``core.parse_settings`` result."""
     if auth.type != "none":
-        _refuse_header_clash(settings, auth.auth_header)
+        for name in auth_headers(auth):
+            _refuse_header_clash(settings, name)
 
 
 def parse_account(raw):
@@ -493,6 +574,8 @@ def parse_account(raw):
                                     roots=AUTHORIZE_ROOTS, no_state=core.SIGN_IN_NO_STATE))
     if kind == "oauth":
         return _parse_oauth(raw)
+    if kind == "hmac":
+        return _parse_hmac(raw)
     username = _text(raw, "username")
     if not username:
         raise core.SettingError("username", "is required when authentication is %s" % kind)
@@ -665,6 +748,101 @@ def _parse_oauth(raw):
     return result
 
 
+def _choice(raw, name, allowed, default):
+    value = _text(raw, name).lower() or default
+    if value not in [word for word, _ in allowed]:
+        raise core.SettingError(name, "must be one of %s" % ", ".join(word for word, _ in allowed))
+    return value
+
+
+def _unescaped(parsed):
+    """The template with ``\\n`` read as a line break and ``\\\\`` as one backslash in its
+    literal text only: a value that holds a backslash and an n is never changed, because
+    only the typed parts of a template are read. Any other backslash stays as typed."""
+    def one(part):
+        out, index = [], 0
+        while index < len(part):
+            char = part[index]
+            pair = part[index:index + 2]
+            if char == "\\" and pair == "\\n":
+                out.append("\n")
+                index += 2
+            elif char == "\\" and pair == "\\\\":
+                out.append("\\")
+                index += 2
+            else:
+                out.append(char)
+                index += 1
+        return "".join(out)
+
+    return template.Template([one(p) if isinstance(p, str) else p for p in parsed.parts],
+                             parsed.root_uses, parsed.field_uses, parsed.deep_uses)
+
+
+def _hmac_text(raw, name, default, roots):
+    """A typed, templated text of an HMAC account, compiled; blank is ``default``."""
+    text = _text(raw, name) or default
+    if len(text) > core.MAX_VALUE_LENGTH:
+        raise core.SettingError(name, "must be at most %d characters" % core.MAX_VALUE_LENGTH)
+    parsed = core.compile_template(text, name, roots=roots, no_state=core.SIGN_IN_NO_STATE,
+                                   reasons=HMAC_REASONS)
+    for root, position in parsed.field_uses:
+        # Every value here is one piece of text: a field after it would come out empty and
+        # the signature would silently cover less than the server's does.
+        raise core.SettingError(name, "position %d: ${%s} is a single value and has no fields; "
+                                      "remove the part after the dot" % (position, root))
+    return parsed
+
+
+def _hmac_header(raw, name, default, what):
+    value = _header_name(raw, name, default)
+    if value.lower() in HOP_BY_HOP:
+        raise core.SettingError(name, "is set by the request itself and cannot carry the %s"
+                                % what)
+    return value
+
+
+def _parse_hmac(raw):
+    algorithm = _choice(raw, "hmac_algorithm", HMAC_ALGORITHMS, "sha256")
+    encoding = _choice(raw, "hmac_encoding", HMAC_ENCODINGS, "hex")
+    typed = raw.get("hmac_string_to_sign")
+    if isinstance(typed, str) and len(typed.strip().splitlines()) > 1:
+        # Stored one line each: how a conf file round-trips a line break was never observed.
+        raise core.SettingError("hmac_string_to_sign", "must be one line; write \\n where the "
+                                                       "string to sign has a line break")
+    sign_template = _unescaped(_hmac_text(raw, "hmac_string_to_sign", DEFAULT_STRING_TO_SIGN,
+                                          HMAC_ROOTS))
+    signature_template = _hmac_text(raw, "hmac_signature_expression", DEFAULT_SIGNATURE_EXPRESSION,
+                                    HMAC_VALUE_ROOTS)
+    if "signature" not in signature_template.roots:
+        raise core.SettingError("hmac_signature_expression", "must contain ${signature}, where "
+                                                             "the signature goes")
+    signature_header = _hmac_header(raw, "hmac_signature_header", DEFAULT_SIGNATURE_HEADER,
+                                    "signature")
+    timestamp_header = _hmac_header(raw, "hmac_timestamp_header", DEFAULT_TIMESTAMP_HEADER,
+                                    "timestamp")
+    nonce_header = _hmac_header(raw, "hmac_nonce_header", "", "nonce")
+    if timestamp_header.lower() == signature_header.lower():
+        raise core.SettingError("hmac_timestamp_header", "must differ from hmac_signature_header")
+    if nonce_header and nonce_header.lower() in (signature_header.lower(),
+                                                 timestamp_header.lower()):
+        raise core.SettingError("hmac_nonce_header",
+                                "must differ from hmac_signature_header and hmac_timestamp_header")
+    if "nonce" in sign_template.roots and not nonce_header \
+            and "nonce" not in signature_template.roots:
+        raise core.SettingError("hmac_nonce_header", "is blank, and hmac_string_to_sign uses "
+                                                     "${nonce}: set a nonce header, or put ${nonce} "
+                                                     "in hmac_signature_expression, so the server "
+                                                     "can check the signature")
+    result = NO_AUTH._replace(
+        type="hmac", auth_header=signature_header, hmac_algorithm=algorithm,
+        hmac_encoding=encoding, sign_template=sign_template, signature_header=signature_header,
+        signature_template=signature_template, timestamp_header=timestamp_header,
+        nonce_header=nonce_header)
+    check_with_samples(result)
+    return result
+
+
 def required_secrets(auth):
     """The type secrets an account must hold for its settings to work: the
     password of a basic account, and of a login one that uses ``${password}``."""
@@ -674,6 +852,8 @@ def required_secrets(auth):
         return ("service_account_key",)
     if auth.type == "oauth":
         return ("client_secret",)
+    if auth.type == "hmac":
+        return ("hmac_key",)
     return ()
 
 
@@ -693,8 +873,24 @@ def check_with_samples(auth):
     def sample(_name):
         return core.SAMPLE_VALUE
 
+    def hmac_sample(setting):
+        # The run refuses ${secret:hmac_key}, so refuse it here, with the run's own words and
+        # the setting that holds it: the account form marks the field the message names.
+        def resolve(name):
+            if name == "hmac_key":
+                raise core.SettingError(setting, HMAC_KEY_IN_TEMPLATE)
+            return core.SAMPLE_VALUE
+        return resolve
+
     if auth.type == "google_service_account":
         # Nothing here is templated by the admin: the header is Bearer ${token}.
+        return
+    if auth.type == "hmac":
+        # The string to sign first, on its own, so a refusal names it and not the header value.
+        string_to_sign(auth, sign_context(SAMPLE_REQUEST, 1700000000, "0" * 32,
+                                          hmac_sample("hmac_string_to_sign")))
+        sign_request(auth, SAMPLE_REQUEST, core.SAMPLE_VALUE, 1700000000, "0" * 32,
+                     hmac_sample("hmac_signature_expression"))
         return
     if auth.type == "oauth":
         build_token_request(auth, core.SAMPLE_VALUE, sample)
@@ -703,6 +899,75 @@ def check_with_samples(auth):
         return
     build_login_request(auth, core.SAMPLE_VALUE, sample)
     authorization_value(auth, core.SAMPLE_VALUE, sample)
+
+
+# ------------------------------------------------------------------- hmac
+
+SAMPLE_REQUEST = core.PreparedRequest("GET", "https://example.test/path?a=1", [], None)
+
+
+def canonical_query(url):
+    """The query of ``url`` with its parameters sorted by name (then value) and URL-encoded,
+    a space as ``+``: the same form whatever order or escapes the URL was written with."""
+    pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+    return urllib.parse.urlencode(sorted(pairs))
+
+
+def sign_context(prepared, timestamp, nonce, resolver):
+    """The values a string to sign is rendered from, for one request."""
+    body = prepared.body or b""
+    return {
+        "method": prepared.method.upper(),
+        "path": urllib.parse.urlsplit(prepared.url).path or "/",
+        "query": canonical_query(prepared.url),
+        # The body was encoded from text, so this cannot lose anything; ``replace`` only
+        # makes sure a signature never fails on a body.
+        "body": body.decode("utf-8", "replace"),
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+        "timestamp": str(int(timestamp)),
+        "nonce": nonce,
+        "secret": resolver,
+    }
+
+
+def string_to_sign(auth, context):
+    return core.render_template(auth.sign_template, context, "hmac_string_to_sign")
+
+
+def hmac_signature(algorithm, encoding, key, text):
+    """The signature of ``text`` under ``key`` (both used as UTF-8), as hex (lower case) or
+    standard base64."""
+    try:
+        digest = hmac.new(key.encode("utf-8"), text.encode("utf-8"),
+                          HMAC_DIGESTS[algorithm]).digest()
+    except UnicodeEncodeError:
+        raise AuthError("the string to sign or the HMAC key holds a character that cannot be "
+                        "used as text") from None
+    if encoding == "base64":
+        return base64.b64encode(digest).decode("ascii")
+    return digest.hex()
+
+
+def sign_request(auth, prepared, key, timestamp, nonce, resolver):
+    """``prepared`` with the signature, timestamp and (when set) nonce headers added."""
+    context = sign_context(prepared, timestamp, nonce, resolver)
+    signature = hmac_signature(auth.hmac_algorithm, auth.hmac_encoding, key,
+                               string_to_sign(auth, context))
+    value = core.render_template(auth.signature_template, {
+        "signature": signature, "timestamp": context["timestamp"], "nonce": nonce,
+        "secret": resolver}, "hmac_signature_expression").strip()
+    if len(value) > core.MAX_VALUE_LENGTH:
+        raise core.SettingError("hmac_signature_expression",
+                                "the value after replacement is longer than %d characters; "
+                                "shorten it" % core.MAX_VALUE_LENGTH)
+    if any(ord(c) > 126 or (ord(c) < 32 and c != "\t") for c in value):
+        raise core.SettingError("hmac_signature_expression",
+                                "the value after replacement holds a line break, a control "
+                                "character or a non-ASCII character, which a header cannot carry")
+    headers = [(auth.signature_header, value), (auth.timestamp_header, context["timestamp"])]
+    if auth.nonce_header:
+        headers.append((auth.nonce_header, nonce))
+    return prepared._replace(headers=list(prepared.headers) + headers)
 
 
 # ------------------------------------------------------------------ login
@@ -1339,6 +1604,9 @@ class AuthSession(object):
             # could read one would send it to the API being collected.
             raise AuthError("the secret %s of an OAuth account is sent with the token request "
                             "only; it cannot be used in a template" % name)
+        if self.type == "hmac" and name == "hmac_key":
+            # The key only signs: a template that could read it would send it to the API.
+            raise AuthError(HMAC_KEY_IN_TEMPLATE)
         return self._named(name)
 
     def _named(self, name):
@@ -1524,6 +1792,11 @@ class AuthSession(object):
             # The bare base64 credential too: an API may echo it without "Basic ".
             self._redactor.add(header[len("Basic "):])
             self._set_header(header)
+        elif self.type == "hmac":
+            # Read at the start of a run and again after a 401, so a rotated key is picked
+            # up; nothing is sent.
+            self._secrets.pop("hmac_key", None)
+            self._named("hmac_key")
         elif self.type == "oauth":
             self._refresh_token = self._stored_refresh_token()
             self._oauth_obtain(self._refresh_token, True)
@@ -1583,6 +1856,24 @@ class AuthSession(object):
         """The values ``${token}`` and ``${secret:...}`` render from."""
         return {"token": self._token, "secret": self.resolver}
 
+    def sign(self, prepared):
+        """``prepared`` signed for this attempt: a new timestamp and nonce each time it is
+        called, so every page and every retry carries a signature of its own. Other account
+        types return it as it is."""
+        if self.type != "hmac":
+            return prepared
+        return sign_request(self.auth, prepared, self._named("hmac_key"), int(self._wall()),
+                            secrets.token_hex(16), self.resolver)
+
+    def rejection(self):
+        """What a second 401 is reported as."""
+        if self.type == "hmac":
+            return AuthRejected(
+                "the server answered HTTP 401 again after signing the request again; check the "
+                "HMAC key of the account %s, its hmac_string_to_sign and this host's clock"
+                % self.account)
+        return AuthRejected()
+
     def apply(self, prepared):
         if self.type == "none" or not self._header_value:
             return prepared
@@ -1607,5 +1898,5 @@ def send_with_auth(session, build, send):
             if exc.status != 401 or session.type == "none":
                 raise
             if attempt:
-                raise AuthRejected()
+                raise session.rejection()
             session.reauthenticate()

@@ -13,7 +13,7 @@ stanza and nothing runs until you create one.
 This release has accounts (see "Accounts": credentials defined once and chosen by name in
 each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
-state"), Google service account authentication (see "Authentication"), and no other OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
+state"), Google service account authentication and HMAC request signing (see "Authentication"). See "Out of scope" for what the app will not do at all.
 
 ## Pages
 
@@ -623,8 +623,8 @@ collect_url = https://api.example.com/v1/${region}/orders
 
 ## Accounts
 
-An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth` or
-`google_service_account`), that type's settings, and its secrets. It is defined once, and each collector names
+An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth`,
+`google_service_account` or `hmac`), that type's settings, and its secrets. It is defined once, and each collector names
 it with `account = <name>`, so the same credentials are not typed again for every collector
 that calls the API, and rotating a password is done in one place. A collector with no
 `account` is not authenticated.
@@ -633,7 +633,7 @@ that calls the API, and rotating a password is done in one place. A collector wi
 `README/restcollector_accounts.conf.spec`); the secrets are in `storage/passwords` under this
 app, with the realm `restcollector_account_<name>` and the secret's name as the user name:
 `password` for the password of `basic` and `login`, `client_secret` and `refresh_token` for `oauth`,
-`service_account_key` for the key of `google_service_account`, and any other name for a secret you use
+`service_account_key` for the key of `google_service_account`, `hmac_key` for the key of `hmac`, and any other name for a secret you use
 through `${secret:<name>}` (an API key, for example). A secret is never in a conf file. The
 conf and the secrets can be read and changed only by `admin` and `sc_admin`
 (`metadata/default.meta`). A collector reads only its own account's realm, so `${secret:<name>}`
@@ -659,7 +659,7 @@ JSON, and a call is made with the signed-in user's own permissions:
 | `POST /services/restcollector/accounts/<name>` with `{"action": "delete"}` | 200 `{"deleted": "<name>"}`, or 409 when a collector uses it. |
 
 An account in an answer is its name, its `authentication`, the settings of that type, `password_set`,
-`client_secret_set` and `refresh_token_set`, or `service_account_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
+`client_secret_set` and `refresh_token_set`, `service_account_key_set` or `hmac_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
 holds:
 
 ```
@@ -684,11 +684,11 @@ one. Other secrets go in `secrets`, an object of names and values, where a value
 
 A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
 most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password`, `client_secret`,
-`refresh_token` and `service_account_key` are set with their own fields, not in `secrets`.
+`refresh_token`, `service_account_key` and `hmac_key` are set with their own fields, not in `secrets`.
 
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
-password (or the client secret and refresh token, or the service account key) when the new type does not use it (`none`, or a `login`
+password (or the client secret and refresh token, or the service account key, or the HMAC key) when the new type does not use it (`none`, or a `login`
 whose sign-in never uses `${password}`); named secrets are kept, including one that is called
 `password` or `service_account_key` on an account of another type. `basic`, and `login` when its sign-in uses `${password}`,
 cannot be created, or updated, with no password given or stored (`password is required for basic`).
@@ -710,8 +710,8 @@ never a value (`accounts endpoint: alice created account orders_api (basic; secr
 
 **In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
 account does not exist is refused (`account: no account named orders_api exists; create it first`),
-and so is using `${token}` with an account that does not sign in (`login` or `google_service_account`), `${secret:<name>}` with no
-account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account. If the session that saves
+and so is using `${token}` with an account that does not sign in (`login`, `oauth` or `google_service_account`; not `hmac`), `${secret:<name>}` with no
+account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `hmac` account refuses a header named like its signature, timestamp or nonce header). If the session that saves
 the collector cannot read the accounts, those checks that need the account are left to the run. The
 account is read at the start of every run, before any request, so a change to it, a replaced
 password included, reaches every collector that uses it on its next run, with no restart.
@@ -891,13 +891,76 @@ live Splunk (the live and UI tests). The exchange with Google (the token request
 Google: no real service account was available. Treat the first run against Google as the real test
 and read `restcollector.log` for the line that names the code.
 
+**`hmac`.** For an API that wants each request signed with a shared key. The account holds the
+secret `hmac_key` (required; its text is used as typed, as UTF-8 bytes) and these settings, each with
+a default, so an account needs nothing else:
+
+| Setting | Does | Default |
+| --- | --- | --- |
+| `hmac_algorithm` | `sha256`, `sha512` or `sha1` (SHA-1 is for an API that requires it). | `sha256` |
+| `hmac_encoding` | `hex` (lower case) or `base64` (standard alphabet, with padding). | `hex` |
+| `hmac_string_to_sign` | The text that is signed, on one line. | `${method}\n${path}\n${query}\n${timestamp}\n${body_sha256}` |
+| `hmac_signature_header` | The header the signature is sent in. | `X-Signature` |
+| `hmac_signature_expression` | The header's value; it must contain `${signature}`. | `${signature}` |
+| `hmac_timestamp_header` | The header the timestamp is sent in. | `X-Timestamp` |
+| `hmac_nonce_header` | The header the nonce is sent in; blank sends none. | blank |
+
+The string to sign can use `${method}` (upper case), `${path}` (the URL's path as sent, `/` when
+empty), `${query}` (the query with its parameters sorted by name, then value, and URL-encoded with `+`
+for a space, so `b=2&a=1&s=a%20b` becomes `a=1&b=2&s=a+b`), `${body}` (the body as sent, empty
+for none), `${body_sha256}` (the hex SHA-256 of the body's bytes, of nothing when there is none),
+`${timestamp}` (epoch seconds, from the host's clock), `${nonce}` (32 random hex characters) and
+`${secret:<name>}`, with the filters of the template language (`${timestamp|iso8601}`). The signature
+header's value can use `${signature}`, `${timestamp}` and `${nonce}`, for an API that wants
+`HMAC ${signature}` or a key id beside it. A line break in the string to sign is typed as `\n` and a
+backslash as `\\`; this applies to the typed text only, so a body that holds a backslash and an `n` is
+signed as it is. A real line break in the setting is refused (`must be one line; write \n where the
+string to sign has a line break`), because how a conf file round-trips one was not observed. The
+default is the layout of the mock API's `/auth/hmac` route (a unit test compares the default with a copy of that route's layout, and a live test shows the mock accepting it).
+
+```
+[signed_api]
+authentication = hmac
+hmac_algorithm = sha256
+hmac_encoding = hex
+hmac_signature_header = X-Signature
+hmac_timestamp_header = X-Timestamp
+```
+
+Every request of the collector, each page and each retry included, is signed again with its own
+timestamp and nonce, so a long paged run stays inside a server's time window and a retry never repeats
+a nonce. Nothing is signed in at. The account is refused when the string to sign uses `${nonce}` and the
+server is not sent it (neither `hmac_nonce_header` nor `${nonce}` in `hmac_signature_expression`),
+because the server could never check the signature; the same goes for a `${...}` that does not exist or
+a template that cannot render. A collector header named like the signature, timestamp or nonce header is
+refused when the collector is saved and when it runs. `${token}` is not available, and
+`${secret:hmac_key}` is refused (the run ends with `the secret hmac_key of an HMAC account signs
+requests only; it cannot be used in a template`, before any request), because the key signs and is never
+sent. A redirect is not signed again: the first request's headers go to the same host and port, as
+every configured header does, and are dropped when the redirect leaves them, so a redirected request
+carries a signature made for the original URL. The signature header is a credential for one request:
+the app never logs the key or a header, and masks the key in every log line and event (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
+
+The account's clock matters: the timestamp is this host's, and an API with a time window refuses a
+request when the clocks differ by more than the window.
+
+**What was observed for `hmac`.** The signature, the canonical query, the escapes, the refusals, the
+re-signing of every retry and every page, the 401 path and that the key is in no log line or event were
+checked by unit tests against known vectors (RFC 4231 and RFC 2202 test case 2) and a scripted transport.
+On a live Splunk, against the owner's mock API's `/auth/hmac` route (which checks a 300-second window), the
+live tests indexed the records of a signed request in hex and in base64, over three pages each signed for
+its own query, with a query written out of order and escaped, and saw a wrong key give the one ERROR line
+above and a deleted key give the missing-key line, with the key in no `_internal` line, event or conf
+stanza. The mock is the only signed API observed: a real API's string to sign, header names and clock
+tolerance may differ, and the settings above are how to match them.
+
 **API keys.** An account of type `none` that holds the key as a named secret, say `apikey`, and a
 collector that uses it with `account = <name>` and
 `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:apikey}"}]` (any header name
 works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
 collector with no account cannot use it. A secret is read once per run.
 
-**When a request is answered 401.** The input signs in again (`login`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
+**When a request is answered 401.** The input signs in again (`login`), signs the request again with the key read again (`hmac`; a second 401 ends the run with `the server answered HTTP 401 again after signing the request again; check the HMAC key of the account <name>, its hmac_string_to_sign and this host's clock`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
 again (`google_service_account`) or reads the password again (`basic`, so a changed password is
 picked up) and retries that one
 request once. A second 401 ends the run with `the server answered HTTP 401 again
@@ -913,7 +976,7 @@ has no password or no secret that the run uses (`the account orders_api has no p
 it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
 refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
-or the sign-in response is over 1 MiB. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
+or the sign-in response is over 1 MiB. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
 **What a role needs.** Accounts and their secrets are limited to `admin` and `sc_admin` by this
 app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop other roles from
@@ -925,7 +988,7 @@ the save worked with the input's session, a role holding only `edit_storage_pass
 `admin_all_objects`, was refused, and a role holding both (with `list_storage_passwords`) was allowed. When the save is refused the
 run says so in one ERROR line and carries on with the new token.
 
-Out of scope for now: request signing (HMAC) is not built yet. For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
+Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
 
 ## Logging
 
