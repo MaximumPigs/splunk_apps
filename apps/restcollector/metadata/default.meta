@@ -32,3 +32,9 @@ access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
 # own session, so this is what decides who may use it.
 [restcollector_accounts]
 access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+# The log level (Configuration > Logging) is readable by every role, so the page can
+# show it, and writable by the roles that edit collectors. Stated explicitly so a
+# change to [] above cannot open it.
+[restcollector_settings]
+access = read : [ * ], write : [ admin, sc_admin ]

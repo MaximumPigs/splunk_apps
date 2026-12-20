@@ -186,3 +186,53 @@ def test_each_account_reads_only_its_own_realm():
     secrets.make_reader("https://127.0.0.1:8089", "k", "ab", second)("password")
     assert first.requests[0][0].endswith("/restcollector_account_a%3Apassword%3A")
     assert second.requests[0][0].endswith("/restcollector_account_ab%3Apassword%3A")
+
+
+# ------------------------------------------------------------------ write
+
+def writer(transport, uri="https://127.0.0.1:8089"):
+    return secrets.make_writer(uri, "sess-key-123", "orders", transport)
+
+
+def test_the_writer_creates_the_entry_in_the_accounts_realm_with_the_session_key():
+    transport = Transport(201, ENTRY % b"")
+    writer(transport)("refresh_token", "rotated-value-1")
+    (url, message), = transport.requests
+    assert url == "https://127.0.0.1:8089/servicesNS/nobody/restcollector/storage/passwords"
+    assert message["method"] == "POST"
+    assert headers(message)["authorization"] == "Splunk sess-key-123"
+    body = message["body"].decode() if isinstance(message["body"], bytes) else message["body"]
+    assert "name=refresh_token" in body and "realm=restcollector_account_orders" in body
+    assert "password=rotated-value-1" in body
+
+
+def test_the_writer_replaces_an_entry_that_exists():
+    class Two(Transport):
+        def __call__(self, url, message, **kwargs):
+            self.status = 409 if len(self.requests) == 0 else 200
+            return Transport.__call__(self, url, message, **kwargs)
+
+    transport = Two(200, ENTRY % b"")
+    writer(transport)("refresh_token", "rotated-value-2")
+    assert [m["method"] for _, m in transport.requests] == ["POST", "POST"]
+    assert transport.requests[1][0].endswith("storage/passwords/restcollector_account_orders%3Arefresh_token%3A")
+
+
+@pytest.mark.parametrize("status", [403, 500, 401])
+def test_a_write_that_fails_carries_the_status_and_never_the_value_or_the_path(status):
+    transport = Transport(status, b"<response><msg>rotated-value-3 /storage/passwords</msg></response>")
+    with pytest.raises(auth.SecretStoreError) as info:
+        writer(transport)("refresh_token", "rotated-value-3")
+    assert info.value.status == status
+    assert "rotated-value-3" not in info.value.safe_text and "storage/passwords/" not in info.value.safe_text
+
+
+def test_a_dropped_connection_is_status_zero():
+    with pytest.raises(auth.SecretStoreError) as info:
+        writer(Transport(error=OSError("rotated-value-4 reset")))("refresh_token", "rotated-value-4")
+    assert info.value.status == 0 and "rotated-value-4" not in info.value.safe_text
+
+
+def test_the_writer_refuses_an_http_management_url():
+    with pytest.raises(auth.SecretStoreError):
+        secrets.make_writer("http://127.0.0.1:8089", "k", "orders", Transport())

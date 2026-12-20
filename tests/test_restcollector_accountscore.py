@@ -125,9 +125,15 @@ def test_create_none_with_named_secrets_is_an_api_key_account():
     assert g.secrets == {("keys", "apikey"): APIKEY}
 
 
+def _without_schema(answer):
+    """The list answer also carries the form's schema (tested on its own below)."""
+    status, payload = answer
+    return status, {k: v for k, v in payload.items() if k != "schema"}
+
+
 def test_get_one_and_the_list_are_sorted_and_empty_is_an_empty_list():
     g = Gateway()
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
     create(g, **BASIC)
     create(g, **LOGIN)
     status, payload = call(g, "GET")
@@ -315,6 +321,24 @@ def test_twenty_named_secrets_are_accepted_and_a_twenty_first_added_later_is_not
     assert ("many", "extra") not in g.secrets
 
 
+
+@pytest.mark.parametrize("to", [{"authentication": "none"},
+                                {"authentication": "google_service_account",
+                                 "scopes": "https://www.googleapis.com/auth/drive.readonly"}])
+def test_a_type_secret_the_save_deletes_is_not_counted_as_a_named_secret(to):
+    # 20 named secrets and the basic password: changing the type deletes the password, so the
+    # account still holds 20 named secrets after the save and it must not be refused.
+    g = Gateway()
+    status, _ = create(g, **dict(BASIC, secrets={"n%d" % n: "value-%d" % n for n in range(20)}))
+    assert status == 201 and ("orders_api", "password") in g.secrets
+    g.secrets[("orders_api", "service_account_key")] = "placeholder-held-key"
+    if to["authentication"] == "none":
+        del g.secrets[("orders_api", "service_account_key")]
+    status, payload = call(g, "POST", "orders_api", dict({"action": "update"}, **to))
+    assert status == 200, message(payload)
+    assert ("orders_api", "password") not in g.secrets
+    assert sum(1 for a, n in g.secrets if a == "orders_api" and n.startswith("n")) == 20
+
 def test_a_secret_of_8192_characters_is_accepted():
     g = Gateway()
     status, _ = create(g, name="big", secrets={"k": "x" * 8192})
@@ -450,19 +474,258 @@ def test_a_user_without_admin_or_sc_admin_is_told_so_on_every_call(method, name,
     g.fail_on["update"] = 403
     g.fail_on["delete"] = 403
     status, payload = call(g, method, name, body)
-    assert status == 403 and message(payload) == "Only admin and sc_admin can see and change accounts."
+    assert status == 403 and message(payload) == "Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts."
 
 
 def test_sc_admin_and_admin_all_objects_may_use_it():
     g = Gateway(admin=False)
     g.caller = lambda: {"roles": ["sc_admin"], "capabilities": []}
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
     g.caller = lambda: {"roles": ["custom"], "capabilities": ["admin_all_objects"]}
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
 
 
 def test_a_caller_that_cannot_be_looked_up_gets_the_plain_answer():
     g = Gateway()
     g.fail_on["caller"] = 500
     assert call(g, "GET", "ghost")[0] == 404
-    assert call(g, "GET") == (200, {"accounts": []})
+    assert _without_schema(call(g, "GET")) == (200, {"accounts": []})
+
+
+# ------------------------------------------------------------------ schema
+
+def test_the_schema_covers_exactly_the_settings_and_secrets_the_types_use():
+    schema = ac.account_schema()
+    assert [t["id"] for t in schema["types"]] == ["none", "basic", "login", "oauth", "google_service_account", "hmac"]
+    for kind in schema["types"]:
+        assert tuple(s["name"] for s in kind["settings"]) == auth.ACCOUNT_SETTINGS[kind["id"]]
+        assert tuple(s["name"] for s in kind["secrets"]) == auth.TYPE_SECRETS[kind["id"]]
+        assert kind["label"] and kind["help"]
+    used = {s["name"] for kind in schema["types"] for s in kind["settings"]}
+    assert used == set(auth.ACCOUNT_SETTING_NAMES)
+    assert {s["name"] for kind in schema["types"] for s in kind["secrets"]} == set(auth.TYPE_SECRET_NAMES)
+
+
+def test_every_entry_has_a_label_help_kind_and_limit_the_page_can_draw():
+    for kind in ac.account_schema()["types"]:
+        for setting in kind["settings"]:
+            assert setting["label"] and len(setting["help"]) > 20
+            assert setting["kind"] in ("text", "url", "header_name", "textarea", "pairs", "flag", "choice")
+            assert isinstance(setting["max_length"], int) and 0 < setting["max_length"]
+            assert isinstance(setting["required"], bool)
+            if setting["kind"] == "choice":
+                # What the select draws: [value, label] pairs, one of them the default.
+                assert all(len(pair) == 2 and all(isinstance(t, str) and t for t in pair)
+                           for pair in setting["choices"])
+                assert setting["default"] in [pair[0] for pair in setting["choices"]]
+        for secret in kind["secrets"]:
+            assert secret["label"] and secret["help"] and isinstance(secret["required"], bool)
+            assert secret["kind"] in ("password", "json_key") and secret["max_chars"] == ac.MAX_SECRET_CHARS
+
+
+def test_the_rules_come_from_the_definitions_the_endpoint_checks_with():
+    schema = ac.account_schema()
+    assert schema["name_rule"] == ac.core.ACCOUNT_NAME_RULE and schema["name_max"] == 64
+    import re
+    assert re.fullmatch(schema["name_pattern"], "a" * 64) and not re.fullmatch(schema["name_pattern"], "a" * 65)
+    assert not re.fullmatch(schema["name_pattern"], "_a") and schema["reserved_names"] == ["default"]
+    assert re.fullmatch(schema["secret_name_pattern"], "api.key-1") and not re.fullmatch(schema["secret_name_pattern"], "a b")
+    assert schema["max_named_secrets"] == ac.MAX_NAMED_SECRETS and schema["max_secret_chars"] == ac.MAX_SECRET_CHARS
+    assert re.compile(schema["header_name_pattern"]).pattern == ac.core.HEADER_NAME.pattern
+    by_name = {s["name"]: s for kind in schema["types"] for s in kind["settings"]}
+    assert by_name["login_url"]["max_length"] == ac.core.MAX_URL_LENGTH
+    assert by_name["login_body"]["max_length"] == ac.core.MAX_BODY_LENGTH
+    assert by_name["username"]["max_length"] == auth.MAX_USERNAME_LENGTH
+    assert by_name["auth_header"]["default"] == auth.DEFAULT_AUTH_HEADER
+    assert by_name["authorize_expression"]["default"] == auth.DEFAULT_AUTHORIZE
+
+
+VALID_RAW = {"username": "alice", "login_url": "https://auth.example.test/login",
+             "login_body": "u=${username}&p=${password}", "authorize_expression": "Bearer ${token}",
+             "auth_header": "Authorization",
+             "scopes": "https://www.googleapis.com/auth/admin.directory.user.readonly"}
+
+
+def test_each_required_flag_agrees_with_parse_account():
+    for kind in ac.account_schema()["types"]:
+        for setting in kind["settings"]:
+            raw = dict(VALID_RAW, authentication=kind["id"])
+            auth.parse_account(raw)  # the baseline is valid
+            raw[setting["name"]] = ""
+            try:
+                auth.parse_account(raw)
+                refused = False
+            except ac.core.SettingError as exc:
+                refused = setting["name"] in str(exc)
+            assert refused == setting["required"], (kind["id"], setting["name"])
+
+
+def test_the_password_is_required_where_the_endpoint_demands_it():
+    types = {t["id"]: t for t in ac.account_schema()["types"]}
+    assert types["basic"]["secrets"][0]["required"] is True
+    assert types["login"]["secrets"][0]["required"] is False  # only when the body uses ${password}
+    gateway = Gateway()
+    status, payload = ac.handle_request("POST", None, json.dumps(
+        {"action": "create", "name": "b", "authentication": "basic", "username": "u"}), gateway)
+    assert status == 400 and "password is required" in payload["messages"][0]["text"]
+
+
+def test_the_list_answer_carries_the_schema_empty_or_not_and_no_secret_value():
+    gateway = Gateway()
+    status, payload = ac.handle_request("GET", None, None, gateway)
+    assert status == 200 and payload["accounts"] == [] and payload["schema"] == ac.account_schema()
+    gateway.accounts["a"] = {"authentication": "basic", "username": "u"}
+    gateway.secrets[("a", "password")] = PASSWORD
+    status, payload = ac.handle_request("GET", None, None, gateway)
+    assert payload["schema"] == ac.account_schema() and payload["accounts"][0]["password_set"] is True
+    assert PASSWORD not in json.dumps(payload)
+    status, payload = ac.handle_request("GET", "a", None, gateway)
+    assert "schema" not in payload  # one account: the list answer carries it
+
+
+# ------------------------------------------------- Google service account
+
+import base64 as _base64  # noqa: E402
+
+import restcollector_sa_testkeys as sa_keys  # noqa: E402
+
+SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
+KEY_TEXT = sa_keys.key_file_json(2048)
+GOOGLE = {"name": "g", "authentication": "google_service_account", "scopes": SCOPE,
+          "service_account_key": KEY_TEXT}
+
+
+def key_runs(text):
+    """Every 16-character run of the key's private part (base64 body, JSON-escaped PEM)."""
+    pem = sa_keys.pem(2048)
+    body = "".join(pem.splitlines()[1:-1])
+    return {text[i:i + 16] for text in (body, json.dumps(pem)) for i in range(0, len(text) - 16, 5)}
+
+
+def test_create_google_stores_the_settings_and_the_key_whole_as_compact_json():
+    g = Gateway()
+    status, payload = create(g, **dict(GOOGLE, scopes=" a, b ", subject="boss@example.com"))
+    assert status == 201
+    assert payload == {"account": {
+        "name": "g", "authentication": "google_service_account", "scopes": "a b",
+        "subject": "boss@example.com", "service_account_key_set": True,
+        "secret_names": ["service_account_key"]}}
+    assert set(g.accounts["g"]) == {"authentication", "scopes", "subject"}
+    stored = g.secrets[("g", "service_account_key")]
+    assert "\n" not in stored and stored.isascii() and json.loads(stored) == sa_keys.key_file(2048)
+    for run in key_runs(KEY_TEXT):
+        assert run not in json.dumps(g.accounts) and run not in json.dumps(payload)
+
+
+def test_google_scopes_are_stored_with_single_spaces():
+    g = Gateway()
+    create(g, **dict(GOOGLE, scopes="a,\n  b   c"))
+    # the conf value never holds a newline; the page and the run read the same normalised text
+    assert "\n" not in g.accounts["g"]["scopes"]
+
+
+BAD_KEY_REQUESTS = [
+    ("not json", dict(service_account_key="{nope"), "service_account_key: is not valid JSON"),
+    ("wrong type", dict(service_account_key=sa_keys.key_file_json(2048, type="authorized_user")),
+     "service_account_key: is not a service account key file"),
+    ("missing", dict(service_account_key=sa_keys.key_file_json(2048, client_email=None, token_uri=None)),
+     "service_account_key: the key file has no client_email, token_uri"),
+    ("http uri", dict(service_account_key=sa_keys.key_file_json(2048, token_uri="http://oauth2.googleapis.com/t")),
+     "service_account_key: token_uri must be https://oauth2.googleapis.com/"),
+    ("other host", dict(service_account_key=sa_keys.key_file_json(2048, token_uri="https://evil.example/t")),
+     "other hosts are refused"),
+    ("bad pem", dict(service_account_key=sa_keys.key_file_json(2048, private_key="x")),
+     "service_account_key: private_key is not a usable RSA private key (2048 to 4096 bits, PEM)"),
+    ("no scopes", dict(scopes="  "), "scopes: is required when authentication is google_service_account"),
+    ("bad scope", dict(scopes='a"b'), "scopes:"),
+    ("bad subject", dict(subject="not an email"), "subject: must be one email address"),
+    ("no key", dict(service_account_key=None),
+     "service_account_key is required for google_service_account: set it with the service_account_key field."),
+    ("key in secrets", dict(secrets={"service_account_key": "x"}),
+     "secrets.service_account_key is set with the service_account_key field, not in secrets."),
+]
+
+
+@pytest.mark.parametrize("label,more,words", BAD_KEY_REQUESTS, ids=[r[0] for r in BAD_KEY_REQUESTS])
+def test_each_google_refusal_is_a_400_naming_the_field_and_stores_nothing(label, more, words):
+    g = Gateway()
+    body = dict(GOOGLE, **more)
+    body = {k: v for k, v in body.items() if v is not None}
+    status, payload = create(g, **body)
+    assert status == 400 and words in message(payload)
+    assert g.accounts == {} and g.secrets == {}
+    for run in key_runs(KEY_TEXT):
+        assert run not in json.dumps(payload)
+
+
+def test_a_key_sent_to_another_type_is_refused():
+    g = Gateway()
+    status, payload = create(g, **dict(BASIC, service_account_key=KEY_TEXT))
+    assert status == 400 and message(payload) == "service_account_key: a basic account does not use a service account key."
+    assert g.accounts == {}
+
+
+def test_a_password_sent_to_a_google_account_is_refused():
+    status, payload = create(Gateway(), **dict(GOOGLE, password="a-password-1"))
+    assert status == 400 and message(payload).startswith("password: a google_service_account account does not use a password")
+
+
+def test_the_update_keeps_the_key_when_blank_and_replaces_it_when_given():
+    g = Gateway()
+    create(g, **GOOGLE)
+    before = g.secrets[("g", "service_account_key")]
+    status, payload = call(g, "POST", "g", {"action": "update", "authentication": "google_service_account",
+                                            "scopes": "a b", "service_account_key": ""})
+    assert status == 200 and g.secrets[("g", "service_account_key")] == before
+    assert payload["account"]["service_account_key_set"] is True and payload["account"]["scopes"] == "a b"
+    other = sa_keys.key_file_json(4096)
+    status, _ = call(g, "POST", "g", {"action": "update", "authentication": "google_service_account",
+                                      "scopes": "a", "service_account_key": other})
+    assert status == 200 and json.loads(g.secrets[("g", "service_account_key")]) == sa_keys.key_file(4096)
+
+
+def test_changing_the_type_away_deletes_the_key_and_a_new_type_needs_its_own_secret():
+    g = Gateway()
+    create(g, **GOOGLE)
+    status, payload = call(g, "POST", "g", {"action": "update", "authentication": "basic", "username": "u",
+                                            "password": PASSWORD})
+    assert status == 200 and g.secrets == {("g", "password"): PASSWORD}
+    assert payload["account"]["secret_names"] == ["password"]
+    status, _ = call(g, "POST", "g", {"action": "update", "authentication": "google_service_account",
+                                      "scopes": "a"})
+    assert status == 400 and g.secrets == {("g", "password"): PASSWORD}
+
+
+def test_a_named_secret_called_service_account_key_on_another_type_survives_a_save():
+    g = Gateway()
+    create(g, name="n", authentication="none")
+    g.secrets[("n", "service_account_key")] = "the admins own value"
+    g.secrets[("n", "password")] = "another value"
+    status, payload = call(g, "POST", "n", {"action": "update", "authentication": "none"})
+    assert status == 200 and g.secrets[("n", "service_account_key")] == "the admins own value"
+    # a basic account keeps nothing of the old type: only the previous type's own secrets go
+    create(g, name="b", authentication="basic", username="u", password=PASSWORD)
+    g.secrets[("b", "service_account_key")] = "mine"
+    status, _ = call(g, "POST", "b", {"action": "update", "authentication": "basic", "username": "u"})
+    assert status == 200 and g.secrets[("b", "service_account_key")] == "mine"
+    assert g.secrets[("b", "password")] == PASSWORD
+
+
+def test_the_audit_and_every_answer_hold_no_key_material_on_create_update_and_refusal():
+    g = Gateway()
+    lines = []
+    seen = []
+    other = sa_keys.key_file_json(4096)
+    steps = [("POST", None, dict(GOOGLE, action="create")), ("GET", None, None), ("GET", "g", None),
+             ("POST", "g", {"action": "update", "authentication": "google_service_account", "scopes": "a",
+                            "service_account_key": other}),
+             ("POST", None, dict(GOOGLE, action="create", name="h", service_account_key=KEY_TEXT.replace("service_account", "x"))),
+             ("POST", None, dict(GOOGLE, action="create", name="i", subject="\u00e9" + KEY_TEXT)),
+             ("POST", "g", {"action": "delete"})]
+    for method, name, body in steps:
+        seen.append(json.dumps(call(g, method, name, body, log=lines.append)[1]))
+    blob = "\n".join(seen + lines)
+    body = "".join(sa_keys.pem(4096).splitlines()[1:-1])
+    for run in key_runs(KEY_TEXT) | {body[i:i + 16] for i in range(0, 1500, 5)}:
+        assert run not in blob
+    assert "accounts endpoint: alice created account g (google_service_account; secrets set: service_account_key)" in lines

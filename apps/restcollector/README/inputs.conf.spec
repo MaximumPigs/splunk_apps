@@ -1,5 +1,10 @@
 # The restcollector modular input: one stanza is one collector. Every setting
 # is validated when the stanza is saved (and again on every run).
+#
+# Use the app's Inputs page to list, add, edit, clone, enable, disable and delete collectors. Its
+# form is drawn from appserver/static/restcollector_collector_schema.json, the one definition of
+# these settings that the input also reads. Collectors stay ordinary inputs, visible under
+# Settings > Data inputs.
 
 [restcollector://<name>]
 collect_url = <https URL>
@@ -53,7 +58,7 @@ account = <string>
 * The account is read at the start of every run; a collector whose account does not
 * exist, or lacks a secret its type needs, fails that run naming the account.
 * ${secret:<name>} in a template reads the secret <name> of this account, and ${token}
-* is available when the account's authentication is login. Neither is available to a
+* is available when the account's authentication is login, oauth or google_service_account. Neither is available to a
 * collector with no account. See restcollector_accounts.conf.spec.
 
 request_timeout = <integer>

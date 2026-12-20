@@ -40,25 +40,27 @@ import urllib.error
 import urllib.parse
 from collections import namedtuple
 
+import restcollector_schema as schema
 import restcollector_template_core as template
 
 # ---------------------------------------------------------------- limits
 
-MAX_URL_LENGTH = 8192
-MAX_BODY_LENGTH = 65536
+# What the form and the input share (one definition: the collector settings schema).
+MAX_URL_LENGTH = schema.max_length("collect_url")
+MAX_BODY_LENGTH = schema.max_length("collect_body")
 MAX_PAIRS = {"collect_params": 100, "collect_headers": 50, "auth_request_headers": 50,
-             "discover_params": 100, "discover_headers": 50}
+             "discover_params": 100, "discover_headers": 50, "auth_request_params": 50,
+             "refresh_grant_params": 50}
 MAX_NAME_LENGTH = 256
 MAX_VALUE_LENGTH = 8192
-MAX_DATA_FIELD_LENGTH = 1024
+MAX_DATA_FIELD_LENGTH = schema.max_length("data_field")
 # One year: far beyond any sensible poll, short of absurd values.
-MAX_INTERVAL = 365 * 24 * 3600
+MAX_INTERVAL = schema.bounds("interval")[1]
 
-DEFAULT_METHOD = "get"
-DEFAULT_TIMEOUT = 30
-MIN_TIMEOUT = 1
-MAX_TIMEOUT = 300
-DEFAULT_INTERVAL = 300
+DEFAULT_METHOD = schema.default("collect_method")
+DEFAULT_TIMEOUT = int(schema.default("request_timeout"))
+MIN_TIMEOUT, MAX_TIMEOUT = schema.bounds("request_timeout")
+DEFAULT_INTERVAL = int(schema.default("interval"))
 
 # The response is read into memory, so it is capped. Fixed rather than a
 # setting: truncated JSON cannot be split into records, so a partial read has
@@ -70,9 +72,9 @@ MAX_REDIRECTS = 5
 # answer, not a redirect, and is reported as its status.
 REDIRECT_CODES = (301, 302, 303, 307, 308)
 
-METHODS = ("get", "post", "post_with_body", "other")
+METHODS = schema.choices("collect_method")
 # TRACE and CONNECT are left out on purpose: neither collects data.
-VERBS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+VERBS = schema.choices("collect_verb")
 
 # Credentials belong in storage/passwords, not in a plain inputs.conf; the
 # others are set by the request itself and a second copy would split the
@@ -102,13 +104,13 @@ AVAILABLE_ROOTS = ("earliest", "latest")
 # same name never replaces one, or an API response could change which secret
 # or token is sent.
 RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
-TOKEN_TYPES = ("login",)
-AUTH_TYPES = ("none", "basic", "login")
+TOKEN_TYPES = ("login", "oauth", "google_service_account")
+AUTH_TYPES = ("none", "basic", "login", "oauth", "google_service_account", "hmac")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
-    "token": "uses ${token}, which needs an account with authentication = login (see the "
-             "README's Accounts)",
+    "token": "uses ${token}, which needs an account with authentication = login, "
+             "oauth or google_service_account (see the README's Accounts)",
     "secret": "uses ${secret:<name>}, which needs an account (see the README's Accounts)",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
@@ -156,12 +158,16 @@ MAX_ERROR_HEADERS = 100
 
 class HTTPStatusError(Exception):
     """A non-2xx answer. ``setting`` (set when the request is sent) names the
-    request in messages; ``headers`` is a tuple of (name, value)."""
+    request in messages; ``headers`` is a tuple of (name, value). ``body`` is
+    the start of the answer's body, kept only when the caller asked for it
+    (``error_cap``): the token request's OAuth error code is read from it.
+    Never logged and never part of a message."""
 
-    def __init__(self, status, headers=()):
+    def __init__(self, status, headers=(), body=b""):
         Exception.__init__(self, "HTTP %d" % status)
         self.status = status
         self.headers = tuple(headers)[:MAX_ERROR_HEADERS]
+        self.body = body if isinstance(body, bytes) else b""
         self.setting = None
 
 
@@ -298,13 +304,15 @@ SIGN_IN_NO_STATE = ("uses ${state.<key>}, which the sign-in settings cannot use:
 
 
 def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields=False,
-                     no_state=None):
+                     no_state=None, reasons=None):
     """Parse one setting's text; raise ``SettingError`` naming the setting,
     the entry (``where``), the 1-based position and a fixed reason.
 
     Every root is checked here, not in the parser, so a later feature adds its
     own without touching it. With ``item_fields`` a name that is not a root is a
     field of the discovered item; the reserved names keep their meaning.
+    ``reasons`` replaces the reason ``LATER_ROOTS`` gives for a root, for a setting
+    where that advice would be wrong (it tells a sign-in request to use a token type).
     """
     prefix = where + ": " if where else ""
     try:
@@ -316,7 +324,8 @@ def compile_template(text, setting, where="", roots=AVAILABLE_ROOTS, item_fields
             continue
         if item_fields and root not in RESERVED_ROOTS:
             continue
-        reason = no_state if root == "state" and no_state else LATER_ROOTS.get(root)
+        reason = (no_state if root == "state" and no_state
+                  else (reasons or {}).get(root) or LATER_ROOTS.get(root))
         if reason is None:
             reason = ("unknown placeholder; the placeholders are %s" % ", ".join(roots))
         raise SettingError(setting, "%sposition %d: %s" % (prefix, position, reason))
@@ -384,7 +393,7 @@ def _url_authority(url):
 HEADER_SETTINGS = ("collect_headers", "auth_request_headers", "discover_headers")
 
 
-def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
+def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False, reasons=None):
     """Parse ``collect_params`` / ``collect_headers``: a JSON array of
     ``{"name": ..., "value": ...}`` objects, in order. Returns ``[(name, value)]``.
     """
@@ -430,7 +439,8 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
             # ${secret:...}, so no credential is typed into a plain input.
             if name.lower() in REFUSED_HEADERS and not (
                     name.lower() == "authorization" and "secret" in compile_template(
-                        value, setting, "%s: the value" % where, roots, item_fields).roots):
+                        value, setting, "%s: the value" % where, roots, item_fields,
+                        reasons=reasons).roots):
                 raise SettingError(
                     setting, "%s: this header is not accepted (credentials do not belong in "
                     "a plain input: Authorization is accepted only with a ${secret:<name>} in its "
@@ -445,8 +455,10 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False):
         # Header names stay literal (the name check above refuses "{"); a
         # parameter name may hold placeholders.
         if not headers:
-            compile_template(name, setting, "%s: the name" % where, roots, item_fields)
-        compile_template(value, setting, "%s: the value" % where, roots, item_fields)
+            compile_template(name, setting, "%s: the name" % where, roots, item_fields,
+                             reasons=reasons)
+        compile_template(value, setting, "%s: the value" % where, roots, item_fields,
+                         reasons=reasons)
         pairs.append((name, value))
     return pairs
 
@@ -517,6 +529,10 @@ def parse_settings(raw, item_fields=False, prefix="collect", authentication="non
         raise SettingError(body_name, "must be at most %d characters" % MAX_BODY_LENGTH)
     if "\x00" in body:
         raise SettingError(body_name, "must not contain a NUL character")
+    # A lone surrogate passes every check above and then cannot be sent: UTF-8 has no bytes for it.
+    if any("\ud800" <= char <= "\udfff" for char in body):
+        raise SettingError(body_name, "must not contain an unpaired surrogate (a character that "
+                                      "cannot be encoded)")
     compile_template(body, body_name, roots=roots, item_fields=item_fields)
 
     params = parse_pairs(_text(raw, params_name), params_name, roots, item_fields)
@@ -908,6 +924,75 @@ def decode_state(text):
 def checkpoint_name(stanza):
     """A file name for a stanza: its hash, so no stanza text becomes a path."""
     return hashlib.sha256(stanza.encode("utf-8", "replace")).hexdigest() + ".json"
+
+
+# The record each run leaves next to the time-range checkpoint, for the Inputs
+# page (last run and last result). One definition for the input that writes it
+# and the endpoint that reads it. Small by design: it is read from disk for every
+# row of the list.
+LAST_RUN_SUFFIX = ".last_run.json"
+MAX_LAST_RUN_BYTES = 4096
+MAX_LAST_RUN_MESSAGE = 1024
+MAX_LAST_RUN_COUNT = 10 ** 12
+
+
+def status_name(stanza):
+    """The last-run record's file name for a stanza: the checkpoint's hash, so
+    no stanza text becomes a path."""
+    return checkpoint_name(stanza)[:-len(".json")] + LAST_RUN_SUFFIX
+
+
+def _count_or_none(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_LAST_RUN_COUNT:
+        raise ValueError("count")
+    return value
+
+
+def encode_last_run(finished, ok, records=None, pages=None, message=""):
+    """The record's text. ``message`` is cut to the cap; the caller passes text
+    that already went through the redactor."""
+    text = message if isinstance(message, str) else ""
+    # A lone surrogate cannot be written as UTF-8; the record would be lost.
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    # A control character (a NUL above all, which decode_last_run refuses) becomes a space: the
+    # message is one line on the page.
+    text = "".join(" " if ord(c) < 32 or 127 <= ord(c) < 160 or c in "\u2028\u2029" else c
+                   for c in text)[:MAX_LAST_RUN_MESSAGE]
+    # ensure_ascii=False: escaped, a message of non-ASCII text (an API's error in another
+    # language) is six characters a letter and the record outgrows MAX_LAST_RUN_BYTES, which the
+    # reader then refuses ("Not run yet"). Unescaped, the message is at most two characters a
+    # letter (a quote or a backslash), well inside the cap.
+    return json.dumps({"version": 1, "finished": int(finished), "ok": bool(ok),
+                       "records": _count_or_none(records), "pages": _count_or_none(pages),
+                       "message": text}, ensure_ascii=False)
+
+
+def decode_last_run(text):
+    """``{"finished", "ok", "records", "pages", "message"}`` from a record, or
+    None for anything unreadable or out of range (a hand-edited file, a half
+    write). Never raises."""
+    if not isinstance(text, str) or len(text) > MAX_LAST_RUN_BYTES:
+        return None
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return None
+        finished, ok, message = data.get("finished"), data.get("ok"), data.get("message", "")
+        if isinstance(finished, bool) or not isinstance(finished, (int, float)):
+            return None
+        if finished != finished or not 0 <= finished < 10 ** 11:
+            return None
+        if not isinstance(ok, bool) or not isinstance(message, str):
+            return None
+        if len(message) > MAX_LAST_RUN_MESSAGE or "\x00" in message:
+            return None
+        message.encode("utf-8")
+        return {"finished": int(finished), "ok": ok, "records": _count_or_none(data.get("records")),
+                "pages": _count_or_none(data.get("pages")), "message": message}
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
 
 
 def display_name(stanza):

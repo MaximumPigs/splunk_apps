@@ -4,22 +4,94 @@ App ID `restcollector`. Provides the `restcollector` modular input: it calls one
 HTTPS URL on a schedule, follows the API's pages, and indexes the response, one
 event per record.
 
-One collector is one input. Create it under **Settings > Data inputs > REST API
-collector > New**, or with a `[restcollector://<name>]` stanza in `inputs.conf`
-(in another app's `local/`; this app ships no stanza and nothing runs until you
-create one).
+One collector is one input. Use the app's own pages to manage them (see "Pages"): **Inputs** lists
+the collectors and **Configuration** holds the accounts and the log level. Collectors stay ordinary
+inputs, so they are also visible under **Settings > Data inputs > REST API collector**, and a
+`[restcollector://<name>]` stanza in another app's `local/inputs.conf` works too. This app ships no
+stanza and nothing runs until you create one.
 
 This release has accounts (see "Accounts": credentials defined once and chosen by name in
 each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
-state"), and no OAuth or request signing yet. See "Out of scope" for what the app will not do at all.
+state"), Google service account authentication and HMAC request signing (see "Authentication"). See "Out of scope" for what the app will not do at all.
+
+## Pages
+
+The app has two pages, in this order in its navigation; **Inputs** is the default. Both follow
+your Splunk light or dark theme and can be used with the keyboard. They call the app's REST
+endpoints with your own session, so Splunk decides what you may do.
+
+**Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
+any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
+and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
+filter box narrows the list by name, host, index or account.
+
+* **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
+  collector form" below). The address becomes `#add`, `#edit=<name>` or `#clone=<name>`, so
+  reloading the page reopens the form.
+* **Enable toggle** turns a collector on or off.
+* **Delete** asks first, then removes the collector and its last-run record. Its saved state and
+  its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
+  same name carries on from them.
+* The list shows only the URL's host, never its path or query (a query can hold an API key); a
+  collector whose URL starts with a template shows no host.
+* A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
+  saying who can add, change or delete collectors, and no controls. The endpoint refuses their
+  changes too. If they open an `#edit=<name>` address they see the note and the values the list
+  already shows (name, host, schedule, index, source type, account), and no other setting: a URL's
+  query or a header can hold a key.
+
+### The collector form
+
+The form has nine sections, in this order: **General** (name, interval), **Collect** (URL, method,
+verb, body, parameters, headers, records field), **Discover**, **Pagination**, **Authentication**
+(the account), **Retries**, **State**, **Results** (index, source type, host, source) and
+**Advanced** (request timeout). Every setting shows its label, its setting name (the name used in
+the settings table below and in messages) and its help text.
+
+* Only the settings of the chosen types are shown: the verb for method `other`, the body for
+  `post_with_body` and `other`, each pagination type's own settings, the discover settings of the
+  chosen discover type (and, for `http_request`, its own pagination block), the retry settings
+  unless the retry type is `disabled`, and the two state expressions when saved state is on.
+  Settings you typed for a type you then switch away from come back if you switch back, but are
+  not saved: a new collector is created without them, and a saved edit blanks them in the stanza.
+* What you type is checked as you type, against the same settings file the input reads
+  (`appserver/static/restcollector_collector_schema.json`), with the same words the server uses
+  (`request_timeout: must be a whole number of seconds from 1 to 300`). Save with a problem sends
+  nothing, marks every field and moves to the first. What only the server can judge (a template
+  or condition, whether the account exists) comes back from the save and is shown beside its
+  field and above the Save button, and nothing you typed is lost; a refusal by splunkd is shown
+  above the Save button too, with its reason.
+* A collector's name is fixed once it is created. A new name is 1 to 100 letters, digits, `_`, `.`
+  or `-`, starting with a letter or digit, and must not match an existing name in any case.
+* **Authentication** is a choice of account by name (each shown with its type), with **Add an
+  account** (the Configuration page's Accounts tab, in a new tab) and **Reload** to refresh the
+  list. There is no secret field on this form; credentials live in the account.
+* The index field suggests the indexes you can see. A name that is not among them only shows a
+  warning, because whether an index exists differs between search heads and indexers.
+* A new collector (Add or Clone) is created in this app, enabled. Clone opens the form filled with
+  the source's settings and a blank name; nothing of the source's saved state or last run is
+  copied. An edit leaves a collector enabled or disabled as it was.
+* Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
+  first.
+* The page works by keyboard and in both themes.
+
+**Configuration** (`/app/restcollector/configuration`) has two tabs (the address ends in
+`#accounts` or `#logging`):
+
+* **Accounts**: the accounts of "Accounts" below. Add, edit and delete one; each type shows only its
+  own settings, each with help text, checked as you type by the same rules the input uses. A
+  password and a named secret are write-only: the page shows "set" or "not set", leaves a blank
+  password field as it is to keep the stored one, and never receives a value. Deleting an account
+  that collectors use is refused, naming them.
+* **Logging**: the log level (see "Logging").
 
 ## Settings
 
 Every setting is checked when the input is saved, with a message that names the
 setting, and again on every run (a stanza edited by hand skips the first check).
-The form under **Settings > Data inputs** shows each setting's name in brackets
-beside its label, so a message such as `request_timeout: must be a whole number
+The form under **Settings > Data inputs** and the app's own collector form
+(see "The collector form") show each setting's name beside its label, so a message such as `request_timeout: must be a whole number
 of seconds from 1 to 300` points at the field to correct.
 
 | Setting | Default | Meaning |
@@ -584,8 +656,8 @@ collect_url = https://api.example.com/v1/${region}/orders
 
 ## Accounts
 
-An account holds the credentials of one API: an authentication type (`none`, `basic` or
-`login`), that type's settings, and its secrets. It is defined once, and each collector names
+An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth`,
+`google_service_account` or `hmac`), that type's settings, and its secrets. It is defined once, and each collector names
 it with `account = <name>`, so the same credentials are not typed again for every collector
 that calls the API, and rotating a password is done in one place. A collector with no
 `account` is not authenticated.
@@ -593,7 +665,8 @@ that calls the API, and rotating a password is done in one place. A collector wi
 **Where it is kept.** The settings are one stanza of `restcollector_accounts.conf` (see
 `README/restcollector_accounts.conf.spec`); the secrets are in `storage/passwords` under this
 app, with the realm `restcollector_account_<name>` and the secret's name as the user name:
-`password` for the password of `basic` and `login`, and any other name for a secret you use
+`password` for the password of `basic` and `login`, `client_secret` and `refresh_token` for `oauth`,
+`service_account_key` for the key of `google_service_account`, `hmac_key` for the key of `hmac`, and any other name for a secret you use
 through `${secret:<name>}` (an API key, for example). A secret is never in a conf file. The
 conf and the secrets can be read and changed only by `admin` and `sc_admin`
 (`metadata/default.meta`). A collector reads only its own account's realm, so `${secret:<name>}`
@@ -618,8 +691,8 @@ JSON, and a call is made with the signed-in user's own permissions:
 | `POST /services/restcollector/accounts/<name>` with `{"action": "update", ...}` | Replaces the account's settings: 200 with `{"account": {...}}`. |
 | `POST /services/restcollector/accounts/<name>` with `{"action": "delete"}` | 200 `{"deleted": "<name>"}`, or 409 when a collector uses it. |
 
-An account in an answer is its name, its `authentication`, the settings of that type, `password_set`
-(`true` or `false`, for a type that has a password) and `secret_names`, the names of the secrets it
+An account in an answer is its name, its `authentication`, the settings of that type, `password_set`,
+`client_secret_set` and `refresh_token_set`, `service_account_key_set` or `hmac_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
 holds:
 
 ```
@@ -643,13 +716,14 @@ one. Other secrets go in `secrets`, an object of names and values, where a value
 ```
 
 A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
-most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password` is set with
-the `password` field, not in `secrets`.
+most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password`, `client_secret`,
+`refresh_token`, `service_account_key` and `hmac_key` are set with their own fields, not in `secrets`.
 
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
-password when the new type does not use it (`none`, or a `login` whose sign-in never uses
-`${password}`); named secrets are kept. `basic`, and `login` when its sign-in uses `${password}`,
+password (or the client secret and refresh token, or the service account key, or the HMAC key) when the new type does not use it (`none`, or a `login`
+whose sign-in never uses `${password}`); named secrets are kept, including one that is called
+`password` or `service_account_key` on an account of another type. `basic`, and `login` when its sign-in uses `${password}`,
 cannot be created, or updated, with no password given or stored (`password is required for basic`).
 Every setting is checked with the same rules the input applies at the start of each run, and a
 refusal names the setting and never its value, for example `login_url: must start with https://`.
@@ -661,15 +735,16 @@ answer is 409 with the collectors' names (`The account orders_api is used by 2 c
 Change their account or delete them first.`, and a `collectors` list in the answer). Otherwise its
 secrets and then its stanza are deleted.
 
-**Who may.** A user without `admin` or `sc_admin` is told so on every call (403 `Only admin and
-sc_admin can see and change accounts.`); the endpoint never uses a wider session than the caller's
+**Who may.** A user without `admin`, `sc_admin` or the `admin_all_objects` capability is told so
+on every call (403 `Only the admin and sc_admin roles, or a role with the admin_all_objects
+capability, can see and change accounts.`); the endpoint never uses a wider session than the caller's
 own. Every change is logged in `restcollector.log` as one line naming the user and the account,
 never a value (`accounts endpoint: alice created account orders_api (basic; secrets set: password)`).
 
 **In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
 account does not exist is refused (`account: no account named orders_api exists; create it first`),
-and so is using `${token}` with an account that does not sign in (`login`), `${secret:<name>}` with no
-account, or an `Authorization` header with a `basic` or `login` account. If the session that saves
+and so is using `${token}` with an account that does not sign in (`login`, `oauth` or `google_service_account`; not `hmac`), `${secret:<name>}` with no
+account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `hmac` account refuses a header named like its signature, timestamp or nonce header). If the session that saves
 the collector cannot read the accounts, those checks that need the account are left to the run. The
 account is read at the start of every run, before any request, so a change to it, a replaced
 password included, reaches every collector that uses it on its next run, with no restart.
@@ -724,14 +799,203 @@ JSON body needs `|json` on each value inside a string
 password holding a `"` or a `\` makes the body invalid JSON.
 `auth_request_headers` are sent with the sign-in request only.
 
+**`oauth`.** For an API whose token comes from an OAuth 2.0 token endpoint. The account holds
+`login_url` (shown as "Token URL" on the page; https only, no placeholders) and the secret
+`client_secret` (required). Each run gets one access token and sends it as `auth_header` with
+`authorize_expression` (`Authorization: Bearer <token>` by default), and `${token}` is available in a
+collector's templates as for `login`. `token_attribute` (default `access_token`) is the dotted path of
+the token in the JSON answer.
+
+```
+[idp]
+authentication = oauth
+login_url = https://idp.example.com/oauth/token
+auth_request_params = [{"name":"grant_type","value":"client_credentials"},{"name":"client_id","value":"my-client"}]
+```
+
+The client secret is stored with the endpoint (`"client_secret": "..."`; see "Accounts") and is never
+returned. **The token request** is a POST to `login_url`, form-encoded, whose fields are
+`auth_request_params` (a JSON array of name and value objects, up to 50; blank sends
+`grant_type=client_credentials`; the client id goes here) and then the client secret, which the app
+adds itself under the name `client_secret_param` (default `client_secret`; it cannot be `refresh_token`). A parameter with that name is
+refused when the account is saved, as is one that repeats a name, and so is a run whose `${secret:...}` in a parameter name comes out as that name. `auth_request_headers` are sent with
+the token and refresh requests only.
+
+**Refresh.** When the account holds a `refresh_token` secret (an administrator may set one on the
+account), a run asks for its token with a **refresh request**: a POST to `refresh_url` (default
+`login_url`) with `refresh_grant_params` (blank sends `grant_type=refresh_token`), then the stored
+`refresh_token=` and the client secret, as RFC 6749 section 6 asks of a confidential client. If the
+server refuses the refresh token (HTTP 400, 401 or 403) the run logs one WARNING (`the stored refresh
+token of the account idp was refused (HTTP 401, invalid_token); getting a token with auth_request_params
+instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
+answer that is not JSON or has no token) ends the run. A refresh token that the server returns is read
+from `refresh_token_field` (default `refresh_token`; a dotted path) and used for the rest of the run.
+
+**Rotation.** With `rotate_refresh_token = true` (a checkbox on the page; default false), each refresh
+token the server returns that differs from the one held is saved to the account's `refresh_token` secret,
+so the next run starts from it; the first one a token request returns is saved too. With rotation off
+the app never writes to `storage/passwords`. If a save fails the run logs one ERROR (`the new refresh
+token of the account idp could not be saved to storage/passwords (HTTP 403); ...`) and carries on with
+the new token for that run, so it still counts as successful; the next run falls back to the token
+request if the old refresh token no longer works. Collectors that share an account share its refresh
+token: with a server that revokes the old token on rotation, one that rotated first makes another's
+refresh be refused, which it recovers from with the token request. Changing `login_url` or
+`refresh_url` of an account removes its stored refresh token (unless the same save sets a new one), so
+a token issued by one server is never sent to another.
+
+**Secrets cannot be used in templates.** `${secret:client_secret}` and `${secret:refresh_token}` are
+refused in every template of an account of this type and of its collectors (the run ends before any
+request, with `... is sent with the token request only; it cannot be used in a template`): the app
+sends both to the token server itself. The tokens are masked in logs and events like every secret.
+
+**`google_service_account`.** For Google APIs that take a service account. The account holds
+`scopes` (one or more, separated by spaces or commas), an optional `subject` (the email address of
+the user the service account acts as, for domain-wide delegation), and the secret
+`service_account_key`: the whole JSON key file from the Google Cloud console, which is stored in
+`storage/passwords` and is write-only like a password. Each run the input builds a JWT (`iss` the
+key's `client_email`, `scope`, `aud` the key's `token_uri`, `iat`, `exp` one hour later, `sub` when
+`subject` is set), signs it RS256 with the key's private key, POSTs it to `token_uri` with
+`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, and sends the access token it gets back as
+`Authorization: Bearer <token>`. `${token}` is available as for `login`. The token is used for the
+whole run and replaced before a request when less than 5 minutes of its life remain (or less than
+half of it, for a token that lives under 10 minutes); a 401 gets one new token and one retry, and a
+second 401 ends the run as for `login`. Without `expires_in` in the answer there is no early renewal.
+
+```
+[gsuite]
+authentication = google_service_account
+scopes = https://www.googleapis.com/auth/admin.directory.user.readonly
+subject = admin@example.com
+```
+
+```
+POST /services/restcollector/accounts
+{"action": "create", "name": "gsuite", "authentication": "google_service_account",
+ "scopes": "https://www.googleapis.com/auth/admin.directory.user.readonly",
+ "subject": "admin@example.com", "service_account_key": "<the key file's content>"}
+```
+
+On the Configuration page choose "Google service account", then paste the key file into the masked
+field or press "Choose key file" (a file over 64 KiB is refused without being read). The collector:
+
+```
+[restcollector://gsuite_users]
+collect_url = https://admin.googleapis.com/admin/directory/v1/users?customer=my_customer
+data_field = users
+account = gsuite
+```
+
+The key is checked when it is entered and again at every run (the store can be edited): it must be
+JSON of `"type": "service_account"` with `client_email`, `private_key` and `token_uri`, and the
+private key an RSA key of 2048 to 4096 bits in PEM. The key is stored as compact ASCII JSON, whole.
+Each refusal names what is missing or wrong and never repeats the key. **`token_uri` is pinned to
+Google's token hosts**: it must be `https://oauth2.googleapis.com/...` or
+`https://accounts.google.com/...` (port 443, no user information), and anything else is refused
+with a message naming the two hosts. This is deliberate: a key file is text anyone can edit, and
+without the pin an edited `token_uri` would send a signed JWT, which Google accepts for up to an
+hour, to a host you never meant to trust. The private key, the JWT and the access token are never
+written to a log, an event, an error message or the page. `${secret:service_account_key}` cannot
+be used in a collector's templates, because it would send the private key to the API being
+collected: saving such a collector is not refused, but each run ends with `the secret
+service_account_key of a Google service account signs the token request only; it cannot be used
+in a template` before any collect request is sent (`${secret:<other name>}` still works).
+
+A refused token request ends the run with one ERROR line: `the token request was refused (HTTP 400,
+invalid_grant); check ...` names Google's OAuth error code and what to check, but only for the codes
+the app knows (`invalid_grant`, `invalid_client`, `unauthorized_client`, `invalid_scope`,
+`invalid_request`, `unsupported_grant_type`, `access_denied`); any other answer shows only the HTTP
+status, and Google's `error_description` is never read or shown. A key edited in `storage/passwords`
+to an invalid one fails the run with `the account <name> holds a service account key that is not
+valid: <why>` and no request is sent.
+
+**The signer.** RS256 is not in Python's standard library, and the app uses no third-party library
+for it: the signing is a few hundred lines of the app's own standard-library code in
+`restcollector_auth_core.py` (a strict DER reader for the PKCS#8 or PKCS#1 key, the PKCS#1 v1.5
+padding with SHA-256, and a modular exponentiation). It blinds the private operation and checks each
+signature with the public key before the request is sent, so a fault gives an error rather than a
+bad or revealing signature. The licence is unchanged and there is nothing vendored for it. The
+signer's output is compared byte for byte with OpenSSL's for generated 2048 and 4096 bit test keys
+in the unit tests (the test keys are generated for the tests and are not real keys).
+
+**What was observed.** Saving the type, that the key is stored as a secret and is never in any
+answer of the endpoint, the conf or the page, the refusals, and the page itself were observed on a
+live Splunk (the live and UI tests). The exchange with Google (the token request, the renewal and the
+401 path) was tested against a stubbed token endpoint only and has **not** been observed against
+Google: no real service account was available. Treat the first run against Google as the real test
+and read `restcollector.log` for the line that names the code.
+
+**`hmac`.** For an API that wants each request signed with a shared key. The account holds the
+secret `hmac_key` (required; its text is used as typed, as UTF-8 bytes) and these settings, each with
+a default, so an account needs nothing else:
+
+| Setting | Does | Default |
+| --- | --- | --- |
+| `hmac_algorithm` | `sha256`, `sha512` or `sha1` (SHA-1 is for an API that requires it). | `sha256` |
+| `hmac_encoding` | `hex` (lower case) or `base64` (standard alphabet, with padding). | `hex` |
+| `hmac_string_to_sign` | The text that is signed, on one line. | `${method}\n${path}\n${query}\n${timestamp}\n${body_sha256}` |
+| `hmac_signature_header` | The header the signature is sent in. | `X-Signature` |
+| `hmac_signature_expression` | The header's value; it must contain `${signature}`. | `${signature}` |
+| `hmac_timestamp_header` | The header the timestamp is sent in. | `X-Timestamp` |
+| `hmac_nonce_header` | The header the nonce is sent in; blank sends none. | blank |
+
+The string to sign can use `${method}` (upper case), `${path}` (the URL's path as sent, `/` when
+empty), `${query}` (the query with its parameters sorted by name, then value, and URL-encoded with `+`
+for a space, so `b=2&a=1&s=a%20b` becomes `a=1&b=2&s=a+b`), `${body}` (the body as sent, empty
+for none), `${body_sha256}` (the hex SHA-256 of the body's bytes, of nothing when there is none),
+`${timestamp}` (epoch seconds, from the host's clock), `${nonce}` (32 random hex characters) and
+`${secret:<name>}`, with the filters of the template language (`${timestamp|iso8601}`). The signature
+header's value can use `${signature}`, `${timestamp}` and `${nonce}`, for an API that wants
+`HMAC ${signature}` or a key id beside it. A line break in the string to sign is typed as `\n` and a
+backslash as `\\`; this applies to the typed text only, so a body that holds a backslash and an `n` is
+signed as it is. A real line break in the setting is refused (`must be one line; write \n where the
+string to sign has a line break`), because how a conf file round-trips one was not observed. The
+default is the layout of the mock API's `/auth/hmac` route (a unit test compares the default with a copy of that route's layout, and a live test shows the mock accepting it).
+
+```
+[signed_api]
+authentication = hmac
+hmac_algorithm = sha256
+hmac_encoding = hex
+hmac_signature_header = X-Signature
+hmac_timestamp_header = X-Timestamp
+```
+
+Every request of the collector, each page and each retry included, is signed again with its own
+timestamp and nonce, so a long paged run stays inside a server's time window and a retry never repeats
+a nonce. Nothing is signed in at. The account is refused when the string to sign uses `${nonce}` and the
+server is not sent it (neither `hmac_nonce_header` nor `${nonce}` in `hmac_signature_expression`),
+because the server could never check the signature; the same goes for a `${...}` that does not exist or
+a template that cannot render. A collector header named like the signature, timestamp or nonce header is
+refused when the collector is saved and when it runs. `${token}` is not available, and
+`${secret:hmac_key}` is refused (the run ends with `the secret hmac_key of an HMAC account signs
+requests only; it cannot be used in a template`, before any request), because the key signs and is never
+sent. A redirect is not signed again: the first request's headers go to the same host and port, as
+every configured header does, and are dropped when the redirect leaves them, so a redirected request
+carries a signature made for the original URL. The signature header is a credential for one request:
+the app never logs the key or a header, and masks the key in every log line and event (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
+
+The account's clock matters: the timestamp is this host's, and an API with a time window refuses a
+request when the clocks differ by more than the window.
+
+**What was observed for `hmac`.** The signature, the canonical query, the escapes, the refusals, the
+re-signing of every retry and every page, the 401 path and that the key is in no log line or event were
+checked by unit tests against known vectors (RFC 4231 and RFC 2202 test case 2) and a scripted transport.
+On a live Splunk, against the owner's mock API's `/auth/hmac` route (which checks a 300-second window), the
+live tests indexed the records of a signed request in hex and in base64, over three pages each signed for
+its own query, with a query written out of order and escaped, and saw a wrong key give the one ERROR line
+above and a deleted key give the missing-key line, with the key in no `_internal` line, event or conf
+stanza. The mock is the only signed API observed: a real API's string to sign, header names and clock
+tolerance may differ, and the settings above are how to match them.
+
 **API keys.** An account of type `none` that holds the key as a named secret, say `apikey`, and a
 collector that uses it with `account = <name>` and
 `collect_headers = [{"name":"Authorization","value":"Bearer ${secret:apikey}"}]` (any header name
 works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
 collector with no account cannot use it. A secret is read once per run.
 
-**When a request is answered 401.** The input signs in again (`login`) or reads the
-password again (`basic`, so a changed password is picked up) and retries that one
+**When a request is answered 401.** The input signs in again (`login`), signs the request again with the key read again (`hmac`; a second 401 ends the run with `the server answered HTTP 401 again after signing the request again; check the HMAC key of the account <name>, its hmac_string_to_sign and this host's clock`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
+again (`google_service_account`) or reads the password again (`basic`, so a changed password is
+picked up) and retries that one
 request once. A second 401 ends the run with `the server answered HTTP 401 again
 after signing in again; check the credentials`, and the time range does not move.
 With `authentication = none` a 401 is an ordinary HTTP error. The sign-in request
@@ -745,14 +1009,47 @@ has no password or no secret that the run uses (`the account orders_api has no p
 it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
 refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
-or the sign-in response is over 1 MiB.
+or the sign-in response is over 1 MiB. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
 **What a role needs.** Accounts and their secrets are limited to `admin` and `sc_admin` by this
 app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop other roles from
 reading them. The input reads its account and secrets with its own session, so collecting needs no
-extra role.
+extra role. The one write the input makes is the save of a rotated refresh token (`oauth` with
+`rotate_refresh_token` on; with it off the input never writes). It is made with the input's own session
+and needs the same write access to this app's secrets that `admin` and `sc_admin` have: on the dev Splunk
+the save worked with the input's session, a role holding only `edit_storage_passwords`, or only
+`admin_all_objects`, was refused, and a role holding both (with `list_storage_passwords`) was allowed. When the save is refused the
+run says so in one ERROR line and carries on with the new token.
 
-Out of scope for now: OAuth and request signing (HMAC) are not built yet.
+Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
+
+## Logging
+
+The input writes `restcollector.log` (searchable as `index=_internal source=*restcollector.log`). Its
+level is **Info** unless you change it on the Configuration page, Logging tab, or in
+`restcollector_settings.conf` (`[logging] loglevel`, see `README/restcollector_settings.conf.spec`):
+
+| Level | What it holds |
+| --- | --- |
+| Debug | Everything at Info, plus a line for each request ("the collect_url request answered HTTP 200, 512 bytes in 0.3 s") and each page ("page 1: 100 records"). Never a URL, a header or a value. |
+| Info (default) | Each run's summary, retries, warnings and failures. |
+| Warning | Warnings and failures; each run's summary is left out. |
+| Error | Failures only. |
+
+The level applies to the modular input and is read once at the start of each run of the input, so a
+change applies to runs that start after it is saved, without a restart. A value that is not one of
+the four, or a setting that cannot be read, leaves Info and writes one warning. The REST endpoints'
+audit lines (who enabled, cloned or deleted what) are always written at Info, whatever the level.
+Only `admin` and `sc_admin` can change it (`metadata/default.meta`).
+
+**Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
+page counts, or the reason it failed) in the input's checkpoint directory
+(`var/lib/splunk/modinputs/restcollector`), beside the time-range checkpoint, for the Inputs page.
+The reason is the same text as the failure's log line, with every secret masked, and never holds
+a URL. A record that cannot be written is a warning in the log and never changes the run's result.
+The record is on the node where the input runs, and the Inputs page reads it from the node that serves
+the page, so where those differ (an input on a heavy forwarder, a page on a search head) the page shows
+"Not run yet" for every collector.
 
 ## Security
 
@@ -805,6 +1102,19 @@ Out of scope for now: OAuth and request signing (HMAC) are not built yet.
   which splunkd answers with the clear text of every entry; the handler keeps the names and drops
   each value as it is read, and neither logs nor returns one. A splunkd error is reported by its
   HTTP status only.
+* **The collectors endpoint** (`/services/restcollector/collectors`) calls splunkd with the caller's
+  own session. A row is built from an allow-list of settings: it carries the URL's host, never its
+  path, query, parameters, headers, body or state expressions. A change takes only an action and a
+  name (at most 64 KiB; the name at most 1024 characters with room for `-CLONE`, no control
+  character, NUL or unpaired surrogate), is refused with 403 for a caller without `admin`,
+  `sc_admin` or `admin_all_objects` before anything is sent to splunkd, and acts on the collector in
+  its own app. The last-run records are read only for collectors the caller's own listing returned,
+  by a hash of the name, at most 4096 bytes. A splunkd error is reported by its HTTP status only.
+* **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
+  changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
+  and four values.
+* **The pages** put data on the screen only as text, send Splunk Web's form key with every change,
+  and change nothing on a GET.
 * Writes to the app's objects need `admin` or `sc_admin`.
 
 ## Out of scope
@@ -819,8 +1129,9 @@ Standalone and distributed Splunk Platform and Splunk Cloud, on a search head or
 a heavy forwarder. Not supported in a search head cluster: every member would
 run the input and index each record once per member. State tracking needs the KV store to be
 running where the input runs (see "Saved state"). The first install of this version registers the
-endpoint and the collection with splunkd, which takes a splunkd restart; until then each run of a
-collector with state tracking fails before sending any request, and its log says to restart Splunk.
+endpoints (collectors and settings) and the collection with splunkd, which takes a splunkd restart; until then the Inputs and
+Configuration pages show an error with a Retry button, and each run of a collector with state
+tracking fails before sending any request, and its log says to restart Splunk.
 
 ## Licence
 

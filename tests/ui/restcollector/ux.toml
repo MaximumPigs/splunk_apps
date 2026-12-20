@@ -1,0 +1,67 @@
+# UX audit settings for restcollector (read by `splk ux restcollector` and the ux stage of
+# `splk dev restcollector`). See the splunk-ux skill.
+#
+# Both pages follow the signed-in user's theme preference and reload themselves out of the other
+# ?theme=, so the audit sets that preference for each pass and puts it back afterwards.
+
+[views.inputs]
+# The table exists only once the list has loaded and drawn; with no collectors there is the
+# empty message instead.
+ready = "#restcollector-inputs table, #restcollector-inputs .rc-empty"
+# The app's own content; Splunk Web's header and dashboard chrome are not ours to fix.
+scope = "#restcollector-inputs"
+settle_ms = 1500
+
+# The collector form (Add collector is clicked; nothing is typed or saved), with its defaults; then with
+# a pagination type chosen (the offset settings), and with discover by request chosen (the discover
+# request and its own pagination type), in both themes.
+[[views.inputs.states]]
+name = "collector-form"
+click = ['#restcollector-inputs .rc-add']
+ready = "#restcollector-inputs .rc-collector-form #rc-f-collect_url"
+
+[[views.inputs.states]]
+name = "collector-form-paged"
+click = ['#restcollector-inputs .rc-add']
+select = [['#rc-f-pagination_type', 'offset_limit']]
+ready = "#rc-f-record_limit"
+
+[[views.inputs.states]]
+name = "collector-form-discover"
+click = ['#restcollector-inputs .rc-add']
+select = [['#rc-f-discover_type', 'http_request']]
+ready = "#rc-f-discover_url"
+
+[views.configuration]
+# The accounts panel after its data arrived: the table, the empty message or the refusal.
+ready = "#restcollector-configuration #rc-panel-accounts table, #restcollector-configuration #rc-panel-accounts .rc-empty, #restcollector-configuration #rc-panel-accounts .rc-forbidden"
+scope = "#restcollector-configuration"
+settle_ms = 1500
+
+# The account form, open and empty (Add account is clicked; nothing is typed or saved).
+[[views.configuration.states]]
+name = "account-form"
+click = ['#restcollector-configuration .rc-add']
+ready = "#restcollector-configuration .rc-form"
+
+# The Logging tab: the log level select and its help. Nothing is changed or saved.
+[[views.configuration.states]]
+name = "logging"
+click = ['#rc-tab-logging']
+ready = "#restcollector-configuration #rc-loglevel"
+
+# The account form with the OAuth type chosen (select_option on the type): the token fields, the
+# rotation checkbox and the two secrets, in both themes.
+[[views.configuration.states]]
+name = "account-form-oauth"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'oauth']]
+ready = "#rc-f-rotate_refresh_token"
+
+# The account form with the HMAC type chosen: the two selects, the string to sign and the header
+# settings, and the write-only key, in both themes.
+[[views.configuration.states]]
+name = "account-form-hmac"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'hmac']]
+ready = "#rc-f-hmac_algorithm"

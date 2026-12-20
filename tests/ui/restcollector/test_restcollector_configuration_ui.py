@@ -1,0 +1,566 @@
+"""UI tests for restcollector's Configuration page (Accounts and Logging tabs), in a real browser.
+
+The node harness tests prove the form's logic and wording against made-up answers; these prove
+what only a browser against a real splunkd shows: an account made on the page lands in splunkd
+(its secret in the secret store, never in the page), editing with a blank password keeps the
+stored one, an account that collectors use cannot be deleted, the tabs work from the keyboard,
+and a user without the admin role gets a read-only page.
+
+The log level is a setting that ships with the app and that the sandbox cannot put back, so no
+test here saves one for real: the save is answered in the browser (``page.route``) and the test
+checks that splunkd's value did not change.
+
+Accounts are ``splktest_*`` names, removed afterwards through the endpoint (see ``accounts``).
+"""
+
+import json
+import os
+
+import pytest
+from playwright.sync_api import expect
+
+from splk import ui as splk_ui
+from splk.sandbox import new_name
+
+import restcollector_sa_testkeys as sa_keys
+from restcollector_ui_helpers import APP, error_answer
+
+VIEW = "configuration"
+ROOT = "#restcollector-configuration"
+# The accounts panel after its data arrived: a table, the empty message or the refusal.
+READY = ", ".join("%s #rc-panel-accounts %s" % (ROOT, part) for part in ("table", ".rc-empty", ".rc-forbidden"))
+SETTINGS = "**/services/restcollector/settings*"
+PASSWORD = "Pw-ui-4417-xQ"
+READ_ONLY = ("You can see this page but not change it: only the admin and sc_admin roles, or a role with the admin_all_objects capability, can add, change or delete "
+             "accounts and change the log level.")
+
+
+def _row(page, name):
+    return page.locator('%s tr[data-name="%s"]' % (ROOT, name))
+
+
+def _accept_next_dialog(page, seen=None):
+    def handle(dialog):
+        if seen is not None:
+            seen.append(dialog.message)
+        dialog.accept()
+    page.once("dialog", handle)
+
+
+# ------------------------------------------------------------------ tabs
+
+def test_the_tabs_work_from_the_keyboard_and_keep_the_address(open_view, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    accounts, logging = page.locator("#rc-tab-accounts"), page.locator("#rc-tab-logging")
+    expect(accounts).to_have_attribute("aria-selected", "true")
+    expect(accounts).to_have_attribute("tabindex", "0")
+    expect(logging).to_have_attribute("tabindex", "-1")
+    accounts.focus()
+    page.keyboard.press("ArrowRight")
+    expect(logging).to_have_attribute("aria-selected", "true")
+    expect(logging).to_be_focused()
+    expect(page.locator("#rc-panel-logging")).to_be_visible()
+    expect(page.locator("#rc-panel-accounts")).to_be_hidden()
+    assert page.url.endswith("#logging"), page.url
+    shot(page, "configuration-logging")
+    page.keyboard.press("ArrowLeft")
+    expect(accounts).to_have_attribute("aria-selected", "true")
+    page.keyboard.press("End")
+    expect(logging).to_have_attribute("aria-selected", "true")
+    page.keyboard.press("Home")
+    expect(accounts).to_have_attribute("aria-selected", "true")
+    assert page.url.endswith("#accounts"), page.url
+
+
+def test_a_link_to_the_logging_tab_opens_it(open_view, page):
+    first = open_view(APP, VIEW, ready=READY)
+    address = first.url.split("#")[0]
+    page.goto("about:blank")
+    page.goto(address + "#logging")
+    expect(page.locator("#rc-tab-logging")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#rc-loglevel")).to_be_visible()
+
+
+# ------------------------------------------------------------------ accounts
+
+def test_an_account_is_created_edited_and_deleted_on_the_page(open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+
+    # Create: only the chosen type's settings are shown, and a bad value is flagged as it is typed.
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("login")
+    expect(page.locator("#rc-f-login_url")).to_be_visible()
+    page.locator("#rc-f-login_url").fill("http://plain.example.com/login")
+    expect(page.locator("#rc-f-login_url-error")).to_contain_text("https")
+    expect(page.locator("#rc-f-login_url")).to_have_attribute("aria-invalid", "true")
+    shot(page, "configuration-account-form-login")
+    page.locator("#rc-f-authentication").select_option("basic")
+    expect(page.locator("#rc-f-login_url")).to_have_count(0)
+    expect(page.locator("#rc-f-username")).to_be_visible()
+    expect(page.locator("#rc-f-password")).to_have_attribute("type", "password")
+    expect(page.locator("#rc-f-password")).to_have_attribute("autocomplete", "new-password")
+    page.locator("#rc-f-username").fill("splktest-user")
+    page.locator("#rc-f-password").fill(PASSWORD)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("Basic")
+    expect(row.locator(".rc-secrets-cell")).to_have_text("Password: set")
+    assert PASSWORD not in page.content()
+    stored = accounts.stanza(name)
+    assert stored is not None and stored["authentication"] == "basic" and stored["username"] == "splktest-user"
+    assert accounts.secret_names(name) == ["password"]
+    shot(page, "configuration-accounts-list")
+
+    # Edit: a blank password keeps the stored one.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-username")).to_have_value("splktest-user")
+    expect(page.locator("#rc-f-password")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line")).to_have_text("Set")
+    page.locator("#rc-f-username").fill("splktest-user-2")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["username"] == "splktest-user-2"
+    assert accounts.secret_names(name) == ["password"]
+    assert PASSWORD not in page.content()
+
+    # Delete.
+    seen = []
+    _accept_next_dialog(page, seen)
+    _row(page, name).locator(".rc-delete").click()
+    expect(_row(page, name)).to_have_count(0)
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Deleted the account "%s".' % name)
+    assert len(seen) == 1 and name in seen[0]
+    assert accounts.stanza(name) is None
+    assert accounts.secret_names(name) == []
+    assert page_log(page).page_errors == []
+
+
+def test_a_named_secret_is_listed_by_name_and_can_be_replaced_or_deleted(open_view, accounts):
+    name = accounts.create(authentication="none", secrets={"apikey": "key-ui-5512-zT"})
+    page = open_view(APP, VIEW, ready=READY)
+    row = _row(page, name)
+    expect(row.locator(".rc-secrets-cell")).to_have_text("apikey: set")
+    assert "key-ui-5512-zT" not in page.content()
+    row.locator(".rc-edit").click()
+    item = page.locator('%s .rc-named-item[data-secret="apikey"]' % ROOT)
+    expect(item).to_have_count(1)
+    item.locator(".rc-secret-remove").click()
+    expect(item).to_contain_text("Will be deleted when you save")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.secret_names(name) == []
+
+
+def test_cancel_and_escape_ask_before_discarding_what_was_typed(open_view, accounts):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    expect(page.locator("#rc-f-name")).to_be_focused()
+    # Nothing typed: Escape closes it without asking.
+    page.keyboard.press("Escape")
+    expect(page.locator(ROOT + " .rc-form")).to_have_count(0)
+    expect(page.locator(ROOT + " .rc-add")).to_be_focused()
+    # Typed: it asks, and a refusal keeps the form and the text.
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill("half-done")
+    asked = []
+    page.once("dialog", lambda dialog: (asked.append(dialog.message), dialog.dismiss()))
+    page.locator(ROOT + " .rc-cancel").click()
+    expect(page.locator("#rc-f-name")).to_have_value("half-done")
+    assert len(asked) == 1
+    _accept_next_dialog(page)
+    page.locator(ROOT + " .rc-cancel").click()
+    expect(page.locator(ROOT + " .rc-form")).to_have_count(0)
+
+
+def test_an_account_a_collector_uses_cannot_be_deleted_and_the_refusal_names_it(
+        open_view, accounts, collector, shot):
+    name = accounts.create(authentication="none")
+    made = collector(account=name)
+    page = open_view(APP, VIEW, ready=READY)
+    _accept_next_dialog(page)
+    _row(page, name).locator(".rc-delete").click()
+    alert = page.locator(ROOT + " .rc-alert-text")
+    expect(alert).to_contain_text(made.stanza)
+    expect(alert).to_contain_text("is used by")
+    shot(page, "configuration-account-in-use")
+    expect(_row(page, name)).to_have_count(1)
+    assert accounts.stanza(name) is not None
+
+
+def test_the_servers_refusal_is_shown_in_the_form_and_the_typing_is_kept(open_view, accounts):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("basic")
+    page.locator("#rc-f-username").fill("bad:colon")
+    page.locator("#rc-f-password").fill(PASSWORD)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-form-error")).not_to_have_text("")
+    expect(page.locator("#rc-f-username-error")).not_to_have_text("")
+    expect(page.locator(ROOT + " .rc-save")).to_be_enabled()
+    expect(page.locator("#rc-f-password")).to_have_value(PASSWORD)
+    assert accounts.stanza(name) is None
+
+
+# ----------------------------------------------- Google service account
+
+GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
+KEY_RUNS = None
+
+
+def _key_runs():
+    pem = sa_keys.pem(2048)
+    body = "".join(pem.splitlines()[1:-1])
+    return [body[i:i + 16] for i in range(0, len(body) - 16, 40)]
+
+
+def _fill_google(page, name):
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("google_service_account")
+    page.locator("#rc-f-scopes").fill(GOOGLE_SCOPE)
+
+
+def test_a_google_account_is_made_by_pasting_the_key_and_the_key_is_never_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    key = page.locator("#rc-f-service_account_key")
+    expect(key).to_have_attribute("type", "password")
+    expect(page.locator(ROOT + ' [data-fid="key-file"]')).to_have_text("Choose key file")
+    shot(page, "configuration-account-form-google")
+    # A key of the wrong kind is refused beside the field, before anything is sent.
+    key.fill(json.dumps({"type": "authorized_user"}))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_contain_text("is not a service account key file")
+    assert accounts.stanza(name) is None
+    key.fill(sa_keys.key_file_json(2048))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("Google service account")
+    expect(row.locator(".rc-secrets-cell")).to_have_text("Service account key (JSON): set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "google_service_account" and stored["scopes"] == GOOGLE_SCOPE
+    assert accounts.secret_names(name) == ["service_account_key"]
+    content = page.content()
+    for run in _key_runs():
+        assert run not in content
+    # Editing: the key shows as set, never its value, and a blank field keeps it.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-service_account_key")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line")).to_have_text("Set")
+    page.locator("#rc-f-subject").fill("boss@example.com")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["subject"] == "boss@example.com"
+    assert accounts.secret_names(name) == ["service_account_key"]
+    for run in _key_runs():
+        assert run not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_a_google_account_is_made_with_the_choose_key_file_button(open_view, accounts, tmp_path):
+    name = new_name("acct")
+    accounts.track(name)
+    path = os.path.join(str(tmp_path), "key.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(sa_keys.key_file_json(2048))
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    page.locator(ROOT + ' [data-fid="key-file-input"]').set_input_files(path)
+    expect(page.locator("#rc-f-service_account_key-file")).to_have_text("Key file chosen: key.json")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    assert accounts.secret_names(name) == ["service_account_key"]
+    for run in _key_runs():
+        assert run not in page.content()
+
+
+def test_a_key_file_over_64_kib_is_refused_without_being_read(open_view, accounts, tmp_path):
+    name = new_name("acct")
+    accounts.track(name)
+    path = os.path.join(str(tmp_path), "big.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(" " * (64 * 1024 + 1))
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    page.locator(ROOT + ' [data-fid="key-file-input"]').set_input_files(path)
+    expect(page.locator("#rc-f-service_account_key-file")).to_contain_text("is over 64 KiB")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_have_text("Service account key (JSON) is required.")
+    assert accounts.stanza(name) is None
+
+
+def test_the_servers_refusal_of_a_key_is_shown_beside_the_key_field(open_view, accounts):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    _fill_google(page, name)
+    # Passes the page's own checks; only the endpoint refuses it (a token_uri on another host).
+    page.locator("#rc-f-service_account_key").fill(
+        sa_keys.key_file_json(2048, token_uri="https://example.invalid/token"))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-service_account_key-error")).to_contain_text("other hosts are refused")
+    expect(page.locator(ROOT + " .rc-save")).to_be_enabled()
+    assert accounts.stanza(name) is None
+    for run in _key_runs():
+        assert run not in page.locator(ROOT + " .rc-form-error").inner_text()
+
+
+# ------------------------------------------------------------------ logging
+
+def _level(client):
+    return client.request("GET", "/services/restcollector/settings")["logging"]["loglevel"]
+
+
+# ----------------------------------------------------------- OAuth
+
+CLIENT_SECRET = "ui-client-secret-7391"
+
+
+def test_an_oauth_account_is_made_with_the_rotation_box_and_no_secret_is_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("oauth")
+    expect(page.locator('label[for="rc-f-login_url"]')).to_contain_text("Token URL")
+    box = page.locator("#rc-f-rotate_refresh_token")
+    expect(box).to_have_attribute("type", "checkbox")
+    expect(box).not_to_be_checked()
+    expect(page.locator("#rc-f-client_secret")).to_have_attribute("type", "password")
+    shot(page, "configuration-account-form-oauth")
+    # The token URL and the client secret are required: nothing is sent without them.
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-login_url-error")).to_have_text("Token URL is required.")
+    expect(page.locator("#rc-f-client_secret-error")).to_have_text("Client secret is required.")
+    assert accounts.stanza(name) is None
+    page.locator("#rc-f-login_url").fill("https://idp.example.test/oauth/token")
+    page.locator("#rc-f-client_secret").fill(CLIENT_SECRET)
+    box.check()
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("OAuth")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Client secret: set")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Refresh token: not set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "oauth" and stored["rotate_refresh_token"] in ("true", "1")  # the conf REST shows a boolean as 1
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    # Editing shows the box ticked and the secret as set, never its value.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-rotate_refresh_token")).to_be_checked()
+    expect(page.locator("#rc-f-client_secret")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line").first).to_have_text("Set")
+    page.locator("#rc-f-rotate_refresh_token").uncheck()
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["rotate_refresh_token"] in ("false", "0")
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_the_rotation_box_is_reached_with_tab_and_toggled_with_space(open_view, accounts):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-authentication").select_option("oauth")
+    box = page.locator("#rc-f-rotate_refresh_token")
+    box.focus()
+    page.keyboard.press("Space")
+    expect(box).to_be_checked()
+    page.keyboard.press("Space")
+    expect(box).not_to_be_checked()
+
+
+def test_saving_the_log_level_posts_the_choice_and_says_when_it_applies(open_view, sandbox, shot):
+    before = _level(sandbox.client)
+    wanted = "WARNING" if before != "WARNING" else "ERROR"
+    sent = []
+
+    def answer(route):
+        if route.request.method == "POST":
+            sent.append(route.request.post_data)
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps({"logging": {"loglevel": wanted}, "can_edit": True}))
+        else:
+            route.continue_()
+
+    page = open_view(APP, VIEW, ready=READY)
+    page.route(SETTINGS, answer)
+    page.locator("#rc-tab-logging").click()
+    select = page.locator("#rc-loglevel")
+    expect(select).to_have_value(before)
+    expect(page.locator(ROOT + " .rc-save-level")).to_be_disabled()
+    select.select_option(wanted)
+    expect(page.locator(ROOT + " .rc-save-level")).to_be_enabled()
+    page.locator(ROOT + " .rc-save-level").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text(
+        "Saved. Runs that start from now use %s." % wanted.capitalize())
+    shot(page, "configuration-logging-saved")
+    assert [json.loads(body) for body in sent] == [{"loglevel": wanted}]
+    # The answer was given in the browser: the shipped setting is as it was.
+    assert _level(sandbox.client) == before
+
+
+def test_a_refused_log_level_save_is_an_alert_and_keeps_the_choice(open_view, sandbox):
+    before = _level(sandbox.client)
+    wanted = "DEBUG" if before != "DEBUG" else "ERROR"
+    refusal = error_answer(400, "loglevel must be one of DEBUG, INFO, WARNING, ERROR.")
+    page = open_view(APP, VIEW, ready=READY)
+    page.route(SETTINGS, lambda route: route.fulfill(**refusal) if route.request.method == "POST"
+               else route.continue_())
+    page.locator("#rc-tab-logging").click()
+    page.locator("#rc-loglevel").select_option(wanted)
+    page.locator(ROOT + " .rc-save-level").click()
+    expect(page.locator(ROOT + " .rc-alert-text")).to_have_text("loglevel must be one of DEBUG, INFO, WARNING, ERROR.")
+    expect(page.locator("#rc-loglevel")).to_have_value(wanted)
+    expect(page.locator(ROOT + " .rc-save-level")).to_be_enabled()
+    assert _level(sandbox.client) == before
+
+
+# ------------------------------------------------------------------ states and theme
+
+def test_a_user_who_may_not_change_the_configuration_sees_it_read_only(reader_page, web, shot):
+    page = reader_page()
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=ROOT + " .rc-note.rc-on")
+    except splk_ui.UiError as exc:
+        pytest.fail("Read-only session failed: %s" % exc)
+    expect(page.locator(ROOT + " .rc-note")).to_have_text(READ_ONLY)
+    expect(page.locator(ROOT + " .rc-forbidden")).to_have_text("Only the admin and sc_admin roles, or a role with the admin_all_objects capability, can see and change accounts.")
+    expect(page.locator(ROOT + " .rc-add")).to_have_count(0)
+    shot(page, "configuration-read-only-accounts")
+    page.locator("#rc-tab-logging").click()
+    expect(page.locator("#rc-loglevel")).to_be_disabled()
+    expect(page.locator(ROOT + " .rc-save-level")).to_have_count(0)
+    shot(page, "configuration-read-only-logging")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_common_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot, theme):
+    page.route("**/restcollector_common.js*", lambda route: route.abort())
+    page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .rc-alert")
+    shot(page, "configuration-common-script-missing-%s" % theme)
+    alert = page.locator(ROOT + ' .rc-alert[role="alert"]')
+    expect(alert).to_have_count(1)
+    expect(alert).to_contain_text('"restcollector_common"')
+    expect(page.locator(ROOT)).not_to_contain_text("Loading configuration")
+
+
+def test_the_page_follows_the_users_theme_and_loads_its_data_once(open_view):
+    page = open_view(APP, VIEW, ready=READY)
+    stored = page.evaluate(
+        """async () => {
+            const get = async (url) => (await (await fetch(url, {credentials: "same-origin",
+                headers: {"X-Requested-With": "XMLHttpRequest"}})).json()).entry[0].content;
+            const base = "/splunkd/__raw";
+            const user = (await get(base + "/services/authentication/current-context?output_mode=json")).username;
+            return (await get(base + "/servicesNS/" + encodeURIComponent(user)
+                              + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
+        }""")
+    preference = str(stored or "").strip().lower()
+    if preference not in ("light", "dark"):
+        pytest.skip("signed-in user has no light/dark theme preference")
+    other = "light" if preference == "dark" else "dark"
+    fetched = []
+
+    def on_request(request):
+        if request.method == "GET" and request.url.split("?")[0].endswith("/services/restcollector/accounts"):
+            fetched.append(request.frame.url)
+
+    page.on("request", on_request)
+    try:
+        page = open_view(APP, VIEW, theme=other, ready=READY)
+        page.wait_for_timeout(1000)
+    finally:
+        page.remove_listener("request", on_request)
+    assert "theme=%s" % preference in page.url
+    assert len(fetched) == 1, "the accounts were fetched %d times: %r" % (len(fetched), fetched)
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (preference == "dark"), classes
+
+
+# ------------------------------------------------------------------- HMAC
+
+HMAC_KEY = "ui-hmac-key-5527-Qz"
+
+
+def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    algorithm = page.locator("#rc-f-hmac_algorithm")
+    encoding = page.locator("#rc-f-hmac_encoding")
+    expect(page.locator('label[for="rc-f-hmac_algorithm"]')).to_contain_text("Algorithm")
+    expect(algorithm).to_have_value("sha256")
+    expect(encoding).to_have_value("hex")
+    expect(page.locator("#rc-f-hmac_key")).to_have_attribute("type", "password")
+    expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_attribute("placeholder", "${method}\\n${path}\\n${query}\\n${timestamp}\\n${body_sha256}")
+    shot(page, "configuration-account-form-hmac")
+    # The key is required: nothing is sent without it.
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text("HMAC key is required.")
+    assert accounts.stanza(name) is None
+    # From the keyboard: Tab-focus the select, then the arrows choose.
+    algorithm.focus()
+    page.keyboard.press("ArrowDown")
+    expect(algorithm).to_have_value("sha512")
+    encoding.focus()
+    page.keyboard.press("ArrowDown")
+    expect(encoding).to_have_value("base64")
+    page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("HMAC signature")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("HMAC key: set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "hmac"
+    assert stored["hmac_algorithm"] == "sha512" and stored["hmac_encoding"] == "base64"
+    assert accounts.secret_names(name) == ["hmac_key"]
+    assert HMAC_KEY not in page.content() and HMAC_KEY not in json.dumps(stored)
+    # Editing shows the stored words in the selects and the key as set, never its value.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-hmac_algorithm")).to_have_value("sha512")
+    expect(page.locator("#rc-f-hmac_encoding")).to_have_value("base64")
+    expect(page.locator("#rc-f-hmac_key")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line").first).to_have_text("Set")
+    page.locator("#rc-f-hmac_algorithm").select_option("sha1")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    assert accounts.stanza(name)["hmac_algorithm"] == "sha1"
+    assert accounts.secret_names(name) == ["hmac_key"]
+    assert HMAC_KEY not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_the_servers_refusal_of_an_hmac_setting_is_shown_beside_it_and_the_typing_is_kept(open_view, accounts):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
+    page.locator("#rc-f-hmac_string_to_sign").fill("${nope}")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-hmac_string_to_sign-error")).to_contain_text("unknown placeholder")
+    expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_value("${nope}")
+    assert accounts.stanza(name) is None

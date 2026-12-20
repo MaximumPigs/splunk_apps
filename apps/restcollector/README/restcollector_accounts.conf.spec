@@ -7,12 +7,12 @@
 #
 # Secrets are never in this file. They live in storage/passwords in this app's
 # namespace, with the realm restcollector_account_<name> and the secret's name as the
-# user name (`password`, or a named secret such as `apikey`). Create, change and delete
+# user name (`password`, `client_secret`, `refresh_token`, `service_account_key`, `hmac_key`, or a named secret such as `apikey`). Create, change and delete
 # accounts with the app's REST endpoint (/services/restcollector/accounts), which takes
 # the secrets and never returns them; see the README's Accounts.
 
 [<name>]
-authentication = none | basic | login
+authentication = none | basic | login | oauth | google_service_account | hmac
 * How each request of a collector that uses this account is authenticated. Default: none.
 * none: no authentication. The account may still hold named secrets (an API key, for
 * example), which a collector's templates read as ${secret:<name>}.
@@ -20,13 +20,29 @@ authentication = none | basic | login
 * login: signs in once per run at login_url, then sends the token with each request.
 * ${token} is then also available in collect_url, collect_params, collect_headers
 * and collect_body. A 401 answer causes one sign-in again and one retry.
+* oauth: gets an access token at login_url once per run, and sends it with each request.
+* With a refresh token stored, the token comes from a refresh request (to refresh_url, else
+* login_url); if the server refuses that (HTTP 400, 401 or 403) or none is stored, from a
+* token request with auth_request_params and the client secret. ${token} is available as
+* for login. A 401 answer causes one refresh (or one new token request) and one retry.
+* google_service_account: signs a JWT with the service account's key (RS256), exchanges it
+* at the key's token_uri for an access token once per run, and sends Authorization: Bearer
+* with each request. The token is renewed before it expires on a long run. ${token} is
+* available as for login. The key is the secret service_account_key (see below).
+* hmac: signs each request of a collector with an HMAC of its method, path, query, body and a
+* timestamp, keyed with the secret hmac_key, and sends the signature and the timestamp in headers
+* (hmac_signature_header, hmac_timestamp_header, and hmac_nonce_header when set). Every
+* request is signed again with a new timestamp and nonce, so each page and each retry has its
+* own. Nothing is signed in at, and ${token} is not available. A 401 answer causes the key to
+* be read again and one retry. Only the collector's own requests are signed.
 
 username = <string>
 * Used by basic and login. Required for them. For basic it must not hold a colon.
 * The password is the secret `password` of the account (see the header).
 
 login_url = <https URL>
-* Used by login. Required. The URL the sign-in request is POSTed to. Takes no ${...}.
+* Used by login and oauth. Required. The URL the sign-in request (login) or the token request
+* (oauth) is POSTed to. Takes no ${...}.
 
 login_body = <string>
 * Used by login. The sign-in request body, up to 65536 characters; ${username},
@@ -41,16 +57,100 @@ token_from_header = <header name>
 * token_attribute. With neither, the whole response body (trimmed) is the token.
 
 token_attribute = <string>
-* Used by login. The dotted path of the token in a JSON sign-in response, for
-* example data.token. Set this or token_from_header.
+* Used by login and oauth. The dotted path of the token in a JSON sign-in or token response,
+* for example data.token. For login set this or token_from_header. For oauth the default is
+* access_token.
 
 auth_header = <header name>
-* Used by login. The request header that carries the token. Default: Authorization.
+* Used by login and oauth. The request header that carries the token. Default: Authorization.
 
 authorize_expression = <string>
-* Used by login. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
+* Used by login and oauth. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
 
 auth_request_headers = <JSON array>
-* Used by login. Headers sent with the sign-in request only, as a JSON array of
-* {"name": "...", "value": "..."} objects. Up to 50. ${username}, ${password} and
-* ${secret:<name>} are replaced in values.
+* Used by login and oauth. Headers sent with the sign-in request (login) or with the token and
+* refresh requests (oauth) only, as a JSON array of {"name": "...", "value": "..."}
+* objects. Up to 50. ${username}, ${password} and ${secret:<name>} are replaced in values
+* (oauth: ${secret:<name>} only).
+
+scopes = <string>
+* Used by google_service_account. Required. The OAuth scopes the token is for, separated by
+* spaces or commas (each is stored once, with single spaces). At most 50 scopes and 4096
+* characters. Example: https://www.googleapis.com/auth/admin.directory.user.readonly
+
+subject = <email address>
+* Used by google_service_account. Optional. The user the service account acts as
+* (domain-wide delegation), sent as the JWT's sub claim. Blank: the service account itself.
+* The service account's JSON key file is the secret `service_account_key` of the account.
+
+auth_request_params = <JSON array>
+* Used by oauth. The form fields of the token request, sent as application/x-www-form-urlencoded:
+* a JSON array of {"name": "...", "value": "..."} objects. Up to 50. ${secret:<name>} is
+* replaced in values. Put the client id here. A name that repeats, or that is the
+* client_secret_param, is refused: the app adds the client secret itself.
+* Default: [{"name": "grant_type", "value": "client_credentials"}]
+
+client_secret_param = <string>
+* Used by oauth. The name of the form field the client secret (the secret `client_secret`)
+* is sent as, in the token request and in the refresh request. It cannot be refresh_token (the
+* refresh request sends the refresh token under that name). Default: client_secret
+
+refresh_token_field = <string>
+* Used by oauth. The dotted path of the refresh token in the token or refresh response.
+* Default: refresh_token
+
+rotate_refresh_token = true | false
+* Used by oauth. When true, every new refresh token the server returns is saved as the
+* secret `refresh_token` of the account, so the next run starts from it. When false nothing is
+* ever written back: a refresh token the server returns is used for that run only.
+* Default: false
+
+refresh_url = <https URL>
+* Used by oauth. Optional. The URL the refresh request is POSTed to. Takes no ${...}.
+* Default: login_url
+
+refresh_grant_params = <JSON array>
+* Used by oauth. The form fields of the refresh request, as for auth_request_params. The app
+* adds refresh_token=<the stored token> and the client secret itself, so a field named
+* refresh_token or client_secret_param is refused. Up to 50.
+* Default: [{"name": "grant_type", "value": "refresh_token"}]
+* The secrets of an oauth account are `client_secret` (required) and `refresh_token` (optional,
+* an admin may set it, and a run saves each new one with rotate_refresh_token = true).
+* Neither can be used as ${secret:...} in a template: the app sends them to the token server only.
+
+hmac_algorithm = sha256 | sha512 | sha1
+* Used by hmac. The hash the signature is made with. Case does not matter. Default: sha256
+
+hmac_encoding = hex | base64
+* Used by hmac. How the signature is written: hex is lower-case hexadecimal, base64 is
+* standard base64 with padding. Default: hex
+
+hmac_string_to_sign = <string>
+* Used by hmac. The text that is signed, up to 8192 characters, on one line. ${method} (upper
+* case), ${path} (the URL's path as sent, / when empty), ${query} (the query with its
+* parameters sorted by name, then value, and URL-encoded with + for a space), ${body} (the
+* request body, empty when there is none), ${body_sha256} (the hex SHA-256 of the body's
+* bytes, of nothing when there is no body), ${timestamp} (epoch seconds), ${nonce} (32
+* random hex characters, new for each request) and ${secret:<name>} are replaced. A line
+* break is typed as \n and a backslash as \\, in the typed text only: a value that holds a
+* backslash and an n is never changed. A real line break in the setting is refused.
+* ${secret:hmac_key} cannot be used.
+* Default: ${method}\n${path}\n${query}\n${timestamp}\n${body_sha256}
+
+hmac_signature_header = <header name>
+* Used by hmac. The request header the signature is sent in. Default: X-Signature
+
+hmac_signature_expression = <string>
+* Used by hmac. The value of hmac_signature_header. It must contain ${signature}; ${timestamp}
+* and ${nonce} are also replaced. Example: HMAC ${signature}. Default: ${signature}
+
+hmac_timestamp_header = <header name>
+* Used by hmac. The request header the timestamp (epoch seconds) is sent in. It always is.
+* Default: X-Timestamp
+
+hmac_nonce_header = <header name>
+* Used by hmac. Optional. The request header the nonce is sent in. Blank: no nonce header.
+* When hmac_string_to_sign uses ${nonce}, this must be set or hmac_signature_expression must
+* hold ${nonce}, or the account is refused: the server could not check the signature.
+* The key of an hmac account is the secret `hmac_key` (required). Its text is used as typed
+* (its UTF-8 bytes), and it cannot be used as ${secret:...} in a template.

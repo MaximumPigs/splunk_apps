@@ -40,22 +40,24 @@ import re
 import xml.parsers.expat
 from collections import namedtuple
 
+import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_paginationcore as paging
+import restcollector_schema as schema
 import restcollector_template_core as template
 from restcollector_core import SettingError
 
 # ---------------------------------------------------------------- limits
 
-DISCOVER_TYPES = ("none", "item_list", "json_response", "http_request")
-FORMATS = ("json", "ndjson", "xml", "text")
-DEFAULT_FORMAT = "json"
+DISCOVER_TYPES = schema.choices("discover_type")
+FORMATS = schema.choices("discover_response_format")
+DEFAULT_FORMAT = schema.default("discover_response_format")
 # A run collects one request per item, one after another, so the number of
 # items is the number of requests: a fixed ceiling rather than a setting.
 MAX_ITEMS = 1000
 MAX_ITEM_CHARS = 65536
-MAX_STATIC_CHARS = 262144
-MAX_REMOVALS = 100
+MAX_STATIC_CHARS = schema.max_length("discover_items")
+MAX_REMOVALS = schema.max_entries("remove_discover_fields")
 MAX_REMOVAL_LENGTH = 256
 MAX_XML_DEPTH = 64
 MAX_XML_ELEMENTS = 200000
@@ -341,9 +343,12 @@ def parse_discover(raw, settings, auth=None):
         raise _renamed(exc, "", "")
     pagination = paging.parse_pagination(raw, "discover_")
     if auth is not None and auth.type != "none":
-        if any(name.lower() == auth.auth_header.lower() for name, _ in request.headers):
-            raise SettingError("discover_headers", "the %s header is set by authentication; "
-                                                   "remove it from the headers" % auth.auth_header)
+        taken = {name.lower() for name in auth_core.auth_headers(auth)}
+        for name, _ in request.headers:
+            if name.lower() in taken:
+                shown = [h for h in auth_core.auth_headers(auth) if h.lower() == name.lower()][0]
+                raise SettingError("discover_headers", "the %s header is set by authentication; "
+                                                       "remove it from the headers" % shown)
     return Discover(kind, None, data_field, item_field, request, pagination, fmt, removals, uses)
 
 

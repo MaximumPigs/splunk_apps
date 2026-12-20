@@ -404,3 +404,54 @@ def test_a_sign_in_post_answered_307_is_refused_and_its_body_is_not_resent():
     with pytest.raises(core.RedirectRefused):
         http.fetch(prepared(start, "POST", (), b"password=pw"), 5, opener, setting="login_url")
     assert len(scripted.seen) == 1
+
+
+# ----------------------------------------------- the start of an error body
+
+def status_error(code, body, **kwargs):
+    opener, _ = opener_for({"https://a.example.test/x": reply(code, body)})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener, **kwargs)
+    return info.value
+
+
+def test_by_default_no_error_body_is_kept():
+    assert status_error(400, b'{"error":"invalid_grant"}').body == b""
+
+
+def test_error_cap_keeps_at_most_that_many_bytes_of_a_4xx_body():
+    error = status_error(400, b"x" * 10000, error_cap=4096)
+    assert error.body == b"x" * 4096 and "xxxx" not in str(error)
+    assert status_error(401, b'{"error":"invalid_client"}', error_cap=4096).body == b'{"error":"invalid_client"}'
+
+
+@pytest.mark.parametrize("code", [500, 503])
+def test_error_cap_keeps_nothing_of_a_5xx_answer(code):
+    assert status_error(code, b'{"error":"x"}', error_cap=4096).body == b""
+
+
+def test_an_error_without_a_body_stream_still_gives_the_status():
+    """On Python 3.9 an HTTPError built with fp=None raises KeyError from attribute probes."""
+    message = email.message.Message()
+    exc = urllib.error.HTTPError("https://a.example.test/x", 400, "bad", message, None)
+    opener, _ = opener_for({"https://a.example.test/x": exc})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener, error_cap=4096)
+    assert info.value.status == 400 and info.value.body == b""
+
+
+def test_a_body_that_fails_to_read_does_not_lose_the_status():
+    class Broken(io.BytesIO):
+        def read(self, *args):
+            raise OSError("reset")
+    message = email.message.Message()
+    exc = urllib.error.HTTPError("https://a.example.test/x", 400, "bad", message, Broken(b"x"))
+    opener, _ = opener_for({"https://a.example.test/x": exc})
+    with pytest.raises(core.HTTPStatusError) as info:
+        http.fetch(prepared(), 5, opener, error_cap=4096)
+    assert info.value.status == 400 and info.value.body == b""
+
+
+def test_the_status_error_body_is_bytes_only():
+    assert core.HTTPStatusError(400, (), "text").body == b""
+    assert core.HTTPStatusError(400, (), b"ab").body == b"ab"

@@ -39,21 +39,22 @@ from collections import namedtuple
 
 import restcollector_core as core
 import restcollector_paginationcore as paging
+import restcollector_schema as schema
 from restcollector_core import SettingError
 
-RETRY_TYPES = ("backoff", "static", "disabled")
-DEFAULT_TYPE = "backoff"
-DEFAULT_INTERVAL_MS = 1000
-MAX_INTERVAL_MS = 20000
-DEFAULT_LIMIT = 5
-MAX_LIMIT = 20
-DEFAULT_MULTIPLIER = 2.0
-MAX_MULTIPLIER = 10
-DEFAULT_MAX_INTERVAL_MS = 20000
-MAX_MAX_INTERVAL_MS = 900000
-DEFAULT_CODES = (429, 503)
-MAX_CODES = 50
-DEFAULT_AFTER_HEADER = "Retry-After"
+RETRY_TYPES = schema.choices("retry_type")
+DEFAULT_TYPE = schema.default("retry_type")
+DEFAULT_INTERVAL_MS = int(schema.default("retry_interval_ms"))
+MAX_INTERVAL_MS = schema.bounds("retry_interval_ms")[1]
+DEFAULT_LIMIT = int(schema.default("retry_limit"))
+MAX_LIMIT = schema.bounds("retry_limit")[1]
+DEFAULT_MULTIPLIER = float(schema.default("retry_multiplier"))
+MAX_MULTIPLIER = schema.bounds("retry_multiplier")[1]
+DEFAULT_MAX_INTERVAL_MS = int(schema.default("retry_max_interval_ms"))
+MAX_MAX_INTERVAL_MS = schema.bounds("retry_max_interval_ms")[1]
+DEFAULT_CODES = tuple(int(code) for code in schema.default("retry_codes").split(","))
+MAX_CODES = schema.max_entries("retry_codes")
+DEFAULT_AFTER_HEADER = schema.default("retry_after_header")
 # The longest a server may ask a run to wait. A longer request is not waited
 # for: the next scheduled run tries again instead.
 MAX_RETRY_AFTER_SECONDS = 20

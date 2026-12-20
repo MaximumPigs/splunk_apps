@@ -58,7 +58,7 @@ class Transport:
             # A body stream, as the real opener always supplies: on Python 3.9 an
             # HTTPError built with fp=None raises KeyError from close().
             raise urllib.error.HTTPError(
-                request.full_url, answer.status, "scripted", answer.headers, io.BytesIO(b""))
+                request.full_url, answer.status, "scripted", answer.headers, io.BytesIO(answer.body.getvalue()))
         return answer
 
 
@@ -123,14 +123,16 @@ def with_account(params, secrets=None):
     return params, None
 
 
-def run(env, transport, params=None, now=NOW, writer=None, secrets=None, fake=None):
+def run(env, transport, params=None, now=NOW, writer=None, secrets=None, fake=None,
+        write_secret=None):
     params, read_account = with_account(dict({"collect_url": URL, "interval": "60"}, **(params or {})),
                                         secrets)
     writer = writer or FakeWriter()
     fake = fake or FakeTime()
     ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=now,
                     flush=lambda: None, read_secret=secrets.get if secrets is not None else None,
-                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake)
+                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake,
+                    write_secret=write_secret)
     run.fake = fake
     return ok, writer
 

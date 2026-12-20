@@ -1,0 +1,17 @@
+<!--
+  Simple XML hosting the page script: accounts and the log level are edited in
+  forms, which Dashboard Studio cannot express. See inputs.xml for why
+  version="1.1", why restcollector_common.js comes first and why this file is ASCII
+  with no XML declaration.
+-->
+<dashboard version="1.1" script="restcollector_common.js, restcollector_configuration.js" stylesheet="restcollector.css" hideEdit="true">
+  <label>Configuration</label>
+  <description>The accounts collectors sign in with, and the log level of the collectors.</description>
+  <row>
+    <panel>
+      <html>
+        <div id="restcollector-configuration">Loading configuration...</div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

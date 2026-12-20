@@ -15,7 +15,7 @@
 # the License.
 
 """Reads one secret of an account from Splunk's storage/passwords with the
-input's own session.
+input's own session, and writes one back (a rotated refresh token).
 
 The only part of authentication that talks to splunkd, and it does so through
 the vendored Splunk SDK (``splunklib.client``) with the input's session key, in
@@ -134,3 +134,46 @@ def make_reader(server_uri, session_key, account, transport=None):
             raise SecretStoreError(0)  # an entry without a password is not "missing"
         return value
     return read
+
+
+def write_entry(service, realm, name, value):
+    """Create the secret ``name`` of ``realm``, or replace it when it exists.
+
+    The one copy of this call: the accounts endpoint saves a secret with it and so does
+    a run that saves a rotated refresh token. Raises the SDK's ``HTTPError`` for the
+    caller to map to its own error (never passed on: its text can hold the path)."""
+    try:
+        service.storage_passwords.create(value, name, realm)
+    except binding.HTTPError as exc:
+        if exc.status != 409:
+            raise
+        key = binding.UrlEncoded(
+            urllib.parse.quote(entity_name(realm, name), safe=""), skip_encode=True)
+        client.StoragePassword(
+            service, binding.UrlEncoded("storage/passwords/", skip_encode=True) + key,
+            skip_refresh=True).update(password=value)
+
+
+def make_writer(server_uri, session_key, account, transport=None):
+    """``write(name, value)``: save a secret of ``account`` with the input's own
+    session key, in the account's realm and the app's namespace. Raises
+    ``SecretStoreError`` with the HTTP status only (0 when there is none); a 403
+    is kept as 403, so a role that lacks the capability can be told so."""
+    realm = account_realm(account)
+    statuses = []
+    service = make_service(server_uri, session_key, SecretStoreError, transport, statuses)
+
+    def write(name, value):
+        del statuses[:]
+        try:
+            write_entry(service, realm, name, value)
+        except SecretStoreError:
+            raise
+        except binding.HTTPError as exc:
+            raise SecretStoreError(exc.status) from None
+        except Exception:
+            # As in read: a malformed answer or a dropped connection raises a varied
+            # set, and none may carry its text (it can hold the request path) out.
+            failed = [status for status in statuses if status >= 400]
+            raise SecretStoreError(failed[-1] if failed else 0) from None
+    return write
