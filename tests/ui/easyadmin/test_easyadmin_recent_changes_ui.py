@@ -92,7 +92,7 @@ def test_a_change_is_listed_and_the_filters_narrow_the_table(sandbox, role, open
     shot(page, "recent_changes-filtered-by-action")
     _pick(page, "Action", "edit_role")
     row.wait_for()
-    assert not page.get_by_text(CHECKING).is_visible()
+    expect(page.get_by_text(CHECKING)).to_be_hidden()
     assert page_log(page).page_errors == []
 
 
@@ -104,7 +104,7 @@ def test_a_range_with_no_changes_says_so(web, page, shot):
     page.get_by_text(EMPTY).wait_for()
     shot(page, "recent_changes-empty")
     # The explanation about access is not shown to someone who has access.
-    assert not page.locator(NO_ACCESS).is_visible()
+    expect(page.locator(NO_ACCESS)).to_be_hidden()
 
 
 def test_a_user_who_cannot_search_internal_is_told_why(sandbox, web, shot):
@@ -125,10 +125,10 @@ def test_a_user_who_cannot_search_internal_is_told_why(sandbox, web, shot):
     # No table, no filters, and no "no changes" message: there is nothing to filter or to count.
     page.wait_for_timeout(1500)
     # (Splunk keeps a panel whose token is unmet in the page, hidden: so check what is visible.)
-    assert not page.locator(TABLE + " table").is_visible()
-    assert not page.locator('.input-dropdown label:text-is("User")').is_visible()
-    assert not page.get_by_text(EMPTY).is_visible()
-    assert not page.get_by_text(CHECKING).is_visible()
+    expect(page.locator(TABLE + " table")).to_be_hidden()
+    expect(page.locator('.input-dropdown label:text-is("User")')).to_be_hidden()
+    expect(page.get_by_text(EMPTY)).to_be_hidden()
+    expect(page.get_by_text(CHECKING)).to_be_hidden()
 
 
 def test_the_table_fits_its_panel_at_1280_px(open_view, shot):
@@ -165,8 +165,8 @@ def test_the_page_says_it_is_checking_access_while_the_check_runs(web, page, sho
         pytest.fail(str(exc))
     shot(page, "recent_changes-checking")
     assert held, "the access check was never dispatched"
-    assert not page.locator(NO_ACCESS).is_visible()
-    assert not page.locator(CHECK_FAILED).is_visible()
+    expect(page.locator(NO_ACCESS)).to_be_hidden()
+    expect(page.locator(CHECK_FAILED)).to_be_hidden()
     for route in held:
         route.abort()
 
@@ -183,9 +183,9 @@ def test_a_check_that_splunk_refuses_says_so_and_what_to_do(web, page, shot):
     expect(page.locator("body")).to_contain_text("Reload the page")
     expect(page.locator("body")).to_contain_text("ask an administrator")
     # Not "checking" for ever, and nothing to filter.
-    assert not page.get_by_text(CHECKING).is_visible()
-    assert not page.locator('.input-dropdown label:text-is("User")').is_visible()
-    assert not page.locator(NO_ACCESS).is_visible()
+    expect(page.get_by_text(CHECKING)).to_be_hidden()
+    expect(page.locator('.input-dropdown label:text-is("User")')).to_be_hidden()
+    expect(page.locator(NO_ACCESS)).to_be_hidden()
 
 
 _DARK_JS = """() => {

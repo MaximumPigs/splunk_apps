@@ -705,10 +705,10 @@ def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
     # The Settings tab has no hide boxes. Its row under the toolbar holds only the Hidden: note
     # (item 183) and is not shown while that is empty, so there is no blank strip.
     assert page.locator(ROOT + " .ea-view-options input").count() == 0
-    assert not page.locator(ROOT + " .ea-view-options").is_visible()
+    expect(page.locator(ROOT + " .ea-view-options")).to_be_hidden()
     _open_tab(page, "Roles")
     assert page.locator(ROOT + " .ea-view-options input").count() == 2
-    assert page.locator(ROOT + " .ea-view-options").is_visible()
+    expect(page.locator(ROOT + " .ea-view-options")).to_be_visible()
 
 
 def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
