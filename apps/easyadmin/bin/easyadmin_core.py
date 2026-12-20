@@ -49,6 +49,7 @@ Must remain valid on Python 3.9 as well as 3.13: no match statements, no
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 
 try:  # Python 3
@@ -57,6 +58,22 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
     from urlparse import parse_qs
 
 logger = logging.getLogger("easyadmin")
+
+
+class AuditFormatter(logging.Formatter):
+    """easyadmin.log's line format, with a time that does not depend on who made the request.
+
+    splunkd runs each request in the requesting user's time zone, so ``%(asctime)s`` (local time)
+    wrote an administrator's lines on that user's clock: an account set to Australia/Sydney logged
+    11 hours ahead of every other line, Splunk indexed those lines in the future, and Recent changes
+    and every search up to "now" left them out (observed on 10.6.1). The time is UTC with its offset
+    stated, so Splunk reads it right on a host in any zone. The offset is attached to the time and
+    not a token of its own: every expression in props.conf skips the date and time as two words.
+    """
+
+    def formatTime(self, record, datefmt=None):
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(record.created))
+        return "%s,%03d+0000" % (stamp, min(int(record.msecs), 999))
 
 # ---------------------------------------------------------------- the tabs
 #

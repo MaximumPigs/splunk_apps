@@ -72,7 +72,7 @@ def _configure_logging():
     try:
         path = os.path.join(os.environ["SPLUNK_HOME"], "var", "log", "splunk", "easyadmin.log")
         handler = logging.handlers.RotatingFileHandler(path, maxBytes=5 * 1024 * 1024, backupCount=2)
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        handler.setFormatter(core.AuditFormatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
     except Exception:  # pylint: disable=broad-except
         logger.addHandler(logging.NullHandler())
