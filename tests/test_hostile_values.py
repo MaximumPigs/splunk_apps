@@ -41,6 +41,7 @@ import restcollector_retrycore as retry
 import restcollector_settingscore as settingscore
 import restcollector_statecore as state
 import restcollector_template_core as template
+import restcollector_testruncore as testruncore
 from hostile_values import (ALL_KINDS, BYTES, HOSTILE, HOSTILE_CONTENT_TYPES, LIST, NONE, NUMBER,
                             OBJECT, TEXT, texts_at_cap, values_of)
 
@@ -168,6 +169,12 @@ REGISTRY = {
         lambda v: rc.decode_last_run(v), takes=TEXT_ONLY),
     "restcollector_collectorscore.parse_request": reader(
         lambda v: collectorscore.parse_request(v), refusals=(collectorscore.RequestError,)),
+    "restcollector_testruncore.parse_request": reader(
+        lambda v: testruncore.parse_request(v), refusals=(collectorscore.RequestError,)),
+    "restcollector_testruncore.parse_time": reader(
+        lambda v: testruncore.parse_time(v, "earliest"), refusals=(collectorscore.RequestError,)),
+    "restcollector_core.parse_safe_headers": reader(
+        lambda v: rc.parse_safe_headers(v), takes=(NONE, TEXT), refusals=SETTING),
     "restcollector_settingscore.parse_level": reader(
         lambda v: settingscore.parse_level(v), refusals=SETTING),
     "restcollector_discovercore.parse_discover": reader(

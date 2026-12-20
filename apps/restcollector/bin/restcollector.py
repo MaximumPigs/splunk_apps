@@ -185,6 +185,8 @@ class _Progress(object):
         self.page = 0
         self.paginating = False
         self.stage = "run"
+        # The label of the discovered item being collected, or None (a test run shows it).
+        self.item = None
 
 
 class _Fatal(Exception):
@@ -197,11 +199,29 @@ class _Fatal(Exception):
         self.cause = cause
 
 
+class Limits(object):
+    """The caps of a test run (restcollector_testrun): at most ``max_pages`` pages of one
+    discover or collect task. ``notes`` collects what a cap cut short, for the person reading the
+    test. A real run has no limits (``_Run.limits`` is None) and is unchanged."""
+
+    def __init__(self, max_pages):
+        self.max_pages = max_pages
+        self.notes = []
+
+    def reached(self, pages):
+        return pages >= self.max_pages
+
+    def stopped(self, setting, pages, item=None):
+        where = "" if item is None else " for %s" % item
+        self.notes.append("Stopped after %d page%s of %s%s: the run would ask for page %d."
+                          % (pages, "" if pages == 1 else "s", setting, where, pages + 1))
+
+
 class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
     def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried,
-                 tracking=None):
+                 tracking=None, limits=None, redactor=None):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -215,6 +235,10 @@ class _Run(object):
         self.retried = retried
         # Saved state (a _Tracking), or None when state_tracking is off.
         self.tracking = tracking
+        # A test run's caps, or None. A test run also masks with its own redactor; a real one
+        # with the module's.
+        self.limits = limits
+        self.redactor = redactor
 
 
 class _StateFailure(Exception):
@@ -404,7 +428,8 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         for record in records:
             # Only the sink is fatal for a discovered item: a record that cannot
             # be serialised is this item's problem, and fails this item alone.
-            event = Event(data=redactor.redact(record), stanza=run.stanza, time=str(run.latest))
+            event = Event(data=(run.redactor or redactor).redact(record), stanza=run.stanza,
+                          time=str(run.latest))
             _to_sink(run.writer.write_event, item, event)
             page_count += 1
         # Flushed per page, so page 1 is indexed before page 2 is asked for,
@@ -425,6 +450,9 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if isinstance(step, paging.Stop):
             if step.warning:
                 log.warning("collector %s: %s", run.name, step.reason)
+            break
+        if run.limits and run.limits.reached(pages):
+            run.limits.stopped("collect_url", pages, progress.item)
             break
         page = step
     return count, pages, prepared.method
@@ -498,6 +526,9 @@ def _discover_items(run, discover, name):
             if step.warning:
                 log.warning("collector %s: discover: %s", name, step.reason)
             break
+        if run.limits and run.limits.reached(progress.page):
+            run.limits.stopped("discover_url", progress.page)
+            break
         page = step
     return items.items, items.skipped
 
@@ -520,6 +551,7 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
     method = "GET"
     for number, item in enumerate(items, 1):
         label = discovercore.item_label(item, number, total)
+        progress.item = label
         try:
             missing = discovercore.missing_fields(item, list(discover.uses))
             if missing:

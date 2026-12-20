@@ -61,6 +61,12 @@ account = <string>
 * is available when the account's authentication is login, oauth or google_service_account. Neither is available to a
 * collector with no account. See restcollector_accounts.conf.spec.
 
+safe_headers = <string>
+* Header names, separated by commas, whose values a test run shows (for example
+* X-Request-Id, Retry-After). Accept, Content-Length, Content-Type, User-Agent and Host
+* are always shown; every other header value is hidden, and a stored secret is hidden
+* wherever it appears. Up to 50 names. A real run does not use this. Default: none.
+
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
 * A whole response is also cut off after about 10 minutes.

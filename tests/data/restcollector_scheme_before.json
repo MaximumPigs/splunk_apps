@@ -42,6 +42,12 @@
   false
  ],
  [
+  "safe_headers",
+  "Headers a test shows (safe_headers)",
+  "Header names whose values a test run shows, separated by commas. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears. A real run does not use this.",
+  false
+ ],
+ [
   "request_timeout",
   "Timeout in seconds (request_timeout)",
   "Seconds to wait for the server, 1 to 300. Default 30.",

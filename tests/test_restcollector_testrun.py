@@ -1,0 +1,466 @@
+"""Unit tests of a test run of a collector: a scripted transport, a fake clock, a fake store.
+
+The leak sweep (``test_no_secret_of_the_account_is_anywhere_in_the_answer``) was run once against a
+redactor that masks nothing (``monkeypatch`` of ``Redactor.redact``) and failed on every form it
+checks, so it bites. The rest tests new code and so did not fail first.
+"""
+import base64
+import io
+import json
+import logging
+import urllib.error
+import urllib.parse
+
+import pytest
+
+import restcollector as rc
+import restcollector_auth_core as auth_core
+import restcollector_core as core
+import restcollector_statecore as sc
+import restcollector_testrun as tr
+import restcollector_testruncore as tc
+from test_restcollector_input import (  # noqa: F401  (env is a fixture)
+    API, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, env, page_reply)
+
+STANZA = "restcollector://tested"
+MASK = tc.MASK
+
+
+class Store:
+    """A KV store that records what a test does to it."""
+
+    def __init__(self, documents=None):
+        self.documents = dict(documents or {})
+        self.finds = []
+        self.writes = []
+
+    def find(self, key):
+        self.finds.append(key)
+        return self.documents.get(key)
+
+    def save(self, document):
+        self.writes.append(("save", document))
+
+    def delete(self, key):
+        self.writes.append(("delete", key))
+
+
+def go(transport, params=None, secrets=None, account=None, earliest=None, latest=None, stanza=STANZA,
+       store=None, previous=None, fake=None, write_secret=None, wall=None):
+    """One test run. ``secrets`` are the account's stored secrets (a dict); a test that gives some
+    has an account of type ``account`` (default basic, user alice)."""
+    fake = fake or FakeTime()
+    params = dict({"collect_url": API, "interval": "60"}, **(params or {}))
+    read_account = None
+    if secrets is not None:
+        params["account"] = "orders"
+        settings = dict({"authentication": "basic", "username": "alice"}, **(account or {}))
+        read_account = lambda name: dict(settings) if name == "orders" else None  # noqa: E731
+    return tr.run_test(
+        stanza, params, earliest, latest, read_account,
+        secrets.get if secrets is not None else None, lambda: sorted(secrets or {}),
+        write_secret, lambda: store, previous, opener=transport, clock=fake.clock,
+        wall=wall or fake.wall, now=NOW, sleep=fake.wait)
+
+
+def records(count, start=0):
+    return Reply(json.dumps([{"id": n} for n in range(start, start + count)]).encode())
+
+
+def reasons(result):
+    return [(e["stage"], e["page"], e["retry"], e["response"] and e["response"]["status"]) for e in result["exchanges"]]
+
+
+# ---------------------------------------------------------------- basics
+
+def test_a_test_shows_the_request_the_response_and_the_records_and_writes_nothing(env):
+    transport = Transport(Reply(b'[{"id": 1}, {"id": 2}]', headers={"X-Rate": "5"}))
+    store = Store()
+    result = go(transport, {"collect_headers": '[{"name": "X-Trace", "value": "t1"}]', "state_tracking": "true"},
+                store=store)
+    assert result["ok"] is True and result["message"] == "Test finished: 1 request, 2 records."
+    assert result["range"] == {"earliest": NOW - 60, "latest": NOW}
+    [sent] = result["exchanges"]
+    assert (sent["stage"], sent["setting"], sent["page"], sent["retry"], sent["item"]) == \
+        ("collect", "collect_url", 1, 0, None)
+    assert sent["request"]["method"] == "GET" and sent["request"]["url"] == API
+    headers = {h["name"]: h["value"] for h in sent["request"]["headers"]}
+    assert headers["X-Trace"] == MASK and headers["User-Agent"] == core.USER_AGENT
+    assert sent["response"]["status"] == 200 and isinstance(sent["response"]["elapsed_ms"], int)
+    assert {h["name"]: h["value"] for h in sent["response"]["headers"]}["X-Rate"] == MASK
+    assert [json.loads(r["text"]) for r in result["records"]] == [{"id": 1}, {"id": 2}]
+    assert result["records_total"] == 2 and result["notes"] == [] and result["messages"] == []
+    # Nothing was written: the saved state was read and never changed.
+    assert store.finds and store.writes == []
+
+
+
+
+def test_a_failed_answer_shows_its_status_and_headers_and_the_error(env):
+    transport = Transport(Reply(b"nope", status=500, headers={"X-Req": "abc"}))
+    result = go(transport, {"retry_type": "disabled"})
+    assert result["ok"] is False and result["message"] == "the server answered HTTP 500 to the collect_url request"
+    [sent] = result["exchanges"]
+    assert sent["response"]["status"] == 500 and sent["error"] == "the server answered HTTP 500 to the collect_url request"
+    assert {h["name"]: h["value"] for h in sent["response"]["headers"]}["X-Req"] == MASK
+    assert result["records"] == [] and result["records_total"] == 0
+
+
+def test_a_failure_with_no_answer_has_an_error_and_no_response(env):
+    result = go(Transport(TimeoutError()), {"retry_type": "disabled"})
+    [sent] = result["exchanges"]
+    assert sent["response"] is None and sent["error"] == "the server did not answer in time (see request_timeout)"
+    assert result["ok"] is False
+
+
+def test_plain_http_is_refused_and_nothing_is_sent(env):
+    transport = Transport()
+    result = go(transport, {"collect_url": "http://api.example.test/x"})
+    assert result["ok"] is False and "collect_url" in result["message"] and transport.requests == []
+
+
+def test_an_unsaved_test_uses_no_saved_state_and_a_saved_one_reads_its_checkpoint(env):
+    store = Store()
+    result = go(Transport(records(1)), {"state_tracking": "true"}, stanza=None, store=store)
+    assert result["ok"] and store.finds == []
+    result = go(Transport(records(1)), previous=NOW - 500, store=store)
+    assert result["range"] == {"earliest": NOW - 500, "latest": NOW}
+
+
+def test_the_time_range_is_the_one_asked_for(env):
+    assert go(Transport(records(1)), earliest=100, latest=200)["range"] == {"earliest": 100, "latest": 200}
+    assert go(Transport(records(1)), earliest=100)["range"] == {"earliest": 100, "latest": NOW}
+    assert go(Transport(records(1)), latest=1000)["range"] == {"earliest": 940, "latest": 1000}
+    with pytest.raises(sc.RequestError):
+        go(Transport(), earliest=300, latest=200)
+
+
+# ------------------------------------------------------------------ caps
+
+def test_a_paged_collect_stops_after_two_pages_and_says_what_it_did_not_ask_for(env):
+    transport = Transport(
+        page_reply([1, 2], "https://%s/records?cursor=2" % HOST),
+        page_reply([3, 4], "/records?cursor=4"),
+        page_reply([5], None))
+    result = go(transport, {"data_field": "items", "pagination_type": "response_body",
+                            "response_attribute": "next_url"})
+    assert len(transport.requests) == 2 and len(transport.answers) == 1
+    assert [e["page"] for e in result["exchanges"]] == [1, 2]
+    assert result["ok"] is True and result["records_total"] == 4
+    assert result["notes"] == ["Stopped after 2 pages of collect_url: the run would ask for page 3."]
+
+
+def test_more_than_twenty_records_show_twenty_and_count_them_all(env):
+    result = go(Transport(records(57)))
+    assert len(result["records"]) == 20 and result["records_total"] == 57
+    assert "20 of 57 records are shown." in result["notes"]
+    assert result["message"] == "Test finished: 1 request, 57 records."
+
+
+def items_reply(count):
+    return Reply(json.dumps([{"id": n} for n in range(count)]).encode())
+
+
+DISCOVER = {"discover_type": "http_request", "discover_url": "https://%s/items" % HOST,
+            "collect_url": "https://%s/records/${id|urlencode}" % HOST}
+
+
+def test_discover_collects_the_first_three_items_and_labels_each_request(env):
+    transport = Transport(items_reply(5), records(1), records(1), records(1))
+    result = go(transport, DISCOVER)
+    assert result["ok"] is True
+    assert [(e["stage"], e["item"]) for e in result["exchanges"]] == [
+        ("discover", None), ("collect", "item 1 of 3 (id 0)"), ("collect", "item 2 of 3 (id 1)"),
+        ("collect", "item 3 of 3 (id 2)")]
+    assert "Discover found 5 items; the test collected the first 3." in result["notes"]
+    assert len(transport.requests) == 4
+
+
+def test_a_failing_item_fails_the_test_and_the_log_lines_become_messages(env):
+    transport = Transport(items_reply(2), records(1), Reply(b"x", status=500))
+    result = go(transport, dict(DISCOVER, retry_type="disabled"))
+    assert result["ok"] is False and result["message"] == "1 of 2 discovered items failed"
+    assert result["messages"] == ["item 2 of 2 (id 1): failed: the server answered HTTP 500 to the collect_url request"] \
+        or "item 2 of 2 (id 1)" in result["messages"][0]
+    assert result["records_total"] == 1
+
+
+def test_discover_with_no_items_is_a_success_that_says_so(env):
+    result = go(Transport(Reply(b"[]")), DISCOVER)
+    assert result["ok"] is True and "Discover found no items; there was nothing to collect." in result["notes"]
+
+
+def test_discover_stops_at_two_pages_too(env):
+    first = Reply(json.dumps({"items": [{"id": 1}], "next_url": "https://%s/items?p=2" % HOST}).encode())
+    second = Reply(json.dumps({"items": [{"id": 2}], "next_url": "https://%s/items?p=3" % HOST}).encode())
+    transport = Transport(first, second, records(1), records(1))
+    result = go(transport, dict(DISCOVER, discover_data_field="items", discover_pagination_type="response_body",
+                                discover_response_attribute="next_url"))
+    assert [e["stage"] for e in result["exchanges"]] == ["discover", "discover", "collect", "collect"]
+    assert "Stopped after 2 pages of discover_url: the run would ask for page 3." in result["notes"]
+
+
+# ------------------------------------------------------- retries and auth
+
+def test_each_retry_is_marked_with_its_number(env):
+    transport = Transport(Reply(status=503), Reply(status=503), records(1))
+    result = go(transport, {"retry_type": "static", "retry_codes": "503", "retry_limit": "3",
+                            "retry_interval_ms": "100"})
+    assert result["ok"] is True
+    assert reasons(result) == [("collect", 1, 0, 503), ("collect", 1, 1, 503), ("collect", 1, 2, 200)]
+    assert result["exchanges"][0]["error"] == "the server answered HTTP 503 to the collect_url request"
+    assert result["exchanges"][2]["error"] is None
+
+
+LOGGED = {"authentication": "login", "login_url": "https://auth.example.test/login",
+          "token_attribute": "data.token"}
+
+
+def test_a_login_account_shows_the_sign_in_and_hides_the_token(env):
+    token = "tok-Zq81xYv"
+    transport = Transport(Reply(json.dumps({"data": {"token": token}}).encode()), records(1))
+    result = go(transport, secrets={"password": "p4ss-w0rd/9z"}, account=LOGGED)
+    assert [(e["stage"], e["setting"]) for e in result["exchanges"]] == [
+        ("authentication", "login_url"), ("collect", "collect_url")]
+    dump = json.dumps(result)
+    assert token not in dump and "p4ss-w0rd" not in dump and "alice" not in json.dumps(
+        [e["request"]["headers"] for e in result["exchanges"]])
+
+
+def test_a_401_signs_in_again_and_both_sign_ins_show(env):
+    transport = Transport(
+        Reply(json.dumps({"data": {"token": "tok-one-1111"}}).encode()), Reply(status=401),
+        Reply(json.dumps({"data": {"token": "tok-two-2222"}}).encode()), records(1))
+    result = go(transport, {"retry_type": "disabled"}, secrets={"password": "p4ss-w0rd/9z"}, account=LOGGED)
+    assert result["ok"] is True
+    assert [(e["stage"], e["response"]["status"]) for e in result["exchanges"]] == [
+        ("authentication", 200), ("collect", 401), ("authentication", 200), ("collect", 200)]
+    assert "tok-one" not in json.dumps(result) and "tok-two" not in json.dumps(result)
+
+
+def test_a_missing_secret_is_a_failed_test_with_the_fixed_text(env):
+    result = go(Transport(), secrets={}, account={"authentication": "basic", "username": "alice"})
+    assert result["ok"] is False and "no password stored" in result["message"]
+
+
+# ----------------------------------------------------------- time limit
+
+def test_the_test_stops_at_25_seconds_and_says_so(env):
+    fake = FakeTime()
+    transport = Transport(items_reply(3), records(1), records(1), records(1))
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 12  # each request takes 12 s
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, dict(DISCOVER, request_timeout="30"), fake=fake)
+    # Discover ends at 12 s, the first item at 24 s; the second starts with 1 s left; the third is not sent.
+    assert result["ok"] is False and result["message"] == tc.LIMIT_NOTE
+    assert len(transport.requests) == 3
+    assert [r[1] for r in transport.requests][0] <= 25 and transport.requests[2][1] <= 1.0 + 1e-6
+    assert [e["stage"] for e in result["exchanges"]] == ["discover", "collect", "collect"]
+
+
+def test_every_request_timeout_is_shortened_to_the_time_left(env):
+    fake = FakeTime()
+    transport = Transport(records(1))
+    go(transport, {"request_timeout": "300"}, fake=fake)
+    assert transport.requests[0][1] <= tc.TIME_LIMIT
+
+
+def test_a_retry_wait_that_would_end_past_the_limit_is_not_made(env):
+    fake = FakeTime()
+    transport = Transport(Reply(status=503, headers={"Retry-After": "20"}), records(1))
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 10
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, {"retry_type": "static", "retry_codes": "503", "retry_limit": "3",
+                            "honor_retry_after": "true", "request_timeout": "5"}, fake=fake)
+    assert result["ok"] is False and fake.waits == []
+    assert len(transport.requests) == 1
+
+
+# ------------------------------------------------ nothing escapes the test
+
+def test_the_inputs_own_state_is_untouched_by_a_test(env):
+    before = (list(rc.log.handlers), rc.log.propagate, rc.log.level)
+    rc.redactor.add("an-input-secret-1234")
+    try:
+        go(Transport(page_reply([1], "/records?cursor=2"), page_reply([2], None)),
+           {"data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url"},
+           secrets={"password": "p4ss-w0rd/9z"})
+        assert rc.redactor.active and rc.redactor.redact("an-input-secret-1234") == MASK
+        assert (list(rc.log.handlers), rc.log.propagate, rc.log.level) == before
+    finally:
+        rc.redactor.clear()
+
+
+def test_a_test_writes_no_log_line_and_no_file(env, tmp_path):
+    result = go(Transport(Reply(b"x", status=500)), {"retry_type": "disabled"})
+    assert result["ok"] is False
+    assert not env["log"].exists() or env["log"].read_text() == ""
+    assert not (tmp_path / "ckpt").exists()
+
+
+def test_warnings_of_the_run_are_in_the_answer_not_in_the_log(env):
+    transport = Transport(
+        page_reply([1], "https://%s/records?cursor=2" % HOST), page_reply([1], "https://%s/records?cursor=2" % HOST))
+    result = go(transport, {"data_field": "items", "pagination_type": "response_body",
+                            "response_attribute": "next_url"})
+    assert result["ok"] is True and result["messages"] and "tested" not in result["messages"][0]
+    assert not env["log"].exists() or "repeat" not in env["log"].read_text().lower()
+
+
+def test_state_is_read_but_never_written_even_when_the_run_would_save_it(env):
+    store = Store()
+    result = go(Transport(Reply(b'[{"id":1}]')), {"state_tracking": "true"}, store=store)
+    assert result["ok"] and store.finds and store.writes == []
+
+
+def test_a_store_that_cannot_be_read_fails_the_test_with_the_states_words(env):
+    class Broken(Store):
+        def find(self, key):
+            raise sc.StateStoreError(500)
+    result = go(Transport(), {"state_tracking": "true"}, store=Broken())
+    assert result["ok"] is False and "saved state could not be read" in result["message"]
+
+
+def test_a_rotated_refresh_token_is_saved_as_a_real_run_does_and_never_shown(env):
+    written = []
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "auth_request_params": '[{"name":"grant_type","value":"refresh_token"}]',
+               "refresh_grant_params": '[{"name":"grant_type","value":"refresh_token"}]',
+               "rotate_refresh_token": "true"}
+    transport = Transport(
+        Reply(json.dumps({"access_token": "access-0001-zz", "refresh_token": "rotated-refresh-BBBB2222",
+                          "token_type": "Bearer", "expires_in": 300}).encode()),
+        records(1))
+    result = go(transport, secrets={"client_secret": "client-secret-Q7x9", "refresh_token": "stored-refresh-AAAA1111"},
+                account=account, write_secret=lambda name, value: written.append((name, value)))
+    dump = json.dumps(result)
+    for secret in ("access-0001-zz", "rotated-refresh-BBBB2222", "stored-refresh-AAAA1111", "client-secret-Q7x9"):
+        assert secret not in dump
+    assert result["ok"] is True and written == [("refresh_token", "rotated-refresh-BBBB2222")]
+
+
+# ----------------------------------------------------- the leak sweep
+
+PASSWORD = "p4ss w/ord&\"1\\ \u00e9"
+API_KEY = "ak-9f8e7d6c5b4a"
+UNUSED = "never-used-by-the-run-7777"
+
+
+def forms(secret):
+    return {secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret),
+            json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]}
+
+
+def echoing(everything):
+    """A server that echoes every secret form in a header, a record and an allowed header."""
+    body = json.dumps([{"echo": text} for text in everything]).encode()
+    return Reply(body, content_type="application/json; echo=" + everything[0],
+                 headers={"Set-Cookie": "s=" + everything[0], "X-Echo": everything[1]})
+
+
+def test_no_secret_of_the_account_is_anywhere_in_the_answer(env):
+    credential = base64.b64encode(("alice:" + PASSWORD).encode()).decode()
+    secrets = {"password": PASSWORD, "apikey": API_KEY, "spare": UNUSED}
+    everything = sorted(forms(PASSWORD) | forms(API_KEY) | forms(UNUSED) | {credential})
+    params = {
+        "collect_url": "https://%s/records?k=${secret:apikey}&plain=${secret:apikey|urlencode}" % HOST,
+        "collect_method": "post_with_body",
+        "collect_body": json.dumps({"key": "${secret:apikey}", "note": "x-${secret:apikey}-y"}),
+        "collect_headers": json.dumps([{"name": "X-Api-Key", "value": "${secret:apikey}"},
+                                       {"name": "User-Agent", "value": "ua-${secret:apikey}"}]),
+        "safe_headers": "X-Api-Key, X-Echo",
+    }
+    transport = Transport(echoing(everything))
+    result = go(transport, params, secrets=secrets)
+    assert result["exchanges"], result
+    for dump in (json.dumps(result), json.dumps(result, ensure_ascii=False)):
+        for secret in (PASSWORD, API_KEY, UNUSED, credential):
+            for form in forms(secret) | {credential}:
+                assert form not in dump, form
+    # The sweep is not vacuous: the requests did carry the key and the response did echo it.
+    sent = transport.requests[0][0]
+    assert API_KEY in sent.full_url and API_KEY in sent.data.decode()
+    assert "Authorization" in {name.title() for name in dict(sent.header_items())}
+
+
+def test_the_sweep_bites_when_the_redactor_masks_nothing(env, monkeypatch):
+    monkeypatch.setattr(auth_core.Redactor, "redact", lambda self, text: text)
+    everything = [API_KEY, API_KEY]
+    result = go(Transport(echoing(everything)), {"collect_headers": json.dumps(
+        [{"name": "User-Agent", "value": "ua-${secret:apikey}"}])}, secrets={"password": PASSWORD, "apikey": API_KEY})
+    assert API_KEY in json.dumps(result)
+
+
+def test_a_one_character_secret_is_masked_in_a_test(env):
+    result = go(Transport(Reply(b'[{"v": "zzq"}]')), secrets={"password": "q"})
+    assert "q" not in json.dumps(result["records"]).replace("records", "")
+
+
+def test_the_hmac_signature_and_key_never_show(env):
+    account = {"authentication": "hmac", "hmac_algorithm": "sha256", "hmac_encoding": "hex",
+               "hmac_string_to_sign": "${method}\\n${path}\\n${timestamp}", "signature_header": "X-Signature",
+               "timestamp_header": "X-Timestamp", "nonce_header": "X-Nonce"}
+    key = "hmac-key-VERY-secret-00"
+    result = go(Transport(records(1)), secrets={"hmac_key": key}, account=account)
+    assert result["ok"] is True, result["message"]
+    names = [h["name"] for h in result["exchanges"][0]["request"]["headers"]]
+    assert "X-Signature" in names
+    assert all(h["value"] == MASK for h in result["exchanges"][0]["request"]["headers"]
+               if h["name"] in ("X-Signature", "X-Timestamp", "X-Nonce"))
+    assert key not in json.dumps(result)
+
+
+# ------------------------------------------------------------------ parity
+
+def test_a_test_sends_the_requests_a_real_run_sends(env):
+    def script():
+        return Transport(page_reply([1, 2], "https://%s/records?cursor=2" % HOST),
+                         page_reply([3, 4], "https://%s/records?cursor=4" % HOST),
+                         page_reply([5], None))
+    params = {"collect_url": API, "interval": "60", "data_field": "items",
+              "pagination_type": "response_body", "response_attribute": "next_url"}
+    real = script()
+    writer = FakeWriter()
+    fake = FakeTime()
+    assert rc.collect(STANZA, dict(params), env["checkpoints"], writer, opener=real, now=NOW,
+                      flush=lambda: None, clock=fake.clock, wall=fake.wall, stop=fake)
+    tested = script()
+    result = go(tested, params)
+    assert [r[0].full_url for r in tested.requests] == [r[0].full_url for r in real.requests][:2]
+    assert [dict(r[0].header_items()) for r in tested.requests] == [dict(r[0].header_items()) for r in real.requests][:2]
+    assert [json.loads(r["text"]) for r in result["records"]] == [json.loads(e.data) for e in writer.events][:4]
+
+
+def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
+    error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
+    result = go(Transport(error), {"retry_type": "disabled"})
+    [sent] = result["exchanges"]
+    assert sent["response"]["status"] == 500
+    error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, io.BytesIO(b""))
+    assert go(Transport(error), {"retry_type": "disabled"})["exchanges"][0]["response"]["status"] == 500
+
+
+def test_a_whole_response_is_cut_at_the_time_the_test_has_left():
+    import restcollector_http as http
+
+    class Trickle:
+        headers = {}
+
+        def read1(self, size):
+            return b"x"
+
+    ticks = iter(range(100))
+    with pytest.raises(TimeoutError):
+        http._read_capped(Trickle(), 10 ** 6, lambda: next(ticks), 3)
+    # Without a limit of its own a response keeps the module's.
+    ticks = iter(range(100))
+    with pytest.raises(TimeoutError):
+        http._read_capped(Trickle(), 10 ** 6, lambda: next(ticks) * 1000, None)

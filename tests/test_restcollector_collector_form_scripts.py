@@ -82,7 +82,7 @@ RETRIES = ["retry_type", "retry_interval_ms", "retry_limit", "retry_multiplier",
            "honor_retry_after", "retry_after_header", "retry_connection_timeout", "retry_connection_reset"]
 RESULTS = ["index", "sourcetype", "host", "source"]
 PLAIN = GENERAL + COLLECT + ["discover_type", "pagination_type", "account"] + RETRIES + ["state_tracking"] + RESULTS + \
-    ["request_timeout"]
+    ["safe_headers", "request_timeout"]
 
 
 def in_form_order(names):

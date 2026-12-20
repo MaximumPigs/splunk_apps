@@ -132,6 +132,24 @@ def test_a_template_the_server_refuses_lands_beside_the_url_and_keeps_what_was_t
     assert inputs(name) is None
 
 
+def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_field(open_view, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    advanced = page.locator(ROOT + ' fieldset[data-section="advanced"]')
+    field = advanced.locator('[data-field="safe_headers"]')
+    expect(field.locator("label")).to_contain_text("Headers a test shows")
+    expect(field.locator(".rc-setting-name")).to_have_text("safe_headers")
+    expect(field.locator(".rc-help")).to_contain_text("every other value is hidden")
+    _field(page, "safe_headers").fill("X Trace")
+    expect(page.locator("#rc-f-safe_headers-error")).to_have_text(
+        "safe_headers: must be header names separated by commas, for example X-Request-Id, Retry-After")
+    expect(_field(page, "safe_headers")).to_have_attribute("aria-invalid", "true")
+    _field(page, "safe_headers").scroll_into_view_if_needed()
+    shot(page, "collector-form-safe-headers")
+    _field(page, "safe_headers").fill("X-Request-Id, Retry-After")
+    expect(page.locator("#rc-f-safe_headers-error")).to_have_text("")
+
+
 def test_cancel_asks_only_when_something_was_typed(open_view):
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()
@@ -172,7 +190,7 @@ def test_the_form_can_be_completed_with_the_keyboard_alone(open_view, sandbox, i
     expect(_field(page, "name")).to_be_focused()
     page.keyboard.type(name)
     visited = []
-    for _ in range(80):
+    for _ in range(90):
         page.keyboard.press("Tab")
         visited.append(page.evaluate("document.activeElement && (document.activeElement.id || document.activeElement.getAttribute('data-fid') || '')"))
         if visited[-1] == "save":

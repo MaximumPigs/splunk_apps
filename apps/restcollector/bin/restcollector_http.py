@@ -135,11 +135,12 @@ def make_opener(context=None):
     return opener
 
 
-def _read_capped(resp, cap, clock):
+def _read_capped(resp, cap, clock, max_seconds=None):
     length = resp.headers.get("Content-Length") if resp.headers is not None else None
     if length and length.strip().isdigit() and int(length) > cap:
         raise ResponseTooLarge()
-    deadline = clock() + MAX_TOTAL_SECONDS
+    # Read at call time: a test lowers the module's limit.
+    deadline = clock() + (MAX_TOTAL_SECONDS if max_seconds is None else max_seconds)
     chunks = []
     total = 0
     # read1 returns what has arrived; read(n) would wait for n bytes, each
@@ -178,13 +179,16 @@ def _error_body(exc, limit):
 
 
 def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.monotonic,
-          setting="collect_url", error_cap=0):
+          setting="collect_url", error_cap=0, max_seconds=None):
     """Send one prepared request; return ``Response`` for a 2xx answer.
 
     Any other outcome raises: ``HTTPStatusError`` (the body is discarded, never
     logged; the first ``error_cap`` bytes of a 4xx body are kept on it when the
     caller asks, for an API whose error code says what to fix), ``RedirectRefused``, ``ResponseTooLarge``, or the transport's
     own exception, which the caller describes with ``describe_error``.
+
+    ``max_seconds`` bounds the whole response: a run keeps ``MAX_TOTAL_SECONDS``, a test run passes the
+    time it has left.
     """
     # The last line of defence before bytes leave: the URL is re-checked here.
     check_https_url(prepared.url, setting)
@@ -206,7 +210,7 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
         raise HTTPStatusError(status, _pairs(exc.headers), body)
     try:
         status = getattr(resp, "status", None) or resp.getcode()
-        body = _read_capped(resp, cap, clock)
+        body = _read_capped(resp, cap, clock, max_seconds)
         content_type = resp.headers.get("Content-Type") if resp.headers is not None else None
         headers = list(resp.headers.items()) if resp.headers is not None else []
     finally:

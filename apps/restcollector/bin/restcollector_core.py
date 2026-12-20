@@ -463,6 +463,28 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False, rea
     return pairs
 
 
+MAX_SAFE_HEADERS = 50
+
+
+def parse_safe_headers(raw):
+    """The header names (lower case) the collector's ``safe_headers`` setting adds to the ones a
+    test run shows: a comma-separated list of header names. Blank is none. Raises
+    ``SettingError``. A real run does not use it; it is checked so a bad list is refused when the
+    collector is saved."""
+    if raw is None or not str(raw).strip():
+        return frozenset()
+    if len(str(raw)) > schema.max_length("safe_headers"):
+        raise SettingError("safe_headers", "must be at most %d characters" % schema.max_length("safe_headers"))
+    names = [part.strip() for part in str(raw).split(",")]
+    if len(names) > MAX_SAFE_HEADERS:
+        raise SettingError("safe_headers", "must name at most %d headers" % MAX_SAFE_HEADERS)
+    for name in names:
+        if not name or not HEADER_NAME.match(name):
+            raise SettingError("safe_headers", "must be header names separated by commas, "
+                                                    "for example X-Request-Id, Retry-After")
+    return frozenset(name.lower() for name in names)
+
+
 def parse_data_field(raw, name):
     """The dotted path in ``raw[name]`` (``data_field`` or ``discover_data_field``)."""
     data_field = _text(raw, name)

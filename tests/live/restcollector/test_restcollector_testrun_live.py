@@ -1,0 +1,203 @@
+"""Live tests of restcollector's test-run endpoint (``/services/restcollector/testrun``) on the dev
+Splunk, against the owner's mock API.
+
+A test run sends the collector's real requests from splunkd and answers with what was sent and
+received, redacted on the server. These tests read the answer, and check on splunkd itself that
+nothing was indexed, logged as a run or saved: a saved collector is tested through a disabled
+clone, so it never runs on its own. Collectors are sandbox (``splktest_``) objects.
+"""
+import json
+import time
+import urllib.parse
+
+import pytest
+
+from splk.rest import SplunkError
+
+ENDPOINT = "/services/restcollector/testrun"
+COLLECTORS = "/services/restcollector/collectors"
+FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or a role with "
+             "the admin_all_objects capability, can test collectors.")
+ANSWER_KEYS = ["exchanges", "message", "messages", "notes", "ok", "range", "records", "records_total"]
+EXCHANGE_KEYS = ["error", "item", "page", "request", "response", "retry", "setting", "stage"]
+REQUEST_KEYS = ["body", "headers", "method", "truncated", "url"]
+MASK = "********"
+
+
+def refused(call):
+    """``(status, text)`` of the endpoint's refusal; fails when the call succeeded."""
+    with pytest.raises(SplunkError) as info:
+        call()
+    body = info.value.body or ""
+    try:
+        text = json.loads(body)["messages"][0]["text"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        text = body
+    return info.value.status, text
+
+
+def post_test(client, **body):
+    """POST one test-run request as ``client``."""
+    return client.request("POST", ENDPOINT, json_body=body)
+
+
+def headers_of(message):
+    return {h["name"].lower(): h["value"] for h in message["headers"]}
+
+
+@pytest.fixture
+def clone_of(splunk, sandbox):
+    """``clone(name)`` makes a disabled copy through the collectors endpoint and tracks it straight
+    away, so cleanup removes it whatever the test then asserts."""
+    from splk.sandbox import modinput_name
+
+    def clone(name):
+        answer = splunk.request("POST", COLLECTORS, json_body={"action": "clone", "name": name})
+        sandbox.track("modinput", modinput_name("restcollector", answer["collector"]["name"]))
+        return answer["collector"]["name"]
+    return clone
+
+
+def count_events(search, spl_filter):
+    rows = search('search %s | stats count' % spl_filter, earliest="-1h", latest="+1d")
+    return int(rows[0]["count"]) if rows else 0
+
+
+# -------------------------------------------------------------- a saved collector
+
+def test_a_saved_collector_is_tested_with_its_account_and_nothing_is_indexed_logged_or_saved(
+        collector, clone_of, account, mock_url, mock_credentials, splunk, search, target, collector_log):
+    user, password = mock_credentials
+    name, _ = account.create(authentication="basic", username=user, password=password,
+                             secrets={"apikey": "apikey-live-31337-zQ"})
+    source = collector(collect_url="%s/auth/basic?total=30" % mock_url, data_field="items", account=name,
+                       collect_headers=json.dumps([{"name": "X-Api-Key", "value": "${secret:apikey}"}]))
+    clone = clone_of(source.stanza)
+    answer = post_test(splunk, name=clone)
+    assert sorted(answer) == ANSWER_KEYS, answer.keys()
+    assert answer["ok"] is True and answer["message"].startswith("Test finished: 1 request, 30 records")
+    [sent] = answer["exchanges"]
+    assert sorted(sent) == EXCHANGE_KEYS and sorted(sent["request"]) == REQUEST_KEYS
+    assert (sent["stage"], sent["setting"], sent["retry"], sent["page"]) == ("collect", "collect_url", 0, 1)
+    assert sent["request"]["method"] == "GET" and sent["request"]["url"].startswith(mock_url + "/auth/basic?total=30")
+    sent_headers = headers_of(sent["request"])
+    assert sent_headers["authorization"] == MASK and sent_headers["x-api-key"] == MASK
+    assert sent_headers["accept"] and sent_headers["user-agent"]
+    assert sent["response"]["status"] == 200 and isinstance(sent["response"]["elapsed_ms"], int)
+    assert len(answer["records"]) == 20 and answer["records_total"] == 30
+    assert "20 of 30 records are shown." in answer["notes"]
+    assert answer["range"]["latest"] > answer["range"]["earliest"]
+    everything = json.dumps(answer)
+    for secret in (password, "apikey-live-31337-zQ"):
+        assert secret not in everything
+    # Nothing came of it: no event, no last run, no run line in the log, no state.
+    time.sleep(20)
+    assert count_events(search, 'index=%s source="restcollector://%s"' % (target.test_index, clone)) == 0
+    rows = [r for r in splunk.request("GET", COLLECTORS)["collectors"] if r["name"] == clone]
+    assert rows[0]["last_run"] is None and rows[0]["enabled"] is False
+    assert not [line for line in collector_log(type("C", (), {"stanza": clone})()) if line]
+
+
+def test_a_paged_collect_stops_after_two_pages_and_says_so(collector, clone_of, mock_url, splunk):
+    source = collector(collect_url="%s/records?total=70&limit=30" % mock_url, data_field="items",
+                       pagination_type="response_body", response_attribute="next_url")
+    answer = post_test(splunk, name=clone_of(source.stanza))
+    assert answer["ok"] is True and [e["page"] for e in answer["exchanges"]] == [1, 2]
+    assert answer["records_total"] == 60 and len(answer["records"]) == 20
+    assert "Stopped after 2 pages of collect_url: the run would ask for page 3." in answer["notes"]
+
+
+def test_a_failing_answer_shows_its_status_and_every_retry_is_marked(collector, clone_of, mock_url, splunk):
+    source = collector(collect_url="%s/status/503" % mock_url, retry_type="static", retry_codes="503",
+                       retry_limit="1", retry_interval_ms="100")
+    answer = post_test(splunk, name=clone_of(source.stanza))
+    assert answer["ok"] is False and "HTTP 503" in answer["message"]
+    assert [(e["retry"], e["response"]["status"]) for e in answer["exchanges"]] == [(0, 503), (1, 503)]
+    assert answer["exchanges"][0]["error"] and answer["records_total"] == 0
+
+
+# ----------------------------------------------------- settings that are not saved
+
+def test_unsaved_settings_are_tested_hiding_secrets_and_showing_safe_headers_and_index_nothing(
+        account, mock_url, splunk, search, target):
+    from splk.sandbox import new_name
+    marker = new_name("rcmark")
+    key = "ak-live-" + marker
+    name, _ = account.create(authentication="none", secrets={"k": key})
+    settings = {
+        "collect_url": "%s/echo?marker=%s" % (mock_url, marker), "account": name, "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Api-Key", "value": "${secret:k}"},
+                                       {"name": "X-Trace", "value": "trace-" + marker},
+                                       {"name": "X-Other", "value": "other-1"}]),
+        "safe_headers": "x-trace",
+    }
+    answer = post_test(splunk, settings=settings)
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    shown = headers_of(sent["request"])
+    assert shown["x-api-key"] == MASK and shown["x-other"] == MASK and shown["x-trace"] == "trace-" + marker
+    assert marker in sent["request"]["url"]
+    # The mock echoes the key back in a record: it is masked there too.
+    assert answer["records_total"] == 1 and key not in json.dumps(answer)
+    # The record is the headers the mock received: a sample shows every field (safe_headers is about
+    # the request and response headers only), and hides one whose name says it holds a secret.
+    echoed = answer["records"][0]["text"]
+    # The marker is in a header, so the searches below would find an event that was indexed.
+    assert '"x-trace": "trace-%s"' % marker in echoed and '"x-other": "other-1"' in echoed, echoed
+    assert '"x-api-key": "%s"' % MASK in echoed, echoed
+    time.sleep(20)
+    assert count_events(search, 'index=* "%s"' % marker) == 0
+    assert count_events(search, 'index=_internal source=*restcollector.log "%s"' % marker) == 0
+
+
+def test_a_range_is_taken_as_given(splunk, mock_url):
+    answer = post_test(splunk, settings={"collect_url": "%s/records?total=2" % mock_url, "data_field": "items"},
+                      earliest=1700000000, latest="1700003600")
+    assert answer["range"] == {"earliest": 1700000000, "latest": 1700003600}
+    assert answer["ok"] is True and answer["records_total"] == 2
+
+
+# -------------------------------------------------------------------- refusals
+
+def test_a_user_without_admin_or_sc_admin_is_refused_and_no_request_is_sent(
+        collector, clone_of, mock_url, sandbox, splunk):
+    source = collector(collect_url="%s/records?total=2" % mock_url)
+    clone = clone_of(source.stanza)
+    user, password = sandbox.create_user(roles=["user"], label="rc_plain")
+    client = splunk.as_user(user, password)
+    for body in ({"name": clone}, {"settings": {"collect_url": mock_url + "/records"}}):
+        status, text = refused(lambda: post_test(client, **body))
+        assert status == 403 and text == FORBIDDEN, (body, status, text)
+
+
+def test_a_url_a_real_run_refuses_is_a_400_naming_the_setting(splunk):
+    status, text = refused(lambda: post_test(splunk, settings={"collect_url": "http://api.example.invalid/x"}))
+    assert status == 400 and "collect_url" in text and "https://" in text and "api.example.invalid" not in text
+
+
+def test_bad_requests_are_refused_with_their_status(splunk):
+    cases = [({"name": "splktest_no_such_collector"}, 404), ({}, 400), ({"name": 5}, 400),
+             ({"settings": []}, 400), ({"settings": {"nope": "x"}}, 400), ({"settings": {"collect_url": 5}}, 400),
+             ({"name": "x", "extra": 1}, 400), ({"settings": {"collect_url": "https://a.example.invalid/"},
+                                                  "earliest": -1}, 400),
+             ({"settings": {"collect_url": "https://a.example.invalid/"}, "earliest": 1.5}, 400),
+             ({"settings": {"collect_url": "https://a.example.invalid/"}, "earliest": 20, "latest": 10}, 400),
+             ({"settings": {"collect_url": "https://a.example.invalid/", "safe_headers": "X Trace"}}, 400)]
+    for body, status in cases:
+        code, text = refused(lambda: post_test(splunk, **body))
+        assert code == status and text, (list(body), code, text)
+
+
+def test_only_post_is_answered_and_no_session_is_401(target, splunk):
+    import ssl
+    import urllib.error
+    import urllib.request
+    code, text = refused(lambda: splunk.request("GET", ENDPOINT))
+    assert code in (404, 405), (code, text)
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    request = urllib.request.Request(target.base_url + ENDPOINT + "?output_mode=json", data=b"{}", method="POST")
+    with pytest.raises(urllib.error.HTTPError) as info:
+        urllib.request.urlopen(request, context=context, timeout=30)
+    assert info.value.code == 401

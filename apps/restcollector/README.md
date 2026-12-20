@@ -13,7 +13,8 @@ stanza and nothing runs until you create one.
 This release has accounts (see "Accounts": credentials defined once and chosen by name in
 each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
 works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
-state"), Google service account authentication and HMAC request signing (see "Authentication"). See "Out of scope" for what the app will not do at all.
+state"), Google service account authentication, HMAC request signing (see "Authentication") and a test run of a
+collector that indexes nothing (see "Test run"). See "Out of scope" for what the app will not do at all.
 
 ## Pages
 
@@ -46,7 +47,7 @@ filter box narrows the list by name, host, index or account.
 The form has nine sections, in this order: **General** (name, interval), **Collect** (URL, method,
 verb, body, parameters, headers, records field), **Discover**, **Pagination**, **Authentication**
 (the account), **Retries**, **State**, **Results** (index, source type, host, source) and
-**Advanced** (request timeout). Every setting shows its label, its setting name (the name used in
+**Advanced** (headers a test shows, request timeout). Every setting shows its label, its setting name (the name used in
 the settings table below and in messages) and its help text.
 
 * Only the settings of the chosen types are shown: the verb for method `other`, the body for
@@ -102,6 +103,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_body` | | The body for `post_with_body` and `other`. Up to 65,536 characters. `Content-Type` is `application/json` when the body starts with `{` or `[`, otherwise `text/plain; charset=utf-8`, unless `collect_headers` sets one. |
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
+| `safe_headers` | blank | Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows; see "Test run". Up to 50 names and 1,024 characters. A real run does not use it. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
@@ -654,6 +656,85 @@ discover_items = [{"region": "eu"}, {"region": "us"}]
 collect_url = https://api.example.com/v1/${region}/orders
 ```
 
+## Test run
+
+A test run tries a collector without indexing anything and shows what was sent and received, so a
+wrong URL, header or credential is found before the collector's first scheduled run. It is
+available at `POST /services/restcollector/testrun` (through Splunk Web: `restcollector/testrun`);
+the collector form's Test button, which calls it, arrives in a later release.
+
+The request is a JSON object with at least one of:
+
+* `name`: a saved collector, tested with its stored settings and its account's secrets.
+* `settings`: the settings of a collector as the form sends them (names and text values, as for a
+  save), for one that is not saved yet. With a `name` too, these settings are tested instead of the
+  stored ones, and the collector's saved time range and saved state are the ones read.
+
+and optionally `earliest` and `latest` (epoch seconds, as numbers or as digits in text, 0 up to
+2100-01-01). Both: that range. Only `earliest`: up to now. Only `latest` (after 0): one interval
+back from it. Neither: the range the collector's next run would cover (from its checkpoint, which is only
+read), or one interval ending now for a collector that is not saved.
+
+The test runs the same code as a real run: it signs in, runs discover and the first collect
+requests, with the same templates, pagination, retries, redirects and the same HTTPS-only and
+endpoint rules. It differs in what it limits and what it does not do:
+
+* **Caps.** At most 3 discovered items (the first 3), 2 pages of each discover or collect task and
+  20 sample records. Each cap that stopped something is said in `notes` ("Discover found 12 items;
+  the test collected the first 3.", "Stopped after 2 pages of collect_url: the run would ask for
+  page 3.", "20 of 57 records are shown."); no request is sent only to find out that another page
+  exists.
+* **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
+  a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
+  that would end past the limit is not made, and a test that runs out says "The test stopped at its
+  25-second limit." with the requests made so far.
+* **Nothing is written.** No event is indexed, no checkpoint or last-run record is written (the
+  Inputs page's "last run" does not change), saved state is read and never saved, and the run's
+  log lines are not written to `restcollector.log`: its warnings and errors are returned as
+  `messages`. The endpoint writes one audit line there, with the caller, the collector's name
+  and the counts, never a setting or a value. One exception is the same as a real run's: an OAuth
+  account with Rotate refresh token saves the new refresh token, because the server may have
+  invalidated the stored one.
+
+The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or why it failed),
+`range`, `exchanges`, `records` (the first 20, each with `text` and `truncated`), `records_total`,
+`notes` and `messages`. Each exchange is one request: its `stage` (`authentication`, `discover` or
+`collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
+`item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
+the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
+`response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
+same fixed words as the log. A 4xx or 5xx answer has both its response and an error.
+
+**What is hidden.** It is done on the server, in this order, and then each URL, header value, body
+and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part):
+
+1. Every secret of the collector's account (every one it stores, whether the run used it or not)
+   and every token, refresh token, Basic credential, assertion and signature the run learned is
+   replaced by `********` wherever it appears: in the URL and query, headers (even a shown
+   one), request body, response headers, sample records, notes and messages, including its
+   URL-encoded and JSON-escaped forms. A secret of any length is hidden, even one to three
+   characters, so a test of an account with a very short secret may show a lot of `********`.
+2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
+   `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
+   cannot show a value that holds a secret: step 1 still applies.
+3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
+   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
+   `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
+   `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
+   form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
+   `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
+   `<name>value</name>`; a query string's `;` separates fields as `&` does. A real run indexes the records
+   as the API sent them; a test shows these fields hidden, so a sample is not what the index would
+   hold. A body that is not text shows only its size, and one nested too deeply to be checked is
+   not shown.
+
+**Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
+refuses a caller without `admin`, `sc_admin` or the `admin_all_objects` capability (the same check as
+changing a collector) with a 403 before any secret is read or request sent. It answers 405 to a GET,
+401 without a session, 404 for an unknown collector, 409 for a name held by two apps, 413 for a body
+over 4 MiB and 400 for anything a save would refuse, naming the setting (a URL that is not `https://`
+included), for an unknown key, or for a time that is not a whole number of seconds.
+
 ## Accounts
 
 An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth`,
@@ -1110,6 +1191,12 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   `sc_admin` or `admin_all_objects` before anything is sent to splunkd, and acts on the collector in
   its own app. The last-run records are read only for collectors the caller's own listing returned,
   by a hash of the name, at most 4096 bytes. A splunkd error is reported by its HTTP status only.
+* **The test endpoint** (`/services/restcollector/testrun`) refuses everyone but `admin`,
+  `sc_admin` and `admin_all_objects` before reading a secret or sending a request, calls splunkd
+  with the caller's own session (which never goes to the API), and sends only the requests a real
+  run of the same settings would send, under the same HTTPS-only rules. Its answer is redacted on
+  the server (see "Test run"): no stored secret, token or sensitive-named field, and no header value
+  but the allowed ones. It holds at most 40 exchanges of 50 headers and 1,024 characters a text.
 * **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
   changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
   and four values.
