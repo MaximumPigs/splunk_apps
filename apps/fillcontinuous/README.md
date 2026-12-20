@@ -285,7 +285,11 @@ want the field genuinely empty.
   at the comma and refused both halves, and earlier versions merged every series
   and filled the real field with 0. A comma outside the quotes still separates
   names, so `by "Cost Center", host` is two fields. Only double quotes group a
-  name: single quotes are part of it.
+  name: single quotes are part of it. Splunk keeps them on the arguments, so
+  `by 'Cost Center'` is read as the two names `'Cost` and `Center'`, which no
+  row has. From 1.1.19 that refusal says so, with the name to type instead
+  (`Single quotes do not group a name. Use double quotes: by "Cost Center".`),
+  in place of the spelling advice.
 - **A group-by field that no row has is refused.** From 1.1.17 `by hots` (or
   `by Host`) over results whose field is `host` stops the search with an error
   that names the field and, when one is close, the real one
@@ -299,6 +303,14 @@ want the field genuinely empty.
   group-by field is always on some row. Only rows with a numeric `_time` count,
   as they are the rows that are filled, and input with none is passed through
   as before.
+- **`_time` in the group-by list is ignored, with a warning.** `by _time, host`
+  groups by `host` alone, wherever `_time` stands in the list, because `_time` is
+  always the bucket axis. Grouping by it as well would make every row its own
+  series, and each filled row would repeat a real row's time with zeros instead of
+  closing a gap. The result is the same as for `by host`, and the search shows:
+  `fillcontinuous ignored _time in the group-by list; it is always the bucket axis.`
+  This is what happens when the by list of a `stats count by _time, host` is
+  copied into the command.
 - **A group-by field that is absent on some real rows stays absent** on the
   synthesised ones for that series, rather than being invented as an empty string.
 - **Aggregate fields are collected across all rows**, so a field that only
@@ -355,7 +367,7 @@ a square tile does not fit the 160x40 banner.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.18: 81 passed, 3 warnings). All three warnings are
+no manual checks** (version 1.1.19: 81 passed, 3 warnings). All three warnings are
 deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files

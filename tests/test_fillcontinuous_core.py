@@ -1922,6 +1922,100 @@ def test_the_rows_have_list_quotes_the_names_that_need_it():
     assert 'The rows have: "Region, Zone", count.' in str(caught.value)
 
 
+def _group_refusal(group_fields, candidates, seen=()):
+    with pytest.raises(FillContinuousError) as caught:
+        check_group_fields_present(group_fields, set(seen), candidates)
+    return str(caught.value)
+
+
+def test_a_single_quoted_name_split_by_splunk_is_pieced_back_in_the_advice():
+    # splunkd leaves single quotes on: 'Region, Zone' reaches the command as
+    # the two names 'Region and Zone'.
+    text = _group_refusal(["'Region", "Zone'"], ["Region, Zone", "count"])
+    assert 'Use double quotes: by "Region, Zone"' in text, text
+    assert "Check the spelling" not in text and "The rows have" not in text, text
+    assert text.endswith("."), text
+
+
+def test_the_pieced_name_takes_the_spelling_of_the_field_the_rows_have():
+    text = _group_refusal(["'cost", "center'"], ["Cost Center", "count"])
+    assert 'by "Cost Center"' in text, text
+
+
+def test_a_single_quoted_name_that_no_row_has_gets_the_general_example():
+    text = _group_refusal(["'Cost", "Center'"], ["host", "count"])
+    assert 'Use double quotes: by "Cost Center"' in text, text
+
+
+def test_a_single_quoted_one_word_name_is_advised_without_quotes_it_does_not_need():
+    text = _group_refusal(["'host'"], ["host", "count"])
+    assert "Use double quotes" in text and "by host" in text, text
+    assert "'host'" in text.split(":")[0], text
+
+
+@pytest.mark.parametrize("names", [["'Region"], ["Zone'"], ["'"], ["a'", "'b"]])
+def test_a_name_with_one_stray_single_quote_gets_the_double_quote_advice(names):
+    text = _group_refusal(names, ["host", "count"])
+    assert "Use double quotes" in text, text
+    assert "Check the spelling" not in text, text
+
+
+def test_the_middle_words_of_a_single_quoted_name_are_not_taken_for_misspellings():
+    # 'Server Host Name' arrives as 'Server, Host and Name': Host is a third of
+    # the name, so "did you mean host?" and the spelling advice would mislead.
+    text = _group_refusal(
+        ["'Server", "Host", "Name'"], ["Server Host Name", "host", "count"])
+    assert 'Use double quotes: by "Server Host Name".' in text, text
+    assert text.endswith('by "Server Host Name".'), text
+    assert "did you mean" not in text and "The rows have" not in text, text
+
+
+def test_a_later_single_quoted_name_is_pieced_back_when_the_first_is_not_a_field():
+    text = _group_refusal(
+        ["'a", "b'", "'Region", "Zone'"], ["Region Zone", "count"])
+    assert 'Use double quotes: by "Region Zone".' in text, text
+
+
+def test_a_name_quoted_whole_takes_the_spelling_of_the_field_the_rows_have():
+    text = _group_refusal(["'Host'"], ["host", "count"])
+    assert text.endswith("Use double quotes: by host."), text
+
+
+def test_a_single_quote_inside_a_name_is_not_taken_for_a_quoting_slip():
+    text = _group_refusal(["O'Brien"], ["host", "count"])
+    assert "double quotes" not in text, text
+    assert "The rows have: host, count." in text, text
+
+
+def test_a_misspelling_beside_a_quoting_slip_still_lists_the_rows_fields():
+    text = _group_refusal(["zzzz", "'Region", "Zone'"], ["Region, Zone", "count"])
+    assert "Use double quotes" in text and "The rows have:" in text, text
+    assert len(text) <= 255, text
+
+
+def test_the_quoting_advice_fits_what_splunkd_shows_with_the_longest_names():
+    long = "x" * 500
+    for names, candidates in (
+            (["'" + long], ["host"]),
+            (["'" + long, long + "'"], [long + ", " + long]),
+            (["'" + long, "b'", "zzzz"], ["host"] + [long] * 5)):
+        text = _group_refusal(names, candidates)
+        assert len(text) <= 255, (len(text), text)
+        assert "Use double quotes" in text, text
+        assert text.endswith("."), text
+
+
+def test_the_quoting_advice_fits_beside_a_long_misspelling_named_first():
+    # The misspelling comes first and has a "did you mean" as long as it: the
+    # single-quoted name the advice is about must still be named, and fit.
+    # A space makes both names print quoted: 259 characters before the fix.
+    long = "x" * 300
+    text = _group_refusal([long + " ?", "'Cost", "Center'"], [long + " ", "count"])
+    assert len(text) <= 255, (len(text), text)
+    assert text.startswith("fillcontinuous cannot group by 'Cost, Center'"), text
+    assert text.endswith('Use double quotes: by "Cost Center".'), text
+
+
 def test_names_with_long_quoted_candidates_still_fit_what_splunkd_shows():
     names = ["Cost Center %d, Zone" % n for n in range(40)]
     with pytest.raises(FillContinuousError) as caught:

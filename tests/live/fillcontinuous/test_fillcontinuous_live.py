@@ -201,7 +201,7 @@ def test_a_25_hour_day_gets_no_extra_row_and_the_next_missing_day_lands_on_local
     """No row an hour before a real day, and a missing day sits on local midnight.
 
     Nothing has data on the 26th. The binning timezone is the signed-in user's,
-    so the user's tz is set rather than relying on the server's (UTC on the dev box).
+    so the user's tz is set rather than relying on the admin's, which can be any zone.
     """
     user, password = sandbox.create_user(
         roles=["user"], label="fillcontinuous_tz", tz="Europe/London")
@@ -333,8 +333,11 @@ def test_weekly_buckets_across_the_change_keep_their_local_midnight(splunk, sand
     assert rows[0]["local"].endswith("00:00"), rows
 
 
-def test_a_utc_user_still_gets_exact_86400_second_steps(splunk):
-    rows = splunk.oneshot(
+def test_a_utc_user_still_gets_exact_86400_second_steps(splunk, sandbox):
+    """The user's tz is set to UTC, not taken from the admin's, which can be any zone."""
+    user, password = sandbox.create_user(
+        roles=["user"], label="fillcontinuous_utc", tz="UTC")
+    rows = splunk.as_user(user, password).oneshot(
         _binned_days([T0, T0 + 86400], "end=%d" % (T0 + 4 * 86400)),
         earliest="0", latest="+10y")
     # end= is exclusive: T0 + 4 days is the end, not a bucket.
@@ -973,6 +976,34 @@ def test_a_misspelt_quoted_name_is_refused_with_the_name_quoted_as_it_is_typed(s
     assert 'cannot group by "Region, Zon" (did you mean "Region, Zone"?)' in text, text
     for banned in ("Traceback", "exited unexpectedly"):
         assert banned not in text, text
+
+
+@pytest.mark.parametrize("field,typed", [
+    ("Region, Zone", "'Region, Zone'"),
+    ("Cost Center", "'Cost Center'"),
+    # The middle word is a piece of the name too, not a misspelling of count.
+    ("Server Count Total", "'Server Count Total'"),
+])
+def test_a_single_quoted_group_by_name_is_refused_with_the_double_quote_advice(
+        splunk, field, typed):
+    """Splunk keeps single quotes on, so the name was split and the advice was a misspelling's."""
+    text = _error_text(
+        splunk, _two_rows_on(field) + " | fillcontinuous span=1h by %s" % typed)
+    assert "cannot group by" in text, text
+    assert 'Use double quotes: by "%s"' % field in text, text
+    assert "Check the spelling" not in text and "did you mean" not in text, text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_a_single_quoted_name_no_row_has_gets_the_general_example(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by 'Cost Center'")
+    assert 'Use double quotes: by "Cost Center"' in text, text
+
+
+def test_a_quote_inside_a_name_is_not_taken_for_a_quoting_slip(splunk):
+    text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by O'Brien")
+    assert "double quotes" not in text, text
 
 
 def test_the_unquoted_comma_list_still_splits(search):
