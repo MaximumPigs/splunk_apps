@@ -487,8 +487,10 @@ class FillContinuousCommand(EventingCommand):
             else:
                 add(str(token).split(","))
 
-        # Grouping by _time would make every row its own series and fill
-        # nothing, which is a confusing no-op rather than an obvious error.
+        # Grouping by _time would make every row its own series, and each
+        # filled row would repeat a real row's time with zeros: rows that look
+        # like data but close no gap. _time is always the bucket axis, so it is
+        # dropped with a warning rather than refused.
         if "_time" in names:
             names.remove("_time")
             self.write_warning(

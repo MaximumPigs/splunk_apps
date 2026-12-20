@@ -303,6 +303,14 @@ want the field genuinely empty.
   group-by field is always on some row. Only rows with a numeric `_time` count,
   as they are the rows that are filled, and input with none is passed through
   as before.
+- **`_time` in the group-by list is ignored, with a warning.** `by _time, host`
+  groups by `host` alone, wherever `_time` stands in the list, because `_time` is
+  always the bucket axis. Grouping by it as well would make every row its own
+  series, and each filled row would repeat a real row's time with zeros instead of
+  closing a gap. The result is the same as for `by host`, and the search shows:
+  `fillcontinuous ignored _time in the group-by list; it is always the bucket axis.`
+  This is what happens when the by list of a `stats count by _time, host` is
+  copied into the command.
 - **A group-by field that is absent on some real rows stays absent** on the
   synthesised ones for that series, rather than being invented as an empty string.
 - **Aggregate fields are collected across all rows**, so a field that only

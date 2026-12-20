@@ -209,6 +209,23 @@ def test_grouping_by_time_is_dropped_with_a_warning(command):
     assert any(level == "WARN" for level, _ in command.messages)
 
 
+def test_the_readme_quotes_the_time_warning_word_for_word(command):
+    # The README quotes the warning so a person can search for the text the
+    # search shows them. It must be on one line, or a search of the file for
+    # the whole message finds nothing.
+    import os
+
+    command.fieldnames = ["_time", "host"]
+    command._resolve_group_fields()
+    warnings = [text for level, text in command.messages if level == "WARN"]
+    assert len(warnings) == 1, command.messages
+    readme = os.path.join(
+        os.path.dirname(fillcontinuous.__file__), os.pardir, "README.md")
+    with open(readme, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    assert any("`%s`" % warnings[0] in line for line in lines), warnings[0]
+
+
 def test_prepare_rejects_a_calendar_span(command):
     command.fieldnames = ["host"]
     command.span = "1mon"
