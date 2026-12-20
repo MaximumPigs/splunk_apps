@@ -197,7 +197,10 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
     except urllib.error.HTTPError as exc:
         status = exc.code
         body = _error_body(exc, error_cap) if error_cap > 0 and 400 <= status < 500 else b""
-        exc.close()
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001 - 3.9 raises KeyError closing an HTTPError built without a body
+            pass
         if status in REDIRECT_CODES:
             raise RedirectRefused()
         raise HTTPStatusError(status, _pairs(exc.headers), body)
