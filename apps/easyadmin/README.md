@@ -666,7 +666,11 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   at least one role".
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
-  default", leaves the choice to the user's roles), **Last sign-in**, **Locked
+  default", leaves the choice to the user's roles and names the app they give:
+  `(role default: launcher)`. For a user with an app of their own, Splunk reports
+  that app as the default, so the page works the app out from the user's saved
+  roles, as the access panel does, and names `launcher` when none of them sets
+  one; if one of the user's own roles is not in the list, it shows Splunk's report), **Last sign-in**, **Locked
   out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
   last signed in successfully, in your browser's time zone (`2026-12-14`), with the
   time and how long ago it was in its hover text. A native Splunk user who has

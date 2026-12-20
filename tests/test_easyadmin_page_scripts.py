@@ -4813,3 +4813,61 @@ def test_the_harness_tick_step_flips_the_box_and_sends_click_then_change(node, t
     assert ticked_rows(page) == [2]
     page = range_page(node, tmp_path, [tick_step(2), tick_step(2)])
     assert ticked_rows(page) == []
+
+
+# ------------------------- the "(role default: ...)" choice of Default app (item 231)
+
+DEFAULT_APP_OPTION = 'select.ea-setting-input[data-user="%s"][data-field="defaultApp"] option'
+
+
+def role_default_model(roles, users):
+    """``roles`` is {name: {content...}}, ``users`` is [(name, roles, own app or "", reported app)]."""
+    entries = []
+    for name, held, own, reported in users:
+        entries.append({"name": name, "content": {
+            "type": "Splunk", "roles": held, "realname": "", "email": "", "tz": "", "defaultApp": reported,
+            "defaultAppIsUserOverride": bool(own), "defaultAppSourceRole": "user" if own else "system",
+            "locked-out": False}})
+    role_entries = [{"name": n, "content": c} for n, c in roles.items()]
+    return users_core.build_model(entries, role_entries, ["search", "launcher", "sales"],
+                                  {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]})
+
+
+def first_choice(node, tmp_path, model, user):
+    selector = DEFAULT_APP_OPTION % user
+    page = run_page(node, tmp_path, "user_management", model=model,
+                    steps=[{"click": ".ea-tab", "nth": 1}], probe=[selector])
+    assert page["errors"] == [], failures(page)
+    return names(page, selector)[0]
+
+
+def test_the_role_default_choice_names_what_the_roles_give_for_a_user_with_an_app_of_their_own(node, tmp_path):
+    # Splunk reports bob's own app ("search") as his defaultApp; the roles give "sales" (not the
+    # system default, so a fall back to it would fail here).
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales"}},
+                               [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"
+
+
+def test_the_role_default_choice_is_system_default_when_no_role_sets_one(node, tmp_path):
+    model = role_default_model({"user": {}, "power": {}}, [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: launcher)"
+
+
+def test_the_role_default_choice_keeps_splunks_report_for_a_user_without_an_app_of_their_own(node, tmp_path):
+    model = role_default_model({"user": {}, "power": {"defaultApp": "launcher"}},
+                               [("alice", ["user"], "", "sales")])
+    assert first_choice(node, tmp_path, model, "alice") == "(role default: sales)"
+
+
+def test_the_role_default_choice_falls_back_to_splunks_report_when_a_role_is_not_listed(node, tmp_path):
+    # bob holds a role the list does not carry, so the roles cannot be worked out here.
+    model = role_default_model({"user": {}}, [("bob", ["ghost", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: search)"
+
+
+def test_the_role_default_choice_ignores_an_unlisted_role_the_users_roles_import(node, tmp_path):
+    # defaultApp is not inherited, so a missing imported role does not stop the roles being worked out.
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales", "imported_roles": ["ghost"]}},
+                               [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"

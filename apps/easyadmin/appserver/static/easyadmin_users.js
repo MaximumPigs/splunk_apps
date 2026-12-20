@@ -1168,9 +1168,26 @@ require([
         return true;
     }
 
+    // The app the user's saved roles give, which is what the first choice of Default app returns the
+    // user to. Splunk's own report is that app only for a user without an app of their own: for one
+    // with their own it reports that own app, so the roles are worked out here, as the access panel
+    // does. A role of the user's own the list does not hold (or a list not loaded) means they cannot
+    // be worked out, and Splunk's report is kept. Only the user's own roles count: defaultApp is not
+    // inherited, so an unlisted role they import changes nothing.
+    function roleDefaultApp(user) {
+        if (user.defaultApp) {
+            // rolesByName is a prototype-free map, so a lookup cannot hit an inherited name.
+            var unlisted = $.grep(user.roles || [], function (role) { return !state.rolesByName[role]; });
+            if (!unlisted.length) {
+                return common.effectiveAccess(user.roles, state.rolesByName, '').default_app.value;
+            }
+        }
+        return user.defaultAppEffective || 'none';
+    }
+
     function appSelect(user, canEdit) {
         var current = settingValue(user, 'defaultApp');
-        var inherited = '(role default: ' + (user.defaultAppEffective || 'none') + ')';
+        var inherited = '(role default: ' + roleDefaultApp(user) + ')';
         var $select = el('select', 'ea-setting-input').attr({
             'data-user': user.name, 'data-field': 'defaultApp', 'data-label': 'Default app',
             'aria-label': user.name + ' / Default app'
