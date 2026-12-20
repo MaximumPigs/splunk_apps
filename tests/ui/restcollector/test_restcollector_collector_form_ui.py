@@ -10,6 +10,9 @@ Every collector the form makes is tracked before the save is clicked (``splktest
 failure part-way still removes it.
 """
 
+import os
+import time
+
 import pytest
 from playwright.sync_api import expect
 
@@ -230,3 +233,47 @@ def test_a_missing_schema_file_says_so_and_the_list_still_works(open_view, colle
     expect(page.locator(ROOT + " .rc-alert-text")).to_contain_text("settings file did not load")
     expect(page.locator(ROOT + " .rc-retry")).to_be_visible()
     expect(_row(page, made.stanza)).to_have_count(1)
+
+
+def test_the_first_collector_steps_of_the_readme_index_records(open_view, sandbox, target, shot):
+    """README "Your first collector", step by step with the labels the page shows: Add collector,
+    Name, Interval in seconds, URL, Records field blank, Index, Save, then the row and the events."""
+    base = os.environ.get("RESTCOLLECTOR_MOCK_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        pytest.fail("RESTCOLLECTOR_MOCK_URL is not set (or not https://): this test follows the README's "
+                    "first collector against the mock API. This is a failure, not a skip.")
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
+    for label, field in (("Name", "name"), ("Interval in seconds", "interval"), ("URL", "collect_url"),
+                         ("Records field", "data_field"), ("Index", "index")):
+        expect(page.locator("%s label[for='rc-f-%s']" % (ROOT, field))).to_contain_text(label)
+    _field(page, "name").fill(name)
+    _field(page, "interval").fill("3600")
+    _field(page, "collect_url").fill("%s/records?total=3&wrap=none" % base)
+    _field(page, "index").fill(target.test_index)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created "%s".' % name)
+    expect(_row(page, name)).to_have_count(1)
+    shot(page, "first-collector-saved")
+    spl = 'search index=%s source="restcollector://%s" | stats count' % (target.test_index, name)
+    deadline = time.time() + 240
+    count = "0"
+    while time.time() < deadline:
+        rows = sandbox.client.oneshot(spl, earliest="-1h", latest="+1d")
+        count = rows[0]["count"] if rows else "0"
+        if count == "3":
+            break
+        time.sleep(5)
+    assert count == "3", "the first collector of the README indexed %s events, not 3" % count
+    # The last-run record is written after the events, so look again for a little while.
+    deadline = time.time() + 60
+    while True:
+        page.reload()
+        page.wait_for_selector(READY)
+        result = _row(page, name).locator(".rc-result").inner_text()
+        if result == "3 records" or time.time() > deadline:
+            break
+        time.sleep(3)
+    assert result == "3 records"

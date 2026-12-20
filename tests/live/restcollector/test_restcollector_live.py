@@ -793,3 +793,59 @@ def test_a_server_that_asks_for_a_long_wait_is_not_waited_for(collector, collect
     assert len(errors) == 1 and "the server asked to wait 120 s, more than the 20 s a run waits" in errors[0]
     assert not [line for line in lines if "; retry " in line], lines
     assert event_count(search, target, c) == "0"
+
+
+# -------------------------------------------- the README's troubleshooting entries (item 217)
+
+def test_a_certificate_that_is_not_trusted_is_one_error_line_and_never_retried(collector, collector_log, search,
+                                                                                target):
+    """README, Troubleshooting, Certificate errors. The dev Splunk's own management port carries
+    Splunk's self-signed certificate; a GET to it (no account, so nothing is sent but the request, to the
+    Splunk instance the app runs on) must fail verification: one ERROR with the TLS text, no retry line,
+    no event, and neither the address, the port nor the path in the log. It depends on the dev Splunk's
+    management port carrying a certificate the app does not trust (Splunk's own self-signed one)."""
+    c = collector(collect_url="https://127.0.0.1:8089/services/server/info")
+    lines = wait_for_line(collector_log, c, "certificate was not trusted", timeout=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert len(errors) == 1, lines
+    assert ("failed: the TLS connection failed or the server's certificate was not trusted; "
+            "check the certificate chain and the host name") in errors[0]
+    assert not [line for line in lines if "; retry " in line], lines
+    joined = "\n".join(lines)
+    assert "127.0.0.1" not in joined and "8089" not in joined and "server/info" not in joined
+    assert event_count(search, target, c) == "0"
+
+
+def test_a_429_with_a_short_retry_after_is_waited_for_and_collected(collector, events, collector_log, mock_url):
+    """README, Troubleshooting, 429: the mock answers 429 with Retry-After: 2 until 8 seconds from now.
+    With the default retry settings the run waits as asked, retries, indexes the 3 records and logs
+    the retry at INFO, naming HTTP 429, and no ERROR."""
+    until = int(time.time()) + 8
+    c = collector(collect_url="%s/status/429?%s" % (mock_url, encode(retry_after=2, fail_until=until,
+                                                                      total=3, wrap="none")))
+    rows = events(c, 3, timeout=240)
+    assert len(rows) == 3
+    lines = wait_for_line(collector_log, c, "GET 3 records", timeout=60)
+    retries = [line for line in lines if "; retry " in line]
+    assert retries and all(" INFO " in line and "answered HTTP 429" in line for line in retries), lines
+    assert "the collect_url request was answered HTTP 429; retry 1 of 5 in 2.0 s" in retries[0], retries
+    assert not [line for line in lines if " ERROR " in line], lines
+
+
+def test_urlencode_in_collect_params_encodes_twice_and_an_unencoded_ampersand_splits_the_url(collector,
+                                                                                            events, mock_url):
+    """README, Troubleshooting, Encoding only part of a URL. /echo shows the query the mock received:
+    a value encoded in the URL arrives whole, one encoded in collect_params arrives encoded twice
+    (the app encodes parameters itself), and an unencoded `&` in the URL starts a new parameter."""
+    params = json.dumps([{"name": "p", "value": "${'a b&c'|urlencode}"}, {"name": "r", "value": "a b&c"}])
+    both = collector(collect_url="%s/echo?q=${'a b&c'|urlencode}" % mock_url, collect_params=params,
+                     data_field="query")
+    split = collector(collect_url="%s/echo?q=${'a&b'}" % mock_url, data_field="query")
+    (row,) = events(both, 1)
+    query = json.loads(row["_raw"])
+    assert query["q"] == "a b&c"
+    assert query["p"] == "a%20b%26c"
+    assert query["r"] == "a b&c"
+    (row,) = events(split, 1)
+    query = json.loads(row["_raw"])
+    assert query["q"] == "a" and "b" in query, query

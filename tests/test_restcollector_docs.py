@@ -1,0 +1,284 @@
+"""The README, the Splunkbase listing and the manifest of restcollector agree with the code (item 217).
+
+A claim in a README that a constant, a heading or a setting can contradict is pinned here, so
+changing the code without the text fails the unit stage. The Limits table reads its numbers from
+the modules (not from the README), so a changed constant fails.
+"""
+import json
+import re
+import socket
+import ssl
+from pathlib import Path
+
+import pytest
+
+import restcollector_core as core
+import restcollector_discovercore as discovercore
+import restcollector_http as http
+import restcollector_paginationcore as paginationcore
+import restcollector_retrycore as retrycore
+import restcollector_schema as schema
+import restcollector_statecore as statecore
+import restcollector_template_core as templatecore
+import restcollector_testruncore as testruncore
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "apps" / "restcollector"
+README = (APP / "README.md").read_text(encoding="utf-8")
+LISTING_PATH = ROOT / "splunkbase" / "restcollector" / "listing.md"
+
+
+def headings():
+    return set(re.findall(r"^## (.+)$", README, flags=re.M))
+
+
+def section(title):
+    match = re.search(r"^## %s\n(.*?)(?=^## |\Z)" % re.escape(title), README, flags=re.M | re.S)
+    assert match, "no ## %s section" % title
+    return match.group(1)
+
+
+def number(value):
+    return "{:,}".format(value)
+
+
+# ---------------------------------------------------------------- headings
+
+REQUIRED = ["Your first collector", "What a role needs", "Limits", "Troubleshooting", "Not supported",
+            "Privacy", "App icon", "Compatibility"]
+
+
+@pytest.mark.parametrize("title", REQUIRED)
+def test_the_readme_has_the_publication_section(title):
+    assert title in headings()
+
+
+def test_out_of_scope_is_now_not_supported():
+    assert "Out of scope" not in headings()
+    assert 'See "Out of scope"' not in README
+
+
+def test_every_heading_a_runtime_message_or_comment_names_exists():
+    """A message that says 'see the README's Discover' must point at a heading that exists."""
+    named = set()
+    for path in (APP / "bin").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        named.update(re.findall(r"README's \"?([A-Z][A-Za-z ]+?)\"?[)\.,]", text))
+    assert named, "the pattern found no heading name at all"
+    known = headings() | set(re.findall(r"^\*\*([A-Z][A-Za-z ]+)\.\*\*", README, flags=re.M))
+    assert sorted(name for name in named if name not in known) == []
+
+
+def test_the_stale_sentences_about_missing_pages_are_gone():
+    assert "There is no page for accounts" not in README
+    assert "There is no setup page" not in README
+
+
+# ---------------------------------------------------------------- settings
+
+def test_every_setting_is_named_in_backticks_in_the_readme():
+    missing = [name for name in schema.names() if "`%s`" % name not in README]
+    assert missing == []
+
+
+# ------------------------------------------------------------------ limits
+
+def limits_rows():
+    rows = {}
+    for line in section("Limits").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 4 and cells[0] not in ("Limit", "---"):
+            rows[cells[0]] = cells[1]
+    return rows
+
+
+# row name -> the text each cell must hold, built from the code constants
+def expected_limits():
+    return {
+        "Response size": ["%d MiB" % core.MAX_RESPONSE_MIB],
+        "Time to receive one whole response": ["%d seconds" % http.MAX_TOTAL_SECONDS],
+        "Wait for the server": ["%d seconds by default" % int(schema.default("request_timeout")),
+                                "%d to %d" % schema.bounds("request_timeout")],
+        "Pages in one run": ["%d by default" % paginationcore.DEFAULT_PAGE_LIMIT,
+                             "at most %d" % paginationcore.MAX_PAGES_PER_RUN],
+        "Records asked for per page": ["%d by default" % paginationcore.DEFAULT_RECORD_LIMIT,
+                                       "1 to %d" % paginationcore.MAX_RECORD_LIMIT],
+        "Items one discover step returns": [str(discovercore.MAX_ITEMS)],
+        "One discovered item": ["%s characters" % number(discovercore.MAX_ITEM_CHARS)],
+        "Redirects followed": [str(core.MAX_REDIRECTS)],
+        "A run, retries included": ["%d%% of `interval`" % round(retrycore.BUDGET_SHARE * 100),
+                                    "at most %d seconds" % retrycore.BUDGET_CEILING_SECONDS],
+        "Retries of one request": ["%d by default" % retrycore.DEFAULT_LIMIT,
+                                   "at most %d" % retrycore.MAX_LIMIT],
+        "A `Retry-After` wait": ["%d seconds" % retrycore.MAX_RETRY_AFTER_SECONDS],
+        "A test run": ["%d items" % testruncore.MAX_ITEMS, "%d pages" % testruncore.MAX_PAGES,
+                       "%d records" % testruncore.MAX_RECORDS, "%d seconds" % testruncore.TIME_LIMIT],
+        "Saved state": ["%d keys" % statecore.MAX_KEYS,
+                        "%s characters a value" % number(statecore.MAX_VALUE_CHARS),
+                        "%d KB a record" % (statecore.MAX_RECORD_BYTES // 1024)],
+        "A placeholder in a template": [number(templatecore.MAX_PLACEHOLDER_LENGTH) + " characters",
+                                        "%d placeholders" % templatecore.MAX_PLACEHOLDERS],
+        "What one filter produces": ["%s characters" % number(templatecore.MAX_RENDERED_LENGTH)],
+        "A URL": ["%d characters" % core.MAX_URL_LENGTH],
+        "A body": ["%s characters" % number(core.MAX_BODY_LENGTH)],
+        "Parameters and headers of a collector": ["%d parameters" % core.MAX_PAIRS["collect_params"],
+                                                   "%d headers" % core.MAX_PAIRS["collect_headers"]],
+    }
+
+
+def test_the_limits_table_has_a_row_for_every_limit_and_no_other():
+    assert sorted(limits_rows()) == sorted(expected_limits())
+
+
+@pytest.mark.parametrize("limit", sorted(expected_limits()))
+def test_each_limit_in_the_table_equals_the_code(limit):
+    value = limits_rows().get(limit)
+    assert value is not None, "no row for %r" % limit
+    for text in expected_limits()[limit]:
+        assert text in value, "%r: the table says %r, the code says %r" % (limit, value, text)
+
+
+def test_the_limits_table_names_where_each_limit_is_explained():
+    for line in section("Limits").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 4 and cells[0] not in ("Limit", "---"):
+            for title in re.findall(r'"([^"]+)"', cells[3]):
+                assert title in headings(), "%r: no section %r" % (cells[0], title)
+
+
+# ------------------------------------------------------------ not supported
+
+NOT_SUPPORTED = ["Running an external command on results", "Turning certificate checks off", "Plain HTTP",
+                 "User-supplied code", "Output throttling", "Custom event-breaking rules"]
+
+
+@pytest.mark.parametrize("topic", NOT_SUPPORTED)
+def test_each_refusal_has_its_own_entry_with_a_reason_and_an_alternative(topic):
+    body = section("Not supported")
+    match = re.search(r"^\* \*\*%s\.\*\*(.*?)(?=^\* \*\*|\Z)" % re.escape(topic), body, flags=re.M | re.S)
+    assert match, "no entry for %s" % topic
+    assert "Instead:" in match.group(1)
+    assert len(match.group(1).split("Instead:")[0].split()) >= 8, "no reason is given"
+
+
+# ------------------------------------------------------------ troubleshooting
+
+@pytest.mark.parametrize("entry", ["**429 Too Many Requests.**", "**Certificate errors.**",
+                                   "**Encoding only part of a URL.**"])
+def test_the_troubleshooting_entries_the_issue_asks_for(entry):
+    assert entry in section("Troubleshooting")
+
+
+def test_the_log_lines_quoted_in_troubleshooting_are_the_ones_the_code_builds():
+    text = " ".join(section("Troubleshooting").split())
+    assert core.describe_error(ssl.SSLError()) in text
+    assert core.describe_error(socket.gaierror()) in text
+    assert ("the server asked to wait 120 s, more than the %d s a run waits"
+            % retrycore.MAX_RETRY_AFTER_SECONDS) in text
+
+
+# ----------------------------------------------------------------- manifest
+
+def manifest():
+    return json.loads((APP / "app.manifest").read_text(encoding="utf-8"))
+
+
+def test_the_manifest_points_its_privacy_policy_at_the_readme_section():
+    policy = manifest()["info"]["privacyPolicy"]
+    assert policy["text"] == "README.md"
+    assert policy["name"] == "Privacy"
+    assert "Privacy" in headings()
+    assert (APP / policy["text"]).is_file()
+
+
+def test_the_privacy_section_says_where_data_goes_and_that_there_is_no_telemetry():
+    text = " ".join(section("Privacy").split())
+    assert "no telemetry" in text
+    assert "only to the HTTPS endpoints an administrator configures" in text
+
+
+# ------------------------------------------------------------------ listing
+
+def app_conf_label():
+    match = re.search(r"^label\s*=\s*(.+)$", (APP / "default" / "app.conf").read_text(encoding="utf-8"),
+                      flags=re.M)
+    return match.group(1).strip()
+
+
+def listing_field(title):
+    text = LISTING_PATH.read_text(encoding="ascii")
+    match = re.search(r"^%s  \([^)]*\)\n=+\n(.*?)(?=^={20,}\n[A-Z ]+  \(|\Z)" % re.escape(title), text,
+                      flags=re.M | re.S)
+    assert match, "no %s field" % title
+    body = match.group(1)
+    if "\n-------------------------------------------------------------------------------\n" in body:
+        body = body.split("\n-------------------------------------------------------------------------------\n", 1)[1]
+    return body.strip()
+
+
+def test_the_listing_is_ascii_without_a_byte_order_mark():
+    data = LISTING_PATH.read_bytes()
+    assert not [b for b in data if b > 127]
+    assert not data.startswith(b"\xef\xbb\xbf")
+
+
+def test_the_listing_name_is_the_label_and_the_manifest_title():
+    assert listing_field("APP NAME").splitlines()[0] == app_conf_label() == manifest()["info"]["title"]
+
+
+def test_the_listing_respects_the_form_limits():
+    assert len(listing_field("SUMMARY")) <= 3000
+    assert len(listing_field("SHORT DESCRIPTION")) <= 380
+
+
+@pytest.mark.parametrize("field", ["SUMMARY", "SHORT DESCRIPTION", "DETAILS"])
+def test_the_listing_says_the_app_calls_third_party_endpoints(field):
+    assert "third-party" in listing_field(field)
+
+
+def test_the_listing_is_reviewed_against_this_version():
+    version = re.search(r"^version = (\S+)", (APP / "default" / "app.conf").read_text(encoding="utf-8"),
+                        flags=re.M).group(1)
+    assert "Last reviewed against app version %s." % version in LISTING_PATH.read_text(encoding="ascii")
+
+
+def test_the_listing_names_no_other_products_as_a_model():
+    for text in (LISTING_PATH.read_text(encoding="ascii"), README):
+        assert ("cri" + "bl") not in text.lower()
+
+
+def test_the_listing_limits_are_the_readmes():
+    details = listing_field("DETAILS")
+    for limit in ("Response size", "Pages in one run", "A run, retries included", "Saved state"):
+        assert limits_rows()[limit] in details or all(
+            part in details for part in expected_limits()[limit]), limit
+
+
+def test_the_role_table_gives_the_roles_the_endpoints_check():
+    """The accounts and state endpoints let `admin_all_objects` through as well (accountscore, statecore)."""
+    table = {}
+    for line in section("What a role needs").splitlines():
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if line.startswith("|") and len(cells) == 2:
+            table[cells[0]] = cells[1]
+    for row in ("See, add, edit and delete accounts and their secrets", "Read, change or delete a collector's saved state"):
+        assert "`admin_all_objects`" in table[row] and "`sc_admin`" in table[row], row
+
+
+def test_the_root_readme_row_describes_the_current_app():
+    row = [line for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+           if line.startswith("| [`restcollector`]")][0]
+    for text in ("Inputs", "Configuration", "OAuth", "HMAC", "pagination", "HTTPS only"):
+        assert text in row
+
+
+def test_the_limits_note_says_what_each_kind_of_limit_does_to_the_time_range():
+    """A page limit lets the run succeed and the range move on ("Pagination"); a size or time limit
+    fails the run and keeps the range. The note under the table must not say one rule for all."""
+    note = " ".join(section("Limits").strip().split("\n\n")[-1].split())
+    paging = " ".join(section("Pagination").split())
+    assert "the run still succeeds, and the range moves on, so those pages are not collected later" in paging
+    assert "never moves the time range" not in note
+    assert "the time range does not move" in note
+    assert ("Reaching `page_limit` or the %d-page ceiling is a `WARNING` and the run succeeds: the time range "
+            "moves on" % paginationcore.MAX_PAGES_PER_RUN) in note
