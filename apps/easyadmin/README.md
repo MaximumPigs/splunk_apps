@@ -104,6 +104,23 @@ once with `?theme=light` or `?theme=dark` in the address. It checks your
 preference first and reloads *before* it loads any data, so the roles are
 fetched once, in the theme you chose.
 
+Once your preference is known (a light or dark choice, not "system default"),
+the links between the app's own pages carry the same `?theme=` as well: the
+five pages in Splunk's app bar, the app title and, on Role management, a
+role's "N users" link to User management. Moving between pages therefore opens
+each one in your theme straight away, with no reload. A link is updated as the
+page loads and again when you point at it, focus it or click it, because Splunk
+redraws its app bar. Links to other apps and to Splunk's own pages are left
+alone, and so are all links when you have not chosen a theme or your preference
+cannot be read.
+
+The first page you open from outside the app (the Apps menu, the launcher or a
+bookmark without `?theme=`) can still show Splunk's own loading screen in the
+other theme for about a second and a half before it switches. Splunk draws
+that screen before any of the app's files are loaded, so the app cannot hide
+it (observed on Splunk 10.6.1.1). A bookmark whose address has `?theme=` naming
+your theme opens straight in it.
+
 If a script the page needs does not load (an interrupted download, say), the
 page does not stay on "Loading...". Role, User and App management each show a
 red alert, "... management could not start", naming the script and asking you
