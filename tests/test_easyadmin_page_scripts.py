@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -3733,19 +3734,13 @@ def test_a_staged_clone_row_is_shaded_like_its_sources(node, tmp_path):
 
 
 def test_a_staged_clone_is_shaded_on_a_tab_other_than_inheritance(node, tmp_path):
-    class Gateway(RolesGateway):
-        def list_roles(self):
-            roles = RolesGateway.list_roles(self)
-            roles[0]["content"]["imported_capabilities"] = ["schedule_search"]   # what admin gets through power
-            return roles
-
-    model = _ok(core.handle_request("GET", None, Gateway()))
+    # The page works inheritance out from the roles' own lists (item 230), so the fixture needs no
+    # imported_* lists: admin gets schedule_search through power and search through power's user.
     steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, {"click": ".ea-tab", "nth": 1}]
-    page = run_page(node, tmp_path, "role_management", model=model, steps=steps,
-                    probe=[CLONE_SHADED, SAVED_SHADED])
+    page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
     assert page["errors"] == [], failures(page)
-    assert len(page["probes"][SAVED_SHADED]) == 1, "premise: admin has an inherited capability"
-    assert len(page["probes"][CLONE_SHADED]) == 1
+    assert len(page["probes"][SAVED_SHADED]) == 2, "premise: admin has two inherited capabilities"
+    assert len(page["probes"][CLONE_SHADED]) == 2
 
 
 def test_a_new_role_that_is_not_a_clone_has_no_shaded_cells(node, tmp_path):
@@ -3757,13 +3752,297 @@ def test_a_new_role_that_is_not_a_clone_has_no_shaded_cells(node, tmp_path):
     assert page["probes"]['tr[data-row="splktest_x"] td.ea-effective'] == []
 
 
-def test_a_staged_clone_keeps_the_sources_shading_when_its_imports_change(node, tmp_path):
-    # As for a saved role, the shading is what was saved, not what is staged.
+def test_a_staged_clone_stops_shading_what_an_import_it_no_longer_has_gave(node, tmp_path):
+    # Item 230: the clone's shading follows the imports staged for it, not its source's.
     untick = {"click": '.ea-cell input[data-role="admin_copy"][data-item="power"]'}
-    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB, untick]
+    steps = [{"click": '.ea-clone[data-role="admin"]'}, {"click": ".ea-new-role-stage"}, INHERITANCE_TAB]
     page = run_page(node, tmp_path, "role_management", steps=steps, probe=[CLONE_SHADED, SAVED_SHADED])
     assert page["errors"] == [], failures(page)
-    assert len(page["probes"][CLONE_SHADED]) == len(page["probes"][SAVED_SHADED]) == 1
+    assert len(page["probes"][CLONE_SHADED]) == len(page["probes"][SAVED_SHADED]) == 1, "premise"
+    page = run_page(node, tmp_path, "role_management", steps=steps + [{"uncheck": untick["click"]}],
+                    probe=[CLONE_SHADED, SAVED_SHADED])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"][CLONE_SHADED] == []
+    assert len(page["probes"][SAVED_SHADED]) == 1, "the source keeps what it inherits"
+
+
+# ---------------------------------------- shading follows what is staged (item 230)
+
+class InheritGateway(RolesGateway):
+    """Roles whose imported_* lists are what splunkd reports: the union of what the roles reached
+    through imported_roles list themselves (observed on 9 roles of the dev Splunk, README)."""
+
+    # name -> (imports, capabilities, srchIndexesAllowed, srchIndexesDefault)
+    SPEC = [
+        ("admin", ["power"], ["admin_all_objects"], ["*", "main", "web"], ["main"]),
+        ("power", ["user"], ["schedule_search"], ["*", "main"], []),
+        ("user", [], ["search"], ["main"], ["main"]),
+        ("ra", ["rb", "rc"], [], [], []),
+        ("rb", ["rc"], [], [], []),
+        ("rc", [], ["rc_cap"], [], []),
+        ("lead", ["analyst"], [], [], []),
+        ("analyst", ["user"], ["analyst_cap"], [], []),
+        ("site", [], [], ["web*"], []),
+        ("cyc_a", ["cyc_b", "ghost"], [], [], []),
+        ("cyc_b", ["cyc_a"], [], [], []),
+    ]
+
+    def list_roles(self):
+        own = dict((name, {"imported_roles": imports, "capabilities": caps,
+                           "srchIndexesAllowed": allowed, "srchIndexesDefault": default})
+                   for name, imports, caps, allowed, default in self.SPEC)
+        roles = []
+        for name, imports, _caps, _allowed, _default in self.SPEC:
+            seen, stack = {name}, list(imports)
+            reached = []
+            while stack:
+                current = stack.pop(0)
+                if current in seen:
+                    continue
+                seen.add(current)
+                reached.append(current)
+                stack.extend(own.get(current, {}).get("imported_roles", []))
+            content = dict((field, list(own[name][field])) for field in own[name])
+            for field in ("capabilities", "srchIndexesAllowed", "srchIndexesDefault"):
+                inherited = []
+                for other in reached:
+                    inherited.extend(i for i in own.get(other, {}).get(field, []) if i not in inherited)
+                content["imported_" + field] = inherited
+            roles.append({"name": name, "content": content})
+        return roles
+
+    def list_indexes(self):
+        return [{"name": name, "content": {"datatype": "event", "disabled": False}}
+                for name in ("main", "web", "webapp", "_internal")]
+
+    def list_capabilities(self):
+        return ["admin_all_objects", "schedule_search", "search", "rc_cap", "analyst_cap", "spare_cap"]
+
+    def default_role_names(self):
+        return {"admin", "power", "user"}
+
+
+def inherit_model():
+    return _ok(core.handle_request("GET", None, InheritGateway()))
+
+
+GRID_INPUTS = "table.ea-table tbody td input"
+SHADE_PROBES = [GRID_CELLS, GRID_INPUTS]
+TAB_INDEXES, TAB_CAPS, TAB_ROLES = {"click": ".ea-tab", "nth": 0}, {"click": ".ea-tab", "nth": 1}, INHERITANCE_TAB
+SHOW_DEFAULT = {"fill": ".ea-field", "value": "srchIndexesDefault", "change": True}
+
+
+def cellbox(role, item):
+    return '.ea-cell input[data-role="%s"][data-item="%s"]' % (role, item)
+
+
+def shading(page):
+    """{(role, item): hover reason} of every drawn cell that is shaded."""
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    assert len(cells) == len(boxes) > 0
+    return dict(((b["attrs"]["data-role"], b["attrs"]["data-item"]), c["attrs"].get("title"))
+                for c, b in zip(cells, boxes) if "ea-effective" in c["attrs"]["class"].split())
+
+
+def changed(page):
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    return set((b["attrs"]["data-role"], b["attrs"]["data-item"])
+               for c, b in zip(cells, boxes) if "ea-changed" in c["attrs"]["class"].split())
+
+
+def inherit_page(node, tmp_path, steps=(), **overrides):
+    overrides.setdefault("model", inherit_model())
+    page = run_page(node, tmp_path, "role_management", steps=list(steps), probe=SHADE_PROBES, **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_the_grid_as_loaded_is_shaded_as_the_server_says_on_every_tab_and_field(node, tmp_path):
+    model = inherit_model()
+    for tab_index, tab in enumerate(model["tabs"]):
+        if tab["type"] != "matrix":
+            continue
+        for field in tab["fields"]:
+            steps = [{"click": ".ea-tab", "nth": tab_index}]
+            if len(tab["fields"]) > 1:
+                steps.append({"fill": ".ea-field", "value": field["name"], "change": True})
+            page = inherit_page(node, tmp_path, steps, model=model)
+            drawn = shading(page)
+            expected = dict(((role, item), reason) for role, cells in tab["cells"].items()
+                            for item, reason in cells[field["name"]]["effective"].items())
+            shown = set(b["attrs"]["data-item"] for b in page["probes"][GRID_INPUTS])
+            expected = dict((k, v) for k, v in expected.items() if k[1] in shown)
+            assert drawn == expected, (tab["id"], field["name"])
+            assert tab["id"] != "indexes" or expected, "premise: the fixture shades something"
+
+
+def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(node, tmp_path):
+    # power lists main and imports user, which lists it too: unticking it changes nothing.
+    page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("power", "main")}])
+    assert shading(page)[("power", "main")] == "Inherited from an imported role"
+    assert ("power", "main") in changed(page)
+    page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("power", "main")},
+                                         {"check": cellbox("power", "main")}])
+    assert ("power", "main") not in shading(page)
+    assert ("power", "main") not in changed(page)
+
+
+def test_unticking_a_wildcard_the_role_also_inherits_shades_it(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("admin", "*")}])
+    assert shading(page)[("admin", "*")] == "Inherited from an imported role"
+
+
+def test_the_default_attribute_follows_unticks_too(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_INDEXES, SHOW_DEFAULT, {"uncheck": cellbox("admin", "main")}])
+    assert shading(page)[("admin", "main")] == "Inherited from an imported role"
+
+
+def test_an_import_a_role_also_gets_through_another_stays_shaded_when_unticked(node, tmp_path):
+    # ra imports rb and rc, and rb imports rc.
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"uncheck": cellbox("ra", "rc")}])
+    assert shading(page)[("ra", "rc")] == "Inherited through rb"
+
+
+def test_ticking_an_import_shades_what_it_gives_at_once_and_on_the_other_tabs(node, tmp_path):
+    steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
+    page = inherit_page(node, tmp_path, steps)
+    assert shading(page)[("site", "user")] == "Inherited through power"
+    assert ("site", "power") not in shading(page), "a ticked box is not shaded"
+    page = inherit_page(node, tmp_path, steps + [TAB_CAPS])
+    caps = dict((item, reason) for (role, item), reason in shading(page).items() if role == "site")
+    assert caps == {"schedule_search": "Inherited from an imported role", "search": "Inherited from an imported role"}
+    page = inherit_page(node, tmp_path, steps + [{"uncheck": cellbox("site", "power")}])
+    assert not [k for k in shading(page) if k[0] == "site"]
+
+
+def test_a_staged_new_role_shades_what_its_staged_import_gives(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [TAB_ROLES]
+    assert not [k for k in shading(inherit_page(node, tmp_path, steps)) if k[0] == "splktest_x"], "premise"
+    page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}])
+    assert shading(page)[("splktest_x", "user")] == "Inherited through power"
+    page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}, TAB_CAPS])
+    assert shading(page)[("splktest_x", "search")] == "Inherited from an imported role"
+
+
+def test_ticking_a_capability_on_an_imported_role_shades_it_for_the_importers(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("user", "spare_cap")}])
+    assert shading(page)[("power", "spare_cap")] == "Inherited from an imported role"
+    assert shading(page)[("admin", "spare_cap")] == "Inherited from an imported role"
+    assert ("user", "spare_cap") not in shading(page)
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("user", "spare_cap")},
+                                         {"uncheck": cellbox("user", "spare_cap")}])
+    assert not [k for k in shading(page) if k[1] == "spare_cap"]
+
+
+def test_a_wildcard_ticked_on_a_role_shades_what_it_matches_there(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_INDEXES, {"check": cellbox("user", "web*")}])
+    own = "Matched by wildcard web* on this role"
+    assert shading(page)[("user", "web")] == own and shading(page)[("user", "webapp")] == own
+    assert ("user", "web*") not in shading(page)
+    # lead imports analyst, which imports user: web comes through the imported wildcard.
+    assert shading(page)[("lead", "web")] == "Matched by wildcard web* inherited from an imported role"
+
+
+def test_a_row_box_ticking_a_whole_role_shades_the_importers_once(node, tmp_path):
+    steps = [TAB_CAPS, {"check": 'tr[data-row="user"] .ea-select-row'}]
+    page = inherit_page(node, tmp_path, steps)
+    columns = set(b["attrs"]["data-item"] for b in page["probes"][GRID_INPUTS])
+    got = dict((item, reason) for (role, item), reason in shading(page).items() if role == "power")
+    assert set(got) == columns - {"schedule_search"}, got
+
+
+def test_discard_changes_puts_the_loaded_shading_back(node, tmp_path):
+    loaded = shading(inherit_page(node, tmp_path, [TAB_ROLES]))
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("site", "power")}, {"click": ".ea-discard"}])
+    assert shading(page) == loaded
+
+
+def test_a_clone_of_a_role_whose_import_is_staged_for_deletion_shades_nothing_through_it(node, tmp_path):
+    # lead imports analyst, which imports user. Deleting analyst means lead gets nothing through it.
+    stage = [open_delete("analyst"), STAGE_DELETE]
+    answers = {"get_answers": {APPS_URL: apps_answer()}}
+    page = inherit_page(node, tmp_path, [TAB_ROLES], **answers)
+    assert shading(page)[("lead", "user")] == "Inherited through analyst", "premise"
+    page = inherit_page(node, tmp_path, stage + [TAB_ROLES, {"click": '.ea-clone[data-role="lead"]'},
+                                                 {"click": ".ea-new-role-stage"}], **answers)
+    assert not [k for k in shading(page) if k[0] in ("lead_copy", "lead")], shading(page)
+
+
+def test_a_cycle_and_an_import_of_an_unknown_role_draw_without_errors(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"uncheck": cellbox("cyc_a", "cyc_b")}, TAB_CAPS])
+    assert [k for k in shading(page) if k[0] == "cyc_a"] == [], "cyc_a imports nothing real now, and has no caps"
+
+
+def test_role_and_column_names_that_are_object_keys_do_not_poison_the_shading(node, tmp_path):
+    class Hostile(InheritGateway):
+        SPEC = InheritGateway.SPEC + [
+            ("__proto__", [], ["search"], [], []),
+            ("constructor", ["__proto__"], ["hasOwnProperty"], [], []),
+        ]
+
+        def list_capabilities(self):
+            return InheritGateway.list_capabilities(self) + ["__proto__", "toString"]
+
+    model = _ok(core.handle_request("GET", None, Hostile()))
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"uncheck": cellbox("constructor", "hasOwnProperty")},
+                                         {"check": cellbox("__proto__", "toString")}], model=model)
+    assert shading(page)[("constructor", "toString")] == "Inherited from an imported role"
+    assert shading(page)[("constructor", "search")] == "Inherited from an imported role"
+    assert ("constructor", "hasOwnProperty") not in shading(page), "its own list never held it"
+    assert ("constructor", "__proto__") not in shading(page)
+
+
+def test_a_csv_says_when_the_page_shades_cells_otherwise_because_of_a_change_on_another_tab(node, tmp_path):
+    # Review of item 230: an import staged on the Inheritance tab shades site's capabilities on the
+    # page, but the file holds what is saved, and leftOutCount counts only the exported attribute.
+    export = {"click": ".ea-export"}
+    note = "2 cell(s) are shaded differently on the page because of unsaved changes elsewhere"
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("site", "power")}, TAB_CAPS, export])
+    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
+    heads = rows["role"]
+    assert rows["site"][heads.index("schedule_search")] == "", "the file holds what is saved"
+    assert note in page["root_text"], page["root_text"]
+    assert "unsaved change(s) were left out" not in page["root_text"]
+    # Nothing staged, or inheritance left out of the file: nothing to say.
+    page = inherit_page(node, tmp_path, [TAB_CAPS, export])
+    assert "shaded differently" not in page["root_text"]
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("site", "power")}, TAB_CAPS,
+                                         {"uncheck": "#ea-export-inherit"}, export])
+    assert "shaded differently" not in page["root_text"]
+    # A deletion staged elsewhere: lead stops getting analyst_cap and search through analyst.
+    answers = {"get_answers": {APPS_URL: apps_answer()}}
+    page = inherit_page(node, tmp_path, [open_delete("analyst"), STAGE_DELETE, TAB_CAPS,
+                                         {"fill": ".ea-role-filter", "value": "lead"}, export], **answers)
+    assert "2 cell(s) are shaded differently" in page["root_text"], page["root_text"]
+
+
+def large_gateway(roles, columns):
+    class Large(RolesGateway):
+        def list_roles(self):
+            out = []
+            for number in range(roles):
+                imports = ["role%03d" % (number - 1)] if number % 10 else []
+                out.append({"name": "role%03d" % number, "content": {
+                    "imported_roles": imports,
+                    "capabilities": ["cap%03d" % (number % columns)],
+                    "imported_capabilities": ["cap%03d" % (n % columns) for n in range(number - number % 10, number)]}})
+            return out
+
+        def list_capabilities(self):
+            return ["cap%03d" % n for n in range(columns)]
+
+        def default_role_names(self):
+            return set()
+    return Large()
+
+
+def test_a_click_on_a_large_grid_with_chained_imports_is_quick(node, tmp_path):
+    model = _ok(core.handle_request("GET", None, large_gateway(200, 200)))
+    steps = [TAB_CAPS] + [{"check": cellbox("role000", "cap%03d" % n)} for n in range(1, 21)]
+    began = time.time()
+    page = inherit_page(node, tmp_path, steps, model=model)
+    assert time.time() - began < 60
+    assert shading(page)[("role009", "cap020")] == "Inherited from an imported role"
 
 
 # ---------------------------------------------------- index management (item 199)

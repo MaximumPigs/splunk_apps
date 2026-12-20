@@ -382,3 +382,23 @@ def test_a_staged_clone_shows_what_it_inherits_like_its_source(roles_page, sandb
     assert not _box(page, clone, "user", field="imported_roles").is_checked()
     assert _box(page, clone, "power", field="imported_roles").is_checked()
     shot(page, "role_management-staged-clone-inherited")
+
+
+def test_a_staged_clone_stops_shading_what_an_unticked_import_gave(roles_page, sandbox, shot):
+    """The clone's shading follows the imports staged for it, not its source's (item 230)."""
+    page = roles_page
+    source = sandbox.create_role(label="easyadmin_ui_inh2", imported_roles="power")
+    _reload(page)
+    clone = source + "_copy"
+    sandbox.track("role", clone)
+    page.locator('%s .ea-clone[data-role="%s"]' % (ROOT, source)).click()
+    page.locator(STAGE).click()
+    _open_tab(page, "Inheritance")
+    cell = _box(page, clone, "user", field="imported_roles").locator("xpath=ancestor::td[1]")
+    source_cell = _box(page, source, "user", field="imported_roles").locator("xpath=ancestor::td[1]")
+    assert "ea-effective" in _classes(cell), "premise: the clone is shaded through power"
+    _box(page, clone, "power", field="imported_roles").uncheck()
+    assert "ea-effective" not in _classes(cell)
+    assert not cell.get_attribute("title")
+    assert "ea-effective" in _classes(source_cell), "the source keeps what it inherits"
+    shot(page, "role_management-staged-clone-import-unticked")

@@ -183,7 +183,10 @@ is exported.
 - **Checkbox tabs** (Indexes, Capabilities, Inheritance): one column per item.
   A cell says `X` where the box is ticked (the item is listed on the role).
   With **Show inheritance in CSV** on, a shaded cell says `I` (inherited).
-  Anything else is blank.
+  Anything else is blank. The file holds what Splunk has saved, while the
+  page's shading follows unsaved changes: when an unsaved change (an import
+  ticked on the Inheritance tab, say) shades exported cells differently, the
+  message after the export says how many.
 - **Settings tabs** (Providers, Restrictions, Resources): one column per
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
@@ -223,6 +226,14 @@ closes again on the next visit. The text below says the same in full.
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
   Hover over the cell for the reason. Unticking cannot remove inherited
   access: change the role it comes from.
+- **Shading follows unsaved changes.** It shows what the role will have after
+  Save, not what is saved. Untick an entry a role lists itself and also gets
+  through an imported role, and the box stays shaded and outlined: the role
+  keeps it. Tick or untick an import, a capability or an index on a role, and
+  every row that imports it (through any number of roles) is shaded again at
+  once; stage a role's deletion, and the rows that imported it stop shading
+  what came through it. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
+  as on the Inheritance tab and in User management.
 - **Outlined** means an unsaved change.
 - **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself.
 - **Highlighted column** (amber, with an `added here` badge) is a column you
@@ -410,12 +421,13 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   sent.
 - **A clone** starts with the ticks and settings set on the source role itself, on every
   tab, shown as unsaved changes you can edit before saving. Inherited values are not
-  copied: the clone imports the same roles, and its row shows them as the shaded cells its
-  source's row has, with the same reason on hover, so you can see everything the clone will
-  have before you save. The shading is the source's as saved: if you change the clone's
-  imported roles before saving, it does not follow (a saved role's shading does not follow
-  staged changes either). A role staged with **New role** has no shaded cells, because it
-  imports nothing until it is saved. Unsaved changes to the source are not copied
+  copied: the clone imports the same roles, and its row shades what they give, with the
+  same reason on hover as its source's row, so you can see everything the clone will have
+  before you save. The shading follows what is staged for the clone: untick one of its
+  imports and what came through that import stops being shaded in the clone's row, while the
+  source's row keeps it. A clone does not import a role that is staged for deletion. A
+  role staged with **New role** has no shaded cells until you tick an import for it; its row
+  then shades what that import gives. Unsaved changes to the source are not copied
   either, and the form says how many there are. Every setting the clone shows is written, so
   an emptied list means none. The five capabilities Splunk adds to every new role are
   removed again when the source does not hold them (the stock `power` and `admin` roles do
