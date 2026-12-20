@@ -1094,3 +1094,74 @@ def test_the_script_without_the_quotes_still_splits_at_the_comma(tmp_path):
     run, messages = _run_getinfo(tmp_path, "span=1h", "marker=Zone", "by", "Region, Zone")
     assert b"Traceback" not in run.stderr, run.stderr.decode()
     assert len(messages) == 1 and "marker=Zone names a group-by field" in messages[0], messages
+
+
+# ---------------------------------------------------------------------------
+# Rows that are not on the span's grid get one warning (item 321)
+# ---------------------------------------------------------------------------
+
+OFF_GRID_WARNING = (
+    "fillcontinuous: real rows at _time 1767225600 and 1767231000 are not a whole "
+    "number of span=1h apart (1 such gap), so filled rows miss them. Run bin _time "
+    "span=1h before stats, or match the span to the bin."
+)
+
+
+def _transform(command, rows, span=None):
+    command.fieldnames = ["host"]
+    if span is not None:
+        command.span = span
+    command.prepare()
+    command._finished = True
+    return list(command.transform(iter(rows)))
+
+
+def _warnings(command):
+    return [text for level, text in command.messages if level == "WARN"]
+
+
+def test_rows_not_a_whole_span_apart_get_one_warning_and_the_same_rows(command):
+    rows = [{"_time": "1767225600", "host": "a", "count": "1"},
+            {"_time": "1767231000", "host": "a", "count": "1"}]
+    out = _transform(command, rows, "1h")
+    assert [(r["_time"], r["count"]) for r in out] == [
+        ("1767225600", "1"), ("1767229200", "0"), ("1767231000", "1")]
+    assert _warnings(command) == [OFF_GRID_WARNING]
+    assert len(OFF_GRID_WARNING) < 256
+    assert ("INFO", "fillcontinuous added 1 row(s) across 3 bucket(s) and 1 series.") \
+        in command.messages
+
+
+def test_unbinned_events_with_no_span_say_the_span_was_inferred(command):
+    seconds = (1767240709, 1767246123, 1767250001, 1767253977, 1767262550, 1767270911)
+    _transform(command, [{"_time": str(t), "host": "a"} for t in seconds])
+    warnings = _warnings(command)
+    assert len(warnings) == 1, warnings
+    assert "(inferred)" in warnings[0] and "such gap" in warnings[0]
+    assert warnings[0].endswith("or match the span to the bin.")
+
+
+def test_rows_on_the_grid_get_no_warning(command):
+    # The README's example: a missing hour is not off the grid.
+    _transform(command, [{"_time": "1767225600", "host": "a"},
+                         {"_time": "1767232800", "host": "a"}], "1h")
+    assert _warnings(command) == []
+
+
+def test_a_bucket_limit_error_is_the_only_message_not_this_warning(command):
+    command.fieldnames = ["host"]
+    command.span = "60"
+    command.maxbuckets = "10"
+    command.prepare()
+    command._finished = True
+    list(command.transform(iter([{"_time": "0", "host": "a"}, {"_time": "6030", "host": "a"}])))
+    assert [level for level, _ in command.messages] == ["ERROR"]
+
+
+def test_the_readme_quotes_the_off_grid_warning_word_for_word():
+    import os
+    readme = os.path.join(
+        os.path.dirname(fillcontinuous.__file__), os.pardir, "README.md")
+    with open(readme, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    assert any("`%s`" % OFF_GRID_WARNING in line for line in lines)

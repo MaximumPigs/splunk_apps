@@ -55,6 +55,7 @@ from fillcontinuous_core import (  # noqa: E402
     fill,
     is_bare_file_name,
     is_search_bound,
+    off_grid_message,
     parse_field_list,
     parse_field_name,
     parse_limit,
@@ -404,6 +405,14 @@ class FillContinuousCommand(EventingCommand):
                 "run bin or stats before this command so results are bucketed.",
                 result.skipped_count,
             )
+
+        if result.off_grid_count:
+            # Rows are unchanged; the filled ones just cannot line up with real
+            # rows that are not a whole number of spans apart. `{}`, not the
+            # text, is the template, as the text holds numbers from the data.
+            self.write_warning("{}", off_grid_message(
+                result.off_grid_pair, result.off_grid_count, result.span,
+                self._span_seconds is None))
 
         if result.bucket_count:
             self.write_info(

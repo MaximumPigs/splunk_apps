@@ -234,8 +234,9 @@ where the search has no such window.
   creates a column only for values it saw.
 - **The bucket grid is anchored on the timestamps in your results**, with
   synthetic buckets inserted only between consecutive observed times - never
-  computed from a fabricated origin. Real rows are therefore never moved,
-  duplicated or misaligned.
+  computed from a fabricated origin. Real rows are therefore never moved or
+  duplicated. When two of them are not a whole number of spans apart, filled
+  rows cannot line up with them and a warning says so.
 - **Day and week buckets stay on local midnight across a daylight-saving
   change.** Splunk bins d and w spans in the timezone of the user running the
   search, so the day containing a transition is 23 or 25 hours, not 24. Filled
@@ -255,6 +256,10 @@ where the search has no such window.
 
 - Rows without a usable numeric `_time` are passed through unchanged, not
   dropped, and the command tells you how many. Nothing is silently lost.
+- From 1.1.21, real rows that are not a whole number of spans apart (events never
+  binned, or a span that differs from the bin) get one warning with the span, the
+  first two rows that are off it and the advice to run `bin _time span=<span>`
+  first. Rows are unchanged. A span finer than the bin is not detected.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,

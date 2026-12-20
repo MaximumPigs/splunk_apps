@@ -1136,3 +1136,84 @@ def test_time_in_the_by_list_is_ignored_and_the_person_is_told(splunk):
         body = _run(splunk, spl % by)
         assert body.get("results", []) == by_host, (by, body)
         assert "ignored _time in the group-by list" in _texts(body), (by, body)
+
+
+# ---------------------------------------------------------------------------
+# Rows that are not a whole number of spans apart get a warning (item 321)
+# ---------------------------------------------------------------------------
+
+OFF_GRID = (
+    "fillcontinuous: real rows at _time %d and %d are not a whole number of "
+    "span=1h apart (1 such gap), so filled rows miss them. Run bin _time span=1h "
+    "before stats, or match the span to the bin." % (T0, T0 + 5400)
+)
+
+
+def test_rows_ninety_minutes_apart_at_one_hour_are_filled_as_before_and_warned_about(splunk):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 5400, 0), host=\"web01\", count=1 "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host | eval epoch=_time | table epoch host count" % T0
+    )
+    body = _run(splunk, spl)
+    rows = [(int(float(r["epoch"])), r["count"]) for r in body.get("results", [])]
+    assert rows == [(T0, "1"), (T0 + 3600, "0"), (T0 + 5400, "1")], body
+    assert OFF_GRID in _texts(body), body
+    warned = [m for m in body.get("messages", []) if "not a whole number" in m.get("text", "")]
+    assert len(warned) == 1 and warned[0].get("type") == "WARN", body
+    assert len(OFF_GRID) < 256
+
+
+def test_unbinned_events_with_no_span_are_warned_about_with_the_inferred_span(splunk):
+    spl = (
+        "| makeresults count=6 | streamstats count as n "
+        "| eval _time=%d + case(n==1, 709, n==2, 6123, n==3, 10001, n==4, 13977, "
+        "n==5, 22550, true(), 30911), host=\"web01\" "
+        "| stats count by _time, host | fillcontinuous by host" % T0
+    )
+    body = _run(splunk, spl)
+    text = _texts(body)
+    assert "not a whole number of span=" in text and "(inferred)" in text, body
+    assert "Run bin _time span=" in text and "or match the span to the bin." in text, body
+    assert "added " in text, body
+
+
+def test_the_readme_example_rows_get_no_off_grid_warning(splunk):
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1h by host")
+    assert len(body.get("results", [])) == 6, body
+    assert "not a whole number" not in _texts(body), body
+
+
+def test_rows_binned_at_the_span_get_no_off_grid_warning(splunk):
+    spl = (
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + case(n==1, 100, n==2, 3700, true(), 10900), host=\"web01\" "
+        "| bin _time span=1h | stats count by _time, host "
+        "| fillcontinuous span=1h by host" % T0
+    )
+    body = _run(splunk, spl)
+    assert len(body.get("results", [])) == 4, body
+    assert "not a whole number" not in _texts(body), body
+
+
+def test_a_london_users_daily_rows_across_the_clocks_going_back_get_no_warning(splunk, sandbox):
+    client = _london(splunk, sandbox)
+    midnights = [LONDON_MIDNIGHT[("oct", d)] for d in (23, 24, 26, 27)]
+    params = {"search": _binned_days(midnights), "exec_mode": "oneshot", "count": 0,
+              "earliest_time": "0", "latest_time": "+10y"}
+    body = client.request("POST", "/services/search/jobs", params)
+    assert len(body.get("results", [])) == 5, body
+    assert "not a whole number" not in _texts(body), body
+    assert "added 1 row(s)" in _texts(body), body
+
+
+def test_an_off_grid_search_that_also_hits_a_limit_shows_only_the_error(splunk):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 5400000, 0), host=\"web01\" "
+        "| fillcontinuous span=1s by host" % T0
+    )
+    body = _run(splunk, spl)
+    assert "not a whole number" not in _texts(body), body
+    assert "maxbuckets" in _texts(body) or "time buckets" in _texts(body), body
