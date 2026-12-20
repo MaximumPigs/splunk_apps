@@ -1198,6 +1198,92 @@ def build_grid(times, span, range_start=None, range_end=None,
     return grid
 
 
+def _single_quoted(name):
+    """Whether a group-by name carries a single quote at either end.
+
+    Splunk leaves single quotes on search command arguments, so ``'Cost Center'``
+    arrives as the two names ``'Cost`` and ``Center'``. Eval and where quote field
+    names that way, so people type it here; only double quotes group a name.
+    A quote inside a name (``O'Brien``) is just a character.
+    """
+    text = str(name)
+    return text.startswith("'") or text.endswith("'")
+
+
+def _quoted_runs(group_fields):
+    """The runs of group-by names a single-quoted name was split into.
+
+    ``'Server Host Name'`` arrives as ``'Server``, ``Host``, ``Name'``: each run
+    is the names from one that opens a quote to the next that closes it, quotes
+    still on. A name quoted whole (``'host'``) is a run of one. A quote never
+    closed makes no run: the names after it may be meant on their own.
+    """
+    names = [str(field) for field in group_fields]
+    runs = []
+    index = 0
+    while index < len(names):
+        first = names[index]
+        index += 1
+        if not first.startswith("'"):
+            continue
+        if len(first) > 1 and first.endswith("'"):
+            runs.append([first])
+            continue
+        for end in range(index, len(names)):
+            if names[end].endswith("'"):
+                runs.append([first] + names[index:end + 1])
+                index = end + 1
+                break
+    return runs
+
+
+def _requoted_name(group_fields, candidates):
+    """The name a single-quoted run of group-by names was meant to be, or None.
+
+    ``'Region``, ``Zone'`` is put back together with whichever separator gives a
+    field the rows have (``Region, Zone``): the comma or space that separated
+    the pieces is not kept, so a guess that matches no field would mislead. A
+    name quoted whole (``'host'``) needs no guessing, only the rows' spelling
+    when they have it. The first run that gives a name wins; None when none does.
+    """
+    lowered = {}
+    for name in candidates:
+        lowered.setdefault(str(name).lower(), name)
+    for run in _quoted_runs(group_fields):
+        if len(run) == 1:
+            inner = run[0][1:-1]
+            if inner:
+                return str(lowered.get(inner.lower(), inner))
+            continue
+        inner = [run[0][1:]] + run[1:-1] + [run[-1][:-1]]
+        for separator in (" ", ", ", ","):
+            joined = separator.join(inner)
+            if joined.lower() in lowered:
+                return str(lowered[joined.lower()])
+    return None
+
+
+def _quote_advice(group_fields, candidates, fits):
+    """The advice for a single-quoted name: the longest form that ``fits``.
+
+    The person's own name when it can be pieced back together, else the
+    general ``by "Cost Center"``; the shortest form last so splunkd's cut
+    never takes the example. ``fits`` takes the advice and says whether the
+    whole message then stays within what splunkd shows.
+    """
+    name = _requoted_name(group_fields, candidates)
+    example = shown_field(name) if name else '"Cost Center"'
+    forms = [
+        " Single quotes do not group a name. Use double quotes: by %s." % example,
+        ' Single quotes do not group a name. Use double quotes: by "Cost Center".',
+        ' Use double quotes: by "Cost Center".',
+    ]
+    for form in forms:
+        if fits(form):
+            return form
+    return forms[-1]
+
+
 def check_group_fields_present(group_fields, seen, candidates):
     """Refuse the group-by fields that are on no timed row, naming the closest real ones.
 
@@ -1225,25 +1311,48 @@ def check_group_fields_present(group_fields, seen, candidates):
     lowered = {}
     for name in candidates:
         lowered.setdefault(str(name).lower(), name)
+    # Every piece of a single-quoted name, the middle ones too: Host in
+    # 'Server Host Name' is a third of a name, not a misspelling of host.
+    slipped = set()
+    for run in _quoted_runs(group_fields):
+        slipped.update(run)
+    # The pieces of a quoting slip are named first: the advice that ends the
+    # message is about them, and _fitted always names the first part. A piece
+    # has no suggestion, so it is short enough that the advice always fits.
+    quoted_parts = []
     parts = []
     unmatched = False
     for field in missing:
         # Case-folded, like the option names: Host for host is a slip of the
         # shift key. Other group-by fields are never offered: they are used.
-        close = difflib.get_close_matches(str(field).lower(), list(lowered), n=1)
         part = shown_field(field)
+        if _single_quoted(field) or str(field) in slipped:
+            # A quoting slip, not a misspelling: a suggestion for part of a name
+            # ('Region -> Region, Zone) would only point at the wrong thing.
+            quoted_parts.append(part)
+            continue
+        close = difflib.get_close_matches(str(field).lower(), list(lowered), n=1)
         if close:
             part += " (did you mean %s?)" % shown_field(lowered[close[0]])
         else:
             unmatched = True
         parts.append(part)
+    parts = quoted_parts + parts
 
     head = "fillcontinuous cannot group by "
     middle = ": no row with a _time has %s, so %s cannot tell series apart." % (
         ("that field", "it") if len(missing) == 1 else ("these fields", "they"))
     check = " Check the spelling and case." if unmatched else ""
-    named = _fitted(parts, _MESSAGE_CHARS - len(head) - len(middle) - len(check))
-    text = head + named + middle
+    advice = ""
+    if quoted_parts:
+        # _fitted always names the first part, and says how many it left out.
+        base = (len(head) + len(parts[0]) + len(_more(len(parts) - 1))
+                + len(middle) + len(check))
+        advice = _quote_advice(
+            group_fields, candidates, lambda form: base + len(form) <= _MESSAGE_CHARS)
+    named = _fitted(
+        parts, _MESSAGE_CHARS - len(head) - len(middle) - len(advice) - len(check))
+    text = head + named + middle + advice
     if unmatched and candidates:
         room = _MESSAGE_CHARS - len(text) - len(" The rows have: .")
         listed = "%s The rows have: %s." % (
