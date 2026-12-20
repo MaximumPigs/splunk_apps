@@ -148,7 +148,10 @@ fill at a fixed span, or aggregate after filling.
 
 The grid is **anchored on the timestamps actually present in the results**.
 Synthetic buckets are only inserted between consecutive observed times, never
-computed from a fabricated origin.
+computed from a fabricated origin. The grid assumes the real rows are a whole
+number of spans apart, as they are after `bin _time span=<span>` and `stats`.
+When two of them are not, a filled row cannot line up with both, and the
+command says so in a warning (see **Behaviour worth knowing**); no row is moved.
 
 This matters more than it sounds. Splunk bins `d` and `w` spans (and multiples
 of them) in the timezone of the user running the search, not the server's, so the
@@ -276,6 +279,25 @@ want the field genuinely empty.
   boundary, and one more at the start when `start` does not. Without a time zone
   the day fallback steps in fixed 86400-second buckets, so a `start` on a local
   midnight that sits off that grid also gets the bucket before it.
+- **Rows that are not a whole number of spans apart get a warning.** From 1.1.21,
+  when the real rows are not on the span's grid, the search shows one warning
+  naming the span, the first two real rows that are off it and how many such gaps
+  there are, and the rows come out exactly as before:
+  `fillcontinuous: real rows at _time 1767225600 and 1767231000 are not a whole number of span=1h apart (1 such gap), so filled rows miss them. Run bin _time span=1h before stats, or match the span to the bin.`
+  Two things cause it: `stats count by _time, host` with no `bin` first (each
+  event keeps its own second, so with no `span` the command infers one, and the
+  warning says `(inferred)`), and a `span` that is not the one the data was binned
+  at. Real rows closer together than the span are off the grid too. The fix is
+  `bin _time span=<span>` before `stats`, or a `span` that matches the bin. The
+  span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`). With a
+  span of a day or more, a gap of 23 or 25 hours (167 or 169 for a week) across a
+  clock change is on the grid, so a London user's daily rows do not warn. When the
+  search's timezone is known, two rows 23 hours apart at `span=1d` in a zone with
+  no clock change that day are warned about. The limit: a span **finer** than the
+  bin (hourly rows at `span=30m`) is not detected, because every gap is still a
+  whole number of spans and the rows look the same as 30-minute data with buckets
+  missing, as in the three-row example at the top of this README. The warning
+  is not shown when the search stops on an error.
 - **Rows without a numeric `_time` are passed through unchanged**, not dropped,
   so nothing is silently lost if the input is not what the command expected.
 - **Duplicate rows are preserved.** The command never deduplicates real data; it
@@ -367,8 +389,7 @@ a square tile does not fit the 160x40 banner.
 
 Passes `splunk-appinspect inspect` over the **full check set** (no tag filter),
 which is what the Splunkbase upload is held to, with **0 failures, 0 errors and
-no manual checks** (version 1.1.19: 81 passed, 3 warnings). All three warnings are
-deliberate:
+no manual checks**, and three warnings. All three are deliberate:
 
 - `check_for_python_script_existence` is a generic notice that Python files
   should work on Python 2 and 3 for Splunk 8.0. The app targets Splunk 9.3 and

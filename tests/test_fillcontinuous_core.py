@@ -2043,3 +2043,186 @@ def test_the_quote_scanner_never_raises_on_hostile_text(raw):
     assert isinstance(split_field_token(raw), list)
     assert isinstance(unquoted(raw), str)
     bare_field_tokens([raw], [raw], [raw])    # must not raise either
+
+
+# ---------------------------------------------------------------------------
+# Rows off the span's grid (item 321)
+# ---------------------------------------------------------------------------
+
+def _offgrid(times, span, utc_offset=None):
+    from fillcontinuous_core import off_grid_gaps
+    return off_grid_gaps(times, span, utc_offset)
+
+
+def test_fill_reports_rows_that_are_not_a_whole_span_apart_and_changes_no_row():
+    rows = [{"_time": "0", "host": "a", "count": "1"},
+            {"_time": "5400", "host": "a", "count": "1"}]
+    result = fill(rows, ["host"], span=HOUR)
+    assert [(r["_time"], r["count"]) for r in result.records] == [
+        ("0", "1"), ("3600", "0"), ("5400", "1")]
+    assert result.off_grid_count == 1
+    assert result.off_grid_pair == (0.0, 5400.0)
+
+
+def test_fill_reports_every_gap_shorter_than_a_span_and_names_the_first_pair():
+    rows = [{"_time": str(t), "host": "a"} for t in (0, 1800, 3600)]
+    result = fill(rows, ["host"], span=HOUR)
+    assert result.off_grid_count == 2
+    assert result.off_grid_pair == (0.0, 1800.0)
+    hourly = [{"_time": str(t * 3600), "host": "a"} for t in range(4)]
+    assert fill(hourly, ["host"], span=DAY).off_grid_count == 3
+
+
+def test_fill_reports_unbinned_events_at_their_inferred_span():
+    seconds = [1767240709, 1767246123, 1767250001, 1767253977, 1767262550, 1767270911]
+    rows = [{"_time": str(t), "host": "a"} for t in seconds]
+    result = fill(rows, ["host"])
+    assert result.span > 0
+    assert result.off_grid_count >= 1
+    assert result.off_grid_pair is not None
+
+
+def test_a_filled_example_with_missing_buckets_is_not_off_the_grid():
+    sparse = [{"_time": str(t), "host": "a"} for t in (0, 7200)]
+    assert fill(sparse, ["host"], span=HOUR).off_grid_count == 0
+    # A finer span than the bin cannot be told from missing buckets.
+    hourly = [{"_time": str(t * 3600), "host": "a"} for t in (0, 1, 3)]
+    assert fill(hourly, ["host"], span=1800).off_grid_count == 0
+
+
+def test_off_grid_is_empty_for_no_rows_one_row_passthrough_and_shared_times():
+    assert fill([], ["host"], span=HOUR).off_grid_count == 0
+    assert fill([{"_time": "5", "host": "a"}], ["host"], span=HOUR).off_grid_count == 0
+    assert fill([{"host": "a"}, {"_time": "x", "host": "b"}], ["host"],
+                span=HOUR).off_grid_count == 0
+    same = [{"_time": str(t), "host": h} for t in (0, 3600, 7200) for h in "abc"]
+    result = fill(same, ["host"], span=HOUR)
+    assert (result.off_grid_count, result.off_grid_pair) == (0, None)
+
+
+def test_a_bucket_limit_error_comes_before_any_off_grid_report():
+    rows = [{"_time": "0", "host": "a"}, {"_time": "5400000", "host": "a"}]
+    with pytest.raises(FillContinuousError):
+        fill(rows, ["host"], span=HOUR, max_buckets=10)
+
+
+def test_sub_second_rows_rounded_the_way_splunk_writes_them_are_on_the_grid():
+    import random
+    rng = random.Random(321)
+    base = 1767225600
+    for span, digits in ((0.001, 3), (0.01, 2), (0.1, 1), (0.5, 1)):
+        for _ in range(2000):
+            first = round(base + rng.randrange(0, 10 ** 6) * span, digits)
+            second = round(first + rng.randrange(1, 50) * span, digits)
+            assert _offgrid([first, second], span) == (0, None), (span, first, second)
+    ms = [1767225600.119 + i * 0.001 for i in range(9)]
+    assert _offgrid([round(t, 3) for t in ms], 0.001) == (0, None)
+
+
+def test_london_days_across_the_clock_changes_are_on_the_grid_with_and_without_the_zone():
+    london = _zone_offset("Europe/London")
+    for month, days in (("oct", range(22, 29)), ("mar", range(27, 32))):
+        midnights = [LONDON[(month, d)] for d in days]
+        assert _offgrid(midnights, DAY, london) == (0, None)
+        assert _offgrid(midnights, DAY) == (0, None)
+    assert _offgrid([LONDON[("oct", 22)], LONDON[("oct", 28)]], DAY, london) == (0, None)
+
+
+def test_a_week_across_the_change_and_utc_days_read_in_london_are_on_the_grid():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    london = _zone_offset("Europe/London")
+    zone = zoneinfo.ZoneInfo("Europe/London")
+    mondays = [int(datetime(2026, 10, d, tzinfo=zone).timestamp()) for d in (19, 26)]
+    assert mondays[1] - mondays[0] == WEEK + HOUR
+    assert _offgrid(mondays, WEEK, london) == (0, None)
+    assert _offgrid(mondays, WEEK) == (0, None)
+    utc_days = [1792713600 + i * 86400 for i in range(7)]       # 23 Oct 2026 UTC on
+    assert _offgrid(utc_days, DAY, london) == (0, None)
+
+
+def test_a_23_hour_gap_at_one_day_is_off_the_grid_only_where_the_zone_has_no_change():
+    tokyo = _zone_offset("Asia/Tokyo")
+    pair = [1767225600, 1767225600 + 23 * 3600]
+    assert _offgrid(pair, DAY, tokyo) == (1, (pair[0], pair[1]))
+    assert _offgrid(pair, DAY) == (0, None)          # the clock-shift allowance covers it
+    assert _offgrid(pair, DAY, lambda moment: 0)[0] == 1
+
+
+def test_a_span_that_is_not_whole_days_ignores_the_zone_and_the_clock_shift_rule_is_for_days():
+    london = _zone_offset("Europe/London")
+    pair = [0, 36 * 3600 + 3600]
+    assert _offgrid(pair, 36 * HOUR, london)[0] == 0      # within the clock-shift allowance
+    assert _offgrid([0, 36 * 3600 + 3 * 3600], 36 * HOUR, london)[0] == 1
+    assert _offgrid([0, 5400], 3600, london)[0] == 1
+
+
+def test_off_grid_gaps_falls_back_to_fixed_seconds_when_the_zone_cannot_answer():
+    def broken(moment):
+        raise OverflowError("no such time")
+    assert _offgrid([0, 86400 * 3], DAY, broken) == (0, None)
+    assert _offgrid([0, 86400 * 3], DAY, lambda moment: None) == (0, None)
+    assert _offgrid([0, 3 * 3600 + 86400], DAY, broken)[0] == 1
+
+
+def test_off_grid_gaps_never_raises_on_odd_but_finite_input():
+    assert _offgrid([], HOUR) == (0, None)
+    assert _offgrid([5], HOUR) == (0, None)
+    assert _offgrid([5, 5, 5], HOUR) == (0, None)
+    assert _offgrid([0, 1e300], 1e-300)[0] in (0, 1)
+    assert _offgrid([0, 1e-300], 3600)[0] in (0, 1)
+    assert _offgrid([-1e15, 1e15], 1e15)[0] == 0
+
+
+@pytest.mark.parametrize("span,text", [
+    (3600, "1h"), (5400, "90m"), (86400, "1d"), (604800, "1w"), (172800, "2d"),
+    (60, "1m"), (1, "1s"), (2156, "2156s"), (2156.0, "2156s"), (0.001, "1ms"),
+    (0.25, "250ms"), (0.5, "500ms"), (0.1, "100ms"),
+])
+def test_span_text_is_the_span_as_bin_reads_it(span, text):
+    from fillcontinuous_core import span_text
+    assert span_text(span) == text
+
+
+def test_span_text_never_gives_a_bare_fraction_and_stays_short_for_a_huge_span():
+    from fillcontinuous_core import span_text
+    for span in (0.0004, 1.5, 0.0015, 1e15, 1e300, 123456.789):
+        text = span_text(span)
+        assert len(text) <= 43, text            # shown() cuts at 40 and adds "..."
+        if span < 1e15:
+            assert re.search(r"[a-z]$", text), text
+    assert span_text(1.5) == "1500ms"
+
+
+def test_off_grid_message_is_under_256_characters_and_ends_with_the_advice():
+    from fillcontinuous_core import off_grid_message, span_text
+    worst = off_grid_message((1767225600.123456, 1767231000.654321), 10 ** 6, 1e15, True)
+    assert len(worst) < 256, (len(worst), worst)
+    text = off_grid_message((1767225600, 1767231000), 1, 3600, False)
+    assert "1767225600" in text and "1767231000" in text and "span=1h" in text
+    assert "(inferred)" not in text
+    assert text.endswith("Run bin _time span=1h before stats, or match the span to the bin."), text
+    assert "bin _time span=%s" % span_text(3600) in text
+    inferred = off_grid_message((0, 1), 2, 2156, True)
+    assert "span=2156s (inferred)" in inferred
+    assert "{" not in text and "%" not in text
+
+
+def test_off_grid_message_stays_under_256_with_hostile_numbers_and_keeps_the_advice_last():
+    from fillcontinuous_core import off_grid_message
+    for span in (1e300, 123456.789, 0.0004):
+        for pair in ((1e300, 2e300), (-1e300, 1e300), (0.1234567891, 99999.1234567891)):
+            text = off_grid_message(pair, 10 ** 12, span, True)
+            assert len(text) < 256, (len(text), text)
+            assert text.endswith("to the bin."), text
+
+
+def test_a_hostile_number_cut_to_fit_is_marked_as_cut_and_the_inferred_note_stays_whole():
+    # A 301-digit _time cut bare read as the 12-digit 100000000000, another time.
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1e300, 2e300), 3, 1e300, True)
+    assert len(text) < 256, (len(text), text)
+    assert "_time 100000000000000... and 200000000000000... are" in text, text
+    assert "(inferred) apart," in text, text
+    assert all(part.endswith("...") for part in
+               (text.split("span=")[1].split(" ")[0], text.split("span=")[2].split(" ")[0])), text

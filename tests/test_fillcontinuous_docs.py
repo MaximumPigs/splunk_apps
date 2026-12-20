@@ -113,3 +113,48 @@ def test_the_search_assistant_syntax_shows_the_search_window_keywords(stanza):
 ])
 def test_the_documents_use_the_keywords_in_their_example(where):
     assert "start=earliest end=latest" in read(*where)
+
+
+def test_the_readmes_appinspect_section_carries_no_version_that_goes_stale():
+    # The line once read "version 1.1.19: 81 passed" two releases after the app
+    # moved on. The verify pipeline and the release workflow hold the result for
+    # each version; the README states only what stays true.
+    text = read("apps", "fillcontinuous", "README.md")
+    section = text.split("\n## AppInspect\n", 1)[1].split("\n## ", 1)[0]
+    assert not re.search(r"\d+\.\d+\.\d+", section.split("- `", 1)[0]), section
+    assert not re.search(r"\d+ passed", section), section
+
+
+_COUNT_WORDS = {"no": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def _stated_warnings(section):
+    """The warning count the AppInspect section states, or None when it states none.
+
+    Takes the singular and "no warnings" too: a later AppInspect run with fewer
+    warnings must be describable without editing this test.
+    """
+    stated = re.search(r"\band (no|one|two|three|four|five|\d+) warnings?\b", section)
+    if not stated:
+        return None
+    word = stated.group(1)
+    return int(word) if word.isdigit() else _COUNT_WORDS[word]
+
+
+@pytest.mark.parametrize("sentence,count", [
+    ("no manual checks**, and three warnings. All three", 3),
+    ("no manual checks**, and one warning. It is", 1),
+    ("no manual checks**, and no warnings.", 0),
+    ("no manual checks**, and 12 warnings.", 12),
+    ("no manual checks**.", None),
+])
+def test_the_stated_warning_count_is_read_in_every_form(sentence, count):
+    assert _stated_warnings(sentence) == count
+
+
+def test_the_readmes_warning_count_matches_the_warnings_it_explains():
+    text = read("apps", "fillcontinuous", "README.md")
+    section = text.split("\n## AppInspect\n", 1)[1].split("\n## ", 1)[0]
+    stated = _stated_warnings(section)
+    assert stated is not None, section
+    assert stated == len(re.findall(r"^- `check_", section, re.M)), section

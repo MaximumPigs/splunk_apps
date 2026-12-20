@@ -418,13 +418,13 @@ def test_the_searchs_timezone_string_reads_like_the_offsets_splunk_uses(splunk, 
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 
-def _error_text(splunk, spl):
-    """The error text a user sees when a search fails, however splunkd reports it.
+def _refusal(splunk, spl):
+    """(the error text a user sees, the rows returned) for a search that fails.
 
     A runtime error from a search command arrives either as an HTTP error
-    (the text is in the exception) or as a normal response whose ``messages``
-    carry it; both are folded into one string so the test asserts on what the
-    user reads, not on the transport.
+    (the text is in the exception, and no rows) or as a normal response whose
+    ``messages`` carry it beside its ``results``; both are folded into one
+    string so the test asserts on what the user reads, not on the transport.
     """
     try:
         body = splunk.request(
@@ -433,8 +433,14 @@ def _error_text(splunk, spl):
              "earliest_time": "-24h", "latest_time": "now"},
         )
     except SplunkError as exc:
-        return "%s %s" % (exc, exc.body or "")
-    return " ".join(m.get("text", "") for m in body.get("messages", []))
+        return "%s %s" % (exc, exc.body or ""), []
+    text = " ".join(m.get("text", "") for m in body.get("messages", []))
+    return text, body.get("results", [])
+
+
+def _error_text(splunk, spl):
+    """The error text a user sees when a search fails, however splunkd reports it."""
+    return _refusal(splunk, spl)[0]
 
 
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
@@ -669,6 +675,39 @@ def test_a_by_field_name_that_cannot_be_used_says_how_to_list_it(splunk, by):
     assert 'by "Cost Center"' in text, text
     for banned in ("Illegal value", "Traceback", "exited unexpectedly"):
         assert banned not in text, text
+
+
+def test_a_fill_past_maxrows_is_refused_whole_with_both_factors_and_no_rows(splunk):
+    # SPARSE at 1h is 3 buckets over 2 hosts: 6 rows, over a limit of 4.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous span=1h maxrows=4 by host")
+    assert "would produce 6 rows" in text, text
+    assert "3 bucket(s) across 2 series" in text, text
+    assert "over the 4 row limit" in text, text
+    # The advice comes last and splunkd cuts a command's error at 256 characters.
+    assert text.rstrip().endswith("group by fewer or lower-cardinality fields."), text
+    assert "Widen the span" in text and "narrow the time range" in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_a_fill_exactly_at_maxrows_still_runs(search):
+    rows = search(SPARSE + " | fillcontinuous span=1h maxrows=6 by host")
+    assert len(rows) == 6, rows
+
+
+def test_a_single_time_bucket_without_a_span_is_refused_with_the_example_and_no_rows(splunk):
+    text, rows = _refusal(splunk, SPARSE + " | head 1 | fillcontinuous by host")
+    assert "Cannot infer a span from a single time bucket" in text, text
+    assert "fillcontinuous span=1h by host" in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_a_single_time_bucket_with_a_span_is_not_refused(search):
+    rows = search(SPARSE + " | head 1 | fillcontinuous span=1h by host")
+    assert len(rows) == 1, rows
 
 
 def test_an_inverted_range_is_refused_and_returns_no_rows(splunk):
@@ -1136,3 +1175,84 @@ def test_time_in_the_by_list_is_ignored_and_the_person_is_told(splunk):
         body = _run(splunk, spl % by)
         assert body.get("results", []) == by_host, (by, body)
         assert "ignored _time in the group-by list" in _texts(body), (by, body)
+
+
+# ---------------------------------------------------------------------------
+# Rows that are not a whole number of spans apart get a warning (item 321)
+# ---------------------------------------------------------------------------
+
+OFF_GRID = (
+    "fillcontinuous: real rows at _time %d and %d are not a whole number of "
+    "span=1h apart (1 such gap), so filled rows miss them. Run bin _time span=1h "
+    "before stats, or match the span to the bin." % (T0, T0 + 5400)
+)
+
+
+def test_rows_ninety_minutes_apart_at_one_hour_are_filled_as_before_and_warned_about(splunk):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 5400, 0), host=\"web01\", count=1 "
+        "| table _time host count "
+        "| fillcontinuous span=1h by host | eval epoch=_time | table epoch host count" % T0
+    )
+    body = _run(splunk, spl)
+    rows = [(int(float(r["epoch"])), r["count"]) for r in body.get("results", [])]
+    assert rows == [(T0, "1"), (T0 + 3600, "0"), (T0 + 5400, "1")], body
+    assert OFF_GRID in _texts(body), body
+    warned = [m for m in body.get("messages", []) if "not a whole number" in m.get("text", "")]
+    assert len(warned) == 1 and warned[0].get("type") == "WARN", body
+    assert len(OFF_GRID) < 256
+
+
+def test_unbinned_events_with_no_span_are_warned_about_with_the_inferred_span(splunk):
+    spl = (
+        "| makeresults count=6 | streamstats count as n "
+        "| eval _time=%d + case(n==1, 709, n==2, 6123, n==3, 10001, n==4, 13977, "
+        "n==5, 22550, true(), 30911), host=\"web01\" "
+        "| stats count by _time, host | fillcontinuous by host" % T0
+    )
+    body = _run(splunk, spl)
+    text = _texts(body)
+    assert "not a whole number of span=" in text and "(inferred)" in text, body
+    assert "Run bin _time span=" in text and "or match the span to the bin." in text, body
+    assert "added " in text, body
+
+
+def test_the_readme_example_rows_get_no_off_grid_warning(splunk):
+    body = _run(splunk, SPARSE + " | fillcontinuous span=1h by host")
+    assert len(body.get("results", [])) == 6, body
+    assert "not a whole number" not in _texts(body), body
+
+
+def test_rows_binned_at_the_span_get_no_off_grid_warning(splunk):
+    spl = (
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + case(n==1, 100, n==2, 3700, true(), 10900), host=\"web01\" "
+        "| bin _time span=1h | stats count by _time, host "
+        "| fillcontinuous span=1h by host" % T0
+    )
+    body = _run(splunk, spl)
+    assert len(body.get("results", [])) == 4, body
+    assert "not a whole number" not in _texts(body), body
+
+
+def test_a_london_users_daily_rows_across_the_clocks_going_back_get_no_warning(splunk, sandbox):
+    client = _london(splunk, sandbox)
+    midnights = [LONDON_MIDNIGHT[("oct", d)] for d in (23, 24, 26, 27)]
+    params = {"search": _binned_days(midnights), "exec_mode": "oneshot", "count": 0,
+              "earliest_time": "0", "latest_time": "+10y"}
+    body = client.request("POST", "/services/search/jobs", params)
+    assert len(body.get("results", [])) == 5, body
+    assert "not a whole number" not in _texts(body), body
+    assert "added 1 row(s)" in _texts(body), body
+
+
+def test_an_off_grid_search_that_also_hits_a_limit_shows_only_the_error(splunk):
+    spl = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 5400000, 0), host=\"web01\" "
+        "| fillcontinuous span=1s by host" % T0
+    )
+    body = _run(splunk, spl)
+    assert "not a whole number" not in _texts(body), body
+    assert "maxbuckets" in _texts(body) or "time buckets" in _texts(body), body

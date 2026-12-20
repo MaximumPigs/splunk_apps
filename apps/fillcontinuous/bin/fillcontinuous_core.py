@@ -55,6 +55,8 @@ __all__ = [
     "check_range_order",
     "field_names",
     "fill",
+    "off_grid_gaps",
+    "off_grid_message",
     "infer_span",
     "is_bare_file_name",
     "parse_field_list",
@@ -67,6 +69,7 @@ __all__ = [
     "refused_options_message",
     "shown",
     "shown_field",
+    "span_text",
     "split_field_token",
     "unquoted",
 ]
@@ -142,7 +145,10 @@ _CALENDAR_UNITS = frozenset([
 
 FillResult = collections.namedtuple(
     "FillResult",
-    ["records", "span", "bucket_count", "series_count", "filled_count", "skipped_count"],
+    ["records", "span", "bucket_count", "series_count", "filled_count", "skipped_count",
+     "off_grid_count", "off_grid_pair"],
+    # No off-grid gaps: the rows were already on the span's grid, as before.
+    defaults=(0, None),
 )
 
 
@@ -1021,6 +1027,86 @@ def _wall_clock_buckets(offset, earlier, later, span, tolerance):
         step += 1
 
 
+def _tolerance(span, moments):
+    """The float slack within which two times count as equal, for ``span``.
+
+    ``moments`` are the times the slack must cover (None entries are skipped).
+    """
+    # A millionth of the span is not enough below a second: an epoch near
+    # 1.8e9 is only held to about 2.4e-7 s, so 1767225600.124 - 0.001 lands
+    # 2e-7 short of 1767225600.123 and a bucket a hair before start=, end= or a
+    # real row was added. A few units in the last place of the largest time
+    # cover that noise; capped well under a span, so two buckets never merge.
+    magnitude = max(abs(moment) for moment in moments if moment is not None)
+    return max(span * 1e-6, min(2 * math.ulp(magnitude), span / 4))
+
+
+def _day_zone(utc_offset, ordered, span, tolerance):
+    """The checked zone function that places whole-day buckets, or None.
+
+    None without a zone, for a span that is not a whole number of days, and when
+    the real rows show they were binned in fixed 24-hour days across a change.
+    """
+    if utc_offset is None or _whole_days(span) is None:
+        return None
+    offset = _checked(utc_offset)
+    if _rows_in_fixed_days(offset, ordered, span, tolerance):
+        return None
+    return offset
+
+
+def off_grid_gaps(times, span, utc_offset=None):
+    """Count the gaps between consecutive real times that are off the span's grid.
+
+    Returns ``(count, first_pair)``, the pair being the first two times (earlier,
+    later) that are not a whole number of spans apart, or None. Two shapes are
+    off the grid: a gap that is not close to a whole number of spans (rows never
+    binned, or binned at another span), and one shorter than a span. A gap of
+    several whole spans is not: missing buckets are what the command fills. For
+    the same reason a span finer than the one the rows were binned at cannot be
+    told from data with missing buckets, and is not reported.
+
+    A span of a day or more allows the clock-change shift (23 or 25 hours, 167 or
+    169 for a week) as the grid does: in whole local days with ``utc_offset``,
+    else within ``_MAX_CLOCK_SHIFT``. Pure and never raises on finite input.
+    """
+    ordered = sorted(set(moment for moment in times if _finite(moment)))
+    if len(ordered) < 2 or not _finite(span) or span <= 0:
+        return 0, None
+    tolerance = _tolerance(span, (ordered[0], ordered[-1]))
+    offset = _day_zone(utc_offset, ordered, span, tolerance)
+    shifts = span >= _DAY_SECONDS - tolerance
+
+    def off(distance, allowance):
+        ratio = distance / span
+        if not math.isfinite(ratio):
+            return True
+        whole = round(ratio)
+        if whole < 1:
+            return distance > tolerance
+        return abs(distance - whole * span) > allowance
+
+    count = 0
+    first_pair = None
+    for earlier, later in zip(ordered, ordered[1:]):
+        wall_gap = None
+        if offset is not None:
+            try:
+                wall_gap = _local(offset, later) - _local(offset, earlier)
+            except _NoOffset:
+                wall_gap = None
+        if wall_gap is not None:
+            bad = off(wall_gap, tolerance)
+        else:
+            bad = off(later - earlier,
+                      _MAX_CLOCK_SHIFT + tolerance if shifts else tolerance)
+        if bad:
+            count += 1
+            if first_pair is None:
+                first_pair = (earlier, later)
+    return count, first_pair
+
+
 def build_grid(times, span, range_start=None, range_end=None,
                max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None):
     """Return the ordered bucket timestamps covering ``times``.
@@ -1060,9 +1146,7 @@ def build_grid(times, span, range_start=None, range_end=None,
     # 2e-7 short of 1767225600.123 and a bucket a hair before start=, end= or a
     # real row was added. A few units in the last place of the largest time
     # cover that noise; capped well under a span, so two buckets never merge.
-    magnitude = max(abs(moment) for moment in (first, last, range_start, range_end)
-                    if moment is not None)
-    tolerance = max(span * 1e-6, min(2 * math.ulp(magnitude), span / 4))
+    tolerance = _tolerance(span, (first, last, range_start, range_end))
     grid = []
 
     # The command's validator caps maxbuckets at its default, so at the default
@@ -1086,11 +1170,7 @@ def build_grid(times, span, range_start=None, range_end=None,
         if len(grid) > max_buckets:
             raise too_many()
 
-    offset = None
-    if utc_offset is not None and _whole_days(span) is not None:
-        offset = _checked(utc_offset)
-        if _rows_in_fixed_days(offset, ordered, span, tolerance):
-            offset = None
+    offset = _day_zone(utc_offset, ordered, span, tolerance)
 
     def add(wall_clock, fixed):
         """Append the buckets of one stretch, each checked against the limit.
@@ -1486,7 +1566,10 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             % (len(grid), len(series_order), projected, max_rows)
         )
 
-    span_text = _format_number(span)
+    # After the grid and the row limit, so an error is the only thing said.
+    off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
+
+    span_value = _format_number(span)
     output = []
 
     # Built once per series, not per row: a multivalue of a thousand values
@@ -1520,7 +1603,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             for field in value_fields:
                 synthetic[field] = fillvalue
             if span_field_present:
-                synthetic["_span"] = span_text
+                synthetic["_span"] = span_value
             if marker_field:
                 synthetic[marker_field] = "1"
             output.append((bucket, sort_key, synthetic))
@@ -1540,6 +1623,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         series_count=len(series_order),
         filled_count=filled_count,
         skipped_count=len(passthrough),
+        off_grid_count=off_grid_count,
+        off_grid_pair=off_grid_pair,
     )
 
 
@@ -1624,3 +1709,60 @@ def _format_number(value):
     if float(value).is_integer():
         return str(int(value))
     return repr(round(float(value), 6))
+
+
+# Units `bin` reads for a span, largest first. Sub-second spans are written in
+# milliseconds: on the dev Splunk `bin` answered `span=0.001` and `span=1.5` with
+# no rows and no message, so a bare fraction would be advice that fails silently.
+_BIN_UNITS = (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
+
+
+def span_text(span):
+    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms."""
+    if float(span).is_integer() and span > 0:
+        whole = int(span)
+        for unit, seconds in _BIN_UNITS:
+            if whole % seconds == 0:
+                return shown("%d%s" % (whole // seconds, unit))
+    milliseconds = span * 1000
+    if milliseconds >= 1 and abs(milliseconds - round(milliseconds)) <= 1e-9 * milliseconds:
+        return shown("%dms" % round(milliseconds))
+    return shown(_format_span(span) + "s")
+
+
+def off_grid_message(pair, count, span, inferred):
+    """The warning for rows that are not on the span's grid, under 256 characters.
+
+    splunkd cuts a message there and the advice is last, so what varies is
+    bounded and the count is the first thing dropped when it would not fit.
+    """
+    earlier, later = (shown(_format_time(moment)) for moment in pair)
+    text_span = "span=%s%s" % (span_text(span), " (inferred)" if inferred else "")
+    advice = "Run bin _time span=%s before stats, or match the span to the bin." % span_text(span)
+    plural = "" if count == 1 else "s"
+
+    def build(gaps):
+        return (
+            "fillcontinuous: real rows at _time %s and %s are not a whole number "
+            "of %s apart%s, so filled rows miss them. %s"
+            % (earlier, later, text_span, gaps, advice)
+        )
+
+    text = build(" (%d such gap%s)" % (count, plural))
+    if len(text) >= 256:
+        text = build("")
+    if len(text) >= 256:
+        # Hostile numbers only (an eval'd _time of 1e300 is 301 digits): the
+        # start of each is kept and marked as cut, so it never reads as another
+        # number, and "(inferred)" stays whole. 4 x 18 characters fit the budget.
+        earlier, later = _cut(earlier), _cut(later)
+        cut_span = _cut(span_text(span))
+        text_span = "span=%s%s" % (cut_span, " (inferred)" if inferred else "")
+        advice = "Run bin _time span=%s before stats, or match the span to the bin." % cut_span
+        text = build("")
+    return text
+
+
+def _cut(text, size=18):
+    """``text`` cut to ``size`` characters, the cut marked with "..."."""
+    return text if len(text) <= size else text[:size - 3] + "..."
