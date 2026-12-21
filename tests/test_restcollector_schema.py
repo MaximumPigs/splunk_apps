@@ -164,6 +164,13 @@ def corpus_for(item):
         # Python 3.11 and later refuse an integer of more than 4300 digits and 3.9 does not, so the
         # answer for JSON is not one value everywhere; the browser takes it and the server decides.
         values.append("9" * 4301)
+    if item.get("name_pattern"):
+        # The name rule of a pairs setting (event_fields): the edges of the pattern, the characters
+        # the strip removes or the pattern refuses, and the 128-character limit.
+        for name in ("_time", "1a", "a-b", "a b", "a\u00a0", "\u00a0a", " a ", "é", "a" * 128, "a" * 129,
+                     "a_1", "x_", "_x", "\ud800", "a\ud800", "A\u0661"):
+            values.append(json.dumps([{"name": name, "value": "v"}]))
+        values.append(json.dumps([{"name": "ok", "value": "v"}, {"name": "_bad", "value": "v"}]))
     limit = item.get("max_length")
     if limit:
         values += ["a" * limit, "a" * (limit + 1), "😀" * limit, "😀" * (limit + 1)]

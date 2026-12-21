@@ -263,6 +263,8 @@ def _pairs(item, text):
         for part, label in ((name, "the name"), (value, "the value")):
             if any(char in "\r\n\x00" for char in part):
                 return "%s: %s must not contain a line break or NUL character" % (where, label)
+        if item.get("name_pattern") and not re.fullmatch(item["name_pattern"], name):
+            return "%s: %s" % (where, item["name_rule"])
     return ""
 
 

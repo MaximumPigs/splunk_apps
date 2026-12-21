@@ -47,6 +47,7 @@ import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
 import restcollector_http as http  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
+import restcollector_resultscore as resultscore  # noqa: E402
 import restcollector_retrycore as retry  # noqa: E402
 import restcollector_schema as schema  # noqa: E402
 import restcollector_secrets as secrets  # noqa: E402
@@ -124,6 +125,18 @@ def write_last_run(path, finished, ok, records=None, pages=None, message=""):
     with open(temporary, "w", encoding="utf-8") as handle:
         handle.write(core.encode_last_run(finished, ok, records, pages, message))
     os.replace(temporary, path)
+
+
+def running_span(interval, budget, paged):
+    """Seconds the run-in-progress marker says a run may still be going.
+
+    A request started inside the run's time limit (``budget``) may take one whole response
+    (``http.MAX_TOTAL_SECONDS``) more, and a paged run keeps asking for pages until its paging
+    time limit, which is often longer than the budget. A marker that ended sooner would let the
+    saved state endpoint accept a change that the run then overwrites when it ends.
+    """
+    limit = max(budget, paging.paging_time_limit(interval)) if paged else budget
+    return limit + http.MAX_TOTAL_SECONDS
 
 
 def write_running(path, started, until):
@@ -231,7 +244,7 @@ class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
     def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried,
-                 tracking=None, limits=None, redactor=None):
+                 tracking=None, limits=None, redactor=None, results=None, time_limit=None):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -249,6 +262,11 @@ class _Run(object):
         # with the module's.
         self.limits = limits
         self.redactor = redactor
+        # The result settings of this run (a resultscore.Applier), or None when neither is on.
+        self.results = results
+        # The paging time limit of this run (a paginationcore.TimeLimit), or None for none: a
+        # test run has its own, far shorter, limit.
+        self.time_limit = time_limit
 
 
 class _StateFailure(Exception):
@@ -396,6 +414,20 @@ def _to_sink(call, item, *args):
         raise _Fatal(exc)
 
 
+def _with_results(run, add, item, status, headers):
+    """``add`` followed by the result settings (response headers, event fields) for one page.
+    The response's context is built once per page, not per record."""
+    ctx = {"earliest": run.earliest, "latest": run.latest,
+           "response": resultscore.response_context(status, headers, run.results.settings.allowed,
+                                                run.redactor or redactor)}
+    if item is not None:
+        ctx["item"] = item
+
+    def apply(record):
+        return run.results.apply(add(record) if add else record, ctx)
+    return apply
+
+
 def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
     """The page loop of one collect request (or of one discovered item's).
 
@@ -425,14 +457,20 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         response = auth_core.send_with_auth(run.session, build, run.send)
         prepared = built[0]
         if paging_on and pager is None:
-            pager = paging.Pager(pagination, prepared.url, _first_pairs(prepared, settings))
+            pager = paging.Pager(pagination, prepared.url, _first_pairs(prepared, settings),
+                                 time_limit=run.time_limit)
         parsed = core.parse_body(response.body, response.content_type)
         headers = response.headers
+        status = response.status
         response = None
+        page_add = _with_results(run, add, item, status, headers) if run.results is not None else add
+        if run.results is not None and not parsed.is_json and parsed.text.strip():
+            # iter_records_from never calls ``add`` for text, so count it here for the warning.
+            run.results.not_json()
         # An iterator: each record is serialised just before it is written,
         # so only one serialised copy is held at a time.
         records = core.iter_records_from(
-            parsed, settings.data_field, add,
+            parsed, settings.data_field, page_add,
             (lambda record: unit.observer.observe(record, run.latest)) if unit else None)
         page_count = 0
         for record in records:
@@ -451,7 +489,7 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if unit:
             unit.observer.flush()
         count += page_count
-        log.debug("collector %s: page %d: %d records", run.name, pages, page_count)
+        log.debug("collector %s: page %d: %s", run.name, pages, _count_text(page_count, "record"))
         if pager is None:
             break
         step = pager.advance(prepared.url, parsed.data if parsed.is_json else None,
@@ -518,7 +556,8 @@ def _discover_items(run, discover, name):
         prepared = built[0]
         if progress.paginating and pager is None:
             pager = paging.Pager(pagination, prepared.url, _first_pairs(prepared, request),
-                                 url_setting="discover_url", prefix="discover_")
+                                 url_setting="discover_url", prefix="discover_",
+                                 time_limit=run.time_limit)
         value = discovercore.parse_response(response.body, response.content_type, fmt)
         headers = response.headers
         response = None
@@ -591,7 +630,7 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
                   "; the first %d failures are listed above" % MAX_LISTED_FAILURES
                   if failed > MAX_LISTED_FAILURES else "")
         return failed, total, records, pages
-    extra_pages = ", %d pages" % pages if pagination.type != "none" else ""
+    extra_pages = ", %s" % _count_text(pages, "page") if pagination.type != "none" else ""
     log.info("collector %s: %s %s from %s%s%s%s in %.1f s", name, method, _count_text(records, "record"),
              _count_text(total, "discovered item"), extra_pages, _retry_text(run.retried),
              _state_text(run, True), clock() - started)
@@ -624,6 +663,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     budget. ``clock``, ``wall`` and ``stop`` (what waits, and says when Splunk
     asked the input to stop) are injectable for tests.
 
+    A run also stops asking for pages once it has run for the paging time
+    limit (``paging.paging_time_limit(interval)``), counted from its start and
+    shared by every discovered item; it then succeeds like a ``page_limit`` stop.
+
     With ``state_tracking`` the run reads its saved state before sending a
     request and writes what it indexed when it ends (also after a failure part
     way), through ``open_store()``. A state that cannot be read or written
@@ -635,6 +678,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     retried = [0]
     progress = _Progress()
     tracking = None
+    applier = None
     marked = False
     marker = None
     redactor.clear()
@@ -661,6 +705,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         timeout = settings.timeout
         policy = retry.parse_retry(params)
         state_settings = statecore.parse_state(params)
+        wanted = resultscore.parse_results(params, item_fields=discover.type != "none")
+        if wanted.capture_headers or wanted.fields:
+            applier = resultscore.Applier(wanted)
         if state_settings.enabled:
             tracking = _Tracking(stanza, name, state_settings, open_store, wall)
         budget = retry.run_budget(settings.interval)
@@ -671,7 +718,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             marker = os.path.join(checkpoint_dir, core.running_name(stanza))
             try:
                 begun = wall()
-                write_running(marker, begun, begun + budget + core.RUNNING_SLACK_SECONDS)
+                paged = pagination.type != "none" or discover.pagination.type != "none"
+                write_running(marker, begun, begun + running_span(settings.interval, budget, paged)
+                              + core.RUNNING_SLACK_SECONDS)
                 marked = True
             except (OSError, ValueError, OverflowError):
                 log.warning("collector %s: the run-in-progress marker could not be written; the "
@@ -735,16 +784,20 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                         "covering one interval instead", name)
             previous = None
         earliest, latest = core.time_range(previous, now, settings.interval)
-        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried, tracking)
+        # Measured from the start of the run, so sign-in and discover count, and every
+        # discovered item shares it.
+        time_limit = paging.TimeLimit(paging.paging_time_limit(settings.interval), started, clock)
+        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried, tracking,
+                   results=applier, time_limit=time_limit)
         run.progress = progress
 
         if discover.type == "none":
             progress.stage = "collect"
             count, pages, method = _collect_unit(run, settings, pagination, unit=unit)
             save_state(path, latest)
-            extra = ", %d page%s" % (pages, "" if pages == 1 else "s") if progress.paginating else ""
-            log.info("collector %s: %s %d records%s%s%s in %.1f s", name, method,
-                     count, extra, _retry_text(retried), _state_text(run), clock() - started)
+            extra = ", %s" % _count_text(pages, "page") if progress.paginating else ""
+            log.info("collector %s: %s %s%s%s%s in %.1f s", name, method,
+                     _count_text(count, "record"), extra, _retry_text(retried), _state_text(run), clock() - started)
             record(True, count, pages if progress.paginating else None)
             return True
 
@@ -802,9 +855,12 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                 pass
             except OSError:
                 log.warning("collector %s: the run-in-progress marker could not be removed; "
-                            "it expires when the run's time limit passes", name)
+                            "it expires on its own once this run could no longer be going", name)
         if tracking:
             tracking.log_skipped()
+        if applier:
+            for line in applier.warnings():
+                log.warning("collector %s: %s", name, line)
         redactor.clear()
 
 

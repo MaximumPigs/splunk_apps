@@ -192,17 +192,17 @@ def test_debug_adds_a_line_per_request_and_page_with_no_url_or_header_value(env,
     assert len(debug) == 4  # a request line and a page line, twice
     assert "collector my_collector: the collect_url request answered HTTP 200," in debug[0]
     assert "collector my_collector: page 1: 2 records" in debug[1]
-    assert "page 2: 1 records" in debug[3]
+    assert debug[3].endswith("page 2: 1 record")
     for leaked in (HOST, "private", "abc123", "LEAK-1", "LEAK-2", "cursor"):
         assert leaked not in "\n".join(debug)
 
 
 def test_at_info_and_above_there_are_no_debug_lines_and_the_summary_stays_at_info(env, level_reset):
     run(env, Transport(Reply(b"[1]")))
-    assert " DEBUG " not in log_text(env) and "1 records" in log_text(env)
+    assert " DEBUG " not in log_text(env) and "1 record in" in log_text(env)
     rc.apply_log_level(lambda: "WARNING")
     run(env, Transport(Reply(b"[1]")), now=NOW + 60)
-    assert log_text(env).count("1 records") == 1  # the second run's summary is left out
+    assert log_text(env).count("1 record in") == 1  # the second run's summary is left out
 
 
 def test_stream_events_reads_the_level_with_the_inputs_own_session(env, level_reset, monkeypatch, tmp_path):

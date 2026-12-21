@@ -19,8 +19,9 @@ delete and clone one.
 
 No splunklib import, so it is unit tested without Splunk. The calls to splunkd
 are in restcollector_collectors (the SDK adapter, the ``gateway`` here), the
-last-run records are read through ``statuses`` (a small object over the
-modular input's checkpoint directory), and the endpoint's script is
+last-run records are read, and the files a deleted collector left are removed,
+through ``statuses`` (a small object over the modular input's checkpoint
+directory), and the endpoint's script is
 restcollector_collectors_rest.
 
 A row is built from an allow-list of a collector's settings, so nothing else
@@ -246,15 +247,26 @@ def _set_enabled(gateway, statuses, name, enable, audit):
     return 200, {"collector": to_public(after, _last_run(statuses, name))}
 
 
+def _forget(statuses, name, audit):
+    """Remove the time range and last-run record left under ``name``, so a collector made under it
+    starts as a first run. Never raises: the action the person asked for is done or still to do,
+    and a rare disk error must not block it. The line names the error class only, as the message
+    holds the path."""
+    try:
+        statuses.forget(name)
+    except Exception as exc:  # noqa: BLE001 - see above
+        audit("could not remove the saved time range of %s (%s); its first run may continue the "
+              "old one" % (name, type(exc).__name__))
+
+
 def _delete(gateway, statuses, name, audit):
     entry = gateway.read(name)
     if entry is None:
         raise _missing(name)
     gateway.delete(entry)
-    try:
-        statuses.delete(name)
-    except Exception:  # noqa: BLE001 - the collector is gone; a stale record is harmless
-        pass
+    # Only now that splunkd confirmed the delete: the time range is what a collector made under
+    # this name next would otherwise continue from.
+    _forget(statuses, name, audit)
     audit("deleted %s" % name)
     return 200, {"deleted": name}
 
@@ -268,6 +280,11 @@ def _clone(gateway, statuses, name, audit):
         audit("refused to clone %s: %s already exists" % (name, new))
         raise RequestError(409, "A collector named \"%s\" already exists. Rename or delete it, then "
                                 "clone again." % new)
+    # The name is free (checked above), so anything on disk under it is a deleted collector's.
+    # Before the write: splunkd may start the input at once and its first run reads the checkpoint.
+    # A collector made under this name between the check and the write would lose its files too,
+    # which at worst makes its next run cover one interval.
+    _forget(statuses, new, audit)
     try:
         made = gateway.clone(entry, new, clone_settings(entry))
     except CollectorStoreError as error:
@@ -337,6 +354,8 @@ def _save(gateway, statuses, action, name, settings, audit):
     if create:
         if any(_same(existing["name"], name) for existing in gateway.all()):
             raise RequestError(409, "A collector named \"%s\" already exists." % name)
+        # As the clone does: the name is free, so what is on disk is a deleted collector's.
+        _forget(statuses, name, audit)
         try:
             made = gateway.create(name, values)
         except CollectorStoreError as error:
@@ -364,7 +383,7 @@ def _save(gateway, statuses, action, name, settings, audit):
 def handle_request(method, body, gateway, statuses, user="unknown", log=None, query=None):
     """``(status, payload)`` for one request, never raising for a request the
     caller got wrong. ``gateway`` is ``restcollector_collectors.Collectors``;
-    ``statuses`` reads and deletes a collector's last-run record by name;
+    ``statuses`` reads a collector's last-run record and forgets what a deleted one left on disk;
     ``log(text)`` receives the audit line (names only, never a value).
 
     A caller without admin or sc_admin is refused any change before anything is

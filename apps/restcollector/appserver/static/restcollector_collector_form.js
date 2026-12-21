@@ -155,6 +155,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             if (length(value) > 8192) { return where + ': the value must be at most 8192 characters'; }
             if (/[\r\n\u0000]/.test(name)) { return where + ': the name must not contain a line break or NUL character'; }
             if (/[\r\n\u0000]/.test(value)) { return where + ': the value must not contain a line break or NUL character'; }
+            if (item.name_pattern && !fullMatch(item.name_pattern, name)) { return where + ': ' + item.name_rule; }
         }
         return '';
     }

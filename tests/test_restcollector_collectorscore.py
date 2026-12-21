@@ -101,17 +101,23 @@ class Gateway:
 
 
 class Statuses:
-    def __init__(self, **records):
+    """What the input leaves on disk for a name. ``order`` is the gateway's call list when a test
+    needs to see a removal in sequence with the calls to splunkd."""
+
+    def __init__(self, order=None, **records):
         self.records = records
         self.read_names = []
-        self.deleted = []
+        self.forgotten = []
+        self.order = order
 
     def read(self, name):
         self.read_names.append(name)
         return self.records.get(name)
 
-    def delete(self, name):
-        self.deleted.append(name)
+    def forget(self, name):
+        self.forgotten.append(name)
+        if self.order is not None:
+            self.order.append("forget " + name)
         self.records.pop(name, None)
 
 
@@ -290,9 +296,12 @@ def test_the_body_is_capped_at_64_kib():
 def test_a_user_who_may_not_edit_is_refused_403_before_any_write_with_the_sentence():
     for action in cs.ACTIONS:
         gateway = Gateway(entry("o"), context=PLAIN)
-        status, payload = post(gateway, action, "o")
+        # Nothing on disk is removed either: a forget would show in the call list.
+        statuses = Statuses(order=gateway.calls, **{"o": core.encode_last_run(1, True),
+                                                    "o-CLONE": core.encode_last_run(1, True)})
+        status, payload = post(gateway, action, "o", statuses=statuses)
         assert status == 403 and message(payload) == cs.FORBIDDEN
-        assert gateway.calls == ["caller"]
+        assert gateway.calls == ["caller"] and statuses.forgotten == []
     assert cs.FORBIDDEN.startswith("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with the admin_all_objects capability, can add")
 
 
@@ -322,28 +331,39 @@ def test_an_unknown_collector_is_404_and_changes_nothing(action):
     assert not any(c.split()[0] in ("enable", "disable", "delete", "clone") for c in gateway.calls)
 
 
-def test_delete_removes_the_collector_and_only_its_last_run_record():
+def test_delete_removes_the_collector_and_forgets_only_its_files():
     gateway = Gateway(entry("o"), entry("p"))
     statuses = Statuses(o=core.encode_last_run(1, True), p=core.encode_last_run(1, True))
     status, payload = post(gateway, "delete", "o", statuses=statuses)
     assert (status, payload) == (200, {"deleted": "o"})
-    assert statuses.deleted == ["o"] and "p" in statuses.records
+    assert statuses.forgotten == ["o"] and "p" in statuses.records
     assert [e["name"] for e in gateway.entries] == ["p"]
 
 
-def test_a_last_run_record_that_cannot_be_removed_does_not_fail_the_delete():
+def test_files_that_cannot_be_removed_do_not_fail_the_delete_and_are_logged_without_the_path():
     class Stuck(Statuses):
-        def delete(self, name):
-            raise OSError("busy")
-    assert post(Gateway(entry("o")), "delete", "o", statuses=Stuck())[0] == 200
+        def forget(self, name):
+            raise OSError(13, "Permission denied", "/opt/splunk/var/lib/checkpoints/abc.json")
+    lines = []
+    status, payload = post(Gateway(entry("o")), "delete", "o", statuses=Stuck(), log=lines.append)
+    assert (status, payload) == (200, {"deleted": "o"})
+    assert len(lines) == 2 and lines[0].startswith("collectors endpoint: alice could not remove the saved time range of o (PermissionError)")
+    assert lines[1] == "collectors endpoint: alice deleted o"
+    assert "/opt/splunk" not in "".join(lines) and "denied" not in "".join(lines)
 
 
-def test_a_failed_delete_leaves_the_record_alone():
+def test_a_failed_delete_leaves_the_files_alone():
     gateway = Gateway(entry("o"))
     gateway.fail["delete"] = 500
     statuses = Statuses(o=core.encode_last_run(1, True))
     assert post(gateway, "delete", "o", statuses=statuses)[0] == 503
-    assert statuses.deleted == []
+    assert statuses.forgotten == []
+
+
+def test_a_delete_of_a_collector_that_is_not_there_forgets_nothing():
+    statuses = Statuses(ghost=core.encode_last_run(1, True))
+    assert post(Gateway(entry("o")), "delete", "ghost", statuses=statuses)[0] == 404
+    assert statuses.forgotten == []
 
 
 def test_clone_appends_clone_creates_it_disabled_and_copies_only_the_clone_keys():
@@ -378,6 +398,40 @@ def test_a_clone_created_in_the_meantime_is_409_too():
     gateway = Gateway(entry("orders"))
     gateway.fail["clone"] = 409
     assert post(gateway, "clone", "orders")[0] == 409
+
+
+def test_a_clone_forgets_what_an_earlier_collector_of_that_name_left_before_it_is_made():
+    gateway = Gateway(entry("o"))
+    statuses = Statuses(order=gateway.calls, **{"o-CLONE": core.encode_last_run(1, True)})
+    status, payload = post(gateway, "clone", "o", statuses=statuses)
+    assert status == 201 and payload["collector"]["last_run"] is None
+    assert statuses.forgotten == ["o-CLONE"]
+    assert gateway.calls.index("forget o-CLONE") < gateway.calls.index("clone o o-CLONE")
+
+
+@pytest.mark.parametrize("existing", ["o-CLONE", "O-clone"])
+def test_a_clone_refused_because_the_name_is_taken_forgets_nothing(existing):
+    gateway = Gateway(entry("o"), entry(existing))
+    statuses = Statuses(**{existing: core.encode_last_run(1, True)})
+    assert post(gateway, "clone", "o", statuses=statuses)[0] == 409
+    assert statuses.forgotten == []
+
+
+def test_a_clone_is_made_and_logged_when_the_files_cannot_be_removed():
+    class Stuck(Statuses):
+        def forget(self, name):
+            raise PermissionError("/secret/path")
+    lines = []
+    status, _ = post(Gateway(entry("o")), "clone", "o", statuses=Stuck(), log=lines.append)
+    assert status == 201
+    assert lines[0].startswith("collectors endpoint: alice could not remove the saved time range of o-CLONE (PermissionError)")
+    assert "/secret" not in "".join(lines)
+
+
+def test_a_clone_of_a_missing_collector_forgets_nothing():
+    statuses = Statuses()
+    assert post(Gateway(), "clone", "ghost", statuses=statuses)[0] == 404
+    assert statuses.forgotten == []
 
 
 def test_a_clone_can_be_cloned_again_only_under_a_new_name():
@@ -577,6 +631,45 @@ def test_creating_a_name_that_exists_in_another_case_is_409_and_writes_nothing()
     gateway = Gateway()
     gateway.fail["create"] = 409
     assert save(gateway, "create", "orders", {"collect_url": URL})[0] == 409
+
+
+def test_a_new_collector_forgets_what_an_earlier_one_of_that_name_left_before_it_is_made():
+    gateway = Gateway()
+    statuses = Statuses(order=gateway.calls, orders=core.encode_last_run(1, True))
+    status, _ = save(gateway, "create", "orders", {"collect_url": URL}, statuses=statuses)
+    assert status == 201
+    assert statuses.forgotten == ["orders"]
+    assert gateway.calls.index("forget orders") < gateway.calls.index("create orders")
+
+
+def test_a_create_that_is_refused_forgets_nothing():
+    for gateway, name, settings in [
+            (Gateway(entry("Orders")), "orders", {"collect_url": URL}),            # name taken in another case
+            (Gateway(), "bad name", {"collect_url": URL}),                         # bad name
+            (Gateway(), "orders", {"collect_url": "http://insecure.example.com"}),  # a setting refused
+            (Gateway(context=PLAIN), "orders", {"collect_url": URL})]:             # not an admin
+        statuses = Statuses(orders=core.encode_last_run(1, True))
+        assert save(gateway, "create", name, settings, statuses=statuses)[0] in (400, 403, 409)
+        assert statuses.forgotten == []
+
+
+def test_a_create_is_made_and_logged_when_the_files_cannot_be_removed():
+    class Stuck(Statuses):
+        def forget(self, name):
+            raise OSError("/secret/path")
+    lines = []
+    status, _ = save(Gateway(), "create", "orders", {"collect_url": URL}, statuses=Stuck(), log=lines.append)
+    assert status == 201
+    assert "could not remove the saved time range of orders (OSError)" in lines[0] and "/secret" not in "".join(lines)
+
+
+def test_update_enable_and_disable_forget_nothing():
+    gateway = Gateway(entry("o"))
+    statuses = Statuses(o=core.encode_last_run(1, True))
+    assert save(gateway, "update", "o", {"collect_url": URL}, statuses=statuses)[0] == 200
+    assert post(gateway, "disable", "o", statuses=statuses)[0] == 200
+    assert post(gateway, "enable", "o", statuses=statuses)[0] == 200
+    assert statuses.forgotten == []
 
 
 @pytest.mark.parametrize("settings,why", [

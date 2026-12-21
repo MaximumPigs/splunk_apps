@@ -8,6 +8,7 @@ the call). No test changes the log level: it is a shipped setting the sandbox ca
 """
 import json
 import time
+import types
 import urllib.parse
 
 import pytest
@@ -171,6 +172,48 @@ def wait_for_last_run(splunk, name, timeout=180):
             return row["last_run"]
         time.sleep(5)
     pytest.fail("%s left no last-run record within %d s" % (name, timeout))
+
+
+# A collector made again under the name of a deleted one is a first run (one interval), not a
+# continuation of the old time range.
+
+TIME_RANGE = '[{"name":"since","value":"${earliest}"},{"name":"until","value":"${latest}"}]'
+APP_ID = "restcollector"
+
+
+def the_second_run(events, name, mock_url):
+    """The event of the collector made the second time (the first one's event is still indexed:
+    both have the same source), as its ``since`` and ``until``."""
+    again = types.SimpleNamespace(stanza=name, source="restcollector://" + name)
+    rows = events(again, 2, timeout=300, fields=("group", "since", "until"))
+    (row,) = [r for r in rows if r["group"] == "second"]
+    return int(row["until"]) - int(row["since"])
+
+
+def test_a_collector_deleted_on_the_inputs_page_and_created_again_covers_one_interval(
+        collector, sandbox, splunk, events, mock_url, target):
+    common = dict(collect_params=TIME_RANGE, data_field="query", interval="3600")
+    c = collector(collect_url="%s/echo?group=first" % mock_url, **common)
+    assert wait_for_last_run(splunk, c.stanza)["ok"] is True  # the checkpoint is written before this
+    assert post(splunk, "delete", c.stanza) == {"deleted": c.stanza}
+    # Created as Settings > Data inputs does: no app code runs, so only the delete can have cleaned up.
+    sandbox.create_modinput(APP_ID, "restcollector", stanza=c.stanza, index=target.test_index,
+                            collect_url="%s/echo?group=second" % mock_url, **common)
+    assert the_second_run(events, c.stanza, mock_url) == 3600
+
+
+def test_a_collector_deleted_in_settings_and_created_again_on_the_form_covers_one_interval(
+        collector, sandbox, splunk, events, mock_url, target, made):
+    common = dict(collect_params=TIME_RANGE, data_field="query", interval="3600")
+    c = collector(collect_url="%s/echo?group=first" % mock_url, **common)
+    assert wait_for_last_run(splunk, c.stanza)["ok"] is True
+    # Deleted as Settings does (splunkd directly): no app code runs, so the files stay ...
+    sandbox.delete("modinput", "restcollector://" + c.stanza)
+    # ... until the form creates the collector under the same name.
+    name, answer = made(name=c.stanza, settings=dict(
+        common, collect_url="%s/echo?group=second" % mock_url, index=target.test_index))
+    assert answer["collector"]["last_run"] is None
+    assert the_second_run(events, name, mock_url) == 3600
 
 
 def test_a_run_that_worked_shows_its_records_and_time(collector, splunk, mock_url):

@@ -41,6 +41,7 @@ import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_http as http
 import restcollector_paginationcore as paging
+import restcollector_resultscore as resultscore
 import restcollector_retrycore as retry
 import restcollector_statecore as statecore
 import restcollector_testruncore as testcore
@@ -166,6 +167,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     limits = rc.Limits(testcore.MAX_PAGES)
     capture = _Capture()
     allowed = frozenset()
+    applier = None
     ok = False
     message = ""
     span = (None, None)
@@ -176,7 +178,6 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     rc.log.setLevel(logging.WARNING)
     try:
         try:
-            allowed = core.parse_safe_headers(params.get("safe_headers"))
             account = core.parse_account_setting(params)
             auth = rc.resolve_account(account, read_account)
             settings = core.parse_settings(
@@ -188,6 +189,10 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
             timeout = settings.timeout
             policy = retry.parse_retry(params)
             state_settings = statecore.parse_state(params)
+            wanted = resultscore.parse_results(params, item_fields=discover.type != "none")
+            allowed = wanted.allowed
+            if wanted.capture_headers or wanted.fields:
+                applier = resultscore.Applier(wanted)
             now = int(time.time()) if now is None else int(now)
             span = testcore.test_range(earliest, latest, previous, now, settings.interval)
             tracking = None
@@ -265,7 +270,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
             session.start()
             signer.append(session.sign)
             run = rc._Run(stanza, name, sample, lambda: None, session, send, span[0], span[1],  # pylint: disable=protected-access
-                          retried, tracking, limits, redactor)
+                          retried, tracking, limits, redactor, applier)
             run.progress = progress
 
             if discover.type == "none":
@@ -309,6 +314,10 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                 where = "discover " + where if where else "discover: "
             message = where + core.describe_error(exc)
     finally:
+        # Said while the log still goes to the answer.
+        if applier:
+            for line in applier.warnings():
+                rc.log.warning("collector %s: %s", name, line)
         rc.log.handlers[:] = saved_logging[0]
         rc.log.propagate = saved_logging[1]
         rc.log.setLevel(saved_logging[2])

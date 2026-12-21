@@ -1375,10 +1375,30 @@
    "control_message": "must not contain control characters or a character that cannot be stored"
   },
   {
+   "name": "capture_response_headers",
+   "section": "results",
+   "label": "Add response headers",
+   "help": "true or false (default false). When true, each JSON event gets the response's headers under response_headers. Accept, Content-Length, Content-Type, User-Agent, Host and the headers in Headers shown in full keep their values; every other value is indexed as ********, so no credential reaches the index.",
+   "kind": "flag",
+   "rule": "must be true or false (1, 0, true, false, yes, no, t, f, on or off)",
+   "default": "false"
+  },
+  {
+   "name": "event_fields",
+   "section": "results",
+   "label": "Event fields",
+   "help": "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects added to every JSON event, up to 50. A name is 1 to 128 letters, digits or _, starting with a letter. A value is a ${...} template that can use ${record.<field>}, ${response.status}, ${response.headers.<name>}, ${earliest}, ${latest} and, with a discover type, ${item.<field>}; secrets cannot be used. A field the record already has is replaced. A value that cannot be built for one event leaves the field out of that event and is logged.",
+   "kind": "pairs",
+   "max_entries": 50,
+   "template": true,
+   "name_pattern": "[A-Za-z][A-Za-z0-9_]{0,127}",
+   "name_rule": "the name must be 1 to 128 letters, digits or _, starting with a letter"
+  },
+  {
    "name": "safe_headers",
    "section": "advanced",
-   "label": "Headers a test shows",
-   "help": "Header names whose values a test run shows, separated by commas. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears. A real run does not use this.",
+   "label": "Headers shown in full",
+   "help": "Header names, separated by commas, whose values a test run shows and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
    "kind": "text",
    "max_length": 1024,
    "pattern": "[!#$%&'+*.^_`|~0-9A-Za-z-]+( *, *[!#$%&'+*.^_`|~0-9A-Za-z-]+)*",

@@ -251,6 +251,22 @@ def test_a_missing_secret_is_a_failed_test_with_the_fixed_text(env):
 
 # ----------------------------------------------------------- time limit
 
+def test_a_test_run_has_no_paging_time_limit_of_its_own(env, monkeypatch):
+    # Its 25-second limit is far below the run's paging limit (600 s at least). This guards
+    # against the limit being wired into a test run later; it cannot fail before that.
+    seen = []
+    real = rc.paging.Pager
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("time_limit"))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(rc.paging, "Pager", spy)
+    transport = Transport(page_reply([1], "/records?cursor=1"), page_reply([2], None))
+    go(transport, {"data_field": "items", "pagination_type": "response_body",
+                   "response_attribute": "next_url"})
+    assert seen == [None]
+
+
 def test_the_test_stops_at_25_seconds_and_says_so(env):
     fake = FakeTime()
     transport = Transport(items_reply(3), records(1), records(1), records(1))

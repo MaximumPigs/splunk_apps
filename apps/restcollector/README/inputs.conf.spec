@@ -62,14 +62,29 @@ account = <string>
 * collector with no account. See restcollector_accounts.conf.spec.
 
 safe_headers = <string>
-* Header names, separated by commas, whose values a test run shows (for example
-* X-Request-Id, Retry-After). Accept, Content-Length, Content-Type, User-Agent and Host
-* are always shown; every other header value is hidden, and a stored secret is hidden
-* wherever it appears. Up to 50 names. A real run does not use this. Default: none.
+* Header names, separated by commas, whose values a test run shows and
+* capture_response_headers indexes (for example X-Request-Id, Retry-After). Accept,
+* Content-Length, Content-Type, User-Agent and Host are always shown; every other header
+* value is hidden, and a stored secret is hidden wherever it appears. Up to 50 names.
+* Default: none.
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
 * A whole response is also cut off after about 10 minutes.
+
+capture_response_headers = <boolean>
+* true adds the response's headers to each event that is a JSON object, as an object under
+* response_headers keyed by lower-case name. A value is shown only for Accept, Content-Length,
+* Content-Type, User-Agent, Host and the names in safe_headers; every other value is ********.
+* A header that repeats has its values joined with ", ". Default: false.
+
+event_fields = <JSON array>
+* A JSON array of {"name": "...", "value": "..."} objects, up to 50: a field added to each
+* event that is a JSON object. A name is 1 to 128 letters, digits or _, starting with a letter,
+* and is used once. A value is a ${...} template (up to 8192 characters) that can use
+* ${record.<path>}, ${response.status}, ${response.headers.<name>}, ${earliest}, ${latest}
+* and, with a discover_type, ${item.<field>}. Secrets, ${token} and ${state...} are refused.
+* A field the record already has is replaced. Default: none.
 
 data_field = <string>
 * The key, as a dotted path (for example data.items), that holds the records in a
@@ -113,6 +128,8 @@ page_limit = <integer>
 * The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
 * the ceiling of 1000 pages per run. Used by every type except none. When it stops a
 * run while the API still had more pages, the log says so with a warning.
+* A run also stops asking for pages once it has run for 3 times interval (at least 600,
+* at most 3600 seconds); the log says so with a warning. No setting changes that limit.
 
 last_page_expression = <condition>
 * response_body only. A condition in the app's condition language, evaluated against the
@@ -301,59 +318,61 @@ remove_discover_fields = <string>
 * 256 characters. The fields can still be used in templates.
 
 # discover's own pagination: the same types and rules as collect's, one setting each.
-# The discover request is paged with these and never with the collect ones.
+# The discover request is paged with these and never with the collect ones: a setting
+# left out is not copied from its collect twin (pagination_type for
+# discover_pagination_type), it takes the default written here.
 
 discover_pagination_type = none | response_body | response_header | rfc5988 | offset_limit | page_size
-* As pagination_type, for the discover request. Default: as pagination_type.
+* As pagination_type, for the discover request. Default: none (one request per run), even when pagination_type is set.
 
 discover_response_attribute = <string>
-* As response_attribute, for the discover request. Default: as response_attribute.
+* As response_attribute, for the discover request. Default: blank, which is refused for response_body and response_header.
 
 discover_next_parameter = <string>
 * As next_parameter, for the discover request. Default: blank; it is not taken from
 * next_parameter.
 
 discover_page_limit = <integer>
-* As page_limit, for the discover request. Default: as page_limit.
+* As page_limit, for the discover request. Default: 50.
 
 discover_last_page_expression = <condition>
-* As last_page_expression, for the discover request. Default: as last_page_expression.
+* As last_page_expression, for the discover request. Default: blank.
 
 discover_next_relation = <string>
-* As next_relation, for the discover request. Default: as next_relation.
+* As next_relation, for the discover request. Default: next.
 
 discover_current_relation = <string>
-* As current_relation, for the discover request. Default: as current_relation.
+* As current_relation, for the discover request. Default: blank.
 
 discover_offset_field = <string>
-* As offset_field, for the discover request. Default: as offset_field.
+* As offset_field, for the discover request. Default: offset.
 
 discover_starting_offset = <integer>
-* As starting_offset, for the discover request. Default: as starting_offset.
+* As starting_offset, for the discover request. Default: 1, or 0 when discover_zero_based_index is true.
 
 discover_limit_field = <string>
-* As limit_field, for the discover request. Default: as limit_field.
+* As limit_field, for the discover request. Default: limit.
 
 discover_record_limit = <integer>
-* As record_limit, for the discover request. Default: as record_limit.
+* As record_limit, for the discover request. Default: 50.
 
 discover_total_record_field = <string>
-* As total_record_field, for the discover request. Default: as total_record_field.
+* As total_record_field, for the discover request. Default: blank.
 
 discover_page_field = <string>
-* As page_field, for the discover request. Default: as page_field.
+* As page_field, for the discover request. Default: page.
 
 discover_starting_page = <integer>
-* As starting_page, for the discover request. Default: as starting_page.
+* As starting_page, for the discover request. Default: 1, or 0 when discover_zero_based_index is true.
 
 discover_size_field = <string>
-* As size_field, for the discover request. Default: as size_field.
+* As size_field, for the discover request. Default: size.
 
 discover_total_page_field = <string>
-* As total_page_field, for the discover request. Default: as total_page_field.
+* As total_page_field, for the discover request. Default: blank.
 
 discover_zero_based_index = <boolean>
-* As zero_based_index, for the discover request. Default: as zero_based_index.
+* As zero_based_index, for the discover request. Default: false.
 
 discover_stop_on_empty_results = <boolean>
-* As stop_on_empty_results, for the discover request. Default: as stop_on_empty_results.
+* As stop_on_empty_results, for the discover request. Default: true.

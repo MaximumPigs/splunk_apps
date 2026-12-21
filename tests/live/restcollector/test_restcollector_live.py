@@ -291,11 +291,16 @@ def run_summary(collector_log, c, wait=240):
     lines = []
     while time.time() < deadline:
         lines = collector_log(c)
-        done = [line for line in lines if " INFO " in line and " records" in line]
+        done = [line for line in lines if " INFO " in line and " record" in line]
         if done:
             return done[0], lines
         time.sleep(5)
     pytest.fail("%s: no end-of-run line within %d s; the lines were:\n%s" % (c.stanza, wait, "\n".join(lines)))
+
+
+def count_text(count, noun):
+    """A count as the end-of-run line writes it: '1 record', '3 records'."""
+    return "%d %s%s" % (count, noun, "" if count == 1 else "s")
 
 
 def indexed_ids(search, target, c):
@@ -331,7 +336,7 @@ def test_every_record_of_every_page_is_indexed_once(collector, collector_log, se
     """Each pagination type pages through the mock's /records: ids 1..N, each once, in `pages` requests."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(**query)), data_field="items", **settings)
     summary, lines = run_summary(collector_log, c)
-    assert "%d records, %d pages" % (count, pages) in summary, lines
+    assert "%s, %s" % (count_text(count, "record"), count_text(pages, "page")) in summary, lines
     assert indexed_ids(search, target, c) == list(range(1, count + 1))
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
 
@@ -384,6 +389,16 @@ def test_a_cursor_handed_back_under_next_parameter_stops_the_run(collector, coll
     assert "5 records, 1 page in" in summary, lines
     assert any("WARNING" in line and "repeated one already requested" in line for line in lines), lines
     assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+
+
+def test_a_run_of_one_record_and_one_page_says_so_in_the_singular(collector, collector_log, search, target,
+                                                                  mock_url):
+    """The end-of-run line an admin reads says '1 record, 1 page', not '1 records, 1 pages'."""
+    c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=1, limit=5)), data_field="items",
+                  pagination_type="response_body", response_attribute="no.such.attribute")
+    summary, lines = run_summary(collector_log, c)
+    assert "GET 1 record, 1 page in" in summary, lines
+    assert indexed_ids(search, target, c) == [1]
 
 
 def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, search, target,
