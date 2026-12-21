@@ -359,8 +359,10 @@ def _line(text, redactor):
 
 
 def public_result(exchanges, records, total, notes, messages, ok, message, earliest, latest,
-                  redactor, allowed):
-    """The answer of a test, every string of it through the rules above."""
+                  redactor, allowed, cut_short=()):
+    """The answer of a test, every string of it through the rules above. ``cut_short`` is the
+    notes that say a cap or the time limit ended the run early: they stay in ``notes`` too, and the
+    page shows them apart so that it never has to recognise a sentence."""
     notes = list(notes)
     if len(exchanges) > MAX_EXCHANGES:
         notes.append("%d more requests were made and are not shown." % (len(exchanges) - MAX_EXCHANGES))
@@ -376,6 +378,7 @@ def public_result(exchanges, records, total, notes, messages, ok, message, earli
         "records": sample,
         "records_total": int(total),
         "notes": [_line(note, redactor) for note in notes],
+        "cut_short": [_line(text, redactor) for text in cut_short],
         "messages": [_line(text, redactor) for text in messages[:MAX_MESSAGES]],
     }
 

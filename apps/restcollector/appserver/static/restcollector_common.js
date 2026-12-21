@@ -109,7 +109,7 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
     // The page's endpoints are under /services/restcollector/, reached through Splunk Web's
     // proxy (default/web.conf exposes them). Nothing changes state on GET; a POST carries the
     // CSRF token Splunk Web requires.
-    function request(method, path, body) {
+    function request(method, path, body, timeoutMs) {
         var options = {
             url: splunkUtil.make_url('/splunkd/__raw/services/restcollector/' + path),
             type: method,
@@ -117,6 +117,7 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
             cache: false,
             headers: { 'X-Requested-With': 'XMLHttpRequest' }
         };
+        if (timeoutMs) { options.timeout = timeoutMs; }
         if (method === 'GET') {
             options.data = { output_mode: 'json' };
         } else {

@@ -161,6 +161,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     sample = _Sample()
     trace = []
     notes = []
+    cuts = []  # what stopped the test short of a whole run, in words the page shows as it is
     progress = rc._Progress()  # pylint: disable=protected-access
     limits = rc.Limits(testcore.MAX_PAGES)
     capture = _Capture()
@@ -284,8 +285,9 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                     notes.append("Discover found no items; there was nothing to collect.")
                 else:
                     if len(items) > testcore.MAX_ITEMS:
-                        notes.append("Discover found %d items; the test collected the first %d."
-                                     % (len(items), testcore.MAX_ITEMS))
+                        cuts.append("Discover found %d items; the test collected the first %d."
+                                    % (len(items), testcore.MAX_ITEMS))
+                        notes.append(cuts[-1])
                     progress.stage = "collect"
                     failed, total, _records, _pages = rc._collect_items(  # pylint: disable=protected-access
                         run, settings, pagination, discover, items[:testcore.MAX_ITEMS], started,
@@ -312,8 +314,11 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
         rc.log.setLevel(saved_logging[2])
 
     notes.extend(limits.notes)
+    cuts.extend(limits.notes)
     if clock() >= deadline and not ok and message != testcore.LIMIT_NOTE:
         notes.append(testcore.LIMIT_NOTE)
+    if not ok and (message == testcore.LIMIT_NOTE or testcore.LIMIT_NOTE in notes):
+        cuts.append(testcore.LIMIT_NOTE)
     if sample.total > len(sample.records):
         notes.append("%d of %d records are shown." % (len(sample.records), sample.total))
     if ok:
@@ -321,4 +326,5 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                                                _count(sample.total, "record"))
     messages = [_without_prefix(line, name) for line in capture.lines]
     return testcore.public_result(trace, sample.records, sample.total, notes, messages, ok, message,
-                                  span[0], span[1], redactor, allowed)
+                                  span[0], span[1], redactor, allowed,
+                                  cut_short=cuts)

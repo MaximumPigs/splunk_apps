@@ -52,7 +52,7 @@ or the `admin_all_objects` capability (see "What a role needs").
    index=_internal source=*restcollector.log "collector <name>:"
    ```
 
-To try a collector before it indexes anything, use a test run (see "Test run"). If a step went wrong,
+To try a collector before it indexes anything, press **Test** on the collector form (see "Test run"). If a step went wrong,
 see "Troubleshooting".
 
 ## Pages
@@ -117,6 +117,9 @@ the settings table below and in messages) and its help text.
   copied. An edit leaves a collector enabled or disabled as it was.
 * Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
   first.
+* **Test run** is the last section, under both views: press **Test** to try the settings as they are on
+  the form, saved or not, without indexing anything (see "Test run"). It is there only for people who
+  may add and change collectors.
 * The page works by keyboard and in both themes.
 
 #### Configure as JSON
@@ -830,8 +833,48 @@ collect_url = https://api.example.com/v1/${region}/orders
 
 A test run tries a collector without indexing anything and shows what was sent and received, so a
 wrong URL, header or credential is found before the collector's first scheduled run. It is
-available at `POST /services/restcollector/testrun` (through Splunk Web: `restcollector/testrun`);
-the collector form's Test button, which calls it, arrives in a later release.
+available at `POST /services/restcollector/testrun` (through Splunk Web: `restcollector/testrun`) and
+from the **Test** button on the collector form.
+
+### On the collector form
+
+The **Test run** section is under the Form and Configure as JSON views of the Add, Edit and Clone
+forms, above Save and Cancel. It is not there for a person who may only see the collectors (the
+endpoint refuses them too, with HTTP 403).
+
+* **Earliest** and **Latest** are optional. Each takes a Splunk relative time (`-1h`, `-7d@d`,
+  `-1mon@mon`, `now`; the units are seconds, minutes, hours, days, weeks, months and years, and `@`
+  snaps back to the start of a unit; `@w` is a Sunday, as `@w0` is, and `@w1` is a Monday), an ISO 8601 time
+  (`2026-12-01`, `2026-12-01T09:00`, `2026-12-01 09:00:00+02:00`, `2026-12-01T09:00Z`) or epoch seconds.
+  A time with no `Z` or offset, and every snap, is in the time zone of your browser. A hint under each field shows
+  the time it means as you type. Times before 1970 or after 2100-01-01 are refused, as is an Earliest that
+  is not before Latest or, when Latest is blank, not in the past. A month
+  or year step that lands on a day the month does not have carries over (31 March minus `1mon` is
+  3 March), and `@q` is not supported. Blank fields test the range the next run would cover. The page turns what you
+  typed into epoch seconds before it calls the endpoint.
+* **Test** sends the settings as they are now, with the collector's name too when you are editing
+  (so its saved checkpoint and state are read). Nothing is saved, the form stays open with what
+  you typed, and a test does not make the form count as changed. While it runs the button is off and
+  the page's status line says "Testing...". When it ends, the status line gives a finished test's
+  outcome and the page's alert gives a failed one's; a new test or closing the form clears them.
+* The form is checked first, as Save checks it: with a problem nothing is sent, each field is marked,
+  and focus goes to the first (a missing name does not matter to a test). In the JSON view,
+  JSON that cannot be read is listed as Save lists it, and valid JSON is tested as it says, without
+  leaving the view.
+* The result appears under the button and focus moves to its heading. It always starts with "Test
+  run: nothing was indexed." When a cap or the 25-second limit ended the run early a second banner,
+  "The test was cut short:", lists each cut. Then come the outcome ("Test finished: 3 requests, 57
+  records." or "The test failed: ..." with a **How to fix** line), the range tested (in your browser's
+  time), and every request. Each request has a summary line (what it was, its page and discovered item,
+  "Retry #N" for a retry, the method, URL, status and time) and opens to show the request's URL, headers and body
+  and the response's status, time and headers. The first request and every failed one start open.
+  What the server cut is marked "(truncated at 1,024 characters)" or "(more headers not shown)". Last
+  are the records that would be indexed ("20 of 57 shown"), the other notes and the run's warnings.
+* What is shown is what the server hid secrets in (see below), drawn as text. How to fix names the
+  section of the form to look at: the one holding the setting a message names, the account on the
+  Configuration page for a failed sign-in, Retries for a busy API, Pagination from the second page on.
+* When a setting changes after a result is shown, a note over the result says it is out of date.
+
 
 The request is a JSON object with at least one of:
 
@@ -868,7 +911,7 @@ endpoint rules. It differs in what it limits and what it does not do:
 
 The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or why it failed),
 `range`, `exchanges`, `records` (the first 20, each with `text` and `truncated`), `records_total`,
-`notes` and `messages`. Each exchange is one request: its `stage` (`authentication`, `discover` or
+`notes`, `cut_short` (the notes that say a cap or the time limit ended the run early; each is also in `notes`) and `messages`. Each exchange is one request: its `stage` (`authentication`, `discover` or
 `collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the

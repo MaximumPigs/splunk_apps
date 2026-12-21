@@ -47,7 +47,8 @@ def test_the_form_opens_from_add_with_every_section_and_serves_its_schema(open_v
     page.locator(ROOT + " .rc-add").click()
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
     expect(page.locator(ROOT + " legend")).to_have_text(
-        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced"])
+        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced",
+         "Test run"])
     expect(page.locator(ROOT + " .rc-list")).to_be_hidden()
     expect(_field(page, "collect_url")).to_be_visible()
     # Only the settings of the chosen types: no offset or verb on a fresh form.

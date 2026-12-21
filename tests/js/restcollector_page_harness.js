@@ -23,7 +23,7 @@
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
- *            post_answers (optional: {url path: {status, json}} or a list of them, the answer to a POST to that URL; the last repeats), get_answers values may also be a list (the first, second... GET of that URL), confirm_result (false: the page's confirm dialogs are cancelled), hash (the page's #fragment),
+ *            post_answers (optional: {url path: {status, json, pending, reject}} or a list of them, the answer to a POST to that URL; the last repeats; pending: true is never answered; reject: {status, text} fails as jQuery does, e.g. {status: 200, text: "parsererror"}), get_answers values may also be a list (the first, second... GET of that URL), confirm_result (false: the page's confirm dialogs are cancelled), hash (the page's #fragment),
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
  *            text of a file it built from strings), reloads, root_text,
@@ -656,8 +656,9 @@ function Deferred() {
     var args = [];
     var handlers = { done: [], fail: [], always: [] };
     var api = {
-        resolve: function () { settle('done', arguments); },
-        reject: function () { settle('fail', arguments); },
+        // As jQuery's, both return the deferred (a page chains .promise() on the one it resolves at once).
+        resolve: function () { settle('done', arguments); return api; },
+        reject: function () { settle('fail', arguments); return api; },
         done: function (fn) { handlers.done.push(fn); flush(); return api; },
         fail: function (fn) { handlers.fail.push(fn); flush(); return api; },
         always: function (fn) { handlers.always.push(fn); flush(); return api; },
@@ -755,7 +756,13 @@ function ajax(options) {
                 given = given[Math.min(answerCounts['POST ' + url], given.length) - 1];
             }
             xhr.status = given.status || 200;
-            if (xhr.status >= 400) {
+            if (given.pending) {
+                // Never answered: the page stays waiting (a test of what it shows meanwhile).
+            } else if (given.reject) {
+                // A request that failed as jQuery reports it: {status, text} (a 200 whose body is not JSON, a timeout).
+                xhr.status = given.reject.status;
+                deferred.reject(xhr, given.reject.text || 'error', 'error');
+            } else if (xhr.status >= 400) {
                 xhr.responseJSON = given.json;
                 deferred.reject(xhr, 'error', 'error');
             } else {

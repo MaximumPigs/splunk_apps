@@ -148,11 +148,14 @@ def test_a_paged_collect_stops_after_two_pages_and_says_what_it_did_not_ask_for(
     assert [e["page"] for e in result["exchanges"]] == [1, 2]
     assert result["ok"] is True and result["records_total"] == 4
     assert result["notes"] == ["Stopped after 2 pages of collect_url: the run would ask for page 3."]
+    assert result["cut_short"] == result["notes"]
 
 
 def test_more_than_twenty_records_show_twenty_and_count_them_all(env):
     result = go(Transport(records(57)))
     assert len(result["records"]) == 20 and result["records_total"] == 57
+    # Showing fewer records than were collected is not a cap on the run.
+    assert result["cut_short"] == []
     assert "20 of 57 records are shown." in result["notes"]
     assert result["message"] == "Test finished: 1 request, 57 records."
 
@@ -173,6 +176,7 @@ def test_discover_collects_the_first_three_items_and_labels_each_request(env):
         ("discover", None), ("collect", "item 1 of 3 (id 0)"), ("collect", "item 2 of 3 (id 1)"),
         ("collect", "item 3 of 3 (id 2)")]
     assert "Discover found 5 items; the test collected the first 3." in result["notes"]
+    assert result["cut_short"] == ["Discover found 5 items; the test collected the first 3."]
     assert len(transport.requests) == 4
 
 
@@ -188,6 +192,7 @@ def test_a_failing_item_fails_the_test_and_the_log_lines_become_messages(env):
 def test_discover_with_no_items_is_a_success_that_says_so(env):
     result = go(Transport(Reply(b"[]")), DISCOVER)
     assert result["ok"] is True and "Discover found no items; there was nothing to collect." in result["notes"]
+    assert result["cut_short"] == []
 
 
 def test_discover_stops_at_two_pages_too(env):
@@ -198,6 +203,7 @@ def test_discover_stops_at_two_pages_too(env):
                                 discover_response_attribute="next_url"))
     assert [e["stage"] for e in result["exchanges"]] == ["discover", "discover", "collect", "collect"]
     assert "Stopped after 2 pages of discover_url: the run would ask for page 3." in result["notes"]
+    assert result["cut_short"] == ["Stopped after 2 pages of discover_url: the run would ask for page 3."]
 
 
 # ------------------------------------------------------- retries and auth
@@ -260,6 +266,22 @@ def test_the_test_stops_at_25_seconds_and_says_so(env):
     assert len(transport.requests) == 3
     assert [r[1] for r in transport.requests][0] <= 25 and transport.requests[2][1] <= 1.0 + 1e-6
     assert [e["stage"] for e in result["exchanges"]] == ["discover", "collect", "collect"]
+    assert result["cut_short"] == [tc.LIMIT_NOTE]
+
+
+def test_a_failure_that_ends_after_the_limit_also_says_the_time_ran_out(env):
+    fake = FakeTime()
+    transport = Transport(Reply(b"x", status=500))
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 26  # the answer comes after the whole test's time
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, {"retry_type": "disabled"}, fake=fake)
+    assert result["ok"] is False and result["message"] != tc.LIMIT_NOTE
+    assert tc.LIMIT_NOTE in result["notes"]
+    assert result["cut_short"] == [tc.LIMIT_NOTE]
 
 
 def test_every_request_timeout_is_shortened_to_the_time_left(env):

@@ -32,6 +32,14 @@ click = ['#restcollector-inputs .rc-add']
 select = [['#rc-f-discover_type', 'http_request']]
 ready = "#rc-f-discover_url"
 
+# The collector form's Test run section, empty (Add collector is clicked; nothing is typed or run). A finished
+# test needs typing and a mock API, which a state here (click and select only) cannot do: the open result is
+# scanned in both themes by tests/ui/restcollector/test_restcollector_test_action_ui.py through ux.assert_accessible.
+[[views.inputs.states]]
+name = "collector-test"
+click = ['#restcollector-inputs .rc-add']
+ready = "#rc-test-earliest"
+
 # The collector form's "Configure as JSON" view, with its defaults, in both themes.
 [[views.inputs.states]]
 name = "collector-json"

@@ -266,8 +266,9 @@ def test_an_answer_with_a_status_has_its_headers_and_an_error_text_is_kept():
 
 def test_the_answer_has_exactly_these_keys():
     result = tc.public_result([exchange()], ['{"a": 1}'], 1, [], [], True, "ok", 1, 2, NONE, frozenset())
-    assert sorted(result) == ["exchanges", "message", "messages", "notes", "ok", "range", "records",
-                              "records_total"]
+    assert sorted(result) == ["cut_short", "exchanges", "message", "messages", "notes", "ok", "range",
+                              "records", "records_total"]
+    assert result["cut_short"] == []
     assert sorted(result["exchanges"][0]) == ["error", "item", "page", "request", "response", "retry",
                                               "setting", "stage"]
     assert sorted(result["exchanges"][0]["request"]) == ["body", "headers", "method", "truncated", "url"]
@@ -488,3 +489,12 @@ def test_a_bad_safe_headers_is_refused_like_a_save_would():
 def test_an_audit_line_never_holds_a_setting_value():
     _, _, _, audit = handle(payload={"settings": {"collect_url": "https://api.example.com/x?k=hunter22"}})
     assert all("hunter22" not in line and "api.example.com" not in line for line in audit)
+
+
+def test_a_secret_in_a_cut_short_line_is_hidden_like_one_in_a_note():
+    found = redactor("hunter22")
+    result = tc.public_result([], [], 0, ["note hunter22"], [], False, "failed", 1, 2, found, frozenset(),
+                              cut_short=["Stopped after 2 pages of hunter22", "x" * 5000])
+    assert result["cut_short"][0] == "Stopped after 2 pages of " + tc.MASK
+    assert len(result["cut_short"][1]) == tc.MAX_TEXT
+    assert "hunter22" not in json.dumps(result)

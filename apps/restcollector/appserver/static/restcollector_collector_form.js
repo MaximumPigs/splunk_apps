@@ -17,11 +17,16 @@
  * same request again. A secret is never in it for the same reason it is not on the form: the
  * account holds it.
  *
+ * The Test run section (restcollector_test_panel.js) sits under both views and runs the settings as they
+ * are, saved or not, through the test endpoint. It is part of this form, so it is there only for the users
+ * the Inputs page opens this form for (those who may change collectors). Testing neither saves nor changes
+ * the form: Earliest and Latest are not settings, and a test makes the form no more "changed" than it was.
+ *
  * No build step: it runs as shipped, in the browsers Splunk Web supports (it uses Array.from and
  * codePointAt to count characters as the server does). The pure functions (strip, checkValue,
  * shownNames, toDocument, readDocument) touch no browser API, so a test can run them in Node.
  */
-define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_common'], function ($, splunkUtil, common) {
+define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_common', 'restcollector_test_panel'], function ($, splunkUtil, common, testPanel) {
     'use strict';
 
     var el = common.el;
@@ -49,6 +54,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
     var SETTINGS_SHAPE = 'must be an object of setting names and values.';
     var SWITCH_REFUSED = 'The form was not shown: the JSON needs attention. Fix the JSON to go back to the form.';
     var SAVE_REFUSED = 'The collector was not saved: the JSON needs attention. Each problem is listed below.';
+    var TEST_JSON_REFUSED = 'The test did not run: the JSON needs attention. Each problem is listed below.';
     var JSON_HELP = 'The same settings as the form, as JSON: "name" and "settings", with the settings the chosen types ' +
         'use. Values are text, so put numbers in quotes; lists of headers and parameters are JSON arrays. A setting you ' +
         'leave out is blank. The account holds the credentials, so no secret appears here. Save checks the JSON first.';
@@ -602,6 +608,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             }
             if (name === 'interval') { updateIntervalHint(); }
             if (name === 'index') { updateIndexWarning(); }
+            if (form.test) { form.test.markChanged(); }
         }
 
         function field(name, labelText, $control, help, required, settingName) {
@@ -872,6 +879,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         function close() {
             form.closed = true;
+            if (form.test) { form.test.destroy(); }
             form.$view.remove();
         }
 
@@ -880,6 +888,56 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             if (dirty() && !window.confirm(DISCARD)) { return; }
             close();
             options.onCancel();
+        }
+
+        // Marks each problem at its field and focuses the first, in the form's order (the name first). Returns how
+        // many there were.
+        function markFound(found) {
+            var keys = [];
+            $.each(found, function (key, message) { showProblem(key, message); keys.push(key); });
+            if (!keys.length) { return 0; }
+            var first = keys[0];
+            $.each(schema.settings, function (i, item) { if (found[item.name] && keys.indexOf(first) > keys.indexOf(item.name)) { first = item.name; } });
+            if (found.name) { first = 'name'; }
+            if (form.fields[first]) { form.fields[first].$control.focus(); }
+            return keys.length;
+        }
+
+        function attention(count) {
+            return count === 1 ? 'one field needs' : count + ' fields need';
+        }
+
+        // What a test sends: {body: {settings, name?}} from the form or, in the JSON view, from what the JSON says (read
+        // and checked as Save does, but the form is left as it is); or {refused: sentence} after the problems are shown.
+        // A name is not needed to test: an unsaved collector is tested from its settings alone.
+        function testRequest() {
+            var values = form.values;
+            if (form.view === 'json') {
+                var result = readJson();
+                var blocking = $.grep(result.problems, function (found) {
+                    return found.key !== 'name' && found.text.indexOf('name: ') !== 0;
+                });
+                if (blocking.length) {
+                    showJsonProblems(TEST_JSON_REFUSED, blocking);
+                    return { refused: 'The test did not run: the JSON needs attention.' };
+                }
+                clearJsonProblems();
+                values = result.values;
+            } else {
+                var found = allProblems();
+                delete found.name;
+                var count = markFound(found);
+                if (count) {
+                    return { refused: 'The test did not run: ' + attention(count) + ' attention. Each is marked below.' };
+                }
+            }
+            var settings = {};
+            $.each(shownNames(schema, values), function (i, name) { settings[name] = values[name] || ''; });
+            var body = { settings: settings };
+            // Only a saved collector has a name the server can read its checkpoint and saved state under.
+            if (mode === 'edit') { body.name = form.name; }
+            // The account that is tested (the JSON's, in the JSON view), so a message can name it.
+            return { body: body, account: strip(values.account || '') };
         }
 
         function save() {
@@ -900,17 +958,9 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             } else {
                 found = allProblems();
             }
-            var keys = [];
-            $.each(found, function (key) { keys.push(key); });
-            if (keys.length) {
-                $.each(found, function (key, message) { showProblem(key, message); });
-                form.$error.text('The collector was not saved: ' + (keys.length === 1 ? 'one field needs' : keys.length +
-                    ' fields need') + ' attention. Each is marked below.');
-                // The first in the form's order, not in the order the problems were found.
-                var first = keys[0];
-                $.each(schema.settings, function (i, item) { if (found[item.name] && keys.indexOf(first) > keys.indexOf(item.name)) { first = item.name; } });
-                if (found.name) { first = 'name'; }
-                if (form.fields[first]) { form.fields[first].$control.focus(); }
+            var count = markFound(found);
+            if (count) {
+                form.$error.text('The collector was not saved: ' + attention(count) + ' attention. Each is marked below.');
                 return;
             }
             form.saving = true;
@@ -955,6 +1005,8 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         });
         $views.on('keydown', onViewKey);
         form.$view.append($views, form.$panels.form, form.$panels.json);
+        form.$testHost = el('div', 'rc-test-host');
+        form.$view.append(form.$testHost);
 
         $.each(schema.sections, function (i, section) {
             var $set = el('fieldset', 'rc-section').attr('data-section', section.id);
@@ -1023,6 +1075,12 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         form.$jsonError = el('div', 'rc-json-error').attr('id', 'rc-json-error').attr('role', 'alert');
         form.$panels.json.append(el('p', 'rc-section-help', JSON_HELP).attr('id', 'rc-json-help'),
             el('label', 'rc-label', 'Collector as JSON').attr('for', 'rc-json-text'), form.$json, form.$jsonError);
+
+        form.$json.on('input', function () { if (form.test) { form.test.markChanged(); } });
+        form.test = testPanel.attach({
+            $host: form.$testHost, $form: form.$view, schema: schema, live: options.live, request: testRequest,
+            fieldFor: function (setting, text) { showProblem(setting, text); }
+        });
 
         var $buttons = el('div', 'rc-form-buttons');
         form.$saveError = el('div', 'rc-save-error').attr('role', 'alert');

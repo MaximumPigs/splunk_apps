@@ -18,7 +18,7 @@ ENDPOINT = "/services/restcollector/testrun"
 COLLECTORS = "/services/restcollector/collectors"
 FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or a role with "
              "the admin_all_objects capability, can test collectors.")
-ANSWER_KEYS = ["exchanges", "message", "messages", "notes", "ok", "range", "records", "records_total"]
+ANSWER_KEYS = ["cut_short", "exchanges", "message", "messages", "notes", "ok", "range", "records", "records_total"]
 EXCHANGE_KEYS = ["error", "item", "page", "request", "response", "retry", "setting", "stage"]
 REQUEST_KEYS = ["body", "headers", "method", "truncated", "url"]
 MASK = "********"
@@ -105,6 +105,8 @@ def test_a_paged_collect_stops_after_two_pages_and_says_so(collector, clone_of, 
     assert answer["ok"] is True and [e["page"] for e in answer["exchanges"]] == [1, 2]
     assert answer["records_total"] == 60 and len(answer["records"]) == 20
     assert "Stopped after 2 pages of collect_url: the run would ask for page 3." in answer["notes"]
+    # The page names the cuts from this key: it never has to recognise a sentence among the notes.
+    assert answer["cut_short"] == ["Stopped after 2 pages of collect_url: the run would ask for page 3."]
 
 
 def test_a_failing_answer_shows_its_status_and_every_retry_is_marked(collector, clone_of, mock_url, splunk):
