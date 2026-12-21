@@ -16,8 +16,8 @@ It has five pages:
   [User management](#user-management).
 - **Index management** lists every index with its type, app, size, event count and
   event times, and lets you change six of its settings (retention, total, home and
-  cold size limits, bucket size, hot buckets) in bulk: change any number of fields,
-  review them, then save them all at once. It also creates and clones indexes. See
+  cold size limits, bucket size, hot buckets) in bulk: change any number of fields
+  (or type one and copy it to the indexes you tick), review them, then save them all at once. It also creates and clones indexes. See
   [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy, clone,
@@ -897,6 +897,7 @@ the review, and **Apply** sends it. In the light theme the row under the pointer
 
 | Column | Holds | Editable |
 | --- | --- | --- |
+| *(tick box)* | Selects the index for **Copy to N selected** (see [below](#copying-a-value-to-selected-indexes)). The box in the header selects every index shown that you can change. Only with `indexes_edit`: without it the column is not drawn. | No |
 | **Index** | The name, with a **Disabled** badge for an index Splunk is not indexing into, and a **read-only** badge for one your account may not change. | No |
 | **Retention (seconds)** | `frozenTimePeriodInSecs`, with "about N days" under the field. | Yes: a whole number, 1 or more |
 | **Max total size (MB)** | `maxTotalDataSizeMB`. | Yes: a whole number, 1 or more |
@@ -928,6 +929,34 @@ taken from the page.
 **Max cold size** (setting a cold limit where there was none counts as lowering), its line in the review says: "Lower
 than now: Splunk may freeze older data at its next check, and freezing deletes it unless the index has a
 frozen archive." The save is not blocked; the note is there so the cost is seen before **Apply**.
+
+### Copying a value to selected indexes
+
+To give several indexes the same setting, type it once and copy it. Tick the box at the left of each
+index that should get it (the box in the header ticks every index shown that you can change; it is
+half-ticked when only some are ticked, and ticking it when every one is ticked clears them). Then type the value into one
+index's field and tab away: under the field, a button reads **Copy to N selected**, where N is the number of ticked
+indexes that are shown and that you can change, not counting the index you typed in. Press it and the
+same value is staged in the same setting of each of them. Each is an ordinary unsaved change: on a saved
+index its cell is outlined with its own x, and **Save** counts it and the review lists it, with the "Lower than now" note
+where a copied value lowers **Retention**, **Max total size** or **Max cold size**. Nothing is sent
+until you press **Apply**.
+
+- The box of an index you cannot change is disabled, and hovering it shows why (for example
+  "Splunk does not let your account change this index."). Without `indexes_edit` there are no boxes at all.
+- The button appears only under a value that is staged and accepted. A field showing refused text, or a
+  field you have not changed, has none, and the button goes when the count would be 0 (nothing else is ticked).
+- Pressing the button says what it did, for example "Copied Max hot buckets 5 to 2 selected indexes."
+  An index that already holds that saved value gets nothing staged, and the line says so ("1 already holds
+  it, so nothing was staged for it."; when every one of them does, "Nothing was staged: 2 selected indexes
+  already hold Max hot buckets 5."). A ticked index that the filter or a **Hide** box hides is not
+  counted and not changed; the line says how many ("1 selected index is hidden by the filters and was
+  not changed."). The line goes as soon as you change what is staged.
+- If a target field already held a different staged value or refused text, the copied value replaces it.
+- An index staged with **New index...** or **Clone...** can be ticked too, and its non-empty fields offer
+  the button. Copying into a staged index fills that field, and it is sent when the index is created.
+- The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**
+  and a save keep them for the indexes still listed, so you can apply another setting to the same set.
 
 ### Creating and cloning indexes
 

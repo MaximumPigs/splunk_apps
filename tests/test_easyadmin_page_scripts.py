@@ -4283,9 +4283,10 @@ def test_the_export_message_quotes_the_filter(node, tmp_path):
 def test_the_editable_settings_come_straight_after_the_index_name(node, tmp_path):
     page = indexes_page(node, tmp_path, [], probe=["thead th"])
     heads = [e["text"] for e in page["probes"]["thead th"]]
-    assert heads[0] == "Index"
-    assert [h.startswith(f["label"]) for h, f in zip(heads[1:7], indexes_model()["fields"])] == [True] * 6, heads
-    assert heads[7].startswith("Type") and heads[-1].startswith("Cold path"), heads
+    # The tick column comes first (item 280), then the name, then the six settings.
+    assert heads[0] == "" and heads[1] == "Index"
+    assert [h.startswith(f["label"]) for h, f in zip(heads[2:8], indexes_model()["fields"])] == [True] * 6, heads
+    assert heads[8].startswith("Type") and heads[-1].startswith("Cold path"), heads
 
 
 # ---------------------------------------------------- create and clone indexes (item 200)
@@ -5463,3 +5464,312 @@ def test_a_read_only_index_with_an_unsaved_change_stays_on_show(node, tmp_path):
                            model=editable, later_models=[ro_indexes_model()])
     assert "web" in page["root_text"].replace("Hide read-only indexes", "")
     assert "read-only index" not in " ".join(names(page, ".ea-hidden-note"))
+
+
+# ------------------------------------------- copy a staged value to selected indexes (item 280)
+
+class CopyGateway(IndexesGateway):
+    """web, _internal and three more: two the account can change, one it cannot (can_write false).
+
+    ``saved`` overrides a saved setting: {index: {setting: value}}."""
+
+    saved = {}
+
+    def list_indexes(self):
+        listed = super(CopyGateway, self).list_indexes()
+        template = listed[0]["content"]
+        for name, can_write in (("app_logs", True), ("fw", True), ("audit_ro", False)):
+            content = dict(template, **self.saved.get(name, {}))
+            listed.append({"name": name, "content": content, "acl": {"app": "search", "can_write": can_write}})
+        return listed
+
+
+class FwHoldsFiveGateway(CopyGateway):
+    saved = {"fw": {"maxHotBuckets": "5"}}
+
+
+def copy_model(gateway=CopyGateway):
+    return _ok(indexes_core.handle_request("GET", None, gateway()))
+
+
+def tick_row(name):
+    return {"tick": 'input.ea-select-row[data-index="%s"]' % name}
+
+
+def cell_input(name, field="maxHotBuckets"):
+    return 'input.ea-setting-input[data-index="%s"][data-field="%s"]' % (name, field)
+
+
+def copy_button(name, field="maxHotBuckets"):
+    return 'button.ea-copy-selected[data-index="%s"][data-field="%s"]' % (name, field)
+
+
+STAGE_WEB_FIVE = type_value(WEB_HOT, "5")
+COPY_WEB = {"click": copy_button("web")}
+SELECT_ALL = {"tick": "input.ea-select-all"}
+
+
+def copy_page(node, tmp_path, steps, gateway=CopyGateway, **extra):
+    extra.setdefault("model", copy_model(gateway))
+    return indexes_page(node, tmp_path, steps, **extra)
+
+
+def visible(page, selector):
+    return [e for e in page["probes"][selector] if "hidden" not in e["attrs"]]
+
+
+def test_every_row_has_a_tick_box_and_a_read_only_one_is_disabled_with_the_reason(node, tmp_path):
+    page = copy_page(node, tmp_path, [], probe=["input.ea-select-row", "input.ea-select-all", "td.ea-select-cell"])
+    boxes = {e["attrs"]["data-index"]: e for e in page["probes"]["input.ea-select-row"]}
+    assert sorted(boxes) == ["app_logs", "audit_ro", "fw", "web"]
+    assert [n for n, e in boxes.items() if e["disabled"]] == ["audit_ro"]
+    reason = "Splunk does not let your account change this index."
+    assert boxes["audit_ro"]["attrs"]["title"] == reason
+    cells = {e["attrs"].get("title") for e in page["probes"]["td.ea-select-cell"]}
+    assert reason in cells
+    head = page["probes"]["input.ea-select-all"]
+    assert len(head) == 1 and not head[0]["disabled"]
+
+
+def test_the_header_box_is_half_ticked_for_some_rows_and_ticks_or_clears_every_row_that_can_change(node, tmp_path):
+    some = copy_page(node, tmp_path, [tick_row("web")], probe=["input.ea-select-all"])
+    head = some["probes"]["input.ea-select-all"][0]
+    assert head["indeterminate"] and not head["checked"] and not head["disabled"]
+    every = copy_page(node, tmp_path, [SELECT_ALL], probe=["input.ea-select-all", "input.ea-select-row"])
+    assert every["probes"]["input.ea-select-all"][0]["checked"]
+    assert {e["attrs"]["data-index"] for e in every["probes"]["input.ea-select-row"] if e["checked"]} == \
+        {"web", "app_logs", "fw"}
+    none = copy_page(node, tmp_path, [SELECT_ALL, SELECT_ALL], probe=["input.ea-select-all", "input.ea-select-row"])
+    assert not any(e["checked"] for e in none["probes"]["input.ea-select-row"])
+    assert not none["probes"]["input.ea-select-all"][0]["checked"]
+    # A half-ticked header box, ticked, selects them all.
+    from_some = copy_page(node, tmp_path, [tick_row("web"), SELECT_ALL], probe=["input.ea-select-all"])
+    assert from_some["probes"]["input.ea-select-all"][0]["checked"]
+
+
+def test_ticking_keeps_the_rows_drawn_where_they_are(node, tmp_path):
+    # The focused box is still the one on the page: ticking redraws nothing.
+    page = copy_page(node, tmp_path, [tick_row("fw")])
+    assert page["active"]["attrs"]["data-index"] == "fw" and "ea-select-row" in page["active"]["classes"]
+
+
+def test_the_copy_button_names_how_many_rows_it_changes_and_the_source_row_is_not_counted(node, tmp_path):
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw")],
+                     probe=[copy_button("web")])
+    button = visible(page, copy_button("web"))
+    assert [e["text"] for e in button] == ["Copy to 2 selected"]
+    assert button[0]["attrs"]["aria-label"] == "Copy to 2 selected: Max hot buckets 5 to 2 selected indexes"
+    more = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("web"), tick_row("app_logs"), tick_row("fw")],
+                     probe=[copy_button("web")])
+    assert [e["text"] for e in visible(more, copy_button("web"))] == ["Copy to 2 selected"], "web is the source"
+    one = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw")], probe=[copy_button("web")])
+    assert visible(one, copy_button("web"))[0]["attrs"]["aria-label"] == \
+        "Copy to 1 selected: Max hot buckets 5 to 1 selected index"
+    gone = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), tick_row("fw")], probe=[copy_button("web")])
+    assert visible(gone, copy_button("web")) == []
+
+
+def test_copying_stages_the_value_on_every_selected_row_and_each_is_saved(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps + [{"click": ".ea-save"}, {"click": ".ea-review-apply"}],
+                     probe=[".ea-save", ".ea-messages"])
+    changes = posted(page)[0]["changes"]
+    assert sorted((c["index"], c["field"], c["value"], c["previous"]) for c in changes) == [
+        ("app_logs", "maxHotBuckets", "5", "3"), ("fw", "maxHotBuckets", "5", "3"),
+        ("web", "maxHotBuckets", "5", "3")]
+    staged = copy_page(node, tmp_path, steps, probe=[".ea-save", ".ea-messages", ".ea-discard-one",
+                                                     cell_input("fw")])
+    assert save_label(staged) == ["Save 3 change(s)"]
+    assert "Copied Max hot buckets 5 to 2 selected indexes." in staged["root_text"]
+    assert staged["probes"][cell_input("fw")][0]["value"] == "5"
+    assert len(staged["probes"][".ea-discard-one"]) == 3, "each copied cell has its own x"
+    assert posted(staged) == [], "nothing is sent before Apply"
+
+
+def test_a_copy_to_a_row_that_already_holds_the_value_stages_nothing_for_it_and_says_so(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, gateway=FwHoldsFiveGateway, probe=[".ea-save", ".ea-discard-one"])
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in page["root_text"]
+    # The label counted it before the copy: "already holds it" is reported, not predicted.
+    label = copy_page(node, tmp_path, steps[:3], gateway=FwHoldsFiveGateway, probe=[copy_button("web")])
+    assert [e["text"] for e in visible(label, copy_button("web"))] == ["Copy to 2 selected"]
+
+
+def test_a_copy_replaces_a_different_staged_value_and_a_refused_text_on_a_target(node, tmp_path):
+    steps = [type_value(cell_input("app_logs"), "9"), type_value(cell_input("fw"), "abc"), STAGE_WEB_FIVE,
+             tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, probe=[cell_input("app_logs"), cell_input("fw"), ".ea-save",
+                                                   ".ea-setting-problem"])
+    assert [page["probes"][cell_input(n)][0]["value"] for n in ("app_logs", "fw")] == ["5", "5"]
+    assert page["probes"][".ea-setting-problem"] == []
+    assert save_label(page) == ["Save 3 change(s)"] and not page["probes"][".ea-save"][0]["disabled"]
+
+
+def test_a_selected_row_the_filter_hides_is_not_counted_and_not_changed(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), {"fill": ".ea-filter", "value": "w"}]
+    page = copy_page(node, tmp_path, steps, probe=[copy_button("web")])
+    assert [e["text"] for e in visible(page, copy_button("web"))] == ["Copy to 1 selected"]
+    copied = copy_page(node, tmp_path, steps + [COPY_WEB])
+    assert "1 selected index is hidden by the filters and was not changed." in copied["root_text"]
+    done = copy_page(node, tmp_path, steps + [COPY_WEB, {"click": ".ea-save"}, {"click": ".ea-review-apply"}])
+    assert sorted(c["index"] for c in posted(done)[0]["changes"]) == ["fw", "web"]
+    # The hidden row is still selected: it is ticked again when the filter is cleared.
+    back = copy_page(node, tmp_path, steps + [{"fill": ".ea-filter", "value": ""}], probe=["input.ea-select-row"])
+    assert {e["attrs"]["data-index"] for e in back["probes"]["input.ea-select-row"] if e["checked"]} == \
+        {"app_logs", "fw"}
+
+
+def test_no_copy_button_for_refused_text_an_unstaged_cell_or_only_the_source_ticked(node, tmp_path):
+    page = copy_page(node, tmp_path, [tick_row("fw"), type_value(WEB_HOT, "abc")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == []
+    page = copy_page(node, tmp_path, [tick_row("fw")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == [], "nothing is staged"
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("web")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == [], "only the source is ticked"
+    # A value staged then typed back to the saved one is not staged: the button goes.
+    page = copy_page(node, tmp_path, [tick_row("fw"), STAGE_WEB_FIVE, type_value(WEB_HOT, "3")],
+                     probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == []
+
+
+def test_a_value_changed_to_a_refused_one_removes_the_button_and_keeps_the_x(node, tmp_path):
+    page = copy_page(node, tmp_path, [tick_row("fw"), STAGE_WEB_FIVE, type_value(WEB_HOT, "abc")],
+                     probe=[".ea-copy-selected", '.ea-discard-one[data-index="web"]'])
+    assert page["probes"][".ea-copy-selected"] == []
+    assert len(page["probes"]['.ea-discard-one[data-index="web"]']) == 1
+
+
+def test_a_staged_new_index_can_be_a_source_and_a_target(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-index="web"]'}, {"click": STAGE_INDEX}]
+    page = copy_page(node, tmp_path, clone + [tick_row("fw")], probe=['.ea-copy-selected[data-index="web_copy"]'])
+    shown = visible(page, '.ea-copy-selected[data-index="web_copy"]')
+    assert shown and {e["text"] for e in shown} == {"Copy to 1 selected"}, "the clone's copied values count"
+    steps = new_index_steps("splktest_x") + [STAGE_WEB_FIVE, tick_row("splktest_x"), COPY_WEB]
+    target = copy_page(node, tmp_path, steps + SAVE, post_answer=created_reply("splktest_x"))
+    values = posted(target)[0]["new_indexes"][0]["values"]
+    assert values == {"maxHotBuckets": "5"}
+    empty = copy_page(node, tmp_path, new_index_steps("splktest_x") + [tick_row("fw")],
+                      probe=['.ea-copy-selected[data-index="splktest_x"]'])
+    assert visible(empty, '.ea-copy-selected[data-index="splktest_x"]') == [], "an empty cell is Splunk's default"
+
+
+def test_a_copy_that_lowers_retention_shows_the_lower_than_now_note_on_each_line(node, tmp_path):
+    keep = "frozenTimePeriodInSecs"
+    steps = [type_value(WEB_KEEP, "100"), tick_row("app_logs"), tick_row("fw"),
+             {"click": copy_button("web", keep)}, {"click": ".ea-save"}]
+    page = copy_page(node, tmp_path, steps)
+    assert page["root_text"].count("Lower than now:") == 3
+
+
+@pytest.mark.parametrize("then", [
+    [{"click": '.ea-discard-one[data-index="fw"][data-field="maxHotBuckets"]'}],
+    [type_value(cell_input("app_logs", "maxDataSize"), "10")],
+    [{"click": ".ea-discard"}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-reload"}],
+])
+def test_the_copy_message_goes_with_any_later_change_to_what_is_staged(node, tmp_path, then):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, probe=[".ea-messages"])
+    assert "Copied Max hot buckets 5" in page["root_text"]
+    after = copy_page(node, tmp_path, steps + then)
+    assert "Copied Max hot buckets 5" not in after["root_text"]
+
+
+def test_ticking_does_not_clear_the_copy_message_and_reload_clears_the_selection(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), COPY_WEB, tick_row("fw")]
+    page = copy_page(node, tmp_path, steps)
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    after = copy_page(node, tmp_path, steps + [{"click": ".ea-reload"}], probe=["input.ea-select-row"])
+    assert not any(e["checked"] for e in after["probes"]["input.ea-select-row"])
+
+
+def test_discarding_changes_keeps_the_selection_and_discarding_a_new_index_drops_it(node, tmp_path):
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), {"click": ".ea-discard"}],
+                     probe=["input.ea-select-row"])
+    assert [e["attrs"]["data-index"] for e in page["probes"]["input.ea-select-row"] if e["checked"]] == ["fw"]
+    staged = new_index_steps("splktest_x") + [tick_row("splktest_x"), {"click": ".ea-discard-new"}]
+    again = copy_page(node, tmp_path, staged + new_index_steps("splktest_x"), probe=["input.ea-select-row"])
+    assert not any(e["checked"] for e in again["probes"]["input.ea-select-row"]), "the name is a new row"
+
+
+def test_without_the_right_to_edit_there_is_no_tick_column(node, tmp_path):
+    class ReadOnly(CopyGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    page = copy_page(node, tmp_path, [], gateway=ReadOnly, probe=["input.ea-select-row", "input.ea-select-all",
+                                                                  "thead th"])
+    assert page["probes"]["input.ea-select-row"] == [] and page["probes"]["input.ea-select-all"] == []
+    assert [e["text"] for e in page["probes"]["thead th"]][0] == "Index"
+
+
+def test_pressing_copy_right_after_editing_the_value_copies_the_new_value(node, tmp_path):
+    # change fires on mousedown, before the click: the button must survive it, and carry the new value.
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"),
+             {"fill": WEB_HOT, "value": "7"}, {"mousedown": copy_button("web"), "hold": True},
+             {"fill": WEB_HOT, "value": "7", "change": True}, {"release": True}, {"click": ".ea-save"},
+             {"click": ".ea-review-apply"}]
+    page = copy_page(node, tmp_path, steps)
+    assert sorted((c["index"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("app_logs", "7"), ("fw", "7"), ("web", "7")]
+
+
+def test_select_all_on_a_thousand_rows_then_copy_draws_once(node, tmp_path):
+    class Many(CopyGateway):
+        def list_indexes(self):
+            listed = super(Many, self).list_indexes()
+            for n in range(1000):
+                listed.append({"name": "bulk%04d" % n, "content": dict(listed[0]["content"]),
+                               "acl": {"app": "search", "can_write": True}})
+            return listed
+    began = time.time()
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, SELECT_ALL, COPY_WEB, {"click": ".ea-save"}], gateway=Many,
+                     probe=[".ea-save"])
+    assert time.time() - began < 60
+    assert "Copied Max hot buckets 5 to 1002 selected indexes." in page["root_text"]
+    assert save_label(page) == ["Save 1003 change(s)"]
+
+
+def test_a_row_still_drawn_after_its_change_is_discarded_is_still_counted_and_copied_to(node, tmp_path):
+    # Hide internal indexes keeps a row with an unsaved change. Its x drops the change in place and the
+    # row stays on the page until the next redraw, so a copy must reach what the person sees ticked.
+    steps = [{"tick": "input.ea-hide-internal"}, type_value(cell_input("_internal"), "9"),
+             {"tick": "input.ea-hide-internal"}, tick_row("_internal"), STAGE_WEB_FIVE,
+             {"click": '.ea-discard-one[data-index="_internal"][data-field="maxHotBuckets"]'}]
+    before = copy_page(node, tmp_path, steps, probe=[copy_button("web"), "input.ea-select-row"])
+    assert "_internal" in [e["attrs"]["data-index"] for e in before["probes"]["input.ea-select-row"] if e["checked"]]
+    assert [e["text"] for e in visible(before, copy_button("web"))] == ["Copy to 1 selected"]
+    page = copy_page(node, tmp_path, steps + [COPY_WEB], probe=[".ea-save", cell_input("_internal")])
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert page["probes"][cell_input("_internal")][0]["value"] == "5"
+
+
+def test_a_copy_every_selected_index_already_holds_says_what_they_hold(node, tmp_path):
+    one = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), COPY_WEB], gateway=FwHoldsFiveGateway,
+                    probe=[".ea-save", ".ea-messages"])
+    assert [e["text"] for e in one["probes"][".ea-messages"]] == [
+        "Nothing was staged: 1 selected index already holds Max hot buckets 5."]
+    assert save_label(one) == ["Save 1 change(s)"]
+
+
+def test_the_header_box_counts_only_the_indexes_it_ticks(node, tmp_path):
+    page = copy_page(node, tmp_path, [], probe=["input.ea-select-all"])
+    assert page["probes"]["input.ea-select-all"][0]["attrs"]["aria-label"] == \
+        "Select all 3 indexes shown that you can change"
+    # Only the read-only index on show: the box cannot be used and says why.
+    none = copy_page(node, tmp_path, [{"fill": ".ea-filter", "value": "audit_ro"}], probe=["input.ea-select-all"])
+    box = none["probes"]["input.ea-select-all"][0]
+    assert box["disabled"] and box["attrs"]["title"] == box["attrs"]["aria-label"] == \
+        "No index shown can be changed by your account"
+
+
+def test_a_created_index_missing_after_a_failed_reload_is_not_called_hidden(node, tmp_path):
+    # The save created it, but the table could not be read again: no filter hides it.
+    steps = new_index_steps("splktest_x") + [tick_row("splktest_x"), tick_row("fw")] + SAVE + [STAGE_WEB_FIVE, COPY_WEB]
+    page = copy_page(node, tmp_path, steps, post_answer=created_reply("splktest_x"), later_status=503)
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]

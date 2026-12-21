@@ -219,6 +219,23 @@ name = "hide-read-only"
 click = ['#easyadmin-indexes input.ea-hide-read-only']
 ready = '#easyadmin-indexes .ea-table-wrap[data-hide*="readonly"]'
 
+# Every row ticked with the header box (item 280): the half-ticked and ticked boxes and the disabled
+# ones. The audit cannot type, so the copy button is looked at in the UI test's screenshots; the
+# clone below has staged values, so ticking everything shows a copy button on each of its cells.
+[[views.index_management.states]]
+name = "rows-selected"
+click = ['#easyadmin-indexes input.ea-select-all']
+ready = '#easyadmin-indexes .ea-table-wrap:not([data-selected="0"])'
+
+[[views.index_management.states]]
+name = "staged-clone-selected"
+click = [
+    '#easyadmin-indexes .ea-clone',
+    '#easyadmin-indexes .ea-new-index-stage',
+    '#easyadmin-indexes input.ea-select-all',
+]
+ready = '#easyadmin-indexes .ea-copy-selected:not([hidden])'
+
 # New index... opened: the inline form (item 200). Nothing is typed or staged.
 [[views.index_management.states]]
 name = "new-index-form"
