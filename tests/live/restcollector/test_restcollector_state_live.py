@@ -88,7 +88,7 @@ def wait_for_runs(collector_log, c, count, timeout=300):
     lines = []
     while time.time() < deadline:
         lines = collector_log(c)
-        if len([line for line in lines if " records" in line and "INFO" in line]) >= count:
+        if len([line for line in lines if " record" in line and "INFO" in line]) >= count:
             return lines
         time.sleep(5)
     pytest.fail("fewer than %d runs of %s within %d s; lines:\n%s" % (count, c.stanza, timeout, "\n".join(lines)))

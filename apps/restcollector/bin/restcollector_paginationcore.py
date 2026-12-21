@@ -466,8 +466,8 @@ class Pager(object):
             return self._time_limit_reached()
         which = (self._prefix + "page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
                  else "the %d-page ceiling per run" % MAX_PAGES_PER_RUN)
-        return Stop("stopped after %d pages (%s); the API had more pages, which this run did "
-                    "not collect" % (self.pages, which), True)
+        return Stop("stopped after %d page%s (%s); the API had more pages, which this run did "
+                    "not collect" % (self.pages, "" if self.pages == 1 else "s", which), True)
 
     def _time_limit_reached(self):
         if self._time_limit is None:

@@ -489,7 +489,7 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if unit:
             unit.observer.flush()
         count += page_count
-        log.debug("collector %s: page %d: %d records", run.name, pages, page_count)
+        log.debug("collector %s: page %d: %s", run.name, pages, _count_text(page_count, "record"))
         if pager is None:
             break
         step = pager.advance(prepared.url, parsed.data if parsed.is_json else None,
@@ -630,7 +630,7 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
                   "; the first %d failures are listed above" % MAX_LISTED_FAILURES
                   if failed > MAX_LISTED_FAILURES else "")
         return failed, total, records, pages
-    extra_pages = ", %d pages" % pages if pagination.type != "none" else ""
+    extra_pages = ", %s" % _count_text(pages, "page") if pagination.type != "none" else ""
     log.info("collector %s: %s %s from %s%s%s%s in %.1f s", name, method, _count_text(records, "record"),
              _count_text(total, "discovered item"), extra_pages, _retry_text(run.retried),
              _state_text(run, True), clock() - started)
@@ -795,9 +795,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             progress.stage = "collect"
             count, pages, method = _collect_unit(run, settings, pagination, unit=unit)
             save_state(path, latest)
-            extra = ", %d page%s" % (pages, "" if pages == 1 else "s") if progress.paginating else ""
-            log.info("collector %s: %s %d records%s%s%s in %.1f s", name, method,
-                     count, extra, _retry_text(retried), _state_text(run), clock() - started)
+            extra = ", %s" % _count_text(pages, "page") if progress.paginating else ""
+            log.info("collector %s: %s %s%s%s%s in %.1f s", name, method,
+                     _count_text(count, "record"), extra, _retry_text(retried), _state_text(run), clock() - started)
             record(True, count, pages if progress.paginating else None)
             return True
 

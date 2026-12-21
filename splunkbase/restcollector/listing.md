@@ -35,7 +35,7 @@ prose, wrap them in backticks so no renderer mistakes them for a tag.
 The listing claims only what apps/restcollector/README.md says: the same
 numbers and the same message text. Change both together.
 
-Last reviewed against app version 1.19.2.
+Last reviewed against app version 1.19.3.
 
 
 ===============================================================================

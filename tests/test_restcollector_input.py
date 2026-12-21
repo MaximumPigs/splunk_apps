@@ -503,7 +503,7 @@ def test_without_a_pagination_type_there_is_one_request_and_the_log_is_unchanged
     transport = Transport(page_reply([1], "https://%s/records?cursor=1" % HOST))
     ok, writer = run(env, transport, {"data_field": "items"})
     assert ok and len(transport.requests) == 1 and len(writer.events) == 1
-    assert "1 records in" in log_text(env) and "pages" not in log_text(env)
+    assert "1 record in" in log_text(env) and "pages" not in log_text(env)
 
 
 def test_page_one_is_written_and_flushed_before_page_two_is_requested(env):
@@ -1275,6 +1275,15 @@ def test_discover_pages_are_followed_and_collect_paginates_per_item(env):
     assert "3 records from 2 discovered items, 3 pages in" in log_text(env)
 
 
+def test_the_discover_summary_says_1_record_and_1_page(env):
+    transport = Transport(reply_json(["a"]), page_reply([{"n": 1}], None))
+    ok, _ = discovered(env, transport, {
+        "data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url",
+        "collect_url": "https://%s/records/${id}" % HOST})
+    assert ok
+    assert "GET 1 record from 1 discovered item, 1 page in" in log_text(env)
+
+
 def test_discover_next_parameter_names_the_discover_cursor_parameter(env):
     transport = Transport(next_reply(["a"], "p2"), next_reply(["b"], None),
                           Reply(b"[]"), Reply(b"[]"))
@@ -1567,7 +1576,7 @@ def test_a_rejected_sign_in_stops_the_run_instead_of_failing_every_item(env):
 def test_none_runs_exactly_as_before(env):
     transport = Transport(Reply(b'[{"a":1}]'))
     ok, writer = run(env, transport, {"discover_type": "none", "discover_url": "http://ignored.example.test/"})
-    assert ok and len(transport.requests) == 1 and "1 records in" in log_text(env)
+    assert ok and len(transport.requests) == 1 and "1 record in" in log_text(env)
     assert "discovered" not in log_text(env)
 
 

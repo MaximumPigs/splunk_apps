@@ -616,7 +616,7 @@ def test_page_limit_wins_when_both_limits_are_reached():
     p, clock = timed_pager("response_body", response_attribute="n", page_limit="1")
     clock.now += 5000
     step = p.advance(FIRST, {"n": "A"}, [], 1)
-    assert step.warning and step.reason.startswith("stopped after 1 pages (page_limit);")
+    assert step.warning and step.reason.startswith("stopped after 1 page (page_limit);")
 
 
 def test_without_a_time_limit_the_clock_is_never_asked():

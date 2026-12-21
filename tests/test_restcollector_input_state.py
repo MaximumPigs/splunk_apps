@@ -78,7 +78,7 @@ def test_the_default_saves_the_runs_end_as_latestTime(env):
     assert {e.time for e in writer.events} == {str(NOW)}
     document = store.saves[0]
     assert document["collector"] == "my_collector" and document["item"] == "" and document["updated"] == NOW
-    assert "1 records; state saved in" in log_text(env)
+    assert "1 record; state saved in" in log_text(env)
 
 
 def test_nothing_collected_writes_nothing(env):

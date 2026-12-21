@@ -531,7 +531,7 @@ indexed stay, the log has one `ERROR` that says which page failed (`failed on pa
 2: ...`), and the time range does **not** move: the next run starts the same window
 again, so those records are indexed again, on every interval for as long as the
 failure lasts. A window may be repeated but is never lost. The end-of-run line gives the page count: `collector orders: GET 12 records,
-3 pages in 1.2 s`.
+3 pages in 1.2 s` (a run of one says `1 record, 1 page`).
 
 ## Results
 
