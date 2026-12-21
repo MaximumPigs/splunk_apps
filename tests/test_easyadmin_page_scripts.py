@@ -1441,12 +1441,22 @@ def test_a_users_name_opens_their_effective_access(node, tmp_path):
     assert "3, from user" in text and "Includes unsaved role changes" not in text
 
 
+def test_the_unsaved_role_note_quotes_each_role_name(node, tmp_path):
+    # A role named after an ordinary word ("user") must read as a name; each name has its own quotes
+    # and the lists keep their commas and semicolon (item 232).
+    cell = '.ea-cell input[data-user="alice"][data-item="%s"]'
+    steps = OPEN_ALICE + [{"check": cell % "power"}, {"check": cell % "admin"}, {"uncheck": cell % "user"}]
+    page = run_page(node, tmp_path, "user_management", steps=steps, model=access_model())
+    assert page["errors"] == [], failures(page)
+    assert 'Includes unsaved role changes: adds "admin", "power"; removes "user".' in panel_text(page)
+
+
 def test_a_staged_tick_shows_in_the_open_panel(node, tmp_path):
     tick = [{"check": '.ea-cell input[data-user="alice"][data-item="power"]'}]
     page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE + tick, model=access_model())
     assert page["errors"] == [], failures(page)
     text = panel_text(page)
-    assert "Includes unsaved role changes: adds power." in text
+    assert 'Includes unsaved role changes: adds "power".' in text
     assert "schedule_search from power (unsaved)" in text
     assert "10, from power(unsaved; was 3, from user)" in text
 
@@ -1546,7 +1556,7 @@ def test_a_role_tick_and_a_default_app_change_share_the_note(node, tmp_path):
                     steps=OPEN_BOB + [tick, SETTINGS, pick_app("bob", "")])
     assert page["errors"] == [], failures(page)
     text = panel_of(page, "bob")
-    assert "Includes unsaved role changes: adds admin. Includes an unsaved default app change: " \
+    assert 'Includes unsaved role changes: adds "admin". Includes an unsaved default app change: ' \
         "clears the user's own, so their roles decide." in text
     assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
 
@@ -4813,3 +4823,166 @@ def test_the_harness_tick_step_flips_the_box_and_sends_click_then_change(node, t
     assert ticked_rows(page) == [2]
     page = range_page(node, tmp_path, [tick_step(2), tick_step(2)])
     assert ticked_rows(page) == []
+
+
+# ------------------------- the "(role default: ...)" choice of Default app (item 231)
+
+DEFAULT_APP_OPTION = 'select.ea-setting-input[data-user="%s"][data-field="defaultApp"] option'
+
+
+def role_default_model(roles, users):
+    """``roles`` is {name: {content...}}, ``users`` is [(name, roles, own app or "", reported app)]."""
+    entries = []
+    for name, held, own, reported in users:
+        entries.append({"name": name, "content": {
+            "type": "Splunk", "roles": held, "realname": "", "email": "", "tz": "", "defaultApp": reported,
+            "defaultAppIsUserOverride": bool(own), "defaultAppSourceRole": "user" if own else "system",
+            "locked-out": False}})
+    role_entries = [{"name": n, "content": c} for n, c in roles.items()]
+    return users_core.build_model(entries, role_entries, ["search", "launcher", "sales"],
+                                  {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]})
+
+
+def first_choice(node, tmp_path, model, user):
+    selector = DEFAULT_APP_OPTION % user
+    page = run_page(node, tmp_path, "user_management", model=model,
+                    steps=[{"click": ".ea-tab", "nth": 1}], probe=[selector])
+    assert page["errors"] == [], failures(page)
+    return names(page, selector)[0]
+
+
+def test_the_role_default_choice_names_what_the_roles_give_for_a_user_with_an_app_of_their_own(node, tmp_path):
+    # Splunk reports bob's own app ("search") as his defaultApp; the roles give "sales" (not the
+    # system default, so a fall back to it would fail here).
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales"}},
+                               [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"
+
+
+def test_the_role_default_choice_is_system_default_when_no_role_sets_one(node, tmp_path):
+    model = role_default_model({"user": {}, "power": {}}, [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: launcher)"
+
+
+def test_the_role_default_choice_keeps_splunks_report_for_a_user_without_an_app_of_their_own(node, tmp_path):
+    model = role_default_model({"user": {}, "power": {"defaultApp": "launcher"}},
+                               [("alice", ["user"], "", "sales")])
+    assert first_choice(node, tmp_path, model, "alice") == "(role default: sales)"
+
+
+def test_the_role_default_choice_falls_back_to_splunks_report_when_a_role_is_not_listed(node, tmp_path):
+    # bob holds a role the list does not carry, so the roles cannot be worked out here.
+    model = role_default_model({"user": {}}, [("bob", ["ghost", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: search)"
+
+
+def test_the_role_default_choice_ignores_an_unlisted_role_the_users_roles_import(node, tmp_path):
+    # defaultApp is not inherited, so a missing imported role does not stop the roles being worked out.
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales", "imported_roles": ["ghost"]}},
+                               [("bob", ["power", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"
+
+
+# ---------------------------------------------------------------- the theme on the app's own links
+
+APP_URL = "/en-US/app/easyadmin"
+# Splunk's app bar (a stand-in: links outside the page's root), the app icon, a link to another app,
+# and one to a Splunk page.
+NAV = [
+    {"href": APP_URL, "text": "Easy Admin"},
+    {"href": APP_URL + "/role_management", "text": "Role management"},
+    {"href": APP_URL + "/user_management", "text": "User management"},
+    {"href": APP_URL + "/index_management", "text": "Index management"},
+    {"href": APP_URL + "/app_management", "text": "App management"},
+    {"href": APP_URL + "/recent_changes", "text": "Recent changes"},
+    {"href": "/en-US/app/search/search", "text": "Search"},
+    {"href": "/en-US/manager/easyadmin/authorization/roles", "text": "Settings"},
+]
+UNTOUCHED = [n["href"] for n in NAV[6:]]
+
+
+def nav_hrefs(page):
+    """The app bar's links, in order, as the page left them."""
+    return [a["attrs"]["href"] for a in page["probes"]["#appbar a"]]
+
+
+def themed_nav(theme):
+    return [APP_URL + "/role_management?theme=" + theme] + [
+        n["href"] + "?theme=" + theme for n in NAV[1:6]] + UNTOUCHED
+
+
+@pytest.mark.parametrize("theme, background", [("dark", DARK), ("light", LIGHT)])
+@pytest.mark.parametrize("view", VIEWS)
+def test_the_app_bar_links_carry_the_preferred_theme(node, tmp_path, view, theme, background):
+    page = run_page(node, tmp_path, view, prefs={"theme": theme}, background=background,
+                    nav_links=NAV, probe=["#appbar a"])
+    assert page["errors"] == [], failures(page)
+    assert page["reloads"] == []
+    assert nav_hrefs(page) == themed_nav(theme)
+    assert SHOWN[view] in page["root_text"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+@pytest.mark.parametrize("prefs", [{"theme": "default"}, {"theme": "default_system_theme"}, {"theme": ""}, {}, None],
+                         ids=["default", "system", "empty", "unset", "unreadable"])
+def test_links_stay_as_they_are_without_a_light_or_dark_preference(node, tmp_path, view, prefs):
+    page = run_page(node, tmp_path, view, prefs=prefs, nav_links=NAV, probe=["#appbar a"])
+    assert page["errors"] == [], failures(page)
+    assert nav_hrefs(page) == [n["href"] for n in NAV]
+    # The page still loads its data, with no new message.
+    assert SHOWN[view] in page["root_text"]
+    assert [r["url"] for r in page["requests"]] == [PREFS, PAGES[view][0]]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_no_link_is_changed_while_the_page_reloads_into_the_preferred_theme(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=LIGHT,
+                    nav_links=NAV, probe=["#appbar a"],
+                    steps=[{"hover": "#appbar a", "nth": 2}, {"mousedown": "#appbar a", "nth": 2}])
+    assert page["errors"] == [], failures(page)
+    assert len(page["reloads"]) == 1
+    assert nav_hrefs(page) == [n["href"] for n in NAV]
+    assert [r["url"] for r in page["requests"]] == [PREFS]
+
+
+@pytest.mark.parametrize("step", ["hover", "focus", "mousedown", "click"])
+@pytest.mark.parametrize("view", VIEWS)
+def test_a_link_drawn_after_the_page_started_carries_the_theme_when_it_is_used(node, tmp_path, view, step):
+    late = {"href": APP_URL + "/user_management?role=a%20b", "text": "Later"}
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=DARK, nav_links=NAV[:1],
+                    probe=["#appbar a"],
+                    steps=[{"add_link": late}, {step: "#appbar a", "nth": 1}])
+    assert page["errors"] == [], failures(page)
+    assert nav_hrefs(page) == [APP_URL + "/role_management?theme=dark",
+                               APP_URL + "/user_management?role=a%20b&theme=dark"]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_links_a_page_must_not_change_are_left_alone(node, tmp_path, view):
+    odd = [{"href": "#precedence", "text": "Precedence"},
+           {"href": "javascript:void(0)", "text": "Script"},
+           {"href": "http://other.test" + APP_URL + "/role_management", "text": "Other"},
+           {"href": "http://[", "text": "Broken"},
+           {"href": APP_URL + "/role_management?theme=dark", "text": "Already"}]
+    page = run_page(node, tmp_path, view, prefs={"theme": "dark"}, background=DARK, nav_links=odd,
+                    probe=["#appbar a"], steps=[{"hover": "#appbar a", "nth": 3}])
+    assert page["errors"] == [], failures(page)
+    assert nav_hrefs(page) == [o["href"] for o in odd]
+    assert SHOWN[view] in page["root_text"]
+
+
+def test_the_users_link_in_a_role_carries_the_theme_when_it_is_used(node, tmp_path):
+    # The link is drawn by the page after start(), so only the listeners can reach it.
+    page = run_page(node, tmp_path, "role_management", prefs={"theme": "dark"}, background=DARK,
+                    probe=['a.ea-role-users'])
+    assert page["errors"] == [], failures(page)
+    links = page["probes"]['a.ea-role-users']
+    assert links, "Role management draws no link to User management for the model's roles"
+    # Drawn after the first sweep, so until it is used it is as the page wrote it.
+    assert all("theme=" not in a["attrs"]["href"] for a in links), links
+    page = run_page(node, tmp_path, "role_management", prefs={"theme": "dark"}, background=DARK,
+                    probe=['a.ea-role-users'],
+                    steps=[{"hover": 'a.ea-role-users'}])
+    assert page["errors"] == [], failures(page)
+    hrefs = [a["attrs"]["href"] for a in page["probes"]['a.ea-role-users']]
+    assert hrefs[0].endswith("&theme=dark") and "role=" in hrefs[0], hrefs

@@ -93,6 +93,21 @@ def test_the_page_loads_with_no_errors_and_the_documented_columns(index_page, pa
     assert page_log(page).page_errors == []
 
 
+def test_the_pointer_row_shows_in_the_light_theme(index_page, shot):
+    """Item 258: in the light theme a cell of the row under the pointer is painted #e9edf1, as on Role
+    and User management, not the near-white #f7f9fa that hardly differs from the page (contrast 1.06)."""
+    page = index_page
+    page.evaluate("root => root.classList.remove('ea-dark')", page.locator(ROOT).element_handle())
+    name = _name_cell(page, INDEX)
+    cell = name.locator("xpath=ancestor::tr[1]/td[last()]")
+    page.mouse.move(0, 0)
+    resting = cell.evaluate("el => getComputedStyle(el).backgroundColor")
+    name.hover()
+    hovered = cell.evaluate("el => getComputedStyle(el).backgroundColor")
+    assert hovered == "rgb(233, 237, 241)" and hovered != resting
+    shot(page, "index_management-row-hover-light")
+
+
 def test_internal_indexes_are_hidden_until_the_box_is_unticked(index_page):
     page = index_page
     assert _name_cell(page, "_internal").count() == 0

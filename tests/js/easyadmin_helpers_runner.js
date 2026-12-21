@@ -19,11 +19,12 @@ var vm = require('vm');
 var common = process.argv[2];
 var config = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 
-var location = { search: '' };
+var location = { search: '', href: 'http://h/en-US/app/easyadmin/role_management?theme=dark' };
 var factory = null;
 var sandbox = {
     window: { location: location },
     TextEncoder: TextEncoder,
+    URL: URL,
     define: function (name, deps, body) { factory = { name: name, deps: deps, body: body }; }
 };
 vm.createContext(sandbox);
@@ -37,7 +38,7 @@ if (!factory || factory.name !== 'easyadmin_common') {
 var stubs = {
     jquery: function () { throw new Error('this runner has no jQuery'); },
     'splunk.util': {
-        make_url: function (path) { return path; },
+        make_url: function (path) { return '/en-US' + path; },
         getConfigValue: function () { return 'admin'; }
     }
 };

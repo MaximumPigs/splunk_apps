@@ -23,6 +23,8 @@
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector}, {tick: selector, shift: bool} (a person's click on a tick box: it flips and click, with shiftKey, input and change follow), {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
+ *            nav_links (optional): a list of {href, text}, drawn in a <nav id="appbar"> outside the page's root, like Splunk's
+ *            app bar; steps may also be {add_link: {href, text}} (a link Splunk draws later) or {mousedown: selector}.
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
  *            text of a file it built from strings), reloads, root_text,
@@ -379,6 +381,10 @@ class Element {
     addEventListener() { unsupported('addEventListener (use jQuery .on())'); }
 }
 
+// Native listeners on the document, capture phase only (the one form the shared script uses, for
+// links Splunk draws and redraws). They run before any jQuery handler, as in a browser.
+var captureListeners = [];
+
 var documentListeners = new Map();
 
 var document = {
@@ -400,6 +406,10 @@ var document = {
     contains: function (node) {
         while (node) { if (node === document) { return true; } node = node.parentNode; }
         return false;
+    },
+    addEventListener: function (type, fn, capture) {
+        if (capture !== true) { unsupported('document.addEventListener without capture (use jQuery .on())'); }
+        captureListeners.push({ type: type, fn: fn });
     },
     execCommand: function () { return false; }
 };
@@ -436,6 +446,12 @@ function makeEvent(type, target, extra) {
 function dispatch(target, type, extra) {
     var event = makeEvent(type, target, extra);
     var node = target;
+    if (document.contains(target)) {
+        event.currentTarget = document;
+        captureListeners.slice().forEach(function (l) {
+            if (l.type === type && !event.propagationStopped) { l.fn.call(document, event); }
+        });
+    }
     while (node && !event.propagationStopped) {
         var list = (listeners.get(node) || []).slice();
         for (var i = 0; i < list.length; i += 1) {
@@ -916,7 +932,7 @@ var windowObject = {
 windowObject.window = windowObject;
 windowObject.self = windowObject;
 windowObject.define.amd = true;
-windowObject.location.href = windowObject.location.pathname;
+windowObject.location.href = 'http://splunk.test' + windowObject.location.pathname + windowObject.location.search;
 
 var context = vm.createContext(windowObject);
 
@@ -928,6 +944,20 @@ var root = document.createElement('div');
 root.setAttribute('id', config.root_id);
 root.textContent = config.loading_text;
 document.body.appendChild(root);
+
+// Splunk's own app bar, outside the page's root: links the page did not draw.
+// nav_links: a list of {href, text}.
+function addLink(spec, parent) {
+    var a = document.createElement('a');
+    a.setAttribute('href', spec.href);
+    a.textContent = spec.text || spec.href;
+    parent.appendChild(a);
+    return a;
+}
+var appBar = document.createElement('nav');
+appBar.setAttribute('id', 'appbar');
+document.body.appendChild(appBar);
+(config.nav_links || []).forEach(function (spec) { addLink(spec, appBar); });
 
 function writeResult() {
     var roles = [];
@@ -1005,7 +1035,13 @@ var lastHover = null;   // the element the last hover step pointed at
             drain();
             return;
         }
-        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle
+        if (step.add_link) {
+            // Splunk redraws its app bar, or draws a menu lazily: a link that was not there at load.
+            addLink(step.add_link, appBar);
+            drain();
+            return;
+        }
+        var selector = step.mousedown || step.click || step.check || step.uncheck || step.fill || step.toggle
             || step.hover || step.focus || step.tick;
         var target = document.querySelectorAll(selector)[step.nth || 0];
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
@@ -1028,6 +1064,7 @@ var lastHover = null;   // the element the last hover step pointed at
             dispatch(target, 'input');
             if (step.change) { dispatch(target, 'change'); }
         }
+        else if (step.mousedown) { dispatch(target, 'mousedown', { button: 0 }); }
         else if (step.hover) {
             // As the browser orders them: leave the old element (naming the new one), then enter.
             if (lastHover && lastHover !== target) { dispatch(lastHover, 'mouseout', { relatedTarget: target }); }

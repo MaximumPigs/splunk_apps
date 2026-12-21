@@ -104,6 +104,23 @@ once with `?theme=light` or `?theme=dark` in the address. It checks your
 preference first and reloads *before* it loads any data, so the roles are
 fetched once, in the theme you chose.
 
+Once your preference is known (a light or dark choice, not "system default"),
+the links between the app's own pages carry the same `?theme=` as well: the
+five pages in Splunk's app bar, the app title and, on Role management, a
+role's "N users" link to User management. Moving between pages therefore opens
+each one in your theme straight away, with no reload. A link is updated as the
+page loads and again when you point at it, focus it or click it, because Splunk
+redraws its app bar. Links to other apps and to Splunk's own pages are left
+alone, and so are all links when you have not chosen a theme or your preference
+cannot be read.
+
+The first page you open from outside the app (the Apps menu, the launcher or a
+bookmark without `?theme=`) can still show Splunk's own loading screen in the
+other theme for about a second and a half before it switches. Splunk draws
+that screen before any of the app's files are loaded, so the app cannot hide
+it (observed on Splunk 10.6.1.1). A bookmark whose address has `?theme=` naming
+your theme opens straight in it.
+
 If a script the page needs does not load (an interrupted download, say), the
 page does not stay on "Loading...". Role, User and App management each show a
 red alert, "... management could not start", naming the script and asking you
@@ -666,7 +683,11 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   at least one role".
 - **Settings** has one row per user: **Full name**, **Email**, **Time zone**,
   **Default app** (a list of the installed apps; the first choice, "role
-  default", leaves the choice to the user's roles), **Last sign-in**, **Locked
+  default", leaves the choice to the user's roles and names the app they give:
+  `(role default: launcher)`. For a user with an app of their own, Splunk reports
+  that app as the default, so the page works the app out from the user's saved
+  roles, as the access panel does, and names `launcher` when none of them sets
+  one; if one of the user's own roles is not in the list, it shows Splunk's report), **Last sign-in**, **Locked
   out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
   last signed in successfully, in your browser's time zone (`2026-12-14`), with the
   time and how long ago it was in its hover text. A native Splunk user who has
@@ -756,7 +777,7 @@ The sections are:
 
 The panel follows the roles you have ticked but not saved. With the panel open, tick or untick a
 role for that user (a cell or a header box) and it updates at once: it says `Includes unsaved role
-changes: adds <roles>; removes <roles>.`, marks each value that only the change brings in
+changes: adds "<role>", "<role>"; removes "<role>".`, marks each value that only the change brings in
 `(unsaved)`, strikes through what it takes away and says so in words, and shows `was` beside a
 limit that changes. Undoing the tick, **Discard changes** or a save returns it
 to the saved state.
@@ -856,7 +877,8 @@ sorted by name. It sits between User management and App management in the app's 
 settings you can change come straight after the name, and what Splunk reports about the index
 follows them. Like the
 other pages it changes nothing until you have reviewed it: type a new value, then **Save** opens
-the review, and **Apply** sends it.
+the review, and **Apply** sends it. In the light theme the row under the pointer turns a cool grey
+(the same one Role management and User management use), dark enough to see on the white table.
 
 | Column | Holds | Editable |
 | --- | --- | --- |
@@ -1010,6 +1032,8 @@ names every icon, shows the sharing colours, and gives a sample of the lock
 yet"); the longer wording is under **How this page works**, closed at first. An object shows its sharing, colour-coded and in words:
 **Private** (purple), **This app** (blue), **All apps** (green), or **System**
 for objects in `etc/system`. It also shows whether it is disabled.
+In the light theme the object row under the pointer turns a cool grey (the same one Role management
+and User management use), dark enough to see on the white box.
 
 Objects of these types are listed: reports and alerts, dashboards, navigation
 menus, prebuilt panels, search macros, event types, tags, field extractions,

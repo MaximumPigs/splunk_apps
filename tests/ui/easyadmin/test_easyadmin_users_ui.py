@@ -17,6 +17,7 @@ names share prefixes).
 import json
 
 import pytest
+from playwright.sync_api import expect
 
 from splk import ui as splk_ui
 from splk.rest import SplunkError
@@ -704,10 +705,10 @@ def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
     # The Settings tab has no hide boxes. Its row under the toolbar holds only the Hidden: note
     # (item 183) and is not shown while that is empty, so there is no blank strip.
     assert page.locator(ROOT + " .ea-view-options input").count() == 0
-    assert not page.locator(ROOT + " .ea-view-options").is_visible()
+    expect(page.locator(ROOT + " .ea-view-options")).to_be_hidden()
     _open_tab(page, "Roles")
     assert page.locator(ROOT + " .ea-view-options input").count() == 2
-    assert page.locator(ROOT + " .ea-view-options").is_visible()
+    expect(page.locator(ROOT + " .ea-view-options")).to_be_visible()
 
 
 def test_a_staged_change_keeps_its_user_and_role_on_show(sandbox, open_view):
@@ -1402,7 +1403,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
 
     _box(page, user, second).check()
     note = page.locator(PANEL + " .ea-unsaved-note")
-    assert note.inner_text() == "Includes unsaved role changes: adds %s." % second
+    assert note.inner_text() == 'Includes unsaved role changes: adds "%s".' % second
     shot(page, "user_management-access-unsaved")
     assert "(unsaved)" in _panel_item(page, "_audit").inner_text()
     assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
@@ -1423,7 +1424,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
     _box(page, user, "user").check()
     _box(page, user, first).uncheck()
     assert page.locator(PANEL + " .ea-unsaved-note").inner_text() == \
-        "Includes unsaved role changes: adds user; removes %s." % first
+        'Includes unsaved role changes: adds "user"; removes "%s".' % first
     removed = _panel_item(page, "_internal")
     assert "removed by an unsaved change" in removed.inner_text()
     assert "ea-blocked" in _classes(removed)
@@ -1655,3 +1656,19 @@ def test_a_days_value_that_is_not_a_number_is_not_applied_and_says_why(sandbox, 
     page.wait_for_selector(ROOT + ' .ea-table-wrap[data-inactive="30"]')
     assert page.locator(DAYS).get_attribute("aria-invalid") is None
     assert page.locator(ROOT + " .ea-inactive-note").inner_text() == ""
+
+
+def test_the_role_default_choice_names_the_apps_the_roles_give(open_view, sandbox, splunk):
+    """Item 231: a user with an app of their own sees what their roles give, not that own app; one
+    without sees Splunk's report (the roles' own value). The role's app is not the system default
+    (launcher), so a label that fell back to it would fail."""
+    role = sandbox.create_role(label="easyadmin_uid", imported_roles="user", defaultApp="search")
+    own, _ = sandbox.create_user(roles=[role], label="easyadmin_uid")
+    plain, _ = sandbox.create_user(roles=[role], label="easyadmin_uid")
+    splunk.request("POST", "/services/authentication/users/%s" % own, {"defaultApp": "easyadmin"})
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    first = lambda user: _input(page, user, "defaultApp").locator("option").first   # noqa: E731
+    expect(first(own)).to_have_text("(role default: search)")
+    expect(first(plain)).to_have_text("(role default: search)")
+    assert _input(page, own, "defaultApp").input_value() == "easyadmin"

@@ -615,3 +615,19 @@ def test_a_save_leaves_the_sign_in_time_alone(splunk, target_user):
     assert summary["updated"] == 1, summary
     assert _content(splunk, name).get("last_successful_login") == before
     assert _row(_model(splunk), name)["last_login"] == int(before)
+
+
+def test_splunk_reports_a_users_own_default_app_so_the_page_names_the_roles_default_itself(splunk, sandbox):
+    """What the "(role default: ...)" choice rests on (item 231): for a user with an app of their own,
+    splunkd's defaultApp is that app, not the one their roles give; the roles' value is in the role list.
+    The role's app is not the system default (launcher), so the two cannot be mistaken for each other."""
+    role = sandbox.create_role(label="easyadmin_ud", imported_roles="user", defaultApp="search")
+    name, _password = sandbox.create_user(roles=[role], label="easyadmin_ud")
+    assert _row(_model(splunk), name)["defaultAppEffective"] == "search"
+
+    summary = _submit(splunk, [_setting(name, "defaultApp", "easyadmin", "")])
+    assert summary["updated"] == 1, summary
+    document = _model(splunk)
+    row = _row(document, name)
+    assert (row["defaultApp"], row["defaultAppEffective"]) == ("easyadmin", "easyadmin")
+    assert next(r for r in document["roles"] if r["name"] == role)["access"]["defaultApp"] == "search"

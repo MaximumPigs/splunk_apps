@@ -680,3 +680,83 @@ def test_copyName_takes_the_first_free_suffix(node, tmp_path):
     got = json.loads(done.stdout)
     assert got == ["web_copy", "web_copy_2", "web_copy_4", "a" * 95 + "_copy", "a" * 93 + "_copy_2"]
     assert all(len(name) <= 100 for name in got)
+
+
+# ---------------------------------------------------------------- carrying the theme on links
+
+APP = "/en-US/app/easyadmin"
+# The page the runner pretends to be on: the helper's third argument.
+PAGE = "http://h" + APP + "/role_management?theme=dark"
+
+
+def themed(node, tmp_path, cases):
+    """``themedHref`` for each ``(href, theme)``, as ``(href, theme, PAGE)``."""
+    return call(node, tmp_path, [("themedHref", [href, theme, PAGE]) for href, theme in cases])
+
+
+THEMED = [
+    # (href, theme, what the helper answers); None means the link stays as it is
+    (APP + "/user_management", "dark", APP + "/user_management?theme=dark"),
+    (APP + "/user_management", "light", APP + "/user_management?theme=light"),
+    ("user_management?role=a%20b", "dark", APP + "/user_management?role=a%20b&theme=dark"),
+    (APP + "/user_management?role=a%26b%3Dc%23d%E2%82%AC", "dark",
+     APP + "/user_management?role=a%26b%3Dc%23d%E2%82%AC&theme=dark"),
+    ("http://h" + APP + "/index_management", "dark", APP + "/index_management?theme=dark"),
+    (APP, "dark", APP + "/role_management?theme=dark"),
+    (APP + "/", "dark", APP + "/role_management?theme=dark"),
+    (APP + "/?x=1", "light", APP + "/role_management?x=1&theme=light"),
+    (APP + "/user_management?theme=light", "dark", APP + "/user_management?theme=dark"),
+    (APP + "/user_management?theme=dark&theme=light", "dark", APP + "/user_management?theme=dark"),
+    (APP + "/user_management?theme=dark", "dark", None),
+    (APP + "/app_management?x=1#precedence", "dark", APP + "/app_management?x=1&theme=dark#precedence"),
+    (APP + "/app_management#precedence", "dark", APP + "/app_management?theme=dark#precedence"),
+    # Never changed:
+    ("#precedence", "dark", None),
+    ("", "dark", None),
+    ("/en-US/app/search/search", "dark", None),
+    ("/en-US/manager/easyadmin/x", "dark", None),
+    ("/en-US/app/easyadminx/role_management", "dark", None),
+    (APP + "/a/b", "dark", None),
+    (APP + "/bad-name", "dark", None),
+    (APP + "/..%2Fsearch", "dark", None),
+    ("http://other" + APP + "/role_management", "dark", None),
+    ("https://h" + APP + "/role_management", "dark", None),
+    ("javascript:alert(1)", "dark", None),
+    ("mailto:x@example.com", "dark", None),
+    ("blob:http://h/1234", "dark", None),
+    ("data:text/html,x", "dark", None),
+    ("http://[", "dark", None),
+    ("\ud83d" + APP + "/x", "dark", None),
+    # The URL parser drops a trailing control character, as the browser does for the same href: the answer
+    # is the clean path, and nothing raises.
+    (APP + "/role_management\u0000", "dark", APP + "/role_management?theme=dark"),
+    (APP + "/user_management", "default_system_theme", None),
+    (APP + "/user_management", "", None),
+    (APP + "/user_management", None, None),
+    (APP + "/user_management", "DARK", None),
+]
+
+
+@pytest.mark.parametrize("href, theme, expected", THEMED)
+def test_themedHref_carries_the_theme_on_this_apps_own_links_only(node, tmp_path, href, theme, expected):
+    assert themed(node, tmp_path, [(href, theme)]) == [expected]
+
+
+def test_themedHref_never_answers_a_value_that_was_not_asked_for(node, tmp_path):
+    # Whatever the page URL or the href holds, the only theme value that can come out is the one passed in.
+    got = themed(node, tmp_path, [(APP + "/user_management?theme=%3Cscript%3E", "dark")])
+    assert got == [APP + "/user_management?theme=dark"]
+
+
+def test_themedHref_keeps_a_non_http_page_untouched(node, tmp_path):
+    got = call(node, tmp_path, [("themedHref", [APP + "/user_management", "dark", "about:blank"])])
+    assert got == [None]
+
+
+def test_the_default_view_is_the_one_the_navigation_defaults_to(node, tmp_path):
+    nav = open(os.path.join(REPO_ROOT, "apps", "easyadmin", "default", "data", "ui", "nav", "default.xml"),
+               encoding="utf-8").read()
+    import re
+    default = re.search(r'<view\s+name="([^"]+)"\s+default="true"', nav)
+    assert default, "default/data/ui/nav/default.xml has no default view"
+    assert one(node, tmp_path, "DEFAULT_VIEW") == default.group(1)

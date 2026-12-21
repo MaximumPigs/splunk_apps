@@ -35,6 +35,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // then matches whatever Splunk drew, by measuring the background behind
     // it rather than depending on how a given Splunk version marks its dark
     // theme in the DOM.
+    // Links between the app's own pages then carry ?theme=, so moving between them needs no reload.
 
     // Relative luminance of an "rgb(...)"/"rgba(...)" colour, or null when it
     // is transparent or unreadable.
@@ -89,6 +90,93 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         search += (search ? '&' : '?') + 'theme=' + encodeURIComponent(preference);
         window.location.replace(window.location.pathname + search + window.location.hash);
         return true;
+    }
+
+    // ---- carrying the theme on the app's own links
+    //
+    // Splunk adds this app's stylesheet and scripts about 1.4 s after it has painted its own
+    // light page (observed on 10.6.1.1), so a page cannot hide itself from the stylesheet: it
+    // would be hidden for the last 25 ms only. What does work is a URL that already says the
+    // theme: a page opened with ?theme=<preference> is drawn that way from its first frame.
+    // Once the preference is known, the links between the app's own pages carry it.
+    var APP_ROOT = splunkUtil.make_url('/app/easyadmin');
+    // The nav's default view (default/data/ui/nav/default.xml, tied to it by a test). The app
+    // home answers 303 to it without the query string, so the home link points at it directly.
+    var DEFAULT_VIEW = 'role_management';
+    var VIEW_NAME = /^[A-Za-z0-9_]+$/;
+
+    // The href to use for a link so that it opens in `theme`, or null when the link must stay
+    // as it is: another theme value than light or dark, a link that is not to one of this app's
+    // own pages on this origin, an in-page #fragment, or an href that cannot be read.
+    function themedHref(href, theme, pageHref) {
+        if (theme !== 'light' && theme !== 'dark') { return null; }
+        if (typeof href !== 'string' || !href || href.charAt(0) === '#') { return null; }
+        var url;
+        var page;
+        try {
+            page = new URL(pageHref);
+            url = new URL(href, page);
+        } catch (error) {
+            return null;
+        }
+        if (url.origin !== page.origin || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+            return null;
+        }
+        var path = url.pathname;
+        if (path === APP_ROOT || path === APP_ROOT + '/') {
+            path = APP_ROOT + '/' + DEFAULT_VIEW;
+        } else if (path.indexOf(APP_ROOT + '/') !== 0 || !VIEW_NAME.test(path.slice(APP_ROOT.length + 1))) {
+            return null;
+        }
+        // The query is edited as text, not through URLSearchParams, which would rewrite every
+        // escape (%20 to +) and so change links this code has no business touching.
+        var kept = [];
+        var named = [];
+        url.search.replace(/^\?/, '').split('&').forEach(function (part) {
+            if (!part) { return; }
+            (part.split('=')[0] === 'theme' ? named : kept).push(part);
+        });
+        // Already names this theme, and only it: leave the link as Splunk or the page wrote it.
+        if (named.length === 1 && named[0] === 'theme=' + theme) {
+            return path === url.pathname ? null : path + url.search + url.hash;
+        }
+        kept.push('theme=' + theme);
+        return path + '?' + kept.join('&') + url.hash;
+    }
+
+    function carryOn(anchor, theme) {
+        var current = anchor.getAttribute('href');
+        var next;
+        try {
+            next = themedHref(current, theme, window.location.href);
+        } catch (error) {
+            next = null;
+        }
+        if (next !== null) { anchor.setAttribute('href', next); }
+    }
+
+    var carrying = false;
+
+    // Puts ?theme=<theme> on every link to one of the app's pages, now and when a link is used
+    // (Splunk redraws its app bar, and the page draws links of its own later). The listeners
+    // are in the capture phase because the app bar's own handlers may stop the click, and they
+    // never cancel anything. mouseover, focusin and mousedown come before a middle click, a
+    // context-menu "open in a new tab" and a keyboard Enter.
+    function carryTheme(theme) {
+        if (theme !== 'light' && theme !== 'dark') { return; }
+        var links = document.querySelectorAll('a[href]');
+        var i;
+        for (i = 0; i < links.length; i += 1) { carryOn(links[i], theme); }
+        if (carrying) { return; }
+        carrying = true;
+        var onUse = function (event) {
+            var node = event.target;
+            var anchor = node && node.closest ? node.closest('a[href]') : null;
+            if (anchor) { carryOn(anchor, theme); }
+        };
+        ['mouseover', 'focusin', 'mousedown', 'click'].forEach(function (type) {
+            document.addEventListener(type, onUse, true);
+        });
     }
 
     function applyTheme($root) {
@@ -156,6 +244,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null, $root)) {
                 return;  // reloading in the right theme; no data is loaded yet
             }
+            carryTheme(entry && entry.content ? entry.content.theme : null);
             load();
         }).fail(function () {
             load();
@@ -1569,6 +1658,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         splunkIsDark: splunkIsDark,
         urlParam: urlParam,
         matchSplunkTheme: matchSplunkTheme,
+        DEFAULT_VIEW: DEFAULT_VIEW,
+        themedHref: themedHref,
+        carryTheme: carryTheme,
         applyTheme: applyTheme,
         newMap: newMap,
         key: key,

@@ -347,6 +347,22 @@ def test_app_filter_narrows_the_boxes(open_view):
     assert 'No apps match the filter "no_such_app_anywhere"' in page.locator(ROOT).inner_text()
 
 
+def test_the_pointer_row_shows_in_the_light_theme(open_view, macro, shot):
+    """Item 258: in the light theme an object row under the pointer is painted #e9edf1, as on Role and
+    User management, not the near-white #f7f9fa that hardly differs from the page (contrast 1.06)."""
+    name = macro()
+    page = _open(open_view)
+    page.evaluate("root => root.classList.remove('ea-dark')", page.locator(ROOT).element_handle())
+    row = _object(page, "search", name)
+    expect(row).to_have_count(1)
+    page.mouse.move(0, 0)
+    resting = row.evaluate("el => getComputedStyle(el).backgroundColor")
+    row.hover()
+    hovered = row.evaluate("el => getComputedStyle(el).backgroundColor")
+    assert hovered == "rgb(233, 237, 241)" and hovered != resting
+    shot(page, "app_management-row-hover-light")
+
+
 PAUSE_MS = 250   # the page waits this long after the last keystroke before it filters
 
 
@@ -999,7 +1015,7 @@ def test_every_hidden_app_is_reached_by_holding_over_the_more_strip(open_view, m
     _open_hidden_area(page)
     down, up = page.locator(STRIP % "down"), page.locator(STRIP % "up")
     down.wait_for(state="visible")
-    assert up.is_visible() is False
+    expect(up).to_be_hidden()
     assert "more apps" in down.inner_text()
     box = down.bounding_box()
     x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
@@ -1018,8 +1034,9 @@ def test_every_hidden_app_is_reached_by_holding_over_the_more_strip(open_view, m
         page.mouse.move(x, y)
         page.wait_for_timeout(100)
     assert last_shown(), "the last hidden app was not reached by holding over the strip"
-    assert down.is_visible() is False
-    assert up.is_visible() is True
+    # Retrying: the strips are redrawn on the scroll timer's next tick, which can follow the last app showing.
+    expect(down).to_be_hidden()
+    expect(up).to_be_visible()
     _hover_hidden_app(page, "zz_hidden_app_299")
     page.mouse.up()
     assert 'Staged a move of 1 object to "ZZ hidden app 299" (zz_hidden_app_299)' in \
@@ -1038,8 +1055,8 @@ def test_opening_one_hidden_list_closes_the_other(open_view, macro, page):
     _open_hidden_area(page, BUILTIN_AREA)
     assert "ea-hidden-open" in page.locator(BUILTIN_AREA).get_attribute("class")
     assert "ea-hidden-open" not in page.locator(HIDDEN_AREA).get_attribute("class")
-    assert page.locator(BUILTIN_AREA + " .ea-hidden-list").is_visible()
-    assert page.locator(HIDDEN_AREA + " .ea-hidden-list").is_visible() is False
+    expect(page.locator(BUILTIN_AREA + " .ea-hidden-list")).to_be_visible()
+    expect(page.locator(HIDDEN_AREA + " .ea-hidden-list")).to_be_hidden()
     page.mouse.up()
 
 

@@ -20,7 +20,7 @@
     --ea-muted: #55606e;
     --ea-bg: #ffffff;
     --ea-head: #f2f4f5;
-    --ea-hover: #f7f9fa;
+    --ea-hover: #e9edf1;
     --ea-border: #c3cbd4;
     --ea-grid: #e1e6eb;
     --ea-badge-bg: #dfe4ea;
@@ -269,7 +269,7 @@
  * only the header and the shaded or amber cells, which have their own hover shades so
  * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
  * The name is also underlined: the header colour and the hover colour differ by a contrast of
- * about 1.04, and forced-colours mode drops backgrounds altogether.
+ * about 1.07 in the light theme, and forced-colours mode drops backgrounds altogether.
  */
 
 #easyadmin-indexes .ea-table col.ea-col-hover {
