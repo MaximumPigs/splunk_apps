@@ -11,6 +11,7 @@ found by its name cell with ``:text-is()``, never by a substring of the row.
 """
 
 import csv
+import json
 import re
 import urllib.parse
 
@@ -115,6 +116,41 @@ def test_internal_indexes_are_hidden_until_the_box_is_unticked(index_page):
     page.locator(ROOT + " .ea-hide-internal").uncheck()
     assert _name_cell(page, "_internal").count() == 1
     assert page.locator(ROOT + " .ea-hidden-note").inner_text() == ""
+
+
+def test_read_only_indexes_are_hidden_until_the_box_is_unticked(page, web, shot):
+    """Item 279. The model is stubbed (render-only, nothing is saved): the test index is reported as
+    one the account may not write, which is what the page tags read-only."""
+    reason = "Your account may not write this index."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["indexes"]:
+            if row["name"] == INDEX:
+                row.update({"editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/indexes?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    box = page.locator(ROOT + " label.ea-check:has(input.ea-hide-read-only)")
+    assert box.inner_text().strip() == "Hide read-only indexes"
+    assert page.locator(ROOT + " input.ea-hide-read-only").is_checked() is False
+    assert _name_cell(page, INDEX).count() == 1
+    page.locator(ROOT + " input.ea-hide-read-only").check()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal,readonly"]')
+    assert _name_cell(page, INDEX).count() == 0
+    note = page.locator(ROOT + " .ea-hidden-note").inner_text()
+    assert 'read-only index is hidden. Untick "Hide read-only indexes" to show it.' in note \
+        or 'read-only indexes are hidden. Untick "Hide read-only indexes" to show them.' in note
+    shot(page, "index_management-hide-read-only")
+    page.locator(ROOT + " input.ea-hide-read-only").uncheck()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal"]')
+    assert _name_cell(page, INDEX).count() == 1
+    assert "read-only" not in page.locator(ROOT + " .ea-hidden-note").inner_text()
 
 
 def test_the_filter_narrows_the_rows_and_a_quoted_name_is_exact(index_page):
@@ -255,4 +291,6 @@ def test_a_user_without_indexes_edit_sees_the_page_read_only(sandbox, web, shot,
     info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
     assert "You can see indexes but not change them: your roles do not have the indexes_edit capability." in info
     assert page.locator(ROOT + " .ea-save").count() == 0
+    # Every row is read-only without indexes_edit, so the box would only empty the page.
+    assert page.locator(ROOT + " .ea-hide-read-only").count() == 0
     assert _input(page, "maxHotBuckets").is_disabled()

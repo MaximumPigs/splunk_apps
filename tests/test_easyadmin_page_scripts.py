@@ -5218,3 +5218,248 @@ def test_the_page_moving_focus_into_a_collapsed_section_opens_it(node, tmp_path)
     assert section_states(page) == ["true", "false", "true"]
     assert "hidden" not in page["probes"][SECTION_BODIES][2]["attrs"]
     assert page["active"]["attrs"]["data-fid"] == "setting-edit:search"
+
+
+# ------------------------------- Hide read-only users and indexes (item 279)
+
+RO_BOX = ".ea-hide-read-only"
+RO_PROBES = LOGIN_PROBES + [RO_BOX, ".ea-export", ".ea-view-options .ea-check", ".ea-message"]
+RO_HIDE_ON = [{"check": RO_BOX}]
+RO_UNTICK = 'Untick "Hide read-only users" to see them.'
+
+
+def ro_model(read_only=("dave",), capabilities=("edit_user",), only_read_only=False):
+    """The sign-in model with the named users SAML (read-only); dave is the one by default."""
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["type"] = "SAML" if (only_read_only or entry["name"] in read_only) else "Splunk"
+    return users_core.build_model(entries, [{"name": n, "content": {}} for n in ("user", "power", "admin")],
+                                  ["search"], {"username": "admin", "capabilities": list(capabilities),
+                                               "roles": ["admin"]}, now=LOGIN_NOW)
+
+
+def ro_page(node, tmp_path, steps=(), tab="roles", model=None, **extra):
+    steps = ([{"click": ".ea-tab", "nth": 1}] if tab != "roles" else []) + list(steps)
+    page = run_page(node, tmp_path, "user_management", model=model or ro_model(), steps=steps,
+                    probe=RO_PROBES, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def ro_stamp(page):
+    return page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"]
+
+
+def test_the_roles_tab_hides_read_only_users_when_the_box_is_ticked(node, tmp_path):
+    page = ro_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide rows with no ticks", "Hide columns with no ticks", "Hide read-only users"]
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol", "dave"]
+    assert ro_stamp(page) == ""
+    page = ro_page(node, tmp_path, RO_HIDE_ON)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+    assert ro_stamp(page) == "readonly"
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": RO_BOX}])
+    assert "dave" in names(page, USER_NAMES) and names(page, HIDDEN_NOTE) in ([], [""])
+
+
+def test_one_setting_serves_both_tabs(node, tmp_path):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"click": ".ea-tab", "nth": 1}], tab="roles")
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert ro_stamp(page) == "readonly"
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+    # The box is drawn ticked on the tab it was ticked on (the probe cannot read a property, so
+    # the grid's own stamp and the hidden user say it).
+    assert "dave" not in names(page, USER_NAMES) and len(page["probes"][RO_BOX]) == 1
+    page = ro_page(node, tmp_path, RO_HIDE_ON, tab="settings")
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert ro_stamp(page) == "readonly"
+
+
+def test_read_only_users_are_hidden_in_the_note_after_the_other_hidden_counts(node, tmp_path):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"check": ".ea-hide-empty-rows"}])
+    assert ro_stamp(page) == "rows,readonly"
+    assert names(page, HIDDEN_NOTE)[0].endswith("1 read-only user(s)."), names(page, HIDDEN_NOTE)
+
+
+def test_without_edit_rights_there_is_no_read_only_box_and_the_note_row_stays_empty(node, tmp_path):
+    model = ro_model(capabilities=())
+    for tab in ("roles", "settings"):
+        page = ro_page(node, tmp_path, tab=tab, model=model)
+        assert page["probes"][RO_BOX] == []
+    row = page["probes"][".ea-view-options"][0]
+    assert "ea-note-only" in row["attrs"]["class"] and "ea-note-empty" in row["attrs"]["class"], row
+
+
+def test_when_every_user_is_read_only_the_empty_state_names_the_box(node, tmp_path):
+    model = ro_model(only_read_only=True)
+    page = ro_page(node, tmp_path, RO_HIDE_ON, model=model)
+    assert names(page, ".ea-empty") == ["Every user is read-only. " + RO_UNTICK]
+    assert page["probes"][".ea-export"][0]["disabled"]
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"fill": ".ea-filter", "value": "a"}], model=model)
+    assert names(page, ".ea-empty") == ["Every user that matches is read-only. " + RO_UNTICK]
+
+
+def ro_no_ticks_model():
+    """dave is read-only; nobody holds a role directly, so the no-ticks boxes can empty the grid."""
+    model = ro_model()
+    for entry in model["users"]:
+        entry["roles"] = []
+        entry["inherited"] = {}
+    return model
+
+
+@pytest.mark.parametrize("boxes, plain, with_read_only", [
+    ([".ea-hide-empty-rows"],
+     'No user shown has a tick. Untick "Hide rows with no ticks" to see them.',
+     'No user shown has a tick. Untick "Hide rows with no ticks" or "Hide read-only users" to see them.'),
+    ([".ea-hide-empty-columns"],
+     'No role column shown has a tick. Untick "Hide columns with no ticks" to see them.',
+     'No role column shown has a tick. Untick "Hide columns with no ticks" or "Hide read-only users" '
+     'to see them.'),
+    ([".ea-hide-empty-rows", ".ea-hide-empty-columns"],
+     'No role column shown has a tick. Untick "Hide columns with no ticks" or "Hide rows with no ticks" '
+     'to see them.',
+     'No role column shown has a tick. Untick "Hide columns with no ticks", "Hide rows with no ticks" '
+     'or "Hide read-only users" to see them.'),
+])
+def test_the_empty_states_for_no_ticks_name_the_read_only_box_only_when_it_hid_someone(
+        node, tmp_path, boxes, plain, with_read_only):
+    ticks = [{"check": box} for box in boxes]
+    page = ro_page(node, tmp_path, ticks, model=ro_no_ticks_model())
+    # Without the read-only box the wording is today's, byte for byte.
+    assert names(page, ".ea-empty") == [plain]
+    page = ro_page(node, tmp_path, ticks + RO_HIDE_ON, model=ro_no_ticks_model())
+    assert names(page, ".ea-empty") == [with_read_only]
+
+
+@pytest.mark.parametrize("tab", ["roles", "settings"])
+def test_the_export_follows_the_read_only_box_and_says_so(node, tmp_path, tab):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"click": "button.ea-export"}], tab=tab)
+    rows = csv_rows(page["downloads"][0])
+    assert sorted(row[0] for row in rows[1:]) == ["alice", "bob", "carol"]
+    assert "1 read-only user(s) were left out." in page["root_text"]
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    page = ro_page(node, tmp_path, [{"click": "button.ea-export"}], tab=tab)
+    assert "read-only user(s) were left out" not in page["root_text"]
+    assert names(page, ".ea-export") == ["Export CSV"]
+
+
+def test_a_read_only_user_with_an_unsaved_change_stays_on_show(node, tmp_path):
+    # carol is saved as a native user, staged, and Splunk then reports her as SAML.
+    email = 'input.ea-setting-input[data-user="carol"][data-field="email"]'
+    steps = [{"click": ".ea-tab", "nth": 1}, {"fill": email, "value": "c@example.com", "change": True},
+             {"click": ".ea-reload"}] + RO_HIDE_ON
+    page = run_page(node, tmp_path, "user_management", model=ro_model(read_only=()), steps=steps,
+                    later_models=[ro_model(read_only=("carol", "dave"))], probe=RO_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+
+
+def test_a_read_only_user_with_a_refused_value_stays_on_show(node, tmp_path):
+    # A value too long to stage is held back with its message; it is still unsaved work, so the
+    # box must not take it out of view (as Index management keeps an index with a refused value).
+    email = 'input.ea-setting-input[data-user="carol"][data-field="email"]'
+    steps = [{"click": ".ea-tab", "nth": 1}, {"fill": email, "value": "x" * 5000, "change": True},
+             {"click": ".ea-reload"}] + RO_HIDE_ON
+    page = run_page(node, tmp_path, "user_management", model=ro_model(read_only=()), steps=steps,
+                    later_models=[ro_model(read_only=("carol", "dave"))], probe=RO_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+
+
+class ReadOnlyIndexes(IndexesGateway):
+    """web is one the caller may not write (acl.can_write false), _internal is internal and read-only too."""
+
+    def __init__(self, internal_writable=True):
+        self.internal_writable = internal_writable
+
+    def list_indexes(self):
+        rows = super().list_indexes()
+        rows[0]["acl"]["can_write"] = False
+        rows[1]["acl"]["can_write"] = self.internal_writable
+        return rows
+
+
+RO_INDEX_PROBES = [".ea-view-options .ea-check", ".ea-hide-read-only", ".ea-hide-internal", ".ea-table-wrap", ".ea-hidden-note", ".ea-empty",
+                   ".ea-export", ".ea-view-options", ".ea-index-name", ".ea-message"]
+
+
+def ro_indexes_model(**kw):
+    return _ok(indexes_core.handle_request("GET", None, ReadOnlyIndexes(**kw)))
+
+
+def ro_indexes_page(node, tmp_path, steps=(), model=None, **extra):
+    return indexes_page(node, tmp_path, list(steps), model=model or ro_indexes_model(),
+                        probe=RO_INDEX_PROBES, **extra)
+
+
+def test_the_index_premise_web_is_read_only_through_the_acl(node, tmp_path):
+    model = ro_indexes_model()
+    assert {row["name"]: row["editable"] for row in model["indexes"]} == {"web": False, "_internal": True}
+
+
+def test_the_index_page_hides_read_only_indexes_when_the_box_is_ticked(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide read-only indexes"]
+    assert "web" in page["root_text"]
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}])
+    assert "web" not in page["root_text"].replace("Hide read-only indexes", "") and "_internal" in page["root_text"]
+    assert names(page, ".ea-hidden-note") == [
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"] == "readonly"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+
+
+def test_both_index_boxes_each_get_their_own_sentence(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON)
+    assert names(page, ".ea-hidden-note") == [
+        '1 internal index is hidden. Untick "Hide internal indexes" to show it. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"] == "internal,readonly"
+    assert names(page, ".ea-empty")[0] == ('No indexes match these filters. Untick "Hide internal indexes" or '
+                                           '"Hide read-only indexes" to see the ones they hide.')
+
+
+def test_an_index_that_is_internal_and_read_only_is_counted_once_under_internal(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON, model=ro_indexes_model(internal_writable=False))
+    assert names(page, ".ea-hidden-note") == [
+        '1 internal index is hidden. Untick "Hide internal indexes" to show it. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}],
+                           model=ro_indexes_model(internal_writable=False))
+    assert names(page, ".ea-hidden-note") == [
+        '2 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.']
+
+
+def test_only_read_only_hiding_names_that_box_in_the_empty_state_and_the_export(node, tmp_path):
+    model = ro_indexes_model()
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"},
+                                                          {"fill": ".ea-filter", "value": '"web"'}], model=model)
+    assert names(page, ".ea-empty") == [
+        'No indexes match these filters. Untick "Hide read-only indexes" to see the read-only ones.']
+    assert page["probes"][".ea-export"][0]["disabled"]
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"},
+                                                          {"click": ".ea-export"}], model=model)
+    assert "1 read-only index(es) were left out." in page["root_text"]
+    assert [row[0] for row in csv_rows(page["downloads"][0])[1:]] == ["_internal"]
+
+
+def test_without_indexes_edit_there_is_no_read_only_box(node, tmp_path):
+    model = ro_indexes_model()
+    model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
+    page = ro_indexes_page(node, tmp_path, [], model=model)
+    assert page["probes"][".ea-hide-read-only"] == []
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes"]
+
+
+def test_a_read_only_index_with_an_unsaved_change_stays_on_show(node, tmp_path):
+    # web is editable when the page loads and read-only once Reload shows it again.
+    editable = indexes_model()
+    page = ro_indexes_page(node, tmp_path, [type_value(WEB_HOT, "5"), {"click": ".ea-reload"}] + RO_HIDE_ON,
+                           model=editable, later_models=[ro_indexes_model()])
+    assert "web" in page["root_text"].replace("Hide read-only indexes", "")
+    assert "read-only index" not in " ".join(names(page, ".ea-hidden-note"))

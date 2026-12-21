@@ -105,6 +105,13 @@ name = "help-open"
 click = ['#easyadmin-users .ea-legend summary']
 ready = "#easyadmin-users details.ea-help[open]"
 
+# Hide read-only users ticked (item 279): the box and its note in both themes. The sandbox may
+# list no read-only user; the box is drawn and ticked either way.
+[[views.user_management.states]]
+name = "hide-read-only"
+click = ['#easyadmin-users input.ea-hide-read-only']
+ready = '#easyadmin-users .ea-table-wrap[data-hide*="readonly"]'
+
 [views.app_management]
 # The app boxes exist only once the app model has loaded and rendered.
 ready = "#easyadmin-apps .ea-grid"
@@ -205,6 +212,12 @@ settle_ms = 1500
 name = "help-open"
 click = ['#easyadmin-indexes .ea-legend summary']
 ready = "#easyadmin-indexes details.ea-help[open]"
+
+# Hide read-only indexes ticked (item 279): the box in both themes.
+[[views.index_management.states]]
+name = "hide-read-only"
+click = ['#easyadmin-indexes input.ea-hide-read-only']
+ready = '#easyadmin-indexes .ea-table-wrap[data-hide*="readonly"]'
 
 # New index... opened: the inline form (item 200). Nothing is typed or staged.
 [[views.index_management.states]]

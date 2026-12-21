@@ -658,12 +658,14 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   first, in column order, that the user held when the page loaded (`<user>
   keeps <role>: a user must keep at least one role.`). A tick box is staged
   like any other change until you save.
-  Two boxes above the grid, both unticked at first and not remembered between
+  Three boxes above the grid, all unticked at first and not remembered between
   visits, narrow it: **Hide rows with no ticks** hides users who hold none of
   the roles listed, **Hide columns with no ticks** hides roles that none of the
-  users shown holds (for example after filtering to one user). A user or role
-  with an unsaved change stays on show, and a line beside the boxes says how
-  many were hidden. The boxes are not drawn on the Settings tab.
+  users shown holds (for example after filtering to one user), and **Hide
+  read-only users** hides the users tagged read-only (see "Users that sign in
+  elsewhere"). A user or role with an unsaved change stays on show, and a line
+  beside the boxes says how many were hidden. Only **Hide read-only users** is
+  drawn on the Settings tab.
   **Filter roles** (next to **Filter users**, on this tab only) shows only the
   role columns whose name contains the text, ignoring case, as on Role
   management; the users listed do not change. Put a name in double quotes
@@ -744,6 +746,18 @@ SAML), which must be changed there. The `type` values Splunk reports for such
 users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as
 read-only rather than recognising them by name.
+
+**Hide read-only users** sits with the other boxes above the grid, on both tabs, and is drawn only
+when your account holds `edit_user` (without it every user is read-only, so the box would only
+empty the page; the notice at the top already says so). It is unticked at first and not remembered
+between visits, and it is one setting for the two tabs: tick it on Roles and it is ticked on
+Settings. It hides the users tagged read-only, except a user with an unsaved change (this can
+only happen after **Reload** shows a user as read-only that you had already edited). A line beside the
+boxes counts them (`Hidden: 2 read-only user(s).`, after the counts of the other boxes). When it
+leaves nobody to show, the grid says `Every user is read-only. Untick "Hide read-only users" to see
+them.` (`Every user that matches is read-only.` while a filter is on). The CSV export follows
+the box: the button reads **Export filtered CSV** and the page adds `2 read-only user(s) were
+left out.`
 
 The badges (these two, and "you" on your own account) sit on a line under the
 user's name, so a long name does not push them out of the column.
@@ -835,7 +849,8 @@ the server, and read-only users can use it too.
   in were exported.` and how many users with no reported sign-in were left out. On the Roles tab it also
   follows **Filter roles** (only the role columns matching it are exported, and
   the page says so), **Hide rows with no ticks** and **Hide columns with no ticks**, and
-  the page says how many users or role columns they left out. It is disabled
+  the page says how many users or role columns they left out. **Hide read-only users**
+  is followed on both tabs, with `2 read-only user(s) were left out.` It is disabled
   when no user is shown.
 - Values with commas or quotes are quoted as CSV requires, and a cell that a
   spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) is
@@ -983,7 +998,14 @@ here once it is created, because deleting an index destroys its data.
 quotes to show only that one), after a short pause in typing. **Hide internal indexes** is ticked
 when the page opens, and hides indexes whose name starts with an underscore or that Splunk marks as
 internal; it is not remembered between visits, and an index with an unsaved change stays on show. A line under
-it says how many are hidden. **Export CSV** (**Export filtered CSV** while a filter or the box hides
+it says how many are hidden. **Hide read-only indexes**, beside it, is unticked when the page opens, is
+not remembered between visits, and hides the indexes tagged **read-only** (Splunk does not let your
+account change them), except one with an unsaved change. It is drawn only when your account holds
+`indexes_edit`: without it every index is read-only and the box would only empty the page. Each box
+has its own sentence in the line under the box (`1 internal index is hidden. Untick "Hide internal
+indexes" to show it. 2 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.`);
+an index that is both internal and read-only is counted once, under **Hide internal indexes**, so the
+counts add up to the rows hidden. **Export CSV** (**Export filtered CSV** while a filter or a box hides
 rows) saves the saved values of the rows shown, one column for every column above, as
 `easyadmin-indexes-<date>.csv`. Times in the file are UTC.
 

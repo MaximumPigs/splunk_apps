@@ -77,6 +77,7 @@ require([
         filterDraft: '',       // what the Filter indexes field holds
         helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         hideInternal: true,    // Hide internal indexes (not remembered between visits)
+        hideReadOnly: false,   // Hide read-only indexes (not remembered between visits)
         pending: newMap(),     // index+field -> {value, previous}
         invalid: newMap(),     // index+field -> the text typed, held back for being refused
         newIndexes: newMap(),  // name -> {name, datatype, app, cloneOf, values, seq, error, row}: staged by New index or Clone
@@ -226,8 +227,19 @@ require([
     // The saved rows on show: a staged change is never hidden by the box (only by the filter text).
     function shownSaved() {
         return $.grep(matching(), function (row) {
-            return !(state.hideInternal && row.internal) || hasStaged(row.name);
+            return !(internalHidden(row) || readOnlyHidden(row)) || hasStaged(row.name);
         });
+    }
+
+    // What each hide box would hide, before the staged-change exception. Hide read-only indexes
+    // exists only with edit rights (without them every row is read-only and the notice says so),
+    // so it hides nothing then.
+    function internalHidden(row) {
+        return !!(state.hideInternal && row.internal);
+    }
+
+    function readOnlyHidden(row) {
+        return !!(state.data.can_edit && state.hideReadOnly && !row.editable);
     }
 
     // Staged new indexes, oldest first.
@@ -246,19 +258,45 @@ require([
         return $.map(fresh, function (item) { return item.row; }).concat(shownSaved());
     }
 
+    // Rows the internal box hides. A row both internal and read-only is counted here only, so the
+    // two counts add up to the rows not drawn.
     function hiddenInternal() {
-        return matching().length - shownSaved().length;
+        return $.grep(matching(), function (row) {
+            return internalHidden(row) && !hasStaged(row.name);
+        }).length;
+    }
+
+    function hiddenReadOnly() {
+        return $.grep(matching(), function (row) {
+            return readOnlyHidden(row) && !internalHidden(row) && !hasStaged(row.name);
+        }).length;
     }
 
     function hiddenNote() {
-        var count = hiddenInternal();
-        if (!count) { return ''; }
-        return count + ' internal ' + (count === 1 ? 'index is' : 'indexes are') +
-            ' hidden. Untick "Hide internal indexes" to show ' + (count === 1 ? 'it.' : 'them.');
+        var internal = hiddenInternal();
+        var readOnly = hiddenReadOnly();
+        var sentences = [];
+        if (internal) {
+            sentences.push(internal + ' internal ' + (internal === 1 ? 'index is' : 'indexes are') +
+                ' hidden. Untick "Hide internal indexes" to show ' + (internal === 1 ? 'it.' : 'them.'));
+        }
+        if (readOnly) {
+            sentences.push(readOnly + ' read-only ' + (readOnly === 1 ? 'index is' : 'indexes are') +
+                ' hidden. Untick "Hide read-only indexes" to show ' + (readOnly === 1 ? 'it.' : 'them.'));
+        }
+        return sentences.join(' ');
     }
 
     function isFiltered() {
-        return !!state.filter || hiddenInternal() > 0;
+        return !!state.filter || hiddenInternal() > 0 || hiddenReadOnly() > 0;
+    }
+
+    // The ticked hide boxes that are in force, for data-hide.
+    function hideStamp() {
+        var on = [];
+        if (state.hideInternal) { on.push('internal'); }
+        if (state.data.can_edit && state.hideReadOnly) { on.push('readonly'); }
+        return on.join(',');
     }
 
     function pendingCount() {
@@ -701,15 +739,26 @@ require([
 
     function renderViewOptions() {
         var $row = el('div', 'ea-view-options');
-        var $input = el('input', 'ea-hide-internal').attr('type', 'checkbox')
-            .prop('checked', state.hideInternal).on('change', function () {
-                state.hideInternal = this.checked;
-                renderBody();
-            });
-        $row.append(el('label', 'ea-check').attr('title',
-            'Hides indexes whose name starts with an underscore or that Splunk marks as internal. ' +
-            'An index with an unsaved change stays.')
-            .append($input).append(el('span', null, 'Hide internal indexes')));
+        var options = [
+            { cls: 'ea-hide-internal', prop: 'hideInternal', label: 'Hide internal indexes',
+                title: 'Hides indexes whose name starts with an underscore or that Splunk marks as ' +
+                    'internal. An index with an unsaved change stays.' }
+        ];
+        // Without edit rights every row is read-only: the box would only empty the page.
+        if (state.data.can_edit) {
+            options.push({ cls: 'ea-hide-read-only', prop: 'hideReadOnly', label: 'Hide read-only indexes',
+                title: 'Hides indexes tagged read-only: Splunk does not let your account change them. ' +
+                    'An index with an unsaved change stays.' });
+        }
+        $.each(options, function (i, option) {
+            var $input = el('input', option.cls).attr('type', 'checkbox')
+                .prop('checked', state[option.prop]).on('change', function () {
+                    state[option.prop] = this.checked;
+                    renderBody();
+                });
+            $row.append(el('label', 'ea-check').attr('title', option.title)
+                .append($input).append(el('span', null, option.label)));
+        });
         $row.append(el('span', 'ea-hidden-note'));
         return $row;
     }
@@ -922,6 +971,14 @@ require([
         if (state.filter && !kept) {
             return 'No indexes match these filters. Clear "' + state.filter + '" in Filter indexes to see them.';
         }
+        if (hiddenReadOnly()) {
+            if (hiddenInternal()) {
+                return 'No indexes match these filters. Untick "Hide internal indexes" or ' +
+                    '"Hide read-only indexes" to see the ones they hide.';
+            }
+            return 'No indexes match these filters. Untick "Hide read-only indexes" to see the ' +
+                'read-only ones.';
+        }
         return 'No indexes match these filters. Untick "Hide internal indexes" to see the ' +
             'internal ones.';
     }
@@ -930,7 +987,7 @@ require([
     // can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr({ 'data-filter': state.filter, 'data-hide': state.hideInternal ? 'internal' : '' });
+        $wrap.attr({ 'data-filter': state.filter, 'data-hide': hideStamp() });
         var note = hiddenNote();
         $root.find('.ea-hidden-note').text(note);
         if (!state.data.indexes.length && !size(state.newIndexes)) {
@@ -1004,6 +1061,9 @@ require([
         }
         if (hiddenInternal()) {
             lines.push(hiddenInternal() + ' internal index(es) were left out.');
+        }
+        if (hiddenReadOnly()) {
+            lines.push(hiddenReadOnly() + ' read-only index(es) were left out.');
         }
         var left = 0;
         var shown = newMap();
@@ -1290,7 +1350,8 @@ require([
         'archive. 0 for a home or cold size limit means no limit. A change is saved in the app that ' +
         'defines the index. Filter indexes shows only the indexes whose name contains the text (put a ' +
         'name in double quotes to show only that index); an index with an unsaved change stays when ' +
-        'Hide internal indexes is ticked. Size, events and times are read-only and come from Splunk. ' +
+        'Hide internal indexes is ticked. Hide read-only indexes hides the indexes tagged read-only (Splunk ' +
+        'does not let your account change them); an index with an unsaved change stays. Size, events and times are read-only and come from Splunk. ' +
         'New index... and Clone... stage a new index: its name is checked as you type, you choose its type ' +
         'and app, and it is created when you save. Its paths are Splunk\'s defaults for the new name, and ' +
         'a setting left empty uses Splunk\'s default. A staged index is outlined and badged "new"; its \u00d7 ' +

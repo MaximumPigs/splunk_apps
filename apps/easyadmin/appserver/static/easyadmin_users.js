@@ -97,6 +97,7 @@ require([
         roleFilterDraft: '',   // what the Filter roles field holds
         hideEmptyRows: false,     // Hide rows with no ticks (not remembered between visits)
         hideEmptyColumns: false,  // Hide columns with no ticks
+        hideReadOnly: false,      // Hide read-only users (both tabs; not remembered between visits)
         grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
         rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
         settingPending: newMap(), // user+field -> {value, previous}
@@ -723,7 +724,7 @@ require([
         $actions.append(el('button', 'btn ea-export', 'Export CSV')
             .attr({ type: 'button', title: 'Saved values of the users and roles shown, as a CSV file' })
             .on('click', exportCsv));
-        $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
+        $actions.append(el('button', 'btn ea-reload', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
             load();
         }));
@@ -810,10 +811,47 @@ require([
         return textMatches(user) && (!inactive.on || userInactive(user, inactive.days));
     }
 
-    function visibleUsers() {
+    // The users the text and the inactivity filter leave on show, before the read-only box.
+    function namedUsers() {
         var inactive = inactiveFilter();
         if (!state.filter && !inactive.on) { return state.data.users; }
         return $.grep(state.data.users, function (user) { return userShown(user, inactive); });
+    }
+
+    // The users that have unsaved work of any kind (a role tick, a setting, an action, or a value
+    // held back for being too long), by name. One pass over the maps, so a large site is not
+    // scanned once per user.
+    function stagedUsers() {
+        var staged = newMap();
+        var maps = [state.rolePending, state.settingPending, state.actionPending, state.settingRefused];
+        $.each(maps, function (i, map) {
+            var name;
+            for (name in map) { staged[name.split(SEP)[0]] = true; }
+        });
+        return staged;
+    }
+
+    // Hide read-only users: only with edit rights (without them every row is read-only and the
+    // notice above says so), and never a user with an unsaved change, like the other hide boxes.
+    function readOnlyHidesAny() {
+        return !!(state.data.can_edit && state.hideReadOnly);
+    }
+
+    function withoutReadOnly(users) {
+        if (!readOnlyHidesAny()) { return users; }
+        var staged = stagedUsers();
+        return $.grep(users, function (user) { return user.editable || staged[user.name]; });
+    }
+
+    function visibleUsers() {
+        return withoutReadOnly(namedUsers());
+    }
+
+    // How many of the users the filters leave are left out by the read-only box. A user the
+    // inactivity filter already left out (sign-in not reported) is counted there, not here.
+    function hiddenReadOnly() {
+        if (!readOnlyHidesAny()) { return 0; }
+        return namedUsers().length - visibleUsers().length;
     }
 
     // Users the inactivity filter leaves out only because Splunk does not say when they signed in.
@@ -1019,11 +1057,12 @@ require([
         return (state.grid && state.grid.outside[userName]) || 0;
     }
 
-    // grid is null on the Settings tab, which has only the not-reported part.
-    function hiddenNote(grid, unreported) {
+    // grid is null on the Settings tab, which has only the read-only and not-reported parts.
+    function hiddenNote(grid, unreported, readOnly) {
         var parts = [];
         if (grid && grid.hidden.rows) { parts.push(grid.hidden.rows + ' user(s) with no ticks'); }
         if (grid && grid.hidden.columns) { parts.push(grid.hidden.columns + ' role column(s) with no ticks'); }
+        if (readOnly) { parts.push(readOnly + ' read-only user(s)'); }
         if (unreported) { parts.push(unreported + ' user(s) whose last sign-in Splunk does not report'); }
         return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
     }
@@ -1032,19 +1071,27 @@ require([
         var on = [];
         if (state.hideEmptyRows) { on.push('rows'); }
         if (state.hideEmptyColumns) { on.push('columns'); }
+        if (readOnlyHidesAny()) { on.push('readonly'); }
         return on.join(',');
     }
 
     function renderViewOptions() {
-        // On the Settings tab the row holds only the note, and renderBody hides it while that is empty.
+        // Without a box (the Settings tab of an account that cannot edit) the row holds only the
+        // note, and renderBody hides it while that is empty.
         var onRoles = state.tabId === 'roles';
-        var $row = el('div', 'ea-view-options' + (onRoles ? '' : ' ea-note-only'));
         var options = !onRoles ? [] : [
             { cls: 'ea-hide-empty-rows', prop: 'hideEmptyRows', label: 'Hide rows with no ticks',
                 title: 'Hides users with no tick in the roles shown. A user with an unsaved change stays.' },
             { cls: 'ea-hide-empty-columns', prop: 'hideEmptyColumns', label: 'Hide columns with no ticks',
                 title: 'Hides roles that none of the users shown holds. A role with an unsaved change stays.' }
         ];
+        // Without edit rights every row is read-only: the box would only empty the page.
+        if (state.data.can_edit) {
+            options.push({ cls: 'ea-hide-read-only', prop: 'hideReadOnly', label: 'Hide read-only users',
+                title: 'Hides users tagged read-only (they sign in through LDAP, SAML or the like and are ' +
+                    'managed there). A user with an unsaved change stays.' });
+        }
+        var $row = el('div', 'ea-view-options' + (options.length ? '' : ' ea-note-only'));
         $.each(options, function (i, option) {
             var $input = el('input', option.cls).attr('type', 'checkbox')
                 .prop('checked', state[option.prop]).on('change', function () {
@@ -1304,6 +1351,19 @@ require([
             ' without signing in.';
     }
 
+    // The empty state when the read-only box leaves nobody of the users the filters match.
+    function allReadOnlyText(inactive) {
+        return (state.filter || inactive.on ? 'Every user that matches is read-only.' : 'Every user is read-only.') +
+            ' Untick "Hide read-only users" to see them.';
+    }
+
+    // '"A"', '"A" or "B"', '"A", "B" or "C"'
+    function quotedOr(labels) {
+        var quoted = $.map(labels, function (label) { return '"' + label + '"'; });
+        if (quoted.length < 2) { return quoted.join(''); }
+        return quoted.slice(0, -1).join(', ') + ' or ' + quoted[quoted.length - 1];
+    }
+
     // Redraws the grid only. Stamps the filter it was drawn with so a test
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
@@ -1313,7 +1373,8 @@ require([
             'data-inactive': inactive.on ? String(inactive.days) : '' });
         state.grid = null;
         var unreported = unreportedLeftOut(inactive);
-        var note = hiddenNote(null, unreported);
+        var readOnly = hiddenReadOnly();
+        var note = hiddenNote(null, unreported, readOnly);
         $root.find('.ea-hidden-note').text(note);
         $root.find('.ea-note-only').toggleClass('ea-note-empty', !note);
         if (!state.data.users.length) {
@@ -1323,7 +1384,8 @@ require([
         }
         var users = visibleUsers();
         if (!users.length) {
-            $wrap.append(el('p', 'ea-empty', noUsersText(inactive)));
+            $wrap.append(el('p', 'ea-empty', readOnly ? allReadOnlyText(inactive) : noUsersText(inactive)));
+            $wrap.attr('data-hide', hideStamp());
             updateExportButton();
             return;
         }
@@ -1331,24 +1393,27 @@ require([
             var grid = shownGrid(users);
             state.grid = grid;
             $wrap.attr('data-hide', hideStamp());
-            $root.find('.ea-hidden-note').text(hiddenNote(grid, unreported));
+            $root.find('.ea-hidden-note').text(hiddenNote(grid, unreported, readOnly));
             if (!grid.namedRoles && state.roleFilter) {
                 $wrap.append(el('p', 'ea-empty', exactRoleFilter() !== null ?
                     'No role is called "' + state.roleFilter.slice(1, -1) + '".' :
                     'No roles match "' + state.roleFilter + '".'));
             } else if (!grid.roles.length) {
                 // No role column left means no user has a tick either: name both boxes.
+                var columnBoxes = ['Hide columns with no ticks'];
+                if (state.hideEmptyRows) { columnBoxes.push('Hide rows with no ticks'); }
+                if (readOnly) { columnBoxes.push('Hide read-only users'); }
                 $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
-                    (state.hideEmptyRows ? '"Hide columns with no ticks" or "Hide rows with no ticks"'
-                        : '"Hide columns with no ticks"') + ' to see them.'));
+                    quotedOr(columnBoxes) + ' to see them.'));
             } else if (!grid.users.length) {
-                $wrap.append(el('p', 'ea-empty',
-                    'No user shown has a tick. Untick "Hide rows with no ticks" to see them.'));
+                $wrap.append(el('p', 'ea-empty', 'No user shown has a tick. Untick ' +
+                    quotedOr(readOnly ? ['Hide rows with no ticks', 'Hide read-only users']
+                        : ['Hide rows with no ticks']) + ' to see them.'));
             } else {
                 renderRoles($wrap, grid.users, grid.roles);
             }
         } else {
-            $wrap.attr('data-hide', '');
+            $wrap.attr('data-hide', hideStamp());
             renderSettings($wrap, users);
         }
         // After the grid: the export follows the grid just drawn.
@@ -1379,6 +1444,7 @@ require([
     function isFiltered() {
         if (state.filter || inactiveFilter().on) { return true; }
         if (state.tabId === 'roles' && state.roleFilter) { return true; }
+        if (hiddenReadOnly()) { return true; }
         var hidden = state.tabId === 'roles' ? drawnGrid().hidden : null;
         return !!(hidden && (hidden.rows || hidden.columns));
     }
@@ -1500,6 +1566,9 @@ require([
         }
         if (grid && grid.hidden.columns) {
             lines.push(grid.hidden.columns + ' role column(s) with no ticks were left out.');
+        }
+        if (hiddenReadOnly()) {
+            lines.push(hiddenReadOnly() + ' read-only user(s) were left out.');
         }
         var left = leftOutCount(users, grid ? grid.roles : null);
         if (left) {
@@ -1874,7 +1943,8 @@ require([
                 'double quotes to show only that role); an unsaved ' +
                 'change on a role it hides is kept and still counted in Save. ' +
                 'The boxes above the grid hide users or roles with no ticks; a user or role with ' +
-                'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
+                'an unsaved change stays. Hide read-only users hides the users tagged read-only, on both tabs; ' +
+                'a user with an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
                 'Space ticks, and Tab moves on past the grid. ' +
                 'Not signed in for N days shows only users who have gone that long without signing in, ' +
@@ -1883,6 +1953,8 @@ require([
         }
         return ACCESS_HINT + ' Not signed in for N days shows only users who have gone that long without ' +
             'signing in, users who never have included; leave it blank to show everyone. ' +
+            'Hide read-only users hides the users tagged read-only, on both tabs; ' +
+            'a user with an unsaved change stays. ' +
             'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
