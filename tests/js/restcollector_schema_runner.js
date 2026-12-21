@@ -4,7 +4,8 @@
  * never packaged.
  *
  * Usage: node restcollector_schema_runner.js <schema.json> <cases.json> <form.js> <out.json>
- *   cases: [{name, text, values}] -> out: [{problem}], and shown for {values} cases.
+ *   cases: [{name, text, values}] -> out: [{problem}], and shown for {values} cases; also {read: text, options},
+ *   {doc: true, name, values} and {bytes: text} for the JSON view.
  */
 'use strict';
 
@@ -32,6 +33,11 @@ var context = vm.createContext({
 vm.runInContext(source, context);
 
 var out = cases.map(function (c) {
+    // The JSON view's pure functions: {read: text, options} -> {name, values, problems}; {doc: true, name,
+    // values} -> {doc}; {bytes: text} -> {bytes}.
+    if (c.read !== undefined) { return exported.readDocument(schema, c.read, c.options || {}); }
+    if (c.doc) { return { doc: exported.toDocument(schema, c.name, c.values) }; }
+    if (c.bytes !== undefined) { return { bytes: exported.utf8Bytes(c.bytes) }; }
     if (c.shown) { return { shown: exported.shownNames(schema, c.values) }; }
     return { problem: exported.checkValue(schema, c.name, c.text, c.values || {}) };
 });

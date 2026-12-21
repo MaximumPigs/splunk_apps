@@ -153,6 +153,20 @@ def parse_state(raw):
     return StateSettings(enabled, tuple(updates), rules)
 
 
+def state_keys(raw):
+    """``(tracking, keys, problem)`` for a collector's state settings (a dict of text).
+
+    ``keys`` is the sorted list of keys its update expression keeps; ``problem`` is the
+    text of the setting error when the settings are not valid (then tracking is False
+    and there are no keys). The text names the setting and never a value.
+    """
+    try:
+        parsed = parse_state(raw if isinstance(raw, dict) else {})
+    except core.SettingError as error:
+        return False, [], str(error)
+    return parsed.enabled, sorted(key for key, _ in parsed.updates) if parsed.enabled else [], None
+
+
 # ------------------------------------------------------------------- values
 
 def _encodable(text):
@@ -459,7 +473,7 @@ def _printable(text):
     return "".join(c if 32 <= ord(c) < 127 else "?" for c in text)[:100]
 
 
-def _get(query, gateway):
+def _get(query, gateway, runs, now):
     collector = _check_collector(query.get("collector"))
     try:
         skip = int(query.get("skip") or 0)
@@ -468,24 +482,101 @@ def _get(query, gateway):
     if skip < 0 or skip > 10 ** 9:
         raise RequestError(400, "skip must be a whole number, 0 or more.")
     found = [d for d in gateway.query(collector, skip, PAGE_SIZE + 1) if d.get("collector") == collector]
-    return 200, {"collector": collector, "records": [_record_view(d) for d in found[:PAGE_SIZE]],
-                 "more": len(found) > PAGE_SIZE}
+    answer = {"collector": collector, "records": [_record_view(d) for d in found[:PAGE_SIZE]],
+              "more": len(found) > PAGE_SIZE}
+    # What the page needs to draw the panel; every refusal is decided again by set and delete.
+    info = gateway.collector(collector)
+    if info is None:
+        answer.update({"exists": False, "can_edit": False, "tracking": False, "discover": False,
+                       "keys": [], "running": False, "problem": None})
+        return 200, answer
+    tracking, keys, problem = state_keys(info.get("settings"))
+    answer.update({
+        "exists": True, "can_edit": info.get("can_write") is True, "tracking": tracking,
+        "discover": bool(info.get("discover")), "keys": keys, "problem": problem,
+        "running": _running(runs, collector, info, now)})
+    return 200, answer
 
 
-def _set(data, gateway, now, audit):
+def _running(runs, collector, info, now):
+    """True while a run of this collector is going. A disabled collector is never running:
+    a marker left by a process that was stopped must not hold its state."""
+    if runs is None or info.get("disabled"):
+        return False
+    return bool(runs.running(collector, now))
+
+
+READ_ONLY = ("You can see this saved state but not change it: changing it needs write access to "
+             "the collector's input, which your roles do not have.")
+
+
+def _running_text(collector):
+    return ("\"%s\" is running now, so its saved state was not changed. Try again when the run has "
+            "ended (Refresh shows when), or disable the collector first." % _printable(collector))
+
+
+def _whole(value):
+    """A stored ``updated`` as a whole number; None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return int(value) if math.isfinite(value) else None
+    except (OverflowError, ValueError):
+        return None
+
+
+def _check_updated(value):
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                              or not 0 <= value <= 10 ** 12):
+        raise RequestError(400, "updated must be the number a GET answered, or null.")
+    return value
+
+
+def _check_shape(collector, info, state):
+    """Refuse a save the collector's own settings would not use: tracking off, settings
+    that do not parse, or a key its update expression does not keep."""
+    name = _printable(collector)
+    tracking, keys, problem = state_keys(info.get("settings"))
+    if problem:
+        raise RequestError(400, "The state settings of \"%s\" need attention: %s. Fix them in "
+                                "Edit, then try again." % (name, problem))
+    if not tracking:
+        raise RequestError(400, "Saved state is off for \"%s\" (state_tracking), so a run would "
+                                "not use it. Turn on state tracking in Edit to keep state." % name)
+    for key in sorted(state):
+        if key not in keys:
+            raise RequestError(
+                400, "%s is not a key this collector keeps (state_update_expression keeps: %s). "
+                     "Remove it, or add it to state_update_expression in Edit."
+                     % (key, ", ".join(keys)))
+
+
+def _set(data, gateway, now, audit, runs):
     collector = _check_collector(data.get("collector"))
     state = validate_state(data.get("state"))
+    given = _check_updated(data.get("updated")) if "updated" in data else None
+    info = gateway.collector(collector)
+    if info is None:
+        raise RequestError(404, "There is no collector named \"%s\"." % _printable(collector))
+    if info.get("can_write") is not True:
+        raise RequestError(403, READ_ONLY)
     if data.get("key") is None:
-        info = gateway.collector(collector)
-        if info is None:
-            raise RequestError(404, "There is no collector named \"%s\"." % _printable(collector))
         if info.get("discover"):
             raise RequestError(400, "\"%s\" uses discover_type, so its state is kept per discovered "
                                     "item; choose one of its items." % _printable(collector))
         key, item = record_key(stanza_of(collector)), ""
+        current = gateway.find(key)
     else:
         key = _check_key(data.get("key"))
-        item = _owned(gateway, key, collector).get("item") or ""
+        current = _owned(gateway, key, collector)
+        item = current.get("item") or ""
+    _check_shape(collector, info, state)
+    if _running(runs, collector, info, now):
+        raise RequestError(409, _running_text(collector))
+    if "updated" in data and given != _whole(current.get("updated") if current else None):
+        raise RequestError(409, "The saved state of \"%s\" changed after you opened it (a run or "
+                                "someone else wrote it); nothing was saved. Refresh to see the "
+                                "current values, then make your change again." % _printable(collector))
     document = {"_key": key, "collector": collector, "item": item, "state": encode_state(state),
                 "updated": int(now)}
     gateway.save(document)
@@ -493,8 +584,16 @@ def _set(data, gateway, now, audit):
     return 200, {"record": _record_view(document)}
 
 
-def _delete(data, gateway, audit):
+def _delete(data, gateway, audit, runs, now):
     collector = _check_collector(data.get("collector"))
+    # A collector that no longer exists is not refused: its leftover state is cleared here, and
+    # the collection's own permissions decide who may.
+    info = gateway.collector(collector)
+    if info is not None:
+        if info.get("can_write") is not True:
+            raise RequestError(403, READ_ONLY)
+        if _running(runs, collector, info, now):
+            raise RequestError(409, _running_text(collector))
     if data.get("key") is None:
         deleted = 0
         # Every page, so a collector with more than a page of items is cleared.
@@ -547,10 +646,11 @@ def _privileged(gateway):
     return holds_state_access(context) if isinstance(context, dict) else None
 
 
-def handle_request(method, query, body, gateway, user="unknown", now=0, log=None):
+def handle_request(method, query, body, gateway, user="unknown", now=0, log=None, runs=None):
     """``(status, payload)`` for one request, never raising for a request the
     caller got wrong. ``gateway`` is the KV store (find, query, save, delete,
-    collector, caller); ``log(text)`` receives the audit line, never a value.
+    collector, caller); ``log(text)`` receives the audit line, never a value;
+    ``runs.running(collector, now)`` says whether a run is going (None: never).
 
     splunkd does not answer a role the collection's ACL leaves out with 403: the
     collection is hidden from it, so a read fails and a record looks missing.
@@ -562,18 +662,21 @@ def handle_request(method, query, body, gateway, user="unknown", now=0, log=None
             log("state endpoint: %s %s" % (_printable(str(user)), text))
     try:
         if method == "GET":
-            return _get(query_dict(query) if not isinstance(query, dict) else query, gateway)
+            return _get(query_dict(query) if not isinstance(query, dict) else query, gateway,
+                        runs, now)
         if method == "POST":
             data = parse_request(body)
             action = data.get("action")
             if action == "set":
-                return _set(data, gateway, now, audit)
+                return _set(data, gateway, now, audit, runs)
             if action == "delete":
-                return _delete(data, gateway, audit)
+                return _delete(data, gateway, audit, runs, now)
             raise RequestError(400, "action must be set or delete.")
         return 405, error_payload("Use GET to read a collector's saved state and POST to change it.")
     except RequestError as error:
-        if error.status == 404 and _privileged(gateway) is False:
+        # A caller who may not read state at all is told so, not that they could read but not
+        # change it (READ_ONLY is for those who hold admin_all_objects but not this input's write).
+        if (error.status == 404 or error.message == READ_ONLY) and _privileged(gateway) is False:
             audit("was refused: nothing was found and the caller holds neither admin nor sc_admin")
             return 403, error_payload(FORBIDDEN)
         return error.status, error_payload(error.message)

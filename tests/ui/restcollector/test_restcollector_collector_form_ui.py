@@ -10,6 +10,9 @@ Every collector the form makes is tracked before the save is clicked (``splktest
 failure part-way still removes it.
 """
 
+import os
+import time
+
 import pytest
 from playwright.sync_api import expect
 
@@ -22,7 +25,7 @@ ROOT = "#restcollector-inputs"
 READY = "%s table, %s .rc-empty" % (ROOT, ROOT)
 URL = "https://splktest.invalid/v1/items"
 READ_ONLY = ("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with "
-             "the admin_all_objects capability, can add, change or delete collectors.")
+             "the admin_all_objects capability, can add, change or delete collectors. Saved state is shown only to those roles, as it can hold an API cursor or token.")
 
 
 def _row(page, stanza):
@@ -44,7 +47,8 @@ def test_the_form_opens_from_add_with_every_section_and_serves_its_schema(open_v
     page.locator(ROOT + " .rc-add").click()
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
     expect(page.locator(ROOT + " legend")).to_have_text(
-        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced"])
+        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced",
+         "Test run"])
     expect(page.locator(ROOT + " .rc-list")).to_be_hidden()
     expect(_field(page, "collect_url")).to_be_visible()
     # Only the settings of the chosen types: no offset or verb on a fresh form.
@@ -132,6 +136,24 @@ def test_a_template_the_server_refuses_lands_beside_the_url_and_keeps_what_was_t
     assert inputs(name) is None
 
 
+def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_field(open_view, shot):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    advanced = page.locator(ROOT + ' fieldset[data-section="advanced"]')
+    field = advanced.locator('[data-field="safe_headers"]')
+    expect(field.locator("label")).to_contain_text("Headers a test shows")
+    expect(field.locator(".rc-setting-name")).to_have_text("safe_headers")
+    expect(field.locator(".rc-help")).to_contain_text("every other value is hidden")
+    _field(page, "safe_headers").fill("X Trace")
+    expect(page.locator("#rc-f-safe_headers-error")).to_have_text(
+        "safe_headers: must be header names separated by commas, for example X-Request-Id, Retry-After")
+    expect(_field(page, "safe_headers")).to_have_attribute("aria-invalid", "true")
+    _field(page, "safe_headers").scroll_into_view_if_needed()
+    shot(page, "collector-form-safe-headers")
+    _field(page, "safe_headers").fill("X-Request-Id, Retry-After")
+    expect(page.locator("#rc-f-safe_headers-error")).to_have_text("")
+
+
 def test_cancel_asks_only_when_something_was_typed(open_view):
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()
@@ -168,11 +190,14 @@ def test_the_form_can_be_completed_with_the_keyboard_alone(open_view, sandbox, i
     page.locator(ROOT + " .rc-add").focus()
     page.keyboard.press("Enter")
     expect(page.locator(ROOT + " .rc-form-title")).to_be_focused()
+    # The two views are one tab stop (the selected tab), then the form's first field.
+    page.keyboard.press("Tab")
+    expect(page.locator("#rc-view-form")).to_be_focused()
     page.keyboard.press("Tab")
     expect(_field(page, "name")).to_be_focused()
     page.keyboard.type(name)
     visited = []
-    for _ in range(80):
+    for _ in range(90):
         page.keyboard.press("Tab")
         visited.append(page.evaluate("document.activeElement && (document.activeElement.id || document.activeElement.getAttribute('data-fid') || '')"))
         if visited[-1] == "save":
@@ -212,3 +237,47 @@ def test_a_missing_schema_file_says_so_and_the_list_still_works(open_view, colle
     expect(page.locator(ROOT + " .rc-alert-text")).to_contain_text("settings file did not load")
     expect(page.locator(ROOT + " .rc-retry")).to_be_visible()
     expect(_row(page, made.stanza)).to_have_count(1)
+
+
+def test_the_first_collector_steps_of_the_readme_index_records(open_view, sandbox, target, shot):
+    """README "Your first collector", step by step with the labels the page shows: Add collector,
+    Name, Interval in seconds, URL, Records field blank, Index, Save, then the row and the events."""
+    base = os.environ.get("RESTCOLLECTOR_MOCK_URL", "").strip().rstrip("/")
+    if not base.startswith("https://"):
+        pytest.fail("RESTCOLLECTOR_MOCK_URL is not set (or not https://): this test follows the README's "
+                    "first collector against the mock API. This is a failure, not a skip.")
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
+    for label, field in (("Name", "name"), ("Interval in seconds", "interval"), ("URL", "collect_url"),
+                         ("Records field", "data_field"), ("Index", "index")):
+        expect(page.locator("%s label[for='rc-f-%s']" % (ROOT, field))).to_contain_text(label)
+    _field(page, "name").fill(name)
+    _field(page, "interval").fill("3600")
+    _field(page, "collect_url").fill("%s/records?total=3&wrap=none" % base)
+    _field(page, "index").fill(target.test_index)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created "%s".' % name)
+    expect(_row(page, name)).to_have_count(1)
+    shot(page, "first-collector-saved")
+    spl = 'search index=%s source="restcollector://%s" | stats count' % (target.test_index, name)
+    deadline = time.time() + 240
+    count = "0"
+    while time.time() < deadline:
+        rows = sandbox.client.oneshot(spl, earliest="-1h", latest="+1d")
+        count = rows[0]["count"] if rows else "0"
+        if count == "3":
+            break
+        time.sleep(5)
+    assert count == "3", "the first collector of the README indexed %s events, not 3" % count
+    # The last-run record is written after the events, so look again for a little while.
+    deadline = time.time() + 60
+    while True:
+        page.reload()
+        page.wait_for_selector(READY)
+        result = _row(page, name).locator(".rc-result").inner_text()
+        if result == "3 records" or time.time() > deadline:
+            break
+        time.sleep(3)
+    assert result == "3 records"

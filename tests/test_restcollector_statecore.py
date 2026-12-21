@@ -214,13 +214,26 @@ def test_a_record_round_trips_and_garbage_reads_as_empty():
 
 # ---------------------------------------------------------------- endpoint
 
+# The keys the older tests set; the key-shape rule has its own tests below.
+OLD_TEST_KEYS = ",".join("%s=path.%s" % (k, k) for k in
+                         ("newest", "old", "a", "x", "tok", "cursor", "k"))
+
+
+def collector_info(discover=False, can_write=True, disabled=False, tracking="true",
+                   update=OLD_TEST_KEYS, merge=""):
+    """What ``Store.collector`` answers for one collector."""
+    return {"discover": discover, "can_write": can_write, "disabled": disabled,
+            "settings": {"state_tracking": tracking, "state_update_expression": update,
+                         "state_merge_expression": merge}}
+
+
 class Gateway:
     """An in-memory KV store with the gateway interface."""
 
     def __init__(self, collectors=None):
         self.documents = {}
-        self.collectors = collectors if collectors is not None else {"orders": {"discover": False},
-                                                                     "multi": {"discover": True}}
+        self.collectors = collectors if collectors is not None else {
+            "orders": collector_info(), "multi": collector_info(discover=True)}
         self.error = None
         self.calls = []
         # The signed-in caller, as authentication/current-context describes them.
@@ -279,8 +292,8 @@ def message(payload):
 
 def test_get_lists_a_collectors_records_and_an_empty_one_is_not_an_error():
     gateway = Gateway()
-    assert call(gateway, "GET", [["collector", "orders"]]) == (
-        200, {"collector": "orders", "records": [], "more": False})
+    status, payload = call(gateway, "GET", [["collector", "orders"]])
+    assert (status, payload["records"], payload["more"]) == (200, [], False)
     key = put(gateway, "orders", "", {"a": 1})
     put(gateway, "other", "", {"b": 2})
     status, payload = call(gateway, "GET", [["collector", "orders"]])
@@ -553,3 +566,215 @@ def test_a_collector_name_with_a_lone_surrogate_is_a_400_before_the_store_is_cal
     status, payload = sc.handle_request(method, query, body, gateway)
     assert status == 400 and "collector must be" in message(payload)
     assert gateway.calls == []
+
+
+# ------------------------------------------- view, change and delete (#223)
+
+class Runs:
+    """A stand-in for ``RunMarkers``: the collectors that are running now."""
+
+    def __init__(self, *names):
+        self.names = set(names)
+        self.asked = []
+
+    def running(self, collector, now):
+        self.asked.append((collector, now))
+        return collector in self.names
+
+
+def post(gateway, body, **kwargs):
+    return call(gateway, "POST", body=body, **kwargs)
+
+
+def get(gateway, name="orders", **kwargs):
+    return call(gateway, "GET", [["collector", name]], **kwargs)[1]
+
+
+def test_get_says_what_a_page_needs_to_draw_the_panel():
+    gateway = Gateway({"orders": collector_info(update="newest=data.n"),
+                       "multi": collector_info(discover=True, update="cursor=c,newest=n"),
+                       "off": collector_info(tracking="false", update=""),
+                       "bad": collector_info(update="oops"),
+                       "ro": collector_info(can_write=False),
+                       "stopped": collector_info(disabled=True)})
+    runs = Runs("orders", "stopped")
+    base = {"exists": True, "can_edit": True, "tracking": True, "discover": False,
+            "keys": ["newest"], "running": False, "problem": None}
+    expected = {
+        "orders": dict(base, running=True),
+        "multi": dict(base, discover=True, keys=["cursor", "newest"]),
+        "off": dict(base, tracking=False, keys=[]),
+        "ro": dict(base, can_edit=False, keys=["a", "cursor", "k", "newest", "old", "tok", "x"]),
+        "stopped": dict(base, keys=["a", "cursor", "k", "newest", "old", "tok", "x"]),
+        "gone": {"exists": False, "can_edit": False, "tracking": False, "discover": False,
+                 "keys": [], "running": False, "problem": None},
+    }
+    for name, fields in expected.items():
+        answer = get(gateway, name, runs=runs)
+        assert {key: answer[key] for key in fields} == fields, name
+    bad = get(gateway, "bad", runs=runs)
+    assert bad["tracking"] is False and bad["keys"] == []
+    assert bad["problem"].startswith("state_update_expression: entry 1 must be key=path")
+
+
+def test_get_without_run_markers_never_says_running():
+    assert get(Gateway())["running"] is False
+
+
+def test_set_by_a_caller_without_write_access_to_the_input_is_403_and_changes_nothing():
+    gateway = Gateway({"orders": collector_info(can_write=False)})
+    key = put(gateway, "orders", "", {"a": 1})
+    status, payload = post(gateway, {"action": "set", "collector": "orders", "state": {"a": 2}})
+    assert (status, message(payload)) == (403, sc.READ_ONLY)
+    status, payload = post(gateway, {"action": "delete", "collector": "orders"})
+    assert (status, message(payload)) == (403, sc.READ_ONLY)
+    status, payload = post(gateway, {"action": "delete", "collector": "orders", "key": key})
+    assert status == 403 and "write access to the collector's input" in message(payload)
+    assert json.loads(gateway.documents[key]["state"]) == {"a": 1}
+    assert "save" not in gateway.calls and "delete" not in gateway.calls
+
+
+def test_a_caller_who_may_not_read_state_at_all_is_not_told_they_could_see_it():
+    """READ_ONLY says 'you can see this'; for a caller holding neither admin nor sc_admin it would be false."""
+    gateway = Gateway({"orders": collector_info(can_write=False)})
+    key = put(gateway, "orders", "", {"a": 1})
+    gateway.context = {"roles": ["user"], "capabilities": []}
+    for body in ({"action": "set", "collector": "orders", "state": {"a": 2}},
+                 {"action": "delete", "collector": "orders"},
+                 {"action": "delete", "collector": "orders", "key": key}):
+        status, payload = post(gateway, body)
+        assert (status, message(payload)) == (403, sc.FORBIDDEN), body
+    assert json.loads(gateway.documents[key]["state"]) == {"a": 1}
+
+
+def test_set_with_a_key_the_collector_does_not_keep_is_400_naming_the_key_and_the_kept_ones():
+    gateway = Gateway({"orders": collector_info(update="newest=n,cursor=c")})
+    status, payload = post(gateway, {"action": "set", "collector": "orders",
+                                     "state": {"newest": 1, "bogus": 2}})
+    assert status == 400
+    assert message(payload) == ("bogus is not a key this collector keeps (state_update_expression "
+                                "keeps: cursor, newest). Remove it, or add it to "
+                                "state_update_expression in Edit.")
+    assert not gateway.documents
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {"newest": 1}})[0] == 200
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {}})[0] == 200
+
+
+def test_set_for_a_key_of_a_discovered_item_is_held_to_the_same_shape():
+    gateway = Gateway({"multi": collector_info(discover=True, update="cursor=c")})
+    key = put(gateway, "multi", '"a"', {"cursor": 1})
+    status, payload = post(gateway, {"action": "set", "collector": "multi", "key": key,
+                                     "state": {"nope": 1}})
+    assert status == 400 and "nope is not a key this collector keeps" in message(payload)
+    assert post(gateway, {"action": "set", "collector": "multi", "key": key,
+                          "state": {"cursor": 2}})[0] == 200
+
+
+def test_a_key_left_from_an_older_expression_must_be_removed_before_saving():
+    gateway = Gateway({"orders": collector_info(update="newest=n")})
+    put(gateway, "orders", "", {"newest": 1, "old": 2})
+    status, payload = post(gateway, {"action": "set", "collector": "orders",
+                                     "state": {"newest": 5, "old": 2}})
+    assert status == 400 and message(payload).startswith("old is not a key this collector keeps")
+
+
+def test_set_is_refused_when_tracking_is_off_but_delete_still_clears_leftovers():
+    gateway = Gateway({"orders": collector_info(tracking="false", update="")})
+    key = put(gateway, "orders", "", {"a": 1})
+    status, payload = post(gateway, {"action": "set", "collector": "orders", "state": {}})
+    assert status == 400
+    assert message(payload) == ('Saved state is off for "orders" (state_tracking), so a run would '
+                                "not use it. Turn on state tracking in Edit to keep state.")
+    assert post(gateway, {"action": "delete", "collector": "orders"}) == (200, {"deleted": 1})
+    assert key not in gateway.documents
+
+
+def test_set_is_refused_when_the_collectors_own_state_settings_are_invalid():
+    gateway = Gateway({"orders": collector_info(update="newest=n=m")})
+    status, payload = post(gateway, {"action": "set", "collector": "orders", "state": {}})
+    assert status == 400
+    assert message(payload) == ('The state settings of "orders" need attention: '
+                                "state_update_expression: newest: the path must not contain =. "
+                                "Fix them in Edit, then try again.")
+
+
+def test_set_and_delete_are_409_while_a_run_is_going_and_change_nothing():
+    gateway = Gateway()
+    key = put(gateway, "orders", "", {"a": 1})
+    runs = Runs("orders")
+    for body in ({"action": "set", "collector": "orders", "state": {"a": 2}},
+                 {"action": "delete", "collector": "orders"},
+                 {"action": "delete", "collector": "orders", "key": key}):
+        status, payload = post(gateway, body, runs=runs)
+        assert status == 409
+        assert message(payload) == ('"orders" is running now, so its saved state was not changed. '
+                                    "Try again when the run has ended (Refresh shows when), or "
+                                    "disable the collector first.")
+    assert json.loads(gateway.documents[key]["state"]) == {"a": 1}
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {"a": 2}},
+                runs=Runs("other"))[0] == 200
+
+
+def test_a_disabled_collector_is_never_running_whatever_its_marker_says():
+    gateway = Gateway({"orders": collector_info(disabled=True)})
+    runs = Runs("orders")
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {"a": 1}}, runs=runs)[0] == 200
+    assert post(gateway, {"action": "delete", "collector": "orders"}, runs=runs) == (200, {"deleted": 1})
+
+
+def test_delete_of_a_collector_that_no_longer_exists_clears_its_leftovers_even_during_a_marker():
+    gateway = Gateway({})
+    put(gateway, "gone", "", {"a": 1})
+    assert post(gateway, {"action": "delete", "collector": "gone"}, runs=Runs("gone")) == (
+        200, {"deleted": 1})
+
+
+def test_set_with_a_stale_updated_is_409_and_with_the_current_one_is_saved():
+    gateway = Gateway()
+    put(gateway, "orders", "", {"a": 1})  # updated is 10
+    stale = {"action": "set", "collector": "orders", "state": {"a": 2}, "updated": 9}
+    status, payload = post(gateway, stale)
+    assert status == 409
+    assert message(payload) == ('The saved state of "orders" changed after you opened it (a run or '
+                                "someone else wrote it); nothing was saved. Refresh to see the "
+                                "current values, then make your change again.")
+    assert post(gateway, dict(stale, updated=10))[0] == 200
+    # The record is now 99. A page that opened with no record says null, and a record exists now.
+    assert post(gateway, dict(stale, updated=None))[0] == 409
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {"a": 3}})[0] == 200
+
+
+def test_updated_null_is_accepted_when_there_is_no_record_and_a_float_store_value_compares_whole():
+    gateway = Gateway()
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {}, "updated": None})[0] == 200
+    document = next(iter(gateway.documents.values()))
+    document["updated"] = 10.0
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {}, "updated": 10})[0] == 200
+    next(iter(gateway.documents.values()))["updated"] = "garbage"
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {}, "updated": 10})[0] == 409
+    assert post(gateway, {"action": "set", "collector": "orders", "state": {}, "updated": None})[0] == 200
+
+
+@pytest.mark.parametrize("updated", [True, False, "10", -1, 10 ** 12 + 1, 1.5, [1], {"a": 1}, 10 ** 400])
+def test_updated_that_is_not_a_whole_number_a_get_could_answer_is_400(updated):
+    gateway = Gateway()
+    status, payload = post(gateway, {"action": "set", "collector": "orders", "state": {"a": 1},
+                                     "updated": updated})
+    assert status == 400 and message(payload) == "updated must be the number a GET answered, or null."
+    assert not gateway.documents
+
+
+def test_set_with_a_stored_update_of_the_wrong_shape_does_not_crash():
+    gateway = Gateway()
+    key = put(gateway, "orders", "", {"a": 1})
+    for stored in (float("inf"), float("nan"), 10 ** 400, None, [1], True):
+        gateway.documents[key]["updated"] = stored
+        status, _ = post(gateway, {"action": "set", "collector": "orders", "state": {}, "updated": 5})
+        assert status == 409
+
+
+def test_a_collector_info_of_the_wrong_shape_is_a_403_or_400_never_a_crash():
+    gateway = Gateway({"orders": {"discover": False}})
+    status, _ = post(gateway, {"action": "set", "collector": "orders", "state": {}})
+    assert status == 403
+    assert get(gateway)["can_edit"] is False and get(gateway)["tracking"] is False

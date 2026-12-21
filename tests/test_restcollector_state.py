@@ -164,12 +164,12 @@ def test_query_filters_by_collector_with_a_json_query_and_pages():
 def test_the_collector_is_looked_up_by_its_full_name_in_every_app():
     body = json.dumps({"entry": [{"content": {"discover_type": "item_list"}}]}).encode()
     transport = Transport(body=body)
-    assert store(transport).collector("a b/c") == {"discover": True}
+    assert store(transport).collector("a b/c")["discover"] is True
     url = transport.requests[0][0]
     assert url.startswith("https://127.0.0.1:8089/servicesNS/-/-/data/inputs/restcollector/a%20b%2Fc?")
     plain = json.dumps({"entry": [{"content": {"discover_type": "none"}}]}).encode()
-    assert store(Transport(body=plain)).collector("a") == {"discover": False}
-    assert store(Transport(body=b'{"entry": [{"content": {}}]}')).collector("a") == {"discover": False}
+    assert store(Transport(body=plain)).collector("a")["discover"] is False
+    assert store(Transport(body=b'{"entry": [{"content": {}}]}')).collector("a")["discover"] is False
     assert store(Transport(404)).collector("a") is None
     assert store(Transport(body=b'{"entry": []}')).collector("a") is None
 
@@ -197,3 +197,100 @@ def test_only_an_https_management_url_is_used(uri):
         state.make_store(uri, "key", Transport())
     with pytest.raises(sc.StateStoreError):
         state.make_store("https://127.0.0.1:8089", "", Transport())
+
+
+# ------------------------------------------------ what the endpoint reads of an input (#223)
+
+def entry(content=None, acl=None, **extra):
+    document = dict({"content": content if content is not None else {}}, **extra)
+    if acl is not None:
+        document["acl"] = acl
+    return json.dumps({"entry": [document]}).encode()
+
+
+@pytest.mark.parametrize("can_write,expected", [
+    (True, True), ("1", True), ("true", True), ("True", True), (False, False), ("0", False),
+    ("false", False), ("", False), (None, False), (1, False), ([True], False), ({"a": 1}, False)])
+def test_the_collector_says_whether_the_caller_may_write_its_input(can_write, expected):
+    found = store(Transport(body=entry({}, {"can_write": can_write}))).collector("a")
+    assert found["can_write"] is expected
+
+
+@pytest.mark.parametrize("acl", [None, [], "x", 5, {}])
+def test_a_missing_or_malformed_acl_is_read_only(acl):
+    body = json.dumps({"entry": [{"content": {}, "acl": acl}]}).encode()
+    assert store(Transport(body=body)).collector("a")["can_write"] is False
+
+
+def test_the_collector_carries_disabled_and_only_the_three_state_settings():
+    content = {"disabled": "1", "state_tracking": "true", "state_update_expression": "a=b",
+               "state_merge_expression": "a=greatest", "collect_url": "https://x/?key=SECRET",
+               "discover_type": "item_list"}
+    found = store(Transport(body=entry(content, {"can_write": True}))).collector("a")
+    assert found == {"discover": True, "can_write": True, "disabled": True,
+                     "settings": {"state_tracking": "true", "state_update_expression": "a=b",
+                                  "state_merge_expression": "a=greatest"}}
+    assert "SECRET" not in repr(found)
+    found = store(Transport(body=entry({"disabled": False, "state_update_expression": 5,
+                                        "discover_type": 7}))).collector("a")
+    assert found["disabled"] is False and found["discover"] is False
+    assert found["settings"] == {"state_tracking": "", "state_update_expression": "",
+                                 "state_merge_expression": ""}
+
+
+@pytest.mark.parametrize("body", [b'{"entry": ["x"]}', b'{"entry": [null]}', b'{"entry": [[]]}'])
+def test_an_entry_that_is_not_an_object_is_a_store_error_with_no_status(body):
+    with pytest.raises(sc.StateStoreError) as caught:
+        store(Transport(body=body)).collector("a")
+    assert caught.value.status == 0
+
+
+@pytest.mark.parametrize("body", [b"[]", b'"x"', b"null", b"5", b'{"entry": 5}', b'{"entry": {"a": 1}}'])
+def test_an_answer_of_the_wrong_shape_is_a_store_error_or_nothing_never_a_crash(body):
+    try:
+        found = store(Transport(body=body)).collector("a")
+    except sc.StateStoreError as error:
+        assert error.status == 0
+    else:
+        assert found is None
+
+
+# ---------------------------------------------------------------- run markers
+
+def test_a_run_marker_is_read_from_the_checkpoint_directory(tmp_path):
+    import restcollector_core as core
+    stanza = sc.stanza_of("my collector")
+    (tmp_path / core.running_name(stanza)).write_text(core.encode_running(1000, 1500, 4242))
+    markers = state.RunMarkers(str(tmp_path), alive=lambda pid: pid == 4242)
+    assert markers.running("my collector", 1100) is True
+    assert markers.running("other", 1100) is False          # another collector's name is another file
+    assert markers.running("my collector", 1500) is False   # the run's time limit has passed
+    assert state.RunMarkers(str(tmp_path), alive=lambda pid: False).running("my collector", 1100) is False
+
+
+def test_a_missing_directory_an_oversized_file_and_garbage_are_not_running(tmp_path):
+    import restcollector_core as core
+    name = core.running_name(sc.stanza_of("c"))
+    assert state.RunMarkers(str(tmp_path / "nope")).running("c", 1) is False
+    (tmp_path / name).write_text(core.encode_running(1000, 1500, 7) + " " * 300)
+    assert state.RunMarkers(str(tmp_path), alive=lambda pid: True).running("c", 1100) is False
+    (tmp_path / name).write_bytes(b"\xff\xfe not text")
+    assert state.RunMarkers(str(tmp_path), alive=lambda pid: True).running("c", 1100) is False
+    (tmp_path / name).unlink()
+    (tmp_path / name).mkdir()  # a directory where the file should be
+    assert state.RunMarkers(str(tmp_path), alive=lambda pid: True).running("c", 1100) is False
+
+
+def test_a_collector_name_never_becomes_a_path(tmp_path):
+    markers = state.RunMarkers(str(tmp_path), alive=lambda pid: True)
+    for name in ("../../etc/passwd", "a/b", "x\x00y", ".."):
+        assert markers.running(name, 1) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the process check is not used on Windows")
+def test_the_process_check_tells_a_live_pid_from_a_dead_one():
+    assert state.process_alive(os.getpid()) is True
+    child = __import__("subprocess").Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    assert state.process_alive(child.pid) is False
+    assert state.process_alive(2 ** 40) in (False, None)

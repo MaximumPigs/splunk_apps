@@ -33,6 +33,7 @@ Two rules run through the whole module:
 import hashlib
 import http.client
 import json
+import os
 import re
 import socket
 import ssl
@@ -461,6 +462,28 @@ def parse_pairs(raw_text, setting, roots=AVAILABLE_ROOTS, item_fields=False, rea
                          reasons=reasons)
         pairs.append((name, value))
     return pairs
+
+
+MAX_SAFE_HEADERS = 50
+
+
+def parse_safe_headers(raw):
+    """The header names (lower case) the collector's ``safe_headers`` setting adds to the ones a
+    test run shows: a comma-separated list of header names. Blank is none. Raises
+    ``SettingError``. A real run does not use it; it is checked so a bad list is refused when the
+    collector is saved."""
+    if raw is None or not str(raw).strip():
+        return frozenset()
+    if len(str(raw)) > schema.max_length("safe_headers"):
+        raise SettingError("safe_headers", "must be at most %d characters" % schema.max_length("safe_headers"))
+    names = [part.strip() for part in str(raw).split(",")]
+    if len(names) > MAX_SAFE_HEADERS:
+        raise SettingError("safe_headers", "must name at most %d headers" % MAX_SAFE_HEADERS)
+    for name in names:
+        if not name or not HEADER_NAME.match(name):
+            raise SettingError("safe_headers", "must be header names separated by commas, "
+                                                    "for example X-Request-Id, Retry-After")
+    return frozenset(name.lower() for name in names)
 
 
 def parse_data_field(raw, name):
@@ -993,6 +1016,59 @@ def decode_last_run(text):
                 "pages": _count_or_none(data.get("pages")), "message": message}
     except (ValueError, TypeError, RecursionError, OverflowError):
         return None
+
+
+# The marker a run leaves while it is going (only with saved state on), so the state endpoint can
+# refuse a change a run would overwrite when it ends. A file, because each run is its own process.
+RUNNING_SUFFIX = ".running.json"
+MAX_RUNNING_BYTES = 256
+RUNNING_SLACK_SECONDS = 60
+MAX_RUNNING_SPAN = 3600 + 120
+
+
+def running_name(stanza):
+    """The run marker's file name for a stanza: the checkpoint's hash, so no stanza
+    text becomes a path."""
+    return checkpoint_name(stanza)[:-len(".json")] + RUNNING_SUFFIX
+
+
+def encode_running(started, until, pid):
+    """The marker's text: three numbers and nothing a person typed."""
+    return json.dumps({"started": int(started), "until": int(until), "pid": int(pid)})
+
+
+def decode_running(text, now, alive=None):
+    """True when ``text`` is the marker of a run that is still going at ``now``.
+
+    Anything unreadable, out of range, expired or whose process is gone
+    (``alive(pid)`` is False) is "not running": a broken or stale marker must
+    never keep a collector's state locked for good. Never raises.
+    """
+    if not isinstance(text, str) or len(text) > MAX_RUNNING_BYTES:
+        return False
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            return False
+        started, until, pid = data.get("started"), data.get("until"), data.get("pid")
+        for number in (started, until, pid):
+            if isinstance(number, bool) or not isinstance(number, int):
+                return False
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or now != now:
+            return False
+        if not 0 < started < 10 ** 11 or not 0 < until < 10 ** 11 or pid < 1 or pid > 2 ** 31:
+            return False
+        if until - started > MAX_RUNNING_SPAN or not started - RUNNING_SLACK_SECONDS <= now < until:
+            return False
+        return alive(pid) is not False if alive is not None else True
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return False
+
+
+def modinput_directory():
+    """Where the input keeps its checkpoints, last-run records and run markers."""
+    return os.path.join(os.environ.get("SPLUNK_HOME", ""), "var", "lib", "splunk", "modinputs",
+                        "restcollector")
 
 
 def display_name(stanza):

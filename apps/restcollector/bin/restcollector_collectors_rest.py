@@ -46,6 +46,7 @@ from splunk.persistconn.application import PersistentServerConnectionApplication
 import restcollector_auth_core as auth_core  # noqa: E402
 import restcollector_collectors as collector_store  # noqa: E402
 import restcollector_collectorscore as collectorscore  # noqa: E402
+import restcollector_core as core  # noqa: E402
 import restcollector_statecore as statecore  # noqa: E402
 
 logger = logging.getLogger("restcollector.collectors_endpoint")
@@ -83,8 +84,7 @@ def management_uri(request):
 
 def status_directory():
     """Where the input keeps its checkpoints and last-run records."""
-    return os.path.join(os.environ.get("SPLUNK_HOME", ""), "var", "lib", "splunk", "modinputs",
-                        "restcollector")
+    return core.modinput_directory()
 
 
 class CollectorsHandler(PersistentServerConnectionApplication):

@@ -1375,6 +1375,17 @@
    "control_message": "must not contain control characters or a character that cannot be stored"
   },
   {
+   "name": "safe_headers",
+   "section": "advanced",
+   "label": "Headers a test shows",
+   "help": "Header names whose values a test run shows, separated by commas. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears. A real run does not use this.",
+   "kind": "text",
+   "max_length": 1024,
+   "pattern": "[!#$%&'+*.^_`|~0-9A-Za-z-]+( *, *[!#$%&'+*.^_`|~0-9A-Za-z-]+)*",
+   "rule": "must be header names separated by commas, for example X-Request-Id, Retry-After",
+   "length_message": "must be at most 1024 characters"
+  },
+  {
    "name": "request_timeout",
    "section": "advanced",
    "label": "Timeout in seconds",

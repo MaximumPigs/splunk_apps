@@ -45,7 +45,7 @@ LIGHT = "rgb(255, 255, 255)"
 DARK = "rgb(0, 0, 0)"
 
 READ_ONLY_INPUTS = ("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with the admin_all_objects capability, can add, change "
-                    "or delete collectors.")
+                    "or delete collectors. Saved state is shown only to those roles, as it can hold an API cursor or token.")
 
 
 # ---------------------------------------------------------------- finding Node
@@ -221,7 +221,7 @@ def test_every_view_with_a_script_is_in_the_page_table():
 @pytest.mark.parametrize("view", sorted(PAGES))
 def test_the_view_lists_the_common_script_first(view):
     scripts, root_id, _loading = read_view(view)
-    extra = ["restcollector_collector_form.js"] if view == "inputs" else []
+    extra = ["restcollector_test_panel.js", "restcollector_collector_form.js", "restcollector_state_panel.js"] if view == "inputs" else []
     assert [os.path.basename(s) for s in scripts] == ["restcollector_common.js"] + extra + ["restcollector_%s.js" % view]
     assert root_id == PAGES[view]
 

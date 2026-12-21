@@ -126,6 +126,16 @@ def write_last_run(path, finished, ok, records=None, pages=None, message=""):
     os.replace(temporary, path)
 
 
+def write_running(path, started, until):
+    """Leave the run marker beside the checkpoint, atomically. Raises OSError; the
+    caller never lets that change a run."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(core.encode_running(started, until, os.getpid()))
+    os.replace(temporary, path)
+
+
 def apply_log_level(read_level):
     """Set the input's log level from the saved setting. ``read_level()`` returns
     the setting's text. A setting that cannot be read, or holds a value that is
@@ -185,6 +195,8 @@ class _Progress(object):
         self.page = 0
         self.paginating = False
         self.stage = "run"
+        # The label of the discovered item being collected, or None (a test run shows it).
+        self.item = None
 
 
 class _Fatal(Exception):
@@ -197,11 +209,29 @@ class _Fatal(Exception):
         self.cause = cause
 
 
+class Limits(object):
+    """The caps of a test run (restcollector_testrun): at most ``max_pages`` pages of one
+    discover or collect task. ``notes`` collects what a cap cut short, for the person reading the
+    test. A real run has no limits (``_Run.limits`` is None) and is unchanged."""
+
+    def __init__(self, max_pages):
+        self.max_pages = max_pages
+        self.notes = []
+
+    def reached(self, pages):
+        return pages >= self.max_pages
+
+    def stopped(self, setting, pages, item=None):
+        where = "" if item is None else " for %s" % item
+        self.notes.append("Stopped after %d page%s of %s%s: the run would ask for page %d."
+                          % (pages, "" if pages == 1 else "s", setting, where, pages + 1))
+
+
 class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
     def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried,
-                 tracking=None):
+                 tracking=None, limits=None, redactor=None):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -215,6 +245,10 @@ class _Run(object):
         self.retried = retried
         # Saved state (a _Tracking), or None when state_tracking is off.
         self.tracking = tracking
+        # A test run's caps, or None. A test run also masks with its own redactor; a real one
+        # with the module's.
+        self.limits = limits
+        self.redactor = redactor
 
 
 class _StateFailure(Exception):
@@ -404,7 +438,8 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         for record in records:
             # Only the sink is fatal for a discovered item: a record that cannot
             # be serialised is this item's problem, and fails this item alone.
-            event = Event(data=redactor.redact(record), stanza=run.stanza, time=str(run.latest))
+            event = Event(data=(run.redactor or redactor).redact(record), stanza=run.stanza,
+                          time=str(run.latest))
             _to_sink(run.writer.write_event, item, event)
             page_count += 1
         # Flushed per page, so page 1 is indexed before page 2 is asked for,
@@ -425,6 +460,9 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
         if isinstance(step, paging.Stop):
             if step.warning:
                 log.warning("collector %s: %s", run.name, step.reason)
+            break
+        if run.limits and run.limits.reached(pages):
+            run.limits.stopped("collect_url", pages, progress.item)
             break
         page = step
     return count, pages, prepared.method
@@ -498,6 +536,9 @@ def _discover_items(run, discover, name):
             if step.warning:
                 log.warning("collector %s: discover: %s", name, step.reason)
             break
+        if run.limits and run.limits.reached(progress.page):
+            run.limits.stopped("discover_url", progress.page)
+            break
         page = step
     return items.items, items.skipped
 
@@ -520,6 +561,7 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
     method = "GET"
     for number, item in enumerate(items, 1):
         label = discovercore.item_label(item, number, total)
+        progress.item = label
         try:
             missing = discovercore.missing_fields(item, list(discover.uses))
             if missing:
@@ -593,6 +635,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     retried = [0]
     progress = _Progress()
     tracking = None
+    marked = False
+    marker = None
     redactor.clear()
 
     def record(ok, records=None, pages=None, message=""):
@@ -621,6 +665,17 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             tracking = _Tracking(stanza, name, state_settings, open_store, wall)
         budget = retry.run_budget(settings.interval)
         deadline = started + budget
+        if state_settings.enabled:
+            # Said to the saved state endpoint, which refuses a change while a run is going: the
+            # run writes its values into the record when it ends and would overwrite the change.
+            marker = os.path.join(checkpoint_dir, core.running_name(stanza))
+            try:
+                begun = wall()
+                write_running(marker, begun, begun + budget + core.RUNNING_SLACK_SECONDS)
+                marked = True
+            except (OSError, ValueError, OverflowError):
+                log.warning("collector %s: the run-in-progress marker could not be written; the "
+                            "saved state endpoint cannot tell this run is going", name)
 
         def on_retry(setting, exc, kind, number, of, seconds):
             # The request is named by its setting, never its URL.
@@ -740,6 +795,14 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         return False
     finally:
         stop.in_flight = False
+        if marked:
+            try:
+                os.remove(marker)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.warning("collector %s: the run-in-progress marker could not be removed; "
+                            "it expires when the run's time limit passes", name)
         if tracking:
             tracking.log_skipped()
         redactor.clear()

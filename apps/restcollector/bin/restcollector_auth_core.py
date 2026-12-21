@@ -405,7 +405,10 @@ class Redactor(object):
     """Masks registered values in text. ``add`` takes a value and registers
     the forms it can take in a URL, in JSON and as a Basic credential."""
 
-    def __init__(self):
+    def __init__(self, min_length=MIN_REDACT_LENGTH):
+        # A log keeps the default (a 1-3 character value would mask half of every line); the
+        # test run shows what a person reads and passes 1, so no secret of any length is shown.
+        self._min = min_length
         self._values = set()
         self._pattern = None
 
@@ -414,7 +417,7 @@ class Redactor(object):
         self._pattern = None
 
     def add(self, value):
-        if not isinstance(value, str) or len(value) < MIN_REDACT_LENGTH:
+        if not isinstance(value, str) or len(value) < self._min:
             return
         forms = {
             value,
@@ -423,7 +426,7 @@ class Redactor(object):
             json.dumps(value)[1:-1],
             json.dumps(value, ensure_ascii=False)[1:-1],
         }
-        forms = {form for form in forms if len(form) >= MIN_REDACT_LENGTH}
+        forms = {form for form in forms if len(form) >= self._min}
         if forms <= self._values:
             return
         self._values |= forms

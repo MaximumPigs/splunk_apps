@@ -10,10 +10,50 @@ inputs, so they are also visible under **Settings > Data inputs > REST API colle
 `[restcollector://<name>]` stanza in another app's `local/inputs.conf` works too. This app ships no
 stanza and nothing runs until you create one.
 
-This release has accounts (see "Accounts": credentials defined once and chosen by name in
-each collector), basic authentication and a sign-in step (see "Authentication"), a discover step that collects once per item of a list the app
-works out first (see "Discover"), retries (see "Retries"), saved state between runs (see "Saved
-state"), Google service account authentication and HMAC request signing (see "Authentication"). See "Out of scope" for what the app will not do at all.
+This release has two pages, **Inputs** and **Configuration** (see "Pages"), accounts (see
+"Accounts": credentials defined once and chosen by name in each collector), basic authentication, a
+sign-in step, OAuth, Google service account authentication and HMAC request signing (see
+"Authentication"), pagination (see "Pagination"), a discover step that collects once per item of a
+list the app works out first (see "Discover"), retries (see "Retries"), saved state between runs
+(see "Saved state") and a test run of a collector that indexes nothing (see "Test run"). It calls
+only the HTTPS endpoints you configure, and always verifies their certificates. See "Not supported"
+for what the app will not do at all, and "Privacy" for where data goes.
+
+## Your first collector
+
+This takes about five minutes and needs an HTTPS API that returns JSON, and an index to write to.
+The steps use the app's own pages; no file is edited. The signed-in user needs `admin`, `sc_admin`
+or the `admin_all_objects` capability (see "What a role needs").
+
+1. If the API needs credentials, first open **Configuration**, the **Accounts** tab, and add an
+   account (see "Accounts"). Skip this for an API that needs none.
+2. Open **Inputs** and click **Add collector**.
+3. Under **General**, type a **Name** (letters, digits, `_`, `.` or `-`; it cannot be changed later)
+   and an **Interval in seconds**; `300` is a run every five minutes.
+4. Under **Collect**, type the **URL** (it must start with `https://`) and, when the records are
+   inside the response, the **Records field**: the dotted path of the list, for example `data.items`.
+   Leave it blank when the response itself is the list.
+5. Under **Authentication**, choose the account from step 1, if any.
+6. Under **Results**, type the **Index** the events go to. Blank means the default index, and a name
+   Splunk does not list only shows a warning.
+7. Click **Save**. The page shows `Created "<name>".` and the new row. The collector is enabled
+   and Splunk runs it as soon as it is saved, then at every interval.
+8. Read the result. The row's last run shows `3 records` when it worked (a collector that pages also shows the
+   page count, for example `120 records, 3 pages`), or `Failed:` and the reason when it did not; a collector that has not run yet shows `Not run yet`. Then search the
+   events:
+
+   ```
+   index=<your index> source="restcollector://<name>"
+   ```
+
+   One event is one record. When a run failed, the log says why, one line per problem:
+
+   ```
+   index=_internal source=*restcollector.log "collector <name>:"
+   ```
+
+To try a collector before it indexes anything, press **Test** on the collector form (see "Test run"). If a step went wrong,
+see "Troubleshooting".
 
 ## Pages
 
@@ -27,8 +67,10 @@ and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "No
 filter box narrows the list by name, host, index or account.
 
 * **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
-  collector form" below). The address becomes `#add`, `#edit=<name>` or `#clone=<name>`, so
-  reloading the page reopens the form.
+  collector form" below), with a **Configure as JSON** view of the same settings. The address becomes
+  `#add`, `#edit=<name>` or `#clone=<name>`, so reloading the page reopens the form.
+* **Saved state** opens a collector's saved state in place of the list (see "Saved state" below). The
+  address becomes `#state=<name>`, so reloading the page reopens it.
 * **Enable toggle** turns a collector on or off.
 * **Delete** asks first, then removes the collector and its last-run record. Its saved state and
   its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
@@ -36,7 +78,8 @@ filter box narrows the list by name, host, index or account.
 * The list shows only the URL's host, never its path or query (a query can hold an API key); a
   collector whose URL starts with a template shows no host.
 * A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
-  saying who can add, change or delete collectors, and no controls. The endpoint refuses their
+  saying who can add, change or delete collectors (and that saved state is shown only to those
+  roles, as it can hold an API cursor or token), and no controls. The endpoint refuses their
   changes too. If they open an `#edit=<name>` address they see the note and the values the list
   already shows (name, host, schedule, index, source type, account), and no other setting: a URL's
   query or a header can hold a key.
@@ -46,7 +89,7 @@ filter box narrows the list by name, host, index or account.
 The form has nine sections, in this order: **General** (name, interval), **Collect** (URL, method,
 verb, body, parameters, headers, records field), **Discover**, **Pagination**, **Authentication**
 (the account), **Retries**, **State**, **Results** (index, source type, host, source) and
-**Advanced** (request timeout). Every setting shows its label, its setting name (the name used in
+**Advanced** (headers a test shows, request timeout). Every setting shows its label, its setting name (the name used in
 the settings table below and in messages) and its help text.
 
 * Only the settings of the chosen types are shown: the verb for method `other`, the body for
@@ -74,7 +117,62 @@ the settings table below and in messages) and its help text.
   copied. An edit leaves a collector enabled or disabled as it was.
 * Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
   first.
+* **Test run** is the last section, under both views: press **Test** to try the settings as they are on
+  the form, saved or not, without indexing anything (see "Test run"). It is there only for people who
+  may add and change collectors.
 * The page works by keyboard and in both themes.
+
+#### Configure as JSON
+
+Above the sections are two tabs, **Form** and **Configure as JSON** (Left and Right arrow, Home and End
+move between them). The second shows the same collector as JSON, in a text area, and its Save button
+is the form's: there is no separate Apply, and Save saves from whichever view is open. A user who may
+not change collectors has neither tab: the read-only view shows the same few values as before.
+
+```json
+{
+  "name": "orders",
+  "settings": {
+    "interval": "300",
+    "collect_url": "https://api.example.com/v1/orders",
+    "collect_method": "get",
+    "collect_headers": [{"name": "Accept", "value": "application/json"}],
+    "account": "shop"
+  }
+}
+```
+
+* The document is the whole collector: `name` and `settings`, with every setting the chosen types
+  use (as the form shows them), in the form's order. A blank setting is `""`; a setting you leave
+  out is blank, as an empty field on the form is. A setting a chosen type does not use is not
+  listed. Choosing another type in the JSON (`"pagination_type": "offset_limit"`) and listing its
+  settings is how you use them.
+* Every value is text, as on the server, so a number goes in quotes (`"interval": "300"`). The one
+  exception is a setting that holds JSON: the parameters and headers (of the collect and of the
+  discover request), the discover items list and the discover result are shown, and accepted, as a
+  JSON array or object, not as a string with the JSON escaped inside it. A discover result that is a
+  single value (`"42"`) stays text. A list you did not change is saved with exactly the text it had.
+* Nothing secret is in it. A collector holds no secret: the account it names in `account` holds the
+  credentials, and the collector refers to a named secret only as a `${secret:<name>}` template,
+  which is shown as typed. The account's secrets are not listed, not even as "set", because they
+  belong to the account's own form.
+* Save reads the JSON first, with the checks the form makes (the same settings file, the same
+  words), and sends nothing if anything is wrong. Each problem is listed with its path, at most
+  20 and then "and N more": text that is not JSON (with the browser's own message), a top level
+  that is not an object, a key other than `name` and `settings`, an unknown setting, a value that
+  is not text, a setting the chosen types do not use (it says which setting decides, for example
+  `pagination_type`; a blank one is accepted), a value the form would refuse, a name that is
+  missing, in use or invalid, and a name other than the collector's own on an edit (on an edit the
+  name may be left out). An unknown or unused setting is refused, never dropped, so a mistyped name
+  cannot silently disappear. The server checks the same save again.
+* The text is limited to 4,194,304 bytes, the most the server accepts in a save; a longer one is
+  refused before it is read. A list nested more than 64 levels deep is refused.
+* Choosing **Form** puts what you typed in the JSON into the form, without saving; a value the
+  form would refuse is marked at its field, as if typed, and above the form "The JSON is in the
+  form but not saved: one field needs attention. Each is marked below." says how many. If the
+  JSON cannot be read, the switch is refused, the Configure as JSON tab stays open with your text,
+  and the problem is shown. Choosing **Configure as JSON** again builds the text from the form.
+  Cancel and leaving by address ask first when the text was edited, even if it was never read.
 
 **Configuration** (`/app/restcollector/configuration`) has two tabs (the address ends in
 `#accounts` or `#logging`):
@@ -102,10 +200,15 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_body` | | The body for `post_with_body` and `other`. Up to 65,536 characters. `Content-Type` is `application/json` when the body starts with `{` or `[`, otherwise `text/plain; charset=utf-8`, unless `collect_headers` sets one. |
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
+| `safe_headers` | blank | Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows; see "Test run". Up to 50 names and 1,024 characters. A real run does not use it. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
+| `index` | blank | The index the events are written to. Blank: Splunk's default index. A name you cannot see only shows a warning on the collector form, because the index may exist on the indexers. |
+| `sourcetype` | `restcollector` | The source type of every event. |
+| `host` | blank | The host of every event. Blank: the host name Splunk gives the input. |
+| `source` | blank | The source of every event. Blank: `restcollector://<name>`. |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
 | `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
 | `next_parameter` | blank | `response_body` and `response_header` only: the request parameter that carries a next-page value that is not a URL (`cursor`, for an API that returns `next` and reads `cursor`). Blank: named after the last part of `response_attribute`. See "Pagination". |
@@ -143,7 +246,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `discover_url` | | `http_request`: the `https://` URL that lists the items. Required then. |
 | `discover_method`, `discover_verb`, `discover_body`, `discover_params`, `discover_headers` | as `collect_` | `http_request`: the discover request, with the same values and limits as the `collect_` settings of the same name. |
 | `discover_response_format` | `json` | `http_request`: `json`, `ndjson`, `xml` or `text`. |
-| `discover_pagination_type` and the 17 other pagination settings with a `discover_` prefix | `none` | `http_request`: pages of the discover response, with the same types and rules as the collect pagination. |
+| `discover_pagination_type` and its companions `discover_response_attribute`, `discover_next_parameter`, `discover_page_limit`, `discover_last_page_expression`, `discover_next_relation`, `discover_current_relation`, `discover_offset_field`, `discover_starting_offset`, `discover_limit_field`, `discover_record_limit`, `discover_total_record_field`, `discover_page_field`, `discover_starting_page`, `discover_size_field`, `discover_total_page_field`, `discover_zero_based_index` and `discover_stop_on_empty_results` | `none` | `http_request`: pages of the discover response, with the same types, defaults and rules as the collect setting of the same name without the prefix (see "Pagination"). |
 | `remove_discover_fields` | blank | Comma-separated names (`*` matches any run of characters) of item fields that are not added to events. |
 
 Example `inputs.conf` stanza:
@@ -320,7 +423,32 @@ pagination_type = offset_limit
 zero_based_index = true
 record_limit = 100
 total_record_field = total
+
+[restcollector://orders_by_header]
+collect_url = https://api.example.com/v1/orders
+data_field = items
+pagination_type = response_header
+response_attribute = X-Next-Url
+
+[restcollector://orders_by_header_cursor]
+collect_url = https://api.example.com/v1/orders
+data_field = items
+pagination_type = response_header
+response_attribute = X-Next-Cursor
+next_parameter = cursor
+
+[restcollector://orders_by_page]
+collect_url = https://api.example.com/v1/orders
+data_field = items
+pagination_type = page_size
+record_limit = 100
+total_page_field = total_pages
 ```
+
+Each type was run against the mock API of this app's live tests, which holds 12 records and pages
+them five at a time: `response_body` (a next URL, and a cursor), `response_header` (a next URL, and a
+cursor), `rfc5988`, `offset_limit` (with a total, and without one, ending on the short last page) and
+`page_size`. Each indexed ids 1 to 12 once, in three requests, with no warning or error.
 
 **A cursor or a URL.** For `response_body` and `response_header`, a value that is a
 full URL (it starts with a scheme and `://`), or that starts with `/` or `?`, is
@@ -473,24 +601,71 @@ it cannot be written the run fails and the time range does not move (`the saved 
 written (...); the next run may collect this run's records again`). With discover either ends
 the run. The log shows the HTTP status and never a key or a value.
 
-**View, change and delete.** `/services/restcollector/state` (exposed through Splunk Web's proxy, `web.conf`), as the
+**View, change and delete on the Inputs page.** An administrator opens **Saved state** on a
+collector's row. The panel shows the record as JSON in a text box (with a discover type, one box for
+each discovered item, 100 items at a time with **Show more**), when it was last written, and the keys
+the collector keeps (the keys of `state_update_expression`). **Save** replaces the record with the
+JSON in the box: it must be a JSON object of at most 64 KB, with keys the collector keeps, and the
+page says what is wrong before anything is sent, and shows the server's reason when the server
+refuses. **Delete saved state** (with discover, **Delete** for one item and **Delete all saved
+state**) asks first and says what it does: the next run starts as a first run, so every
+`${state.<key>}` is empty (or its `|default`) and it may collect again data it already indexed. It
+cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
+state again; **Back to collectors** returns to the list. Typed changes that were not saved are asked
+about before Back, Refresh or closing the page.
+
+* A collector with no state yet shows an empty `{}` to type a first value into; one with discover and
+  no state says so and has no box, since an item's record needs the item.
+* With `state_tracking` off, or state settings that do not parse, the panel says so, lists any state
+  left over read-only, and lets you delete it; nothing can be saved, as a run would not use it.
+* Saving or deleting is refused while a run of the collector is going (see below), because the run
+  writes its values into the record when it ends and would overwrite a change, or bring a deleted
+  record back. The panel shows a note when it sees a run.
+* Saving is refused if the record changed after the page read it (a run, another person or a call to
+  the endpoint wrote it): nothing is overwritten, and Refresh shows the current values.
+* A user who can read the state but has no write access to the collector's input sees the panel
+  read-only, with a note saying why; the endpoint refuses their changes with 403. Reading state
+  stays limited to `admin`, `sc_admin` and `admin_all_objects` (see below), so a user with neither
+  sees no **Saved state** action.
+
+**The endpoint.** `/services/restcollector/state` (exposed through Splunk Web's proxy, `web.conf`), as the
 signed-in user:
 
 * `GET ?collector=<name>[&skip=N]` answers `{"collector", "records": [{"key", "item", "state",
-  "updated"}], "more"}`, at most 100 records a call, `"records": []` when there is none. `item` is
+  "updated"}], "more", "exists", "can_edit", "tracking", "discover", "keys", "running", "problem"}`,
+  at most 100 records a call, `"records": []` when there is none. `item` is
   empty for a collector without discover and the item's text (a JSON string for a plain id) with it.
-* `POST {"action": "set", "collector": "<name>", "state": {...}}` replaces the collector's state
-  (no merge: what you send is what is kept). With discover, add `"key": "<64 hex from GET>"` to
-  change one item's record; without a key a collector that uses discover is refused, and so is a
-  collector that does not exist. The values follow the limits above.
+  `exists` is false for a name that is no collector (its leftover records are still listed), `can_edit` is
+  true when the caller has write access to the collector's input, `tracking` is whether
+  `state_tracking` is on and valid, `keys` the sorted keys of its update expression, `running` whether a
+  run is going, and `problem` the text of an invalid state setting, or null.
+* `POST {"action": "set", "collector": "<name>", "state": {...}[, "updated": <number>]}` replaces the
+  collector's state (no merge: what you send is what is kept). With discover, add `"key": "<64 hex from
+  GET>"` to change one item's record; without a key a collector that uses discover is refused, and so
+  is a collector that does not exist. The values follow the limits above, and every key must be one
+  the collector keeps: a stored key that an edited `state_update_expression` no longer keeps has to be
+  removed before the next save. `updated` is the record's `updated` from the GET (or `null` when it had
+  no record): the save is refused with 409 when the record has changed since. A caller that does not send
+  `updated` is not checked.
 * `POST {"action": "delete", "collector": "<name>"[, "key": "..."]}` deletes one record or all the
-  collector's, and answers `{"deleted": n}`. The next run then collects as the first did.
+  collector's, and answers `{"deleted": n}`. The next run then starts as a first run: every
+  `${state.<key>}` is empty. The collector's time-range checkpoint is not reset.
 
 A wrong request answers 400 naming the key or field (never echoing a value), a key that is not the
-collector's 404, a body over 128 KiB 413, and another method 405. Only `admin` and `sc_admin` may
-read or change state (it can hold an API cursor): any other role gets 403. The endpoint uses the
+collector's 404, a body over 128 KiB 413, and another method 405. A caller without write access to the
+collector's input gets 403 on `set` and `delete`, and a change or delete while the collector is running
+gets 409. Only `admin`, `sc_admin` and a role with `admin_all_objects` may read or change state (it can
+hold an API cursor): any other role gets 403. The endpoint uses the
 caller's own session, never a stronger one. Deleting a collector leaves its state record behind
 until you delete it here.
+
+**How a run in progress is seen.** With `state_tracking` on, each run leaves a small marker file
+(three numbers: when it began, when its time limit ends, and its process id) beside its checkpoint
+under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run ends. The
+endpoint treats a collector as running only while that file is there, inside the run's time limit,
+its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
+can see it: from a search head that does not run the input (a forwarder runs it), the endpoint cannot tell
+that a run is going.
 
 ```
 state_tracking = true
@@ -654,6 +829,125 @@ discover_items = [{"region": "eu"}, {"region": "us"}]
 collect_url = https://api.example.com/v1/${region}/orders
 ```
 
+## Test run
+
+A test run tries a collector without indexing anything and shows what was sent and received, so a
+wrong URL, header or credential is found before the collector's first scheduled run. It is
+available at `POST /services/restcollector/testrun` (through Splunk Web: `restcollector/testrun`) and
+from the **Test** button on the collector form.
+
+### On the collector form
+
+The **Test run** section is under the Form and Configure as JSON views of the Add, Edit and Clone
+forms, above Save and Cancel. It is not there for a person who may only see the collectors (the
+endpoint refuses them too, with HTTP 403).
+
+* **Earliest** and **Latest** are optional. Each takes a Splunk relative time (`-1h`, `-7d@d`,
+  `-1mon@mon`, `now`; the units are seconds, minutes, hours, days, weeks, months and years, and `@`
+  snaps back to the start of a unit; `@w` is a Sunday, as `@w0` is, and `@w1` is a Monday), an ISO 8601 time
+  (`2026-12-01`, `2026-12-01T09:00`, `2026-12-01 09:00:00+02:00`, `2026-12-01T09:00Z`) or epoch seconds.
+  A time with no `Z` or offset, and every snap, is in the time zone of your browser. A hint under each field shows
+  the time it means as you type. Times before 1970 or after 2100-01-01 are refused, as is an Earliest that
+  is not before Latest or, when Latest is blank, not in the past. A month
+  or year step that lands on a day the month does not have carries over (31 March minus `1mon` is
+  3 March), and `@q` is not supported. Blank fields test the range the next run would cover. The page turns what you
+  typed into epoch seconds before it calls the endpoint.
+* **Test** sends the settings as they are now, with the collector's name too when you are editing
+  (so its saved checkpoint and state are read). Nothing is saved, the form stays open with what
+  you typed, and a test does not make the form count as changed. While it runs the button is off and
+  the page's status line says "Testing...". When it ends, the status line gives a finished test's
+  outcome and the page's alert gives a failed one's; a new test or closing the form clears them.
+* The form is checked first, as Save checks it: with a problem nothing is sent, each field is marked,
+  and focus goes to the first (a missing name does not matter to a test). In the JSON view,
+  JSON that cannot be read is listed as Save lists it, and valid JSON is tested as it says, without
+  leaving the view.
+* The result appears under the button and focus moves to its heading. It always starts with "Test
+  run: nothing was indexed." When a cap or the 25-second limit ended the run early a second banner,
+  "The test was cut short:", lists each cut. Then come the outcome ("Test finished: 3 requests, 57
+  records." or "The test failed: ..." with a **How to fix** line), the range tested (in your browser's
+  time), and every request. Each request has a summary line (what it was, its page and discovered item,
+  "Retry #N" for a retry, the method, URL, status and time) and opens to show the request's URL, headers and body
+  and the response's status, time and headers. The first request and every failed one start open.
+  What the server cut is marked "(truncated at 1,024 characters)" or "(more headers not shown)". Last
+  are the records that would be indexed ("20 of 57 shown"), the other notes and the run's warnings.
+* What is shown is what the server hid secrets in (see below), drawn as text. How to fix names the
+  section of the form to look at: the one holding the setting a message names, the account on the
+  Configuration page for a failed sign-in, Retries for a busy API, Pagination from the second page on.
+* When a setting changes after a result is shown, a note over the result says it is out of date.
+
+
+The request is a JSON object with at least one of:
+
+* `name`: a saved collector, tested with its stored settings and its account's secrets.
+* `settings`: the settings of a collector as the form sends them (names and text values, as for a
+  save), for one that is not saved yet. With a `name` too, these settings are tested instead of the
+  stored ones, and the collector's saved time range and saved state are the ones read.
+
+and optionally `earliest` and `latest` (epoch seconds, as numbers or as digits in text, 0 up to
+2100-01-01). Both: that range. Only `earliest`: up to now. Only `latest` (after 0): one interval
+back from it. Neither: the range the collector's next run would cover (from its checkpoint, which is only
+read), or one interval ending now for a collector that is not saved.
+
+The test runs the same code as a real run: it signs in, runs discover and the first collect
+requests, with the same templates, pagination, retries, redirects and the same HTTPS-only and
+endpoint rules. It differs in what it limits and what it does not do:
+
+* **Caps.** At most 3 discovered items (the first 3), 2 pages of each discover or collect task and
+  20 sample records. Each cap that stopped something is said in `notes` ("Discover found 12 items;
+  the test collected the first 3.", "Stopped after 2 pages of collect_url: the run would ask for
+  page 3.", "20 of 57 records are shown."); no request is sent only to find out that another page
+  exists.
+* **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
+  a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
+  that would end past the limit is not made, and a test that runs out says "The test stopped at its
+  25-second limit." with the requests made so far.
+* **Nothing is written.** No event is indexed, no checkpoint or last-run record is written (the
+  Inputs page's "last run" does not change), saved state is read and never saved, and the run's
+  log lines are not written to `restcollector.log`: its warnings and errors are returned as
+  `messages`. The endpoint writes one audit line there, with the caller, the collector's name
+  and the counts, never a setting or a value. One exception is the same as a real run's: an OAuth
+  account with Rotate refresh token saves the new refresh token, because the server may have
+  invalidated the stored one.
+
+The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or why it failed),
+`range`, `exchanges`, `records` (the first 20, each with `text` and `truncated`), `records_total`,
+`notes`, `cut_short` (the notes that say a cap or the time limit ended the run early; each is also in `notes`) and `messages`. Each exchange is one request: its `stage` (`authentication`, `discover` or
+`collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
+`item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
+the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
+`response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
+same fixed words as the log. A 4xx or 5xx answer has both its response and an error.
+
+**What is hidden.** It is done on the server, in this order, and then each URL, header value, body
+and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part):
+
+1. Every secret of the collector's account (every one it stores, whether the run used it or not)
+   and every token, refresh token, Basic credential, assertion and signature the run learned is
+   replaced by `********` wherever it appears: in the URL and query, headers (even a shown
+   one), request body, response headers, sample records, notes and messages, including its
+   URL-encoded and JSON-escaped forms. A secret of any length is hidden, even one to three
+   characters, so a test of an account with a very short secret may show a lot of `********`.
+2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
+   `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
+   cannot show a value that holds a secret: step 1 still applies.
+3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
+   ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
+   `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
+   `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
+   form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
+   `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
+   `<name>value</name>`; a query string's `;` separates fields as `&` does. A real run indexes the records
+   as the API sent them; a test shows these fields hidden, so a sample is not what the index would
+   hold. A body that is not text shows only its size, and one nested too deeply to be checked is
+   not shown.
+
+**Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
+refuses a caller without `admin`, `sc_admin` or the `admin_all_objects` capability (the same check as
+changing a collector) with a 403 before any secret is read or request sent. It answers 405 to a GET,
+401 without a session, 404 for an unknown collector, 409 for a name held by two apps, 413 for a body
+over 4 MiB and 400 for anything a save would refuse, naming the setting (a URL that is not `https://`
+included), for an unknown key, or for a time that is not a whole number of seconds.
+
 ## Accounts
 
 An account holds the credentials of one API: an authentication type (`none`, `basic`, `login`, `oauth`,
@@ -678,7 +972,8 @@ matched exactly, case included: `account = Orders_API` does not find `orders_api
 does `/accounts/Orders_API`. There is no rename: create the new name, point the collectors at
 it and delete the old one.
 
-**The endpoint.** There is no page for accounts yet, so use the app's REST endpoint on the
+**The endpoint.** The Accounts tab of the Configuration page is the usual way to manage accounts (see
+"Pages"). The app's REST endpoint does the same for scripts: call it on the
 management port, as an `admin` or `sc_admin` (through Splunk Web it is
 `/splunkd/__raw/services/restcollector/accounts`, with the usual CSRF token for a POST). Calls are
 JSON, and a call is made with the signed-in user's own permissions:
@@ -762,7 +1057,7 @@ chooses an account with `account`. The settings below are those of an account, i
 `restcollector_accounts.conf` or in the endpoint's request body.
 
 **Storing a secret** is done on the account: `password` for the account's password and `secrets`
-for others (see "Accounts"). There is no setup page yet. The secret may be set before or after a
+for others (see "Accounts"); the Accounts tab of the Configuration page sets them. The secret may be set before or after a
 collector names the account; a run that finds none fails (see "Failures") and the next run tries
 again.
 
@@ -1011,9 +1306,26 @@ refused (the line names the account whose user name and password to check), the 
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
 or the sign-in response is over 1 MiB. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
-**What a role needs.** Accounts and their secrets are limited to `admin` and `sc_admin` by this
+Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
+
+## What a role needs
+
+A page or a call is made with the signed-in user's own permissions, so Splunk decides. This is what
+`metadata/default.meta` and the app's endpoints enforce:
+
+| What | Roles |
+| --- | --- |
+| See the list of collectors and the log level | any role that can open the app |
+| Add, edit, clone, enable, disable and delete a collector; run a test | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| See, add, edit and delete accounts and their secrets | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| Read a collector's saved state | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| Change or delete a collector's saved state | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability, and write access to that collector's input |
+| Change the log level | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| Collecting | no role: the input reads its account and secrets with its own session |
+
+Accounts and their secrets are limited to those roles by this
 app's `[restcollector_accounts]` and `[passwords]` permissions, which also stop other roles from
-reading them. The input reads its account and secrets with its own session, so collecting needs no
+reading them (a role with `admin_all_objects` passes every object's permissions). The input reads its account and secrets with its own session, so collecting needs no
 extra role. The one write the input makes is the save of a rotated refresh token (`oauth` with
 `rotate_refresh_token` on; with it off the input never writes). It is made with the input's own session
 and needs the same write access to this app's secrets that `admin` and `sc_admin` have: on the dev Splunk
@@ -1021,7 +1333,82 @@ the save worked with the input's session, a role holding only `edit_storage_pass
 `admin_all_objects`, was refused, and a role holding both (with `list_storage_passwords`) was allowed. When the save is refused the
 run says so in one ERROR line and carries on with the new token.
 
-Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
+## Limits
+
+Fixed limits keep one collector from holding the input, a search head or an API. "Changed by" names
+the setting that moves a limit; a limit with none is fixed.
+
+| Limit | Value | Changed by | Explained in |
+| --- | --- | --- | --- |
+| Response size | 16 MiB | none | "Results" |
+| Time to receive one whole response | 600 seconds | none | "Settings" (`request_timeout`) |
+| Wait for the server | 30 seconds by default, 1 to 300 | `request_timeout` | "Settings" |
+| Pages in one run | 50 by default, at most 1000 | `page_limit` | "Pagination" |
+| Records asked for per page | 50 by default, 1 to 100000 | `record_limit` | "Pagination" |
+| Items one discover step returns | 1000 | none | "Discover" |
+| One discovered item | 65,536 characters | none | "Discover" |
+| Redirects followed | 5 | none | "Security" |
+| A run, retries included | 90% of `interval`, at most 3600 seconds | `interval` | "Retries" |
+| Retries of one request | 5 by default, at most 20 | `retry_limit` | "Retries" |
+| A `Retry-After` wait | 20 seconds | `honor_retry_after` (on or off) | "Retries" |
+| A test run | 3 items, 2 pages, 20 records, 25 seconds | none | "Test run" |
+| Saved state | 24 keys, 2,048 characters a value, 64 KB a record | none | "Saved state" |
+| A placeholder in a template | 4,096 characters; 256 placeholders in a setting | none | "Templates and conditions" |
+| What one filter produces | 65,536 characters | none | "Templates and conditions" |
+| A URL | 8192 characters | none | "Settings" |
+| A body | 65,536 characters | none | "Settings" |
+| Parameters and headers of a collector | 100 parameters, 50 headers | none | "Settings" |
+
+A run that one of these stops says so in the log. A response over the size limit, or a run that runs
+out of time, fails: the time range does not move, so the next run covers the same window again.
+Reaching `page_limit` or the 1000-page ceiling is a `WARNING` and the run succeeds: the time range
+moves on, so the pages left are not collected later (see "Pagination").
+
+## Troubleshooting
+
+Start with the collector's own log lines. Each says what went wrong and, as "Security" describes,
+never holds a URL, a header or a value:
+
+```
+index=_internal source=*restcollector.log "collector <name>:"
+```
+
+**429 Too Many Requests.** The API is limiting how often it is called. A 429 is retried by default
+(`retry_codes` is `429,503`, with waits that start at 1 second and double), and each retry is one line:
+`collector orders: the collect_url request was answered HTTP 429; retry 1 of 5 in 2.0 s` (the wait the server asked for). A
+`Retry-After` the server sends is waited for, up to 20 seconds. A longer wait ends the run at once with
+`collector orders: failed: the server answered HTTP 429 to the collect_url request; not retried:
+the server asked to wait 120 s, more than the 20 s a run waits; the next run tries again`, and the
+next run covers the same window again, so nothing is lost. To stop it happening: raise `interval`, lower `page_limit` or `record_limit` so a run asks
+for less, or change the `retry_*` settings (see "Retries").
+
+**Certificate errors.** The line is `collector orders: failed: the TLS connection failed or the
+server's certificate was not trusted; check the certificate chain and the host name`. It is never
+retried, and nothing is indexed. The check cannot be turned off (see "Not supported"). Fix the
+server instead: it must send its intermediate certificates as well as its own, and its certificate
+must carry the host name used in `collect_url`. Or call the API by a name its certificate carries.
+
+**Encoding only part of a URL.** In `collect_url`, a placeholder's value goes in as it is, so an
+`&` or a space in it changes the request. Put `|urlencode` on that value only, for example
+`https://api.example.com/v1/logs/${id|urlencode}/entries`. Never put it on the whole URL, and the
+`https://` and the host must be typed out before the first placeholder in any case. The values in
+`collect_params` are encoded by the app, so a `|urlencode` there encodes twice: `a b&c` arrives as
+`a%20b%26c`. Without it in the URL, `q=${'a&b'}` sends `q=a` and a separate `b`.
+
+**The host name could not be resolved.** `collector orders: failed: the host name could not be
+resolved`. Check the spelling of the host in `collect_url`, and that the Splunk node that runs the
+input (a search head, or a heavy forwarder) can reach DNS. It is never retried.
+
+**HTTP 401 again after signing in again.** The account's credentials were refused twice. The line says
+`the server answered HTTP 401 again after signing in again` (or `signing the request again`
+for HMAC); check the account's user name and secrets (see "Authentication", "Failures").
+
+**"Not run yet" for every collector.** The input runs on one node and the Inputs page reads the
+last-run record from the node that serves it; when they differ, the page cannot see it (see
+"Logging", Last run). Search `restcollector.log` instead.
+
+**The pages show an error and a Retry button.** The first install registers the app's endpoints with
+splunkd, which takes a splunkd restart (see "Deployment").
 
 ## Logging
 
@@ -1074,7 +1461,8 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   place. A POST is never repeated on a redirect: a 307 or 308 is refused, and a 301, 302 or
   303 becomes a GET without the body. Only the first few KiB of a redirect's own body are read.
   A 304 or another 3xx that is not a redirect is reported as that HTTP status.
-* **Calls go only to the URLs you configure** (`collect_url`, `discover_url`, `login_url`),
+* **Calls go only to the URLs you configure** (`collect_url`, `discover_url`, `login_url`, an OAuth
+  account's `refresh_url` and a Google account's `token_uri`, which is pinned to Google's token hosts),
   redirects from them, and the next-page URLs they name on the same host and port (see
   "Pagination"). A discovered item can change which path of the host you typed is called, never
   the host or the scheme: both are typed before the first placeholder and checked again after it
@@ -1110,6 +1498,12 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   `sc_admin` or `admin_all_objects` before anything is sent to splunkd, and acts on the collector in
   its own app. The last-run records are read only for collectors the caller's own listing returned,
   by a hash of the name, at most 4096 bytes. A splunkd error is reported by its HTTP status only.
+* **The test endpoint** (`/services/restcollector/testrun`) refuses everyone but `admin`,
+  `sc_admin` and `admin_all_objects` before reading a secret or sending a request, calls splunkd
+  with the caller's own session (which never goes to the API), and sends only the requests a real
+  run of the same settings would send, under the same HTTPS-only rules. Its answer is redacted on
+  the server (see "Test run"): no stored secret, token or sensitive-named field, and no header value
+  but the allowed ones. It holds at most 40 exchanges of 50 headers and 1,024 characters a text.
 * **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
   changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
   and four values.
@@ -1117,11 +1511,40 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   and change nothing on a GET.
 * Writes to the app's objects need `admin` or `sc_admin`.
 
-## Out of scope
+## Not supported
 
-Running an external command on results, turning certificate checks off, plain
-HTTP, user-supplied code, output throttling, and custom event-breaking rules
-(use the sourcetype's own settings in `props.conf`).
+Each of these is left out on purpose, with the reason and the nearest thing the app does.
+
+* **Running an external command on results.** The app only collects and indexes, so that no setting
+  can start a program on the Splunk node. Instead: index the data, then use a search, an alert
+  action or another app to act on it.
+* **Turning certificate checks off.** An API whose certificate is not verified could be anyone, and
+  the credentials the app sends would go to it. There is no setting for it (see "Security"). Instead:
+  fix the server's certificate chain, or call the API by a host name its certificate carries (see
+  "Troubleshooting").
+* **Plain HTTP.** A URL that is not `https://` is refused when the collector is saved, because
+  credentials and data would cross the network readable by anyone on it. Instead: use the API's
+  HTTPS endpoint, or put a proxy that you run and that terminates TLS in front of it.
+* **User-supplied code.** Nothing you type is run as code, and a setting never reaches `eval`,
+  `exec` or an interpreter. Instead: the template and condition language does what a setting needs
+  (see "Templates and conditions").
+* **Output throttling.** The app has no setting that slows indexing down. Instead: control how much
+  a run collects with `interval`, `page_limit` and `record_limit`, and how hard it presses the API
+  with the `retry_*` settings.
+* **Custom event-breaking rules.** One record is one event, and the app does not split or join
+  them. Instead: set `sourcetype` and give that source type its rules in `props.conf`.
+
+## Privacy
+
+The app sends no telemetry and never contacts its author or anyone else about its use. It sends
+requests only to the HTTPS endpoints an administrator configures: each collector's `collect_url`
+and `discover_url`, an account's `login_url` or `refresh_url`, and the token host of a Google
+service account (`token_uri`, which can only be one of Google's token hosts), the next pages
+those requests name on the same host and port, and the `https://` redirects they answer with (see
+"Security"). The requests carry the credentials the administrator stored in the account, and the
+data they return is indexed in Splunk. Credentials stay in `storage/passwords`, never in a conf file,
+an event or the log, and the log holds no URL or value. The app's own calls to the Splunk instance
+it runs on use the signed-in user's session, or the input's own.
 
 ## Deployment
 
@@ -1132,6 +1555,23 @@ running where the input runs (see "Saved state"). The first install of this vers
 endpoints (collectors and settings) and the collection with splunkd, which takes a splunkd restart; until then the Inputs and
 Configuration pages show an error with a Retry button, and each run of a collector with state
 tracking fails before sending any request, and its log says to restart Splunk.
+
+## App icon
+
+The app ships its own icon in `static/`, the Exchange icon of the MaximumPigs brand set, instead of
+Splunk's grey "App" placeholder. The four files carry Splunk's required names and sizes:
+`appIcon.png` and `appIconAlt.png` at 36x36, `appIcon_2x.png` and `appIconAlt_2x.png` at 72x72. Each
+is an opaque tile, not a transparent mark: `appIcon` is a light tile and `appIconAlt` a dark one,
+so one of them reads on whatever ground Splunk draws it. They are copied unchanged from the brand
+set, so to change the icon, replace them with files of the same names. The app has no
+`appLogo.png`.
+
+## Compatibility
+
+* Splunk Enterprise 9.3 or later, including 10.x, and Splunk Cloud Platform.
+* Python 3.9 and 3.13 (`python.required = 3.9, 3.13` in `inputs.conf` and `restmap.conf`).
+* Tested on Splunk Enterprise 10.6.1 only.
+* Search heads and heavy forwarders; not a search head cluster (see "Deployment").
 
 ## Licence
 

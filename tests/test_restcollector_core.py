@@ -964,3 +964,53 @@ def test_a_secret_without_a_resolver_is_refused_at_run_time():
     with pytest.raises(core.SettingError) as info:
         core.build_request(settings, 1, 2)
     assert "a secret cannot be read here" in str(info.value)
+
+
+# ------------------------------------------------------------ run marker (#223)
+
+def test_a_run_marker_round_trips_and_is_running_only_inside_its_window():
+    text = core.encode_running(1000, 1700, 42)
+    assert core.decode_running(text, 1000) is True
+    assert core.decode_running(text, 1699.9) is True
+    assert core.decode_running(text, 1700) is False       # the time limit has passed
+    assert core.decode_running(text, 940) is True          # a clock a minute behind
+    assert core.decode_running(text, 939) is False         # a marker from the future is not trusted
+    assert core.decode_running(text, 1100, alive=lambda pid: pid == 42) is True
+    assert core.decode_running(text, 1100, alive=lambda pid: False) is False
+    assert core.decode_running(text, 1100, alive=lambda pid: None) is True   # cannot be told
+
+
+def test_a_marker_is_named_by_a_hash_beside_the_checkpoint_and_the_last_run_record():
+    name = core.running_name("restcollector://a/b")
+    assert name.endswith(core.RUNNING_SUFFIX) and "/" not in name
+    assert name != core.status_name("restcollector://a/b")
+    assert core.running_name("restcollector://a/b") != core.running_name("restcollector://a")
+    assert name.split(".")[0] == core.checkpoint_name("restcollector://a/b").split(".")[0]
+
+
+@pytest.mark.parametrize("text", [
+    "", "null", "[]", "5", "{}", "not json", '{"started": 1}', "x" * 300,
+    '{"started": true, "until": 5, "pid": 1}', '{"started": 1000, "until": 1500, "pid": true}',
+    '{"started": "1000", "until": 1500, "pid": 1}', '{"started": 1000, "until": 1500, "pid": 0}',
+    '{"started": 1000, "until": 1500, "pid": -1}', '{"started": 1000, "until": 1500, "pid": 1.5}',
+    '{"started": 1000, "until": 1500, "pid": 4294967296}',
+    '{"started": 1000, "until": 1e400, "pid": 1}', '{"started": 1000, "until": NaN, "pid": 1}',
+    '{"started": 1000, "until": Infinity, "pid": 1}',
+    '{"started": 1000, "until": 10000000000000, "pid": 1}',      # far in the future
+    '{"started": 1000, "until": 9999999, "pid": 1}',             # a span over the budget ceiling
+    '{"started": -5, "until": 1500, "pid": 1}', '{"started": 0, "until": 1500, "pid": 1}',
+    '{"started": 1600, "until": 1500, "pid": 1}', '{"started": 1e30, "until": 1e30, "pid": 1}',
+    '{"started": ' + "9" * 5000 + ', "until": 1500, "pid": 1}',
+])
+def test_a_marker_that_is_not_three_sane_numbers_is_not_running(text):
+    assert core.decode_running(text, 1100, alive=lambda pid: True) is False
+
+
+@pytest.mark.parametrize("now", [None, True, "1100", float("nan"), [1], {}])
+def test_a_clock_that_is_not_a_number_is_not_running(now):
+    assert core.decode_running(core.encode_running(1000, 1500, 1), now) is False
+
+
+@pytest.mark.parametrize("value", [None, 5, b"x", ["x"], {"a": 1}])
+def test_a_marker_that_is_not_text_is_not_running(value):
+    assert core.decode_running(value, 1100) is False

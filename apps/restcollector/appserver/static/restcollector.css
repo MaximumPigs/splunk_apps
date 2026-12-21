@@ -29,6 +29,8 @@
     --rc-info-edge: #6b7785;
     --rc-error-bg: #fdecea;
     --rc-error-edge: #c0392b;
+    --rc-warn-bg: #fff4e0;
+    --rc-warn-edge: #a8620a;
     --rc-success-bg: #e8f5e9;
     --rc-success-edge: #2e7d32;
     --rc-on-bg: #2e7d32;
@@ -62,6 +64,8 @@
     --rc-info-edge: #8a96a3;
     --rc-error-bg: #4a1f1c;
     --rc-error-edge: #e0645a;
+    --rc-warn-bg: #3d2f12;
+    --rc-warn-edge: #e0a030;
     --rc-success-bg: #1d3a22;
     --rc-success-edge: #5cb868;
     --rc-on-bg: #3f9e4d;
@@ -231,6 +235,7 @@
 
 #restcollector-inputs a:focus-visible,
 #restcollector-inputs button:focus-visible,
+#restcollector-inputs summary:focus-visible,
 #restcollector-inputs input:focus-visible,
 #restcollector-inputs select:focus-visible,
 #restcollector-inputs .rc-table-wrap:focus-visible,
@@ -408,14 +413,16 @@
 
 /* ------------------------------------------------------------ tabs */
 
-#restcollector-configuration .rc-tablist {
+#restcollector-configuration .rc-tablist,
+#restcollector-inputs .rc-tablist {
     display: flex;
     gap: 4px;
     margin: 0 0 12px;
     border-bottom: 1px solid var(--rc-border);
 }
 
-#restcollector-configuration .rc-tab {
+#restcollector-configuration .rc-tab,
+#restcollector-inputs .rc-tab {
     margin: 0 0 -1px;
     padding: 6px 16px;
     font: inherit;
@@ -426,7 +433,8 @@
     cursor: pointer;
 }
 
-#restcollector-configuration .rc-tab.rc-tab-on {
+#restcollector-configuration .rc-tab.rc-tab-on,
+#restcollector-inputs .rc-tab.rc-tab-on {
     color: var(--rc-fg);
     font-weight: 600;
     background: var(--rc-bg);
@@ -434,7 +442,8 @@
     border-bottom-color: var(--rc-bg);
 }
 
-#restcollector-configuration .rc-tab:focus-visible {
+#restcollector-configuration .rc-tab:focus-visible,
+#restcollector-inputs .rc-tab:focus-visible {
     outline: 2px solid var(--rc-focus);
     outline-offset: -2px;
 }
@@ -682,6 +691,38 @@
     font-family: monospace;
 }
 
+/* The JSON view: the text area is code, so it is wide, never wraps, and (as every control Splunk styles by tag)
+   takes its colours from the palette. */
+#restcollector-inputs .rc-json {
+    max-width: 100%;
+    min-height: 320px;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+    color: var(--rc-input-fg);
+    background: var(--rc-input-bg);
+}
+
+#restcollector-inputs .rc-json-error:not(:empty) {
+    margin: 8px 0 12px;
+    padding: 8px 12px;
+    background: var(--rc-error-bg);
+    border: 1px solid var(--rc-error-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-json-summary {
+    margin: 0 0 4px;
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-json-problems {
+    margin: 0;
+    padding-left: 18px;
+}
+
 #restcollector-inputs .rc-input[aria-invalid="true"] {
     border-color: var(--rc-error-edge);
     border-width: 2px;
@@ -723,4 +764,291 @@
 #restcollector-inputs .rc-facts dd {
     margin: 0;
     overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------ saved state (Inputs page) */
+
+#restcollector-inputs .rc-state-panel {
+    max-width: 900px;
+}
+
+#restcollector-inputs .rc-state-record {
+    margin: 0 0 20px;
+}
+
+#restcollector-inputs .rc-state-item {
+    margin: 0 0 6px;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+
+/* The JSON is code: wide, never wrapped, and (as every control Splunk styles by tag, a read-only one
+   too) coloured from the palette in both themes. */
+#restcollector-inputs .rc-state-text {
+    max-width: 100%;
+    min-height: 140px;
+    resize: vertical;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+    color: var(--rc-input-fg);
+    background: var(--rc-input-bg);
+}
+
+#restcollector-inputs .rc-state-text[readonly] {
+    background: var(--rc-head);
+}
+
+#restcollector-inputs .rc-state-written {
+    margin: 3px 0 6px;
+}
+
+#restcollector-inputs .rc-state-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 0;
+}
+
+#restcollector-inputs .rc-state-notes .rc-note,
+#restcollector-inputs .rc-state-notes .rc-hint {
+    margin: 0 0 8px;
+}
+
+#restcollector-inputs .rc-state-more {
+    margin: 0 0 12px;
+}
+
+/* ------------------------------------------------ test run (the collector form on the Inputs page) */
+
+#restcollector-inputs .rc-test-field {
+    margin: 0 0 14px;
+}
+
+#restcollector-inputs .rc-test-label {
+    display: block;
+    margin: 0 0 3px;
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-test-help {
+    margin: 3px 0 0;
+    color: var(--rc-muted);
+    font-size: 12px;
+    max-width: 80ch;
+}
+
+#restcollector-inputs .rc-test-hint {
+    margin: 2px 0 0;
+    color: var(--rc-muted);
+    font-size: 12px;
+}
+
+#restcollector-inputs .rc-test-field-error:not(:empty) {
+    margin: 3px 0 0;
+    color: var(--rc-danger);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-test-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0 0 12px;
+}
+
+/* The refusal comes before the button and takes the whole first line above it. */
+#restcollector-inputs .rc-test-error {
+    flex: 1 0 100%;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-test-error:not(:empty) {
+    padding: 8px 12px;
+    background: var(--rc-error-bg);
+    border: 1px solid var(--rc-error-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-test-progress {
+    align-self: center;
+    color: var(--rc-muted);
+}
+
+#restcollector-inputs .rc-test-error p,
+#restcollector-inputs .rc-test-outcome p,
+#restcollector-inputs .rc-test-cut p {
+    margin: 0 0 4px;
+}
+
+#restcollector-inputs .rc-test-results {
+    margin: 0 0 8px;
+}
+
+#restcollector-inputs .rc-test-title {
+    margin: 0 0 8px;
+    font-size: 15px;
+}
+
+#restcollector-inputs .rc-test-heading {
+    margin: 14px 0 6px;
+    font-size: 14px;
+}
+
+#restcollector-inputs .rc-test-banner,
+#restcollector-inputs .rc-test-cut,
+#restcollector-inputs .rc-test-outcome {
+    margin: 0 0 10px;
+    padding: 8px 12px;
+    border: 1px solid var(--rc-info-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-test-banner {
+    background: var(--rc-info-bg);
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-test-cut {
+    background: var(--rc-warn-bg);
+    border-color: var(--rc-warn-edge);
+}
+
+#restcollector-inputs .rc-test-cut-title {
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-test-cuts,
+#restcollector-inputs .rc-test-notes,
+#restcollector-inputs .rc-test-messages,
+#restcollector-inputs .rc-test-headers {
+    margin: 0 0 6px;
+    padding-left: 18px;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-test-ok {
+    background: var(--rc-success-bg);
+    border-color: var(--rc-success-edge);
+}
+
+#restcollector-inputs .rc-test-failed {
+    background: var(--rc-error-bg);
+    border-color: var(--rc-error-edge);
+}
+
+#restcollector-inputs .rc-test-outcome-text,
+#restcollector-inputs .rc-test-fix {
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-test-outcome-text {
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-test-stale:not(:empty) {
+    margin: 0 0 10px;
+    padding: 6px 12px;
+    background: var(--rc-warn-bg);
+    border: 1px solid var(--rc-warn-edge);
+    border-left-width: 4px;
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-test-range {
+    margin: 0 0 6px;
+    color: var(--rc-muted);
+}
+
+#restcollector-inputs .rc-test-exchanges {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+#restcollector-inputs .rc-test-exchange {
+    margin: 0 0 6px;
+}
+
+#restcollector-inputs .rc-exchange {
+    border: 1px solid var(--rc-grid);
+    border-radius: 3px;
+    background: var(--rc-bg);
+}
+
+#restcollector-inputs .rc-exchange-summary {
+    padding: 6px 10px;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    background: var(--rc-head);
+}
+
+#restcollector-inputs .rc-exchange-label {
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-retry-mark {
+    display: inline-block;
+    margin: 0 4px 0 2px;
+    padding: 0 6px;
+    font-weight: 600;
+    color: var(--rc-badge-fg);
+    background: var(--rc-badge-bg);
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-exchange-body {
+    padding: 4px 12px 8px;
+}
+
+#restcollector-inputs .rc-test-subtitle {
+    margin: 8px 0 4px;
+    font-size: 13px;
+}
+
+#restcollector-inputs .rc-exchange-url,
+#restcollector-inputs .rc-exchange-status,
+#restcollector-inputs .rc-exchange-error {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
+}
+
+#restcollector-inputs .rc-exchange-error {
+    color: var(--rc-danger);
+    font-weight: 600;
+}
+
+#restcollector-inputs .rc-test-none {
+    margin: 0 0 4px;
+    color: var(--rc-muted);
+    list-style: none;
+}
+
+#restcollector-inputs .rc-truncated {
+    color: var(--rc-muted);
+    font-style: italic;
+}
+
+/* Splunk's stylesheet gives every <pre> a light background and border; both come from the palette, and a
+   long line wraps so a 1,024-character URL or body never widens the page. */
+#restcollector-inputs .rc-test-text {
+    margin: 0 0 4px;
+    padding: 6px 8px;
+    max-width: 100%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: monospace;
+    color: var(--rc-input-fg);
+    background: var(--rc-input-bg);
+    border: 1px solid var(--rc-grid);
+    border-radius: 3px;
+}
+
+#restcollector-inputs .rc-test-record {
+    margin: 0 0 6px;
 }

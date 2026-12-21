@@ -67,7 +67,7 @@ def test_add_opens_the_form_in_place_of_the_list_from_the_address(node, tmp_path
     page = form(node, tmp_path, "#add", probe=FIELDS + [".rc-list", "legend"])
     assert page["errors"] == [], failures(page)
     assert texts(page, ".rc-form-title") == ["Add a collector"]
-    assert texts(page, "legend") == [s["label"] for s in SCHEMA["sections"]]
+    assert texts(page, "legend") == [s["label"] for s in SCHEMA["sections"]] + ["Test run"]
     assert is_hidden(probe(page, ".rc-list")[0])
     assert page["active"]["classes"] == ["rc-form-title"]
 
@@ -82,7 +82,7 @@ RETRIES = ["retry_type", "retry_interval_ms", "retry_limit", "retry_multiplier",
            "honor_retry_after", "retry_after_header", "retry_connection_timeout", "retry_connection_reset"]
 RESULTS = ["index", "sourcetype", "host", "source"]
 PLAIN = GENERAL + COLLECT + ["discover_type", "pagination_type", "account"] + RETRIES + ["state_tracking"] + RESULTS + \
-    ["request_timeout"]
+    ["safe_headers", "request_timeout"]
 
 
 def in_form_order(names):
@@ -164,7 +164,7 @@ def test_every_setting_has_a_label_its_setting_name_help_and_a_place_for_a_probl
     page = form(node, tmp_path, probe=["label", ".rc-help", ".rc-field-error", ".rc-setting-name", ".rc-input", ".rc-checkbox"])
     assert page["errors"] == [], failures(page)
     labels = {p["attrs"]["for"] for p in probe(page, "label")}
-    assert labels == {"rc-f-" + n for n in ["name"] + NAMES}
+    assert labels == {"rc-f-" + n for n in ["name"] + NAMES} | {"rc-json-text", "rc-test-earliest", "rc-test-latest"}
     # Each control is joined to its help and its problem, so a screen reader reads them with it.
     described = {p["attrs"]["id"]: p["attrs"]["aria-describedby"] for p in probe(page, ".rc-input") + probe(page, ".rc-checkbox")}
     assert described["rc-f-collect_url"] == "rc-f-collect_url-help rc-f-collect_url-error"

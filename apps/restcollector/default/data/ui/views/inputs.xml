@@ -6,7 +6,7 @@
   first in script=: the page script asks for its module by id. ASCII only, and no
   XML declaration (both break dark mode).
 -->
-<dashboard version="1.1" script="restcollector_common.js, restcollector_collector_form.js, restcollector_inputs.js" stylesheet="restcollector.css" hideEdit="true">
+<dashboard version="1.1" script="restcollector_common.js, restcollector_test_panel.js, restcollector_collector_form.js, restcollector_state_panel.js, restcollector_inputs.js" stylesheet="restcollector.css" hideEdit="true">
   <label>Inputs</label>
   <description>The collectors that call REST APIs on a schedule and index what they return.</description>
   <row>
