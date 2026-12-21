@@ -204,10 +204,9 @@
     color: var(--ea-fg);
 }
 
-/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
-   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
-   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
-   rules below must still win. */
+/* Headers stay opaque (the header row is sticky, and rows scroll under it). A cell is
+   transparent over the wrap's own --ea-bg; the row hover rule below paints it. Keep this at the
+   specificity of the rule above so that hover rule still wins. */
 
 #easyadmin-indexes .ea-table th {
     background: var(--ea-bg);
@@ -217,11 +216,8 @@
     background: transparent;
 }
 
-/*
- * The header row is the sticky element, not each cell: a sticky cell is its own
- * stacking context, so the next column's background would paint over an angled
- * name that reaches into it.
- */
+/* The header row stays in view while the rows scroll under it. The row is the sticky element,
+   not each cell, as on Role and User management. */
 
 #easyadmin-indexes .ea-table thead {
     position: sticky;
@@ -258,21 +254,6 @@
 }
 
 #easyadmin-indexes .ea-table tbody tr:hover td {
-    background: var(--ea-hover);
-}
-
-/*
- * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
- * does not have to trace the angled names down the page: a cross-hair with the row hover above.
- * The script marks one <col> (O(1): its background is painted under every transparent cell
- * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
- * only the header and the shaded or amber cells, which have their own hover shades so
- * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
- * The name is also underlined: the header colour and the hover colour differ by a contrast of
- * about 1.07 in the light theme, and forced-colours mode drops backgrounds altogether.
- */
-
-#easyadmin-indexes .ea-table col.ea-col-hover {
     background: var(--ea-hover);
 }
 

@@ -594,6 +594,32 @@ def test_the_column_under_the_pointer_is_tinted_like_the_row(css, page):
     assert _background(css, "#easyadmin-%s .ea-table-wrap" % page) == ["var(--ea-bg)"]
 
 
+@pytest.mark.parametrize("page", ["roles", "users", "indexes", "apps", "changes"])
+def test_column_highlight_styles_exist_only_where_the_page_script_calls_it(page):
+    """Item 259: Index management carried a `col.ea-col-hover` rule and a comment naming
+    columnHighlight, though its script never calls it. A stylesheet styles the highlight if and
+    only if its page script calls it, and no comment claims a call that is not made."""
+    calls = "common.columnHighlight(" in open(os.path.join(STATIC, "easyadmin_%s.js" % page),
+                                             encoding="utf-8").read()
+    css = "easyadmin_%s.css" % page
+    styled = "ea-col-hover" in _text(css)
+    assert styled == calls, "%s %s the column highlight but its script %s it" % (
+        css, "styles" if styled else "does not style", "calls" if calls else "does not call")
+    if not calls:
+        raw = open(os.path.join(STATIC, css), encoding="utf-8").read()
+        assert "columnHighlight" not in raw and "column under the pointer" not in raw
+
+
+@pytest.mark.parametrize("page", ["roles", "users", "indexes", "apps", "changes"])
+def test_a_stylesheet_names_angled_headers_only_where_it_angles_them(page):
+    """Item 259's review: Index management's stylesheet, copied from Role management, explained
+    its sticky header by "an angled name", though no header on that page is angled."""
+    css = "easyadmin_%s.css" % page
+    raw = open(os.path.join(STATIC, css), encoding="utf-8").read()
+    if "angled" in raw:
+        assert re.search(r"transform\s*:\s*rotate\(", _text(css)), css + " names angled headers it never draws"
+
+
 def test_an_added_column_keeps_its_amber_under_the_column_highlight():
     root = "#easyadmin-roles .ea-table"
     assert _background("easyadmin_roles.css", root + " tbody td.ea-added.ea-col-hover") == ["var(--ea-added-hover)"]
