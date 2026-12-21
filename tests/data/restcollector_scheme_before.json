@@ -42,9 +42,21 @@
   false
  ],
  [
+  "capture_response_headers",
+  "Add response headers (capture_response_headers)",
+  "true or false (default false). When true, each JSON event gets the response's headers under response_headers. Accept, Content-Length, Content-Type, User-Agent, Host and the headers in Headers shown in full keep their values; every other value is indexed as ********, so no credential reaches the index.",
+  false
+ ],
+ [
+  "event_fields",
+  "Event fields (event_fields)",
+  "A JSON array of {\"name\": \"...\", \"value\": \"...\"} objects added to every JSON event, up to 50. A name is 1 to 128 letters, digits or _, starting with a letter. A value is a ${...} template that can use ${record.<field>}, ${response.status}, ${response.headers.<name>}, ${earliest}, ${latest} and, with a discover type, ${item.<field>}; secrets cannot be used. A field the record already has is replaced. A value that cannot be built for one event leaves the field out of that event and is logged.",
+  false
+ ],
+ [
   "safe_headers",
-  "Headers a test shows (safe_headers)",
-  "Header names whose values a test run shows, separated by commas. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears. A real run does not use this.",
+  "Headers shown in full (safe_headers)",
+  "Header names, separated by commas, whose values a test run shows and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
   false
  ],
  [

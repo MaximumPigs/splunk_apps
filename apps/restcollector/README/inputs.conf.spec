@@ -62,14 +62,29 @@ account = <string>
 * collector with no account. See restcollector_accounts.conf.spec.
 
 safe_headers = <string>
-* Header names, separated by commas, whose values a test run shows (for example
-* X-Request-Id, Retry-After). Accept, Content-Length, Content-Type, User-Agent and Host
-* are always shown; every other header value is hidden, and a stored secret is hidden
-* wherever it appears. Up to 50 names. A real run does not use this. Default: none.
+* Header names, separated by commas, whose values a test run shows and
+* capture_response_headers indexes (for example X-Request-Id, Retry-After). Accept,
+* Content-Length, Content-Type, User-Agent and Host are always shown; every other header
+* value is hidden, and a stored secret is hidden wherever it appears. Up to 50 names.
+* Default: none.
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
 * A whole response is also cut off after about 10 minutes.
+
+capture_response_headers = <boolean>
+* true adds the response's headers to each event that is a JSON object, as an object under
+* response_headers keyed by lower-case name. A value is shown only for Accept, Content-Length,
+* Content-Type, User-Agent, Host and the names in safe_headers; every other value is ********.
+* A header that repeats has its values joined with ", ". Default: false.
+
+event_fields = <JSON array>
+* A JSON array of {"name": "...", "value": "..."} objects, up to 50: a field added to each
+* event that is a JSON object. A name is 1 to 128 letters, digits or _, starting with a letter,
+* and is used once. A value is a ${...} template (up to 8192 characters) that can use
+* ${record.<path>}, ${response.status}, ${response.headers.<name>}, ${earliest}, ${latest}
+* and, with a discover_type, ${item.<field>}. Secrets, ${token} and ${state...} are refused.
+* A field the record already has is replaced. Default: none.
 
 data_field = <string>
 * The key, as a dotted path (for example data.items), that holds the records in a

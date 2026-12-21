@@ -37,6 +37,7 @@ import restcollector_core as rc
 import restcollector_discovercore as discover
 import restcollector_http as rc_http
 import restcollector_paginationcore as paging
+import restcollector_resultscore as resultscore
 import restcollector_retrycore as retry
 import restcollector_settingscore as settingscore
 import restcollector_statecore as state
@@ -177,6 +178,10 @@ REGISTRY = {
         lambda v: testruncore.parse_time(v, "earliest"), refusals=(collectorscore.RequestError,)),
     "restcollector_core.parse_safe_headers": reader(
         lambda v: rc.parse_safe_headers(v), takes=(NONE, TEXT), refusals=SETTING),
+    "restcollector_resultscore.parse_results": reader(
+        lambda v: resultscore.parse_results({"event_fields": v, "safe_headers": v,
+                                             "capture_response_headers": v}),
+        takes=(NONE, TEXT), refusals=SETTING),
     "restcollector_settingscore.parse_level": reader(
         lambda v: settingscore.parse_level(v), refusals=SETTING),
     "restcollector_discovercore.parse_discover": reader(

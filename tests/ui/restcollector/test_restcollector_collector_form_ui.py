@@ -141,7 +141,7 @@ def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_
     page.locator(ROOT + " .rc-add").click()
     advanced = page.locator(ROOT + ' fieldset[data-section="advanced"]')
     field = advanced.locator('[data-field="safe_headers"]')
-    expect(field.locator("label")).to_contain_text("Headers a test shows")
+    expect(field.locator("label")).to_contain_text("Headers shown in full")
     expect(field.locator(".rc-setting-name")).to_have_text("safe_headers")
     expect(field.locator(".rc-help")).to_contain_text("every other value is hidden")
     _field(page, "safe_headers").fill("X Trace")

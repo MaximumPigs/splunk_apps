@@ -38,25 +38,32 @@ import restcollector_accountscore as accountscore
 import restcollector_auth_core as auth_core
 import restcollector_collectorscore as collectorscore
 import restcollector_core as core
+import restcollector_resultscore as resultscore
 import restcollector_validation as validation
 from restcollector_statecore import RequestError, error_payload
 
 MASK = auth_core.MASK
+# Shared with the events a real run indexes (restcollector_resultscore): one rule for what a header
+# shows, so a test run and an index can never disagree about it.
+ALLOWED_HEADERS = resultscore.ALLOWED_HEADERS
+MAX_TEXT = resultscore.MAX_TEXT
+MAX_HEADERS_SHOWN = resultscore.MAX_HEADERS_SHOWN
+_clean = resultscore._clean
+redact_text = resultscore.redact_text
+truncate = resultscore.truncate
+_printable = resultscore._printable
+mask_headers = resultscore.mask_headers
 # The whole test, from the first secret read to the last request: Splunk Web gives up on a splunkd
 # call after about 30 seconds, and a longer test would fail without a clear message.
 TIME_LIMIT = 25
 MAX_ITEMS = 3
 MAX_PAGES = 2
 MAX_RECORDS = 20
-MAX_TEXT = 1024
 MAX_EXCHANGES = 40
-MAX_HEADERS_SHOWN = 50
 MAX_MESSAGES = 20
 MAX_EPOCH = 4102444800  # 2100-01-01: far enough, and small enough for every converter
 ENDPOINT_KEYS = ("name", "settings", "earliest", "latest")
 
-# The headers whose values are shown. Every other value is hidden, whatever the name.
-ALLOWED_HEADERS = frozenset(("accept", "content-length", "content-type", "user-agent", "host"))
 # A field (of a body, a query string or a sample record) whose name holds one of these, ignoring
 # case and treating - as _, is hidden: a secret the account does not store is still a secret.
 SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
@@ -141,7 +148,6 @@ def test_range(earliest, latest, previous, now, interval):
 
 # -------------------------------------------------------------- redaction
 
-_SURROGATES = re.compile("[\ud800-\udfff]")
 # ``"key": value``, ``'key': value``, ``key: value`` or ``key=value`` of text that is not valid
 # JSON or a query string (a near miss a template built, a plain-text or XML answer). The value is a
 # quoted string; or, after ``:``, the rest of the line up to the next separator, so ``Authorization:
@@ -166,21 +172,6 @@ def sensitive(name):
         return False
     text = name.lower().replace("-", "_")
     return any(part in text for part in SENSITIVE_PARTS)
-
-
-def _clean(text):
-    """No unpaired surrogate (JSON accepts ``"\\ud800"``; the answer must be encodable)."""
-    return _SURROGATES.sub(core.REPLACEMENT, text)
-
-
-def redact_text(text, redactor):
-    """``text`` with every registered secret value replaced, whatever form it appears in."""
-    return _clean(redactor.redact(text if isinstance(text, str) else str(text)))
-
-
-def truncate(text):
-    """``(text cut to MAX_TEXT characters, whether it was cut)``."""
-    return (text[:MAX_TEXT], True) if len(text) > MAX_TEXT else (text, False)
 
 
 def _mask_pairs(text):
@@ -273,27 +264,6 @@ def mask_url(url, redactor):
         query, hash_mark, fragment = query.partition("#")
         text = base + "?" + _mask_pairs(query) + hash_mark + fragment
     return redact_text(text, redactor)
-
-
-def _printable(text, limit=100):
-    return "".join(c if 32 <= ord(c) < 127 else "?" for c in str(text))[:limit]
-
-
-def mask_headers(pairs, allowed, redactor):
-    """``(headers, cut)``: ``[{"name", "value"}]`` with every value hidden but the allowed
-    headers' (and those still pass the secret replacement), at most ``MAX_HEADERS_SHOWN``; ``cut``
-    is true when headers or characters were left out."""
-    shown = []
-    cut = len(pairs) > MAX_HEADERS_SHOWN
-    for name, value in list(pairs)[:MAX_HEADERS_SHOWN]:
-        name = redact_text(_printable(name), redactor)
-        text = MASK
-        if name.lower() in ALLOWED_HEADERS or name.lower() in allowed:
-            text = redact_text(value if isinstance(value, str) else str(value), redactor)
-            text, was_cut = truncate(text)
-            cut = cut or was_cut
-        shown.append({"name": name, "value": text})
-    return shown, cut
 
 
 # --------------------------------------------------------------- the answer

@@ -47,6 +47,7 @@ import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
 import restcollector_http as http  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
+import restcollector_resultscore as resultscore  # noqa: E402
 import restcollector_retrycore as retry  # noqa: E402
 import restcollector_schema as schema  # noqa: E402
 import restcollector_secrets as secrets  # noqa: E402
@@ -231,7 +232,7 @@ class _Run(object):
     """What one run shares between discover and its collect tasks."""
 
     def __init__(self, stanza, name, writer, flush, session, send, earliest, latest, retried,
-                 tracking=None, limits=None, redactor=None):
+                 tracking=None, limits=None, redactor=None, results=None):
         self.stanza = stanza
         self.name = name
         self.writer = writer
@@ -249,6 +250,8 @@ class _Run(object):
         # with the module's.
         self.limits = limits
         self.redactor = redactor
+        # The result settings of this run (a resultscore.Applier), or None when neither is on.
+        self.results = results
 
 
 class _StateFailure(Exception):
@@ -396,6 +399,20 @@ def _to_sink(call, item, *args):
         raise _Fatal(exc)
 
 
+def _with_results(run, add, item, status, headers):
+    """``add`` followed by the result settings (response headers, event fields) for one page.
+    The response's context is built once per page, not per record."""
+    ctx = {"earliest": run.earliest, "latest": run.latest,
+           "response": resultscore.response_context(status, headers, run.results.settings.allowed,
+                                                run.redactor or redactor)}
+    if item is not None:
+        ctx["item"] = item
+
+    def apply(record):
+        return run.results.apply(add(record) if add else record, ctx)
+    return apply
+
+
 def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
     """The page loop of one collect request (or of one discovered item's).
 
@@ -428,11 +445,16 @@ def _collect_pages(run, settings, pagination, item=None, add=None, unit=None):
             pager = paging.Pager(pagination, prepared.url, _first_pairs(prepared, settings))
         parsed = core.parse_body(response.body, response.content_type)
         headers = response.headers
+        status = response.status
         response = None
+        page_add = _with_results(run, add, item, status, headers) if run.results is not None else add
+        if run.results is not None and not parsed.is_json and parsed.text.strip():
+            # iter_records_from never calls ``add`` for text, so count it here for the warning.
+            run.results.not_json()
         # An iterator: each record is serialised just before it is written,
         # so only one serialised copy is held at a time.
         records = core.iter_records_from(
-            parsed, settings.data_field, add,
+            parsed, settings.data_field, page_add,
             (lambda record: unit.observer.observe(record, run.latest)) if unit else None)
         page_count = 0
         for record in records:
@@ -635,6 +657,7 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     retried = [0]
     progress = _Progress()
     tracking = None
+    applier = None
     marked = False
     marker = None
     redactor.clear()
@@ -661,6 +684,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         timeout = settings.timeout
         policy = retry.parse_retry(params)
         state_settings = statecore.parse_state(params)
+        wanted = resultscore.parse_results(params, item_fields=discover.type != "none")
+        if wanted.capture_headers or wanted.fields:
+            applier = resultscore.Applier(wanted)
         if state_settings.enabled:
             tracking = _Tracking(stanza, name, state_settings, open_store, wall)
         budget = retry.run_budget(settings.interval)
@@ -735,7 +761,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                         "covering one interval instead", name)
             previous = None
         earliest, latest = core.time_range(previous, now, settings.interval)
-        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried, tracking)
+        run = _Run(stanza, name, writer, flush, session, send, earliest, latest, retried, tracking,
+                   results=applier)
         run.progress = progress
 
         if discover.type == "none":
@@ -805,6 +832,9 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
                             "it expires when the run's time limit passes", name)
         if tracking:
             tracking.log_skipped()
+        if applier:
+            for line in applier.warnings():
+                log.warning("collector %s: %s", name, line)
         redactor.clear()
 
 

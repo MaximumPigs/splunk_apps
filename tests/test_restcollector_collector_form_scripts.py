@@ -80,7 +80,7 @@ GENERAL = ["name", "interval"]
 COLLECT = ["collect_url", "collect_method", "collect_params", "collect_headers", "data_field"]
 RETRIES = ["retry_type", "retry_interval_ms", "retry_limit", "retry_multiplier", "retry_max_interval_ms", "retry_codes",
            "honor_retry_after", "retry_after_header", "retry_connection_timeout", "retry_connection_reset"]
-RESULTS = ["index", "sourcetype", "host", "source"]
+RESULTS = ["index", "sourcetype", "host", "source", "capture_response_headers", "event_fields"]
 PLAIN = GENERAL + COLLECT + ["discover_type", "pagination_type", "account"] + RETRIES + ["state_tracking"] + RESULTS + \
     ["safe_headers", "request_timeout"]
 

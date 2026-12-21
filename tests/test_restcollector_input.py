@@ -414,7 +414,7 @@ def test_the_scheme_lists_every_setting_with_a_description():
             for a in xml.iter("arg")}
     expected = {"collect_url", "collect_method", "collect_verb", "collect_body",
                 "collect_params", "collect_headers", "request_timeout", "data_field",
-                "account", "safe_headers"}
+                "account", "safe_headers", "capture_response_headers", "event_fields"}
     expected |= set(pagination.SETTING_NAMES)
     expected |= set(discovercore.SETTING_NAMES)
     expected |= set(retry.SETTING_NAMES)

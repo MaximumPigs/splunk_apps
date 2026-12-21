@@ -28,6 +28,7 @@ import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_paginationcore as paging
+import restcollector_resultscore as resultscore
 import restcollector_retrycore as retry
 import restcollector_schema as schema
 import restcollector_statecore as statecore
@@ -79,8 +80,9 @@ def check_collector(parameters, read_account, warn=None, typed=True):
     discovercore.parse_discover(parameters, settings, auth if known else None)
     retry.parse_retry(parameters)
     statecore.parse_state(parameters)
-    # Only a test run reads it, but a bad list is refused here like any other setting.
-    core.parse_safe_headers(parameters.get("safe_headers"))
+    # The result settings (event_fields and its templates, the header list, the flag) are refused
+    # here with their own messages, before the typed rules.
+    resultscore.parse_results(parameters, item_fields=discovercore.discover_type(parameters) != "none")
     # Last, so every setting the parsers know keeps its own message; this adds the common settings
     # (index, host, source, sourcetype) and the rules only the schema holds. ``typed=False`` is for
     # the test that holds the schema's rules against the parsers'.

@@ -16,6 +16,7 @@ import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_http as http
 import restcollector_paginationcore as paginationcore
+import restcollector_resultscore as resultscore
 import restcollector_retrycore as retrycore
 import restcollector_schema as schema
 import restcollector_statecore as statecore
@@ -123,6 +124,11 @@ def expected_limits():
         "A body": ["%s characters" % number(core.MAX_BODY_LENGTH)],
         "Parameters and headers of a collector": ["%d parameters" % core.MAX_PAIRS["collect_params"],
                                                    "%d headers" % core.MAX_PAIRS["collect_headers"]],
+        "Event fields and captured headers": [
+            "%d fields" % resultscore.MAX_EVENT_FIELDS,
+            "%s characters a value" % number(resultscore.MAX_FIELD_VALUE),
+            "%d headers" % resultscore.MAX_HEADERS_SHOWN,
+            "%s characters a value" % number(resultscore.MAX_TEXT)],
     }
 
 

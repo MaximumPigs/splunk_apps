@@ -200,7 +200,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_body` | | The body for `post_with_body` and `other`. Up to 65,536 characters. `Content-Type` is `application/json` when the body starts with `{` or `[`, otherwise `text/plain; charset=utf-8`, unless `collect_headers` sets one. |
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
-| `safe_headers` | blank | Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows; see "Test run". Up to 50 names and 1,024 characters. A real run does not use it. |
+| `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
@@ -209,6 +209,8 @@ of seconds from 1 to 300` points at the field to correct.
 | `sourcetype` | `restcollector` | The source type of every event. |
 | `host` | blank | The host of every event. Blank: the host name Splunk gives the input. |
 | `source` | blank | The source of every event. Blank: `restcollector://<name>`. |
+| `capture_response_headers` | `false` | `true` adds the response's headers to each JSON event under `response_headers`; every value is `********` except the always-shown headers and those in `safe_headers`. See "Results". |
+| `event_fields` | blank | A JSON array of `{"name": "...", "value": "..."}` objects, up to 50: a field added to each JSON event, its value a `${...}` template. A name is 1 to 128 letters, digits or `_`, starting with a letter. See "Results". |
 | `pagination_type` | `none` | `none`, `response_body`, `response_header`, `rfc5988`, `offset_limit` or `page_size`. See "Pagination". |
 | `response_attribute` | | `response_body`: the dotted path of the next-page value (`meta.paging.next`). `response_header`: the header name (`X-Next-Page`). Required for those two types. |
 | `next_parameter` | blank | `response_body` and `response_header` only: the request parameter that carries a next-page value that is not a URL (`cursor`, for an API that returns `next` and reads `cursor`). Blank: named after the last part of `response_attribute`. See "Pagination". |
@@ -315,7 +317,9 @@ refused. `${id}` and the fields of an item work when a
 that names `discover_type`. `${state.<key>}` is the saved state (see "Saved state") and
 works in the collect settings when `state_tracking` is `true`; without it, it is refused with a
 message that names `state_tracking`. `${secret}` needs a name (`${secret:<name>}`); without one it is refused
-when the input is saved. A literal `${` is written `$${`; a `$` not followed by `{` is
+when the input is saved. `event_fields` (see "Results") has its own placeholders: `${record.<path>}`, `${response.status}`,
+`${response.headers.<name>}`, `${earliest}`, `${latest}` and, with a discover type, `${item.<field>}`; it refuses
+`${secret:...}`, `${token}`, `${username}`, `${password}`, `${state...}` and a bare `${id}`. A literal `${` is written `$${`; a `$` not followed by `{` is
 ordinary text.
 
 **Filters** are chained after a `|`, left to right, and all times are UTC:
@@ -534,6 +538,56 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
   says so. The limit is fixed.
 * Control characters XML cannot carry are replaced with U+FFFD, so one odd
   response cannot make Splunk reject the whole stream.
+
+### Response headers and event fields
+
+Two settings add to each event. Both add only to a record that is a JSON object: a response that is
+not JSON, and a record that is a number, text or an array, is indexed as it always was, and the run
+logs one `WARNING` (`collector orders: 3 record(s) are not JSON objects, so event_fields and
+response_headers were not added to them`). With both off, which is the default, events are exactly
+what they were.
+
+**`capture_response_headers`** (`true`) adds the headers of the response each record came from, as
+an object under the reserved key `response_headers`, named in lower case:
+
+```
+{"id":"1","response_headers":{"content-type":"application/json","cache-control":"********","x-next-cursor":"c3"}}
+```
+
+* The value of a header is shown only for `Accept`, `Content-Length`, `Content-Type`, `User-Agent`,
+  `Host` and the names in `safe_headers` (**Headers shown in full**). Every other value is the text
+  `********`, whatever its name, so a `Set-Cookie` or a token header never reaches an index unless an
+  administrator lists it in `safe_headers`. This is the same rule a test run applies (see "Test
+  run", rules 1 and 2), run by the same code: a stored secret is replaced even in a shown header.
+  List only headers that hold nothing private.
+* A header that repeats has its values joined with `, `. At most 50 headers are added, and a value is
+  cut to 1,024 characters.
+* A key `response_headers` that the record already has is replaced.
+* Search it with `| spath` or, as `KV_MODE = json` extracts it, by its path:
+  `index=main sourcetype=restcollector | stats count by response_headers.content-type`.
+
+**`event_fields`** adds a field to each event for each entry of a JSON array, for example
+`[{"name": "region", "value": "${item.region}"}, {"name": "window_end", "value": "${latest|iso8601}"}]`.
+
+* A name is 1 to 128 letters, digits or `_`, starting with a letter, so `_time`, `_raw` and the like
+  cannot be overwritten. A name used twice, and `response_headers`, are refused. A field the record
+  already has under the same name is replaced by the configured one.
+* A value is a template (see "Templates and conditions"). It can use `${record.<path>}` (the record
+  as it is indexed, with a discovered item's fields), `${response.status}`,
+  `${response.headers.<name>}` (the header's name in any case, with the same hidden values as above,
+  whether or not `capture_response_headers` is on), `${earliest}`, `${latest}` and, with a discover
+  type, `${item.<field>}`. `${secret:...}`, `${token}`, `${username}`, `${password}` and
+  `${state...}` are refused when the collector is saved, because anyone who can search the index can
+  read an event.
+* The value is always text (`"200"`, not `200`) and at most 8,192 characters.
+* A template that fails for one event (a time filter on a value that is not a time, or a value over
+  the limit) leaves that field out of that event only; the event is still indexed. The run logs one
+  `WARNING` for each such field: `collector orders: event_fields: region was left out of 3 event(s):
+  position 1: ...`. The message holds the reason and never a value.
+* A bad template is refused when the collector is saved, naming `event_fields`, the entry and its
+  field name, for example `event_fields: entry 1 (region): the value: position 3: ...`.
+
+The **Test** button's sample shows both as they would be indexed.
 
 ## Saved state
 
@@ -929,7 +983,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
-   cannot show a value that holds a secret: step 1 still applies.
+   cannot show a value that holds a secret: step 1 still applies. `capture_response_headers` uses this
+   rule for the headers it indexes (see "Results").
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
    ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
    `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
@@ -937,8 +992,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
    `<name>value</name>`; a query string's `;` separates fields as `&` does. A real run indexes the records
-   as the API sent them; a test shows these fields hidden, so a sample is not what the index would
-   hold. A body that is not text shows only its size, and one nested too deeply to be checked is
+   as the API sent them (plus `response_headers` and `event_fields` when set); a test shows these
+   fields hidden, so a sample is not what the index would hold. A body that is not text shows only its size, and one nested too deeply to be checked is
    not shown.
 
 **Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
@@ -1358,6 +1413,7 @@ the setting that moves a limit; a limit with none is fixed.
 | A URL | 8192 characters | none | "Settings" |
 | A body | 65,536 characters | none | "Settings" |
 | Parameters and headers of a collector | 100 parameters, 50 headers | none | "Settings" |
+| Event fields and captured headers | 50 fields, 8,192 characters a value; 50 headers, 1,024 characters a value | none | "Results" |
 
 A run that one of these stops says so in the log. A response over the size limit, or a run that runs
 out of time, fails: the time range does not move, so the next run covers the same window again.
@@ -1381,6 +1437,12 @@ index=_internal source=*restcollector.log "collector <name>:"
 the server asked to wait 120 s, more than the 20 s a run waits; the next run tries again`, and the
 next run covers the same window again, so nothing is lost. To stop it happening: raise `interval`, lower `page_limit` or `record_limit` so a run asks
 for less, or change the `retry_*` settings (see "Retries").
+
+**`event_fields` or `response_headers` missing from events.** The run logged `N record(s) are not JSON
+objects, so event_fields and response_headers were not added to them` (the API answers with text, or
+with an array of plain values): neither setting changes such an event. Or it logged `event_fields:
+<field> was left out of N event(s): position P: <reason>`: that template failed for those events.
+Check it with **Test**, which shows the same lines under its messages, or turn the setting off.
 
 **Certificate errors.** The line is `collector orders: failed: the TLS connection failed or the
 server's certificate was not trusted; check the certificate chain and the host name`. It is never
