@@ -811,7 +811,8 @@
     width: 200px;
 }
 
-/* Owner names come from users and can be long: cap the menu rather than let it push the toolbar. */
+/* Owner names come from users and can be long: cap the menu rather than let it push the toolbar.
+   The chosen owner's full name starts the menu's title. */
 #easyadmin-apps .ea-toolbar .ea-owner-filter,
 #easyadmin-apps .ea-toolbar .ea-sharing-filter {
     max-width: 200px;

@@ -1904,20 +1904,39 @@ require([
         if (complete) { entries.push(['missing', 'Owner no longer exists']); }
         var listed = newMap();
         $.each(state.owners, function (i, owner) {
-            listed[owner.toLowerCase()] = true;
+            listed[owner.toLowerCase()] = owner;
             entries.push(['user:' + owner, owner + (ownerMissing(owner) ? ' (no longer exists)' : '')]);
         });
-        // The owner chosen may own nothing now (everything was re-owned): keep it, so the choice shows
-        // and the page says nothing matches, rather than quietly widening to every owner.
-        if (state.ownerFilter.indexOf('user:') === 0 && !listed[state.ownerFilter.slice(5).toLowerCase()]) {
-            entries.push([state.ownerFilter, state.ownerFilter.slice(5)]);
+        if (state.ownerFilter.indexOf('user:') === 0) {
+            var spelling = listed[state.ownerFilter.slice(5).toLowerCase()];
+            if (spelling) {
+                // Owners match ignoring case, and a reload may list the chosen one in another case: take
+                // that spelling, or no option matches the choice and the menu shows none.
+                state.ownerFilter = 'user:' + spelling;
+            } else {
+                // The owner chosen may own nothing now (everything was re-owned): keep it, so the choice shows
+                // and the page says nothing matches, rather than quietly widening to every owner.
+                entries.push([state.ownerFilter, state.ownerFilter.slice(5)]);
+            }
         }
         var title = complete ?
             'Owner no longer exists: owned by someone who is not among the users Splunk lists. ' +
                 'Objects owned by nobody or splunk-system-user are never counted.' :
             'Finding objects whose owner no longer exists needs the edit_user and admin_all_objects capabilities.';
-        return filterMenu('ea-owner-filter', 'owner-filter', 'Filter objects by owner', title, entries,
-            state.ownerFilter, function (value) { state.ownerFilter = value; });
+        // The menu is capped in width, so a long owner name is cut short: the title starts with all of it.
+        // The label comes from the entries, not the DOM, and goes in as attribute text. A change does not
+        // redraw the menu, so the change handler sets the title again.
+        var ownerTitle = function (value) {
+            var label = null;
+            $.each(entries, function (i, entry) { if (entry[0] === value) { label = entry[1]; } });
+            return value.indexOf('user:') === 0 && label !== null ? 'Owner: ' + label + '. ' + title : title;
+        };
+        var $menu = filterMenu('ea-owner-filter', 'owner-filter', 'Filter objects by owner',
+            ownerTitle(state.ownerFilter), entries, state.ownerFilter, function (value) {
+                state.ownerFilter = value;
+                $menu.attr('title', ownerTitle(value));
+            });
+        return $menu;
     }
 
     function renderSharingMenu() {

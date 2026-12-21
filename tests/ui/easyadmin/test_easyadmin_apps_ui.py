@@ -16,6 +16,7 @@ from playwright.sync_api import expect
 
 from splk import ux as splk_ux
 from splk.rest import SplunkError
+from splk.sandbox import new_name
 from easyadmin_panel_sections import expand_panel_sections
 
 APP = "easyadmin"
@@ -3196,6 +3197,34 @@ def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_vi
             sandbox_client.request("DELETE", "/servicesNS/admin/search/admin/macros/%s" % q(private))
         except SplunkError:
             pass
+
+
+def test_a_long_owner_name_is_cut_short_and_shown_in_full_on_hover(open_view, macro, sandbox, sandbox_client, shot):
+    """The Owner menu is capped at 200px, so a long name is cut short with an ellipsis; the chosen owner's whole
+    name starts the menu's title, and "Any owner" takes it away again (the menu is not redrawn on a change)."""
+    name = new_name("easyadmin_ui_owner") + "_" + "x" * 24
+    assert len(name) >= 55, name
+    user, _password = sandbox.create_user(roles=["user"], name=name)
+    assert user == name
+    shared = macro()
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(shared),
+                           {"sharing": "app", "owner": user, "perms.read": "*", "perms.write": "admin"})
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _choose(page, OWNER_MENU, "user:" + user, "data-owner-filter", "user:" + user)
+    menu = page.locator(OWNER_MENU)
+    expect(menu).to_have_attribute("title", re.compile("^" + re.escape("Owner: " + user + ". ")))
+    assert menu.bounding_box()["width"] <= 200
+    # The premise: the name does not fit in 200px, so only the title can show it all.
+    fits = page.evaluate(
+        "([text, el]) => { const c = document.createElement('canvas').getContext('2d');"
+        " c.font = getComputedStyle(document.querySelector(el)).font; return c.measureText(text).width; }",
+        [user, "#easyadmin-apps select.ea-owner-filter"])
+    assert fits > 200, fits
+    shot(page, "app_management_owner_menu_long")
+    _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+    expect(menu).not_to_have_attribute("title", re.compile(re.escape(user)))
+    expect(menu).to_have_attribute("title", re.compile("^Owner no longer exists: "))
 
 
 def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, macro, shot):

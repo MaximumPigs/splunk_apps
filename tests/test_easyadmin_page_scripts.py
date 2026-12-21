@@ -3366,6 +3366,82 @@ def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, 
     assert "nobody or splunk-system-user are never counted" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
 
 
+# The menu is capped at 200px, so a long owner name is cut short: the chosen owner's full name starts the title.
+MISSING_EXPLANATION = ("Owner no longer exists: owned by someone who is not among the users Splunk lists. "
+                       "Objects owned by nobody or splunk-system-user are never counted.")
+CAPABILITIES_EXPLANATION = "Finding objects whose owner no longer exists needs the edit_user and admin_all_objects capabilities."
+
+
+def owner_title(page):
+    return page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_the_owner_menu_title_starts_with_the_chosen_owners_full_name(node, tmp_path):
+    long_name = "a" * 60
+    model = owned_model(owners=(long_name, "bob"), users=["admin", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[pick(OWNER_MENU, "user:" + long_name)],
+                    probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: " + long_name + " (no longer exists). " + MISSING_EXPLANATION, owner_title(page)
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    steps=[pick(OWNER_MENU, "user:bob")], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: bob. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_title_names_the_owner_before_the_capabilities_sentence_without_a_users_list(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin"], complete=False),
+                    steps=[pick(OWNER_MENU, "user:bob")], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: bob. " + CAPABILITIES_EXPLANATION, owner_title(page)
+
+
+@pytest.mark.parametrize("back", ["any", "missing"])
+def test_the_owner_menu_title_drops_the_name_when_any_owner_or_missing_is_chosen(node, tmp_path, back):
+    # The menu is not redrawn on a change, so the change handler must set the title again.
+    model = owned_model(users=["admin", "alice", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU],
+                    steps=[pick(OWNER_MENU, "user:alice"), pick(OWNER_MENU, back)])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == MISSING_EXPLANATION, owner_title(page)
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU],
+                    steps=[pick(OWNER_MENU, "user:alice"), pick(OWNER_MENU, "user:bob")])
+    assert owner_title(page) == "Owner: bob. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_title_keeps_the_chosen_owner_through_a_redraw(node, tmp_path):
+    # alice owns nothing after the reload: the menu keeps her from state, and her name still starts the title.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("bob", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:alice"), RELOAD], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert owner_title(page) == "Owner: alice. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_follows_the_owners_new_spelling_after_a_reload(node, tmp_path):
+    # Owners match ignoring case, so a reload that lists "Alice" only as "alice" keeps the choice: the menu
+    # must still show it (not a blank menu) and its title must still name the owner.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("Alice", "bob"), users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("alice", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:Alice"), RELOAD], probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert ("user:alice", "alice") in options(page) and ("user:Alice", "Alice") not in options(page), options(page)
+    assert page["probes"][OWNER_MENU][0]["value"] == "user:alice", page["probes"][OWNER_MENU][0]
+    assert owner_title(page) == "Owner: alice. " + MISSING_EXPLANATION, owner_title(page)
+    assert "owner alice" in page["root_text"], page["root_text"]
+
+
+def test_an_owner_name_with_markup_is_text_in_the_menu_title(node, tmp_path):
+    name = "<img src=x onerror=alert(1)>"
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=(name, "bob"), users=["admin", "bob"]),
+                    steps=[pick(OWNER_MENU, "user:" + name)], probe=["img", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["img"] == []
+    assert owner_title(page).startswith("Owner: " + name + " (no longer exists). "), owner_title(page)
+
+
 # ------------------------------------------------------ disable and enable
 
 DISABLE = 'button[data-fid="disable-selected"]'
