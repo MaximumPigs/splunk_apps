@@ -14,8 +14,8 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-"""Collectors in splunkd, through the vendored Splunk SDK, and each one's
-last-run record on disk.
+"""Collectors in splunkd, through the vendored Splunk SDK, and the files each one
+leaves on disk (its last-run record and its time-range checkpoint).
 
 A collector is a ``restcollector://<name>`` input stanza. Every call is made
 with the signed-in user's own session key, so splunkd decides what the caller
@@ -253,11 +253,12 @@ def make_collectors(server_uri, session_key, transport=None):
 
 
 class LastRuns(object):
-    """The last-run records the input writes beside its checkpoints.
+    """The files the input keeps beside its checkpoints for a collector: its last-run record and
+    its time-range checkpoint.
 
-    A collector's name becomes a file only through ``core.status_name`` (a hash),
-    and a record is read up to ``MAX_LAST_RUN_BYTES`` only. The caller passes
-    names its own listing returned."""
+    A collector's name becomes a file only through ``core.checkpoint_name`` and
+    ``core.status_name`` (hashes), and a record is read up to ``MAX_LAST_RUN_BYTES`` only. The
+    caller passes names its own listing returned."""
 
     def __init__(self, directory):
         self._directory = directory
@@ -275,9 +276,22 @@ class LastRuns(object):
             return None
         return text if len(text) <= core.MAX_LAST_RUN_BYTES else None
 
-    def delete(self, name):
-        """Remove the record; one that is already gone is fine."""
-        try:
-            os.remove(self._path(name))
-        except FileNotFoundError:
-            pass
+    def forget(self, name):
+        """Remove the collector's time-range checkpoint and last-run record, so a collector made
+        under this name again starts as a first run (one interval) and shows "Not run yet". A file
+        that is already gone is fine. Both are tried whatever the first does; the first ``OSError``
+        is then raised so the caller can say so.
+
+        The run marker is left: it belongs to a process that may still run and expires by itself.
+        Saved state (KV) is kept, as Splunk's own delete keeps it."""
+        first = None
+        for filename in (core.checkpoint_name(STANZA_PREFIX + name),
+                         core.status_name(STANZA_PREFIX + name)):
+            try:
+                os.remove(os.path.join(self._directory, filename))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                first = first or exc
+        if first is not None:
+            raise first

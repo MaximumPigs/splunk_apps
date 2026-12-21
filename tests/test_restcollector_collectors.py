@@ -265,7 +265,7 @@ def test_a_last_run_record_is_read_by_a_hash_never_a_name(tmp_path):
     assert core.decode_last_run(runs.read("orders"))["records"] == 7
     for name in ("../orders", "/etc/passwd", "a/../orders", "\ud800", "x" * 5000):
         assert runs.read(name) is None
-        runs.delete(name)  # never raises, never leaves the directory
+        runs.forget(name)  # never raises, never leaves the directory
     assert [p.name for p in tmp_path.iterdir()] == [core.status_name("restcollector://orders")]
 
 
@@ -282,12 +282,40 @@ def test_a_record_over_the_cap_a_directory_or_garbage_bytes_reads_as_none(tmp_pa
     assert store.LastRuns(str(tmp_path / "missing")).read("orders") is None
 
 
-def test_delete_removes_the_record_and_a_missing_one_is_fine(tmp_path):
+def _files(directory, name):
+    stanza = "restcollector://" + name
+    return (directory / core.checkpoint_name(stanza), directory / core.status_name(stanza),
+            directory / core.running_name(stanza))
+
+
+def test_forget_removes_the_time_range_and_the_last_run_of_that_name_only(tmp_path):
     runs = store.LastRuns(str(tmp_path))
-    (tmp_path / core.status_name("restcollector://orders")).write_text("{}")
-    runs.delete("orders")
-    runs.delete("orders")
+    checkpoint, record, marker = _files(tmp_path, "orders")
+    other = _files(tmp_path, "other")
+    for path in (checkpoint, record, marker) + other:
+        path.write_text("{}")
+    runs.forget("orders")
+    assert not checkpoint.exists() and not record.exists()
+    # The marker belongs to a process that may still run; another collector's files are its own.
+    assert marker.exists() and all(path.exists() for path in other)
+
+
+def test_forget_of_files_that_are_not_there_is_fine(tmp_path):
+    runs = store.LastRuns(str(tmp_path))
+    runs.forget("orders")
+    runs.forget("orders")
+    store.LastRuns(str(tmp_path / "missing")).forget("orders")
     assert list(tmp_path.iterdir()) == []
+
+
+def test_forget_tries_both_files_and_then_says_one_could_not_be_removed(tmp_path):
+    runs = store.LastRuns(str(tmp_path))
+    checkpoint, record, _ = _files(tmp_path, "orders")
+    checkpoint.mkdir()  # a directory where the file should be: os.remove refuses it
+    record.write_text("{}")
+    with pytest.raises(OSError):
+        runs.forget("orders")
+    assert not record.exists()
 
 
 # ----------------------------------------------------------------- settings

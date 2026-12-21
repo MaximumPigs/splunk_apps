@@ -72,9 +72,9 @@ filter box narrows the list by name, host, index or account.
 * **Saved state** opens a collector's saved state in place of the list (see "Saved state" below). The
   address becomes `#state=<name>`, so reloading the page reopens it.
 * **Enable toggle** turns a collector on or off.
-* **Delete** asks first, then removes the collector and its last-run record. Its saved state and
-  its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
-  same name carries on from them.
+* **Delete** asks first, then removes the collector, its last-run record and its time range, so a
+  new collector with the same name starts as a first run (one interval). Its saved state is kept
+  and is used again by a new collector with the same name.
 * The list shows only the URL's host, never its path or query (a query can hold an API key); a
   collector whose URL starts with a template shows no host.
 * A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
@@ -114,7 +114,8 @@ the settings table below and in messages) and its help text.
   warning, because whether an index exists differs between search heads and indexers.
 * A new collector (Add or Clone) is created in this app, enabled. Clone opens the form filled with
   the source's settings and a blank name; nothing of the source's saved state or last run is
-  copied. An edit leaves a collector enabled or disabled as it was.
+  copied. A time range or last run left by a deleted collector of the same name is removed first,
+  so the new collector's first run covers one interval. An edit leaves a collector enabled or disabled as it was.
 * Leaving the form with unsaved changes (Cancel, Back, another address, closing the tab) asks
   first.
 * **Test run** is the last section, under both views: press **Test** to try the settings as they are on
@@ -279,7 +280,12 @@ values, header values and the body, by whole **epoch seconds**. Each run covers
 from the end of the previous successful run to now; the first run covers one
 `interval` back from now. A run that fails does not move the range on, so the
 next run covers the window again. The end of the last range is kept in a small
-file in the input's checkpoint directory, written after the events. Any other
+file in the input's checkpoint directory, written after the events. Deleting a
+collector on the Inputs page, or adding or cloning one there, removes a range left
+under that name, so the new collector starts with one `interval`. A collector deleted
+and created again in Settings > Data inputs runs no app code, so the new one continues
+from where the old one stopped, which can be days or weeks back; create it on the
+Inputs page instead, or give it a new name. Any other
 `${...}` is a template (see below); an unknown name is refused, never sent as typed.
 
 ## Templates and conditions
@@ -1579,7 +1585,11 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   character, NUL or unpaired surrogate), is refused with 403 for a caller without `admin`,
   `sc_admin` or `admin_all_objects` before anything is sent to splunkd, and acts on the collector in
   its own app. The last-run records are read only for collectors the caller's own listing returned,
-  by a hash of the name, at most 4096 bytes. A splunkd error is reported by its HTTP status only.
+  by a hash of the name, at most 4096 bytes. A delete, add or clone removes the time range and
+  last-run record of that one name, through the same hash, and only after splunkd confirmed the
+  delete or the name was found free; a removal that fails is logged by collector name and error
+  class, never by path, and does not fail the action. A splunkd error is reported by its HTTP
+  status only.
 * **The test endpoint** (`/services/restcollector/testrun`) refuses everyone but `admin`,
   `sc_admin` and `admin_all_objects` before reading a secret or sending a request, calls splunkd
   with the caller's own session (which never goes to the API), and sends only the requests a real
