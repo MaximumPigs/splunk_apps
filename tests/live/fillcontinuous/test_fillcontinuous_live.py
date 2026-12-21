@@ -443,6 +443,13 @@ def _error_text(splunk, spl):
     return _refusal(splunk, spl)[0]
 
 
+def _command_message(text):
+    """The command's own words, without the prefix splunkd puts in front of them."""
+    prefix = "Error in 'fillcontinuous' command: "
+    assert prefix in text, text
+    return text.split(prefix, 1)[1]
+
+
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
     # Two rows 2,000 hours apart at span=1s: 7.2 million buckets, far over 100,000.
     spl = (
@@ -461,6 +468,83 @@ def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk
     assert "time buckets" in text, text
     assert "raise maxbuckets" in text, text
     assert "100000" in text, text
+
+
+# Unbinned rows 0.5 s apart, then one a day later: the most common gap is
+# 0.5 s, which would need 172,800 buckets (item 322). A gap that is exact in
+# binary, so the inferred span reads the same however splunkd rounds a time.
+UNBINNED = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + if(n==4, 86400, n*0.5), host=\"a\" | table _time host" % T0
+)
+
+
+def test_an_inferred_span_over_the_bucket_limit_says_it_was_inferred_and_to_bin(splunk):
+    text, rows = _refusal(splunk, UNBINNED + " | fillcontinuous by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=500ms from the gaps between rows"), text
+    assert "needs more than 100000 time buckets" in text, text
+    # The advice comes last and splunkd cuts a command's error at 256 characters.
+    assert text.rstrip().endswith(
+        "Bin the rows first, for example bin _time span=1h, or give span=."), text
+    assert "maxbuckets" not in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_an_inferred_span_over_a_lowered_bucket_limit_still_offers_maxbuckets(splunk):
+    text = _command_message(_error_text(splunk, UNBINNED + " | fillcontinuous maxbuckets=10 by host"))
+    assert text.startswith("fillcontinuous inferred span=500ms"), text
+    assert text.rstrip().endswith("give span=, or raise maxbuckets (up to 100000)."), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_a_span_that_was_given_keeps_the_bucket_limit_wording(splunk):
+    text = _command_message(_error_text(splunk, UNBINNED + " | fillcontinuous span=1ms by host"))
+    assert text.startswith("Filling this range at span=0.001 would need more than"), text
+    assert "inferred" not in text, text
+
+
+def test_an_inferred_span_over_maxrows_says_it_was_inferred_and_to_bin(splunk):
+    # Two unbinned times 0.5 s apart, each for two hosts: 2 buckets x 2 series, 4 rows.
+    spl = (
+        "| makeresults count=4 | streamstats count as n "
+        "| eval _time=%d + if(n>2, 0.5, 0), host=if(n%%2==0, \"a\", \"b\") "
+        "| table _time host | fillcontinuous maxrows=3 by host" % T0
+    )
+    text, rows = _refusal(splunk, spl)
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=500ms from the rows;"), text
+    assert "2 bucket(s) across 2 series would produce 4 rows, over the 3 row limit." in text, text
+    assert text.rstrip().endswith(
+        "Bin the rows first, for example bin _time span=1h, give span=, "
+        "or group by fewer fields."), text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_an_inferred_span_of_an_hour_or_more_over_maxrows_does_not_advise_binning(splunk):
+    # SPARSE has one gap, 2 h: an inferred span of 2h, 2 buckets over 2 hosts, 4
+    # rows. Binning at 1h would make that worse, so a wider span is the advice.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous maxrows=3 by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=2h from the rows;"), text
+    assert "2 bucket(s) across 2 series would produce 4 rows, over the 3 row limit." in text, text
+    assert text.rstrip().endswith(
+        "Give a wider span=, narrow the time range, or group by fewer fields."), text
+    assert "bin _time" not in text, text
+    assert rows == [], rows
+
+
+def test_an_inferred_span_of_an_hour_or_more_over_the_bucket_limit_does_not_advise_binning(splunk):
+    # SPARSE's inferred 2h needs 2 buckets; maxbuckets=1 refuses them.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous maxbuckets=1 by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=2h from the gaps between rows"), text
+    assert text.rstrip().endswith(
+        "Give a wider span=, narrow the time range, or raise maxbuckets (up to 100000)."), text
+    assert "bin _time" not in text, text
+    assert rows == [], rows
 
 
 # ---------------------------------------------------------------------------
@@ -1216,6 +1300,62 @@ def test_unbinned_events_with_no_span_are_warned_about_with_the_inferred_span(sp
     assert "not a whole number of span=" in text and "(inferred)" in text, body
     assert "Run bin _time span=" in text and "or match the span to the bin." in text, body
     assert "added " in text, body
+
+
+# Rows with microsecond timestamps: 4 gaps of 100 us and one of 250 us, so the
+# inferred span is 100 us and the last gap is off its grid.
+MICROSECOND_ROWS = (
+    "| makeresults count=5 | streamstats count as n "
+    "| eval _time=%d + case(n==1, 0, n==2, 0.0001, n==3, 0.0002, n==4, 0.0003, "
+    "true(), 0.00055), host=\"web01\" | table _time host" % T0
+)
+
+
+def test_an_off_grid_warning_for_a_microsecond_span_writes_it_as_bin_reads_it(splunk):
+    body = _run(splunk, MICROSECOND_ROWS + " | fillcontinuous by host")
+    text = _texts(body)
+    assert "not a whole number of span=100us (inferred) apart" in text, body
+    assert "Run bin _time span=100us before stats" in text, body
+    assert "0.0001s" not in text, body
+    # The advice itself is accepted by bin: it bins the rows rather than
+    # returning nothing (a bare fraction such as 0.0001s returns no rows).
+    binned = _run(splunk, MICROSECOND_ROWS + " | bin _time span=100us | stats count by host")
+    assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
+
+
+def test_the_microsecond_span_the_warning_names_can_be_given_as_span(splunk):
+    # The warning above says span=100us; given back to the command after the
+    # bin it advises, it fills the missing 100 us bucket and warns of nothing.
+    body = _run(splunk, MICROSECOND_ROWS + " | bin _time span=100us "
+                "| stats count by _time host | fillcontinuous span=100us marker=filled by host "
+                "| eval t=printf(\"%.4f\", _time - " + str(T0) + ") | table t filled count")
+    rows = body.get("results", [])
+    assert [r["t"] for r in rows] == ["0.0000", "0.0001", "0.0002", "0.0003", "0.0004",
+                                      "0.0005"], body
+    assert [r["filled"] for r in rows] == ["0", "0", "0", "0", "1", "0"], body
+    assert "not a whole number" not in _texts(body), body
+
+
+# Rows 1500 us apart with one 2000 us gap: an inferred span that bin has no bin
+# for (it takes a part of a second only when it divides one evenly).
+ODD_MICROSECOND_ROWS = (
+    "| makeresults count=5 | streamstats count as n "
+    "| eval _time=%d + case(n==1, 0, n==2, 0.0015, n==3, 0.003, n==4, 0.0045, "
+    "true(), 0.0065), host=\"web01\" | table _time host" % T0
+)
+
+
+def test_an_off_grid_warning_never_advises_a_bin_span_that_bin_does_not_run(splunk):
+    text = _texts(_run(splunk, ODD_MICROSECOND_ROWS + " | fillcontinuous by host"))
+    assert "not a whole number of span=1500us (inferred) apart" in text, text
+    assert "bin _time span=" not in text, text
+    assert text.endswith("Bin _time before stats to whole seconds or a span dividing 1s; "
+                         "match the span to it."), text
+    # Why: bin answers that span with no rows and no message.
+    silent = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1500us | stats count by host")
+    assert silent.get("results", []) == [], silent
+    binned = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1s | stats count by host")
+    assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
 
 
 def test_the_readme_example_rows_get_no_off_grid_warning(splunk):

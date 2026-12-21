@@ -89,7 +89,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width. Fixed-width units only: `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
+| `span` | inferred | Bucket width. Fixed-width units only: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -107,6 +107,18 @@ message naming both factors.
 
 Both ceilings are capped at their defaults and can only be lowered. On a shared
 search head a limit one search can switch off is not a limit.
+
+When you leave `span` out and the rows are not binned, the span is the most
+common gap between rows, which for events that each keep their own second (or
+millisecond) can be tiny. If that span needs more than the bucket limit, or its
+product with the series count passes the row limit, the error says the span was
+inferred and where the fix goes. From 1.1.22, for rows 0.5 seconds apart:
+`fillcontinuous inferred span=500ms from the gaps between rows, which needs more than 100000 time buckets. Bin the rows first, for example bin _time span=1h, or give span=.`
+Run `bin _time span=<span>` before `stats`, or give `span=`. When `maxbuckets` has
+been lowered, raising it is offered as a third fix. An inferred span of an hour or
+more means the rows were binned already, so binning is not offered: the error
+advises a wider `span=` or a narrower time range instead. A `span` you gave keeps
+the earlier wording.
 
 The `by` keyword is optional — `fillcontinuous span=1h host, sourcetype` is
 equivalent — and field lists may be separated by commas or spaces. In `by=`, a
@@ -289,7 +301,15 @@ want the field genuinely empty.
   warning says `(inferred)`), and a `span` that is not the one the data was binned
   at. Real rows closer together than the span are off the grid too. The fix is
   `bin _time span=<span>` before `stats`, or a `span` that matches the bin. The
-  span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`). With a
+  span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`, and
+  `100us` for a span that is a whole number of microseconds but not of
+  milliseconds, which an inferred span from rows with microsecond timestamps can
+  be; `bin` returns no rows for a decimal such as `0.0001s`). `bin` takes a part
+  of a second only when it divides a second evenly (`250ms`, `400us`; not
+  `1500ms` or `3ms`), nor a fraction over a second, and returns no rows and no
+  message for the rest, so for such a span the advice is to bin to whole
+  seconds or a span dividing `1s` instead of naming one `bin` would not run.
+  With a
   span of a day or more, a gap of 23 or 25 hours (167 or 169 for a week) across a
   clock change is on the grid, so a London user's daily rows do not warn. When the
   search's timezone is known, two rows 23 hours apart at `span=1d` in a zone with

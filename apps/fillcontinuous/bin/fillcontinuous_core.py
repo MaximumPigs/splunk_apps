@@ -71,6 +71,8 @@ __all__ = [
     "shown_field",
     "span_text",
     "split_field_token",
+    "too_many_buckets_message",
+    "too_many_rows_message",
     "unquoted",
 ]
 
@@ -108,6 +110,9 @@ _SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 # months, so the two must not be conflated.
 _UNIT_SECONDS = {
     "": 1,
+    # bin and timechart read us, and the off-grid warning writes a span that is
+    # not whole milliseconds in it, so the span it names can be given back here.
+    "us": 0.000001,
     "ms": 0.001,
     "cs": 0.01,
     "ds": 0.1,
@@ -714,18 +719,21 @@ def parse_span(text):
     if unit in _CALENDAR_UNITS:
         raise FillContinuousError(
             "Span '%s' uses a calendar unit. fillcontinuous supports fixed-width "
-            "spans only (ms, cs, ds, s, m, h, d, w), because months, quarters and "
+            "spans only (us, ms, cs, ds, s, m, h, d, w), because months, quarters and "
             "years have no constant length and stepping them as seconds would "
             "misalign the generated buckets against Splunk's calendar binning." % (shown(text),)
         )
 
     if unit not in _UNIT_SECONDS:
         raise FillContinuousError(
-            "Unknown span unit '%s' in '%s'. Supported units are ms, cs, ds, s, "
+            "Unknown span unit '%s' in '%s'. Supported units are us, ms, cs, ds, s, "
             "m (minutes), h, d and w." % (shown(unit), shown(text))
         )
 
-    seconds = float(magnitude) * _UNIT_SECONDS[unit]
+    # Divided, not multiplied, for us: 100 * 0.000001 is 9.999999999999999e-05,
+    # while 100 / 1e6 is the 0.0001 that bin's 100us rows are apart.
+    seconds = (float(magnitude) / 1e6 if unit == "us"
+               else float(magnitude) * _UNIT_SECONDS[unit])
     if seconds <= 0:
         raise FillContinuousError("Span '%s' must be greater than zero." % (shown(text),))
     # float() turns a run of hundreds of digits into inf without complaint; an
@@ -751,7 +759,9 @@ def infer_span(times):
     counts = {}
     for earlier, later in zip(ordered, ordered[1:]):
         delta = round(later - earlier, 6)
-        if delta > 0:
+        # Two finite times far enough apart (-1.7e308 and 1.7e308) differ by
+        # inf, and an infinite span made build_grid crash on inf / inf.
+        if delta > 0 and math.isfinite(delta):
             counts[delta] = counts.get(delta, 0) + 1
 
     if not counts:
@@ -1107,8 +1117,80 @@ def off_grid_gaps(times, span, utc_offset=None):
     return count, first_pair
 
 
+# Room for the inferred span in a refusal: a cut one is marked with "...", so a
+# hostile gap never pushes the advice, which comes last, past what splunkd shows.
+_INFERRED_SPAN_CHARS = 18
+
+# The binning the inferred-span refusals give as an example. Rows already at it
+# or wider were binned (or are sparse), so binning at it again would leave the
+# span as it is or make it finer: those get the given-span advice instead.
+_BIN_EXAMPLE_SECONDS = 3600
+
+
+def too_many_buckets_message(span, max_buckets, inferred=False):
+    """The refusal for a range needing more than ``max_buckets`` buckets.
+
+    Under 256 characters (what splunkd shows of a command's error), the advice
+    last. An inferred span is one the person never typed, so the text says where
+    it came from and that binning the rows first is the fix.
+    """
+    # The command's validator caps maxbuckets at its default, so at the default
+    # the only fixes are a wider span or a narrower range; advising a raise
+    # there would send the user into a second error.
+    lowered = max_buckets < DEFAULT_MAX_BUCKETS
+    if inferred and span < _BIN_EXAMPLE_SECONDS:
+        return (
+            "fillcontinuous inferred span=%s from the gaps between rows, which "
+            "needs more than %d time buckets. Bin the rows first, for example "
+            "bin _time span=1h, %s." % (
+                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
+                "give span=, or raise maxbuckets (up to %d)" % DEFAULT_MAX_BUCKETS
+                if lowered else "or give span="))
+    if inferred:
+        return (
+            "fillcontinuous inferred span=%s from the gaps between rows, which "
+            "needs more than %d time buckets. %s." % (
+                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
+                "Give a wider span=, narrow the time range, or raise maxbuckets "
+                "(up to %d)" % DEFAULT_MAX_BUCKETS
+                if lowered else "Give a wider span= or narrow the time range"))
+    if lowered:
+        advice = (
+            "Widen the span, narrow the time range, or raise maxbuckets "
+            "(up to %d)." % DEFAULT_MAX_BUCKETS
+        )
+    else:
+        advice = "Widen the span or narrow the time range."
+    return (
+        "Filling this range at span=%s would need more than %d time "
+        "buckets. %s" % (_format_span(span), max_buckets, advice)
+    )
+
+
+def too_many_rows_message(span, bucket_count, series_count, projected, max_rows,
+                          inferred=False):
+    """The refusal for a fill that would produce more than ``max_rows`` rows."""
+    counts = (
+        "%d bucket(s) across %d series would produce %d rows, over the %d row limit."
+        % (bucket_count, series_count, projected, max_rows)
+    )
+    if not inferred:
+        counts = "Filling " + counts
+    if inferred:
+        advice = (
+            "Bin the rows first, for example bin _time span=1h, give span=, "
+            "or group by fewer fields." if span < _BIN_EXAMPLE_SECONDS else
+            "Give a wider span=, narrow the time range, or group by fewer fields.")
+        return "fillcontinuous inferred span=%s from the rows; %s %s" % (
+            _cut(span_text(span), _INFERRED_SPAN_CHARS), counts, advice)
+    return (
+        "%s Widen the span, narrow the time range, or group by fewer "
+        "or lower-cardinality fields." % counts
+    )
+
+
 def build_grid(times, span, range_start=None, range_end=None,
-               max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None):
+               max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None, inferred=False):
     """Return the ordered bucket timestamps covering ``times``.
 
     Every observed timestamp is preserved exactly. Synthetic buckets are added
@@ -1124,6 +1206,9 @@ def build_grid(times, span, range_start=None, range_end=None,
     the real rows across a daylight-saving change. Without it, for any other
     span, or when the real rows themselves were binned in fixed 24-hour days
     across a change of this zone, buckets are placed in fixed seconds as before.
+
+    ``inferred`` says ``span`` was worked out from the rows rather than given,
+    which changes only the wording of the bucket-limit refusal.
     """
     # Before the empty-times return, so the core is safe on its own and the
     # answer does not depend on the data.
@@ -1149,22 +1234,8 @@ def build_grid(times, span, range_start=None, range_end=None,
     tolerance = _tolerance(span, (first, last, range_start, range_end))
     grid = []
 
-    # The command's validator caps maxbuckets at its default, so at the default
-    # the only fixes are a wider span or a narrower range; advising a raise
-    # there would send the user into a second error.
-    if max_buckets < DEFAULT_MAX_BUCKETS:
-        advice = (
-            "Widen the span, narrow the time range, or raise maxbuckets "
-            "(up to %d)." % DEFAULT_MAX_BUCKETS
-        )
-    else:
-        advice = "Widen the span or narrow the time range."
-
     def too_many():
-        return FillContinuousError(
-            "Filling this range at span=%s would need more than %d time "
-            "buckets. %s" % (_format_span(span), max_buckets, advice)
-        )
+        return FillContinuousError(too_many_buckets_message(span, max_buckets, inferred))
 
     def guard():
         if len(grid) > max_buckets:
@@ -1541,8 +1612,18 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     check_group_fields_present(group_fields, group_seen, value_fields)
 
-    if span is None:
+    inferred = span is None
+    if inferred:
         span = infer_span(observed_times)
+        # Times less than a microsecond apart are one bucket to infer_span, so
+        # only a difference that overflows gets its own words.
+        if span is None and not math.isfinite(
+                max(observed_times) - min(observed_times)):
+            raise FillContinuousError(
+                "Cannot infer a span: the rows' times are too far apart to "
+                "measure. Pass span explicitly, for example: fillcontinuous "
+                "span=1h by host"
+            )
         if span is None:
             raise FillContinuousError(
                 "Cannot infer a span from a single time bucket. Pass span "
@@ -1551,7 +1632,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     grid = build_grid(
         observed_times, span, range_start=range_start, range_end=range_end,
-        max_buckets=max_buckets, utc_offset=utc_offset,
+        max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
     )
 
     # Checked before anything is materialised. The grid on its own may be well
@@ -1559,12 +1640,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     # a few hundred series is enough to amplify into millions.
     projected = len(grid) * len(series_order)
     if projected > max_rows:
-        raise FillContinuousError(
-            "Filling %d bucket(s) across %d series would produce %d rows, over "
-            "the %d row limit. Widen the span, narrow the time range, or group "
-            "by fewer or lower-cardinality fields."
-            % (len(grid), len(series_order), projected, max_rows)
-        )
+        raise FillContinuousError(too_many_rows_message(
+            span, len(grid), len(series_order), projected, max_rows, inferred))
 
     # After the grid and the row limit, so an error is the only thing said.
     off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
@@ -1712,13 +1789,17 @@ def _format_number(value):
 
 
 # Units `bin` reads for a span, largest first. Sub-second spans are written in
-# milliseconds: on the dev Splunk `bin` answered `span=0.001` and `span=1.5` with
-# no rows and no message, so a bare fraction would be advice that fails silently.
+# milliseconds, or microseconds when not whole milliseconds: on the dev Splunk
+# `bin` answered `span=0.001`, `span=1.5`, `span=0.5s` and `span=0.0005s` with no
+# rows and no message, so a bare fraction would be advice that fails silently,
+# while `span=100us` and `span=250us` binned. (`bin` is as strict about the
+# number: `3us` and `1500ms` also give no rows, so the text is the same span,
+# not a promise that Splunk has a bin of that width; _bin_has_span says which.)
 _BIN_UNITS = (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 
 
 def span_text(span):
-    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms."""
+    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms, 0.0004 400us."""
     if float(span).is_integer() and span > 0:
         whole = int(span)
         for unit, seconds in _BIN_UNITS:
@@ -1727,7 +1808,41 @@ def span_text(span):
     milliseconds = span * 1000
     if milliseconds >= 1 and abs(milliseconds - round(milliseconds)) <= 1e-9 * milliseconds:
         return shown("%dms" % round(milliseconds))
+    microseconds = span * 1e6
+    # The tolerance is relative but tight (1e-12): infer_span rounds to 6
+    # decimals, so a float error is about 1e-16 of the value, while a span with a
+    # fraction of a microsecond must not be rounded into another one.
+    if microseconds >= 1 and abs(microseconds - round(microseconds)) <= 1e-12 * microseconds:
+        return shown("%dus" % round(microseconds))
     return shown(_format_span(span) + "s")
+
+
+def _bin_has_span(span):
+    """Whether ``bin _time span=<span_text(span)>`` bins rows rather than none.
+
+    On the dev Splunk `bin` took whole seconds of any size (2156s) and a part of
+    a second only when it divides one evenly (100us, 400us, 250ms, 2ms), and
+    returned no rows and no message for 1500us, 3000us, 1000ms, 1000001us and
+    2156123457us. Advice to run one of those would fail silently.
+    """
+    if not math.isfinite(span) or span <= 0:
+        return False
+    if float(span).is_integer():
+        return True
+    microseconds = span * 1e6
+    whole = round(microseconds)
+    return (1 <= whole < 1000000
+            and abs(microseconds - whole) <= 1e-12 * microseconds
+            and 1000000 % whole == 0)
+
+
+def _off_grid_advice(span, written):
+    """The fix for off-grid rows: a `bin` span only when `bin` has that width."""
+    if _bin_has_span(span):
+        return "Run bin _time span=%s before stats, or match the span to the bin." % written
+    # Short enough that the warning stays under 256 characters with the longest
+    # times and span it can name; there is no bin of this width to suggest.
+    return "Bin _time before stats to whole seconds or a span dividing 1s; match the span to it."
 
 
 def off_grid_message(pair, count, span, inferred):
@@ -1738,7 +1853,7 @@ def off_grid_message(pair, count, span, inferred):
     """
     earlier, later = (shown(_format_time(moment)) for moment in pair)
     text_span = "span=%s%s" % (span_text(span), " (inferred)" if inferred else "")
-    advice = "Run bin _time span=%s before stats, or match the span to the bin." % span_text(span)
+    advice = _off_grid_advice(span, span_text(span))
     plural = "" if count == 1 else "s"
 
     def build(gaps):
@@ -1758,7 +1873,7 @@ def off_grid_message(pair, count, span, inferred):
         earlier, later = _cut(earlier), _cut(later)
         cut_span = _cut(span_text(span))
         text_span = "span=%s%s" % (cut_span, " (inferred)" if inferred else "")
-        advice = "Run bin _time span=%s before stats, or match the span to the bin." % cut_span
+        advice = _off_grid_advice(span, cut_span)
         text = build("")
     return text
 

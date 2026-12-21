@@ -60,6 +60,28 @@ def test_parse_span_accepts_fixed_width_units(text, expected):
     assert parse_span(text) == expected
 
 
+def test_parse_span_takes_the_microsecond_spans_the_off_grid_warning_writes():
+    # The warning names an inferred span of 100us; giving it back as span= must
+    # work, and land on the 0.0001 that bin's 100us rows are apart, not on
+    # 100 * 0.000001 = 9.999999999999999e-05.
+    from fillcontinuous_core import span_text
+    assert parse_span("100us") == 0.0001
+    assert parse_span("250us") == 0.00025
+    assert parse_span("1us") == 0.000001
+    assert parse_span("2156123457us") == 2156.123457
+    for span in (0.0001, 0.0004, 0.0015, 2156.123457, 1.000001):
+        assert parse_span(span_text(span)) == span, span
+
+
+def test_parse_span_names_us_among_the_units_it_takes():
+    with pytest.raises(FillContinuousError) as excinfo:
+        parse_span("5ns")
+    assert "Supported units are us, ms," in str(excinfo.value)
+    with pytest.raises(FillContinuousError) as excinfo:
+        parse_span("1mon")
+    assert "(us, ms, cs, ds, s, m, h, d, w)" in str(excinfo.value)
+
+
 def test_parse_span_reads_bare_m_as_minutes_not_months():
     assert parse_span("1m") == 60.0
 
@@ -246,6 +268,159 @@ def test_build_grid_at_the_default_limit_does_not_suggest_raising_maxbuckets():
     assert "maxbuckets" not in message
     assert "%d time buckets" % DEFAULT_MAX_BUCKETS in message
     assert "Widen the span" in message
+
+
+# An inferred span is one the person never typed, so the refusal says where it
+# came from and where the fix goes (item 322). splunkd cuts the text at 256.
+
+# Rows at random millisecond times: the most common gap is a fraction of a second.
+_UNBINNED = [0.0, 0.827, 1.654, 100000.0]
+_BIN_ADVICE = "Bin the rows first, for example bin _time span=1h, or give span="
+
+
+def test_an_inferred_span_that_needs_too_many_buckets_says_it_was_inferred_and_to_bin():
+    rows = [{"_time": str(t), "host": "a"} for t in _UNBINNED]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], max_buckets=1000)
+    text = str(excinfo.value)
+    assert text.startswith("fillcontinuous inferred span=827ms from the gaps between rows"), text
+    assert "more than 1000 time buckets" in text, text
+    assert "bin _time span=1h" in text and "give span=" in text, text
+    # Below the default, raising maxbuckets is still a fix the person can use.
+    assert text.endswith("or raise maxbuckets (up to %d)." % DEFAULT_MAX_BUCKETS), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_an_inferred_span_at_the_default_limit_does_not_suggest_raising_maxbuckets():
+    rows = [{"_time": "0", "host": "a"}, {"_time": "1", "host": "a"},
+            {"_time": "2", "host": "a"}, {"_time": str(10 ** 6), "host": "a"}]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"])
+    text = str(excinfo.value)
+    assert text == ("fillcontinuous inferred span=1s from the gaps between rows, which "
+                    "needs more than %d time buckets. %s." % (DEFAULT_MAX_BUCKETS, _BIN_ADVICE)), text
+
+
+def test_a_span_that_was_given_keeps_its_bucket_limit_wording():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([{"_time": "0", "host": "a"}, {"_time": str(10 ** 6), "host": "a"}],
+             ["host"], span=1)
+    text = str(excinfo.value)
+    assert text.startswith("Filling this range at span=1 would need more than"), text
+    assert "inferred" not in text, text
+
+
+def test_an_inferred_span_with_a_far_range_start_is_worded_the_same():
+    # The leading buckets are refused by their own branch of build_grid.
+    with pytest.raises(FillContinuousError) as excinfo:
+        build_grid([0, 1], 1, range_start=-1e12, inferred=True)
+    assert str(excinfo.value).startswith("fillcontinuous inferred span=1s"), str(excinfo.value)
+
+
+def test_an_inferred_span_that_needs_too_many_rows_says_it_was_inferred_and_to_bin():
+    rows = [{"_time": str(t), "host": h} for t in (0, 1, 2, 3) for h in "abc"]
+    rows.append({"_time": "10", "host": "a"})
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], max_rows=10)
+    text = str(excinfo.value)
+    assert text.startswith("fillcontinuous inferred span=1s from the rows;"), text
+    assert "11 bucket(s) across 3 series would produce 33 rows, over the 10 row limit" in text, text
+    assert text.endswith("Bin the rows first, for example bin _time span=1h, give span=, "
+                         "or group by fewer fields."), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_a_span_that_was_given_keeps_its_row_limit_wording():
+    rows = [{"_time": str(t), "host": h} for t in (0, 1, 2) for h in "abc"]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], span=1, max_rows=5)
+    assert "inferred" not in str(excinfo.value), str(excinfo.value)
+    assert str(excinfo.value).endswith("group by fewer or lower-cardinality fields.")
+
+
+@pytest.mark.parametrize("span", [1e300, 123456.789, 0.0004, 1e-300, 1.5e-7, 3599.999,
+                                  3600.0, 86400.0, 604800.0 * 3])
+@pytest.mark.parametrize("limit", [DEFAULT_MAX_BUCKETS, 1, 99999])
+def test_the_inferred_bucket_message_is_under_256_with_hostile_spans_and_the_advice_last(span, limit):
+    from fillcontinuous_core import too_many_buckets_message
+    text = too_many_buckets_message(span, limit, True)
+    assert len(text) < 256, (len(text), text)
+    assert text.startswith("fillcontinuous inferred span="), text
+    if span < 3600:
+        assert text.index("inferred") < text.index("bin _time"), text
+        tail = "or give span=." if limit == DEFAULT_MAX_BUCKETS else "(up to 100000)."
+    else:
+        assert "bin _time" not in text, text
+        tail = ("Give a wider span= or narrow the time range." if limit == DEFAULT_MAX_BUCKETS
+                else "or raise maxbuckets (up to 100000).")
+    assert text.endswith(tail), text
+    assert "{" not in text and "%" not in text, text
+
+
+# Rows already at the example's 1h, or wider, were binned: binning them at 1h
+# again leaves the span as it is or makes it finer, so that advice would not help.
+
+def test_an_inferred_span_of_an_hour_or_more_over_the_bucket_limit_advises_a_wider_span():
+    rows = [{"_time": str(h * 7200), "host": "a"} for h in range(12)]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], max_buckets=5)
+    assert str(excinfo.value) == (
+        "fillcontinuous inferred span=2h from the gaps between rows, which needs more "
+        "than 5 time buckets. Give a wider span=, narrow the time range, or raise "
+        "maxbuckets (up to 100000)."), str(excinfo.value)
+
+
+def test_an_inferred_hourly_span_with_a_far_range_start_advises_narrowing_not_binning():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([{"_time": str(h * 3600), "host": "a"} for h in range(3)], ["host"],
+             range_start=-1e12)
+    assert str(excinfo.value).endswith(
+        "span=1h from the gaps between rows, which needs more than %d time buckets. "
+        "Give a wider span= or narrow the time range." % DEFAULT_MAX_BUCKETS), str(excinfo.value)
+
+
+def test_an_inferred_hourly_span_over_the_row_limit_advises_a_wider_span():
+    rows = [{"_time": str(h * 3600), "host": x} for h in range(24) for x in "abc"]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], max_rows=50)
+    text = str(excinfo.value)
+    assert text.startswith("fillcontinuous inferred span=1h from the rows;"), text
+    assert text.endswith(
+        "Give a wider span=, narrow the time range, or group by fewer fields."), text
+    assert "bin _time" not in text, text
+
+
+def test_an_inferred_span_just_under_an_hour_still_advises_binning():
+    rows = [{"_time": str(h * 3599), "host": x} for h in range(24) for x in "abc"]
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], max_rows=50)
+    assert "bin _time span=1h" in str(excinfo.value), str(excinfo.value)
+
+
+def test_rows_too_far_apart_to_measure_a_gap_are_refused_not_crashed():
+    # -1.7e308 and 1.7e308 are finite, but their difference is inf: an infinite
+    # inferred span made build_grid raise ValueError on inf / inf.
+    rows = [{"_time": "-1.7e308", "host": "a"}, {"_time": "1.7e308", "host": "a"}]
+    assert infer_span([-1.7e308, 1.7e308]) is None
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"])
+    assert str(excinfo.value).startswith(
+        "Cannot infer a span: the rows' times are too far apart to measure."), str(excinfo.value)
+    assert str(excinfo.value).endswith("fillcontinuous span=1h by host")
+
+
+def test_times_under_a_microsecond_apart_still_read_as_a_single_bucket():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([{"_time": "0", "host": "a"}, {"_time": "0.0000001", "host": "a"}], ["host"])
+    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+
+
+@pytest.mark.parametrize("span", [1e300, 0.0004, 123456.789])
+def test_the_inferred_row_message_is_under_256_with_the_largest_counts_and_the_advice_last(span):
+    from fillcontinuous_core import too_many_rows_message
+    text = too_many_rows_message(span, 10 ** 5, 10 ** 8, 10 ** 13, DEFAULT_MAX_ROWS, True)
+    assert len(text) < 256, (len(text), text)
+    assert text.endswith("or group by fewer fields."), text
 
 
 def test_build_grid_tolerates_float_spans():
@@ -2178,6 +2353,8 @@ def test_off_grid_gaps_never_raises_on_odd_but_finite_input():
     (3600, "1h"), (5400, "90m"), (86400, "1d"), (604800, "1w"), (172800, "2d"),
     (60, "1m"), (1, "1s"), (2156, "2156s"), (2156.0, "2156s"), (0.001, "1ms"),
     (0.25, "250ms"), (0.5, "500ms"), (0.1, "100ms"),
+    (0.0004, "400us"), (0.000001, "1us"), (0.0001, "100us"), (0.0015, "1500us"),
+    (2156.123457, "2156123457us"), (0.000250, "250us"), (1.000001, "1000001us"),
 ])
 def test_span_text_is_the_span_as_bin_reads_it(span, text):
     from fillcontinuous_core import span_text
@@ -2192,6 +2369,17 @@ def test_span_text_never_gives_a_bare_fraction_and_stays_short_for_a_huge_span()
         if span < 1e15:
             assert re.search(r"[a-z]$", text), text
     assert span_text(1.5) == "1500ms"
+
+
+def test_span_text_keeps_decimal_seconds_for_a_span_that_is_not_a_whole_microsecond():
+    from fillcontinuous_core import span_text
+    # Finer than bin's finest unit, or off by a fraction of a microsecond: there is
+    # no integer-plus-timescale form that is the same span.
+    assert span_text(0.0000004) == "4e-07s"
+    assert span_text(2156.1234574) == "2156.123457s"
+    assert span_text(1e-9).endswith("s") and not span_text(1e-9).endswith("us")
+    assert not span_text(0.0000004).endswith("us")
+    assert not span_text(2156.1234574).endswith("us")
 
 
 def test_off_grid_message_is_under_256_characters_and_ends_with_the_advice():
@@ -2210,11 +2398,49 @@ def test_off_grid_message_is_under_256_characters_and_ends_with_the_advice():
 
 def test_off_grid_message_stays_under_256_with_hostile_numbers_and_keeps_the_advice_last():
     from fillcontinuous_core import off_grid_message
-    for span in (1e300, 123456.789, 0.0004):
-        for pair in ((1e300, 2e300), (-1e300, 1e300), (0.1234567891, 99999.1234567891)):
-            text = off_grid_message(pair, 10 ** 12, span, True)
-            assert len(text) < 256, (len(text), text)
-            assert text.endswith("to the bin."), text
+    for span in (1e300, 123456.789, 0.0004, 2156.123457, 0.0015, 1e10 + 0.5, 4e-07):
+        for pair in ((1e300, 2e300), (-1e300, 1e300), (0.1234567891, 99999.1234567891),
+                     (1767225600.123456, 1767231000.654321)):
+            for inferred in (True, False):
+                text = off_grid_message(pair, 10 ** 12, span, inferred)
+                assert len(text) < 256, (len(text), text)
+                assert text.endswith(("to the bin.", "match the span to it.")), text
+
+
+@pytest.mark.parametrize("span, has", [
+    (3600, True), (2156, True), (1, True), (0.25, True), (0.002, True),
+    (0.0001, True), (0.0004, True), (0.000001, True), (0.5, True),
+    # Seen giving no rows on the dev Splunk: a part of a second that does not
+    # divide one, 1000ms, and a fraction over a second.
+    (0.0015, False), (0.003, False), (1.5, False), (2156.123457, False),
+    (1.000001, False), (0.0000004, False), (0, False), (-1, False),
+    (float("inf"), False), (float("nan"), False),
+])
+def test_bin_has_span_only_for_the_widths_bin_bins(span, has):
+    from fillcontinuous_core import _bin_has_span
+    assert _bin_has_span(span) is has
+
+
+@pytest.mark.parametrize("span, written", [
+    (2156.123457, "2156123457us"), (0.0015, "1500us"), (1.5, "1500ms"), (0.003, "3ms"),
+])
+def test_off_grid_message_never_advises_a_bin_span_that_bin_does_not_run(span, written):
+    # bin returns no rows and no message for these, so "Run bin _time span=1500us"
+    # would be advice that fails silently.
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1767225600.123456, 1767231000.654321), 2, span, True)
+    assert "span=%s (inferred)" % written in text, text
+    assert "bin _time span=" not in text, text
+    assert text.endswith(
+        "Bin _time before stats to whole seconds or a span dividing 1s; "
+        "match the span to it."), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_off_grid_message_still_names_the_bin_span_when_bin_has_it():
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1767225600.0001, 1767225600.00035), 1, 0.0004, True)
+    assert text.endswith("Run bin _time span=400us before stats, or match the span to the bin.")
 
 
 def test_a_hostile_number_cut_to_fit_is_marked_as_cut_and_the_inferred_note_stays_whole():

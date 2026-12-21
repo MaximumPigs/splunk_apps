@@ -178,7 +178,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width. Fixed-width units only: ms, cs, ds, s, m (minutes), h, d, w. |
+| `span` | inferred | Bucket width. Fixed-width units only: us, ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
@@ -260,6 +260,16 @@ where the search has no such window.
   binned, or a span that differs from the bin) get one warning with the span, the
   first two rows that are off it and the advice to run `bin _time span=<span>`
   first. Rows are unchanged. A span finer than the bin is not detected.
+- From 1.1.22, when no span is given and the span the command works out from the
+  gaps between rows needs too many buckets or rows, the error says the span was
+  inferred and advises running `bin _time span=1h` first, or giving `span=`.
+  An inferred span of an hour or more gets the advice to give a wider `span=`
+  or narrow the time range instead.
+- From 1.1.22, the span in the off-grid warning is written the way `bin` reads
+  it, as `100us` for rows with microsecond timestamps, not as a decimal such as
+  `0.0001s`, and `span=` takes `us`. A span `bin` has no bin for (`1500ms`, a
+  part of a second that does not divide one) gets the advice to bin to whole
+  seconds or a span dividing `1s` instead.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,
