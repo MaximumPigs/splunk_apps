@@ -71,6 +71,8 @@ __all__ = [
     "shown_field",
     "span_text",
     "split_field_token",
+    "too_many_buckets_message",
+    "too_many_rows_message",
     "unquoted",
 ]
 
@@ -751,7 +753,9 @@ def infer_span(times):
     counts = {}
     for earlier, later in zip(ordered, ordered[1:]):
         delta = round(later - earlier, 6)
-        if delta > 0:
+        # Two finite times far enough apart (-1.7e308 and 1.7e308) differ by
+        # inf, and an infinite span made build_grid crash on inf / inf.
+        if delta > 0 and math.isfinite(delta):
             counts[delta] = counts.get(delta, 0) + 1
 
     if not counts:
@@ -1107,8 +1111,80 @@ def off_grid_gaps(times, span, utc_offset=None):
     return count, first_pair
 
 
+# Room for the inferred span in a refusal: a cut one is marked with "...", so a
+# hostile gap never pushes the advice, which comes last, past what splunkd shows.
+_INFERRED_SPAN_CHARS = 18
+
+# The binning the inferred-span refusals give as an example. Rows already at it
+# or wider were binned (or are sparse), so binning at it again would leave the
+# span as it is or make it finer: those get the given-span advice instead.
+_BIN_EXAMPLE_SECONDS = 3600
+
+
+def too_many_buckets_message(span, max_buckets, inferred=False):
+    """The refusal for a range needing more than ``max_buckets`` buckets.
+
+    Under 256 characters (what splunkd shows of a command's error), the advice
+    last. An inferred span is one the person never typed, so the text says where
+    it came from and that binning the rows first is the fix.
+    """
+    # The command's validator caps maxbuckets at its default, so at the default
+    # the only fixes are a wider span or a narrower range; advising a raise
+    # there would send the user into a second error.
+    lowered = max_buckets < DEFAULT_MAX_BUCKETS
+    if inferred and span < _BIN_EXAMPLE_SECONDS:
+        return (
+            "fillcontinuous inferred span=%s from the gaps between rows, which "
+            "needs more than %d time buckets. Bin the rows first, for example "
+            "bin _time span=1h, %s." % (
+                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
+                "give span=, or raise maxbuckets (up to %d)" % DEFAULT_MAX_BUCKETS
+                if lowered else "or give span="))
+    if inferred:
+        return (
+            "fillcontinuous inferred span=%s from the gaps between rows, which "
+            "needs more than %d time buckets. %s." % (
+                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
+                "Give a wider span=, narrow the time range, or raise maxbuckets "
+                "(up to %d)" % DEFAULT_MAX_BUCKETS
+                if lowered else "Give a wider span= or narrow the time range"))
+    if lowered:
+        advice = (
+            "Widen the span, narrow the time range, or raise maxbuckets "
+            "(up to %d)." % DEFAULT_MAX_BUCKETS
+        )
+    else:
+        advice = "Widen the span or narrow the time range."
+    return (
+        "Filling this range at span=%s would need more than %d time "
+        "buckets. %s" % (_format_span(span), max_buckets, advice)
+    )
+
+
+def too_many_rows_message(span, bucket_count, series_count, projected, max_rows,
+                          inferred=False):
+    """The refusal for a fill that would produce more than ``max_rows`` rows."""
+    counts = (
+        "%d bucket(s) across %d series would produce %d rows, over the %d row limit."
+        % (bucket_count, series_count, projected, max_rows)
+    )
+    if not inferred:
+        counts = "Filling " + counts
+    if inferred:
+        advice = (
+            "Bin the rows first, for example bin _time span=1h, give span=, "
+            "or group by fewer fields." if span < _BIN_EXAMPLE_SECONDS else
+            "Give a wider span=, narrow the time range, or group by fewer fields.")
+        return "fillcontinuous inferred span=%s from the rows; %s %s" % (
+            _cut(span_text(span), _INFERRED_SPAN_CHARS), counts, advice)
+    return (
+        "%s Widen the span, narrow the time range, or group by fewer "
+        "or lower-cardinality fields." % counts
+    )
+
+
 def build_grid(times, span, range_start=None, range_end=None,
-               max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None):
+               max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None, inferred=False):
     """Return the ordered bucket timestamps covering ``times``.
 
     Every observed timestamp is preserved exactly. Synthetic buckets are added
@@ -1124,6 +1200,9 @@ def build_grid(times, span, range_start=None, range_end=None,
     the real rows across a daylight-saving change. Without it, for any other
     span, or when the real rows themselves were binned in fixed 24-hour days
     across a change of this zone, buckets are placed in fixed seconds as before.
+
+    ``inferred`` says ``span`` was worked out from the rows rather than given,
+    which changes only the wording of the bucket-limit refusal.
     """
     # Before the empty-times return, so the core is safe on its own and the
     # answer does not depend on the data.
@@ -1149,22 +1228,8 @@ def build_grid(times, span, range_start=None, range_end=None,
     tolerance = _tolerance(span, (first, last, range_start, range_end))
     grid = []
 
-    # The command's validator caps maxbuckets at its default, so at the default
-    # the only fixes are a wider span or a narrower range; advising a raise
-    # there would send the user into a second error.
-    if max_buckets < DEFAULT_MAX_BUCKETS:
-        advice = (
-            "Widen the span, narrow the time range, or raise maxbuckets "
-            "(up to %d)." % DEFAULT_MAX_BUCKETS
-        )
-    else:
-        advice = "Widen the span or narrow the time range."
-
     def too_many():
-        return FillContinuousError(
-            "Filling this range at span=%s would need more than %d time "
-            "buckets. %s" % (_format_span(span), max_buckets, advice)
-        )
+        return FillContinuousError(too_many_buckets_message(span, max_buckets, inferred))
 
     def guard():
         if len(grid) > max_buckets:
@@ -1541,8 +1606,18 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     check_group_fields_present(group_fields, group_seen, value_fields)
 
-    if span is None:
+    inferred = span is None
+    if inferred:
         span = infer_span(observed_times)
+        # Times less than a microsecond apart are one bucket to infer_span, so
+        # only a difference that overflows gets its own words.
+        if span is None and not math.isfinite(
+                max(observed_times) - min(observed_times)):
+            raise FillContinuousError(
+                "Cannot infer a span: the rows' times are too far apart to "
+                "measure. Pass span explicitly, for example: fillcontinuous "
+                "span=1h by host"
+            )
         if span is None:
             raise FillContinuousError(
                 "Cannot infer a span from a single time bucket. Pass span "
@@ -1551,7 +1626,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     grid = build_grid(
         observed_times, span, range_start=range_start, range_end=range_end,
-        max_buckets=max_buckets, utc_offset=utc_offset,
+        max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
     )
 
     # Checked before anything is materialised. The grid on its own may be well
@@ -1559,12 +1634,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     # a few hundred series is enough to amplify into millions.
     projected = len(grid) * len(series_order)
     if projected > max_rows:
-        raise FillContinuousError(
-            "Filling %d bucket(s) across %d series would produce %d rows, over "
-            "the %d row limit. Widen the span, narrow the time range, or group "
-            "by fewer or lower-cardinality fields."
-            % (len(grid), len(series_order), projected, max_rows)
-        )
+        raise FillContinuousError(too_many_rows_message(
+            span, len(grid), len(series_order), projected, max_rows, inferred))
 
     # After the grid and the row limit, so an error is the only thing said.
     off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)

@@ -260,6 +260,11 @@ where the search has no such window.
   binned, or a span that differs from the bin) get one warning with the span, the
   first two rows that are off it and the advice to run `bin _time span=<span>`
   first. Rows are unchanged. A span finer than the bin is not detected.
+- From 1.1.22, when no span is given and the span the command works out from the
+  gaps between rows needs too many buckets or rows, the error says the span was
+  inferred and advises running `bin _time span=1h` first, or giving `span=`.
+  An inferred span of an hour or more gets the advice to give a wider `span=`
+  or narrow the time range instead.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,

@@ -443,6 +443,13 @@ def _error_text(splunk, spl):
     return _refusal(splunk, spl)[0]
 
 
+def _command_message(text):
+    """The command's own words, without the prefix splunkd puts in front of them."""
+    prefix = "Error in 'fillcontinuous' command: "
+    assert prefix in text, text
+    return text.split(prefix, 1)[1]
+
+
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
     # Two rows 2,000 hours apart at span=1s: 7.2 million buckets, far over 100,000.
     spl = (
@@ -461,6 +468,83 @@ def test_bucket_limit_error_below_the_default_suggests_raising_maxbuckets(splunk
     assert "time buckets" in text, text
     assert "raise maxbuckets" in text, text
     assert "100000" in text, text
+
+
+# Unbinned rows 0.5 s apart, then one a day later: the most common gap is
+# 0.5 s, which would need 172,800 buckets (item 322). A gap that is exact in
+# binary, so the inferred span reads the same however splunkd rounds a time.
+UNBINNED = (
+    "| makeresults count=4 | streamstats count as n "
+    "| eval _time=%d + if(n==4, 86400, n*0.5), host=\"a\" | table _time host" % T0
+)
+
+
+def test_an_inferred_span_over_the_bucket_limit_says_it_was_inferred_and_to_bin(splunk):
+    text, rows = _refusal(splunk, UNBINNED + " | fillcontinuous by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=500ms from the gaps between rows"), text
+    assert "needs more than 100000 time buckets" in text, text
+    # The advice comes last and splunkd cuts a command's error at 256 characters.
+    assert text.rstrip().endswith(
+        "Bin the rows first, for example bin _time span=1h, or give span=."), text
+    assert "maxbuckets" not in text, text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_an_inferred_span_over_a_lowered_bucket_limit_still_offers_maxbuckets(splunk):
+    text = _command_message(_error_text(splunk, UNBINNED + " | fillcontinuous maxbuckets=10 by host"))
+    assert text.startswith("fillcontinuous inferred span=500ms"), text
+    assert text.rstrip().endswith("give span=, or raise maxbuckets (up to 100000)."), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_a_span_that_was_given_keeps_the_bucket_limit_wording(splunk):
+    text = _command_message(_error_text(splunk, UNBINNED + " | fillcontinuous span=1ms by host"))
+    assert text.startswith("Filling this range at span=0.001 would need more than"), text
+    assert "inferred" not in text, text
+
+
+def test_an_inferred_span_over_maxrows_says_it_was_inferred_and_to_bin(splunk):
+    # Two unbinned times 0.5 s apart, each for two hosts: 2 buckets x 2 series, 4 rows.
+    spl = (
+        "| makeresults count=4 | streamstats count as n "
+        "| eval _time=%d + if(n>2, 0.5, 0), host=if(n%%2==0, \"a\", \"b\") "
+        "| table _time host | fillcontinuous maxrows=3 by host" % T0
+    )
+    text, rows = _refusal(splunk, spl)
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=500ms from the rows;"), text
+    assert "2 bucket(s) across 2 series would produce 4 rows, over the 3 row limit." in text, text
+    assert text.rstrip().endswith(
+        "Bin the rows first, for example bin _time span=1h, give span=, "
+        "or group by fewer fields."), text
+    assert len(text) < 256, (len(text), text)
+    assert rows == [], rows
+
+
+def test_an_inferred_span_of_an_hour_or_more_over_maxrows_does_not_advise_binning(splunk):
+    # SPARSE has one gap, 2 h: an inferred span of 2h, 2 buckets over 2 hosts, 4
+    # rows. Binning at 1h would make that worse, so a wider span is the advice.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous maxrows=3 by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=2h from the rows;"), text
+    assert "2 bucket(s) across 2 series would produce 4 rows, over the 3 row limit." in text, text
+    assert text.rstrip().endswith(
+        "Give a wider span=, narrow the time range, or group by fewer fields."), text
+    assert "bin _time" not in text, text
+    assert rows == [], rows
+
+
+def test_an_inferred_span_of_an_hour_or_more_over_the_bucket_limit_does_not_advise_binning(splunk):
+    # SPARSE's inferred 2h needs 2 buckets; maxbuckets=1 refuses them.
+    text, rows = _refusal(splunk, SPARSE + " | fillcontinuous maxbuckets=1 by host")
+    text = _command_message(text)
+    assert text.startswith("fillcontinuous inferred span=2h from the gaps between rows"), text
+    assert text.rstrip().endswith(
+        "Give a wider span=, narrow the time range, or raise maxbuckets (up to 100000)."), text
+    assert "bin _time" not in text, text
+    assert rows == [], rows
 
 
 # ---------------------------------------------------------------------------

@@ -108,6 +108,18 @@ message naming both factors.
 Both ceilings are capped at their defaults and can only be lowered. On a shared
 search head a limit one search can switch off is not a limit.
 
+When you leave `span` out and the rows are not binned, the span is the most
+common gap between rows, which for events that each keep their own second (or
+millisecond) can be tiny. If that span needs more than the bucket limit, or its
+product with the series count passes the row limit, the error says the span was
+inferred and where the fix goes. From 1.1.22, for rows 0.5 seconds apart:
+`fillcontinuous inferred span=500ms from the gaps between rows, which needs more than 100000 time buckets. Bin the rows first, for example bin _time span=1h, or give span=.`
+Run `bin _time span=<span>` before `stats`, or give `span=`. When `maxbuckets` has
+been lowered, raising it is offered as a third fix. An inferred span of an hour or
+more means the rows were binned already, so binning is not offered: the error
+advises a wider `span=` or a narrower time range instead. A `span` you gave keeps
+the earlier wording.
+
 The `by` keyword is optional — `fillcontinuous span=1h host, sourcetype` is
 equivalent — and field lists may be separated by commas or spaces. In `by=`, a
 field name may use letters, digits, `_`, `.` and `-`; list any other name (one
