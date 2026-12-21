@@ -818,8 +818,11 @@ that is not in that format fails discover:
 An `http_request` discover pages with `discover_pagination_type` and its 17 companions
 (`discover_response_attribute`, `discover_page_limit`, and so on), which mean what the
 collect settings of the same name mean (see "Pagination"). The collect pagination is
-never used for discover, and the next-page URL must be on the host and port of
-`discover_url`.
+never used for discover, and a `discover_` setting left out is not copied from its collect
+twin: it takes the default the setting's own entry in `inputs.conf.spec` gives (none for
+`discover_pagination_type`, so a collector that pages its collect requests still makes one
+discover request until `discover_pagination_type` is set). The next-page URL must be on
+the host and port of `discover_url`.
 
 **Items.** `discover_item_field` is a dotted path (`LogFile`, `log.file`) taken from
 each record as the item; blank, the record is the item. A record whose item is missing,

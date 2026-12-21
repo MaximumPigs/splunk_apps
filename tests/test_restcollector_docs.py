@@ -305,3 +305,73 @@ def test_the_spec_and_discover_section_name_the_paging_time_limit():
         paginationcore.MAX_RUN_PAGING_SECONDS)) in spec
     discover = " ".join(section("Discover").split())
     assert "once it has passed, each later item collects its first page only" in discover
+
+
+def _spec_stanzas():
+    """``{setting: text}`` of inputs.conf.spec, each entry's lines joined."""
+    spec = (APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8")
+    found = {}
+    for block in re.split(r"\n\s*\n", spec):
+        match = re.match(r"(?:#[^\n]*\n)*(\w+) = ", block)
+        if match:
+            found[match.group(1)] = " ".join(block.replace("* ", "").split())
+    return found
+
+
+def test_discover_paging_settings_say_their_real_default_not_the_collect_one():
+    # #267: the spec said "Default: as pagination_type" for every one, but discover never reads the
+    # collect settings, so an administrator expected discover to page and got one page.
+    stanzas = _spec_stanzas()
+    names = sorted(n for n in stanzas if n.startswith("discover_")
+                   and n[len("discover_"):] in paginationcore.SETTING_NAMES)
+    assert names == sorted("discover_" + n for n in paginationcore.SETTING_NAMES)
+    for name in names:
+        assert "Default: as " not in stanzas[name], name
+
+    def default(kind, **raw):
+        raw = {"discover_" + key: value for key, value in raw.items()}
+        return paginationcore.parse_pagination(dict(raw, discover_pagination_type=kind), "discover_")
+
+    def text(value):
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return "blank" if value in ("", None) else str(value)
+
+    # Every collect setting set, no discover one: discover still does not page.
+    collect = {"pagination_type": "response_body", "response_attribute": "meta.next",
+               "page_limit": "7", "next_relation": "prev", "offset_field": "o"}
+    assert paginationcore.parse_pagination(collect, "discover_").type == "none"
+    assert "Default: none" in stanzas["discover_pagination_type"]
+    # The block comment names the collect setting by its real name: there is no collect_ prefix.
+    spec = (APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8")
+    assert "collect_ twin" not in spec
+
+    link = default("rfc5988")
+    offset, page = default("offset_limit"), default("page_size")
+    zero_offset = default("offset_limit", zero_based_index="true")
+    zero_page = default("page_size", zero_based_index="true")
+    expected = {
+        "page_limit": offset.page_limit, "stop_on_empty_results": offset.stop_on_empty,
+        "next_relation": link.next_relation, "current_relation": link.current_relation,
+        "offset_field": offset.offset_field, "limit_field": offset.limit_field,
+        "starting_offset": offset.starting_offset, "record_limit": offset.record_limit,
+        "total_record_field": offset.total_record_field, "zero_based_index": offset.zero_based_index,
+        "page_field": page.page_field, "size_field": page.size_field,
+        "starting_page": page.starting_page, "total_page_field": page.total_page_field,
+    }
+    for setting, value in expected.items():
+        assert re.search(r"Default: %s[.,]" % re.escape(text(value)), stanzas["discover_" + setting]), setting
+    assert "0 when discover_zero_based_index is true" in stanzas["discover_starting_offset"]
+    assert "0 when discover_zero_based_index is true" in stanzas["discover_starting_page"]
+    assert zero_offset.starting_offset == 0 and zero_page.starting_page == 0
+
+    # The response_body settings: blank attribute refused, blank parameter and expression.
+    assert "Default: blank" in stanzas["discover_next_parameter"]
+    assert "Default: blank." in stanzas["discover_last_page_expression"]
+    assert default("response_body", response_attribute="a.b").condition is None
+    assert "Default: blank, which is refused for response_body and response_header" \
+        in stanzas["discover_response_attribute"]
+    for kind in ("response_body", "response_header"):
+        with pytest.raises(paginationcore.SettingError) as caught:
+            default(kind)
+        assert caught.value.setting == "discover_response_attribute"
