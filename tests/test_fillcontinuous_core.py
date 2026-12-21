@@ -60,6 +60,28 @@ def test_parse_span_accepts_fixed_width_units(text, expected):
     assert parse_span(text) == expected
 
 
+def test_parse_span_takes_the_microsecond_spans_the_off_grid_warning_writes():
+    # The warning names an inferred span of 100us; giving it back as span= must
+    # work, and land on the 0.0001 that bin's 100us rows are apart, not on
+    # 100 * 0.000001 = 9.999999999999999e-05.
+    from fillcontinuous_core import span_text
+    assert parse_span("100us") == 0.0001
+    assert parse_span("250us") == 0.00025
+    assert parse_span("1us") == 0.000001
+    assert parse_span("2156123457us") == 2156.123457
+    for span in (0.0001, 0.0004, 0.0015, 2156.123457, 1.000001):
+        assert parse_span(span_text(span)) == span, span
+
+
+def test_parse_span_names_us_among_the_units_it_takes():
+    with pytest.raises(FillContinuousError) as excinfo:
+        parse_span("5ns")
+    assert "Supported units are us, ms," in str(excinfo.value)
+    with pytest.raises(FillContinuousError) as excinfo:
+        parse_span("1mon")
+    assert "(us, ms, cs, ds, s, m, h, d, w)" in str(excinfo.value)
+
+
 def test_parse_span_reads_bare_m_as_minutes_not_months():
     assert parse_span("1m") == 60.0
 
@@ -2331,6 +2353,8 @@ def test_off_grid_gaps_never_raises_on_odd_but_finite_input():
     (3600, "1h"), (5400, "90m"), (86400, "1d"), (604800, "1w"), (172800, "2d"),
     (60, "1m"), (1, "1s"), (2156, "2156s"), (2156.0, "2156s"), (0.001, "1ms"),
     (0.25, "250ms"), (0.5, "500ms"), (0.1, "100ms"),
+    (0.0004, "400us"), (0.000001, "1us"), (0.0001, "100us"), (0.0015, "1500us"),
+    (2156.123457, "2156123457us"), (0.000250, "250us"), (1.000001, "1000001us"),
 ])
 def test_span_text_is_the_span_as_bin_reads_it(span, text):
     from fillcontinuous_core import span_text
@@ -2345,6 +2369,17 @@ def test_span_text_never_gives_a_bare_fraction_and_stays_short_for_a_huge_span()
         if span < 1e15:
             assert re.search(r"[a-z]$", text), text
     assert span_text(1.5) == "1500ms"
+
+
+def test_span_text_keeps_decimal_seconds_for_a_span_that_is_not_a_whole_microsecond():
+    from fillcontinuous_core import span_text
+    # Finer than bin's finest unit, or off by a fraction of a microsecond: there is
+    # no integer-plus-timescale form that is the same span.
+    assert span_text(0.0000004) == "4e-07s"
+    assert span_text(2156.1234574) == "2156.123457s"
+    assert span_text(1e-9).endswith("s") and not span_text(1e-9).endswith("us")
+    assert not span_text(0.0000004).endswith("us")
+    assert not span_text(2156.1234574).endswith("us")
 
 
 def test_off_grid_message_is_under_256_characters_and_ends_with_the_advice():
@@ -2363,11 +2398,49 @@ def test_off_grid_message_is_under_256_characters_and_ends_with_the_advice():
 
 def test_off_grid_message_stays_under_256_with_hostile_numbers_and_keeps_the_advice_last():
     from fillcontinuous_core import off_grid_message
-    for span in (1e300, 123456.789, 0.0004):
-        for pair in ((1e300, 2e300), (-1e300, 1e300), (0.1234567891, 99999.1234567891)):
-            text = off_grid_message(pair, 10 ** 12, span, True)
-            assert len(text) < 256, (len(text), text)
-            assert text.endswith("to the bin."), text
+    for span in (1e300, 123456.789, 0.0004, 2156.123457, 0.0015, 1e10 + 0.5, 4e-07):
+        for pair in ((1e300, 2e300), (-1e300, 1e300), (0.1234567891, 99999.1234567891),
+                     (1767225600.123456, 1767231000.654321)):
+            for inferred in (True, False):
+                text = off_grid_message(pair, 10 ** 12, span, inferred)
+                assert len(text) < 256, (len(text), text)
+                assert text.endswith(("to the bin.", "match the span to it.")), text
+
+
+@pytest.mark.parametrize("span, has", [
+    (3600, True), (2156, True), (1, True), (0.25, True), (0.002, True),
+    (0.0001, True), (0.0004, True), (0.000001, True), (0.5, True),
+    # Seen giving no rows on the dev Splunk: a part of a second that does not
+    # divide one, 1000ms, and a fraction over a second.
+    (0.0015, False), (0.003, False), (1.5, False), (2156.123457, False),
+    (1.000001, False), (0.0000004, False), (0, False), (-1, False),
+    (float("inf"), False), (float("nan"), False),
+])
+def test_bin_has_span_only_for_the_widths_bin_bins(span, has):
+    from fillcontinuous_core import _bin_has_span
+    assert _bin_has_span(span) is has
+
+
+@pytest.mark.parametrize("span, written", [
+    (2156.123457, "2156123457us"), (0.0015, "1500us"), (1.5, "1500ms"), (0.003, "3ms"),
+])
+def test_off_grid_message_never_advises_a_bin_span_that_bin_does_not_run(span, written):
+    # bin returns no rows and no message for these, so "Run bin _time span=1500us"
+    # would be advice that fails silently.
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1767225600.123456, 1767231000.654321), 2, span, True)
+    assert "span=%s (inferred)" % written in text, text
+    assert "bin _time span=" not in text, text
+    assert text.endswith(
+        "Bin _time before stats to whole seconds or a span dividing 1s; "
+        "match the span to it."), text
+    assert len(text) < 256, (len(text), text)
+
+
+def test_off_grid_message_still_names_the_bin_span_when_bin_has_it():
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1767225600.0001, 1767225600.00035), 1, 0.0004, True)
+    assert text.endswith("Run bin _time span=400us before stats, or match the span to the bin.")
 
 
 def test_a_hostile_number_cut_to_fit_is_marked_as_cut_and_the_inferred_note_stays_whole():

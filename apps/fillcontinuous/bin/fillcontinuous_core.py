@@ -110,6 +110,9 @@ _SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 # months, so the two must not be conflated.
 _UNIT_SECONDS = {
     "": 1,
+    # bin and timechart read us, and the off-grid warning writes a span that is
+    # not whole milliseconds in it, so the span it names can be given back here.
+    "us": 0.000001,
     "ms": 0.001,
     "cs": 0.01,
     "ds": 0.1,
@@ -716,18 +719,21 @@ def parse_span(text):
     if unit in _CALENDAR_UNITS:
         raise FillContinuousError(
             "Span '%s' uses a calendar unit. fillcontinuous supports fixed-width "
-            "spans only (ms, cs, ds, s, m, h, d, w), because months, quarters and "
+            "spans only (us, ms, cs, ds, s, m, h, d, w), because months, quarters and "
             "years have no constant length and stepping them as seconds would "
             "misalign the generated buckets against Splunk's calendar binning." % (shown(text),)
         )
 
     if unit not in _UNIT_SECONDS:
         raise FillContinuousError(
-            "Unknown span unit '%s' in '%s'. Supported units are ms, cs, ds, s, "
+            "Unknown span unit '%s' in '%s'. Supported units are us, ms, cs, ds, s, "
             "m (minutes), h, d and w." % (shown(unit), shown(text))
         )
 
-    seconds = float(magnitude) * _UNIT_SECONDS[unit]
+    # Divided, not multiplied, for us: 100 * 0.000001 is 9.999999999999999e-05,
+    # while 100 / 1e6 is the 0.0001 that bin's 100us rows are apart.
+    seconds = (float(magnitude) / 1e6 if unit == "us"
+               else float(magnitude) * _UNIT_SECONDS[unit])
     if seconds <= 0:
         raise FillContinuousError("Span '%s' must be greater than zero." % (shown(text),))
     # float() turns a run of hundreds of digits into inf without complaint; an
@@ -1783,13 +1789,17 @@ def _format_number(value):
 
 
 # Units `bin` reads for a span, largest first. Sub-second spans are written in
-# milliseconds: on the dev Splunk `bin` answered `span=0.001` and `span=1.5` with
-# no rows and no message, so a bare fraction would be advice that fails silently.
+# milliseconds, or microseconds when not whole milliseconds: on the dev Splunk
+# `bin` answered `span=0.001`, `span=1.5`, `span=0.5s` and `span=0.0005s` with no
+# rows and no message, so a bare fraction would be advice that fails silently,
+# while `span=100us` and `span=250us` binned. (`bin` is as strict about the
+# number: `3us` and `1500ms` also give no rows, so the text is the same span,
+# not a promise that Splunk has a bin of that width; _bin_has_span says which.)
 _BIN_UNITS = (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 
 
 def span_text(span):
-    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms."""
+    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms, 0.0004 400us."""
     if float(span).is_integer() and span > 0:
         whole = int(span)
         for unit, seconds in _BIN_UNITS:
@@ -1798,7 +1808,41 @@ def span_text(span):
     milliseconds = span * 1000
     if milliseconds >= 1 and abs(milliseconds - round(milliseconds)) <= 1e-9 * milliseconds:
         return shown("%dms" % round(milliseconds))
+    microseconds = span * 1e6
+    # The tolerance is relative but tight (1e-12): infer_span rounds to 6
+    # decimals, so a float error is about 1e-16 of the value, while a span with a
+    # fraction of a microsecond must not be rounded into another one.
+    if microseconds >= 1 and abs(microseconds - round(microseconds)) <= 1e-12 * microseconds:
+        return shown("%dus" % round(microseconds))
     return shown(_format_span(span) + "s")
+
+
+def _bin_has_span(span):
+    """Whether ``bin _time span=<span_text(span)>`` bins rows rather than none.
+
+    On the dev Splunk `bin` took whole seconds of any size (2156s) and a part of
+    a second only when it divides one evenly (100us, 400us, 250ms, 2ms), and
+    returned no rows and no message for 1500us, 3000us, 1000ms, 1000001us and
+    2156123457us. Advice to run one of those would fail silently.
+    """
+    if not math.isfinite(span) or span <= 0:
+        return False
+    if float(span).is_integer():
+        return True
+    microseconds = span * 1e6
+    whole = round(microseconds)
+    return (1 <= whole < 1000000
+            and abs(microseconds - whole) <= 1e-12 * microseconds
+            and 1000000 % whole == 0)
+
+
+def _off_grid_advice(span, written):
+    """The fix for off-grid rows: a `bin` span only when `bin` has that width."""
+    if _bin_has_span(span):
+        return "Run bin _time span=%s before stats, or match the span to the bin." % written
+    # Short enough that the warning stays under 256 characters with the longest
+    # times and span it can name; there is no bin of this width to suggest.
+    return "Bin _time before stats to whole seconds or a span dividing 1s; match the span to it."
 
 
 def off_grid_message(pair, count, span, inferred):
@@ -1809,7 +1853,7 @@ def off_grid_message(pair, count, span, inferred):
     """
     earlier, later = (shown(_format_time(moment)) for moment in pair)
     text_span = "span=%s%s" % (span_text(span), " (inferred)" if inferred else "")
-    advice = "Run bin _time span=%s before stats, or match the span to the bin." % span_text(span)
+    advice = _off_grid_advice(span, span_text(span))
     plural = "" if count == 1 else "s"
 
     def build(gaps):
@@ -1829,7 +1873,7 @@ def off_grid_message(pair, count, span, inferred):
         earlier, later = _cut(earlier), _cut(later)
         cut_span = _cut(span_text(span))
         text_span = "span=%s%s" % (cut_span, " (inferred)" if inferred else "")
-        advice = "Run bin _time span=%s before stats, or match the span to the bin." % cut_span
+        advice = _off_grid_advice(span, cut_span)
         text = build("")
     return text
 

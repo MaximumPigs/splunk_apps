@@ -97,8 +97,8 @@ class FillContinuousCommand(EventingCommand):
 
     span = Option(
         doc="""**Syntax:** **span=***<span>*
-        **Description:** Bucket width, using fixed-width units only (ms, cs, ds,
-        s, m for minutes, h, d, w). Inferred from the most common gap between
+        **Description:** Bucket width, using fixed-width units only (us, ms, cs,
+        ds, s, m for minutes, h, d, w). Inferred from the most common gap between
         buckets when omitted.""",
         require=False,
     )

@@ -1302,6 +1302,62 @@ def test_unbinned_events_with_no_span_are_warned_about_with_the_inferred_span(sp
     assert "added " in text, body
 
 
+# Rows with microsecond timestamps: 4 gaps of 100 us and one of 250 us, so the
+# inferred span is 100 us and the last gap is off its grid.
+MICROSECOND_ROWS = (
+    "| makeresults count=5 | streamstats count as n "
+    "| eval _time=%d + case(n==1, 0, n==2, 0.0001, n==3, 0.0002, n==4, 0.0003, "
+    "true(), 0.00055), host=\"web01\" | table _time host" % T0
+)
+
+
+def test_an_off_grid_warning_for_a_microsecond_span_writes_it_as_bin_reads_it(splunk):
+    body = _run(splunk, MICROSECOND_ROWS + " | fillcontinuous by host")
+    text = _texts(body)
+    assert "not a whole number of span=100us (inferred) apart" in text, body
+    assert "Run bin _time span=100us before stats" in text, body
+    assert "0.0001s" not in text, body
+    # The advice itself is accepted by bin: it bins the rows rather than
+    # returning nothing (a bare fraction such as 0.0001s returns no rows).
+    binned = _run(splunk, MICROSECOND_ROWS + " | bin _time span=100us | stats count by host")
+    assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
+
+
+def test_the_microsecond_span_the_warning_names_can_be_given_as_span(splunk):
+    # The warning above says span=100us; given back to the command after the
+    # bin it advises, it fills the missing 100 us bucket and warns of nothing.
+    body = _run(splunk, MICROSECOND_ROWS + " | bin _time span=100us "
+                "| stats count by _time host | fillcontinuous span=100us marker=filled by host "
+                "| eval t=printf(\"%.4f\", _time - " + str(T0) + ") | table t filled count")
+    rows = body.get("results", [])
+    assert [r["t"] for r in rows] == ["0.0000", "0.0001", "0.0002", "0.0003", "0.0004",
+                                      "0.0005"], body
+    assert [r["filled"] for r in rows] == ["0", "0", "0", "0", "1", "0"], body
+    assert "not a whole number" not in _texts(body), body
+
+
+# Rows 1500 us apart with one 2000 us gap: an inferred span that bin has no bin
+# for (it takes a part of a second only when it divides one evenly).
+ODD_MICROSECOND_ROWS = (
+    "| makeresults count=5 | streamstats count as n "
+    "| eval _time=%d + case(n==1, 0, n==2, 0.0015, n==3, 0.003, n==4, 0.0045, "
+    "true(), 0.0065), host=\"web01\" | table _time host" % T0
+)
+
+
+def test_an_off_grid_warning_never_advises_a_bin_span_that_bin_does_not_run(splunk):
+    text = _texts(_run(splunk, ODD_MICROSECOND_ROWS + " | fillcontinuous by host"))
+    assert "not a whole number of span=1500us (inferred) apart" in text, text
+    assert "bin _time span=" not in text, text
+    assert text.endswith("Bin _time before stats to whole seconds or a span dividing 1s; "
+                         "match the span to it."), text
+    # Why: bin answers that span with no rows and no message.
+    silent = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1500us | stats count by host")
+    assert silent.get("results", []) == [], silent
+    binned = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1s | stats count by host")
+    assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
+
+
 def test_the_readme_example_rows_get_no_off_grid_warning(splunk):
     body = _run(splunk, SPARSE + " | fillcontinuous span=1h by host")
     assert len(body.get("results", [])) == 6, body
