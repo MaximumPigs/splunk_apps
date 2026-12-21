@@ -877,7 +877,8 @@ sorted by name. It sits between User management and App management in the app's 
 settings you can change come straight after the name, and what Splunk reports about the index
 follows them. Like the
 other pages it changes nothing until you have reviewed it: type a new value, then **Save** opens
-the review, and **Apply** sends it.
+the review, and **Apply** sends it. In the light theme the row under the pointer turns a cool grey
+(the same one Role management and User management use), dark enough to see on the white table.
 
 | Column | Holds | Editable |
 | --- | --- | --- |
@@ -1031,6 +1032,8 @@ names every icon, shows the sharing colours, and gives a sample of the lock
 yet"); the longer wording is under **How this page works**, closed at first. An object shows its sharing, colour-coded and in words:
 **Private** (purple), **This app** (blue), **All apps** (green), or **System**
 for objects in `etc/system`. It also shows whether it is disabled.
+In the light theme the object row under the pointer turns a cool grey (the same one Role management
+and User management use), dark enough to see on the white box.
 
 Objects of these types are listed: reports and alerts, dashboards, navigation
 menus, prebuilt panels, search macros, event types, tags, field extractions,

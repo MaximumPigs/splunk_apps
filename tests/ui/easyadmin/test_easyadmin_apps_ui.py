@@ -347,6 +347,22 @@ def test_app_filter_narrows_the_boxes(open_view):
     assert 'No apps match the filter "no_such_app_anywhere"' in page.locator(ROOT).inner_text()
 
 
+def test_the_pointer_row_shows_in_the_light_theme(open_view, macro, shot):
+    """Item 258: in the light theme an object row under the pointer is painted #e9edf1, as on Role and
+    User management, not the near-white #f7f9fa that hardly differs from the page (contrast 1.06)."""
+    name = macro()
+    page = _open(open_view)
+    page.evaluate("root => root.classList.remove('ea-dark')", page.locator(ROOT).element_handle())
+    row = _object(page, "search", name)
+    expect(row).to_have_count(1)
+    page.mouse.move(0, 0)
+    resting = row.evaluate("el => getComputedStyle(el).backgroundColor")
+    row.hover()
+    hovered = row.evaluate("el => getComputedStyle(el).backgroundColor")
+    assert hovered == "rgb(233, 237, 241)" and hovered != resting
+    shot(page, "app_management-row-hover-light")
+
+
 PAUSE_MS = 250   # the page waits this long after the last keystroke before it filters
 
 

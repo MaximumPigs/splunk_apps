@@ -619,3 +619,18 @@ def test_the_light_hover_tint_shows_on_a_plain_cell(css, root):
     assert blue - red < (eff_blue - eff_red) / 2, "the hover tint must stay grey, not blue like a shaded cell"
     # Hovering a shaded or amber cell still shows: its own hover shade is darker than its resting one.
     assert contrast(light["--ea-effective-hover"], light["--ea-bg"]) > contrast(light["--ea-effective"], light["--ea-bg"])
+
+
+@pytest.mark.parametrize("css,root", [("easyadmin_apps.css", "#easyadmin-apps"),
+                                      ("easyadmin_indexes.css", "#easyadmin-indexes")])
+def test_the_light_hover_tint_matches_roles_and_users(css, root):
+    """Item 258: App management and Index management had the faint #f7f9fa (contrast 1.06 on
+    white) that item 201 replaced on Role and User management. Their row hover, and the hover of
+    their discard buttons, now use the same visible grey as those two pages."""
+    light = _palette(css, root)
+    hover = light["--ea-hover"]
+    assert hover == _palette("easyadmin_roles.css", "#easyadmin-roles")["--ea-hover"]
+    assert contrast(hover, light["--ea-bg"]) >= 1.15
+    assert contrast(hover, light["--ea-head"]) >= 1.06
+    red, _green, blue = _rgb(hover)
+    assert blue - red < 0.05, "the hover tint must stay a neutral grey"
