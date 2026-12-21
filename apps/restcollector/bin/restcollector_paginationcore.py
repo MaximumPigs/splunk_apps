@@ -27,8 +27,8 @@ one as untrusted input:
   sent to a place an admin did not configure;
 * every URL and cursor sent in a run is remembered (as a digest), so an API
   that hands the same value back cannot loop the run;
-* a run is bounded by ``page_limit`` and by the hard ceiling
-  ``MAX_PAGES_PER_RUN``;
+* a run is bounded by ``page_limit``, by the hard ceiling ``MAX_PAGES_PER_RUN``
+  and by the paging time limit (``paging_time_limit``);
 * no message, error or log line holds a URL, a cursor, a header or a body.
 """
 
@@ -49,6 +49,13 @@ PAGINATION_TYPES = schema.choices("pagination_type")
 DEFAULT_PAGE_LIMIT = int(schema.default("page_limit"))
 # The most pages one run fetches, even with page_limit = 0 ("all pages").
 MAX_PAGES_PER_RUN = schema.bounds("page_limit")[1]
+# How long one run keeps asking for pages: RUN_TIME_INTERVALS x interval, but not under the
+# minimum (one slow page within the 600-second per-response limit must not end a run on its own)
+# and not over the maximum. Without it a slow API could keep one run, and the collector's time
+# range, going for hours.
+RUN_TIME_INTERVALS = 3
+MIN_RUN_PAGING_SECONDS = 600
+MAX_RUN_PAGING_SECONDS = 3600
 DEFAULT_RECORD_LIMIT = int(schema.default("record_limit"))
 MAX_RECORD_LIMIT = schema.bounds("record_limit")[1]
 MAX_START = schema.bounds("starting_offset")[1]
@@ -398,11 +405,34 @@ def _whole_number(value):
     return None
 
 
+def paging_time_limit(interval):
+    """Seconds a run with this ``interval`` may keep asking for pages."""
+    return int(min(max(RUN_TIME_INTERVALS * int(interval), MIN_RUN_PAGING_SECONDS),
+                   MAX_RUN_PAGING_SECONDS))
+
+
+class TimeLimit(object):
+    """The paging time limit of one run: ``seconds`` from ``started`` on ``clock``.
+
+    The clock is passed in so nothing in this module reads time itself.
+    """
+
+    def __init__(self, seconds, started, clock):
+        self.seconds = seconds
+        self._started = started
+        self._clock = clock
+
+    def elapsed(self):
+        return self._clock() - self._started
+
+
 class Pager(object):
     """The pagination state of one run. One instance per run; not shared."""
 
-    def __init__(self, pagination, first_url, first_pairs=(), url_setting="collect_url", prefix=""):
+    def __init__(self, pagination, first_url, first_pairs=(), url_setting="collect_url", prefix="",
+                 time_limit=None):
         self.p = pagination
+        self._time_limit = time_limit
         # Which settings the messages name: discover has its own copy of each.
         self._url_setting = url_setting
         self._prefix = prefix
@@ -433,11 +463,22 @@ class Pager(object):
     def _limit_reached(self):
         limit = self.p.page_limit or MAX_PAGES_PER_RUN
         if self.pages < min(limit, MAX_PAGES_PER_RUN):
-            return None
+            return self._time_limit_reached()
         which = (self._prefix + "page_limit" if self.p.page_limit and self.p.page_limit <= MAX_PAGES_PER_RUN
                  else "the %d-page ceiling per run" % MAX_PAGES_PER_RUN)
         return Stop("stopped after %d pages (%s); the API had more pages, which this run did "
                     "not collect" % (self.pages, which), True)
+
+    def _time_limit_reached(self):
+        if self._time_limit is None:
+            return None
+        elapsed = self._time_limit.elapsed()
+        if elapsed < self._time_limit.seconds:
+            return None
+        return Stop("stopped after %d page%s, %d s into the run (the %d-second paging limit per run); "
+                    "the API had more pages, which this run did not collect"
+                    % (self.pages, "" if self.pages == 1 else "s", int(elapsed),
+                       self._time_limit.seconds), True)
 
     @staticmethod
     def _last():

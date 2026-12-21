@@ -459,10 +459,59 @@ def test_with_tracking_on_a_marker_exists_while_the_run_is_going_and_is_gone_aft
     assert ok and seen
     data = json.loads(seen[0])
     assert data["pid"] == os.getpid() and data["started"] == NOW
-    # Until the run's time limit (0.9 of the 60 s interval) plus a minute of slack.
-    assert data["until"] == NOW + 54 + core.RUNNING_SLACK_SECONDS
+    # Until the run's time limit (0.9 of the 60 s interval), one whole response started inside it
+    # (600 s) and a minute of slack.
+    assert data["until"] == NOW + 54 + 600 + core.RUNNING_SLACK_SECONDS
     assert not os.path.exists(marker_path(env))
     assert not [name for name in os.listdir(env["checkpoints"]) if name.endswith(".tmp")]
+
+
+def test_a_paged_runs_marker_lasts_until_its_paging_time_limit_and_one_more_response(env):
+    # A paged run may go on past the 54-second retry budget to its paging time limit (600 s with
+    # interval = 60). A marker that ended at 114 s let the state endpoint accept a change that the
+    # run then overwrote when it ended.
+    seen = []
+
+    def flush():
+        with open(marker_path(env), encoding="utf-8") as handle:
+            seen.append(json.loads(handle.read()))
+    pages = Transport(page_reply([{"e": 1}], "/records?c=1"), page_reply([{"e": 2}], None))
+    ok, _, _ = tracked(env, pages, {"data_field": "items", "pagination_type": "response_body",
+                                    "response_attribute": "next_url"}, flush=flush)
+    assert ok and seen
+    assert seen[0]["until"] == NOW + 600 + 600 + core.RUNNING_SLACK_SECONDS
+    assert core.decode_running(json.dumps(seen[0]), NOW + 1150) is True
+
+
+def test_a_discover_runs_paging_counts_for_the_marker_too(env):
+    seen = []
+
+    def flush():
+        with open(marker_path(env), encoding="utf-8") as handle:
+            seen.append(json.loads(handle.read()))
+    transport = Transport(page_reply(["a"], None), Reply(b'[{"e":1}]'))
+    ok, _, _ = tracked(env, transport, {
+        "collect_url": RECORD_URL, "discover_type": "http_request",
+        "discover_url": "https://%s/items" % HOST, "discover_data_field": "items",
+        "discover_pagination_type": "response_body", "discover_response_attribute": "next_url"},
+        flush=flush)
+    assert ok and seen
+    assert seen[0]["until"] == NOW + 600 + 600 + core.RUNNING_SLACK_SECONDS
+
+
+@pytest.mark.parametrize("interval,paged,span", [
+    (60, False, 54 + 600),          # one request: the budget, then one whole response
+    (60, True, 600 + 600),          # the paging limit's 600-second floor is over the budget
+    (300, True, 900 + 600),         # three intervals
+    (1000, True, 3000 + 600),       # the 3000 s paging limit beats the 900 s budget
+    (7200, True, 3600 + 600),       # both ceilings
+    (31536000, False, 3600 + 600),
+    (1, False, 0.9 + 600),
+])
+def test_the_marker_span_covers_the_longest_a_run_may_still_be_going(interval, paged, span):
+    assert rc.running_span(interval, rc.retry.run_budget(interval), paged) == pytest.approx(span)
+    # A marker of the longest run is still read as a run, not refused as a broken marker.
+    assert span + core.RUNNING_SLACK_SECONDS <= core.MAX_RUNNING_SPAN
 
 
 def test_the_marker_is_gone_after_a_failed_run_too(env):

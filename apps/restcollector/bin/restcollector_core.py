@@ -1023,7 +1023,10 @@ def decode_last_run(text):
 RUNNING_SUFFIX = ".running.json"
 MAX_RUNNING_BYTES = 256
 RUNNING_SLACK_SECONDS = 60
-MAX_RUNNING_SPAN = 3600 + 120
+# The longest span a marker may hold: the 3600-second ceiling of the run's time limit and of its
+# paging time limit, one whole response after it (restcollector_http.MAX_TOTAL_SECONDS) and the
+# slack, with a minute to spare. A longer span is a broken marker, never a run.
+MAX_RUNNING_SPAN = 3600 + 600 + 120
 
 
 def running_name(stanza):

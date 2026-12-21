@@ -548,3 +548,95 @@ def test_a_cursor_that_starts_with_a_slash_or_question_mark_is_read_as_a_relativ
     p = pager(pagination_type="response_body", response_attribute="next")
     step = p.advance(FIRST, {"next": "/abc=="}, [], 1)
     assert step == pg.PageRequest("https://api.example.test/abc==", [])
+
+
+# ------------------------------------------------------ the paging time limit
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.mark.parametrize("interval,seconds", [
+    (1, 600), (199, 600), (200, 600), (201, 603), (300, 900), (1199, 3597), (1200, 3600),
+    (1201, 3600), (31536000, 3600)])
+def test_the_paging_time_limit_is_three_intervals_between_600_and_3600_seconds(interval, seconds):
+    assert pg.paging_time_limit(interval) == seconds
+
+
+def timed_pager(kind, seconds=600, clock=None, first_url=FIRST, **raw):
+    clock = clock or Clock()
+    limit = pg.TimeLimit(seconds, clock(), clock)
+    return pg.Pager(parse(pagination_type=kind, **raw), first_url, (), time_limit=limit), clock
+
+
+# One page of each kind that has a next page, to feed to ``advance``.
+TIMED = [
+    ("response_body", {"response_attribute": "n"}, {"n": "A"}, []),
+    ("response_header", {"response_attribute": "X-N"}, {}, [("X-N", "A")]),
+    ("rfc5988", {}, {}, [("Link", '</v1/records?page=2>; rel="next"')]),
+    ("offset_limit", {"record_limit": "2"}, {}, []),
+    ("page_size", {"record_limit": "2"}, {}, []),
+]
+
+
+@pytest.mark.parametrize("kind,raw,data,headers", TIMED)
+def test_a_run_stops_with_a_warning_once_the_paging_time_limit_is_reached(kind, raw, data, headers):
+    p, clock = timed_pager(kind, **raw)
+    clock.now += 599.5
+    assert isinstance(p.advance(FIRST, data, headers, 2), pg.PageRequest)
+    clock.now += 0.5   # exactly 600 s into the run
+    step = p.advance(FIRST, data, headers, 2)
+    assert isinstance(step, pg.Stop) and step.warning
+    assert step.reason == ("stopped after 2 pages, 600 s into the run (the 600-second paging limit "
+                           "per run); the API had more pages, which this run did not collect")
+
+
+def test_the_message_counts_pages_and_whole_seconds():
+    p, clock = timed_pager("response_body", seconds=900, response_attribute="n")
+    for number in range(3):
+        assert isinstance(p.advance(FIRST, {"n": "c%d" % number}, [], 1), pg.PageRequest)
+    clock.now += 1234.9
+    step = p.advance(FIRST, {"n": "c9"}, [], 1)
+    assert step.warning and step.reason.startswith(
+        "stopped after 4 pages, 1234 s into the run (the 900-second paging limit per run);")
+
+
+def test_the_last_page_after_the_limit_is_not_a_warning():
+    p, clock = timed_pager("response_body", response_attribute="n")
+    clock.now += 5000
+    step = p.advance(FIRST, {"n": ""}, [], 1)
+    assert step == pg.Stop("last page reached", False)
+
+
+def test_page_limit_wins_when_both_limits_are_reached():
+    p, clock = timed_pager("response_body", response_attribute="n", page_limit="1")
+    clock.now += 5000
+    step = p.advance(FIRST, {"n": "A"}, [], 1)
+    assert step.warning and step.reason.startswith("stopped after 1 pages (page_limit);")
+
+
+def test_without_a_time_limit_the_clock_is_never_asked():
+    p = pager(pagination_type="response_body", response_attribute="n")
+    assert isinstance(p.advance(FIRST, {"n": "A"}, [], 1), pg.PageRequest)
+
+
+def test_the_discover_copy_says_the_same_and_names_no_setting():
+    clock = Clock()
+    limit = pg.TimeLimit(600, clock(), clock)
+    p = pg.Pager(parse(pagination_type="response_body", response_attribute="n"), FIRST, (),
+                 url_setting="discover_url", prefix="discover_", time_limit=limit)
+    clock.now += 601
+    step = p.advance(FIRST, {"n": "A"}, [], 1)
+    assert step.warning and "discover_" not in step.reason and "601 s into the run" in step.reason
+
+
+def test_the_time_limit_message_holds_no_url_or_cursor():
+    p, clock = timed_pager("response_body", response_attribute="u")
+    clock.now += 700
+    step = p.advance(FIRST, {"u": "https://api.example.test/secret-path?token=s3cr3t"}, [], 1)
+    for secret in ("secret-path", "s3cr3t", "example.test", "token"):
+        assert secret not in step.reason

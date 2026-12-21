@@ -501,6 +501,18 @@ a `WARNING` (`stopped after 50 pages (page_limit); the API had more pages, which
 this run did not collect`); the run still succeeds, and the range moves on, so
 those pages are not collected later.
 
+**Paging time limit.** A run also stops asking for pages once it has run for 3 times
+`interval`, but not under 600 seconds and not over 3600 seconds. The limit is fixed (no
+setting), counted from the start of the run (sign-in and discover included), and checked
+before each next page is requested: a page already being received finishes. A slow API
+therefore cannot keep one run, and the time range, going for hours. The run stops like
+`page_limit` does: a `WARNING` (`stopped after 6 pages, 600 s into the run (the 600-second
+paging limit per run); the API had more pages, which this run did not collect`), the run
+still succeeds and the range moves on. If `page_limit` is reached at the same time, its
+message is the one logged. This is separate from the retry limit in "Retries", which only
+decides whether a failed request is tried again. A test run has no paging limit of its own
+(it has its own limits, see "Test run").
+
 **Loops.** Every URL and cursor a run sends is remembered. A next-page value that
 was already sent in the run (including `A, B, A`, and the first request's own value
 of the cursor parameter) stops the run with a `WARNING` and the run succeeds, so the
@@ -714,10 +726,12 @@ caller's own session, never a stronger one. Deleting a collector leaves its stat
 until you delete it here.
 
 **How a run in progress is seen.** With `state_tracking` on, each run leaves a small marker file
-(three numbers: when it began, when its time limit ends, and its process id) beside its checkpoint
-under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run ends. The
-endpoint treats a collector as running only while that file is there, inside the run's time limit,
-its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
+(three numbers: when it began, the latest it could still be going, and its process id) beside its
+checkpoint under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run
+ends. The latest time is the run's time limit (see "Retries"), or for a paged run its paging time
+limit (see "Pagination") when that is longer, plus 600 seconds for a response still being received
+and a minute of slack. The endpoint treats a collector as running only while that file is there,
+before that time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
 can see it: from a search head that does not run the input (a forwarder runs it), the endpoint cannot tell
 that a run is going.
 
@@ -848,6 +862,8 @@ limit fails discover and says to take one value with `discover_item_field`.
 **One after another.** The collect tasks run in order, one at a time; every task shares
 the run's `${earliest}` and `${latest}`, every event's time is `${latest}`, and the collect
 pagination applies to each item on its own (its own `page_limit`).
+The paging time limit (see "Pagination") is the run's, not each item's: once it has passed, each
+later item collects its first page only and logs the same `WARNING`.
 
 **When something fails.** A discover failure fails the run: one `ERROR`, no collect, the time
 range not moved (`discover failed on page 2: ...` when it was paging). One failed collect task
@@ -1399,6 +1415,7 @@ the setting that moves a limit; a limit with none is fixed.
 | Time to receive one whole response | 600 seconds | none | "Settings" (`request_timeout`) |
 | Wait for the server | 30 seconds by default, 1 to 300 | `request_timeout` | "Settings" |
 | Pages in one run | 50 by default, at most 1000 | `page_limit` | "Pagination" |
+| Paging time of one run | 3 times `interval`, at least 600 and at most 3600 seconds | `interval` | "Pagination" |
 | Records asked for per page | 50 by default, 1 to 100000 | `record_limit` | "Pagination" |
 | Items one discover step returns | 1000 | none | "Discover" |
 | One discovered item | 65,536 characters | none | "Discover" |
@@ -1417,7 +1434,7 @@ the setting that moves a limit; a limit with none is fixed.
 
 A run that one of these stops says so in the log. A response over the size limit, or a run that runs
 out of time, fails: the time range does not move, so the next run covers the same window again.
-Reaching `page_limit` or the 1000-page ceiling is a `WARNING` and the run succeeds: the time range
+Reaching `page_limit`, the 1000-page ceiling or the paging time limit is a `WARNING` and the run succeeds: the time range
 moves on, so the pages left are not collected later (see "Pagination").
 
 ## Troubleshooting

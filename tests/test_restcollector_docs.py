@@ -102,6 +102,9 @@ def expected_limits():
                                 "%d to %d" % schema.bounds("request_timeout")],
         "Pages in one run": ["%d by default" % paginationcore.DEFAULT_PAGE_LIMIT,
                              "at most %d" % paginationcore.MAX_PAGES_PER_RUN],
+        "Paging time of one run": ["%d times `interval`" % paginationcore.RUN_TIME_INTERVALS,
+                                   "at least %d" % paginationcore.MIN_RUN_PAGING_SECONDS,
+                                   "at most %d seconds" % paginationcore.MAX_RUN_PAGING_SECONDS],
         "Records asked for per page": ["%d by default" % paginationcore.DEFAULT_RECORD_LIMIT,
                                        "1 to %d" % paginationcore.MAX_RECORD_LIMIT],
         "Items one discover step returns": [str(discovercore.MAX_ITEMS)],
@@ -287,5 +290,18 @@ def test_the_limits_note_says_what_each_kind_of_limit_does_to_the_time_range():
     assert "the run still succeeds, and the range moves on, so those pages are not collected later" in paging
     assert "never moves the time range" not in note
     assert "the time range does not move" in note
-    assert ("Reaching `page_limit` or the %d-page ceiling is a `WARNING` and the run succeeds: the time range "
-            "moves on" % paginationcore.MAX_PAGES_PER_RUN) in note
+    assert ("Reaching `page_limit`, the %d-page ceiling or the paging time limit is a `WARNING` and the run "
+            "succeeds: the time range moves on" % paginationcore.MAX_PAGES_PER_RUN) in note
+    assert ("A run also stops asking for pages once it has run for %d times `interval`, but not under %d seconds "
+            "and not over %d seconds" % (paginationcore.RUN_TIME_INTERVALS, paginationcore.MIN_RUN_PAGING_SECONDS,
+                                         paginationcore.MAX_RUN_PAGING_SECONDS)) in paging
+    assert "the %d-second paging limit per run" % paginationcore.MIN_RUN_PAGING_SECONDS in paging
+
+
+def test_the_spec_and_discover_section_name_the_paging_time_limit():
+    spec = " ".join((APP / "README" / "inputs.conf.spec").read_text(encoding="utf-8").replace("* ", "").split())
+    assert ("once it has run for %d times interval (at least %d, at most %d seconds)" % (
+        paginationcore.RUN_TIME_INTERVALS, paginationcore.MIN_RUN_PAGING_SECONDS,
+        paginationcore.MAX_RUN_PAGING_SECONDS)) in spec
+    discover = " ".join(section("Discover").split())
+    assert "once it has passed, each later item collects its first page only" in discover

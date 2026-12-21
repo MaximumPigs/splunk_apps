@@ -128,6 +128,8 @@ page_limit = <integer>
 * The most pages one run collects, 0 to 1000. Default: 50. 0 means every page up to
 * the ceiling of 1000 pages per run. Used by every type except none. When it stops a
 * run while the API still had more pages, the log says so with a warning.
+* A run also stops asking for pages once it has run for 3 times interval (at least 600,
+* at most 3600 seconds); the log says so with a warning. No setting changes that limit.
 
 last_page_expression = <condition>
 * response_body only. A condition in the app's condition language, evaluated against the

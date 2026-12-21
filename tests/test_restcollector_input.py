@@ -719,6 +719,127 @@ def test_the_hard_ceiling_applies_with_page_limit_zero(env):
     assert "stopped after 1000 pages (the 1000-page ceiling per run)" in log_text(env)
 
 
+class Slow(Transport):
+    """An API with a next page on every page, each taking ``seconds`` of the run's clock."""
+
+    def __init__(self, fake, seconds, first=None):
+        Transport.__init__(self)
+        self.fake = fake
+        self.seconds = seconds
+        self.first = first
+
+    def open(self, request, timeout=None):
+        self.requests.append((request, timeout))
+        n = len(self.requests)
+        self.fake.now += self.first if (n == 1 and self.first is not None) else self.seconds
+        return page_reply([n], "/records?c=%d" % n)
+
+
+def limit_line(pages, seconds, limit):
+    return ("WARNING collector my_collector: stopped after %d pages, %d s into the run "
+            "(the %d-second paging limit per run); the API had more pages, which this run did "
+            "not collect" % (pages, seconds, limit))
+
+
+def test_a_slow_api_ends_a_paged_run_at_the_paging_time_limit(env):
+    fake = FakeTime()
+    transport = Slow(fake, 100)
+    ok, writer = paged(env, transport, {"page_limit": "0", "interval": "60"}, fake=fake)
+    assert ok and len(transport.requests) == 6 and len(writer.events) == 6
+    assert limit_line(6, 600, 600) in log_text(env)
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+    assert "6 records, 6 pages in" in log_text(env)
+
+
+def test_the_paging_time_limit_is_three_intervals_by_default(env):
+    fake = FakeTime()
+    transport = Slow(fake, 50)
+    ok, _ = paged(env, transport, {"page_limit": "0", "interval": "300"}, fake=fake)
+    assert ok and len(transport.requests) == 18
+    assert limit_line(18, 900, 900) in log_text(env)
+
+
+def test_the_paging_time_limit_is_never_over_an_hour(env):
+    fake = FakeTime()
+    transport = Slow(fake, 500)
+    ok, _ = paged(env, transport, {"page_limit": "0", "interval": "7200"}, fake=fake)
+    assert ok and len(transport.requests) == 8
+    assert limit_line(8, 4000, 3600) in log_text(env)
+
+
+def test_one_slow_page_within_the_response_limit_does_not_end_a_run(env):
+    fake = FakeTime()
+    transport = Slow(fake, 1, first=590)
+    ok, writer = paged(env, transport, {"page_limit": "5", "interval": "60"}, fake=fake)
+    assert ok and len(transport.requests) == 5 and "paging limit" not in log_text(env)
+    assert "5 pages (page_limit)" in log_text(env)
+
+
+def test_a_last_page_that_arrives_after_the_limit_is_no_warning(env):
+    fake = FakeTime()
+
+    class Late(Transport):
+        def open(self, request, timeout=None):
+            self.requests.append((request, timeout))
+            n = len(self.requests)
+            fake.now += 700 if n == 2 else 1
+            return page_reply([n], "/records?c=%d" % n if n < 2 else None)
+
+    ok, writer = paged(env, Late(), {"page_limit": "0", "interval": "60"}, fake=fake)
+    assert ok and len(writer.events) == 2 and "paging limit" not in log_text(env)
+
+
+def test_discover_paging_stops_at_the_limit_and_the_items_found_are_still_collected(env):
+    fake = FakeTime()
+
+    class Pages(Transport):
+        def open(self, request, timeout=None):
+            self.requests.append((request, timeout))
+            n = len(self.requests)
+            if request.full_url.startswith(ITEMS_URL):
+                fake.now += 400
+                return page_reply(["i%d" % n], "/items?c=%d" % n)
+            return Reply(b"[]")
+
+    transport = Pages()
+    ok, _ = discovered(env, transport, {
+        "interval": "60", "discover_data_field": "items", "discover_pagination_type": "response_body",
+        "discover_response_attribute": "next_url"}, fake=fake)
+    assert ok and len(transport.requests) == 4   # 2 discover pages, then one request per item
+    assert ("WARNING collector my_collector: discover: stopped after 2 pages, 800 s into the run "
+            "(the 600-second paging limit per run);") in log_text(env)
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+
+
+def test_the_limit_is_the_runs_and_every_later_item_collects_one_page(env):
+    fake = FakeTime()
+
+    class Items(Transport):
+        def open(self, request, timeout=None):
+            self.requests.append((request, timeout))
+            n = len(self.requests)
+            if request.full_url == ITEMS_URL:
+                return reply_json(["a", "b", "c"])
+            fake.now += 400
+            return page_reply([n], "/more?c=%d" % n)
+
+    transport = Items()
+    ok, writer = discovered(env, transport, {
+        "interval": "60", "data_field": "items", "pagination_type": "response_body",
+        "response_attribute": "next_url", "page_limit": "0"}, fake=fake)
+    assert ok and len(transport.requests) == 1 + 2 + 1 + 1   # a: 2 pages, b: 1, c: 1
+    assert log_text(env).count("paging limit per run") == 3
+    assert "collector my_collector: stopped after 2 pages, 800 s into the run" in log_text(env)
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+
+
+def test_the_paging_limit_message_holds_no_url_or_cursor(env):
+    fake = FakeTime()
+    ok, _ = paged(env, Slow(fake, 400), {"page_limit": "0", "interval": "60"}, fake=fake)
+    assert ok and "paging limit" in log_text(env)
+    assert "records?c" not in log_text(env) and "cursor" not in log_text(env)
+
+
 @pytest.mark.parametrize("parameters,setting", [
     ({"pagination_type": "sideways"}, "pagination_type"),
     ({"pagination_type": "response_body"}, "response_attribute"),
