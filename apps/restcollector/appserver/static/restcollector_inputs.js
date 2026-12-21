@@ -6,6 +6,8 @@
  * last run did. An administrator can switch one on or off, delete it, or add, edit or clone one in
  * the form of restcollector_collector_form.js, which opens in place of the list (the address becomes
  * #add, #edit=<name> or #clone=<name>, so a reload reopens it); anyone else sees the list read-only.
+ * An administrator can also open a collector's saved state (restcollector_state_panel.js, #state=<name>),
+ * to read, change or delete it.
  *
  * Everything goes through /services/restcollector/collectors with the signed-in user's own
  * permissions; the endpoint never returns a URL's path or query (it can hold a key) or a secret.
@@ -18,15 +20,16 @@ require([
     'splunk.util',
     'restcollector_common',
     'restcollector_collector_form',
+    'restcollector_state_panel',
     'splunkjs/mvc/simplexml/ready!'
-], function ($, splunkUtil, common, collectorForm) {
+], function ($, splunkUtil, common, collectorForm, statePanel) {
     'use strict';
 
     var el = common.el;
     var $root = $('#restcollector-inputs');
     var READ_ONLY_NOTE = 'You can see the collectors but not change them: only the admin and sc_admin roles, ' +
         'or a role with the admin_all_objects capability, can add, ' +
-        'change or delete collectors.';
+        'change or delete collectors. Saved state is shown only to those roles, as it can hold an API cursor or token.';
     var COLUMNS = ['Name', 'Host', 'Schedule', 'Index', 'Account', 'App', 'Enabled', 'Last run', 'Last result'];
 
     var state = {
@@ -85,10 +88,10 @@ require([
         return mode === 'add' ? '#add' : '#' + mode + '=' + encodeURIComponent(name);
     }
 
-    // The form the address names: {mode: 'add'} or {mode: 'edit' | 'clone', name}, else null (the list).
+    // The form the address names: {mode: 'add'} or {mode: 'edit' | 'clone' | 'state', name}, else null (the list).
     function parseHash(hash) {
         if (hash === '#add') { return { mode: 'add' }; }
-        var match = /^#(edit|clone)=(.+)$/.exec(hash || '');
+        var match = /^#(edit|clone|state)=(.+)$/.exec(hash || '');
         if (!match) { return null; }
         try {
             return { mode: match[1], name: decodeURIComponent(match[2]) };
@@ -140,10 +143,14 @@ require([
             .attr('href', hashFor('clone', row.name))
             .attr('aria-label', 'Clone ' + row.name)
             .attr('data-fid', 'clone:' + row.name);
+        var $saved = el('a', 'rc-button rc-state-link', 'Saved state')
+            .attr('href', hashFor('state', row.name))
+            .attr('aria-label', 'Saved state of ' + row.name)
+            .attr('data-fid', 'state:' + row.name);
         var $delete = common.button('rc-delete', 'Delete', 'Delete ' + row.name, 'delete:' + row.name);
         if (busy) { $delete.prop('disabled', true); }
         $delete.on('click', function () { remove(row.name); });
-        return $cell.append($edit, $clone, $delete);
+        return $cell.append($edit, $clone, $saved, $delete);
     }
 
     function resultCell(row) {
@@ -427,13 +434,28 @@ require([
         live.alert(text, retry);
     }
 
+    // The saved state of one collector, in place of the list. The endpoint decides what the person may do
+    // with it; a name the list does not hold is still asked for, so a reload after a delete explains itself.
+    function openState(route) {
+        hideList();
+        state.route = route;
+        state.form = statePanel.open({
+            $host: $formHost, name: route.name, live: live,
+            onClose: function () { closeForm('state:' + route.name); }
+        });
+    }
+
     function openRoute(route) {
         if (!state.loaded || state.form || state.opening) { return; }
         live.clear();
         if (route.mode !== 'edit' && !state.canEdit) {
-            // Only an administrator adds or clones.
+            // Only an administrator adds, clones or opens saved state (the endpoint answers no one else).
             clearHash();
             showList();
+            return;
+        }
+        if (route.mode === 'state') {
+            openState(route);
             return;
         }
         var row = route.name ? state.collectors[indexOf(route.name)] : null;
@@ -497,7 +519,7 @@ require([
         var route = parseHash(hash);
         if (state.form) {
             if (state.form.isSaving()) { window.location.hash = state.hash; return; }
-            if (state.form.dirty() && !window.confirm(collectorForm.DISCARD)) {
+            if (state.form.dirty() && !window.confirm(state.form.discard || collectorForm.DISCARD)) {
                 window.location.hash = state.hash;
                 return;
             }
@@ -513,7 +535,7 @@ require([
     $(window).on('hashchange', onHash);
     // Closing the tab with a collector half typed asks first.
     $(window).on('beforeunload', function () {
-        if (state.form && state.form.dirty()) { return collectorForm.DISCARD; }
+        if (state.form && state.form.dirty()) { return state.form.discard || collectorForm.DISCARD; }
         return undefined;
     });
 

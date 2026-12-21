@@ -28,11 +28,14 @@ only, and a 404 is kept apart from a failed store.
 """
 
 import json
+import os
 import urllib.parse
 
 from splunklib import binding, client
 
+import restcollector_core as core
 import restcollector_secrets as secrets
+import restcollector_statecore as statecore
 from restcollector_auth_core import APP
 from restcollector_statecore import StateStoreError
 
@@ -51,6 +54,14 @@ class _Collection(object):
 
     def _proper_namespace(self):
         return "nobody", APP, None
+
+
+STATE_SETTINGS = ("state_tracking", "state_update_expression", "state_merge_expression")
+
+
+def _truthy(value):
+    """splunkd's flags come as a boolean or as text; only a clear yes counts."""
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("1", "true"))
 
 
 def _quoted(text):
@@ -129,7 +140,10 @@ class Store(object):
         self._call(remove)
 
     def collector(self, name):
-        """``{"discover": bool}`` for the collector, or ``None`` when it does not exist.
+        """What the endpoint needs to know of the collector, or ``None`` when it does not
+        exist: ``discover`` (it keeps state per item), ``can_write`` (the caller may change its
+        input: splunkd's own answer for their session), ``disabled`` and ``settings`` (only the
+        three state settings, as text).
 
         Collectors live in whatever app saved them, so the wildcard namespace
         is used; the SDK has no call for one input of a kind across apps.
@@ -146,10 +160,21 @@ class Store(object):
             entries = json.loads(response.body.read().decode("utf-8")).get("entry") or []
             if not entries:
                 return None
-            content = entries[0].get("content") or {}
-            return {"discover": (content.get("discover_type") or "none").strip().lower() != "none"}
+            entry = entries[0]
+            if not isinstance(entry, dict):
+                raise StateStoreError(0)
+            content = entry.get("content")
+            content = content if isinstance(content, dict) else {}
+            acl = entry.get("acl")
+            acl = acl if isinstance(acl, dict) else {}
+            discover = content.get("discover_type")
+            discover = discover.strip().lower() if isinstance(discover, str) else ""
+            return {"discover": (discover or "none") != "none",
+                    "can_write": _truthy(acl.get("can_write")),
+                    "disabled": _truthy(content.get("disabled")),
+                    "settings": {key: content.get(key) if isinstance(content.get(key), str) else ""
+                                 for key in STATE_SETTINGS}}
         return self._call(read)
-
 
     def caller(self):
         """The signed-in caller's ``{"roles": [...], "capabilities": [...]}`` from
@@ -162,6 +187,41 @@ class Store(object):
             return {"roles": content.get("roles") or [],
                     "capabilities": content.get("capabilities") or []}
         return self._call(read)
+
+
+def process_alive(pid):
+    """False when no process has this id, None when that cannot be told. On Windows
+    ``os.kill`` ends the process, so it is never used there."""
+    if os.name == "nt":
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return None
+    return True
+
+
+class RunMarkers(object):
+    """Whether a collector's run is going now, from the marker the input leaves in its
+    checkpoint directory. Only the Splunk instance that runs the input can see it. A
+    collector's name becomes a file only through ``core.running_name`` (a hash)."""
+
+    def __init__(self, directory, alive=process_alive):
+        self._directory = directory
+        self._alive = alive
+
+    def running(self, collector, now):
+        path = os.path.join(self._directory, core.running_name(statecore.stanza_of(collector)))
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read(core.MAX_RUNNING_BYTES + 1)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return core.decode_running(text, now, self._alive)
 
 
 def make_store(server_uri, session_key, transport=None):

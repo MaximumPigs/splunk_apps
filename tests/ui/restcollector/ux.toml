@@ -38,6 +38,10 @@ name = "collector-json"
 click = ['#restcollector-inputs .rc-add', '#rc-view-json']
 ready = "#rc-json-text"
 
+# The saved state panel needs a collector that has state, which a state here (click and select only)
+# cannot make: it is scanned in both themes by tests/ui/restcollector/test_restcollector_state_ui.py
+# through ux.assert_accessible.
+
 [views.configuration]
 # The accounts panel after its data arrived: the table, the empty message or the refusal.
 ready = "#restcollector-configuration #rc-panel-accounts table, #restcollector-configuration #rc-panel-accounts .rc-empty, #restcollector-configuration #rc-panel-accounts .rc-forbidden"

@@ -760,3 +760,56 @@
     margin: 0;
     overflow-wrap: anywhere;
 }
+
+/* ------------------------------------------------ saved state (Inputs page) */
+
+#restcollector-inputs .rc-state-panel {
+    max-width: 900px;
+}
+
+#restcollector-inputs .rc-state-record {
+    margin: 0 0 20px;
+}
+
+#restcollector-inputs .rc-state-item {
+    margin: 0 0 6px;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+}
+
+/* The JSON is code: wide, never wrapped, and (as every control Splunk styles by tag, a read-only one
+   too) coloured from the palette in both themes. */
+#restcollector-inputs .rc-state-text {
+    max-width: 100%;
+    min-height: 140px;
+    resize: vertical;
+    white-space: pre;
+    overflow: auto;
+    tab-size: 2;
+    color: var(--rc-input-fg);
+    background: var(--rc-input-bg);
+}
+
+#restcollector-inputs .rc-state-text[readonly] {
+    background: var(--rc-head);
+}
+
+#restcollector-inputs .rc-state-written {
+    margin: 3px 0 6px;
+}
+
+#restcollector-inputs .rc-state-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 0;
+}
+
+#restcollector-inputs .rc-state-notes .rc-note,
+#restcollector-inputs .rc-state-notes .rc-hint {
+    margin: 0 0 8px;
+}
+
+#restcollector-inputs .rc-state-more {
+    margin: 0 0 12px;
+}

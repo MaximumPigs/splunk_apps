@@ -5,9 +5,18 @@ indexed) in the KV store and asks the mock only for what came after it. The
 tests read the state through the app's own endpoint, /services/restcollector/state,
 and every test deletes its collector's state through it afterwards, so no record
 outlives the test. They never write to the collection any other way.
+
+A change or a delete is refused (409) while the collector's run is going, and an interval-60
+collector runs every minute, so a POST that follows a run goes through ``when_idle``.
+
+The case of a user who may read the state but not write the collector's input (what the page shows
+read-only) cannot be built here: on this Splunk every role that may read the collection holds
+admin_all_objects, which passes every input's permissions. It is covered by the unit tests of
+``statecore`` and the page-script tests. A user-role account is refused on read, set and delete below.
 """
 import json
 import time
+import urllib.parse
 
 import pytest
 
@@ -19,12 +28,28 @@ TRACKED = {"state_tracking": "true", "state_update_expression": "newest=epoch",
            "state_merge_expression": "newest=greatest", "collect_params": SINCE}
 
 
+def encode(**query):
+    return urllib.parse.urlencode(query)
+
+
 def state_of(client, stanza):
     return client.request("GET", ENDPOINT, {"collector": stanza})
 
 
 def post(client, **body):
     return client.request("POST", ENDPOINT, json_body=body)
+
+
+def when_idle(call, timeout=120):
+    """``call()``, tried again while the endpoint answers 409 because the collector is running."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            return call()
+        except SplunkError as error:
+            if error.status != 409 or time.time() > deadline:
+                raise
+            time.sleep(5)
 
 
 @pytest.fixture
@@ -40,7 +65,7 @@ def tracked(collector, splunk):
     yield make
     for c in made:
         try:
-            post(splunk, action="delete", collector=c.stanza)
+            when_idle(lambda: post(splunk, action="delete", collector=c.stanza))
         except SplunkError:
             pass
 
@@ -86,7 +111,7 @@ def test_two_runs_index_each_record_once_and_deleting_the_state_collects_again(
     assert not [line for line in lines if "ERROR" in line or "WARNING" in line], lines
     rows = events(c, 5)
     assert len(rows) == 5, "the second run must not index anything"
-    assert post(splunk, action="delete", collector=c.stanza) == {"deleted": 1}
+    assert when_idle(lambda: post(splunk, action="delete", collector=c.stanza)) == {"deleted": 1}
     assert state_of(splunk, c.stanza)["records"] == []
     again = events(c, 10, timeout=300)
     ids = sorted(json.loads(r["_raw"])["id"] for r in again)
@@ -108,7 +133,8 @@ def test_an_admin_can_change_a_record_through_the_endpoint(tracked, events, splu
     events(c, 5)
     wait_for(lambda: state_of(splunk, c.stanza), lambda a: bool(a["records"]))
     key = state_of(splunk, c.stanza)["records"][0]["key"]
-    done = post(splunk, action="set", collector=c.stanza, key=key, state={"newest": 1700000180})
+    done = when_idle(lambda: post(splunk, action="set", collector=c.stanza, key=key,
+                                  state={"newest": 1700000180}))
     assert done["record"]["state"] == {"newest": 1700000180}
     assert state_of(splunk, c.stanza)["records"][0]["state"] == {"newest": 1700000180}
 
@@ -153,10 +179,12 @@ def test_a_user_without_admin_or_sc_admin_cannot_read_or_change_state(tracked, s
     message = "You need the admin or sc_admin role to read or change a collector's saved state."
     with pytest.raises(SplunkError) as info:
         state_of(client, c.stanza)
-    assert info.value.status == 403 and message in (info.value.body or "")
-    with pytest.raises(SplunkError) as info:
-        post(client, action="delete", collector=c.stanza)
-    assert info.value.status == 403 and message in (info.value.body or "")
+    assert info.value.status == 403 and message in str(info.value)
+    for body in ({"action": "delete", "collector": c.stanza},
+                 {"action": "set", "collector": c.stanza, "state": {"newest": 1}}):
+        with pytest.raises(SplunkError) as info:
+            post(client, **body)
+        assert info.value.status == 403 and message in str(info.value)
     assert len(state_of(splunk, c.stanza)["records"]) == 1
 
 
@@ -173,9 +201,96 @@ def test_each_discovered_item_keeps_its_own_state(tracked, collector, events, sp
         assert all(r["state"] == {"newest": 1700000120} for r in answer["records"])
         with pytest.raises(SplunkError) as info:
             post(splunk, action="set", collector=c.stanza, state={"newest": 1})
-        assert info.value.status == 400 and "uses discover_type" in (info.value.body or "")
+        assert info.value.status == 400 and "uses discover_type" in str(info.value)
+    finally:
+        when_idle(lambda: post(splunk, action="delete", collector=c.stanza))
+
+
+# ------------------------------------------- the saved state panel's endpoint (#223)
+
+def test_get_says_what_the_panel_needs_to_draw(tracked, splunk, mock_url, events):
+    c = tracked(mock_url, interval="3600")
+    events(c, 5)
+    answer = wait_for(lambda: state_of(splunk, c.stanza), lambda a: bool(a["records"]) and a["running"] is False)
+    assert answer["exists"] is True and answer["can_edit"] is True and answer["tracking"] is True
+    assert answer["discover"] is False and answer["keys"] == ["newest"] and answer["problem"] is None
+    assert answer["running"] is False
+    gone = state_of(splunk, "splktest_no_such_collector")
+    assert gone["exists"] is False and gone["can_edit"] is False and gone["records"] == []
+    assert gone["tracking"] is False and gone["running"] is False and gone["keys"] == []
+
+
+def test_set_refuses_a_key_the_collector_does_not_keep_and_a_change_made_since_the_read(
+        tracked, splunk, mock_url, events):
+    c = tracked(mock_url, interval="3600")
+    events(c, 5)
+    first = wait_for(lambda: state_of(splunk, c.stanza), lambda a: bool(a["records"]) and a["running"] is False)
+    updated = first["records"][0]["updated"]
+
+    def refused(**body):
+        with pytest.raises(SplunkError) as info:
+            when_idle(lambda: post(splunk, action="set", collector=c.stanza, **body))
+        return info.value.status, info.value.body or str(info.value)
+
+    status, text = refused(state={"newest": 1, "bogus": 2})
+    assert status == 400
+    assert "bogus is not a key this collector keeps (state_update_expression keeps: newest)" in text, text
+    status, text = refused(state={"newest": 1}, updated=updated - 5)
+    assert status == 409 and "changed after you opened it" in text, text
+    status, text = refused(state={"newest": 1}, updated=True)
+    assert status == 400 and "updated must be the number a GET answered, or null" in text, text
+    assert state_of(splunk, c.stanza)["records"][0]["state"] == {"newest": 1700000300}
+    done = when_idle(lambda: post(splunk, action="set", collector=c.stanza, state={"newest": 7},
+                                  updated=updated))
+    assert done["record"]["state"] == {"newest": 7}
+    # The same read now names an older write: refused again, and the new value stays.
+    status, text = refused(state={"newest": 8}, updated=updated - 1)
+    assert status == 409
+    assert state_of(splunk, c.stanza)["records"][0]["state"] == {"newest": 7}
+
+
+def test_a_collector_with_tracking_off_refuses_a_change_but_lets_leftovers_be_deleted(
+        collector, splunk, mock_url):
+    c = collector(collect_url="%s/records?total=5&wrap=none" % mock_url, interval="3600",
+                  state_tracking="false")
+    try:
+        answer = state_of(splunk, c.stanza)
+        assert answer["exists"] is True and answer["tracking"] is False and answer["keys"] == []
+        with pytest.raises(SplunkError) as info:
+            post(splunk, action="set", collector=c.stanza, state={})
+        assert info.value.status == 400
+        assert ('Saved state is off for "%s" (state_tracking), so a run would not use it. Turn on state '
+                "tracking in Edit to keep state." % c.stanza) in str(info.value)
+        assert post(splunk, action="delete", collector=c.stanza) == {"deleted": 0}
     finally:
         post(splunk, action="delete", collector=c.stanza)
+
+
+def test_a_change_and_a_delete_are_refused_while_a_run_is_going_and_allowed_when_it_ends(
+        collector, splunk, mock_url, events):
+    """The mock answers 503 for 90 seconds and the run keeps retrying, so the run is in progress for
+    that long: its marker makes the endpoint say ``running`` and refuse both calls."""
+    until = int(time.time()) + 90
+    c = collector(collect_url="%s/status/503?%s" % (mock_url, encode(total=3, wrap="none", fail_until=until)),
+                  retry_type="static", retry_interval_ms="20000", retry_limit="8", interval="3600",
+                  state_tracking="true", state_update_expression="newest=epoch",
+                  state_merge_expression="newest=greatest")
+    try:
+        wait_for(lambda: state_of(splunk, c.stanza), lambda a: a["running"] is True, timeout=60,
+                 what="the run marker")
+        text = ('"%s" is running now, so its saved state was not changed. Try again when the run has ended '
+                "(Refresh shows when), or disable the collector first." % c.stanza)
+        for body in ({"action": "set", "state": {"newest": 1}}, {"action": "delete"}):
+            with pytest.raises(SplunkError) as info:
+                post(splunk, collector=c.stanza, **body)
+            assert info.value.status == 409 and text in str(info.value), info.value.body
+        events(c, 3, timeout=240)
+        wait_for(lambda: state_of(splunk, c.stanza), lambda a: a["running"] is False, timeout=120,
+                 what="the end of the run")
+        done = post(splunk, action="set", collector=c.stanza, state={"newest": 5})
+        assert done["record"]["state"] == {"newest": 5}
+    finally:
+        when_idle(lambda: post(splunk, action="delete", collector=c.stanza))
 
 
 STATE_REFUSED = [

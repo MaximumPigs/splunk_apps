@@ -167,6 +167,8 @@ REGISTRY = {
     # The last-run record is read back from a file a person may have edited: it never raises.
     "restcollector_core.decode_last_run": reader(
         lambda v: rc.decode_last_run(v), takes=TEXT_ONLY),
+    "restcollector_core.decode_running": reader(
+        lambda v: rc.decode_running(v, 1100, lambda pid: True), takes=TEXT_ONLY),
     "restcollector_collectorscore.parse_request": reader(
         lambda v: collectorscore.parse_request(v), refusals=(collectorscore.RequestError,)),
     "restcollector_testruncore.parse_request": reader(

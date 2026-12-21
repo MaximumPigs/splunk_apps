@@ -25,7 +25,7 @@ ROOT = "#restcollector-inputs"
 READY = "%s table, %s .rc-empty" % (ROOT, ROOT)
 URL = "https://splktest.invalid/v1/items"
 READ_ONLY = ("You can see the collectors but not change them: only the admin and sc_admin roles, or a role with "
-             "the admin_all_objects capability, can add, change or delete collectors.")
+             "the admin_all_objects capability, can add, change or delete collectors. Saved state is shown only to those roles, as it can hold an API cursor or token.")
 
 
 def _row(page, stanza):

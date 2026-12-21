@@ -69,6 +69,8 @@ filter box narrows the list by name, host, index or account.
 * **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
   collector form" below), with a **Configure as JSON** view of the same settings. The address becomes
   `#add`, `#edit=<name>` or `#clone=<name>`, so reloading the page reopens the form.
+* **Saved state** opens a collector's saved state in place of the list (see "Saved state" below). The
+  address becomes `#state=<name>`, so reloading the page reopens it.
 * **Enable toggle** turns a collector on or off.
 * **Delete** asks first, then removes the collector and its last-run record. Its saved state and
   its time-range checkpoint are kept, as Settings > Data inputs does, so a new collector with the
@@ -76,7 +78,8 @@ filter box narrows the list by name, host, index or account.
 * The list shows only the URL's host, never its path or query (a query can hold an API key); a
   collector whose URL starts with a template shows no host.
 * A user without `admin`, `sc_admin` or the `admin_all_objects` capability sees the list with a note
-  saying who can add, change or delete collectors, and no controls. The endpoint refuses their
+  saying who can add, change or delete collectors (and that saved state is shown only to those
+  roles, as it can hold an API cursor or token), and no controls. The endpoint refuses their
   changes too. If they open an `#edit=<name>` address they see the note and the values the list
   already shows (name, host, schedule, index, source type, account), and no other setting: a URL's
   query or a header can hold a key.
@@ -595,24 +598,71 @@ it cannot be written the run fails and the time range does not move (`the saved 
 written (...); the next run may collect this run's records again`). With discover either ends
 the run. The log shows the HTTP status and never a key or a value.
 
-**View, change and delete.** `/services/restcollector/state` (exposed through Splunk Web's proxy, `web.conf`), as the
+**View, change and delete on the Inputs page.** An administrator opens **Saved state** on a
+collector's row. The panel shows the record as JSON in a text box (with a discover type, one box for
+each discovered item, 100 items at a time with **Show more**), when it was last written, and the keys
+the collector keeps (the keys of `state_update_expression`). **Save** replaces the record with the
+JSON in the box: it must be a JSON object of at most 64 KB, with keys the collector keeps, and the
+page says what is wrong before anything is sent, and shows the server's reason when the server
+refuses. **Delete saved state** (with discover, **Delete** for one item and **Delete all saved
+state**) asks first and says what it does: the next run starts as a first run, so every
+`${state.<key>}` is empty (or its `|default`) and it may collect again data it already indexed. It
+cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
+state again; **Back to collectors** returns to the list. Typed changes that were not saved are asked
+about before Back, Refresh or closing the page.
+
+* A collector with no state yet shows an empty `{}` to type a first value into; one with discover and
+  no state says so and has no box, since an item's record needs the item.
+* With `state_tracking` off, or state settings that do not parse, the panel says so, lists any state
+  left over read-only, and lets you delete it; nothing can be saved, as a run would not use it.
+* Saving or deleting is refused while a run of the collector is going (see below), because the run
+  writes its values into the record when it ends and would overwrite a change, or bring a deleted
+  record back. The panel shows a note when it sees a run.
+* Saving is refused if the record changed after the page read it (a run, another person or a call to
+  the endpoint wrote it): nothing is overwritten, and Refresh shows the current values.
+* A user who can read the state but has no write access to the collector's input sees the panel
+  read-only, with a note saying why; the endpoint refuses their changes with 403. Reading state
+  stays limited to `admin`, `sc_admin` and `admin_all_objects` (see below), so a user with neither
+  sees no **Saved state** action.
+
+**The endpoint.** `/services/restcollector/state` (exposed through Splunk Web's proxy, `web.conf`), as the
 signed-in user:
 
 * `GET ?collector=<name>[&skip=N]` answers `{"collector", "records": [{"key", "item", "state",
-  "updated"}], "more"}`, at most 100 records a call, `"records": []` when there is none. `item` is
+  "updated"}], "more", "exists", "can_edit", "tracking", "discover", "keys", "running", "problem"}`,
+  at most 100 records a call, `"records": []` when there is none. `item` is
   empty for a collector without discover and the item's text (a JSON string for a plain id) with it.
-* `POST {"action": "set", "collector": "<name>", "state": {...}}` replaces the collector's state
-  (no merge: what you send is what is kept). With discover, add `"key": "<64 hex from GET>"` to
-  change one item's record; without a key a collector that uses discover is refused, and so is a
-  collector that does not exist. The values follow the limits above.
+  `exists` is false for a name that is no collector (its leftover records are still listed), `can_edit` is
+  true when the caller has write access to the collector's input, `tracking` is whether
+  `state_tracking` is on and valid, `keys` the sorted keys of its update expression, `running` whether a
+  run is going, and `problem` the text of an invalid state setting, or null.
+* `POST {"action": "set", "collector": "<name>", "state": {...}[, "updated": <number>]}` replaces the
+  collector's state (no merge: what you send is what is kept). With discover, add `"key": "<64 hex from
+  GET>"` to change one item's record; without a key a collector that uses discover is refused, and so
+  is a collector that does not exist. The values follow the limits above, and every key must be one
+  the collector keeps: a stored key that an edited `state_update_expression` no longer keeps has to be
+  removed before the next save. `updated` is the record's `updated` from the GET (or `null` when it had
+  no record): the save is refused with 409 when the record has changed since. A caller that does not send
+  `updated` is not checked.
 * `POST {"action": "delete", "collector": "<name>"[, "key": "..."]}` deletes one record or all the
-  collector's, and answers `{"deleted": n}`. The next run then collects as the first did.
+  collector's, and answers `{"deleted": n}`. The next run then starts as a first run: every
+  `${state.<key>}` is empty. The collector's time-range checkpoint is not reset.
 
 A wrong request answers 400 naming the key or field (never echoing a value), a key that is not the
-collector's 404, a body over 128 KiB 413, and another method 405. Only `admin` and `sc_admin` may
-read or change state (it can hold an API cursor): any other role gets 403. The endpoint uses the
+collector's 404, a body over 128 KiB 413, and another method 405. A caller without write access to the
+collector's input gets 403 on `set` and `delete`, and a change or delete while the collector is running
+gets 409. Only `admin`, `sc_admin` and a role with `admin_all_objects` may read or change state (it can
+hold an API cursor): any other role gets 403. The endpoint uses the
 caller's own session, never a stronger one. Deleting a collector leaves its state record behind
 until you delete it here.
+
+**How a run in progress is seen.** With `state_tracking` on, each run leaves a small marker file
+(three numbers: when it began, when its time limit ends, and its process id) beside its checkpoint
+under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run ends. The
+endpoint treats a collector as running only while that file is there, inside the run's time limit,
+its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
+can see it: from a search head that does not run the input (a forwarder runs it), the endpoint cannot tell
+that a run is going.
 
 ```
 state_tracking = true
@@ -1225,7 +1275,8 @@ A page or a call is made with the signed-in user's own permissions, so Splunk de
 | See the list of collectors and the log level | any role that can open the app |
 | Add, edit, clone, enable, disable and delete a collector; run a test | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
 | See, add, edit and delete accounts and their secrets | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
-| Read, change or delete a collector's saved state | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| Read a collector's saved state | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
+| Change or delete a collector's saved state | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability, and write access to that collector's input |
 | Change the log level | `admin`, `sc_admin`, or a role with the `admin_all_objects` capability |
 | Collecting | no role: the input reads its account and secrets with its own session |
 

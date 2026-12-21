@@ -1,5 +1,6 @@
 """Unit tests of saved state in a run of the input: first run, partial failure, discover, store failures."""
 import json
+import os
 
 import pytest
 
@@ -438,3 +439,76 @@ def test_a_long_item_is_known_by_its_hash():
     identity = sc.item_identity(big)
     assert identity.startswith("#") and len(identity) == 65
     assert identity == sc.item_identity(dict(big))
+
+
+# ------------------------------------------------ the run-in-progress marker (#223)
+
+def marker_path(env):
+    return os.path.join(env["checkpoints"], core.running_name(STANZA))
+
+
+def test_with_tracking_on_a_marker_exists_while_the_run_is_going_and_is_gone_after_it(env):
+    seen = []
+
+    def flush():
+        # Called after a page was written, in the middle of the run.
+        with open(marker_path(env), encoding="utf-8") as handle:
+            seen.append(handle.read())
+    fake = FakeTime()
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), fake=fake, flush=flush)
+    assert ok and seen
+    data = json.loads(seen[0])
+    assert data["pid"] == os.getpid() and data["started"] == NOW
+    # Until the run's time limit (0.9 of the 60 s interval) plus a minute of slack.
+    assert data["until"] == NOW + 54 + core.RUNNING_SLACK_SECONDS
+    assert not os.path.exists(marker_path(env))
+    assert not [name for name in os.listdir(env["checkpoints"]) if name.endswith(".tmp")]
+
+
+def test_the_marker_is_gone_after_a_failed_run_too(env):
+    ok, _, _ = tracked(env, Transport(Reply(b"nope", status=500)), {"retry_type": "disabled"})
+    assert not ok and not os.path.exists(marker_path(env))
+
+
+def test_the_marker_is_gone_after_a_run_stopped_by_splunk(env):
+    fake = FakeTime()
+    fake.requested = True
+    transport = Transport(Reply(b"x", status=503), Reply(b"x", status=503))
+    ok, _, _ = tracked(env, transport, {"retry_type": "static", "retry_limit": "2"}, fake=fake)
+    assert not ok and not os.path.exists(marker_path(env))
+
+
+def test_the_marker_is_gone_after_a_store_failure(env):
+    store = Store()
+    store.fail_find = sc.StateStoreError(500)
+    ok, _, _ = tracked(env, Transport(Reply(b"[]")), store=store)
+    assert not ok and not os.path.exists(marker_path(env))
+
+
+def test_with_tracking_off_no_marker_is_written(env):
+    seen = []
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')), {"state_tracking": "false"},
+                       flush=lambda: seen.append(os.path.exists(marker_path(env))))
+    assert ok and seen == [False]
+    assert not os.path.exists(marker_path(env))
+
+
+def test_a_marker_that_cannot_be_written_warns_once_and_never_changes_the_run(env):
+    os.makedirs(marker_path(env))  # a directory where the file goes: os.replace fails
+    ok, writer, store = tracked(env, Transport(Reply(b'[{"id":1}]')))
+    assert ok and [e.data for e in writer.events] == ['{"id":1}'] and store.state() == {"latestTime": NOW}
+    lines = [line for line in log_text(env).splitlines() if "run-in-progress marker" in line]
+    assert len(lines) == 1 and "WARNING collector my_collector:" in lines[0]
+    assert os.path.isdir(marker_path(env))  # not ours: left alone
+
+
+def test_an_unremovable_marker_warns_and_never_changes_the_result(env, monkeypatch):
+    real = os.remove
+
+    def refuse(path):
+        if path.endswith(core.RUNNING_SUFFIX):
+            raise PermissionError("no")
+        return real(path)
+    monkeypatch.setattr(os, "remove", refuse)
+    ok, _, _ = tracked(env, Transport(Reply(b'[{"id":1}]')))
+    assert ok and "marker could not be removed" in log_text(env)

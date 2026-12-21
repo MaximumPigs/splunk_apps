@@ -126,6 +126,16 @@ def write_last_run(path, finished, ok, records=None, pages=None, message=""):
     os.replace(temporary, path)
 
 
+def write_running(path, started, until):
+    """Leave the run marker beside the checkpoint, atomically. Raises OSError; the
+    caller never lets that change a run."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(core.encode_running(started, until, os.getpid()))
+    os.replace(temporary, path)
+
+
 def apply_log_level(read_level):
     """Set the input's log level from the saved setting. ``read_level()`` returns
     the setting's text. A setting that cannot be read, or holds a value that is
@@ -625,6 +635,8 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     retried = [0]
     progress = _Progress()
     tracking = None
+    marked = False
+    marker = None
     redactor.clear()
 
     def record(ok, records=None, pages=None, message=""):
@@ -653,6 +665,17 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             tracking = _Tracking(stanza, name, state_settings, open_store, wall)
         budget = retry.run_budget(settings.interval)
         deadline = started + budget
+        if state_settings.enabled:
+            # Said to the saved state endpoint, which refuses a change while a run is going: the
+            # run writes its values into the record when it ends and would overwrite the change.
+            marker = os.path.join(checkpoint_dir, core.running_name(stanza))
+            try:
+                begun = wall()
+                write_running(marker, begun, begun + budget + core.RUNNING_SLACK_SECONDS)
+                marked = True
+            except (OSError, ValueError, OverflowError):
+                log.warning("collector %s: the run-in-progress marker could not be written; the "
+                            "saved state endpoint cannot tell this run is going", name)
 
         def on_retry(setting, exc, kind, number, of, seconds):
             # The request is named by its setting, never its URL.
@@ -772,6 +795,14 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         return False
     finally:
         stop.in_flight = False
+        if marked:
+            try:
+                os.remove(marker)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.warning("collector %s: the run-in-progress marker could not be removed; "
+                            "it expires when the run's time limit passes", name)
         if tracking:
             tracking.log_skipped()
         redactor.clear()

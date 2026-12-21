@@ -261,7 +261,8 @@ def test_the_role_table_gives_the_roles_the_endpoints_check():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if line.startswith("|") and len(cells) == 2:
             table[cells[0]] = cells[1]
-    for row in ("See, add, edit and delete accounts and their secrets", "Read, change or delete a collector's saved state"):
+    for row in ("See, add, edit and delete accounts and their secrets", "Read a collector's saved state",
+                "Change or delete a collector's saved state"):
         assert "`admin_all_objects`" in table[row] and "`sc_admin`" in table[row], row
 
 

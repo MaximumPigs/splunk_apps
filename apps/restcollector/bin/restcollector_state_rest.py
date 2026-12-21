@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from splunk.persistconn.application import PersistentServerConnectionApplication  # noqa: E402
 
 import restcollector_auth_core as auth_core  # noqa: E402
+import restcollector_core as core  # noqa: E402
 import restcollector_state as state_store  # noqa: E402
 import restcollector_statecore as statecore  # noqa: E402
 
@@ -104,7 +105,8 @@ class StateHandler(PersistentServerConnectionApplication):
                 else:
                     status, payload = statecore.handle_request(
                         request.get("method"), request.get("query"), request.get("payload"),
-                        state_store.make_store(uri, token), user=session.get("user") or "unknown",
+                        state_store.make_store(uri, token),
+                        runs=state_store.RunMarkers(core.modinput_directory()), user=session.get("user") or "unknown",
                         now=time.time(), log=logger.info)
         except Exception:  # pylint: disable=broad-except
             # Never leak a traceback to the browser; the detail goes to the log.

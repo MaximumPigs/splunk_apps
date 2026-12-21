@@ -60,6 +60,9 @@ def test_the_store_is_made_with_the_callers_own_token_and_the_answer_is_json(res
             seen.append((collector, skip, limit))
             return []
 
+        def collector(self, name):
+            return None
+
     monkeypatch.setattr(rest.state_store, "make_store",
                         lambda uri, token: seen.append((uri, token)) or Store())
     answer = handle(rest, {"method": "GET", "query": [["collector", "orders"]],
@@ -67,7 +70,8 @@ def test_the_store_is_made_with_the_callers_own_token_and_the_answer_is_json(res
                            "server": {"rest_uri": "https://127.0.0.1:8089"}})
     assert seen[0] == ("https://127.0.0.1:8089", "caller-token")
     assert answer["status"] == 200 and answer["headers"] == {"Content-Type": "application/json"}
-    assert json.loads(answer["payload"]) == {"collector": "orders", "records": [], "more": False}
+    body = json.loads(answer["payload"])
+    assert (body["collector"], body["records"], body["more"], body["exists"]) == ("orders", [], False, False)
 
 
 def test_an_unexpected_failure_is_a_500_that_leaks_nothing(rest, monkeypatch):
@@ -79,3 +83,34 @@ def test_an_unexpected_failure_is_a_500_that_leaks_nothing(rest, monkeypatch):
     assert answer["status"] == 500 and "secret" not in answer["payload"]
     answer = rest.StateHandler("", "").handle("not json")
     assert answer["status"] == 500
+
+
+def test_the_handler_gives_the_endpoint_run_markers_read_from_the_input_checkpoint_directory(
+        rest, monkeypatch, tmp_path):
+    import restcollector_core as core
+    monkeypatch.setenv("SPLUNK_HOME", str(tmp_path))
+    directory = tmp_path / "var" / "lib" / "splunk" / "modinputs" / "restcollector"
+    directory.mkdir(parents=True)
+    now = __import__("time").time()
+    (directory / core.running_name(sc.stanza_of("orders"))).write_text(
+        core.encode_running(now - 5, now + 100, __import__("os").getpid()))
+
+    class Store:
+        def query(self, collector, skip, limit):
+            return []
+
+        def collector(self, name):
+            return {"discover": False, "can_write": True, "disabled": False,
+                    "settings": {"state_tracking": "true", "state_update_expression": "",
+                                 "state_merge_expression": ""}}
+
+    monkeypatch.setattr(rest.state_store, "make_store", lambda uri, token: Store())
+    answer = handle(rest, {"method": "GET", "query": [["collector", "orders"]],
+                           "session": {"authtoken": "t", "user": "alice"},
+                           "server": {"rest_uri": "https://127.0.0.1:8089"}})
+    body = json.loads(answer["payload"])
+    assert answer["status"] == 200 and body["running"] is True and body["keys"] == ["latestTime"]
+    answer = handle(rest, {"method": "GET", "query": [["collector", "other"]],
+                           "session": {"authtoken": "t", "user": "alice"},
+                           "server": {"rest_uri": "https://127.0.0.1:8089"}})
+    assert json.loads(answer["payload"])["running"] is False
