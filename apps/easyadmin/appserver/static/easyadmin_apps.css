@@ -617,6 +617,60 @@
     margin: 16px 0 6px 0;
 }
 
+#easyadmin-apps .ea-panel h4 {
+    font-size: 14px;
+    margin: 16px 0 6px 0;
+}
+
+/* The object panel's collapsible sections: the heading is a button, so it is reached and worked by keyboard. */
+#easyadmin-apps .ea-panel h3.ea-section-heading {
+    margin: 10px 0 4px 0;
+    border-top: 1px solid var(--ea-border);
+    padding-top: 6px;
+}
+
+#easyadmin-apps .ea-section-toggle {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 6px;
+    width: 100%;
+    margin: 0;
+    padding: 2px 0;
+    background: transparent;
+    border: 0;
+    color: var(--ea-fg);
+    font: inherit;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+}
+
+#easyadmin-apps .ea-section-toggle:focus-visible {
+    outline: 2px solid var(--ea-focus);
+    outline-offset: 1px;
+}
+
+#easyadmin-apps .ea-section-chevron {
+    flex: none;
+    width: 1em;
+}
+
+#easyadmin-apps .ea-section-summary,
+#easyadmin-apps .ea-section-typing {
+    font-weight: normal;
+    color: var(--ea-muted);
+    word-break: break-word;
+}
+
+#easyadmin-apps .ea-section-changed {
+    font-weight: normal;
+}
+
+#easyadmin-apps .ea-section-body[hidden] {
+    display: none;
+}
+
 #easyadmin-apps .ea-panel-state {
     display: block;
     border-radius: 2px;

@@ -16,7 +16,7 @@
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
  *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
  *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
- *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
+ *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), details_status (optional: with details, an HTTP error status that GET is refused with), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
@@ -734,8 +734,14 @@ function ajax(options) {
             }
         } else if (method === 'GET' && url === config.endpoint && config.details && options.data &&
                 typeof options.data === 'object' && options.data.type) {
-            xhr.status = 200;
-            deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
+            if (config.details_status >= 400) {
+                // The settings of one object could not be read: the panel says so.
+                xhr.status = config.details_status;
+                deferred.reject(xhr, 'error', 'error');
+            } else {
+                xhr.status = 200;
+                deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
+            }
         } else if (method === 'GET' && url === config.endpoint) {
             if (config.later_status && modelGets) {
                 // A Reload (or the reload after a save) that fails after the first load succeeded.

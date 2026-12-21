@@ -4986,3 +4986,159 @@ def test_the_users_link_in_a_role_carries_the_theme_when_it_is_used(node, tmp_pa
     assert page["errors"] == [], failures(page)
     hrefs = [a["attrs"]["href"] for a in page["probes"]['a.ea-role-users']]
     assert hrefs[0].endswith("&theme=dark") and "role=" in hrefs[0], hrefs
+
+
+# ------------------------------------------------ the object panel's sections (#262)
+
+def section_button(name):
+    return 'button[data-fid="panel-section:%s"]' % name
+
+
+SECTIONS = ("place", "perms", "settings")
+SECTION_BUTTONS = [section_button(n) for n in SECTIONS]
+SECTION_BODIES = ".ea-panel .ea-section-body"
+
+
+def section_states(page):
+    return [b["attrs"].get("aria-expanded") for b in (page["probes"].get(s, [None])[0] for s in SECTION_BUTTONS)]
+
+
+def section_page(node, tmp_path, steps=(), probe=(), details=None, model=None, **overrides):
+    model = model or toggle_model()
+    steps = [open_panel(key_of(model, "errors_only"))] + list(steps)
+    return run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    probe=SECTION_BUTTONS + [SECTION_BODIES] + list(probe),
+                    details=EDITABLE_DETAILS if details is None else details, **overrides)
+
+
+def test_the_object_panel_has_three_sections_with_permissions_and_settings_collapsed(node, tmp_path):
+    page = section_page(node, tmp_path)
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "false", "false"]
+    bodies = page["probes"][SECTION_BODIES]
+    assert [b["attrs"].get("id") for b in bodies] == ["ea-section-" + n for n in SECTIONS]
+    assert ["hidden" in b["attrs"] for b in bodies] == [False, True, True]
+    controls = [page["probes"][s][0]["attrs"]["aria-controls"] for s in SECTION_BUTTONS]
+    assert controls == [b["attrs"]["id"] for b in bodies]
+    assert [page["probes"][s][0]["attrs"]["type"] for s in SECTION_BUTTONS] == ["button"] * 3
+
+
+def test_a_heading_toggles_only_its_own_section_and_keeps_the_focus(node, tmp_path):
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}])
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "true", "false"]
+    assert ["hidden" in b["attrs"] for b in page["probes"][SECTION_BODIES]] == [False, False, True]
+    assert page["active"]["attrs"]["data-fid"] == "panel-section:perms"
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}, {"click": section_button("place")},
+                                               {"click": section_button("perms")}])
+    assert section_states(page) == ["false", "false", "false"]
+    assert page["active"]["attrs"]["data-fid"] == "panel-section:perms"
+
+
+def test_open_and_closed_sections_are_kept_for_every_object_and_every_redraw(node, tmp_path):
+    model = toggle_model()
+    other = {"click": 'button[data-fid="open:%s"]' % key_of(model, "Slow requests")}
+    page = section_page(node, tmp_path, model=model, steps=[
+        {"click": section_button("settings")}, {"click": section_button("place")}, {"click": 'button[data-fid="panel-close"]'},
+        other])
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["false", "false", "true"]
+    # A redraw caused by staging something keeps them too.
+    page = section_page(node, tmp_path, model=model, steps=[
+        {"click": section_button("settings")}, {"click": 'button[data-fid="panel-clone"]'}])
+    assert section_states(page) == ["true", "false", "true"]
+
+
+def test_a_collapsed_heading_says_what_it_holds(node, tmp_path):
+    page = section_page(node, tmp_path)
+    summaries = [page["probes"][s][0]["text"] for s in SECTION_BUTTONS]
+    assert summaries[1].endswith("This app only, owner nobody"), summaries
+    assert summaries[2].endswith("1 setting"), summaries
+    # An open section does not repeat it.
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}])
+    assert "owner nobody" not in page["probes"][section_button("perms")][0]["text"]
+    page = section_page(node, tmp_path, details={"settings": [], "editable": False, "edit_note": None,
+                                                 "explicit_note": None}, steps=[])
+    assert page["probes"][section_button("settings")][0]["text"].endswith("0 settings")
+
+
+def test_a_staged_change_is_marked_on_a_collapsed_heading_and_the_mark_goes_with_the_change(node, tmp_path):
+    mark = ".ea-section-changed"
+    stage = [{"click": section_button("perms")}, {"fill": "#ea-sharing", "value": "global", "change": True},
+             {"click": section_button("perms")}]
+    page = section_page(node, tmp_path, steps=stage, probe=[mark])
+    assert page["errors"] == [], failures(page)
+    assert names(page, mark) == ["changed"]
+    assert section_states(page) == ["true", "false", "false"]
+    undone = section_page(node, tmp_path, steps=stage + [{"click": 'button[data-fid="panel-undo"]'}], probe=[mark])
+    assert undone["probes"][mark] == []
+    # An open section shows the change itself, so no mark.
+    page = section_page(node, tmp_path, steps=stage[:2], probe=[mark])
+    assert page["probes"][mark] == []
+    # A staged clone marks the App section; the cross on its badge is not needed to clear it: undo is.
+    page = section_page(node, tmp_path, steps=[{"click": section_button("place")}, {"click": 'button[data-fid="panel-clone"]'}],
+                        probe=[mark])
+    assert names(page, mark) == ["changed"]
+
+
+def test_a_collapsed_app_heading_says_a_staged_move_or_copy_as_the_row_does(node, tmp_path):
+    # The object stays in its own app until Apply: the heading must not say it is already elsewhere.
+    place = section_button("place")
+    page = section_page(node, tmp_path, steps=[{"fill": "#ea-app", "value": "myapp", "change": True},
+                                               {"click": place}])
+    assert page["errors"] == [], failures(page)
+    text = page["probes"][place][0]["text"]
+    assert 'moving to "Myapp" (myapp)' in text and 'in "Myapp"' not in text, text
+    assert text.endswith("changed"), text
+    page = section_page(node, tmp_path, steps=[{"fill": "#ea-copy", "value": "launcher", "change": True},
+                                               {"click": place}])
+    assert page["errors"] == [], failures(page)
+    text = page["probes"][place][0]["text"]
+    assert 'in "Search" (search), copying to "Launcher" (launcher)' in text, text
+    page = section_page(node, tmp_path, steps=[{"click": place}])
+    assert page["probes"][place][0]["text"].endswith('in "Search" (search)')
+
+
+def test_typing_in_a_collapsed_settings_section_is_kept_and_said_so(node, tmp_path):
+    typing = ".ea-section-typing"
+    steps = [{"click": section_button("settings")}] + EDIT_SETTING
+    page = section_page(node, tmp_path, steps=steps + [{"click": section_button("settings")}],
+                        probe=[typing, "#ea-edit-value"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, typing) == ["typing not staged"]
+    assert "hidden" in page["probes"][SECTION_BODIES][2]["attrs"]
+    page = section_page(node, tmp_path, steps=steps + [{"click": section_button("settings")}] * 2,
+                        probe=[typing, "#ea-edit-value"])
+    assert page["probes"][typing] == []
+    assert page["probes"]["#ea-edit-value"][0]["value"] == "index=_audit"
+
+
+def test_settings_that_could_not_be_loaded_open_by_themselves(node, tmp_path):
+    page = section_page(node, tmp_path, details={"error": "x"}, details_status=500)
+    assert page["errors"] == [], failures(page)
+    assert "Could not load the settings." in page["root_text"]
+    assert section_states(page) == ["true", "false", "true"]
+    assert "hidden" not in page["probes"][SECTION_BODIES][2]["attrs"]
+
+
+def test_the_settings_subheadings_are_nested_under_their_section(node, tmp_path):
+    page = section_page(node, tmp_path, steps=[{"click": section_button("settings")}],
+                        details=dict(EDITABLE_DETAILS, addable=["description"]),
+                        probe=[".ea-panel h3", ".ea-panel h4"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-panel h3"]) == 3
+    assert "Add a setting" in names(page, ".ea-panel h4")
+    assert "Add a setting" not in " ".join(names(page, ".ea-panel h3"))
+
+
+def test_the_page_moving_focus_into_a_collapsed_section_opens_it(node, tmp_path):
+    # No control a person can reach does this today (Stage, Cancel and Discard sit inside the open
+    # section), so the page's own Cancel handler is run while Settings is collapsed: its focus move
+    # to the setting's Edit button must open the section rather than focus a hidden control.
+    steps = [{"click": section_button("settings")}] + EDIT_SETTING + [
+        {"click": section_button("settings")}, {"click": 'button[data-fid="setting-cancel:search"]'}]
+    page = section_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "false", "true"]
+    assert "hidden" not in page["probes"][SECTION_BODIES][2]["attrs"]
+    assert page["active"]["attrs"]["data-fid"] == "setting-edit:search"

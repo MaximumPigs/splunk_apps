@@ -112,12 +112,24 @@ scope = "#easyadmin-apps"
 settle_ms = 1500
 
 # The details panel of the first object in the search app (a built-in app,
-# shown once "builtin" is ticked), with its settings list.
+# shown once "builtin" is ticked): App, copy and clone open, Permissions and
+# Settings collapsed as they start, each heading saying what it holds.
 [[views.app_management.states]]
 name = "details"
 click = [
     '#easyadmin-apps input[data-fid="builtin"]',
     '#easyadmin-apps .ea-app[data-app="search"] .ea-object-name',
+]
+ready = '#easyadmin-apps .ea-panel button[data-fid="panel-section:settings"] .ea-section-summary'
+
+# The same panel with every section open, with its settings list.
+[[views.app_management.states]]
+name = "details-expanded"
+click = [
+    '#easyadmin-apps input[data-fid="builtin"]',
+    '#easyadmin-apps .ea-app[data-app="search"] .ea-object-name',
+    '#easyadmin-apps .ea-panel button[data-fid="panel-section:perms"]',
+    '#easyadmin-apps .ea-panel button[data-fid="panel-section:settings"]',
 ]
 ready = "#easyadmin-apps .ea-panel .ea-settings"
 

@@ -13,6 +13,7 @@ import pytest
 from playwright.sync_api import expect
 
 from splk.rest import SplunkError
+from easyadmin_panel_sections import expand_panel_sections
 
 from test_easyadmin_apps_ui import _filter, _object, _open, knowledge, macro  # noqa: F401
 
@@ -196,6 +197,7 @@ def _stanza(page, name):
 def _open_object_panel(page, name, app="search"):
     _filter(page, name)
     _object(page, app, name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel .ea-settings").first.wait_for()
 
 
@@ -236,7 +238,7 @@ def test_details_panel_opens_the_objects_stanza_in_precedence(open_view, macro, 
     first = page.locator(ROOT + " .ea-stanza").first
     assert first.locator(".ea-stanza-name").inner_text() == "[%s]" % name
     assert first.evaluate("n => n.open")
-    assert first.locator('tr:has(.ea-prec-name code:text-is("definition"))').is_visible()
+    expect(first.locator('tr:has(.ea-prec-name code:text-is("definition"))')).to_be_visible()
     assert page.evaluate("() => document.activeElement.getAttribute('data-fid')") == "stanza:" + name
     shot(page, "app_management_precedence_from_panel")
     assert page_log(page).page_errors == []
@@ -351,12 +353,14 @@ def test_no_precedence_link_for_private_or_props_based_objects(open_view, macro,
         page = _open(open_view)
         _filter(page, cls)
         _object(page, "search", extraction).locator(".ea-object-name").click()
+        expand_panel_sections(page)
         page.locator(ROOT + " .ea-panel .ea-settings").first.wait_for()
         assert page.locator(ROOT + " .ea-panel .ea-settings").inner_text()
         assert page.locator(LINK).count() == 0
         page.keyboard.press("Escape")
         _filter(page, private)
         _object(page, "search", private).locator(".ea-object-name").click()
+        expand_panel_sections(page)
         page.locator(ROOT + " .ea-panel .ea-settings").first.wait_for()
         assert "private" in page.locator(ROOT + " .ea-panel").inner_text().lower()
         assert page.locator(LINK).count() == 0
