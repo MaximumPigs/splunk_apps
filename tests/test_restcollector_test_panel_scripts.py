@@ -471,6 +471,26 @@ def refusal(text, status):
     return {"status": status, "json": {"messages": [{"type": "ERROR", "text": text}]}}
 
 
+@pytest.mark.parametrize("message,still_closed", [
+    # What a run can only find out once the templates are filled in: a 200 whose test failed on a setting.
+    ("collect_url: must start with https:// (a plain http:// URL is refused)", ["results"]),
+    # Nothing here is a setting's own problem, so what the person closed stays closed.
+    ("the server answered HTTP 503", ["collect", "results"]),
+    ("not_a_setting: x", ["collect", "results"])])
+def test_a_finished_test_that_failed_on_a_setting_opens_its_closed_section(node, tmp_path, message, still_closed):
+    closing = [{"click": '[data-fid="section:%s"]' % s} for s in ("collect", "results")]
+    page = drive(node, tmp_path, closing + [TEST], probe=[".rc-section-toggle", ".rc-section-body"],
+                 **served(answer(ok=False, message=message)))
+    assert page["errors"] == [], failures(page)
+    toggles = probe(page, ".rc-section-toggle")
+    assert [t["attrs"]["data-fid"].split(":")[1] for t in toggles
+            if t["attrs"]["aria-expanded"] == "false"] == still_closed
+    hidden = [b["attrs"]["id"] for b in probe(page, ".rc-section-body") if "hidden" in b["attrs"]]
+    assert hidden == ["rc-s-" + s for s in still_closed]
+    # The result keeps the focus: the person reads what failed first.
+    assert page["active"]["classes"] == ["rc-test-title"]
+
+
 def test_a_400_that_names_a_setting_is_shown_beside_the_test_and_at_the_field_with_how_to_fix_it(node, tmp_path):
     text = "collect_url: must start with https:// (a plain http:// URL is refused)"
     page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: refusal(text, 400)}, probe=["#rc-f-collect_url-error"])

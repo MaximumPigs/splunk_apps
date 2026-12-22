@@ -8,6 +8,11 @@
  * server can judge (templates, conditions, the account) comes back from the save and is shown next
  * to the field it names.
  *
+ * Each section's heading is a button that closes and opens it. Every section starts open and nothing
+ * remembers what was closed once the form is gone. A problem reported in a closed section (by Save, Test,
+ * the server or the JSON) opens it, so no message points at a field nobody can see; typing never does, so
+ * the page does not move under the person.
+ *
  * Nothing secret is on this form: the collector names an account, and the account holds the
  * credentials. Every name and value shown is inserted with text(), val() or attr(), never as HTML.
  *
@@ -546,6 +551,20 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         function fieldKey(name) { return name; }
 
+        // Closing hides a section's fields only (never the heading or its one-line help) and changes no value.
+        function setExpanded(id, open) {
+            var part = form.disclosures[id];
+            if (!part) { return; }
+            part.$toggle.attr('aria-expanded', open ? 'true' : 'false');
+            if (open) { part.$body.removeAttr('hidden'); } else { part.$body.attr('hidden', 'hidden'); }
+        }
+
+        // Opens the section a setting is in, before its problem is shown or focused.
+        function reveal(key) {
+            var item = key === 'name' ? { section: 'general' } : byName(schema)[key];
+            if (item) { setExpanded(item.section, true); }
+        }
+
         function showProblem(key, message) {
             var entry = form.fields[fieldKey(key)];
             if (!entry) { return; }
@@ -749,7 +768,10 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         function showServerError(text) {
             form.$saveError.text(text);
             var match = /^([A-Za-z_][A-Za-z0-9_.-]*):/.exec(text);
-            if (match && form.fields[match[1]]) { showProblem(match[1], text); }
+            if (match && form.fields[match[1]]) {
+                reveal(match[1]);
+                showProblem(match[1], text);
+            }
         }
 
         function clearProblems() {
@@ -838,7 +860,11 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             applyDocument(result);
             // Said above the form too: a marked field can be far below the tabs, out of sight.
             var marked = 0;
-            $.each(allProblems(), function (key, message) { showProblem(key, message); marked += 1; });
+            $.each(allProblems(), function (key, message) {
+                reveal(key);
+                showProblem(key, message);
+                marked += 1;
+            });
             if (marked) {
                 form.$error.text('The JSON is in the form but not saved: ' + (marked === 1 ? 'one field needs' : marked +
                     ' fields need') + ' attention. Each is marked below.');
@@ -895,7 +921,11 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         // many there were.
         function markFound(found) {
             var keys = [];
-            $.each(found, function (key, message) { showProblem(key, message); keys.push(key); });
+            $.each(found, function (key, message) {
+                reveal(key);
+                showProblem(key, message);
+                keys.push(key);
+            });
             if (!keys.length) { return 0; }
             var first = keys[0];
             $.each(schema.settings, function (i, item) { if (found[item.name] && keys.indexOf(first) > keys.indexOf(item.name)) { first = item.name; } });
@@ -990,6 +1020,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         form.$error = el('div', 'rc-form-error').attr('role', 'alert');
         form.$view.append(form.$title, form.$error);
         form.sections = Object.create(null);
+        form.disclosures = Object.create(null);
 
         // Two views of one state: the form, and the same settings as JSON.
         form.$tabs = {};
@@ -1011,14 +1042,21 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         $.each(schema.sections, function (i, section) {
             var $set = el('fieldset', 'rc-section').attr('data-section', section.id);
-            $set.append(el('legend', 'rc-legend', section.label));
-            $set.append(el('p', 'rc-section-help', section.help));
+            var bodyId = 'rc-s-' + section.id;
+            var $toggle = el('button', 'rc-section-toggle', section.label).attr('type', 'button')
+                .attr('aria-expanded', 'true').attr('aria-controls', bodyId)
+                .attr('aria-describedby', bodyId + '-help').attr('data-fid', 'section:' + section.id);
+            var $body = el('div', 'rc-section-body').attr('id', bodyId);
+            $toggle.on('click', function () { setExpanded(section.id, $toggle.attr('aria-expanded') !== 'true'); });
+            $set.append(el('legend', 'rc-legend').append($toggle));
+            $set.append(el('p', 'rc-section-help', section.help).attr('id', bodyId + '-help'), $body);
+            form.disclosures[section.id] = { $toggle: $toggle, $body: $body };
             if (section.id === 'general') {
                 var $name;
                 if (mode === 'edit') {
                     $name = el('input', 'rc-input').attr('type', 'text').attr('readonly', 'readonly').val(form.name);
                     form.$name = $name;
-                    $set.append(field('name', 'Name', $name, NAME_FIXED, false));
+                    $body.append(field('name', 'Name', $name, NAME_FIXED, false));
                 } else {
                     $name = el('input', 'rc-input').attr('type', 'text').attr('autocomplete', 'off')
                         .attr('spellcheck', 'false').attr('maxlength', String(schema.name.max_length));
@@ -1027,7 +1065,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                         form.name = $name.val();
                         changed('name');
                     });
-                    $set.append(field('name', 'Name', $name, 'The name of the collector. It cannot be changed later; ' +
+                    $body.append(field('name', 'Name', $name, 'The name of the collector. It cannot be changed later; ' +
                         'it ' + schema.name.rule + '.', true));
                 }
             }
@@ -1065,7 +1103,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                     $tools.append($add, $reload);
                     $field.append($tools);
                 }
-                $set.append($field);
+                $body.append($field);
             });
             form.$panels.form.append($set);
         });
@@ -1079,8 +1117,11 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         form.$json.on('input', function () { if (form.test) { form.test.markChanged(); } });
         form.test = testPanel.attach({
-            $host: form.$testHost, $form: form.$view, schema: schema, live: options.live, request: testRequest,
-            fieldFor: function (setting, text) { showProblem(setting, text); }
+            $host: form.$testHost, $form: form.$view, schema: schema, live: options.live, request: testRequest, reveal: reveal,
+            fieldFor: function (setting, text) {
+                reveal(setting);
+                showProblem(setting, text);
+            }
         });
 
         var $buttons = el('div', 'rc-form-buttons');

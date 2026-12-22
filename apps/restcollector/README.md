@@ -30,10 +30,10 @@ or the `admin_all_objects` capability (see "What a role needs").
 2. Open **Inputs** and click **Add collector**.
 3. Under **General**, type a **Name** (letters, digits, `_`, `.` or `-`; it cannot be changed later)
    and an **Interval in seconds**; `300` is a run every five minutes.
-4. Under **Collect**, type the **URL** (it must start with `https://`) and, when the records are
+4. Under **Authentication**, choose the account from step 1, if any.
+5. Under **Collect**, type the **URL** (it must start with `https://`) and, when the records are
    inside the response, the **Records field**: the dotted path of the list, for example `data.items`.
    Leave it blank when the response itself is the list.
-5. Under **Authentication**, choose the account from step 1, if any.
 6. Under **Results**, type the **Index** the events go to. Blank means the default index, and a name
    Splunk does not list only shows a warning.
 7. Click **Save**. The page shows `Created "<name>".` and the new row. The collector is enabled
@@ -86,12 +86,19 @@ filter box narrows the list by name, host, index or account.
 
 ### The collector form
 
-The form has nine sections, in this order: **General** (name, interval), **Collect** (URL, method,
-verb, body, parameters, headers, records field), **Discover**, **Pagination**, **Authentication**
-(the account), **Retries**, **State**, **Results** (index, source type, host, source) and
-**Advanced** (headers a test shows, request timeout). Every setting shows its label, its setting name (the name used in
-the settings table below and in messages) and its help text.
+The form has nine sections, in the order a collector works: **General** (name, interval),
+**Authentication** (the account), **Discover**, **Collect** (URL, method, verb, body, parameters,
+headers, records field), **Pagination**, **Results** (index, source type, host, source, captured
+response headers, added fields), **Retries**, **State** and **Advanced** (headers a test shows,
+request timeout). Every setting shows its label, its setting name (the name used in the settings
+table below and in messages) and its help text.
 
+* Each section's heading is a button: click it, or press Enter or Space, to close or open the
+  section. A closed section still shows its name and its one-line description, and closing it changes
+  no setting. Every section is open when the form opens; what you closed is not remembered. A closed
+  section opens again when **Save** or **Test** finds a problem in it, when a test fails with a message
+  that names one of its settings, when the server refuses one of its settings, or when a bad value in it
+  comes back from **Configure as JSON**. Typing elsewhere does not open it.
 * Only the settings of the chosen types are shown: the verb for method `other`, the body for
   `post_with_body` and `other`, each pagination type's own settings, the discover settings of the
   chosen discover type (and, for `http_request`, its own pagination block), the retry settings
@@ -135,10 +142,10 @@ not change collectors has neither tab: the read-only view shows the same few val
   "name": "orders",
   "settings": {
     "interval": "300",
+    "account": "shop",
     "collect_url": "https://api.example.com/v1/orders",
     "collect_method": "get",
-    "collect_headers": [{"name": "Accept", "value": "application/json"}],
-    "account": "shop"
+    "collect_headers": [{"name": "Accept", "value": "application/json"}]
   }
 }
 ```

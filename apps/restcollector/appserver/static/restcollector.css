@@ -633,6 +633,40 @@
     border: 0;
 }
 
+/* A section's heading is the button that closes and opens it. Splunk styles button by tag, so the look is set
+   here; the chevron is drawn with borders, not a character, so it is not part of the button's name. */
+#restcollector-inputs .rc-section-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    margin: 0;
+    padding: 2px 6px;
+    font: inherit;
+    color: var(--rc-fg);
+    background: transparent;
+    border: 0;
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+#restcollector-inputs .rc-section-toggle:hover {
+    background: var(--rc-hover);
+}
+
+#restcollector-inputs .rc-section-toggle::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+}
+
+#restcollector-inputs .rc-section-toggle[aria-expanded="true"]::before {
+    transform: rotate(45deg);
+}
+
 #restcollector-inputs .rc-section-help {
     margin: 0 0 10px;
     color: var(--rc-muted);

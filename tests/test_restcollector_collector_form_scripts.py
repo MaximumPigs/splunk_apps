@@ -12,7 +12,7 @@ import os
 import pytest
 
 from test_restcollector_page_scripts import (  # noqa: F401
-    ACCOUNTS, COLLECTORS, READ_ONLY_INPUTS, STATIC_DIR, accounts_answer, collector, collectors_answer, error,
+    ACCOUNTS, COLLECTORS, PROXY, READ_ONLY_INPUTS, STATIC_DIR, accounts_answer, collector, collectors_answer, error,
     failures, node, posts, probe, run_page, texts)
 
 SCHEMA_URL = "/en-US/static/app/restcollector/restcollector_collector_schema.json"
@@ -171,7 +171,7 @@ def test_every_setting_has_a_label_its_setting_name_help_and_a_place_for_a_probl
     ids = {p["attrs"].get("id") for p in probe(page, ".rc-help")}
     assert {"rc-f-%s-help" % n for n in ["name"] + NAMES} <= ids
     assert len(probe(page, ".rc-field-error")) == len(NAMES) + 1
-    assert texts(page, ".rc-setting-name")[:2] == ["interval", "collect_url"]
+    assert texts(page, ".rc-setting-name")[:2] == ["interval", "account"]
 
 
 def test_there_is_no_secret_field_on_the_form(node, tmp_path):
@@ -494,3 +494,140 @@ def test_the_setting_name_paints_its_own_background_so_it_reads_in_both_themes()
     rule = re.search(r"#restcollector-inputs \.rc-setting-name \{([^}]*)\}", css).group(1)
     assert re.search(r"(^|\s)color:\s*var\(--rc-", rule), rule
     assert re.search(r"(^|\s)background(-color)?:\s*var\(--rc-", rule), rule
+
+
+# ---------------------------------------------------------------- sections that open and close
+
+SECTION_PROBES = [".rc-section-toggle", ".rc-section-body"]
+
+
+def toggle(section):
+    return {"click": '[data-fid="section:%s"]' % section}
+
+
+def expanded(page):
+    """{section: is it open}, holding each header's button to the body it says it controls."""
+    buttons, bodies = probe(page, ".rc-section-toggle"), probe(page, ".rc-section-body")
+    assert [b["attrs"]["aria-controls"] for b in buttons] == [b["attrs"]["id"] for b in bodies]
+    found = {}
+    for button, body in zip(buttons, bodies):
+        is_open = button["attrs"]["aria-expanded"] == "true"
+        assert is_open == ("hidden" not in body["attrs"]), button["attrs"]["data-fid"]
+        found[button["attrs"]["data-fid"].split(":")[1]] = is_open
+    return found
+
+
+def closed(page):
+    return sorted(section for section, is_open in expanded(page).items() if not is_open)
+
+
+@pytest.mark.parametrize("address", ["#add", "#edit=alpha-orders", "#clone=alpha-orders"])
+def test_every_section_header_is_a_button_and_starts_open(node, tmp_path, address):
+    page = form(node, tmp_path, address, probe=SECTION_PROBES + [
+        "legend .rc-section-toggle", ".rc-section-body .rc-section-help", ".rc-section-help"])
+    assert page["errors"] == [], failures(page)
+    ids = [s["id"] for s in SCHEMA["sections"]]
+    assert list(expanded(page)) == ids and closed(page) == []
+    buttons = probe(page, "legend .rc-section-toggle")
+    assert [b["text"] for b in buttons] == [s["label"] for s in SCHEMA["sections"]]
+    assert {b["attrs"]["type"] for b in buttons} == {"button"}
+    # The one-line help stays outside what closes, and is read with the button.
+    assert probe(page, ".rc-section-body .rc-section-help") == []
+    helps = {p["attrs"].get("id"): p["text"] for p in probe(page, ".rc-section-help")}
+    assert [helps[b["attrs"]["aria-describedby"]] for b in buttons] == [s["help"] for s in SCHEMA["sections"]]
+
+
+def test_a_header_closes_its_section_and_opens_it_again_changing_no_value(node, tmp_path):
+    page = form(node, tmp_path, steps=[fill("#rc-f-request_timeout", "77"), toggle("advanced")],
+                probe=SECTION_PROBES + ["#rc-f-request_timeout"])
+    assert page["errors"] == [], failures(page)
+    assert closed(page) == ["advanced"] and values(page, "#rc-f-request_timeout") == ["77"]
+    assert page["active"]["attrs"].get("data-fid") != "add"
+    page = form(node, tmp_path, steps=[toggle("advanced"), toggle("advanced"), {"click": ".rc-cancel"}],
+                probe=[".rc-form"])
+    # Opening and closing is not a change: Cancel asks nothing.
+    assert page["confirms"] == [] and probe(page, ".rc-form") == []
+
+
+def test_save_sends_the_same_with_sections_closed_as_with_them_open(node, tmp_path):
+    typed = [fill("#rc-f-name", "brand-new"), fill("#rc-f-collect_url", URL), fill("#rc-f-request_timeout", "45")]
+    open_page = form(node, tmp_path, steps=typed + [{"click": ".rc-save"}], post_answers=saved())
+    shut = [toggle(s["id"]) for s in SCHEMA["sections"]]
+    page = form(node, tmp_path, steps=typed + shut + [{"click": ".rc-save"}], post_answers=saved())
+    assert page["errors"] == [], failures(page)
+    assert sent(page) == sent(open_page) and len(sent(page)) == 1
+
+
+def test_save_opens_the_closed_section_that_holds_a_problem_and_leaves_the_others_closed(node, tmp_path):
+    page = form(node, tmp_path, steps=[
+        fill("#rc-f-name", "n"), fill("#rc-f-collect_url", URL), fill("#rc-f-request_timeout", "999"),
+        toggle("advanced"), toggle("results"), {"click": ".rc-save"}], probe=SECTION_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == [] and closed(page) == ["results"]
+    assert page["active"]["attrs"]["id"] == "rc-f-request_timeout"
+
+
+def test_save_opens_general_for_a_missing_name(node, tmp_path):
+    page = form(node, tmp_path, steps=[fill("#rc-f-collect_url", URL), toggle("general"), {"click": ".rc-save"}],
+                probe=SECTION_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert expanded(page)["general"] is True and page["active"]["attrs"]["id"] == "rc-f-name"
+
+
+def test_the_first_problem_on_screen_has_focus_the_account_before_the_url(node, tmp_path):
+    got = answers(settings={"account": "not a name", "collect_url": "http://api.example.com"})
+    page = form(node, tmp_path, "#edit=alpha-orders", answers_=got,
+                steps=[toggle("authentication"), toggle("collect"), {"click": ".rc-save"}],
+                probe=SECTION_PROBES + ["#rc-f-account-error", "#rc-f-collect_url-error"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-account-error")[0] and texts(page, "#rc-f-collect_url-error")[0]
+    assert closed(page) == [] and page["active"]["attrs"]["id"] == "rc-f-account"
+
+
+def test_test_run_opens_the_closed_section_that_holds_a_problem(node, tmp_path):
+    page = form(node, tmp_path, steps=[
+        fill("#rc-f-collect_url", URL), fill("#rc-f-request_timeout", "999"), toggle("advanced"), toggle("state"),
+        {"click": ".rc-test"}], probe=SECTION_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == [] and closed(page) == ["state"]
+    assert page["active"]["attrs"]["id"] == "rc-f-request_timeout"
+
+
+@pytest.mark.parametrize("button,endpoint,result", [
+    (".rc-save", COLLECTORS, ".rc-save-error"), (".rc-test", PROXY + "testrun", ".rc-test-error")])
+def test_a_refusal_of_the_server_that_names_a_setting_opens_its_section(node, tmp_path, button, endpoint, result):
+    text = "collect_url: position 29: ${nope} is not a name this setting can use"
+    page = form(node, tmp_path, steps=[
+        fill("#rc-f-name", "n"), fill("#rc-f-collect_url", URL + "/${nope}"), toggle("collect"), toggle("results"),
+        {"click": button}], post_answers={endpoint: error(text, 400)},
+        probe=SECTION_PROBES + ["#rc-f-collect_url-error", result])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-collect_url-error") == [text]
+    assert closed(page) == ["results"]
+
+
+def test_a_bad_value_brought_back_from_the_json_opens_its_section(node, tmp_path):
+    bad = json.dumps({"name": "n", "settings": {"collect_url": URL, "request_timeout": "0"}})
+    page = form(node, tmp_path, steps=[
+        toggle("advanced"), toggle("results"), {"click": "#rc-view-json"}, fill("#rc-json-text", bad),
+        {"click": "#rc-view-form"}], probe=SECTION_PROBES + ["#rc-f-request_timeout-error"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-request_timeout-error")[0] and closed(page) == ["results"]
+
+
+def test_typing_elsewhere_never_reopens_a_section_that_was_closed(node, tmp_path):
+    page = form(node, tmp_path, steps=[
+        fill("#rc-f-request_timeout", "999"), toggle("advanced"), fill("#rc-f-interval", "60"),
+        choose("#rc-f-pagination_type", "offset_limit")], probe=SECTION_PROBES + ["#rc-f-request_timeout-error"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-request_timeout-error")[0] and closed(page) == ["advanced"]
+
+
+def test_closed_stays_closed_through_the_json_view_and_is_forgotten_with_the_form(node, tmp_path):
+    steps = [toggle("retries"), {"click": "#rc-view-json"}, {"click": "#rc-view-form"}]
+    page = form(node, tmp_path, steps=steps, probe=SECTION_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert closed(page) == ["retries"]
+    page = form(node, tmp_path, steps=steps + [{"click": ".rc-cancel"}, {"click": ".rc-add"}], probe=SECTION_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert len(expanded(page)) == len(SCHEMA["sections"]) and closed(page) == []
