@@ -549,6 +549,12 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return text;
     }
 
+    // "A", "B" or "C": how the pages name the boxes to untick, the way their labels read.
+    function orList(names) {
+        if (names.length < 2) { return names.join(''); }
+        return names.slice(0, -1).join(', ') + ' or ' + names[names.length - 1];
+    }
+
     function csvText(rows) {
         // The byte order mark makes spreadsheet programs read the file as
         // UTF-8; written as an escape to keep this source ASCII.
@@ -1677,6 +1683,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         lineChanged: lineChanged,
         csvCell: csvCell,
         csvText: csvText,
+        orList: orList,
         pad: pad,
         copyName: copyName,
         nameForm: nameForm,

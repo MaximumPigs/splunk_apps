@@ -55,6 +55,13 @@ name = "column-highlight"
 click = ['#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)']
 ready = "#easyadmin-roles col.ea-col-hover"
 
+# Hide disabled indexes ticked (item 281). The box is drawn only where an index is disabled, so
+# this state needs one on the instance (the dev Splunk has splunklogger).
+[[views.role_management.states]]
+name = "hide-disabled"
+click = ['#easyadmin-roles input.ea-hide-disabled']
+ready = '#easyadmin-roles .ea-table-wrap[data-hide*="disabled"]'
+
 # "How this page works" opened: the wording the key above the grid leaves out.
 [[views.role_management.states]]
 name = "help-open"
@@ -212,6 +219,13 @@ settle_ms = 1500
 name = "help-open"
 click = ['#easyadmin-indexes .ea-legend summary']
 ready = "#easyadmin-indexes details.ea-help[open]"
+
+# Hide disabled indexes ticked (item 281): the box, the note and the rows left. splunklogger is
+# disabled on the dev Splunk, so the note has something to say there.
+[[views.index_management.states]]
+name = "hide-disabled"
+click = ['#easyadmin-indexes input.ea-hide-disabled']
+ready = '#easyadmin-indexes .ea-table-wrap[data-hide*="disabled"]'
 
 # Hide read-only indexes ticked (item 279): the box in both themes.
 [[views.index_management.states]]

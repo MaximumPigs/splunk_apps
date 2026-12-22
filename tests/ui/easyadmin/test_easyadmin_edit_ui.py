@@ -16,6 +16,8 @@ import re
 
 import pytest
 
+from playwright.sync_api import expect
+
 from splk import ui as splk_ui
 
 APP = "easyadmin"
@@ -60,12 +62,12 @@ def _add_column(page, name):
     page.locator(ROOT + " input.ea-add").press("Enter")
 
 
-_HIDE_BOXES = {"internal": "ea-hide-internal", "rows": "ea-hide-empty-rows",
-               "columns": "ea-hide-empty-columns"}
+_HIDE_BOXES = {"internal": "ea-hide-internal", "disabled": "ea-hide-disabled",
+               "rows": "ea-hide-empty-rows", "columns": "ea-hide-empty-columns"}
 
 
 def _hide(page, which, on):
-    """Set one of the hide boxes ("internal", "rows", "columns") and wait for the redraw.
+    """Set one of the hide boxes ("internal", "disabled", "rows", "columns") and wait for the redraw.
 
     The grid carries a ``data-hide`` stamp naming the boxes it was drawn with, so the
     wait is for the stamp the boxes now call for, not for a pause.
@@ -74,8 +76,8 @@ def _hide(page, which, on):
     page.wait_for_function(
         """() => {
             const root = document.querySelector('#easyadmin-roles');
-            const names = [['internal', '.ea-hide-internal'], ['rows', '.ea-hide-empty-rows'],
-                           ['columns', '.ea-hide-empty-columns']];
+            const names = [['internal', '.ea-hide-internal'], ['disabled', '.ea-hide-disabled'],
+                           ['rows', '.ea-hide-empty-rows'], ['columns', '.ea-hide-empty-columns']];
             const want = names.filter(n => { const b = root.querySelector('input' + n[1]);
                                              return b && b.checked; }).map(n => n[0]).join(',');
             const wrap = root.querySelector('.ea-table-wrap');
@@ -878,6 +880,52 @@ def test_internal_indexes_are_hidden_at_first_and_can_be_shown(web, sandbox, ope
     assert page.locator(ROOT + " .ea-view-options").count() == 0
 
 
+def test_disabled_index_columns_are_hidden_when_the_box_is_ticked(sandbox, page, web, shot):
+    """Item 281. The model is stubbed (render-only, nothing is saved): main is reported as disabled,
+    so no index has to be disabled for the test."""
+    role = sandbox.create_role(label="easyadmin_hd", srchIndexesAllowed="main")
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for tab in document["tabs"]:
+            if tab["id"] == "indexes":
+                for column in tab["columns"]:
+                    if column["name"] == "main":
+                        column["disabled"] = True
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/roles?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    _role_filter(page, role)
+    label = page.locator(ROOT + " label.ea-check:has(input.ea-hide-disabled)")
+    expect(label).to_have_text("Hide disabled indexes")
+    box = page.locator(ROOT + " input.ea-hide-disabled")
+    expect(box).not_to_be_checked()
+    assert "main" in _columns(page)
+
+    # From the keyboard: the box keeps the focus, only the grid is redrawn.
+    box.focus()
+    page.keyboard.press("Space")
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal,disabled"]')
+    expect(box).to_be_checked()
+    expect(box).to_be_focused()
+    assert "main" not in _columns(page)
+    expect(page.locator(ROOT + " .ea-hidden-note")).to_contain_text("disabled index column(s)")
+    shot(page, "hide-disabled-on")
+
+    _hide(page, "disabled", False)
+    assert "main" in _columns(page)
+    expect(page.locator(ROOT + " .ea-hidden-note")).not_to_contain_text("disabled")
+
+    # Not drawn where there is no disabled index to hide.
+    _open_tab(page, "Capabilities")
+    expect(page.locator(ROOT + " input.ea-hide-disabled")).to_have_count(0)
+
+
 def test_hide_rows_with_no_ticks_keeps_roles_with_a_tick(sandbox, open_view, shot):
     """A role with no tick in the columns shown is hidden, and counted."""
     ticked = sandbox.create_role(label="easyadmin_hr", srchIndexesAllowed="main")
@@ -1149,7 +1197,7 @@ def test_an_added_column_has_its_own_discard_button(roles_page, role, sandbox_cl
     assert _column_x(page, long_name).get_attribute("aria-label") == "Discard the added column " + long_name
     # The label is capped at 220px wide: the x comes first so a long name cannot push it out.
     x = _column_x(page, long_name)
-    assert x.is_visible()
+    expect(x).to_be_visible()
     box, header = x.bounding_box(), page.locator(ROOT + " table.ea-table thead tr").bounding_box()
     assert box["y"] >= header["y"] - 1 and box["y"] + box["height"] <= header["y"] + header["height"] + 1, (box, header)
     shot(page, "edit-added-column-discard")

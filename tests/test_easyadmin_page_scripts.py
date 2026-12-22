@@ -5224,6 +5224,7 @@ def test_the_page_moving_focus_into_a_collapsed_section_opens_it(node, tmp_path)
 # ------------------------------- Hide read-only users and indexes (item 279)
 
 RO_BOX = ".ea-hide-read-only"
+SHOW_INTERNAL = {"uncheck": ".ea-hide-internal"}
 RO_PROBES = LOGIN_PROBES + [RO_BOX, ".ea-export", ".ea-view-options .ea-check", ".ea-message"]
 RO_HIDE_ON = [{"check": RO_BOX}]
 RO_UNTICK = 'Untick "Hide read-only users" to see them.'
@@ -5405,7 +5406,8 @@ def test_the_index_premise_web_is_read_only_through_the_acl(node, tmp_path):
 
 def test_the_index_page_hides_read_only_indexes_when_the_box_is_ticked(node, tmp_path):
     page = ro_indexes_page(node, tmp_path)
-    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide read-only indexes"]
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide internal indexes", "Hide disabled indexes", "Hide read-only indexes"]
     assert "web" in page["root_text"]
     page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}])
     assert "web" not in page["root_text"].replace("Hide read-only indexes", "") and "_internal" in page["root_text"]
@@ -5454,7 +5456,7 @@ def test_without_indexes_edit_there_is_no_read_only_box(node, tmp_path):
     model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
     page = ro_indexes_page(node, tmp_path, [], model=model)
     assert page["probes"][".ea-hide-read-only"] == []
-    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes"]
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide disabled indexes"]
 
 
 def test_a_read_only_index_with_an_unsaved_change_stays_on_show(node, tmp_path):
@@ -5773,3 +5775,324 @@ def test_a_created_index_missing_after_a_failed_reload_is_not_called_hidden(node
     page = copy_page(node, tmp_path, steps, post_answer=created_reply("splktest_x"), later_status=503)
     assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
     assert "hidden by the filters" not in page["root_text"]
+
+
+# --------------------------------- Hide disabled indexes (item 281)
+
+OFF_BOX = ".ea-hide-disabled"
+OFF_ON = [{"check": OFF_BOX}]
+OFF_PROBES = [".ea-view-options .ea-check", OFF_BOX, ".ea-hide-read-only", ".ea-table-wrap", ".ea-hidden-note",
+              ".ea-empty", ".ea-export", ".ea-user-name", ".ea-badge-new", ".ea-save"]
+DISABLED_ONE = '1 disabled index is hidden. Untick "Hide disabled indexes" to show it.'
+INTERNAL_ONE = '1 internal index is hidden. Untick "Hide internal indexes" to show it.'
+
+
+class DisabledIndexes(IndexesGateway):
+    """web and _internal as IndexesGateway has them, one plain read-only index, and disabled ones:
+    old_logs (only disabled), _old (internal too), locked (read-only too) and _gone (all three)."""
+
+    extra = (("old_logs", True, True), ("_old", True, True), ("locked", True, False),
+             ("_gone", True, False), ("audit_ro", False, False))
+
+    def list_indexes(self):
+        listed = super(DisabledIndexes, self).list_indexes()
+        template = listed[0]["content"]
+        for name, disabled, can_write in self.extra:
+            listed.append({"name": name, "content": dict(template, disabled=disabled),
+                           "acl": {"app": "search", "can_write": can_write}})
+        return listed
+
+
+class OneDisabledIndex(DisabledIndexes):
+    extra = (("old_logs", True, True),)
+
+
+def disabled_model(gateway=DisabledIndexes):
+    return _ok(indexes_core.handle_request("GET", None, gateway()))
+
+
+def off_page(node, tmp_path, steps=(), gateway=DisabledIndexes, **extra):
+    extra.setdefault("model", disabled_model(gateway))
+    return indexes_page(node, tmp_path, list(steps), probe=OFF_PROBES, **extra)
+
+
+def off_rows(page):
+    return sorted(names(page, ".ea-user-name"))
+
+
+def off_stamp(page):
+    return page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"]
+
+
+def test_the_disabled_index_premise():
+    rows = {row["name"]: (row["internal"], row["disabled"], row["editable"])
+            for row in disabled_model()["indexes"]}
+    assert rows == {"web": (False, False, True), "_internal": (True, False, True),
+                    "old_logs": (False, True, True), "_old": (True, True, True),
+                    "locked": (False, True, False), "_gone": (True, True, False),
+                    "audit_ro": (False, False, False)}
+
+
+def test_the_index_page_has_an_unticked_hide_disabled_box_between_the_others(node, tmp_path):
+    page = off_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide internal indexes", "Hide disabled indexes", "Hide read-only indexes"]
+    assert not page["probes"][OFF_BOX][0]["checked"]
+    assert "old_logs" in off_rows(page) and off_stamp(page) == "internal"
+
+
+@pytest.mark.parametrize("gateway, sentence, left", [
+    (OneDisabledIndex, DISABLED_ONE, ["web"]),
+    (DisabledIndexes, '2 disabled indexes are hidden. Untick "Hide disabled indexes" to show them.',
+     ["audit_ro", "web"]),
+])
+def test_ticking_hide_disabled_takes_the_disabled_rows_out_and_says_so(node, tmp_path, gateway, sentence, left):
+    page = off_page(node, tmp_path, OFF_ON, gateway=gateway)
+    assert off_rows(page) == left
+    note = names(page, ".ea-hidden-note")[0]
+    assert note.endswith(sentence), note
+    assert off_stamp(page) == "internal,disabled"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    back = off_page(node, tmp_path, OFF_ON + [{"uncheck": OFF_BOX}], gateway=gateway)
+    assert "old_logs" in off_rows(back) and off_stamp(back) == "internal"
+    assert "disabled index" not in " ".join(names(back, ".ea-hidden-note"))
+
+
+def test_the_hide_disabled_box_stays_ticked_over_a_reload(node, tmp_path):
+    page = off_page(node, tmp_path, OFF_ON + [{"click": ".ea-reload"}])
+    assert page["probes"][OFF_BOX][0]["checked"]
+    assert off_rows(page) == ["audit_ro", "web"] and off_stamp(page) == "internal,disabled"
+
+
+def test_an_index_several_boxes_would_hide_is_counted_once_under_the_first(node, tmp_path):
+    both = OFF_ON + [{"check": ".ea-hide-read-only"}]
+    page = off_page(node, tmp_path, both)
+    assert off_rows(page) == ["web"]
+    assert names(page, ".ea-hidden-note") == [
+        '3 internal indexes are hidden. Untick "Hide internal indexes" to show them. '
+        '2 disabled indexes are hidden. Untick "Hide disabled indexes" to show them. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert off_stamp(page) == "internal,disabled,readonly"
+    page = off_page(node, tmp_path, both + [SHOW_INTERNAL])
+    assert off_rows(page) == ["_internal", "web"]
+    assert names(page, ".ea-hidden-note") == [
+        '4 disabled indexes are hidden. Untick "Hide disabled indexes" to show them. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    page = off_page(node, tmp_path, both + [SHOW_INTERNAL, {"uncheck": OFF_BOX}])
+    assert off_rows(page) == ["_internal", "_old", "old_logs", "web"]
+    assert names(page, ".ea-hidden-note") == [
+        '3 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.']
+
+
+@pytest.mark.parametrize("filtered, boxes, sentence", [
+    ('"old_logs"', OFF_ON, 'Untick "Hide disabled indexes" to see the disabled ones.'),
+    # Disabled and read-only: counted under disabled, the only box named.
+    ('"locked"', OFF_ON + [{"check": ".ea-hide-read-only"}],
+     'Untick "Hide disabled indexes" to see the disabled ones.'),
+    ("old", OFF_ON, 'Untick "Hide internal indexes" or "Hide disabled indexes" to see the ones they hide.'),
+    ("lo", OFF_ON + [{"check": ".ea-hide-read-only"}], 'Untick "Hide disabled indexes" to see the disabled ones.'),
+    ("d", OFF_ON + [{"check": ".ea-hide-read-only"}, SHOW_INTERNAL],
+     'Untick "Hide disabled indexes" or "Hide read-only indexes" to see the ones they hide.'),
+    ("_", OFF_ON + [{"check": ".ea-hide-read-only"}],
+     'Untick "Hide internal indexes", "Hide disabled indexes" or "Hide read-only indexes" to see the ones '
+     'they hide.'),
+])
+def test_the_index_empty_state_names_the_boxes_that_hid_something(node, tmp_path, filtered, boxes, sentence):
+    page = off_page(node, tmp_path, boxes + [{"fill": ".ea-filter", "value": filtered}])
+    assert names(page, ".ea-empty") == ["No indexes match these filters. " + sentence]
+    assert page["probes"][".ea-export"][0]["disabled"]
+
+
+def test_the_index_export_leaves_the_disabled_rows_out_and_says_so(node, tmp_path):
+    steps = OFF_ON + [{"check": ".ea-hide-read-only"}, {"click": ".ea-export"}]
+    page = off_page(node, tmp_path, steps)
+    assert [row[0] for row in csv_rows(page["downloads"][0])[1:]] == ["web"]
+    text = page["root_text"]
+    internal, disabled, read_only = (text.index("%d %s index(es) were left out." % pair)
+                                     for pair in ((3, "internal"), (2, "disabled"), (1, "read-only")))
+    assert internal < disabled < read_only
+    plain = off_page(node, tmp_path, [{"click": ".ea-export"}])
+    assert "disabled index(es) were left out" not in plain["root_text"]
+
+
+@pytest.mark.parametrize("typed", ["5", "abc"], ids=["staged", "refused"])
+def test_a_disabled_index_with_unsaved_work_stays_on_show_until_it_is_discarded(node, tmp_path, typed):
+    steps = [type_value(cell_input("old_logs"), typed)] + OFF_ON
+    page = off_page(node, tmp_path, steps)
+    assert "old_logs" in off_rows(page)
+    assert names(page, ".ea-hidden-note")[0].endswith(DISABLED_ONE)   # locked only
+    discard = {"click": '.ea-discard-one[data-index="old_logs"][data-field="maxHotBuckets"]'}
+    again = off_page(node, tmp_path, steps + [discard, {"uncheck": OFF_BOX}] + OFF_ON)
+    assert "old_logs" not in off_rows(again)
+
+
+def test_a_staged_clone_of_a_disabled_index_is_not_hidden(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-index="old_logs"]'}, {"click": STAGE_INDEX}] + OFF_ON
+    page = off_page(node, tmp_path, steps)
+    assert "old_logs_copy" in off_rows(page) and "old_logs" not in off_rows(page)
+    assert names(page, ".ea-badge-new") == ["new, copy of old_logs"]
+
+
+def test_hide_disabled_works_without_indexes_edit(node, tmp_path):
+    model = disabled_model()
+    model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
+    page = off_page(node, tmp_path, OFF_ON, model=model)
+    assert page["probes"][".ea-hide-read-only"] == []
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide disabled indexes"]
+    assert off_rows(page) == ["audit_ro", "web"]
+    assert off_stamp(page) == "internal,disabled"
+
+
+def test_a_copy_does_not_reach_a_selected_index_that_hide_disabled_took_away(node, tmp_path):
+    steps = [SHOW_INTERNAL, tick_row("_internal"), tick_row("old_logs")] + OFF_ON + [STAGE_WEB_FIVE, COPY_WEB]
+    page = off_page(node, tmp_path, steps)
+    assert "1 selected index is hidden by the filters and was not changed." in page["root_text"]
+    done = off_page(node, tmp_path, steps + [{"click": ".ea-save"}, {"click": ".ea-review-apply"}])
+    assert sorted(c["index"] for c in posted(done)[0]["changes"]) == ["_internal", "web"]
+
+
+class DisabledRoleIndexes(RolesGateway):
+    """RolesGateway with disabled indexes: zz_old (ticked on admin), _zz (internal too), and zz_live,
+    enabled, that no role ticks. ``disabled`` empty makes them all enabled."""
+
+    disabled = ("zz_old", "_zz")
+
+    def list_roles(self):
+        roles = super(DisabledRoleIndexes, self).list_roles()
+        roles[0]["content"]["srchIndexesAllowed"] = ["main", "web", "zz_old", "zz*"]
+        return roles
+
+    def list_indexes(self):
+        return [{"name": name, "content": {"datatype": "event", "disabled": name in self.disabled}}
+                for name in ("main", "web", "_internal", "zz_old", "_zz", "zz_live")]
+
+
+class NoDisabledRoleIndexes(DisabledRoleIndexes):
+    disabled = ()
+
+
+ROLE_PROBES = [GRID_NAMES, ".ea-view-options .ea-check", OFF_BOX, ".ea-table-wrap", ".ea-hidden-note",
+               ".ea-empty", ".ea-export"]
+COLUMN_FILTER = ".ea-column-filter"
+# Role management's Reload has no class of its own: the toolbar's second button, after Export.
+ROLES_RELOAD = {"click": ".ea-actions .btn", "nth": 1}
+ROWS_BOX, COLUMNS_BOX = ".ea-hide-empty-rows", ".ea-hide-empty-columns"
+
+
+def off_roles_model(gateway=DisabledRoleIndexes):
+    return _ok(core.handle_request("GET", None, gateway()))
+
+
+def off_roles_page(node, tmp_path, steps=(), gateway=DisabledRoleIndexes, **extra):
+    extra.setdefault("model", off_roles_model(gateway))
+    page = run_page(node, tmp_path, "role_management", steps=list(steps), probe=ROLE_PROBES, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_the_role_index_columns_premise():
+    tab = off_roles_model()["tabs"][0]
+    got = {c["name"]: (c["kind"], c["internal"], c["disabled"]) for c in tab["columns"]}
+    assert got["zz_old"] == ("known", False, True) and got["_zz"] == ("known", True, True)
+    assert got["zz_live"] == ("known", False, False) and got["zz*"] == ("wildcard", False, False)
+
+
+def test_role_management_offers_hide_disabled_only_where_a_tab_has_a_disabled_index(node, tmp_path):
+    page = off_roles_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide rows with no ticks", "Hide columns with no ticks", "Hide internal indexes",
+        "Hide disabled indexes"]
+    assert not page["probes"][OFF_BOX][0]["checked"]
+    assert "zz_old" in names(page, GRID_NAMES)
+    assert off_stamp(page) == "internal"
+    # Either choice in Show has the same columns.
+    assert len(off_roles_page(node, tmp_path, [SHOW_DEFAULT])["probes"][OFF_BOX]) == 1
+    for tab in (TAB_CAPS, TAB_ROLES):
+        assert off_roles_page(node, tmp_path, [tab])["probes"][OFF_BOX] == []
+    none = off_roles_page(node, tmp_path, gateway=NoDisabledRoleIndexes)
+    assert none["probes"][OFF_BOX] == []
+
+
+def test_role_management_hides_disabled_index_columns_even_when_a_role_ticks_them(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON)
+    shown = names(page, GRID_NAMES)
+    assert "zz_old" not in shown and "_zz" not in shown
+    assert {"main", "web", "zz_live", "zz*"} <= set(shown)
+    # _zz is internal and disabled: counted under internal only.
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s), 1 disabled index column(s)."]
+    assert off_stamp(page) == "internal,disabled"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    page = off_roles_page(node, tmp_path, OFF_ON + [SHOW_INTERNAL])
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 disabled index column(s)."]
+    assert off_stamp(page) == "disabled"
+
+
+def test_the_disabled_count_comes_before_the_no_ticks_counts(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}])
+    note = names(page, ".ea-hidden-note")[0]
+    assert note.startswith("Hidden: 2 internal index column(s), 1 disabled index column(s), "), note
+    assert note.endswith("column(s) with no ticks."), note
+    assert off_stamp(page) == "internal,disabled,columns"
+
+
+def test_the_roles_export_leaves_the_disabled_columns_out_and_says_so(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"click": "button.ea-export"}])
+    head = csv_rows(page["downloads"][0])[0]
+    assert "zz_live" in head and "zz_old" not in head
+    assert "1 disabled index column(s) were left out." in page["root_text"]
+
+
+def test_a_disabled_column_with_an_unsaved_tick_stays_on_show(node, tmp_path):
+    page = off_roles_page(node, tmp_path, [{"check": cellbox("user", "zz_old")}] + OFF_ON)
+    assert "zz_old" in names(page, GRID_NAMES) and "_zz" not in names(page, GRID_NAMES)
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s)."]
+    # The change is to the other attribute: the column shown has none, so it is hidden.
+    page = off_roles_page(node, tmp_path, [{"check": cellbox("user", "zz_old")}, SHOW_DEFAULT] + OFF_ON)
+    assert "zz_old" not in names(page, GRID_NAMES)
+
+
+def test_the_empty_grid_names_each_index_box_only_when_it_hid_a_column(node, tmp_path):
+    only_old = {"fill": COLUMN_FILTER, "value": "zz_old"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [only_old])
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    # The rows box hid no column: unticking it alone would leave the same empty grid, so it is not named.
+    rows_too = OFF_ON + [{"check": ROWS_BOX}, only_old]
+    page = off_roles_page(node, tmp_path, rows_too)
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    page = off_roles_page(node, tmp_path, rows_too + [{"uncheck": ROWS_BOX}])
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    page = off_roles_page(node, tmp_path, rows_too + [{"uncheck": OFF_BOX}])
+    assert names(page, ".ea-empty") == [] and "zz_old" in names(page, GRID_NAMES)
+    # The columns box takes "zz_live" and the disabled box "zz_old".
+    two = {"fill": COLUMN_FILTER, "value": "zz_"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}, two])
+    assert names(page, ".ea-empty") == [
+        'No column shown has a tick. Untick "Hide columns with no ticks" or "Hide disabled indexes" '
+        'to see them.']
+    every = {"fill": COLUMN_FILTER, "value": "zz"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}, {"check": ROWS_BOX}, every])
+    assert "zz*" in names(page, GRID_NAMES), "a wildcard is a grant: it stays, so this grid is not empty"
+
+
+def test_the_empty_grid_names_both_index_boxes_in_order(node, tmp_path):
+    class NoWildcard(DisabledRoleIndexes):
+        def list_roles(self):
+            return RolesGateway.list_roles(self)
+
+    steps = OFF_ON + [{"check": COLUMNS_BOX}, {"check": ROWS_BOX}, {"fill": COLUMN_FILTER, "value": "zz"}]
+    page = off_roles_page(node, tmp_path, steps, gateway=NoWildcard)
+    assert names(page, ".ea-empty") == [
+        'No column shown has a tick. Untick "Hide columns with no ticks", "Hide internal indexes", '
+        '"Hide disabled indexes" or "Hide rows with no ticks" to see them.']
+
+
+def test_a_reload_that_leaves_no_disabled_index_drops_the_box_and_what_it_hid(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [ROLES_RELOAD],
+                          later_models=[off_roles_model(NoDisabledRoleIndexes)])
+    assert page["probes"][OFF_BOX] == []
+    assert "zz_old" in names(page, GRID_NAMES)
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s)."]
+    assert off_stamp(page) == "internal"

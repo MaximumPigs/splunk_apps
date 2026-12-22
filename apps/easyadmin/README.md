@@ -81,7 +81,8 @@ Open **Easy Admin > Role management**.
 | **Hide rows with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every role with no tick in the columns shown. A role with an unsaved change on the tab stays on show, so a row does not vanish while you untick its last box; a tick added and then removed again is no change, and the row hides at the next redraw. When the box hides something, a line beside the boxes says how many (`Hidden: 3 row(s) with no ticks.`). |
 | **Hide columns with no ticks** | Unticked at first; not remembered between visits. On a checkbox tab, hides every column that none of the roles shown ticks. A column with an unsaved change, and a column added by name, stay on show. |
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
-| **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the three boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
+| **Hide disabled indexes** | Unticked at first; not remembered between visits. Drawn only on a tab that has a disabled index (the Indexes tab). Hides the index columns tagged **disabled** (Splunk is not indexing into them), ticked or not. A column with an unsaved change stays on show, and one that is also internal is counted under **Hide internal indexes**. The line beside the boxes says how many (`Hidden: 1 disabled index column(s).`); when the boxes leave no column, the grid names the boxes to untick. |
+| **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the hide boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
 | **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
@@ -217,7 +218,7 @@ is exported.
 - The export follows the filters: only the roles matching **Filter roles** (a
   name in double quotes is exactly that role, and the page says so), on
   every tab, and on checkbox tabs only the columns matching **Filter columns**.
-  It also follows the three hide boxes: what they hide is not in the file, and
+  It also follows the hide boxes: what they hide is not in the file, and
   the page says how many roles or columns each left out (for example `7
   internal index column(s) were left out.`). The button then reads **Export
   filtered CSV**. Columns added by name are not exported.
@@ -1000,7 +1001,7 @@ Splunk would refuse for a new index (a retention of 0, say) is left empty and th
 **On the page.** A staged index is a row at the **top** of the table, with a dashed outline and a **new**
 (or **new, copy of &lt;index&gt;**) badge, so it is not told by colour alone, and an **x** that discards
 it. It follows **Filter indexes** (the staging message says when the filter hides it) and is never hidden
-by **Hide internal indexes**. Its Type and App are filled in; size, events and times are empty. The review lists
+by the hide boxes. Its Type and App are filled in; size, events and times are empty. The review lists
 each one ("Create index", or "Create index, copy of &lt;index&gt;", with its type, app and the settings it
 sets), with its own **x**, and the summary counts it: "Create 2 new index(es) and apply 3 change(s) to 1
 index(es)?". **Discard changes**, **Reload** and leaving the page treat a staged index as an unsaved
@@ -1026,15 +1027,16 @@ here once it is created, because deleting an index destroys its data.
 **Filtering.** **Filter indexes** keeps the indexes whose name contains the text (put a name in double
 quotes to show only that one), after a short pause in typing. **Hide internal indexes** is ticked
 when the page opens, and hides indexes whose name starts with an underscore or that Splunk marks as
-internal; it is not remembered between visits, and an index with an unsaved change stays on show. A line under
-it says how many are hidden. **Hide read-only indexes**, beside it, is unticked when the page opens, is
-not remembered between visits, and hides the indexes tagged **read-only** (Splunk does not let your
-account change them), except one with an unsaved change. It is drawn only when your account holds
-`indexes_edit`: without it every index is read-only and the box would only empty the page. Each box
-has its own sentence in the line under the box (`1 internal index is hidden. Untick "Hide internal
-indexes" to show it. 2 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.`);
-an index that is both internal and read-only is counted once, under **Hide internal indexes**, so the
-counts add up to the rows hidden. **Export CSV** (**Export filtered CSV** while a filter or a box hides
+internal. **Hide disabled indexes**, beside it, is unticked when the page opens and hides the indexes
+tagged **Disabled** (Splunk is not indexing into them). **Hide read-only indexes**, the third, is
+unticked when the page opens and hides the indexes tagged **read-only** (Splunk does not let your
+account change them). It is drawn only when your account holds `indexes_edit`: without it every index
+is read-only and the box would only empty the page. None of the three is remembered between visits, and
+an index with an unsaved change stays on show whichever are ticked. Each box that hid something has its
+own sentence in the line under the boxes (`1 internal index is hidden. Untick "Hide internal indexes"
+to show it. 2 disabled indexes are hidden. Untick "Hide disabled indexes" to show them.`); an index
+that several boxes would hide is counted once, under the first of internal, disabled and read-only, so
+the counts add up to the rows hidden. **Export CSV** (**Export filtered CSV** while a filter or a box hides
 rows) saves the saved values of the rows shown, one column for every column above, as
 `easyadmin-indexes-<date>.csv`. Times in the file are UTC.
 
@@ -1065,7 +1067,8 @@ What differs, on purpose:
 
 - **Add a column by name** is only on Role management. A user can only hold a role that exists, and
   Splunk silently drops an unknown role name, so User management has nothing to add.
-- **Hide internal indexes** and **Show** appear only where a Role management tab has them.
+- **Hide internal indexes**, **Hide disabled indexes** and **Show** appear only where a Role management
+  tab has them.
 - The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
   User management, because roles have no such things.
 - The per-user view is on User management: click a user's name for what they get through all their

@@ -81,6 +81,7 @@ require([
         filterDraft: '',       // what the Filter indexes field holds
         helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         hideInternal: true,    // Hide internal indexes (not remembered between visits)
+        hideDisabled: false,   // Hide disabled indexes (not remembered between visits)
         hideReadOnly: false,   // Hide read-only indexes (not remembered between visits)
         pending: newMap(),     // index+field -> {value, previous}
         invalid: newMap(),     // index+field -> the text typed, held back for being refused
@@ -230,22 +231,53 @@ require([
         });
     }
 
-    // The saved rows on show: a staged change is never hidden by the box (only by the filter text).
-    function shownSaved() {
-        return $.grep(matching(), function (row) {
-            return !(internalHidden(row) || readOnlyHidden(row)) || hasStaged(row.name);
+    // The hide boxes, in the order they are drawn, counted and named. ``hides`` is what a ticked box
+    // would hide, before the unsaved-change exception; ``word`` is how its rows are counted.
+    var HIDE_RULES = [
+        { key: 'internal', prop: 'hideInternal', cls: 'ea-hide-internal', label: 'Hide internal indexes',
+            word: 'internal',
+            title: 'Hides indexes whose name starts with an underscore or that Splunk marks as ' +
+                'internal. An index with an unsaved change stays.',
+            hides: function (row) { return row.internal; } },
+        { key: 'disabled', prop: 'hideDisabled', cls: 'ea-hide-disabled', label: 'Hide disabled indexes',
+            word: 'disabled',
+            title: 'Hides indexes tagged Disabled: Splunk is not indexing into them. An index with an ' +
+                'unsaved change stays.',
+            // The saved state: a row the page shows as Disabled.
+            hides: function (row) { return row.disabled; } },
+        // Without edit rights every row is read-only: the box would only empty the page.
+        { key: 'readonly', prop: 'hideReadOnly', cls: 'ea-hide-read-only', label: 'Hide read-only indexes',
+            word: 'read-only', needsEdit: true,
+            title: 'Hides indexes tagged read-only: Splunk does not let your account change them. ' +
+                'An index with an unsaved change stays.',
+            hides: function (row) { return !row.editable; } }
+    ];
+
+    // The boxes this page has.
+    function hideRules() {
+        return $.grep(HIDE_RULES, function (rule) { return !rule.needsEdit || state.data.can_edit; });
+    }
+
+    function tickedRules() {
+        return $.grep(hideRules(), function (rule) { return state[rule.prop]; });
+    }
+
+    // One pass over the rows the filter keeps: those to show, and how many each box hid. A row
+    // several boxes would hide is counted under the first only, so the counts add up to the rows not
+    // drawn. A staged change is never hidden by a box (only by the filter text).
+    function sortRows() {
+        var rules = tickedRules();
+        var result = { shown: [], hidden: {}, total: 0 };
+        $.each(matching(), function (i, row) {
+            var by = $.grep(rules, function (rule) { return rule.hides(row); })[0];
+            if (by && !hasStaged(row.name)) {
+                result.hidden[by.key] = (result.hidden[by.key] || 0) + 1;
+                result.total += 1;
+            } else {
+                result.shown.push(row);
+            }
         });
-    }
-
-    // What each hide box would hide, before the staged-change exception. Hide read-only indexes
-    // exists only with edit rights (without them every row is read-only and the notice says so),
-    // so it hides nothing then.
-    function internalHidden(row) {
-        return !!(state.hideInternal && row.internal);
-    }
-
-    function readOnlyHidden(row) {
-        return !!(state.data.can_edit && state.hideReadOnly && !row.editable);
+        return result;
     }
 
     // Staged new indexes, oldest first.
@@ -256,53 +288,28 @@ require([
     }
 
     // What the table draws: the staged new indexes first, so they are seen, then the saved rows. A
-    // new one follows the filter text and is never hidden by the internal box.
-    function shownRows() {
+    // new one follows the filter text and is never hidden by a hide box.
+    function shownRows(saved) {
         var fresh = $.grep(newList(), function (item) {
             return !state.filter || nameMatches(item.name);
         });
-        return $.map(fresh, function (item) { return item.row; }).concat(shownSaved());
+        return $.map(fresh, function (item) { return item.row; }).concat(saved);
     }
 
-    // Rows the internal box hides. A row both internal and read-only is counted here only, so the
-    // two counts add up to the rows not drawn.
-    function hiddenInternal() {
-        return $.grep(matching(), function (row) {
-            return internalHidden(row) && !hasStaged(row.name);
-        }).length;
-    }
-
-    function hiddenReadOnly() {
-        return $.grep(matching(), function (row) {
-            return readOnlyHidden(row) && !internalHidden(row) && !hasStaged(row.name);
-        }).length;
-    }
-
-    function hiddenNote() {
-        var internal = hiddenInternal();
-        var readOnly = hiddenReadOnly();
+    function hiddenNote(sorted) {
         var sentences = [];
-        if (internal) {
-            sentences.push(internal + ' internal ' + (internal === 1 ? 'index is' : 'indexes are') +
-                ' hidden. Untick "Hide internal indexes" to show ' + (internal === 1 ? 'it.' : 'them.'));
-        }
-        if (readOnly) {
-            sentences.push(readOnly + ' read-only ' + (readOnly === 1 ? 'index is' : 'indexes are') +
-                ' hidden. Untick "Hide read-only indexes" to show ' + (readOnly === 1 ? 'it.' : 'them.'));
-        }
+        $.each(hideRules(), function (i, rule) {
+            var count = sorted.hidden[rule.key];
+            if (!count) { return; }
+            sentences.push(count + ' ' + rule.word + ' ' + (count === 1 ? 'index is' : 'indexes are') +
+                ' hidden. Untick "' + rule.label + '" to show ' + (count === 1 ? 'it.' : 'them.'));
+        });
         return sentences.join(' ');
-    }
-
-    function isFiltered() {
-        return !!state.filter || hiddenInternal() > 0 || hiddenReadOnly() > 0;
     }
 
     // The ticked hide boxes that are in force, for data-hide.
     function hideStamp() {
-        var on = [];
-        if (state.hideInternal) { on.push('internal'); }
-        if (state.data.can_edit && state.hideReadOnly) { on.push('readonly'); }
-        return on.join(',');
+        return $.map(tickedRules(), function (rule) { return rule.key; }).join(',');
     }
 
     function pendingCount() {
@@ -923,18 +930,7 @@ require([
 
     function renderViewOptions() {
         var $row = el('div', 'ea-view-options');
-        var options = [
-            { cls: 'ea-hide-internal', prop: 'hideInternal', label: 'Hide internal indexes',
-                title: 'Hides indexes whose name starts with an underscore or that Splunk marks as ' +
-                    'internal. An index with an unsaved change stays.' }
-        ];
-        // Without edit rights every row is read-only: the box would only empty the page.
-        if (state.data.can_edit) {
-            options.push({ cls: 'ea-hide-read-only', prop: 'hideReadOnly', label: 'Hide read-only indexes',
-                title: 'Hides indexes tagged read-only: Splunk does not let your account change them. ' +
-                    'An index with an unsaved change stays.' });
-        }
-        $.each(options, function (i, option) {
+        $.each(hideRules(), function (i, option) {
             var $input = el('input', option.cls).attr('type', 'checkbox')
                 .prop('checked', state[option.prop]).on('change', function () {
                     state[option.prop] = this.checked;
@@ -1182,21 +1178,15 @@ require([
         $wrap.append($table.append($body));
     }
 
-    function noIndexesText() {
-        var kept = matching().length;
-        if (state.filter && !kept) {
+    // Why no row is drawn: the filter text, else the boxes that hid something, and only those.
+    function noIndexesText(sorted) {
+        if (state.filter && !matching().length) {
             return 'No indexes match these filters. Clear "' + state.filter + '" in Filter indexes to see them.';
         }
-        if (hiddenReadOnly()) {
-            if (hiddenInternal()) {
-                return 'No indexes match these filters. Untick "Hide internal indexes" or ' +
-                    '"Hide read-only indexes" to see the ones they hide.';
-            }
-            return 'No indexes match these filters. Untick "Hide read-only indexes" to see the ' +
-                'read-only ones.';
-        }
-        return 'No indexes match these filters. Untick "Hide internal indexes" to see the ' +
-            'internal ones.';
+        var rules = $.grep(hideRules(), function (rule) { return sorted.hidden[rule.key]; });
+        var names = $.map(rules, function (rule) { return '"' + rule.label + '"'; });
+        return 'No indexes match these filters. Untick ' + common.orList(names) + ' to see the ' +
+            (rules.length === 1 ? rules[0].word + ' ones.' : 'ones they hide.');
     }
 
     // Redraws the table only. Stamps the filter it was drawn with so a test (or anything watching)
@@ -1204,35 +1194,35 @@ require([
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
         $wrap.attr({ 'data-filter': state.filter, 'data-hide': hideStamp(), 'data-selected': '0' });
-        var note = hiddenNote();
-        $root.find('.ea-hidden-note').text(note);
+        var sorted = sortRows();
+        $root.find('.ea-hidden-note').text(hiddenNote(sorted));
         if (!state.data.indexes.length && !size(state.newIndexes)) {
             state.drawn = [];
-            updateExportButton();
+            updateExportButton(sorted);
             $wrap.append(el('p', 'ea-empty', 'No indexes to show: your account cannot see any index.'));
             return;
         }
-        var rows = shownRows();
+        var rows = shownRows(sorted.shown);
         state.drawn = rows;
         if (!rows.length) {
-            updateExportButton();
-            $wrap.append(el('p', 'ea-empty', noIndexesText()));
+            updateExportButton(sorted);
+            $wrap.append(el('p', 'ea-empty', noIndexesText(sorted)));
             return;
         }
         renderTable($wrap, rows);
         $wrap.attr('data-selected', String(selectionStats(rows).ticked));
-        updateExportButton();
+        updateExportButton(sorted);
     }
 
     // ---------------------------------------------------------------- CSV export
     //
     // Built here from the saved model (state.data), never from the pending map: the file is a
-    // record of what Splunk holds. Rows follow the filter and the hide box. Nothing goes to the
+    // record of what Splunk holds. Rows follow the filter and the hide boxes. Nothing goes to the
     // server.
 
-    function updateExportButton() {
-        $root.find('.ea-export').text(isFiltered() ? 'Export filtered CSV' : 'Export CSV')
-            .prop('disabled', state.busy || !shownSaved().length);
+    function updateExportButton(sorted) {
+        $root.find('.ea-export').text(state.filter || sorted.total ? 'Export filtered CSV' : 'Export CSV')
+            .prop('disabled', state.busy || !sorted.shown.length);
     }
 
     function exportRows(rows) {
@@ -1259,7 +1249,8 @@ require([
     }
 
     function exportCsv() {
-        var rows = shownSaved();
+        var sorted = sortRows();
+        var rows = sorted.shown;
         if (!rows.length) { return; }
         var table = exportRows(rows);
         var fileName = exportFileName();
@@ -1278,12 +1269,11 @@ require([
         if (state.filter) {
             lines.push('Only the indexes matching "' + state.filter + '" were exported.');
         }
-        if (hiddenInternal()) {
-            lines.push(hiddenInternal() + ' internal index(es) were left out.');
-        }
-        if (hiddenReadOnly()) {
-            lines.push(hiddenReadOnly() + ' read-only index(es) were left out.');
-        }
+        $.each(hideRules(), function (i, rule) {
+            if (sorted.hidden[rule.key]) {
+                lines.push(sorted.hidden[rule.key] + ' ' + rule.word + ' index(es) were left out.');
+            }
+        });
         var left = 0;
         var shown = newMap();
         $.each(rows, function (i, row) { shown[row.name] = true; });
@@ -1570,7 +1560,8 @@ require([
         'archive. 0 for a home or cold size limit means no limit. A change is saved in the app that ' +
         'defines the index. Filter indexes shows only the indexes whose name contains the text (put a ' +
         'name in double quotes to show only that index); an index with an unsaved change stays when ' +
-        'Hide internal indexes is ticked. Hide read-only indexes hides the indexes tagged read-only (Splunk ' +
+        'Hide internal indexes is ticked. Hide disabled indexes hides the indexes tagged Disabled (Splunk is ' +
+        'not indexing into them); an index with an unsaved change stays. Hide read-only indexes hides the indexes tagged read-only (Splunk ' +
         'does not let your account change them); an index with an unsaved change stays. Size, events and times are read-only and come from Splunk. ' +
         'New index... and Clone... stage a new index: its name is checked as you type, you choose its type ' +
         'and app, and it is created when you save. Its paths are Splunk\'s defaults for the new name, and ' +
