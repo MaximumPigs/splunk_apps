@@ -11,6 +11,10 @@
  * button sends the request. Nothing is sent before that. The table can also be exported to CSV,
  * built in the page from the saved state.
  *
+ * A tick box beside each index selects it; a staged value then offers "Copy to N selected", which
+ * stages the same value in the same setting on every selected index shown (each an ordinary
+ * unsaved change). The selection is kept for the visit and never stored.
+ *
  * New index and Clone... stage a new row (the name checked as it is typed, the type and app chosen);
  * Save creates it, in the same review and Apply as the edits.
  *
@@ -77,14 +81,17 @@ require([
         filterDraft: '',       // what the Filter indexes field holds
         helpOpen: false,       // How this page works is open (kept for the visit, never stored)
         hideInternal: true,    // Hide internal indexes (not remembered between visits)
+        hideReadOnly: false,   // Hide read-only indexes (not remembered between visits)
         pending: newMap(),     // index+field -> {value, previous}
         invalid: newMap(),     // index+field -> the text typed, held back for being refused
         newIndexes: newMap(),  // name -> {name, datatype, app, cloneOf, values, seq, error, row}: staged by New index or Clone
         form: null,            // the open New index / Clone form: {cloneOf, name, touched, datatype, app, why}
+        selected: newMap(),    // index name -> true: the ticked rows (kept for the visit, never stored)
+        drawn: [],             // the rows the table shows now: what a tick or a copy reaches
         busy: false,
         review: false,         // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,
-        message: null          // {kind: 'error' | 'success' | 'info', lines: [..]}
+        message: null          // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set}
     };
     var filterTimer = null;
     var problemSeq = 0;
@@ -226,8 +233,19 @@ require([
     // The saved rows on show: a staged change is never hidden by the box (only by the filter text).
     function shownSaved() {
         return $.grep(matching(), function (row) {
-            return !(state.hideInternal && row.internal) || hasStaged(row.name);
+            return !(internalHidden(row) || readOnlyHidden(row)) || hasStaged(row.name);
         });
+    }
+
+    // What each hide box would hide, before the staged-change exception. Hide read-only indexes
+    // exists only with edit rights (without them every row is read-only and the notice says so),
+    // so it hides nothing then.
+    function internalHidden(row) {
+        return !!(state.hideInternal && row.internal);
+    }
+
+    function readOnlyHidden(row) {
+        return !!(state.data.can_edit && state.hideReadOnly && !row.editable);
     }
 
     // Staged new indexes, oldest first.
@@ -246,23 +264,222 @@ require([
         return $.map(fresh, function (item) { return item.row; }).concat(shownSaved());
     }
 
+    // Rows the internal box hides. A row both internal and read-only is counted here only, so the
+    // two counts add up to the rows not drawn.
     function hiddenInternal() {
-        return matching().length - shownSaved().length;
+        return $.grep(matching(), function (row) {
+            return internalHidden(row) && !hasStaged(row.name);
+        }).length;
+    }
+
+    function hiddenReadOnly() {
+        return $.grep(matching(), function (row) {
+            return readOnlyHidden(row) && !internalHidden(row) && !hasStaged(row.name);
+        }).length;
     }
 
     function hiddenNote() {
-        var count = hiddenInternal();
-        if (!count) { return ''; }
-        return count + ' internal ' + (count === 1 ? 'index is' : 'indexes are') +
-            ' hidden. Untick "Hide internal indexes" to show ' + (count === 1 ? 'it.' : 'them.');
+        var internal = hiddenInternal();
+        var readOnly = hiddenReadOnly();
+        var sentences = [];
+        if (internal) {
+            sentences.push(internal + ' internal ' + (internal === 1 ? 'index is' : 'indexes are') +
+                ' hidden. Untick "Hide internal indexes" to show ' + (internal === 1 ? 'it.' : 'them.'));
+        }
+        if (readOnly) {
+            sentences.push(readOnly + ' read-only ' + (readOnly === 1 ? 'index is' : 'indexes are') +
+                ' hidden. Untick "Hide read-only indexes" to show ' + (readOnly === 1 ? 'it.' : 'them.'));
+        }
+        return sentences.join(' ');
     }
 
     function isFiltered() {
-        return !!state.filter || hiddenInternal() > 0;
+        return !!state.filter || hiddenInternal() > 0 || hiddenReadOnly() > 0;
+    }
+
+    // The ticked hide boxes that are in force, for data-hide.
+    function hideStamp() {
+        var on = [];
+        if (state.hideInternal) { on.push('internal'); }
+        if (state.data.can_edit && state.hideReadOnly) { on.push('readonly'); }
+        return on.join(',');
     }
 
     function pendingCount() {
         return size(state.pending) + size(state.newIndexes);
+    }
+
+    // ---------------------------------------------------------------- selection
+    //
+    // The tick boxes only choose which rows a copy reaches. A row the account may not change has a
+    // disabled box, and without indexes_edit the page has no tick column at all.
+
+    function tickable(row) {
+        return !!(state.data.can_edit && row.editable);
+    }
+
+    function plural(count, one, many) {
+        return count + ' ' + (count === 1 ? one : many);
+    }
+
+    // What is selected among the rows on show: how many can be ticked, how many are, and which.
+    // Computed once per pass so a table of thousands is not walked once per button.
+    function selectionStats(rows) {
+        var stats = { eligible: 0, ticked: 0, names: newMap() };
+        $.each(rows, function (i, row) {
+            if (!tickable(row)) { return; }
+            stats.eligible += 1;
+            if (state.selected[row.name]) {
+                stats.ticked += 1;
+                stats.names[row.name] = true;
+            }
+        });
+        return stats;
+    }
+
+    // Selected rows that are on show and editable, other than the source.
+    function targetCount(stats, name) {
+        return stats.ticked - (stats.names[name] ? 1 : 0);
+    }
+
+    // Keeps the selection to rows that are still listed and may still be changed: a name that is
+    // gone, a row that is read-only now, a staged index that was discarded.
+    function pruneSelection() {
+        var name;
+        for (name in state.selected) {
+            var row = state.byName[name];
+            if (!(row && tickable(row)) && !state.newIndexes[name]) { delete state.selected[name]; }
+        }
+    }
+
+    // The value a cell would copy: the staged one, never refused text and never a staged new
+    // index's empty setting (Splunk's default). null when there is nothing to copy.
+    function copySource(name, field) {
+        var cellKey = key(name, field);
+        if (cellKey in state.invalid) { return null; }
+        var fresh = state.newIndexes[name];
+        if (fresh) { return fresh.values[field] !== '' ? fresh.values[field] : null; }
+        return cellKey in state.pending ? state.pending[cellKey].value : null;
+    }
+
+    function copyButtonFor(name, field) {
+        return $root.find('.ea-copy-selected').filter(function () {
+            return this.getAttribute('data-index') === name && this.getAttribute('data-field') === field;
+        });
+    }
+
+    // Shows the button with how many rows it reaches, or hides it when none. In place: it never
+    // recreates the button, because change fires on mousedown and a new one would lose the click.
+    function updateCopyButton($button, stats) {
+        var name = $button.attr('data-index');
+        var field = $button.attr('data-field');
+        var count = targetCount(stats, name);
+        var value = copySource(name, field);
+        if (!count || value === null) {
+            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
+            return;
+        }
+        // The accessible name starts with the visible words (WCAG label in name) and then says what is copied.
+        $button.removeAttr('hidden').text('Copy to ' + count + ' selected').attr('aria-label',
+            'Copy to ' + count + ' selected: ' + state.fields[field].label + ' ' + value + ' to ' +
+            plural(count, 'selected index', 'selected indexes'));
+    }
+
+    function copyButton(name, field) {
+        return el('button', 'btn-link ea-copy-selected').attr({
+            type: 'button', hidden: 'hidden', 'data-index': name, 'data-field': field
+        }).prop('disabled', state.busy);
+    }
+
+    function setSelectAllBox($box, stats) {
+        $box.prop('disabled', !stats.eligible);
+        $box.prop('checked', stats.eligible > 0 && stats.ticked === stats.eligible);
+        $box.prop('indeterminate', stats.ticked > 0 && stats.ticked < stats.eligible);
+        var none = 'No index shown can be changed by your account';
+        $box.attr({
+            title: stats.eligible ? 'Select every index shown that you can change' : none,
+            'aria-label': stats.eligible ? 'Select all ' + plural(stats.eligible, 'index', 'indexes') +
+                ' shown that you can change' : none
+        });
+    }
+
+    // After a tick: the header box and every copy button, in place, so focus and scroll stay.
+    function selectionChanged() {
+        var stats = selectionStats(state.drawn);
+        setSelectAllBox($root.find('.ea-select-all'), stats);
+        $root.find('.ea-copy-selected').each(function () { updateCopyButton($(this), stats); });
+        $root.find('.ea-table-wrap').attr('data-selected', String(stats.ticked));
+    }
+
+    // Stages ``value`` in ``field`` on every ticked row that is shown and editable, other than the
+    // source, as typing it there would. One redraw however many rows. "Shown" is what is drawn, not
+    // what the filters would keep now: a row whose change was just discarded stays until a redraw.
+    function copyToSelected(name, field) {
+        if (state.busy) { return; }
+        var value = copySource(name, field);
+        if (value === null) { return; }
+        var rows = state.drawn;
+        var stats = selectionStats(rows);
+        var copied = 0;
+        var already = 0;
+        $.each(rows, function (i, row) {
+            if (row.name === name || !stats.names[row.name]) { return; }
+            var cellKey = key(row.name, field);
+            var fresh = state.newIndexes[row.name];
+            if (fresh) {
+                if (fresh.values[field] === value && !(cellKey in state.invalid)) { already += 1; return; }
+                fresh.values[field] = value;
+                fresh.error = '';
+            } else if (row.values[field] === value) {
+                // Splunk already holds it: nothing to stage, and a different staged value or refused
+                // text there goes, as typing the saved value back would drop it.
+                already += 1;
+                delete state.pending[cellKey];
+                delete state.invalid[cellKey];
+                return;
+            } else {
+                state.pending[cellKey] = { value: value, previous: row.values[field] };
+            }
+            delete state.invalid[cellKey];
+            copied += 1;
+        });
+        var hidden = 0;
+        $.each(state.selected, function (selectedName) {
+            // Not listed at all (created, then the reload failed) is not hidden by a filter.
+            if (selectedName !== name && !stats.names[selectedName] &&
+                    (state.byName[selectedName] || state.newIndexes[selectedName])) { hidden += 1; }
+        });
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        refreshCounts();
+        if (state.review) { drawReview(); }
+        var lines = [];
+        if (copied) {
+            lines.push('Copied ' + state.fields[field].label + ' ' + value + ' to ' +
+                plural(copied, 'selected index', 'selected indexes') + '.');
+        }
+        if (already && !copied) {
+            lines.push('Nothing was staged: ' + plural(already, 'selected index already holds ',
+                'selected indexes already hold ') + state.fields[field].label + ' ' + value + '.');
+        } else if (already) {
+            lines.push(already + (already === 1 ? ' already holds it, so nothing was staged for it.'
+                : ' already hold it, so nothing was staged for them.'));
+        }
+        if (hidden) {
+            lines.push(hidden === 1 ? '1 selected index is hidden by the filters and was not changed.'
+                : hidden + ' selected indexes are hidden by the filters and were not changed.');
+        }
+        // Set after refreshCounts, which ends the message of the staged set it replaces.
+        state.message = { kind: 'info', copy: true, lines: lines };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        var $again = copyButtonFor(name, field).filter(function () { return !this.hasAttribute('hidden'); });
+        ($again.length ? $again : $root.find('.ea-setting-input').filter(function () {
+            return this.getAttribute('data-index') === name && this.getAttribute('data-field') === field;
+        })).first().trigger('focus');
     }
 
     // ---------------------------------------------------------------- data
@@ -309,7 +526,8 @@ require([
         $.each(newList(), function (i, fresh) {
             if (state.byName[fresh.name]) {
                 existing.push(fresh.name);
-                dropNewIndex(fresh.name);
+                // The name is a saved row now: a ticked box stays ticked.
+                dropNewIndex(fresh.name, true);
             }
         });
         if (existing.length) {
@@ -345,6 +563,7 @@ require([
             state.data = data;
             indexData(data);
             pruneSatisfied();
+            pruneSelection();
         }).fail(function (xhr) {
             if (state.message) {
                 // After a save: what it did is still true, and the table on show is the old one.
@@ -542,6 +761,7 @@ require([
         if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
         updateSaveButtons();
         if (pendingCount()) {
+            clearCopyMessage();
             drawReview(index);
             return;
         }
@@ -605,7 +825,7 @@ require([
                 if (result.message) { notes.push(result.index + ': ' + result.message); }
                 // Created: the index exists now, so it is no longer staged (it shows as a saved
                 // row after the reload), even when Splunk did not apply one of its settings.
-                if (result.created && fresh) { dropNewIndex(result.index); }
+                if (result.created && fresh) { dropNewIndex(result.index, true); }
             });
             // Keep the edits of indexes that were refused, so they can be corrected; everything
             // else has been applied.
@@ -683,6 +903,7 @@ require([
                     state.newIndexes = newMap();
                     state.form = null;
                     state.message = null;
+                    pruneSelection();
                     render();
                 }));
             $actions.append(el('button', 'btn btn-primary ea-save', 'Save changes').attr('type', 'button')
@@ -696,20 +917,32 @@ require([
     // Splunk changed since is dropped with a message, and every other stays (as on User management).
     function reload() {
         state.message = null;
+        state.selected = newMap();
         load();
     }
 
     function renderViewOptions() {
         var $row = el('div', 'ea-view-options');
-        var $input = el('input', 'ea-hide-internal').attr('type', 'checkbox')
-            .prop('checked', state.hideInternal).on('change', function () {
-                state.hideInternal = this.checked;
-                renderBody();
-            });
-        $row.append(el('label', 'ea-check').attr('title',
-            'Hides indexes whose name starts with an underscore or that Splunk marks as internal. ' +
-            'An index with an unsaved change stays.')
-            .append($input).append(el('span', null, 'Hide internal indexes')));
+        var options = [
+            { cls: 'ea-hide-internal', prop: 'hideInternal', label: 'Hide internal indexes',
+                title: 'Hides indexes whose name starts with an underscore or that Splunk marks as ' +
+                    'internal. An index with an unsaved change stays.' }
+        ];
+        // Without edit rights every row is read-only: the box would only empty the page.
+        if (state.data.can_edit) {
+            options.push({ cls: 'ea-hide-read-only', prop: 'hideReadOnly', label: 'Hide read-only indexes',
+                title: 'Hides indexes tagged read-only: Splunk does not let your account change them. ' +
+                    'An index with an unsaved change stays.' });
+        }
+        $.each(options, function (i, option) {
+            var $input = el('input', option.cls).attr('type', 'checkbox')
+                .prop('checked', state[option.prop]).on('change', function () {
+                    state[option.prop] = this.checked;
+                    renderBody();
+                });
+            $row.append(el('label', 'ea-check').attr('title', option.title)
+                .append($input).append(el('span', null, option.label)));
+        });
         $row.append(el('span', 'ea-hidden-note'));
         return $row;
     }
@@ -845,6 +1078,23 @@ require([
         return $name.append($label);
     }
 
+    // The tick box beside an index. A row the account may not change has a disabled one, with the
+    // reason on the box and on its cell (some browsers show no hover text on a disabled control).
+    function selectCell(row) {
+        var $td = el('td', 'ea-select-cell');
+        var $box = el('input', 'ea-select-row').attr({
+            type: 'checkbox', 'data-index': row.name, 'aria-label': 'Select index ' + row.name
+        });
+        if (tickable(row)) {
+            $box.prop('checked', !!state.selected[row.name]);
+        } else {
+            $box.prop('disabled', true);
+            $box.attr('title', row.reason || '');
+            $td.attr('title', row.reason || '');
+        }
+        return $td.append($box);
+    }
+
     function fact(text, className) {
         return el('td', 'ea-fact' + (className ? ' ' + className : ''), text);
     }
@@ -874,7 +1124,15 @@ require([
     function renderTable($wrap, rows) {
         var $table = el('table', 'ea-table ea-settings');
         var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'Index'));
+        var selecting = !!state.data.can_edit;
+        var stats = selectionStats(rows);
+        if (selecting) {
+            var $all = el('input', 'ea-select-all').attr('type', 'checkbox');
+            setSelectAllBox($all, stats);
+            $table.addClass('ea-has-select');
+            $head.append(el('th', 'ea-corner ea-select-head').append($all));
+        }
+        $head.append(el('th', 'ea-corner ea-name-head', 'Index'));
         // The six settings are what the page is for, so they come straight after the name and are
         // on screen when it opens (at 1280 px they were past six read-only columns); what Splunk
         // reports about each index follows them.
@@ -888,7 +1146,9 @@ require([
 
         var $body = el('tbody');
         $.each(rows, function (j, row) {
-            var $tr = el('tr', row.staged ? 'ea-tr-new' : null).append(nameCell(row));
+            var $tr = el('tr', row.staged ? 'ea-tr-new' : null);
+            if (selecting) { $tr.append(selectCell(row)); }
+            $tr.append(nameCell(row));
             $.each(state.data.fields, function (i, field) {
                 var cellKey = key(row.name, field.name);
                 var $td = el('td', 'ea-cell ea-setting-cell');
@@ -899,6 +1159,11 @@ require([
                     $row.append(discardButton(row, field));
                 }
                 $td.append($row);
+                if (copySource(row.name, field.name) !== null) {
+                    var $copy = copyButton(row.name, field.name);
+                    updateCopyButton($copy, stats);
+                    $td.append($copy);
+                }
                 $td.append(el('div', 'ea-setting-help', helpFor(field.name, settingValue(row, field.name))));
                 // A redraw keeps a refused value, so it keeps the mark and the note too.
                 if (cellKey in state.invalid) { markProblem($row.find('.ea-setting-input')); }
@@ -922,6 +1187,14 @@ require([
         if (state.filter && !kept) {
             return 'No indexes match these filters. Clear "' + state.filter + '" in Filter indexes to see them.';
         }
+        if (hiddenReadOnly()) {
+            if (hiddenInternal()) {
+                return 'No indexes match these filters. Untick "Hide internal indexes" or ' +
+                    '"Hide read-only indexes" to see the ones they hide.';
+            }
+            return 'No indexes match these filters. Untick "Hide read-only indexes" to see the ' +
+                'read-only ones.';
+        }
         return 'No indexes match these filters. Untick "Hide internal indexes" to see the ' +
             'internal ones.';
     }
@@ -930,21 +1203,24 @@ require([
     // can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
-        $wrap.attr({ 'data-filter': state.filter, 'data-hide': state.hideInternal ? 'internal' : '' });
+        $wrap.attr({ 'data-filter': state.filter, 'data-hide': hideStamp(), 'data-selected': '0' });
         var note = hiddenNote();
         $root.find('.ea-hidden-note').text(note);
         if (!state.data.indexes.length && !size(state.newIndexes)) {
+            state.drawn = [];
             updateExportButton();
             $wrap.append(el('p', 'ea-empty', 'No indexes to show: your account cannot see any index.'));
             return;
         }
         var rows = shownRows();
+        state.drawn = rows;
         if (!rows.length) {
             updateExportButton();
             $wrap.append(el('p', 'ea-empty', noIndexesText()));
             return;
         }
         renderTable($wrap, rows);
+        $wrap.attr('data-selected', String(selectionStats(rows).ticked));
         updateExportButton();
     }
 
@@ -1004,6 +1280,9 @@ require([
         }
         if (hiddenInternal()) {
             lines.push(hiddenInternal() + ' internal index(es) were left out.');
+        }
+        if (hiddenReadOnly()) {
+            lines.push(hiddenReadOnly() + ' read-only index(es) were left out.');
         }
         var left = 0;
         var shown = newMap();
@@ -1196,8 +1475,9 @@ require([
     }
 
     // Drops a staged index and the refused texts held for its settings.
-    function dropNewIndex(name) {
+    function dropNewIndex(name, keepSelection) {
         delete state.newIndexes[name];
+        if (!keepSelection) { delete state.selected[name]; }
         var cellKey;
         for (cellKey in state.invalid) {
             if (cellKey.split(SEP)[0] === name) { delete state.invalid[cellKey]; }
@@ -1290,11 +1570,14 @@ require([
         'archive. 0 for a home or cold size limit means no limit. A change is saved in the app that ' +
         'defines the index. Filter indexes shows only the indexes whose name contains the text (put a ' +
         'name in double quotes to show only that index); an index with an unsaved change stays when ' +
-        'Hide internal indexes is ticked. Size, events and times are read-only and come from Splunk. ' +
+        'Hide internal indexes is ticked. Hide read-only indexes hides the indexes tagged read-only (Splunk ' +
+        'does not let your account change them); an index with an unsaved change stays. Size, events and times are read-only and come from Splunk. ' +
         'New index... and Clone... stage a new index: its name is checked as you type, you choose its type ' +
         'and app, and it is created when you save. Its paths are Splunk\'s defaults for the new name, and ' +
         'a setting left empty uses Splunk\'s default. A staged index is outlined and badged "new"; its \u00d7 ' +
-        'discards it. This page does not delete, disable or move an index; use Settings > Indexes for those.';
+        'discards it. Tick the box beside an index to select it (the box in the header selects every ' +
+        'index shown that you can change). A staged value then shows Copy to N selected: it stages the same value on ' +
+        'each selected index shown, and each is an ordinary unsaved change you can review or discard. This page does not delete, disable or move an index; use Settings > Indexes for those.';
 
     function renderLegend() {
         return el('div', 'ea-legend').append(common.helpDisclosure(state.helpOpen, function (open) {
@@ -1341,12 +1624,17 @@ require([
         }
     }
 
-    // A size refusal described the staged set as it was: any change to it ends it.
-    function refreshCounts() {
-        if (state.message && state.message.cap) {
+    // A size refusal, or the outcome of a copy, described the staged set as it was: any change to
+    // it ends the message. Ticking a box changes no staged value, so it does not.
+    function clearCopyMessage() {
+        if (state.message && (state.message.cap || state.message.copy)) {
             state.message = null;
             $root.find('.ea-messages').replaceWith(renderMessage());
         }
+    }
+
+    function refreshCounts() {
+        clearCopyMessage();
         updateSaveButtons();
     }
 
@@ -1398,8 +1686,25 @@ require([
         } else {
             $button.remove();
         }
+        syncCopyButton($row, name, field);
         refreshCounts();
     });
+
+    // Adds the cell's copy button when it has a value to copy, removes it when it has none, and
+    // otherwise only refreshes it: the one pressed right after typing must be the same element.
+    function syncCopyButton($row, name, field) {
+        var $cell = $row.closest('td');
+        var $button = $cell.find('.ea-copy-selected');
+        if (copySource(name, field) === null) {
+            $button.remove();
+            return;
+        }
+        if (!$button.length) {
+            $button = copyButton(name, field);
+            $row.after($button);
+        }
+        updateCopyButton($button, selectionStats(state.drawn));
+    }
 
     // While typing: only the note, so a bad value is told at once. Nothing is staged here; that
     // waits for "change".
@@ -1420,9 +1725,32 @@ require([
         $input.val(loadedValue(name, field) || '');
         markProblem($input);
         $cell.removeClass('ea-changed');
+        $cell.find('.ea-copy-selected').remove();
         $(this).remove();
         refreshCounts();
         $input.trigger('focus');
+    });
+
+    // A tick box: the selection and what depends on it are updated in place, never redrawn.
+    $root.on('change', '.ea-select-row', function () {
+        var name = this.getAttribute('data-index');
+        if (this.checked) { state.selected[name] = true; } else { delete state.selected[name]; }
+        selectionChanged();
+    });
+
+    $root.on('change', '.ea-select-all', function () {
+        var on = this.checked;
+        $root.find('.ea-select-row').each(function () {
+            if (this.disabled) { return; }
+            this.checked = on;
+            if (on) { state.selected[this.getAttribute('data-index')] = true; }
+            else { delete state.selected[this.getAttribute('data-index')]; }
+        });
+        selectionChanged();
+    });
+
+    $root.on('click', '.ea-copy-selected', function () {
+        copyToSelected(this.getAttribute('data-index'), this.getAttribute('data-field'));
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

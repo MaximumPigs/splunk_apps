@@ -11,6 +11,7 @@ import urllib.parse
 import pytest
 from playwright.sync_api import expect
 
+from easyadmin_panel_sections import expand_panel_sections
 from test_easyadmin_apps_ui import (APP, READY, ROOT, VIEW, _apply, _filter, _object, _open,  # noqa: F401
                                     macro, q)
 
@@ -21,6 +22,7 @@ PANEL = ROOT + " .ea-panel"
 def _open_panel(page, name, app="search"):
     _filter(page, name)
     _object(page, app, name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(PANEL + " .ea-settings").first.wait_for()
     return page.locator(PANEL)
 

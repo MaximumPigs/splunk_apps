@@ -16,6 +16,8 @@ from playwright.sync_api import expect
 
 from splk import ux as splk_ux
 from splk.rest import SplunkError
+from splk.sandbox import new_name
+from easyadmin_panel_sections import expand_panel_sections
 
 APP = "easyadmin"
 VIEW = "app_management"
@@ -43,18 +45,26 @@ def _sweep_orphans(client):
     _swept.append(True)
     for app in ("search", "launcher"):
         try:
-            entries = client.request("GET", "/servicesNS/nobody/%s/admin/macros" % app,
+            # Every owner ("-"), not "nobody": a private macro is listed only in its owner's
+            # namespace, and the admin's private one (easyadmin_ui_priv_<ms>) left by a run
+            # cut off by a splunkd restart made eight tests here count one object too many.
+            entries = client.request("GET", "/servicesNS/-/%s/admin/macros" % app,
                                      {"count": 0, "search": "name=easyadmin_ui_*"})["entry"]
         except SplunkError:
             continue
         for entry in entries:
             # Also the conf tab's clashing macro (easyadmin_ui_conf_<ms>): its fixture
             # swallows a failed delete, and one left over made these counts one too high.
-            # A clone left behind (``_clone1``, ``_clone1(1)``) would also break those counts.
-            found = re.fullmatch(r"easyadmin_ui_(?:conf_)?(\d{13})(?:_clone\d+)?(?:\(\d+\))?", entry["name"])
-            if found and int(found.group(1)) < _STARTED_MS and entry["acl"]["app"] == app:
+            # A clone left behind (``_clone1``, ``_clone1(1)``) would also break those counts,
+            # as would a private one of the Owner and Sharing filter test or the conf tab's.
+            found = re.fullmatch(r"easyadmin_ui_(?:conf_|priv_|private_)?(\d{13})(?:_clone\d+)?(?:\(\d+\))?",
+                                 entry["name"])
+            acl = entry["acl"]
+            if found and int(found.group(1)) < _STARTED_MS and acl["app"] == app:
+                owner = acl["owner"] if acl.get("sharing") == "user" else "nobody"
                 try:
-                    client.request("DELETE", "/servicesNS/nobody/%s/admin/macros/%s" % (app, q(entry["name"])))
+                    client.request("DELETE", "/servicesNS/%s/%s/admin/macros/%s"
+                                   % (q(owner), app, q(entry["name"])))
                 except SplunkError:
                     pass
 
@@ -1068,6 +1078,7 @@ def test_the_hidden_list_stays_clear_of_the_open_panel(open_view, macro, page):
     _filter(page, name)
     row = _object(page, "search", name)
     row.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.wait_for_selector(ROOT + " #ea-panel-title")
     panel_left = page.locator(ROOT + " .ea-panel").bounding_box()["x"]
     box = row.bounding_box()
@@ -1175,6 +1186,7 @@ def test_panel_shows_settings_and_stages_permission_changes(open_view, macro, sa
     page = _open(open_view)
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     panel.locator(".ea-settings").wait_for()
     assert "index=_internal" in panel.locator(".ea-settings").inner_text()
@@ -1220,6 +1232,7 @@ def test_object_in_default_cannot_be_moved_or_deleted(open_view):
     # Still draggable: dropping it on another app stages a copy instead.
     assert row.get_attribute("draggable") == "true"
     row.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     assert panel.locator("#ea-app").is_disabled()
     assert "cannot be moved or deleted" in panel.inner_text()
@@ -1242,6 +1255,7 @@ def test_a_locked_object_with_local_changes_names_the_file_that_holds_them(open_
     assert "It has local changes" in lock.get_attribute("title")
     assert "etc/apps/splunk_instrumentation/local/savedsearches.conf" in lock.get_attribute("title")
     row.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     delete = page.locator(ROOT + ' .ea-panel button[data-fid="panel-delete"]')
     assert delete.is_disabled()
     assert "etc/apps/splunk_instrumentation/local/savedsearches.conf" in delete.get_attribute("title")
@@ -1366,6 +1380,7 @@ def test_copy_from_the_panel(open_view, macro, sandbox_client, cleanup_launcher_
     page = _open(open_view)
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     panel.locator("#ea-copy").select_option("launcher")
     assert "copying to launcher" in _object(page, "search", name).inner_text()
@@ -1403,6 +1418,7 @@ def test_each_staged_change_can_be_discarded_on_its_own(open_view, macro, shot):
     page.locator(ROOT + " .ea-move-target").select_option("launcher")
     page.locator(ROOT + ' button[data-fid="move-selected"]').click()
     _object(page, "launcher", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel #ea-sharing").select_option("global")
     page.keyboard.press("Escape")
     row = _object(page, "launcher", name)
@@ -1462,6 +1478,7 @@ def test_a_staged_move_stays_in_its_old_app_struck_through(open_view, macro, sho
 
     # The name opens the object's panel, as a staged copy's name does.
     origin.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
     page.keyboard.press("Escape")
     shot(page, "app_management_staged_move_origin")
@@ -1481,6 +1498,7 @@ def test_the_struck_row_discards_the_move(open_view, macro):
     _stage_move_to_launcher(page, name)
     # A second staged change on the same object, to prove it is kept.
     _object(page, "launcher", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel #ea-sharing").select_option("global")
     page.keyboard.press("Escape")
 
@@ -1542,6 +1560,7 @@ def test_clone_from_the_panel_stages_numbered_copies_in_the_same_app(open_view, 
     page = _open(open_view)
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     button = panel.locator('button[data-fid="panel-clone"]')
     assert button.is_enabled()
@@ -1573,6 +1592,7 @@ def test_a_staged_clone_can_be_discarded_from_its_dashed_row(open_view, macro):
     page = _open(open_view)
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
     row = _object(page, "search", name + "_clone1")
     assert row.count() == 1
@@ -1591,6 +1611,7 @@ def test_clone_of_a_macro_with_arguments_names_it_before_the_count(open_view, ma
     page = _open(open_view)
     _filter(page, base)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
     assert _object(page, "search", base + "_clone2(1)").count() == 1
     page.keyboard.press("Escape")
@@ -1610,6 +1631,7 @@ def test_clone_is_unavailable_for_a_type_that_cannot_be_cloned(open_view, sandbo
     page = _open(open_view)
     _filter(page, source["name"])
     _object(page, source["app"], source["name"]).first.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     assert panel.locator('button[data-fid="panel-clone"]').is_disabled()
     assert "cannot be cloned" in panel.inner_text()
@@ -1652,6 +1674,7 @@ def test_a_field_extraction_is_copied_from_the_panel(open_view, knowledge, sandb
     page = _open(open_view)
     _filter(page, cls)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     select = panel.locator('select[data-fid="panel-copy"]')
     assert not select.is_disabled()
@@ -1675,6 +1698,7 @@ def test_a_tag_shared_with_all_apps_says_why_it_cannot_be_copied(open_view, know
     page = _open(open_view)
     _filter(page, field)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     assert panel.locator('select[data-fid="panel-copy"]').is_disabled()
     assert "shared with all apps cannot be copied" in panel.inner_text()
@@ -1692,6 +1716,7 @@ def test_a_navigation_menu_panel_says_a_menu_of_that_name_is_refused(open_view, 
     page.locator(ROOT + " #ea-types-menu").wait_for(state="detached")
     _filter(page, "easyadmin_ui_nav_")
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     assert not panel.locator('select[data-fid="panel-copy"]').is_disabled()
     assert 'already has a menu of this name' in panel.inner_text()
@@ -1704,6 +1729,7 @@ def test_panel_shows_the_objects_own_settings_first(open_view, macro, shot):
     page = _open(open_view)
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     panel = page.locator(ROOT + " .ea-panel")
     panel.locator(".ea-settings").first.wait_for()
     assert "Settings set in this object" in panel.inner_text()
@@ -2160,6 +2186,7 @@ def test_the_struck_row_keeps_the_keyboard_when_the_filter_redraws(open_view, ma
     # A second redraw by another path: the panel opened from the struck name returns to it.
     origin = _moving_out(page, "search", name)
     origin.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
     page.keyboard.press("Escape")
     page.wait_for_function(
@@ -2202,6 +2229,7 @@ def _uncovered(page, fid):
 def _open_object_panel(page, name):
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(PANEL + " .ea-settings").first.wait_for()
     return page.locator(PANEL)
 
@@ -2462,6 +2490,7 @@ def test_a_narrow_window_lets_the_panel_cover_the_toolbar(open_view, macro, shot
     padding = "e => getComputedStyle(e).paddingRight"
     before = {part: page.locator(ROOT + " " + part).first.evaluate(padding) for part in parts}
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(PANEL).wait_for()
     # Checked first: whether Apply is hit by the panel also depends on how the buttons wrap.
     # The bars have a padding of their own, so compare with the panel closed, not with 0.
@@ -2484,6 +2513,7 @@ def test_a_panel_just_above_the_breakpoint_still_reserves_room_for_itself(open_v
     _stage_a_deletion(page, name)
     page.set_viewport_size({"width": NARROW_BREAKPOINT + 60, "height": 900})
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(PANEL).wait_for()
     for part in (".ea-toolbar", ".ea-selection"):
         padding = page.locator(ROOT + " " + part).first.evaluate("e => getComputedStyle(e).paddingRight")
@@ -2597,6 +2627,7 @@ def test_app_permission_change_is_staged_with_a_badge_and_can_be_discarded(open_
     # An object's staged change, to compare the badge with.
     _filter(page, name)
     _object(page, "search", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel #ea-sharing").select_option("global")
     object_badge = _object(page, "search", name).locator(".ea-badge-changed").first
     wanted = ["color", "backgroundColor", "borderTopColor", "fontSize", "fontWeight"]
@@ -2710,6 +2741,7 @@ def test_staged_rows_are_listed_first_in_their_boxes(open_view, macro, sandbox_c
     _stage(page, e, "delete-selected")
     _filter(page, a)
     _object(page, "search", a).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
     page.keyboard.press("Escape")
     _filter(page, "easyadmin_ui_")
@@ -2779,6 +2811,7 @@ def test_table_view_shows_an_object_with_its_columns_and_opens_its_panel(open_vi
     assert "Showing 1 app and 1 object" in _summary_sentence(page)
     shot(page, "app_management_table")
     row.locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel .ea-settings").wait_for()
     assert page.locator(ROOT + " #ea-panel-title").inner_text() == name
     page.keyboard.press("Escape")
@@ -2844,6 +2877,7 @@ def test_table_shows_a_staged_move_at_its_destination_and_a_clone_as_its_own_row
     _stage_move_to_launcher(page, name)
     _filter(page, name)
     _object(page, "launcher", name).locator(".ea-object-name").click()
+    expand_panel_sections(page)
     page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
     page.keyboard.press("Escape")
     launcher_label = _app_label(page, "launcher")   # read from the boxes, before the table replaces them
@@ -2994,8 +3028,8 @@ def test_table_hides_staged_changes_the_filters_hide_and_says_how_many(open_view
 def _check_table_theme(page, name):
     row = _row(page, name)
     # A checkbox has no text to measure: it must be on show, in both themes.
-    assert row.locator(".ea-select").is_visible()
-    assert page.locator(TABLE + " .ea-select-shown").is_visible()
+    expect(row.locator(".ea-select")).to_be_visible()
+    expect(page.locator(TABLE + " .ea-select-shown")).to_be_visible()
     for locator in (page.locator(TABLE + ' button[data-fid="sort:name"]'), row.locator(".ea-object-name"),
                     row.locator("td").last.locator(".ea-muted, .ea-badge").first,
                     row.locator(".ea-share")):
@@ -3049,6 +3083,7 @@ def test_table_rows_scroll_under_a_header_that_stays_in_view(open_view, shot):
     }""").as_element()
     fid = name.get_attribute("data-fid")
     name.click()
+    expand_panel_sections(page)
     page.locator(ROOT + " .ea-panel .ea-settings").first.wait_for()
     page.keyboard.press("Escape")
     page.wait_for_function("() => !document.querySelector('#easyadmin-apps .ea-panel .ea-settings')")
@@ -3149,6 +3184,7 @@ def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_vi
 
         # A staged clone follows its source's owner: hidden (and counted) when the source is filtered out.
         _object(page, "search", orphan).locator(".ea-object-name").click()
+        expand_panel_sections(page)
         page.locator(ROOT + ' .ea-panel button[data-fid="panel-clone"]').click()
         assert _object(page, "search", orphan + "_clone1").count() == 1
         _choose(page, OWNER_MENU, "missing", "data-owner-filter", "missing")
@@ -3161,6 +3197,34 @@ def test_owner_and_sharing_filters_find_an_orphaned_and_a_private_object(open_vi
             sandbox_client.request("DELETE", "/servicesNS/admin/search/admin/macros/%s" % q(private))
         except SplunkError:
             pass
+
+
+def test_a_long_owner_name_is_cut_short_and_shown_in_full_on_hover(open_view, macro, sandbox, sandbox_client, shot):
+    """The Owner menu is capped at 200px, so a long name is cut short with an ellipsis; the chosen owner's whole
+    name starts the menu's title, and "Any owner" takes it away again (the menu is not redrawn on a change)."""
+    name = new_name("easyadmin_ui_owner") + "_" + "x" * 24
+    assert len(name) >= 55, name
+    user, _password = sandbox.create_user(roles=["user"], name=name)
+    assert user == name
+    shared = macro()
+    sandbox_client.request("POST", "/servicesNS/nobody/search/admin/macros/%s/acl" % q(shared),
+                           {"sharing": "app", "owner": user, "perms.read": "*", "perms.write": "admin"})
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    _choose(page, OWNER_MENU, "user:" + user, "data-owner-filter", "user:" + user)
+    menu = page.locator(OWNER_MENU)
+    expect(menu).to_have_attribute("title", re.compile("^" + re.escape("Owner: " + user + ". ")))
+    assert menu.bounding_box()["width"] <= 200
+    # The premise: the name does not fit in 200px, so only the title can show it all.
+    fits = page.evaluate(
+        "([text, el]) => { const c = document.createElement('canvas').getContext('2d');"
+        " c.font = getComputedStyle(document.querySelector(el)).font; return c.measureText(text).width; }",
+        [user, "#easyadmin-apps select.ea-owner-filter"])
+    assert fits > 200, fits
+    shot(page, "app_management_owner_menu_long")
+    _choose(page, OWNER_MENU, "any", "data-owner-filter", "any")
+    expect(menu).not_to_have_attribute("title", re.compile(re.escape(user)))
+    expect(menu).to_have_attribute("title", re.compile("^Owner no longer exists: "))
 
 
 def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, macro, shot):

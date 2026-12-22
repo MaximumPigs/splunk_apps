@@ -148,6 +148,9 @@ require([
         // Apart from pending, which is keyed by object. The owner is not staged: the server keeps the app's own.
         appAcls: newMap(),
         helpOpen: false,       // How this page works is open (kept for the visit, never stored)
+        // The object panel's sections that are open, for every object's panel. Permissions and Settings start
+        // collapsed (the owner's choice); kept for the visit like helpOpen, never stored.
+        panelSections: { place: true, perms: false, settings: false },
         restartNotice: false,  // splunkd asked for a restart after an Apply
         selected: newMap(),    // object key -> true
         details: newMap(),     // object key -> settings from the server, or 'loading' / {error}
@@ -1070,6 +1073,9 @@ require([
             state.details[obj.key] = details;
         }).fail(function (xhr) {
             state.details[obj.key] = { error: errorText(xhr) };
+            // The error must not sit in a collapsed section. Opened here, once, when it happens: never
+            // forced at draw time, which would make the heading button seem dead.
+            if (state.panel && state.panel.key === obj.key) { state.panelSections.settings = true; }
         }).always(function () {
             if (state.panel && state.panel.key === obj.key) { renderPanel(); }
         });
@@ -1898,20 +1904,39 @@ require([
         if (complete) { entries.push(['missing', 'Owner no longer exists']); }
         var listed = newMap();
         $.each(state.owners, function (i, owner) {
-            listed[owner.toLowerCase()] = true;
+            listed[owner.toLowerCase()] = owner;
             entries.push(['user:' + owner, owner + (ownerMissing(owner) ? ' (no longer exists)' : '')]);
         });
-        // The owner chosen may own nothing now (everything was re-owned): keep it, so the choice shows
-        // and the page says nothing matches, rather than quietly widening to every owner.
-        if (state.ownerFilter.indexOf('user:') === 0 && !listed[state.ownerFilter.slice(5).toLowerCase()]) {
-            entries.push([state.ownerFilter, state.ownerFilter.slice(5)]);
+        if (state.ownerFilter.indexOf('user:') === 0) {
+            var spelling = listed[state.ownerFilter.slice(5).toLowerCase()];
+            if (spelling) {
+                // Owners match ignoring case, and a reload may list the chosen one in another case: take
+                // that spelling, or no option matches the choice and the menu shows none.
+                state.ownerFilter = 'user:' + spelling;
+            } else {
+                // The owner chosen may own nothing now (everything was re-owned): keep it, so the choice shows
+                // and the page says nothing matches, rather than quietly widening to every owner.
+                entries.push([state.ownerFilter, state.ownerFilter.slice(5)]);
+            }
         }
         var title = complete ?
             'Owner no longer exists: owned by someone who is not among the users Splunk lists. ' +
                 'Objects owned by nobody or splunk-system-user are never counted.' :
             'Finding objects whose owner no longer exists needs the edit_user and admin_all_objects capabilities.';
-        return filterMenu('ea-owner-filter', 'owner-filter', 'Filter objects by owner', title, entries,
-            state.ownerFilter, function (value) { state.ownerFilter = value; });
+        // The menu is capped in width, so a long owner name is cut short: the title starts with all of it.
+        // The label comes from the entries, not the DOM, and goes in as attribute text. A change does not
+        // redraw the menu, so the change handler sets the title again.
+        var ownerTitle = function (value) {
+            var label = null;
+            $.each(entries, function (i, entry) { if (entry[0] === value) { label = entry[1]; } });
+            return value.indexOf('user:') === 0 && label !== null ? 'Owner: ' + label + '. ' + title : title;
+        };
+        var $menu = filterMenu('ea-owner-filter', 'owner-filter', 'Filter objects by owner',
+            ownerTitle(state.ownerFilter), entries, state.ownerFilter, function (value) {
+                state.ownerFilter = value;
+                $menu.attr('title', ownerTitle(value));
+            });
+        return $menu;
     }
 
     function renderSharingMenu() {
@@ -2844,6 +2869,15 @@ require([
                 plural(clonesOf.length, 'clone') + '. Apply to create ' + (clonesOf.length === 1 ? 'it.' : 'them.')));
         }
 
+        var clonesStaged = clonesOf.length;
+        // A staged move or copy is said as the object's row says it: the object is still in its own app
+        // (the line under the title) until Apply.
+        var $place = panelSection($panel, 'place', 'App, copy and clone',
+            (pending && pending.moveTo ? 'moving to ' + appText(pending.moveTo) : 'in ' + appText(obj.app)) +
+            (pending && pending.copyTo ? ', copying to ' + appText(pending.copyTo) : '') +
+            (clonesStaged ? ', ' + plural(clonesStaged, 'clone') + ' staged' : ''),
+            !!(pending && (pending.moveTo || pending.copyTo)) || clonesStaged > 0, false);
+
         // App (move)
         var $app = appOptions(el('select').attr({ id: 'ea-app', 'data-fid': 'panel-app' }), appOf(obj))
             .prop('disabled', !obj.movable || (pending && pending.del));
@@ -2869,7 +2903,7 @@ require([
                 $appField.append(el('div', 'ea-muted', localChangesNote(obj)));
             }
         }
-        $panel.append($appField);
+        $place.append($appField);
 
         var $copy = appOptions(el('select').attr({ id: 'ea-copy', 'data-fid': 'panel-copy' }),
             pending && pending.copyTo ? pending.copyTo : '', 'Do not copy')
@@ -2897,7 +2931,7 @@ require([
                 $copyField.append(el('div', 'ea-muted', 'Only enabled tags are copied.'));
             }
         }
-        $panel.append($copyField);
+        $place.append($copyField);
 
         // Not class ea-clone: that is the app box's "Clone..." button.
         var $cloneButton = el('button', 'btn', 'Clone in this app').attr({
@@ -2919,27 +2953,28 @@ require([
             $cloneField.append(el('div', 'ea-muted', 'Creates ' + quoted(cloneName(obj)) + ' in this app with ' +
                 'the same settings and permissions.'));
         }
-        $panel.append($cloneField);
+        $place.append($cloneField);
 
         var aclEnabled = obj.can_change_perms && !(pending && pending.del);
         var setAcl = function (next) {
             withinCap(function () { setPending(obj, { acl: next }); });
             rerender();
         };
-        $panel.append(el('h3', null, 'Permissions'));
+        var $perms = panelSection($panel, 'perms', 'Permissions', sharingText(acl.sharing) + ', owner ' + acl.owner,
+            !!(pending && pending.acl), false);
         if (!obj.can_change_perms) {
-            $panel.append(el('p', 'ea-muted', 'Your account cannot change the permissions of this object.'));
+            $perms.append(el('p', 'ea-muted', 'Your account cannot change the permissions of this object.'));
         }
-        $panel.append(sharingField(acl.sharing, obj, aclEnabled, 'panel-sharing', function (sharing) {
+        $perms.append(sharingField(acl.sharing, obj, aclEnabled, 'panel-sharing', function (sharing) {
             setAcl($.extend({}, acl, { sharing: sharing }));
         }));
-        $panel.append(ownerField(acl.owner, aclEnabled, 'panel-owner', function (owner) {
+        $perms.append(ownerField(acl.owner, aclEnabled, 'panel-owner', function (owner) {
             setAcl($.extend({}, acl, { owner: owner }));
         }));
         if (acl.sharing === 'user') {
-            $panel.append(el('p', 'ea-muted', 'A private object is visible only to its owner; it has no role permissions.'));
+            $perms.append(el('p', 'ea-muted', 'A private object is visible only to its owner; it has no role permissions.'));
         } else {
-            $panel.append(aclEditor(acl, aclEnabled, 'panel-', setAcl));
+            $perms.append(aclEditor(acl, aclEnabled, 'panel-', setAcl));
         }
 
         var $actions = el('div', 'ea-panel-actions');
@@ -2985,17 +3020,81 @@ require([
         // Visible beside the button, not only a title: a disabled button explains itself.
         if (toggleNote) { $panel.append(el('p', 'ea-muted ea-toggle-reason', toggleNote)); }
 
+        // The settings section: its heading says what is inside while it is collapsed.
         var details = state.details[obj.key];
+        var staged = keys(stagedSettings(obj)).length > 0;
+        var typing = settingsTyping(obj);
         if (!details || details === 'loading') {
-            $panel.append(el('h3', null, 'Settings'));
-            $panel.append(el('p', 'ea-muted', 'Loading settings...'));
+            var $loading = panelSection($panel, 'settings', 'Settings', 'Loading...', staged, typing);
+            $loading.append(el('p', 'ea-muted', 'Loading settings...'));
             loadDetails(obj);
         } else if (details.error) {
-            $panel.append(el('h3', null, 'Settings'));
-            $panel.append(el('p', 'ea-message ea-error', 'Could not load the settings. ' + details.error));
+            var $failed = panelSection($panel, 'settings', 'Settings', 'could not be loaded', staged, typing);
+            $failed.append(el('p', 'ea-message ea-error', 'Could not load the settings. ' + details.error));
         } else {
-            renderSettings($panel, obj, details);
+            var filtered = !!$.trim(state.settingFilter[obj.key] || '');
+            var $settings = panelSection($panel, 'settings', details.explicit ? 'Settings set in this object' : 'Settings',
+                plural(ownSettings(obj, details).length, 'setting') + (filtered ? ', filtered' : ''), staged, typing);
+            renderSettings($settings, obj, details);
         }
+    }
+
+    function sharingText(sharing) {
+        var found = $.grep(SHARING_CHOICES, function (choice) { return choice[0] === sharing; })[0];
+        return found ? found[1] : sharing;
+    }
+
+    // An edit that differs from its original, or a started new setting: what closing the panel would lose.
+    // Derived from the drafts on every draw, so the mark clears with them on every path.
+    function settingsTyping(obj) {
+        var edit = state.settingEdit;
+        var add = state.settingAdd[obj.key];
+        return !!((edit && edit.key === obj.key && edit.value !== edit.original) || (add && (add.name || add.value)));
+    }
+
+    // The settings the panel lists as the object's own: its stanza's, then the ones staged as new. Without an
+    // explicit list (every setting is its own) it is all the settings splunkd reports.
+    function ownSettings(obj, details) {
+        var own = details.explicit ? details.explicit.slice() : [];
+        var names = newMap();
+        $.each(own, function (i, setting) { names[setting.name] = true; });
+        var staged = stagedSettings(obj);
+        $.each(keys(staged), function (i, name) {
+            if (!names[name]) { own.push({ name: name, value: staged[name].value, truncated: false, secret: false, overrides: [] }); }
+        });
+        own.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+        return details.explicit ? own : details.settings.slice();
+    }
+
+    // One collapsible section of the object panel: a heading whose button opens and closes it, and the body
+    // (returned) that stays on the page, hidden, while collapsed so what was typed in it is not lost.
+    function panelSection($panel, id, title, summary, changed, typing) {
+        var open = !!state.panelSections[id];
+        var bodyId = 'ea-section-' + id;
+        var $button = el('button', 'ea-section-toggle').attr({ type: 'button', 'data-fid': 'panel-section:' + id,
+            'aria-expanded': open ? 'true' : 'false', 'aria-controls': bodyId });
+        $button.append(el('span', 'ea-section-chevron', open ? '\u25BE' : '\u25B8').attr('aria-hidden', 'true'),
+            el('span', 'ea-section-title', title));
+        if (!open) {
+            // Spaces between the parts, so the button's name reads as words.
+            $button.append(document.createTextNode(' '), el('span', 'ea-section-summary', summary));
+            if (changed) { $button.append(document.createTextNode(' '), el('span', 'ea-badge ea-badge-changed ea-section-changed', 'changed')); }
+            if (typing) { $button.append(document.createTextNode(' '), el('span', 'ea-section-typing', 'typing not staged')); }
+        }
+        $button.on('click', function () {
+            var panel = $root.find('.ea-panel')[0];
+            var top = panel ? panel.scrollTop : 0;
+            state.panelSections[id] = !open;
+            renderPanel();
+            // The redraw puts focus back by data-fid; Safari does not focus a clicked button, so say it.
+            focusFid('panel-section:' + id);
+            panel = $root.find('.ea-panel')[0];
+            if (panel) { panel.scrollTop = top; }
+        });
+        var $body = el('div', 'ea-section-body').attr({ id: bodyId, 'data-section-body': id });
+        if (!open) { $body.attr('hidden', 'hidden'); }
+        $panel.append(el('div', 'ea-panel-section').append(el('h3', 'ea-section-heading').append($button), $body));
+        return $body;
     }
 
     var LAYER_TEXT = { 'default': 'default', local: 'local', user: 'private' };
@@ -3023,7 +3122,21 @@ require([
     }
 
     function focusFid(fid) {
-        var found = $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
+        var find = function () {
+            return $root.find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
+        };
+        var found = find();
+        // A control inside a collapsed section: the page itself moves focus there (after Stage, Discard,
+        // Edit, Cancel), so open the section, and only then, rather than focus nothing.
+        for (var node = found && found.parentNode; node && node !== $root[0]; node = node.parentNode) {
+            var section = node.getAttribute && node.getAttribute('data-section-body');
+            if (section && node.hasAttribute('hidden')) {
+                state.panelSections[section] = true;
+                renderPanel();
+                found = find();
+                break;
+            }
+        }
         if (found) { found.focus(); }
     }
 
@@ -3242,7 +3355,7 @@ require([
 
     function addSettingForm($panel, obj, details) {
         var draft = state.settingAdd[obj.key] = state.settingAdd[obj.key] || { name: '', value: '' };
-        $panel.append(el('h3', null, 'Add a setting'));
+        $panel.append(el('h4', null, 'Add a setting'));
         var hint = details.free_text ?
             'splunkd lists no settings for this kind of object: type the name of the setting.' :
             (details.addable.length ? 'Choose one of the ' + plural(details.addable.length, 'setting') +
@@ -3305,16 +3418,11 @@ require([
                 String(setting.value).toLowerCase().indexOf(text) !== -1;
         };
         // Staged new settings are not in the file yet: list them with the own ones.
-        var own = explicit ? explicit.slice() : [];
+        var own = explicit ? ownSettings(obj, details) : [];
         var ownNames = newMap();
         $.each(own, function (i, setting) { ownNames[setting.name] = true; });
         var staged = stagedSettings(obj);
-        $.each(keys(staged), function (i, name) {
-            if (!ownNames[name]) { own.push({ name: name, value: staged[name].value, truncated: false, secret: false, overrides: [] }); }
-        });
-        own.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
 
-        $panel.append(el('h3', null, explicit ? 'Settings set in this object' : 'Settings'));
         if (explicit) {
             $panel.append(el('p', 'ea-muted', 'From its [' + obj.name + '] stanza in ' + details.explicit_conf +
                 '.conf. Settings it inherits from defaults are listed only when you filter or ask for them.'));
@@ -3377,7 +3485,7 @@ require([
                     renderPanel();
                 }));
                 if (showAll) {
-                    $panel.append(el('h3', null, 'All settings, as splunkd reports them'));
+                    $panel.append(el('h4', null, 'All settings, as splunkd reports them'));
                     $panel.append(settingsList(obj, details, details.settings));
                 }
             }

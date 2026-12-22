@@ -16,7 +16,7 @@
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
  *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
  *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
- *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
+ *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), details_status (optional: with details, an HTTP error status that GET is refused with), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
@@ -24,11 +24,11 @@
  *            selector}, {tick: selector, shift: bool} (a person's click on a tick box: it flips and click, with shiftKey, input and change follow), {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            nav_links (optional): a list of {href, text}, drawn in a <nav id="appbar"> outside the page's root, like Splunk's
- *            app bar; steps may also be {add_link: {href, text}} (a link Splunk draws later) or {mousedown: selector}.
+ *            app bar; steps may also be {add_link: {href, text}} (a link Splunk draws later) or {mousedown: selector} (with hold: true, a later {release: true} clicks that same element, unless it was removed meanwhile).
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
  *            text of a file it built from strings), reloads, root_text,
- *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs, disabled}]}
+ *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs, disabled, checked, indeterminate, value}]}
  *            for every element the selector matches, in document order, so a test can read aria-sort,
  *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
@@ -734,8 +734,14 @@ function ajax(options) {
             }
         } else if (method === 'GET' && url === config.endpoint && config.details && options.data &&
                 typeof options.data === 'object' && options.data.type) {
-            xhr.status = 200;
-            deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
+            if (config.details_status >= 400) {
+                // The settings of one object could not be read: the panel says so.
+                xhr.status = config.details_status;
+                deferred.reject(xhr, 'error', 'error');
+            } else {
+                xhr.status = 200;
+                deferred.resolve(newContextValue(JSON.stringify(config.details)), 'success', xhr);
+            }
         } else if (method === 'GET' && url === config.endpoint) {
             if (config.later_status && modelGets) {
                 // A Reload (or the reload after a save) that fails after the first load succeeded.
@@ -976,6 +982,7 @@ function writeResult() {
             var attrs = {};
             el.attrs.forEach(function (value, name) { attrs[name] = value; });
             return { text: el.textContent, attrs: attrs, disabled: !!el.disabled,
+                checked: !!el.checked, indeterminate: !!el.indeterminate,
                 value: typeof el.value === 'string' ? el.value : null };
         });
     });
@@ -1009,6 +1016,7 @@ drain();
 
 // What the person does once the page has drawn. An action runs the page's own handlers; a
 // failure is noted, never thrown, so the result still says what happened.
+var held = null;        // the element a {mousedown, hold: true} step went down on
 var lastHover = null;   // the element the last hover step pointed at
 (config.steps || []).forEach(function (step) {
     try {
@@ -1032,6 +1040,16 @@ var lastHover = null;   // the element the last hover step pointed at
                 if (was && was !== document.body) { dispatch(was, 'focusout', { relatedTarget: null }); }
                 document.body.focus();
             }
+            drain();
+            return;
+        }
+        if (step.release) {
+            // The mouse button comes up on the element {mousedown, hold: true} went down on. As in a
+            // browser, no click happens when a handler has since removed that element from the page.
+            if (!held) { throw new Error('release without a held mousedown'); }
+            var pressed = held;
+            held = null;
+            if (document.contains(pressed)) { dispatch(pressed, 'click'); }
             drain();
             return;
         }
@@ -1064,7 +1082,10 @@ var lastHover = null;   // the element the last hover step pointed at
             dispatch(target, 'input');
             if (step.change) { dispatch(target, 'change'); }
         }
-        else if (step.mousedown) { dispatch(target, 'mousedown', { button: 0 }); }
+        else if (step.mousedown) {
+            dispatch(target, 'mousedown', { button: 0 });
+            if (step.hold) { held = target; }
+        }
         else if (step.hover) {
             // As the browser orders them: leave the old element (naming the new one), then enter.
             if (lastHover && lastHover !== target) { dispatch(lastHover, 'mouseout', { relatedTarget: target }); }

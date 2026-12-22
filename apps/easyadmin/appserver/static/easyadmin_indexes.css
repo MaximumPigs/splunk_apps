@@ -204,10 +204,9 @@
     color: var(--ea-fg);
 }
 
-/* Headers stay opaque (the header row is sticky). A cell is transparent over the wrap's own
-   --ea-bg so the <col> of a highlighted column (see "the column under the pointer") shows
-   through it. Keep this at the specificity of the rule above: td.ea-effective and the hover
-   rules below must still win. */
+/* Headers stay opaque (the header row is sticky, and rows scroll under it). A cell is
+   transparent over the wrap's own --ea-bg; the row hover rule below paints it. Keep this at the
+   specificity of the rule above so that hover rule still wins. */
 
 #easyadmin-indexes .ea-table th {
     background: var(--ea-bg);
@@ -217,11 +216,8 @@
     background: transparent;
 }
 
-/*
- * The header row is the sticky element, not each cell: a sticky cell is its own
- * stacking context, so the next column's background would paint over an angled
- * name that reaches into it.
- */
+/* The header row stays in view while the rows scroll under it. The row is the sticky element,
+   not each cell, as on Role and User management. */
 
 #easyadmin-indexes .ea-table thead {
     position: sticky;
@@ -258,21 +254,6 @@
 }
 
 #easyadmin-indexes .ea-table tbody tr:hover td {
-    background: var(--ea-hover);
-}
-
-/*
- * The column under the pointer or keyboard focus (page script: columnHighlight), so the eye
- * does not have to trace the angled names down the page: a cross-hair with the row hover above.
- * The script marks one <col> (O(1): its background is painted under every transparent cell
- * of the column, where a class on each cell of a 5000-row grid cost about 47 ms a move) and
- * only the header and the shaded or amber cells, which have their own hover shades so
- * that their meaning is not lost. Outlined cells are a box-shadow, which this never touches.
- * The name is also underlined: the header colour and the hover colour differ by a contrast of
- * about 1.07 in the light theme, and forced-colours mode drops backgrounds altogether.
- */
-
-#easyadmin-indexes .ea-table col.ea-col-hover {
     background: var(--ea-hover);
 }
 
@@ -704,6 +685,80 @@
 
 #easyadmin-indexes .ea-user-name {
     font-weight: 600;
+}
+
+/* The tick column (only with indexes_edit) is the first sticky column and the name column sticks
+   beside it, so both stay put when the table scrolls sideways: the name's left is the tick
+   column's width. */
+#easyadmin-indexes .ea-table th.ea-select-head,
+#easyadmin-indexes .ea-table td.ea-select-cell {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    box-sizing: border-box;
+    width: 36px;
+    min-width: 36px;
+    max-width: 36px;
+    padding: 4px 0;
+    text-align: center;
+    vertical-align: top;
+    background: var(--ea-head);
+}
+
+#easyadmin-indexes .ea-table th.ea-select-head {
+    z-index: 3;
+    vertical-align: bottom;
+}
+
+#easyadmin-indexes .ea-table.ea-has-select th.ea-user,
+#easyadmin-indexes .ea-table.ea-has-select th.ea-name-head {
+    left: 36px;
+}
+
+#easyadmin-indexes .ea-select-head input,
+#easyadmin-indexes .ea-select-cell input {
+    margin: 0;
+}
+
+#easyadmin-indexes .ea-select-cell input:disabled,
+#easyadmin-indexes .ea-select-head input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* "Copy to N selected" under a staged value. Splunk styles .btn-link, so it takes its colours from
+   the palette; 24 px high is the smallest target WCAG 2.5.8 accepts. */
+#easyadmin-indexes .ea-copy-selected {
+    display: inline-block;
+    min-height: 24px;
+    margin: 2px 0 0;
+    padding: 0 2px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-size: 12px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+#easyadmin-indexes .ea-copy-selected[hidden] {
+    display: none;
+}
+
+#easyadmin-indexes .ea-copy-selected:hover:not(:disabled) {
+    background: var(--ea-hover);
+}
+
+#easyadmin-indexes .ea-copy-selected:focus-visible,
+#easyadmin-indexes .ea-select-head input:focus-visible,
+#easyadmin-indexes .ea-select-cell input:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-indexes .ea-copy-selected:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
 }
 
 /* Read-only columns: plain text, numbers to the right so digits line up. */

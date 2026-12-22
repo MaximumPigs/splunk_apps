@@ -3366,6 +3366,82 @@ def test_the_owner_menu_names_every_account_that_is_never_counted_as_gone(node, 
     assert "nobody or splunk-system-user are never counted" in page["probes"][OWNER_MENU][0]["attrs"]["title"]
 
 
+# The menu is capped at 200px, so a long owner name is cut short: the chosen owner's full name starts the title.
+MISSING_EXPLANATION = ("Owner no longer exists: owned by someone who is not among the users Splunk lists. "
+                       "Objects owned by nobody or splunk-system-user are never counted.")
+CAPABILITIES_EXPLANATION = "Finding objects whose owner no longer exists needs the edit_user and admin_all_objects capabilities."
+
+
+def owner_title(page):
+    return page["probes"][OWNER_MENU][0]["attrs"]["title"]
+
+
+def test_the_owner_menu_title_starts_with_the_chosen_owners_full_name(node, tmp_path):
+    long_name = "a" * 60
+    model = owned_model(owners=(long_name, "bob"), users=["admin", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, steps=[pick(OWNER_MENU, "user:" + long_name)],
+                    probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: " + long_name + " (no longer exists). " + MISSING_EXPLANATION, owner_title(page)
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    steps=[pick(OWNER_MENU, "user:bob")], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: bob. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_title_names_the_owner_before_the_capabilities_sentence_without_a_users_list(node, tmp_path):
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin"], complete=False),
+                    steps=[pick(OWNER_MENU, "user:bob")], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == "Owner: bob. " + CAPABILITIES_EXPLANATION, owner_title(page)
+
+
+@pytest.mark.parametrize("back", ["any", "missing"])
+def test_the_owner_menu_title_drops_the_name_when_any_owner_or_missing_is_chosen(node, tmp_path, back):
+    # The menu is not redrawn on a change, so the change handler must set the title again.
+    model = owned_model(users=["admin", "alice", "bob"])
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU],
+                    steps=[pick(OWNER_MENU, "user:alice"), pick(OWNER_MENU, back)])
+    assert page["errors"] == [], failures(page)
+    assert owner_title(page) == MISSING_EXPLANATION, owner_title(page)
+    page = run_page(node, tmp_path, "app_management", model=model, probe=[OWNER_MENU],
+                    steps=[pick(OWNER_MENU, "user:alice"), pick(OWNER_MENU, "user:bob")])
+    assert owner_title(page) == "Owner: bob. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_title_keeps_the_chosen_owner_through_a_redraw(node, tmp_path):
+    # alice owns nothing after the reload: the menu keeps her from state, and her name still starts the title.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("bob", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:alice"), RELOAD], probe=[OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert owner_title(page) == "Owner: alice. " + MISSING_EXPLANATION, owner_title(page)
+
+
+def test_the_owner_menu_follows_the_owners_new_spelling_after_a_reload(node, tmp_path):
+    # Owners match ignoring case, so a reload that lists "Alice" only as "alice" keeps the choice: the menu
+    # must still show it (not a blank menu) and its title must still name the owner.
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("Alice", "bob"), users=["admin", "alice", "bob"]),
+                    later_models=[owned_model(owners=("alice", "bob"), users=["admin", "alice", "bob"])],
+                    steps=[pick(OWNER_MENU, "user:Alice"), RELOAD], probe=[OWNER_MENU + " option", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"]].count(PAGES["app_management"][0]) == 2, "the premise: the page reloaded"
+    assert ("user:alice", "alice") in options(page) and ("user:Alice", "Alice") not in options(page), options(page)
+    assert page["probes"][OWNER_MENU][0]["value"] == "user:alice", page["probes"][OWNER_MENU][0]
+    assert owner_title(page) == "Owner: alice. " + MISSING_EXPLANATION, owner_title(page)
+    assert "owner alice" in page["root_text"], page["root_text"]
+
+
+def test_an_owner_name_with_markup_is_text_in_the_menu_title(node, tmp_path):
+    name = "<img src=x onerror=alert(1)>"
+    page = run_page(node, tmp_path, "app_management", model=owned_model(owners=(name, "bob"), users=["admin", "bob"]),
+                    steps=[pick(OWNER_MENU, "user:" + name)], probe=["img", OWNER_MENU])
+    assert page["errors"] == [], failures(page)
+    assert page["probes"]["img"] == []
+    assert owner_title(page).startswith("Owner: " + name + " (no longer exists). "), owner_title(page)
+
+
 # ------------------------------------------------------ disable and enable
 
 DISABLE = 'button[data-fid="disable-selected"]'
@@ -4207,9 +4283,10 @@ def test_the_export_message_quotes_the_filter(node, tmp_path):
 def test_the_editable_settings_come_straight_after_the_index_name(node, tmp_path):
     page = indexes_page(node, tmp_path, [], probe=["thead th"])
     heads = [e["text"] for e in page["probes"]["thead th"]]
-    assert heads[0] == "Index"
-    assert [h.startswith(f["label"]) for h, f in zip(heads[1:7], indexes_model()["fields"])] == [True] * 6, heads
-    assert heads[7].startswith("Type") and heads[-1].startswith("Cold path"), heads
+    # The tick column comes first (item 280), then the name, then the six settings.
+    assert heads[0] == "" and heads[1] == "Index"
+    assert [h.startswith(f["label"]) for h, f in zip(heads[2:8], indexes_model()["fields"])] == [True] * 6, heads
+    assert heads[8].startswith("Type") and heads[-1].startswith("Cold path"), heads
 
 
 # ---------------------------------------------------- create and clone indexes (item 200)
@@ -4986,3 +5063,713 @@ def test_the_users_link_in_a_role_carries_the_theme_when_it_is_used(node, tmp_pa
     assert page["errors"] == [], failures(page)
     hrefs = [a["attrs"]["href"] for a in page["probes"]['a.ea-role-users']]
     assert hrefs[0].endswith("&theme=dark") and "role=" in hrefs[0], hrefs
+
+
+# ------------------------------------------------ the object panel's sections (#262)
+
+def section_button(name):
+    return 'button[data-fid="panel-section:%s"]' % name
+
+
+SECTIONS = ("place", "perms", "settings")
+SECTION_BUTTONS = [section_button(n) for n in SECTIONS]
+SECTION_BODIES = ".ea-panel .ea-section-body"
+
+
+def section_states(page):
+    return [b["attrs"].get("aria-expanded") for b in (page["probes"].get(s, [None])[0] for s in SECTION_BUTTONS)]
+
+
+def section_page(node, tmp_path, steps=(), probe=(), details=None, model=None, **overrides):
+    model = model or toggle_model()
+    steps = [open_panel(key_of(model, "errors_only"))] + list(steps)
+    return run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                    probe=SECTION_BUTTONS + [SECTION_BODIES] + list(probe),
+                    details=EDITABLE_DETAILS if details is None else details, **overrides)
+
+
+def test_the_object_panel_has_three_sections_with_permissions_and_settings_collapsed(node, tmp_path):
+    page = section_page(node, tmp_path)
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "false", "false"]
+    bodies = page["probes"][SECTION_BODIES]
+    assert [b["attrs"].get("id") for b in bodies] == ["ea-section-" + n for n in SECTIONS]
+    assert ["hidden" in b["attrs"] for b in bodies] == [False, True, True]
+    controls = [page["probes"][s][0]["attrs"]["aria-controls"] for s in SECTION_BUTTONS]
+    assert controls == [b["attrs"]["id"] for b in bodies]
+    assert [page["probes"][s][0]["attrs"]["type"] for s in SECTION_BUTTONS] == ["button"] * 3
+
+
+def test_a_heading_toggles_only_its_own_section_and_keeps_the_focus(node, tmp_path):
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}])
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "true", "false"]
+    assert ["hidden" in b["attrs"] for b in page["probes"][SECTION_BODIES]] == [False, False, True]
+    assert page["active"]["attrs"]["data-fid"] == "panel-section:perms"
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}, {"click": section_button("place")},
+                                               {"click": section_button("perms")}])
+    assert section_states(page) == ["false", "false", "false"]
+    assert page["active"]["attrs"]["data-fid"] == "panel-section:perms"
+
+
+def test_open_and_closed_sections_are_kept_for_every_object_and_every_redraw(node, tmp_path):
+    model = toggle_model()
+    other = {"click": 'button[data-fid="open:%s"]' % key_of(model, "Slow requests")}
+    page = section_page(node, tmp_path, model=model, steps=[
+        {"click": section_button("settings")}, {"click": section_button("place")}, {"click": 'button[data-fid="panel-close"]'},
+        other])
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["false", "false", "true"]
+    # A redraw caused by staging something keeps them too.
+    page = section_page(node, tmp_path, model=model, steps=[
+        {"click": section_button("settings")}, {"click": 'button[data-fid="panel-clone"]'}])
+    assert section_states(page) == ["true", "false", "true"]
+
+
+def test_a_collapsed_heading_says_what_it_holds(node, tmp_path):
+    page = section_page(node, tmp_path)
+    summaries = [page["probes"][s][0]["text"] for s in SECTION_BUTTONS]
+    assert summaries[1].endswith("This app only, owner nobody"), summaries
+    assert summaries[2].endswith("1 setting"), summaries
+    # An open section does not repeat it.
+    page = section_page(node, tmp_path, steps=[{"click": section_button("perms")}])
+    assert "owner nobody" not in page["probes"][section_button("perms")][0]["text"]
+    page = section_page(node, tmp_path, details={"settings": [], "editable": False, "edit_note": None,
+                                                 "explicit_note": None}, steps=[])
+    assert page["probes"][section_button("settings")][0]["text"].endswith("0 settings")
+
+
+def test_a_staged_change_is_marked_on_a_collapsed_heading_and_the_mark_goes_with_the_change(node, tmp_path):
+    mark = ".ea-section-changed"
+    stage = [{"click": section_button("perms")}, {"fill": "#ea-sharing", "value": "global", "change": True},
+             {"click": section_button("perms")}]
+    page = section_page(node, tmp_path, steps=stage, probe=[mark])
+    assert page["errors"] == [], failures(page)
+    assert names(page, mark) == ["changed"]
+    assert section_states(page) == ["true", "false", "false"]
+    undone = section_page(node, tmp_path, steps=stage + [{"click": 'button[data-fid="panel-undo"]'}], probe=[mark])
+    assert undone["probes"][mark] == []
+    # An open section shows the change itself, so no mark.
+    page = section_page(node, tmp_path, steps=stage[:2], probe=[mark])
+    assert page["probes"][mark] == []
+    # A staged clone marks the App section; the cross on its badge is not needed to clear it: undo is.
+    page = section_page(node, tmp_path, steps=[{"click": section_button("place")}, {"click": 'button[data-fid="panel-clone"]'}],
+                        probe=[mark])
+    assert names(page, mark) == ["changed"]
+
+
+def test_a_collapsed_app_heading_says_a_staged_move_or_copy_as_the_row_does(node, tmp_path):
+    # The object stays in its own app until Apply: the heading must not say it is already elsewhere.
+    place = section_button("place")
+    page = section_page(node, tmp_path, steps=[{"fill": "#ea-app", "value": "myapp", "change": True},
+                                               {"click": place}])
+    assert page["errors"] == [], failures(page)
+    text = page["probes"][place][0]["text"]
+    assert 'moving to "Myapp" (myapp)' in text and 'in "Myapp"' not in text, text
+    assert text.endswith("changed"), text
+    page = section_page(node, tmp_path, steps=[{"fill": "#ea-copy", "value": "launcher", "change": True},
+                                               {"click": place}])
+    assert page["errors"] == [], failures(page)
+    text = page["probes"][place][0]["text"]
+    assert 'in "Search" (search), copying to "Launcher" (launcher)' in text, text
+    page = section_page(node, tmp_path, steps=[{"click": place}])
+    assert page["probes"][place][0]["text"].endswith('in "Search" (search)')
+
+
+def test_typing_in_a_collapsed_settings_section_is_kept_and_said_so(node, tmp_path):
+    typing = ".ea-section-typing"
+    steps = [{"click": section_button("settings")}] + EDIT_SETTING
+    page = section_page(node, tmp_path, steps=steps + [{"click": section_button("settings")}],
+                        probe=[typing, "#ea-edit-value"])
+    assert page["errors"] == [], failures(page)
+    assert names(page, typing) == ["typing not staged"]
+    assert "hidden" in page["probes"][SECTION_BODIES][2]["attrs"]
+    page = section_page(node, tmp_path, steps=steps + [{"click": section_button("settings")}] * 2,
+                        probe=[typing, "#ea-edit-value"])
+    assert page["probes"][typing] == []
+    assert page["probes"]["#ea-edit-value"][0]["value"] == "index=_audit"
+
+
+def test_settings_that_could_not_be_loaded_open_by_themselves(node, tmp_path):
+    page = section_page(node, tmp_path, details={"error": "x"}, details_status=500)
+    assert page["errors"] == [], failures(page)
+    assert "Could not load the settings." in page["root_text"]
+    assert section_states(page) == ["true", "false", "true"]
+    assert "hidden" not in page["probes"][SECTION_BODIES][2]["attrs"]
+
+
+def test_the_settings_subheadings_are_nested_under_their_section(node, tmp_path):
+    page = section_page(node, tmp_path, steps=[{"click": section_button("settings")}],
+                        details=dict(EDITABLE_DETAILS, addable=["description"]),
+                        probe=[".ea-panel h3", ".ea-panel h4"])
+    assert page["errors"] == [], failures(page)
+    assert len(page["probes"][".ea-panel h3"]) == 3
+    assert "Add a setting" in names(page, ".ea-panel h4")
+    assert "Add a setting" not in " ".join(names(page, ".ea-panel h3"))
+
+
+def test_the_page_moving_focus_into_a_collapsed_section_opens_it(node, tmp_path):
+    # No control a person can reach does this today (Stage, Cancel and Discard sit inside the open
+    # section), so the page's own Cancel handler is run while Settings is collapsed: its focus move
+    # to the setting's Edit button must open the section rather than focus a hidden control.
+    steps = [{"click": section_button("settings")}] + EDIT_SETTING + [
+        {"click": section_button("settings")}, {"click": 'button[data-fid="setting-cancel:search"]'}]
+    page = section_page(node, tmp_path, steps=steps)
+    assert page["errors"] == [], failures(page)
+    assert section_states(page) == ["true", "false", "true"]
+    assert "hidden" not in page["probes"][SECTION_BODIES][2]["attrs"]
+    assert page["active"]["attrs"]["data-fid"] == "setting-edit:search"
+
+
+# ------------------------------- Hide read-only users and indexes (item 279)
+
+RO_BOX = ".ea-hide-read-only"
+RO_PROBES = LOGIN_PROBES + [RO_BOX, ".ea-export", ".ea-view-options .ea-check", ".ea-message"]
+RO_HIDE_ON = [{"check": RO_BOX}]
+RO_UNTICK = 'Untick "Hide read-only users" to see them.'
+
+
+def ro_model(read_only=("dave",), capabilities=("edit_user",), only_read_only=False):
+    """The sign-in model with the named users SAML (read-only); dave is the one by default."""
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["type"] = "SAML" if (only_read_only or entry["name"] in read_only) else "Splunk"
+    return users_core.build_model(entries, [{"name": n, "content": {}} for n in ("user", "power", "admin")],
+                                  ["search"], {"username": "admin", "capabilities": list(capabilities),
+                                               "roles": ["admin"]}, now=LOGIN_NOW)
+
+
+def ro_page(node, tmp_path, steps=(), tab="roles", model=None, **extra):
+    steps = ([{"click": ".ea-tab", "nth": 1}] if tab != "roles" else []) + list(steps)
+    page = run_page(node, tmp_path, "user_management", model=model or ro_model(), steps=steps,
+                    probe=RO_PROBES, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def ro_stamp(page):
+    return page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"]
+
+
+def test_the_roles_tab_hides_read_only_users_when_the_box_is_ticked(node, tmp_path):
+    page = ro_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide rows with no ticks", "Hide columns with no ticks", "Hide read-only users"]
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol", "dave"]
+    assert ro_stamp(page) == ""
+    page = ro_page(node, tmp_path, RO_HIDE_ON)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+    assert ro_stamp(page) == "readonly"
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": RO_BOX}])
+    assert "dave" in names(page, USER_NAMES) and names(page, HIDDEN_NOTE) in ([], [""])
+
+
+def test_one_setting_serves_both_tabs(node, tmp_path):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"click": ".ea-tab", "nth": 1}], tab="roles")
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert ro_stamp(page) == "readonly"
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+    # The box is drawn ticked on the tab it was ticked on (the probe cannot read a property, so
+    # the grid's own stamp and the hidden user say it).
+    assert "dave" not in names(page, USER_NAMES) and len(page["probes"][RO_BOX]) == 1
+    page = ro_page(node, tmp_path, RO_HIDE_ON, tab="settings")
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert ro_stamp(page) == "readonly"
+
+
+def test_read_only_users_are_hidden_in_the_note_after_the_other_hidden_counts(node, tmp_path):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"check": ".ea-hide-empty-rows"}])
+    assert ro_stamp(page) == "rows,readonly"
+    assert names(page, HIDDEN_NOTE)[0].endswith("1 read-only user(s)."), names(page, HIDDEN_NOTE)
+
+
+def test_without_edit_rights_there_is_no_read_only_box_and_the_note_row_stays_empty(node, tmp_path):
+    model = ro_model(capabilities=())
+    for tab in ("roles", "settings"):
+        page = ro_page(node, tmp_path, tab=tab, model=model)
+        assert page["probes"][RO_BOX] == []
+    row = page["probes"][".ea-view-options"][0]
+    assert "ea-note-only" in row["attrs"]["class"] and "ea-note-empty" in row["attrs"]["class"], row
+
+
+def test_when_every_user_is_read_only_the_empty_state_names_the_box(node, tmp_path):
+    model = ro_model(only_read_only=True)
+    page = ro_page(node, tmp_path, RO_HIDE_ON, model=model)
+    assert names(page, ".ea-empty") == ["Every user is read-only. " + RO_UNTICK]
+    assert page["probes"][".ea-export"][0]["disabled"]
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"fill": ".ea-filter", "value": "a"}], model=model)
+    assert names(page, ".ea-empty") == ["Every user that matches is read-only. " + RO_UNTICK]
+
+
+def ro_no_ticks_model():
+    """dave is read-only; nobody holds a role directly, so the no-ticks boxes can empty the grid."""
+    model = ro_model()
+    for entry in model["users"]:
+        entry["roles"] = []
+        entry["inherited"] = {}
+    return model
+
+
+@pytest.mark.parametrize("boxes, plain, with_read_only", [
+    ([".ea-hide-empty-rows"],
+     'No user shown has a tick. Untick "Hide rows with no ticks" to see them.',
+     'No user shown has a tick. Untick "Hide rows with no ticks" or "Hide read-only users" to see them.'),
+    ([".ea-hide-empty-columns"],
+     'No role column shown has a tick. Untick "Hide columns with no ticks" to see them.',
+     'No role column shown has a tick. Untick "Hide columns with no ticks" or "Hide read-only users" '
+     'to see them.'),
+    ([".ea-hide-empty-rows", ".ea-hide-empty-columns"],
+     'No role column shown has a tick. Untick "Hide columns with no ticks" or "Hide rows with no ticks" '
+     'to see them.',
+     'No role column shown has a tick. Untick "Hide columns with no ticks", "Hide rows with no ticks" '
+     'or "Hide read-only users" to see them.'),
+])
+def test_the_empty_states_for_no_ticks_name_the_read_only_box_only_when_it_hid_someone(
+        node, tmp_path, boxes, plain, with_read_only):
+    ticks = [{"check": box} for box in boxes]
+    page = ro_page(node, tmp_path, ticks, model=ro_no_ticks_model())
+    # Without the read-only box the wording is today's, byte for byte.
+    assert names(page, ".ea-empty") == [plain]
+    page = ro_page(node, tmp_path, ticks + RO_HIDE_ON, model=ro_no_ticks_model())
+    assert names(page, ".ea-empty") == [with_read_only]
+
+
+@pytest.mark.parametrize("tab", ["roles", "settings"])
+def test_the_export_follows_the_read_only_box_and_says_so(node, tmp_path, tab):
+    page = ro_page(node, tmp_path, RO_HIDE_ON + [{"click": "button.ea-export"}], tab=tab)
+    rows = csv_rows(page["downloads"][0])
+    assert sorted(row[0] for row in rows[1:]) == ["alice", "bob", "carol"]
+    assert "1 read-only user(s) were left out." in page["root_text"]
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    page = ro_page(node, tmp_path, [{"click": "button.ea-export"}], tab=tab)
+    assert "read-only user(s) were left out" not in page["root_text"]
+    assert names(page, ".ea-export") == ["Export CSV"]
+
+
+def test_a_read_only_user_with_an_unsaved_change_stays_on_show(node, tmp_path):
+    # carol is saved as a native user, staged, and Splunk then reports her as SAML.
+    email = 'input.ea-setting-input[data-user="carol"][data-field="email"]'
+    steps = [{"click": ".ea-tab", "nth": 1}, {"fill": email, "value": "c@example.com", "change": True},
+             {"click": ".ea-reload"}] + RO_HIDE_ON
+    page = run_page(node, tmp_path, "user_management", model=ro_model(read_only=()), steps=steps,
+                    later_models=[ro_model(read_only=("carol", "dave"))], probe=RO_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+
+
+def test_a_read_only_user_with_a_refused_value_stays_on_show(node, tmp_path):
+    # A value too long to stage is held back with its message; it is still unsaved work, so the
+    # box must not take it out of view (as Index management keeps an index with a refused value).
+    email = 'input.ea-setting-input[data-user="carol"][data-field="email"]'
+    steps = [{"click": ".ea-tab", "nth": 1}, {"fill": email, "value": "x" * 5000, "change": True},
+             {"click": ".ea-reload"}] + RO_HIDE_ON
+    page = run_page(node, tmp_path, "user_management", model=ro_model(read_only=()), steps=steps,
+                    later_models=[ro_model(read_only=("carol", "dave"))], probe=RO_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert sorted(names(page, USER_NAMES)) == ["alice", "bob", "carol"]
+    assert names(page, HIDDEN_NOTE) == ["Hidden: 1 read-only user(s)."]
+
+
+class ReadOnlyIndexes(IndexesGateway):
+    """web is one the caller may not write (acl.can_write false), _internal is internal and read-only too."""
+
+    def __init__(self, internal_writable=True):
+        self.internal_writable = internal_writable
+
+    def list_indexes(self):
+        rows = super().list_indexes()
+        rows[0]["acl"]["can_write"] = False
+        rows[1]["acl"]["can_write"] = self.internal_writable
+        return rows
+
+
+RO_INDEX_PROBES = [".ea-view-options .ea-check", ".ea-hide-read-only", ".ea-hide-internal", ".ea-table-wrap", ".ea-hidden-note", ".ea-empty",
+                   ".ea-export", ".ea-view-options", ".ea-index-name", ".ea-message"]
+
+
+def ro_indexes_model(**kw):
+    return _ok(indexes_core.handle_request("GET", None, ReadOnlyIndexes(**kw)))
+
+
+def ro_indexes_page(node, tmp_path, steps=(), model=None, **extra):
+    return indexes_page(node, tmp_path, list(steps), model=model or ro_indexes_model(),
+                        probe=RO_INDEX_PROBES, **extra)
+
+
+def test_the_index_premise_web_is_read_only_through_the_acl(node, tmp_path):
+    model = ro_indexes_model()
+    assert {row["name"]: row["editable"] for row in model["indexes"]} == {"web": False, "_internal": True}
+
+
+def test_the_index_page_hides_read_only_indexes_when_the_box_is_ticked(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide read-only indexes"]
+    assert "web" in page["root_text"]
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}])
+    assert "web" not in page["root_text"].replace("Hide read-only indexes", "") and "_internal" in page["root_text"]
+    assert names(page, ".ea-hidden-note") == [
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"] == "readonly"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+
+
+def test_both_index_boxes_each_get_their_own_sentence(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON)
+    assert names(page, ".ea-hidden-note") == [
+        '1 internal index is hidden. Untick "Hide internal indexes" to show it. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"] == "internal,readonly"
+    assert names(page, ".ea-empty")[0] == ('No indexes match these filters. Untick "Hide internal indexes" or '
+                                           '"Hide read-only indexes" to see the ones they hide.')
+
+
+def test_an_index_that_is_internal_and_read_only_is_counted_once_under_internal(node, tmp_path):
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON, model=ro_indexes_model(internal_writable=False))
+    assert names(page, ".ea-hidden-note") == [
+        '1 internal index is hidden. Untick "Hide internal indexes" to show it. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}],
+                           model=ro_indexes_model(internal_writable=False))
+    assert names(page, ".ea-hidden-note") == [
+        '2 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.']
+
+
+def test_only_read_only_hiding_names_that_box_in_the_empty_state_and_the_export(node, tmp_path):
+    model = ro_indexes_model()
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"},
+                                                          {"fill": ".ea-filter", "value": '"web"'}], model=model)
+    assert names(page, ".ea-empty") == [
+        'No indexes match these filters. Untick "Hide read-only indexes" to see the read-only ones.']
+    assert page["probes"][".ea-export"][0]["disabled"]
+    page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"},
+                                                          {"click": ".ea-export"}], model=model)
+    assert "1 read-only index(es) were left out." in page["root_text"]
+    assert [row[0] for row in csv_rows(page["downloads"][0])[1:]] == ["_internal"]
+
+
+def test_without_indexes_edit_there_is_no_read_only_box(node, tmp_path):
+    model = ro_indexes_model()
+    model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
+    page = ro_indexes_page(node, tmp_path, [], model=model)
+    assert page["probes"][".ea-hide-read-only"] == []
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes"]
+
+
+def test_a_read_only_index_with_an_unsaved_change_stays_on_show(node, tmp_path):
+    # web is editable when the page loads and read-only once Reload shows it again.
+    editable = indexes_model()
+    page = ro_indexes_page(node, tmp_path, [type_value(WEB_HOT, "5"), {"click": ".ea-reload"}] + RO_HIDE_ON,
+                           model=editable, later_models=[ro_indexes_model()])
+    assert "web" in page["root_text"].replace("Hide read-only indexes", "")
+    assert "read-only index" not in " ".join(names(page, ".ea-hidden-note"))
+
+
+# ------------------------------------------- copy a staged value to selected indexes (item 280)
+
+class CopyGateway(IndexesGateway):
+    """web, _internal and three more: two the account can change, one it cannot (can_write false).
+
+    ``saved`` overrides a saved setting: {index: {setting: value}}."""
+
+    saved = {}
+
+    def list_indexes(self):
+        listed = super(CopyGateway, self).list_indexes()
+        template = listed[0]["content"]
+        for name, can_write in (("app_logs", True), ("fw", True), ("audit_ro", False)):
+            content = dict(template, **self.saved.get(name, {}))
+            listed.append({"name": name, "content": content, "acl": {"app": "search", "can_write": can_write}})
+        return listed
+
+
+class FwHoldsFiveGateway(CopyGateway):
+    saved = {"fw": {"maxHotBuckets": "5"}}
+
+
+def copy_model(gateway=CopyGateway):
+    return _ok(indexes_core.handle_request("GET", None, gateway()))
+
+
+def tick_row(name):
+    return {"tick": 'input.ea-select-row[data-index="%s"]' % name}
+
+
+def cell_input(name, field="maxHotBuckets"):
+    return 'input.ea-setting-input[data-index="%s"][data-field="%s"]' % (name, field)
+
+
+def copy_button(name, field="maxHotBuckets"):
+    return 'button.ea-copy-selected[data-index="%s"][data-field="%s"]' % (name, field)
+
+
+STAGE_WEB_FIVE = type_value(WEB_HOT, "5")
+COPY_WEB = {"click": copy_button("web")}
+SELECT_ALL = {"tick": "input.ea-select-all"}
+
+
+def copy_page(node, tmp_path, steps, gateway=CopyGateway, **extra):
+    extra.setdefault("model", copy_model(gateway))
+    return indexes_page(node, tmp_path, steps, **extra)
+
+
+def visible(page, selector):
+    return [e for e in page["probes"][selector] if "hidden" not in e["attrs"]]
+
+
+def test_every_row_has_a_tick_box_and_a_read_only_one_is_disabled_with_the_reason(node, tmp_path):
+    page = copy_page(node, tmp_path, [], probe=["input.ea-select-row", "input.ea-select-all", "td.ea-select-cell"])
+    boxes = {e["attrs"]["data-index"]: e for e in page["probes"]["input.ea-select-row"]}
+    assert sorted(boxes) == ["app_logs", "audit_ro", "fw", "web"]
+    assert [n for n, e in boxes.items() if e["disabled"]] == ["audit_ro"]
+    reason = "Splunk does not let your account change this index."
+    assert boxes["audit_ro"]["attrs"]["title"] == reason
+    cells = {e["attrs"].get("title") for e in page["probes"]["td.ea-select-cell"]}
+    assert reason in cells
+    head = page["probes"]["input.ea-select-all"]
+    assert len(head) == 1 and not head[0]["disabled"]
+
+
+def test_the_header_box_is_half_ticked_for_some_rows_and_ticks_or_clears_every_row_that_can_change(node, tmp_path):
+    some = copy_page(node, tmp_path, [tick_row("web")], probe=["input.ea-select-all"])
+    head = some["probes"]["input.ea-select-all"][0]
+    assert head["indeterminate"] and not head["checked"] and not head["disabled"]
+    every = copy_page(node, tmp_path, [SELECT_ALL], probe=["input.ea-select-all", "input.ea-select-row"])
+    assert every["probes"]["input.ea-select-all"][0]["checked"]
+    assert {e["attrs"]["data-index"] for e in every["probes"]["input.ea-select-row"] if e["checked"]} == \
+        {"web", "app_logs", "fw"}
+    none = copy_page(node, tmp_path, [SELECT_ALL, SELECT_ALL], probe=["input.ea-select-all", "input.ea-select-row"])
+    assert not any(e["checked"] for e in none["probes"]["input.ea-select-row"])
+    assert not none["probes"]["input.ea-select-all"][0]["checked"]
+    # A half-ticked header box, ticked, selects them all.
+    from_some = copy_page(node, tmp_path, [tick_row("web"), SELECT_ALL], probe=["input.ea-select-all"])
+    assert from_some["probes"]["input.ea-select-all"][0]["checked"]
+
+
+def test_ticking_keeps_the_rows_drawn_where_they_are(node, tmp_path):
+    # The focused box is still the one on the page: ticking redraws nothing.
+    page = copy_page(node, tmp_path, [tick_row("fw")])
+    assert page["active"]["attrs"]["data-index"] == "fw" and "ea-select-row" in page["active"]["classes"]
+
+
+def test_the_copy_button_names_how_many_rows_it_changes_and_the_source_row_is_not_counted(node, tmp_path):
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw")],
+                     probe=[copy_button("web")])
+    button = visible(page, copy_button("web"))
+    assert [e["text"] for e in button] == ["Copy to 2 selected"]
+    assert button[0]["attrs"]["aria-label"] == "Copy to 2 selected: Max hot buckets 5 to 2 selected indexes"
+    more = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("web"), tick_row("app_logs"), tick_row("fw")],
+                     probe=[copy_button("web")])
+    assert [e["text"] for e in visible(more, copy_button("web"))] == ["Copy to 2 selected"], "web is the source"
+    one = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw")], probe=[copy_button("web")])
+    assert visible(one, copy_button("web"))[0]["attrs"]["aria-label"] == \
+        "Copy to 1 selected: Max hot buckets 5 to 1 selected index"
+    gone = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), tick_row("fw")], probe=[copy_button("web")])
+    assert visible(gone, copy_button("web")) == []
+
+
+def test_copying_stages_the_value_on_every_selected_row_and_each_is_saved(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps + [{"click": ".ea-save"}, {"click": ".ea-review-apply"}],
+                     probe=[".ea-save", ".ea-messages"])
+    changes = posted(page)[0]["changes"]
+    assert sorted((c["index"], c["field"], c["value"], c["previous"]) for c in changes) == [
+        ("app_logs", "maxHotBuckets", "5", "3"), ("fw", "maxHotBuckets", "5", "3"),
+        ("web", "maxHotBuckets", "5", "3")]
+    staged = copy_page(node, tmp_path, steps, probe=[".ea-save", ".ea-messages", ".ea-discard-one",
+                                                     cell_input("fw")])
+    assert save_label(staged) == ["Save 3 change(s)"]
+    assert "Copied Max hot buckets 5 to 2 selected indexes." in staged["root_text"]
+    assert staged["probes"][cell_input("fw")][0]["value"] == "5"
+    assert len(staged["probes"][".ea-discard-one"]) == 3, "each copied cell has its own x"
+    assert posted(staged) == [], "nothing is sent before Apply"
+
+
+def test_a_copy_to_a_row_that_already_holds_the_value_stages_nothing_for_it_and_says_so(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, gateway=FwHoldsFiveGateway, probe=[".ea-save", ".ea-discard-one"])
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in page["root_text"]
+    # The label counted it before the copy: "already holds it" is reported, not predicted.
+    label = copy_page(node, tmp_path, steps[:3], gateway=FwHoldsFiveGateway, probe=[copy_button("web")])
+    assert [e["text"] for e in visible(label, copy_button("web"))] == ["Copy to 2 selected"]
+
+
+def test_a_copy_replaces_a_different_staged_value_and_a_refused_text_on_a_target(node, tmp_path):
+    steps = [type_value(cell_input("app_logs"), "9"), type_value(cell_input("fw"), "abc"), STAGE_WEB_FIVE,
+             tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, probe=[cell_input("app_logs"), cell_input("fw"), ".ea-save",
+                                                   ".ea-setting-problem"])
+    assert [page["probes"][cell_input(n)][0]["value"] for n in ("app_logs", "fw")] == ["5", "5"]
+    assert page["probes"][".ea-setting-problem"] == []
+    assert save_label(page) == ["Save 3 change(s)"] and not page["probes"][".ea-save"][0]["disabled"]
+
+
+def test_a_selected_row_the_filter_hides_is_not_counted_and_not_changed(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), {"fill": ".ea-filter", "value": "w"}]
+    page = copy_page(node, tmp_path, steps, probe=[copy_button("web")])
+    assert [e["text"] for e in visible(page, copy_button("web"))] == ["Copy to 1 selected"]
+    copied = copy_page(node, tmp_path, steps + [COPY_WEB])
+    assert "1 selected index is hidden by the filters and was not changed." in copied["root_text"]
+    done = copy_page(node, tmp_path, steps + [COPY_WEB, {"click": ".ea-save"}, {"click": ".ea-review-apply"}])
+    assert sorted(c["index"] for c in posted(done)[0]["changes"]) == ["fw", "web"]
+    # The hidden row is still selected: it is ticked again when the filter is cleared.
+    back = copy_page(node, tmp_path, steps + [{"fill": ".ea-filter", "value": ""}], probe=["input.ea-select-row"])
+    assert {e["attrs"]["data-index"] for e in back["probes"]["input.ea-select-row"] if e["checked"]} == \
+        {"app_logs", "fw"}
+
+
+def test_no_copy_button_for_refused_text_an_unstaged_cell_or_only_the_source_ticked(node, tmp_path):
+    page = copy_page(node, tmp_path, [tick_row("fw"), type_value(WEB_HOT, "abc")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == []
+    page = copy_page(node, tmp_path, [tick_row("fw")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == [], "nothing is staged"
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("web")], probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == [], "only the source is ticked"
+    # A value staged then typed back to the saved one is not staged: the button goes.
+    page = copy_page(node, tmp_path, [tick_row("fw"), STAGE_WEB_FIVE, type_value(WEB_HOT, "3")],
+                     probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == []
+
+
+def test_a_value_changed_to_a_refused_one_removes_the_button_and_keeps_the_x(node, tmp_path):
+    page = copy_page(node, tmp_path, [tick_row("fw"), STAGE_WEB_FIVE, type_value(WEB_HOT, "abc")],
+                     probe=[".ea-copy-selected", '.ea-discard-one[data-index="web"]'])
+    assert page["probes"][".ea-copy-selected"] == []
+    assert len(page["probes"]['.ea-discard-one[data-index="web"]']) == 1
+
+
+def test_a_staged_new_index_can_be_a_source_and_a_target(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-index="web"]'}, {"click": STAGE_INDEX}]
+    page = copy_page(node, tmp_path, clone + [tick_row("fw")], probe=['.ea-copy-selected[data-index="web_copy"]'])
+    shown = visible(page, '.ea-copy-selected[data-index="web_copy"]')
+    assert shown and {e["text"] for e in shown} == {"Copy to 1 selected"}, "the clone's copied values count"
+    steps = new_index_steps("splktest_x") + [STAGE_WEB_FIVE, tick_row("splktest_x"), COPY_WEB]
+    target = copy_page(node, tmp_path, steps + SAVE, post_answer=created_reply("splktest_x"))
+    values = posted(target)[0]["new_indexes"][0]["values"]
+    assert values == {"maxHotBuckets": "5"}
+    empty = copy_page(node, tmp_path, new_index_steps("splktest_x") + [tick_row("fw")],
+                      probe=['.ea-copy-selected[data-index="splktest_x"]'])
+    assert visible(empty, '.ea-copy-selected[data-index="splktest_x"]') == [], "an empty cell is Splunk's default"
+
+
+def test_a_copy_that_lowers_retention_shows_the_lower_than_now_note_on_each_line(node, tmp_path):
+    keep = "frozenTimePeriodInSecs"
+    steps = [type_value(WEB_KEEP, "100"), tick_row("app_logs"), tick_row("fw"),
+             {"click": copy_button("web", keep)}, {"click": ".ea-save"}]
+    page = copy_page(node, tmp_path, steps)
+    assert page["root_text"].count("Lower than now:") == 3
+
+
+@pytest.mark.parametrize("then", [
+    [{"click": '.ea-discard-one[data-index="fw"][data-field="maxHotBuckets"]'}],
+    [type_value(cell_input("app_logs", "maxDataSize"), "10")],
+    [{"click": ".ea-discard"}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-reload"}],
+])
+def test_the_copy_message_goes_with_any_later_change_to_what_is_staged(node, tmp_path, then):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"), COPY_WEB]
+    page = copy_page(node, tmp_path, steps, probe=[".ea-messages"])
+    assert "Copied Max hot buckets 5" in page["root_text"]
+    after = copy_page(node, tmp_path, steps + then)
+    assert "Copied Max hot buckets 5" not in after["root_text"]
+
+
+def test_ticking_does_not_clear_the_copy_message_and_reload_clears_the_selection(node, tmp_path):
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), COPY_WEB, tick_row("fw")]
+    page = copy_page(node, tmp_path, steps)
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    after = copy_page(node, tmp_path, steps + [{"click": ".ea-reload"}], probe=["input.ea-select-row"])
+    assert not any(e["checked"] for e in after["probes"]["input.ea-select-row"])
+
+
+def test_discarding_changes_keeps_the_selection_and_discarding_a_new_index_drops_it(node, tmp_path):
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), {"click": ".ea-discard"}],
+                     probe=["input.ea-select-row"])
+    assert [e["attrs"]["data-index"] for e in page["probes"]["input.ea-select-row"] if e["checked"]] == ["fw"]
+    staged = new_index_steps("splktest_x") + [tick_row("splktest_x"), {"click": ".ea-discard-new"}]
+    again = copy_page(node, tmp_path, staged + new_index_steps("splktest_x"), probe=["input.ea-select-row"])
+    assert not any(e["checked"] for e in again["probes"]["input.ea-select-row"]), "the name is a new row"
+
+
+def test_without_the_right_to_edit_there_is_no_tick_column(node, tmp_path):
+    class ReadOnly(CopyGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    page = copy_page(node, tmp_path, [], gateway=ReadOnly, probe=["input.ea-select-row", "input.ea-select-all",
+                                                                  "thead th"])
+    assert page["probes"]["input.ea-select-row"] == [] and page["probes"]["input.ea-select-all"] == []
+    assert [e["text"] for e in page["probes"]["thead th"]][0] == "Index"
+
+
+def test_pressing_copy_right_after_editing_the_value_copies_the_new_value(node, tmp_path):
+    # change fires on mousedown, before the click: the button must survive it, and carry the new value.
+    steps = [STAGE_WEB_FIVE, tick_row("app_logs"), tick_row("fw"),
+             {"fill": WEB_HOT, "value": "7"}, {"mousedown": copy_button("web"), "hold": True},
+             {"fill": WEB_HOT, "value": "7", "change": True}, {"release": True}, {"click": ".ea-save"},
+             {"click": ".ea-review-apply"}]
+    page = copy_page(node, tmp_path, steps)
+    assert sorted((c["index"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("app_logs", "7"), ("fw", "7"), ("web", "7")]
+
+
+def test_select_all_on_a_thousand_rows_then_copy_draws_once(node, tmp_path):
+    class Many(CopyGateway):
+        def list_indexes(self):
+            listed = super(Many, self).list_indexes()
+            for n in range(1000):
+                listed.append({"name": "bulk%04d" % n, "content": dict(listed[0]["content"]),
+                               "acl": {"app": "search", "can_write": True}})
+            return listed
+    began = time.time()
+    page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, SELECT_ALL, COPY_WEB, {"click": ".ea-save"}], gateway=Many,
+                     probe=[".ea-save"])
+    assert time.time() - began < 60
+    assert "Copied Max hot buckets 5 to 1002 selected indexes." in page["root_text"]
+    assert save_label(page) == ["Save 1003 change(s)"]
+
+
+def test_a_row_still_drawn_after_its_change_is_discarded_is_still_counted_and_copied_to(node, tmp_path):
+    # Hide internal indexes keeps a row with an unsaved change. Its x drops the change in place and the
+    # row stays on the page until the next redraw, so a copy must reach what the person sees ticked.
+    steps = [{"tick": "input.ea-hide-internal"}, type_value(cell_input("_internal"), "9"),
+             {"tick": "input.ea-hide-internal"}, tick_row("_internal"), STAGE_WEB_FIVE,
+             {"click": '.ea-discard-one[data-index="_internal"][data-field="maxHotBuckets"]'}]
+    before = copy_page(node, tmp_path, steps, probe=[copy_button("web"), "input.ea-select-row"])
+    assert "_internal" in [e["attrs"]["data-index"] for e in before["probes"]["input.ea-select-row"] if e["checked"]]
+    assert [e["text"] for e in visible(before, copy_button("web"))] == ["Copy to 1 selected"]
+    page = copy_page(node, tmp_path, steps + [COPY_WEB], probe=[".ea-save", cell_input("_internal")])
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert page["probes"][cell_input("_internal")][0]["value"] == "5"
+
+
+def test_a_copy_every_selected_index_already_holds_says_what_they_hold(node, tmp_path):
+    one = copy_page(node, tmp_path, [STAGE_WEB_FIVE, tick_row("fw"), COPY_WEB], gateway=FwHoldsFiveGateway,
+                    probe=[".ea-save", ".ea-messages"])
+    assert [e["text"] for e in one["probes"][".ea-messages"]] == [
+        "Nothing was staged: 1 selected index already holds Max hot buckets 5."]
+    assert save_label(one) == ["Save 1 change(s)"]
+
+
+def test_the_header_box_counts_only_the_indexes_it_ticks(node, tmp_path):
+    page = copy_page(node, tmp_path, [], probe=["input.ea-select-all"])
+    assert page["probes"]["input.ea-select-all"][0]["attrs"]["aria-label"] == \
+        "Select all 3 indexes shown that you can change"
+    # Only the read-only index on show: the box cannot be used and says why.
+    none = copy_page(node, tmp_path, [{"fill": ".ea-filter", "value": "audit_ro"}], probe=["input.ea-select-all"])
+    box = none["probes"]["input.ea-select-all"][0]
+    assert box["disabled"] and box["attrs"]["title"] == box["attrs"]["aria-label"] == \
+        "No index shown can be changed by your account"
+
+
+def test_a_created_index_missing_after_a_failed_reload_is_not_called_hidden(node, tmp_path):
+    # The save created it, but the table could not be read again: no filter hides it.
+    steps = new_index_steps("splktest_x") + [tick_row("splktest_x"), tick_row("fw")] + SAVE + [STAGE_WEB_FIVE, COPY_WEB]
+    page = copy_page(node, tmp_path, steps, post_answer=created_reply("splktest_x"), later_status=503)
+    assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]

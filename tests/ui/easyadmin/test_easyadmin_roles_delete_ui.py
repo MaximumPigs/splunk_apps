@@ -9,6 +9,7 @@ Role names are found by their name element with ``:text-is()``, never by a subst
 import pytest
 
 from splk import ui as splk_ui
+from easyadmin_panel_sections import expand_panel_sections
 
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _as_set, _draw_palette, _open_tab,
                                     _save, _show_internal)
@@ -218,6 +219,7 @@ def test_a_deleted_role_still_named_by_an_object_shows_as_an_ordinary_row_in_its
         row = page.locator('#easyadmin-apps .ea-app[data-app="search"] .ea-object:has(.ea-object-name:text-is("%s"))' % name)
         row.wait_for()
         row.locator(".ea-object-name").click()
+        expand_panel_sections(page)
         page.wait_for_selector("#easyadmin-apps #ea-panel-title")
         gone = page.locator('#easyadmin-apps .ea-panel table.ea-perms th:text-is("%s")' % role)
         assert gone.count() == 1

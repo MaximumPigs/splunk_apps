@@ -11,12 +11,16 @@ found by its name cell with ``:text-is()``, never by a substring of the row.
 """
 
 import csv
+import json
 import re
 import urllib.parse
 
 import pytest
 
+from playwright.sync_api import expect
+
 from splk import ui as splk_ui
+from splk.sandbox import new_name
 
 APP = "easyadmin"
 VIEW = "index_management"
@@ -87,7 +91,8 @@ def test_the_page_loads_with_no_errors_and_the_documented_columns(index_page, pa
     assert _name_cell(page, INDEX).count() == 1
     heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
     # The editable settings first, after the name, so they are on screen when the page opens.
-    assert heads == ["Index", "Retention (seconds)", "Max total size (MB)", "Max home size (MB)",
+    # The tick column (item 280) has no heading text.
+    assert heads == ["", "Index", "Retention (seconds)", "Max total size (MB)", "Max home size (MB)",
                      "Max cold size (MB)", "Max bucket size", "Max hot buckets", "Type", "App",
                      "Size (MB)", "Events", "Earliest event", "Latest event", "Home path", "Cold path"]
     assert page_log(page).page_errors == []
@@ -115,6 +120,41 @@ def test_internal_indexes_are_hidden_until_the_box_is_unticked(index_page):
     page.locator(ROOT + " .ea-hide-internal").uncheck()
     assert _name_cell(page, "_internal").count() == 1
     assert page.locator(ROOT + " .ea-hidden-note").inner_text() == ""
+
+
+def test_read_only_indexes_are_hidden_until_the_box_is_unticked(page, web, shot):
+    """Item 279. The model is stubbed (render-only, nothing is saved): the test index is reported as
+    one the account may not write, which is what the page tags read-only."""
+    reason = "Your account may not write this index."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["indexes"]:
+            if row["name"] == INDEX:
+                row.update({"editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/indexes?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    box = page.locator(ROOT + " label.ea-check:has(input.ea-hide-read-only)")
+    assert box.inner_text().strip() == "Hide read-only indexes"
+    assert page.locator(ROOT + " input.ea-hide-read-only").is_checked() is False
+    assert _name_cell(page, INDEX).count() == 1
+    page.locator(ROOT + " input.ea-hide-read-only").check()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal,readonly"]')
+    assert _name_cell(page, INDEX).count() == 0
+    note = page.locator(ROOT + " .ea-hidden-note").inner_text()
+    assert 'read-only index is hidden. Untick "Hide read-only indexes" to show it.' in note \
+        or 'read-only indexes are hidden. Untick "Hide read-only indexes" to show them.' in note
+    shot(page, "index_management-hide-read-only")
+    page.locator(ROOT + " input.ea-hide-read-only").uncheck()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal"]')
+    assert _name_cell(page, INDEX).count() == 1
+    assert "read-only" not in page.locator(ROOT + " .ea-hidden-note").inner_text()
 
 
 def test_the_filter_narrows_the_rows_and_a_quoted_name_is_exact(index_page):
@@ -255,4 +295,114 @@ def test_a_user_without_indexes_edit_sees_the_page_read_only(sandbox, web, shot,
     info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
     assert "You can see indexes but not change them: your roles do not have the indexes_edit capability." in info
     assert page.locator(ROOT + " .ea-save").count() == 0
+    # Every row is read-only without indexes_edit, so the box would only empty the page.
+    assert page.locator(ROOT + " .ea-hide-read-only").count() == 0
     assert _input(page, "maxHotBuckets").is_disabled()
+    # Copying needs indexes_edit, so there is no column of tick boxes to explain.
+    assert page.locator(ROOT + " .ea-select-row").count() == 0
+    assert page.locator(ROOT + " .ea-select-all").count() == 0
+
+
+# ------------------------------------------- copy a staged value to selected indexes (item 280)
+
+def _tick(page, index):
+    return page.locator('%s input.ea-select-row[data-index="%s"]' % (ROOT, index))
+
+
+def _copy_button(page, index, field):
+    return page.locator('%s .ea-copy-selected[data-index="%s"][data-field="%s"]' % (ROOT, index, field))
+
+
+def _theme(page, theme):
+    page.evaluate("([root, dark]) => root.classList.toggle('ea-dark', dark)",
+                  [page.locator(ROOT).element_handle(), theme == "dark"])
+
+
+def test_a_staged_value_is_copied_to_a_selected_index_and_both_are_saved(index_page, restored, index_sandbox,
+                                                                         splunk, shot):
+    page = index_page
+    clone = new_name("eaixcp")
+    index_sandbox.track(clone)
+    page.locator('%s .ea-clone[data-index="%s"]' % (ROOT, INDEX)).click()
+    page.locator(ROOT + " .ea-new-index-name").fill(clone)
+    page.locator(ROOT + " .ea-new-index-stage").click()
+    # Raised, never lowered: the target index is a real one.
+    wanted = str(int(restored["maxTotalDataSizeMB"]) + 1000)
+    _stage(page, "maxTotalDataSizeMB", wanted)
+    button = _copy_button(page, INDEX, "maxTotalDataSizeMB")
+    expect(button).to_be_hidden()                       # nothing else is selected yet
+    _tick(page, clone).check()
+    expect(button).to_have_text("Copy to 1 selected")
+    expect(button).to_have_attribute("aria-label", "Copy to 1 selected: Max total size (MB) %s to 1 selected index" % wanted)
+    for theme in ("light", "dark"):
+        _theme(page, theme)
+        colour = button.evaluate("el => getComputedStyle(el).color")
+        assert colour == ("rgb(26, 28, 32)" if theme == "light" else "rgb(230, 233, 237)")
+        shot(page, "index_management-copy-button-" + theme)
+    button.click()
+    expect(_input(page, "maxTotalDataSizeMB", clone)).to_have_value(wanted)
+    expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text(
+        "Copied Max total size (MB) %s to 1 selected index." % wanted)
+    expect(_save_button(page)).to_have_text("Save 2 change(s)")
+    expect(button).to_be_focused()
+    for theme in ("light", "dark"):
+        _theme(page, theme)
+        shot(page, "index_management-copied-" + theme)
+    _save_button(page).click()
+    page.wait_for_selector(ROOT + " .ea-review")
+    lines = page.locator(ROOT + " .ea-review-line")
+    expect(lines).to_have_count(2)
+    shot(page, "index_management-copy-review")
+    page.locator(ROOT + " .ea-review-apply").click()
+    page.wait_for_selector(ROOT + " .ea-message.ea-success, " + ROOT + " .ea-message.ea-error")
+    expect(page.locator(ROOT + " .ea-message.ea-info", has_text="Working...")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_text("Created 1 index(es). Updated 1 index(es).")
+    assert _values(splunk)["maxTotalDataSizeMB"] == wanted
+    path = "/services/data/indexes/%s" % urllib.parse.quote(clone, safe="")
+    assert str(splunk.request("GET", path)["entry"][0]["content"]["maxTotalDataSizeMB"]) == wanted
+    # The ticked clone is a saved row now and is still ticked.
+    expect(_tick(page, clone)).to_be_checked()
+
+
+def test_the_tick_box_of_a_read_only_index_is_disabled_and_says_why(page, web, shot):
+    reason = "Your account may not write this index."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["indexes"]:
+            if row["name"] == INDEX:
+                row.update({"editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/indexes?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    expect(_tick(page, INDEX)).to_be_disabled()
+    expect(_tick(page, INDEX)).to_have_attribute("title", reason)
+    expect(_tick(page, INDEX).locator("xpath=ancestor::td[1]")).to_have_attribute("title", reason)
+    select_all = page.locator(ROOT + " input.ea-select-all")
+    # Every other row can be ticked, so the header box is usable and half-ticks for a part.
+    if page.locator(ROOT + " input.ea-select-row:enabled").count():
+        page.locator(ROOT + " input.ea-select-row:enabled").first.check()
+        expect(select_all).to_have_js_property("indeterminate", True)
+    shot(page, "index_management-read-only-tick")
+
+
+def test_the_tick_and_name_columns_stay_put_when_the_table_scrolls_sideways(index_page, shot):
+    page = index_page
+    wrap = page.locator(ROOT + " .ea-table-wrap")
+    row = '%s tr:has(th.ea-user .ea-user-name:text-is("%s"))' % (ROOT, INDEX)
+    tick, name = page.locator(row + " td.ea-select-cell"), page.locator(row + " th.ea-user")
+    before = [tick.bounding_box(), name.bounding_box()]
+    assert abs(before[1]["x"] - (before[0]["x"] + before[0]["width"])) <= 1, "no gap or overlap"
+    wrap.evaluate("el => { el.scrollLeft = 600; }")
+    expect(wrap).to_have_js_property("scrollLeft", 600)
+    after = [tick.bounding_box(), name.bounding_box()]
+    assert [round(b["x"]) for b in after] == [round(b["x"]) for b in before]
+    assert abs(after[1]["x"] - (after[0]["x"] + after[0]["width"])) <= 1
+    head = page.locator(ROOT + " thead th.ea-select-head").bounding_box()
+    assert round(head["x"]) == round(after[0]["x"])
+    shot(page, "index_management-scrolled-sideways")

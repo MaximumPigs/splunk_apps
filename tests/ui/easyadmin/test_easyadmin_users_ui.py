@@ -522,6 +522,45 @@ def test_a_user_that_signs_in_elsewhere_is_listed_read_only_with_a_sign_in_tag(p
     assert _action(page, user, "force_password_change").is_disabled()
 
 
+def test_hide_read_only_users_on_both_tabs(page, web, user, shot):
+    """The box hides the users tagged read-only, on both tabs, and says how many.
+
+    No LDAP or SAML on the dev target, so the model is stubbed (render-only, nothing is saved):
+    the sandbox user is reported as a SAML user, which the page tags read-only.
+    """
+    reason = "Signed in through SAML: roles come from its group mappings, so change them there."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["users"]:
+            if row["name"] == user:
+                row.update({"type": "SAML", "editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    box = page.locator(ROOT + " label.ea-check:has(input.ea-hide-read-only)")
+    assert box.inner_text().strip() == "Hide read-only users"
+    assert page.locator(ROOT + " input.ea-hide-read-only").is_checked() is False
+    assert user in _user_rows(page)
+    _hide(page, "readonly", True)
+    assert user not in _user_rows(page)
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() == "Hidden: 1 read-only user(s)."
+    shot(page, "user_management-hide-read-only-roles")
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " input.ea-hide-read-only").is_checked()
+    assert user not in _user_rows(page)
+    assert page.locator(ROOT + ' .ea-table-wrap').get_attribute("data-hide") == "readonly"
+    shot(page, "user_management-hide-read-only-settings")
+    _hide(page, "readonly", False)
+    assert user in _user_rows(page)
+    assert page.locator(ROOT + " .ea-hidden-note").inner_text().strip() == ""
+
+
 def test_user_badges_sit_under_the_name_inside_the_cell(page, web, user, shot):
     """The marks go on a line below the name, so a long name cannot push them past the grid.
 
@@ -595,6 +634,8 @@ def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
     assert "Read-only: your account does not hold the edit_user capability" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
+    # Every row is read-only without edit_user, so the box would only empty the page.
+    assert page.locator(ROOT + " .ea-hide-read-only").count() == 0
     assert _box(page, name, viewer_role).is_disabled()
     assert page.locator(ROOT + " .ea-select-column").first.is_disabled()
     assert page.locator(ROOT + " .ea-select-row").first.is_disabled()
@@ -644,14 +685,16 @@ def test_the_filter_narrows_the_rows_after_a_pause(sandbox, open_view):
 # ------------------------------------------------------------- hide boxes (item 132)
 
 def _hide(page, which, on):
-    """Set a hide box ("rows" or "columns") and wait for the redraw it causes."""
-    cls = {"rows": "ea-hide-empty-rows", "columns": "ea-hide-empty-columns"}[which]
+    """Set a hide box ("rows", "columns" or "readonly") and wait for the redraw it causes."""
+    cls = {"rows": "ea-hide-empty-rows", "columns": "ea-hide-empty-columns",
+           "readonly": "ea-hide-read-only"}[which]
     page.locator("%s input.%s" % (ROOT, cls)).set_checked(on)
     page.wait_for_function(
         """() => {
             const root = document.querySelector('#easyadmin-users');
-            const names = [['rows', '.ea-hide-empty-rows'], ['columns', '.ea-hide-empty-columns']];
-            const want = names.filter(n => root.querySelector('input' + n[1]).checked)
+            const names = [['rows', '.ea-hide-empty-rows'], ['columns', '.ea-hide-empty-columns'],
+                           ['readonly', '.ea-hide-read-only']];
+            const want = names.filter(n => { const box = root.querySelector('input' + n[1]); return box && box.checked; })
                               .map(n => n[0]).join(',');
             return root.querySelector('.ea-table-wrap').getAttribute('data-hide') === want;
         }""")
@@ -694,7 +737,11 @@ def test_hide_columns_with_no_ticks_shows_only_roles_held_by_users_shown(sandbox
 
 
 def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
-    """The box is on the Roles tab only, and a user with a role shown stays."""
+    """The two boxes are on the Roles tab only, and a user with a role shown stays.
+
+    Item 279 added Hide read-only users to both tabs, so the Settings tab now has one box (and
+    its row is shown) and the Roles tab has three: this is an intended change of behaviour.
+    """
     name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uhr")
     page = open_view(APP, VIEW, ready=READY)
     assert page.locator(ROOT + " input.ea-hide-empty-rows").count() == 1
@@ -702,12 +749,12 @@ def test_hide_rows_with_no_ticks_on_users(sandbox, open_view):
     _hide(page, "rows", True)
     assert _user_rows(page) == [name]
     _open_tab(page, "Settings")
-    # The Settings tab has no hide boxes. Its row under the toolbar holds only the Hidden: note
-    # (item 183) and is not shown while that is empty, so there is no blank strip.
-    assert page.locator(ROOT + " .ea-view-options input").count() == 0
-    expect(page.locator(ROOT + " .ea-view-options")).to_be_hidden()
+    # The Settings tab has only Hide read-only users, so its row is shown with that one box.
+    assert page.locator(ROOT + " .ea-view-options input").count() == 1
+    assert page.locator(ROOT + " .ea-view-options input.ea-hide-read-only").count() == 1
+    expect(page.locator(ROOT + " .ea-view-options")).to_be_visible()
     _open_tab(page, "Roles")
-    assert page.locator(ROOT + " .ea-view-options input").count() == 2
+    assert page.locator(ROOT + " .ea-view-options input").count() == 3
     expect(page.locator(ROOT + " .ea-view-options")).to_be_visible()
 
 

@@ -16,8 +16,8 @@ It has five pages:
   [User management](#user-management).
 - **Index management** lists every index with its type, app, size, event count and
   event times, and lets you change six of its settings (retention, total, home and
-  cold size limits, bucket size, hot buckets) in bulk: change any number of fields,
-  review them, then save them all at once. It also creates and clones indexes. See
+  cold size limits, bucket size, hot buckets) in bulk: change any number of fields
+  (or type one and copy it to the indexes you tick), review them, then save them all at once. It also creates and clones indexes. See
   [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy, clone,
@@ -658,12 +658,14 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   first, in column order, that the user held when the page loaded (`<user>
   keeps <role>: a user must keep at least one role.`). A tick box is staged
   like any other change until you save.
-  Two boxes above the grid, both unticked at first and not remembered between
+  Three boxes above the grid, all unticked at first and not remembered between
   visits, narrow it: **Hide rows with no ticks** hides users who hold none of
   the roles listed, **Hide columns with no ticks** hides roles that none of the
-  users shown holds (for example after filtering to one user). A user or role
-  with an unsaved change stays on show, and a line beside the boxes says how
-  many were hidden. The boxes are not drawn on the Settings tab.
+  users shown holds (for example after filtering to one user), and **Hide
+  read-only users** hides the users tagged read-only (see "Users that sign in
+  elsewhere"). A user or role with an unsaved change stays on show, and a line
+  beside the boxes says how many were hidden. Only **Hide read-only users** is
+  drawn on the Settings tab.
   **Filter roles** (next to **Filter users**, on this tab only) shows only the
   role columns whose name contains the text, ignoring case, as on Role
   management; the users listed do not change. Put a name in double quotes
@@ -744,6 +746,18 @@ SAML), which must be changed there. The `type` values Splunk reports for such
 users have not been observed (there is no LDAP or SAML on the instance this
 app was tested on), so the app treats every type other than `Splunk` as
 read-only rather than recognising them by name.
+
+**Hide read-only users** sits with the other boxes above the grid, on both tabs, and is drawn only
+when your account holds `edit_user` (without it every user is read-only, so the box would only
+empty the page; the notice at the top already says so). It is unticked at first and not remembered
+between visits, and it is one setting for the two tabs: tick it on Roles and it is ticked on
+Settings. It hides the users tagged read-only, except a user with an unsaved change (this can
+only happen after **Reload** shows a user as read-only that you had already edited). A line beside the
+boxes counts them (`Hidden: 2 read-only user(s).`, after the counts of the other boxes). When it
+leaves nobody to show, the grid says `Every user is read-only. Untick "Hide read-only users" to see
+them.` (`Every user that matches is read-only.` while a filter is on). The CSV export follows
+the box: the button reads **Export filtered CSV** and the page adds `2 read-only user(s) were
+left out.`
 
 The badges (these two, and "you" on your own account) sit on a line under the
 user's name, so a long name does not push them out of the column.
@@ -835,7 +849,8 @@ the server, and read-only users can use it too.
   in were exported.` and how many users with no reported sign-in were left out. On the Roles tab it also
   follows **Filter roles** (only the role columns matching it are exported, and
   the page says so), **Hide rows with no ticks** and **Hide columns with no ticks**, and
-  the page says how many users or role columns they left out. It is disabled
+  the page says how many users or role columns they left out. **Hide read-only users**
+  is followed on both tabs, with `2 read-only user(s) were left out.` It is disabled
   when no user is shown.
 - Values with commas or quotes are quoted as CSV requires, and a cell that a
   spreadsheet would run as a formula (starting with `=`, `+`, `-` or `@`) is
@@ -882,6 +897,7 @@ the review, and **Apply** sends it. In the light theme the row under the pointer
 
 | Column | Holds | Editable |
 | --- | --- | --- |
+| *(tick box)* | Selects the index for **Copy to N selected** (see [below](#copying-a-value-to-selected-indexes)). The box in the header selects every index shown that you can change. Only with `indexes_edit`: without it the column is not drawn. | No |
 | **Index** | The name, with a **Disabled** badge for an index Splunk is not indexing into, and a **read-only** badge for one your account may not change. | No |
 | **Retention (seconds)** | `frozenTimePeriodInSecs`, with "about N days" under the field. | Yes: a whole number, 1 or more |
 | **Max total size (MB)** | `maxTotalDataSizeMB`. | Yes: a whole number, 1 or more |
@@ -913,6 +929,34 @@ taken from the page.
 **Max cold size** (setting a cold limit where there was none counts as lowering), its line in the review says: "Lower
 than now: Splunk may freeze older data at its next check, and freezing deletes it unless the index has a
 frozen archive." The save is not blocked; the note is there so the cost is seen before **Apply**.
+
+### Copying a value to selected indexes
+
+To give several indexes the same setting, type it once and copy it. Tick the box at the left of each
+index that should get it (the box in the header ticks every index shown that you can change; it is
+half-ticked when only some are ticked, and ticking it when every one is ticked clears them). Then type the value into one
+index's field and tab away: under the field, a button reads **Copy to N selected**, where N is the number of ticked
+indexes that are shown and that you can change, not counting the index you typed in. Press it and the
+same value is staged in the same setting of each of them. Each is an ordinary unsaved change: on a saved
+index its cell is outlined with its own x, and **Save** counts it and the review lists it, with the "Lower than now" note
+where a copied value lowers **Retention**, **Max total size** or **Max cold size**. Nothing is sent
+until you press **Apply**.
+
+- The box of an index you cannot change is disabled, and hovering it shows why (for example
+  "Splunk does not let your account change this index."). Without `indexes_edit` there are no boxes at all.
+- The button appears only under a value that is staged and accepted. A field showing refused text, or a
+  field you have not changed, has none, and the button goes when the count would be 0 (nothing else is ticked).
+- Pressing the button says what it did, for example "Copied Max hot buckets 5 to 2 selected indexes."
+  An index that already holds that saved value gets nothing staged, and the line says so ("1 already holds
+  it, so nothing was staged for it."; when every one of them does, "Nothing was staged: 2 selected indexes
+  already hold Max hot buckets 5."). A ticked index that the filter or a **Hide** box hides is not
+  counted and not changed; the line says how many ("1 selected index is hidden by the filters and was
+  not changed."). The line goes as soon as you change what is staged.
+- If a target field already held a different staged value or refused text, the copied value replaces it.
+- An index staged with **New index...** or **Clone...** can be ticked too, and its non-empty fields offer
+  the button. Copying into a staged index fills that field, and it is sent when the index is created.
+- The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**
+  and a save keep them for the indexes still listed, so you can apply another setting to the same set.
 
 ### Creating and cloning indexes
 
@@ -983,7 +1027,14 @@ here once it is created, because deleting an index destroys its data.
 quotes to show only that one), after a short pause in typing. **Hide internal indexes** is ticked
 when the page opens, and hides indexes whose name starts with an underscore or that Splunk marks as
 internal; it is not remembered between visits, and an index with an unsaved change stays on show. A line under
-it says how many are hidden. **Export CSV** (**Export filtered CSV** while a filter or the box hides
+it says how many are hidden. **Hide read-only indexes**, beside it, is unticked when the page opens, is
+not remembered between visits, and hides the indexes tagged **read-only** (Splunk does not let your
+account change them), except one with an unsaved change. It is drawn only when your account holds
+`indexes_edit`: without it every index is read-only and the box would only empty the page. Each box
+has its own sentence in the line under the box (`1 internal index is hidden. Untick "Hide internal
+indexes" to show it. 2 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.`);
+an index that is both internal and read-only is counted once, under **Hide internal indexes**, so the
+counts add up to the rows hidden. **Export CSV** (**Export filtered CSV** while a filter or a box hides
 rows) saves the saved values of the rows shown, one column for every column above, as
 `easyadmin-indexes-<date>.csv`. Times in the file are UTC.
 
@@ -1062,7 +1113,7 @@ added from the **Types** menu.
 | Control | What it does |
 | --- | --- |
 | **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When it narrows, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. |
-| **Owner** and **Sharing** | Two more menus beside **Types**, each a single choice that starts on **Any owner** and **Any sharing**. **Owner** lists the owners of the objects Splunk lists for you (case ignored, `nobody` included), and **Sharing** lists Private, This app and All apps, and System only when some object has it. They combine with the name filter, **Types**, **Filter apps by name** and the other switches, in Boxes and in Table. The count line and the announced count name them ("Showing 1 app and 2 objects (all types, owner alice, sharing Private)."), and when nothing matches the page says which filters are on. They match each object's *saved* owner and sharing: an object whose owner you have only staged to change with **Edit permissions** stays on show under its old owner until you Apply, so it does not vanish mid-task. A staged clone follows the owner and sharing of the object it copies. After Apply or Reload the menus keep their choice, even when that owner no longer owns anything (the page then says nothing matches, so you can see the re-owning worked). |
+| **Owner** and **Sharing** | Two more menus beside **Types**, each a single choice that starts on **Any owner** and **Any sharing**. **Owner** lists the owners of the objects Splunk lists for you (case ignored, `nobody` included), and **Sharing** lists Private, This app and All apps, and System only when some object has it. They combine with the name filter, **Types**, **Filter apps by name** and the other switches, in Boxes and in Table. The count line and the announced count name them ("Showing 1 app and 2 objects (all types, owner alice, sharing Private)."), and when nothing matches the page says which filters are on. They match each object's *saved* owner and sharing: an object whose owner you have only staged to change with **Edit permissions** stays on show under its old owner until you Apply, so it does not vanish mid-task. A staged clone follows the owner and sharing of the object it copies. After Apply or Reload the menus keep their choice, even when that owner no longer owns anything (the page then says nothing matches, so you can see the re-owning worked). The **Owner** menu is at most 200px wide, so a long owner name is cut short with an ellipsis (the open list shows every name in full); hovering over the menu shows the chosen owner's whole name before its explanation ("Owner: <name>. ..."), and choosing **Any owner** or **Owner no longer exists** takes it away again. |
 | **State** | A third menu after **Sharing**, a single choice that starts on **Any state**: **Disabled** lists only the objects whose `disabled` setting is on (the grey `disabled` badge), so you can review what was parked and re-enable it, and **Enabled** lists the rest. It combines with the other filters in Boxes and in Table, and the count line says it ("Showing 1 app and 3 objects (all types, state Disabled)."). It tests each object's *saved* state, as **Owner** and **Sharing** test theirs: an object you have only staged to enable stays on the **Disabled** list until you Apply, so it does not vanish mid-task, and a staged disable or enable that the menu keeps out of view is counted in the box's "hidden by the filters" line. A staged clone follows the state of the object it copies. Field extractions, field aliases, calculated fields and automatic lookups have no disabled setting in Splunk, so they are always on the **Enabled** list. After Apply or Reload the menu keeps its choice. To re-enable what you find: choose **Disabled**, tick the objects (select all in a box ticks what is shown), **Enable**, then Apply. |
 | **Owner no longer exists** | An entry at the top of the **Owner** menu that finds objects owned by someone who is not among the users Splunk lists, for example a shared report whose author has left (an owner who is gone also reads "name (no longer exists)" in the list, so you can pick one person). `nobody` and `splunk-system-user` are never counted. The entry is offered only to a caller who holds both `edit_user` and `admin_all_objects` and whose users list loaded: Splunk lists only the caller's own user without `edit_user`, and only the users the caller may grant with `edit_user` alone, so for anyone else every other owner would wrongly read as gone. Without it the menu's tooltip says which capabilities are needed. To re-own what you find: choose **Owner no longer exists**, tick the objects (select all in a box ticks what is shown), **Edit permissions**, set **Owner**, then Apply. **Limit:** Splunk stops listing the *private* objects of a deleted user altogether (on 10.6 they came back when the same account was created again), so this page cannot find them. Find a leaver's private objects first (Owner = them, Sharing = Private), re-own or share them, and only then delete the account. Objects shared with an app or all apps stay listed after their owner is deleted. |
 | **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
@@ -1079,7 +1130,7 @@ added from the **Types** menu.
 | **New app...**, and **Clone...** in an app's title | Opens a form to stage a new app, or a clone of that app with copies of its objects: see [Creating and cloning apps](#creating-and-cloning-apps). Shown only to accounts that can create apps. |
 | A **new app** or **clone of** box, outlined with dashes | An app that exists only as a staged change. It takes objects like any other app, and its × drops the app and every change staged into it, after asking. Its header counts the objects it holds and the copies staged into it, for example "0 objects, 60 staged". |
 | **Clone in this app**, in an object's panel | Stages a second object in the same app at once, asking for nothing: `<name>_clone1`, or `_clone2`, `_clone3`... when that name is taken. For a macro with arguments the number goes before the count (`m(1)` becomes `m_clone1(1)`). It shows as a dashed `clone of <name>` row with a ×: see [Cloning an object](#cloning-an-object). |
-| Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). |
+| Click an object's name | Opens a panel with its app, sharing, owner, read and write roles (all editable), **Copy to app**, **Clone in this app**, and its settings, which can be filtered, copied and edited: see [Settings in the panel](#settings-in-the-panel). The panel has three sections, each a heading you click (or press Enter or Space on): **App, copy and clone**, open at first, then **Permissions** and **Settings**, collapsed at first. A collapsed heading says what it holds (for example `This app only, owner admin` or `1 setting`) and shows a `changed` mark when a change is staged inside it, and `typing not staged` on Settings when an edit or a new setting has been typed but not staged. Which sections are open is kept, for every object's panel, until the page is reloaded. The title, the `Staged:` notes and the buttons that disable, enable or delete the object and undo its staged changes are always in view. |
 | A panel is open (an object's details, **Edit permissions**, **New app...**, **Clone...**) | In a window 700px or wider the page's buttons are given room beside it, and all four fit from about 1150px wide; between 700 and 1150px the right-hand ones (**Discard changes**, **Apply changes**) can still sit under the panel. In a window narrower than 700px the panel covers the buttons, so close it first (**Close** or **Escape**). Pressing **New app...**, **Reload**, **Discard changes** or **Apply changes** closes the panel first, then the button acts. If the panel holds typing that is not staged (a setting being edited or added, permission choices, a new app or clone form you changed) the page asks whether to discard it, naming what would be lost (for example `Discard your edit to the setting "definition" of search macro "x" and continue?`, or `Discard what you typed in the New app form and continue?`), and does nothing if you decline. **Close**, **Escape** and **Cancel** close a panel without asking. Switching to the **Configuration precedence** tab hides the panel without asking and keeps what you typed in it; **Apps** shows it again as you left it. **Escape** on the precedence tab leaves the hidden panel alone. |
 | **Apply changes to N objects** | Applies every staged change, after a confirmation that says how many apps are created and how many objects are moved, copied, re-permissioned, disabled, enabled and deleted, and names each app whose own permissions change. When a staged change leaves an app with no read role, the confirmation adds `No role will have read access to <app>.` New apps are created first and app permissions last. |
 | The × on a staged-change badge | Drops that one change (a move, a copy, a permission change, edited settings, a disable or enable, or a deletion) and keeps the object's other staged changes. A staged copy's dashed row in the other app has one too, so has a staged clone's, and so has the struck-through row of a staged move in the app it leaves. |
@@ -1422,6 +1473,12 @@ ticks as you make them, so unticking one object brings the selection back under 
 **Download** works again without reopening the panel.
 
 ### Settings in the panel
+
+The **Settings** section starts collapsed: click its heading to open it. It
+opens by itself when its settings could not be read, so the error is not
+hidden, and when the page moves focus into it (after staging, discarding or
+cancelling an edit). Collapsing it keeps whatever you have typed and not
+staged.
 
 The panel lists the settings set in the object itself: those in its
 `[<name>]` stanza in its app's `default` and `local` files, or in the owner's
