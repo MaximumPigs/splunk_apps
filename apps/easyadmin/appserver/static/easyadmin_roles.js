@@ -346,7 +346,7 @@ require([
                     { kind: 'info', lines: locked };
             }
         }).fail(function (xhr) {
-            state.message = { kind: 'error', lines: [errorText(xhr)] };
+            state.message = common.readFailed(state.message, 'roles', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();
@@ -727,6 +727,10 @@ require([
         }).done(function (body) {
             var failed = newMap();
             var lines = [];
+            // A deleted role's saved default app: explained per role when it is still there,
+            // counted in one line when it went with the role.
+            var left = [];
+            var cleared = 0;
             $.each(body.results || [], function (i, result) {
                 if (result.status === 'error') {
                     failed[result.role] = true;
@@ -738,7 +742,11 @@ require([
                     delete state.newRoles[result.role];
                 }
                 // Gone from Splunk: no longer staged. A refusal keeps it staged, with the reason above.
-                if (result.status === 'deleted') { delete state.deleteRoles[result.role]; }
+                if (result.status === 'deleted') {
+                    delete state.deleteRoles[result.role];
+                    if (result.default_app === 'left') { left.push(result.role + ': ' + result.message); }
+                    if (result.default_app === 'removed') { cleared += 1; }
+                }
             });
             // Keep the edits for roles that failed, so they can be retried or
             // corrected; everything else has been applied. A role that was made but not fully
@@ -759,14 +767,17 @@ require([
                 said.push((made ? 'updated ' : 'Updated ') + (body.updated || 0) + ' role(s)');
             }
             if (removed) { said.push((said.length ? 'deleted ' : 'Deleted ') + removed + ' role(s)'); }
+            var about = left.concat(cleared ?
+                ['Also removed the default app saved for ' + plural(cleared, 'deleted role') + '.'] : []);
             if (body.failed) {
                 lines.unshift((said.length ? said.join('; ') + '; ' : '') + body.failed + ' could not be ' +
                     (newRoles.length || deletes.length ? 'saved' : 'updated') + ' and still show as unsaved:');
                 // unsavedHead: load() may drop what was left (a default app found locked), and then
                 // takes back "still show as unsaved".
-                state.message = { kind: 'error', lines: lines, unsavedHead: true };
+                state.message = { kind: 'error', lines: lines.concat(about), unsavedHead: true };
             } else {
-                state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
+                // Something left behind is not a plain success: it is read in the information box.
+                state.message = { kind: left.length ? 'info' : 'success', lines: [said.join('; ') + '.'].concat(about) };
             }
             load();
         }).fail(function (xhr) {

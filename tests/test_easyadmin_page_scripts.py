@@ -6701,3 +6701,106 @@ def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
     assert "Copied Time zone Europe/London to 1002 selected users." in page["root_text"]
     assert "1 already holds it, so nothing was staged for it." in page["root_text"]
     assert save_label(page) == ["Save 1003 change(s)"]
+
+
+# ------------------------------------------ the deleted role's default app (item 294)
+
+def deleted(role, default_app=None, message=""):
+    result = {"role": role, "status": "deleted", "message": message}
+    if default_app:
+        result["default_app"] = default_app
+    return result
+
+
+def deletion_answer(*results):
+    failed = sum(1 for result in results if result["status"] == "error")
+    return {"results": list(results), "created": 0, "updated": 0,
+            "deleted": len(results) - failed, "unchanged": 0, "failed": failed}
+
+
+DELETE_TWO = [open_delete("analyst"), STAGE_DELETE, open_delete("lead"), STAGE_DELETE]
+
+
+def message_box(page, kind):
+    """The lines of the message box of one style, [] when there is no such box."""
+    return [p["text"] for p in page["probes"][".ea-messages .ea-message.ea-%s div" % kind]]
+
+
+def delete_and_save(node, tmp_path, answer, steps=(open_delete("analyst"), STAGE_DELETE)):
+    page = delete_page(node, tmp_path, steps=list(steps) + SAVE, post_answer=answer,
+                       probe=[".ea-messages .ea-message.ea-%s div" % kind
+                              for kind in ("success", "info", "error")])
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_a_removed_default_app_adds_one_summary_line_to_the_green_box(node, tmp_path):
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "removed")))
+    assert message_box(page, "success") == [
+        "Deleted 1 role(s).", "Also removed the default app saved for 1 deleted role."]
+    assert message_box(page, "info") == [] and message_box(page, "error") == []
+
+
+def test_the_summary_line_counts_the_roles_and_names_none(node, tmp_path):
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "removed"),
+                                                           deleted("lead", "removed")), steps=DELETE_TWO)
+    assert message_box(page, "success") == [
+        "Deleted 2 role(s).", "Also removed the default app saved for 2 deleted roles."]
+
+
+def test_a_default_app_left_behind_is_explained_in_the_information_box(node, tmp_path):
+    message = 'Deleted, but its default app ("launcher") is still there <b>now</b>.'
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "left", message)))
+    assert message_box(page, "info") == ["Deleted 1 role(s).", "analyst: " + message]
+    assert message_box(page, "success") == [] and message_box(page, "error") == []
+    assert "will be deleted" not in page["root_text"]   # no longer staged
+    assert "Save changes" in page["root_text"]
+
+
+def test_left_and_removed_beside_a_failure_follow_the_failures_in_the_red_box(node, tmp_path):
+    answer = deletion_answer(deleted("analyst", "left", "Deleted, but left."),
+                             deleted("lead", "removed"),
+                             {"role": "mine", "status": "error", "message": "Not deleted: no"})
+    page = delete_and_save(node, tmp_path, answer, steps=DELETE_TWO)
+    assert message_box(page, "error") == [
+        "Deleted 2 role(s); 1 could not be saved and still show as unsaved:",
+        "mine: Not deleted: no",
+        "analyst: Deleted, but left.",
+        "Also removed the default app saved for 1 deleted role."]
+    assert message_box(page, "success") == [] and message_box(page, "info") == []
+
+
+def test_a_failed_reload_after_a_deletion_keeps_what_the_save_said(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE, later_status=503,
+                       post_answer=deletion_answer(deleted("analyst", "left", "Deleted, but left.")),
+                       probe=[".ea-messages .ea-message.ea-%s div" % kind for kind in ("success", "info", "error")])
+    assert page["errors"] == [], failures(page)
+    lines = message_box(page, "error")
+    assert lines[:2] == ["Deleted 1 role(s).", "analyst: Deleted, but left."] and len(lines) == 3
+    assert lines[2].startswith("The roles could not be read again, so the table may show values from before the save: ")
+    assert message_box(page, "success") == [] and message_box(page, "info") == []
+
+
+def test_a_failed_reload_after_a_user_save_keeps_what_the_save_said(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'}] + SAVE
+    answer = {"results": [{"user": "alice", "status": "updated", "message": ""}], "updated": 1,
+              "unchanged": 0, "failed": 0}
+    page = run_page(node, tmp_path, "user_management", steps=steps, post_answer=answer, later_status=503,
+                    probe=[".ea-messages .ea-message.ea-error div"])
+    assert page["errors"] == [], failures(page)
+    lines = message_box(page, "error")
+    assert lines[0] == "Updated 1 user(s)." and len(lines) == 2
+    assert lines[1].startswith("The users could not be read again, so the table may show values from before the save: ")
+
+
+def test_a_failed_reload_after_applying_to_objects_keeps_what_was_applied(node, tmp_path):
+    model = toggle_model()
+    answer = {"apps": [], "app_acls": [], "applied": 1, "failed": 0, "restart_required": False, "results": [
+        {"key": key_of(model, "errors_only"), "status": "applied", "message": 'Disabled "errors_only".'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, post_answer=answer, later_status=503)
+    assert page["errors"] == [], failures(page)
+    assert "Applied changes to 1 object:" in page["root_text"]
+    assert 'Disabled "errors_only".' in page["root_text"]
+    assert "The apps could not be read again, so the page may show values from before the save: " in page["root_text"]
+    assert "Could not load the apps." not in page["root_text"]

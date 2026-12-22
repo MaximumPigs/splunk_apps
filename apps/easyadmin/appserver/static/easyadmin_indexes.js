@@ -530,14 +530,7 @@ require([
             pruneSatisfied();
             pruneSelection();
         }).fail(function (xhr) {
-            if (state.message) {
-                // After a save: what it did is still true, and the table on show is the old one.
-                state.message.kind = 'error';
-                state.message.lines.push('The indexes could not be read again, so the table may show ' +
-                    'values from before the save: ' + errorText(xhr));
-            } else {
-                state.message = { kind: 'error', lines: [errorText(xhr)] };
-            }
+            state.message = common.readFailed(state.message, 'indexes', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();

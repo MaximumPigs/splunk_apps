@@ -396,7 +396,7 @@ require([
             pruneSelection();
             closeGonePanel();
         }).fail(function (xhr) {
-            state.message = { kind: 'error', lines: [errorText(xhr)] };
+            state.message = common.readFailed(state.message, 'users', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();

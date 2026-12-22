@@ -96,7 +96,7 @@ Open **Easy Admin > Role management**.
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
-| **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. |
+| **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
 
 The app follows the light or dark theme chosen in your Splunk account
 preferences. Classic dashboards do not pick that preference up on their own,
@@ -545,6 +545,29 @@ page asks first, looks at what the role touches, and refuses what would lock som
   <name>; it may have been deleted elsewhere.` When two roles are deleted together and that would
   leave a user with none, the second is refused. There is no transaction in Splunk, so a user given
   that last role between the check and the delete cannot be protected.
+- **The role's default app goes with it.** Splunk keeps a role's default app in its user
+  preferences (the `user-prefs` app), where deleting the role leaves it, and gives it to a role
+  later created with the same name (see "What Splunk does" below). After deleting a role the page
+  removes that role's preferences entry, with your own session, and the result says how it went:
+  - Removed: the success message gains one line, `Also removed the default app saved for 1
+    deleted role.` (or `for 2 deleted roles.`, and so on), which counts the roles and names none.
+    A role that had no default app reads as before. The whole `[role_<name>]` entry goes, so
+    anything else set there for that role goes with it.
+  - Your account cannot write user preferences: the role **is** still deleted and counted as
+    deleted. The message turns from a success into an information box, with `<role>: Deleted,
+    but its default app ("<app>") is still in Splunk's user preferences: only roles that can
+    write user preferences (admin) can remove it. A new role named "<role>" would start with it,
+    so check its default app if you create one.`
+  - Splunk refuses to remove it: the same, with `Splunk did not remove it (<Splunk's reason>)`
+    as the reason.
+  - The entry cannot be read: `<role>: Deleted, but Easy Admin could not check whether Splunk
+    still keeps its default app (<Splunk's reason>). If it does, a new role named "<role>" would
+    start with it, so check its default app if you create one.`
+
+  If another role in the same save fails, these lines follow the failures in the error box.
+  Only the roles deleted by this save are cleaned up: preferences left by roles deleted earlier
+  or elsewhere stay, because your account may not see every role that exists. The role's one
+  `deleted` line in the app's log also says what happened to the default app.
 - **When Splunk answers an error to the delete.** Splunk was observed to answer HTTP 400
   (`got request for grantable roles of non-existing role=<name>`) to a user who deleted their
   own last role, and the role *was* deleted (and, as below, the user with it). So after any error
@@ -566,8 +589,14 @@ page asks first, looks at what the role touches, and refuses what would lock som
 - **A role that imports it** stops importing it: its `imported_roles` no longer lists it, though its
   `authorize.conf` stanza still has `importRoles = <name>`. After the role was created again the
   importing role's `imported_roles` stayed empty (read straight away; not checked after a restart).
+- **Its default app stays in user preferences.** The `[role_<name>]` object of the `user-prefs`
+  app is still there after the role is deleted, and a role created again with that name, with no
+  default app given, has the old one. An account that holds `edit_roles` and `edit_user` but not
+  `admin_all_objects` can delete the role and read the object, and is refused with HTTP 403 when
+  it deletes it. The page removes the object where it can (above).
 - **`grantable_roles` of other roles, and the read and write permissions of objects, keep
-  the name.** Nothing is edited for you: Easy Admin deletes the role and nothing else. On App
+  the name.** Nothing is edited for you: apart from the role's own default app, Easy Admin
+  deletes the role and nothing else. On App
   management, the **Edit permissions** panel of an object that still names a deleted role lists it
   as an ordinary row at the end of the role list, with its **Read** and **Write** boxes ticked and
   nothing to say that the role no longer exists.
@@ -606,8 +635,9 @@ page asks first, looks at what the role touches, and refuses what would lock som
   can, and ends with `Splunk said:` and Splunk's own text. Nothing is sent again. A 403 on a plain
   new role, or on reading the source, keeps Splunk's text alone. A role that was created but not fully saved is listed as
   `Created, but not everything was saved: ...`.
-- **Deletions come last**, one request each, after the creates and edits, and every check of
-  "Deleting roles" is made again first. A refusal does not stop the others. A role deleted
+- **Deletions come last**, one role at a time, after the creates and edits, and every check of
+  "Deleting roles" is made again first. A refusal does not stop the others. Each deleted role's
+  saved default app is then removed (see "Deleting roles"). A role deleted
   here can be cloned in the same save (the clone reads it first).
 - **One write per role**, however many tabs the changes were on, plus a second request for a
   changed **default app**, written last (see Default app).
@@ -1969,6 +1999,9 @@ capabilities:
   `etc/system/default/authorize.conf` and each app's `default/authorize.conf`, read-only, with
   the same size and link checks as Configuration precedence; no setting from them leaves the
   server, only which of the roles you already list is built-in.
+- After deleting a role, the page deletes that role's `[role_<name>]` object in Splunk's user
+  preferences (its default app, and anything else set there for that role), with your own
+  session, so Splunk's permissions decide. It does this only for a role it has just deleted.
 - Role management lists the apps (`/services/apps/local`, as User management does) with
   your own session, for the Default app choice and to check a name; Splunk leaves out apps
   your account cannot read.
@@ -2347,7 +2380,8 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   grantable roles.
 - Deleting a role leaves its name behind in the `grantable_roles` of other roles, the
   `importRoles` line of the roles that imported it and the read and write permissions of
-  objects and apps (see "What Splunk does"): Easy Admin deletes the role and nothing else.
+  objects and apps (see "What Splunk does"): apart from the role's own default app, Easy Admin
+  deletes the role and nothing else.
 - Users cannot be created or deleted on User management, and passwords cannot
   be set; use **Settings > Users**. Locking an account is not offered (Splunk
   ignores it), and whether a new password has been required cannot be shown

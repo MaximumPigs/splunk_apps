@@ -1,7 +1,8 @@
-"""SplunkdGateway.list_role_prefs and role_prefs_acl on splunkd's answers (item 228).
+"""SplunkdGateway's reads and removal of a role's user-prefs stanza, on splunkd's answers.
 
-Both feed a courtesy lock on a role's default app. Whatever splunkd answers, they return or raise a
-GatewayError: the page load catches only that, and role_prefs_acl runs in a save after writes.
+The reads feed a courtesy lock on a role's default app (item 228) and, with the DELETE, the removal
+of a deleted role's default app (item 294). Whatever splunkd answers, they return or raise a
+GatewayError: the page load catches only that, and the others run in a save after writes.
 """
 
 import importlib
@@ -31,15 +32,18 @@ def rest(monkeypatch):
     stand_ins["splunk.persistconn"].__path__ = []
     stand_ins["splunk.persistconn.application"].PersistentServerConnectionApplication = object
     calls = []
+    methods = []
 
     def simple_request(path, **kwargs):
         calls.append((path, kwargs.get("getargs")))
+        methods.append(kwargs.get("method"))
         status, body = module.answer
         return Response(status), body if isinstance(body, (str, bytes)) else json.dumps(body)
     stand_ins["splunk.rest"].simpleRequest = simple_request
     module = importlib.import_module("easyadmin_rest")
     module.answer = (200, {})
     module.calls = calls
+    module.methods = methods
     yield module
     sys.modules.pop("easyadmin_rest", None)
 
@@ -131,3 +135,51 @@ def test_another_error_reading_one_acl_is_a_gateway_error(rest):
 def test_one_acl_of_another_shape_is_none(rest, body):
     rest.answer = (200, body)
     assert rest.SplunkdGateway("k").role_prefs_acl("a") is None
+
+
+def test_one_stanza_is_read_with_its_acl_and_content(rest):
+    rest.answer = (200, {"entry": [{"name": "role_a b", "acl": ACL,
+                                    "content": {"default_namespace": "launcher"}}]})
+    assert rest.SplunkdGateway("k").role_prefs("a b") == {
+        "acl": ACL, "content": {"default_namespace": "launcher"}}
+    assert rest.calls[0][0] == "/servicesNS/nobody/user-prefs/configs/conf-user-prefs/role_a%20b"
+    assert rest.methods == ["GET"]
+
+
+@pytest.mark.parametrize("content", [None, "", "x", [], ["default_namespace"], 3])
+def test_content_of_another_shape_is_empty(rest, content):
+    rest.answer = (200, {"entry": [{"acl": ACL, "content": content}]})
+    assert rest.SplunkdGateway("k").role_prefs("a") == {"acl": ACL, "content": {}}
+
+
+@pytest.mark.parametrize("body", [{}, "", [], [ACL], "null", {"entry": []}, {"entry": "x"}, {"entry": ["x"]},
+                                  {"entry": [{"name": "role_a"}]}, {"entry": [{"acl": "x"}]},
+                                  {"entry": [{"acl": {}}]}])
+def test_one_stanza_of_another_shape_is_none(rest, body):
+    rest.answer = (200, body)
+    assert rest.SplunkdGateway("k").role_prefs("a") is None
+
+
+def test_a_missing_stanza_is_none_and_another_error_is_raised(rest):
+    rest.answer = (404, {"messages": [{"type": "ERROR", "text": "Could not find object id=role_a"}]})
+    assert rest.SplunkdGateway("k").role_prefs("a") is None
+    rest.answer = (503, {"messages": [{"type": "ERROR", "text": "busy"}]})
+    with pytest.raises(core.GatewayError) as caught:
+        rest.SplunkdGateway("k").role_prefs("a")
+    assert caught.value.status == 503
+
+
+@pytest.mark.parametrize("role, quoted", [("a b", "role_a%20b"), ("a/b", "role_a%2Fb"),
+                                          ("x?y#z", "role_x%3Fy%23z")])
+def test_the_stanza_is_deleted_at_its_quoted_path(rest, role, quoted):
+    rest.answer = (200, {})
+    rest.SplunkdGateway("k").delete_role_prefs(role)
+    assert rest.calls[0][0] == "/servicesNS/nobody/user-prefs/configs/conf-user-prefs/" + quoted
+    assert rest.methods == ["DELETE"]
+
+
+def test_a_refused_delete_of_a_stanza_is_a_gateway_error(rest):
+    rest.answer = (403, {"messages": [{"type": "ERROR", "text": "no permission"}]})
+    with pytest.raises(core.GatewayError) as caught:
+        rest.SplunkdGateway("k").delete_role_prefs("a")
+    assert caught.value.status == 403 and str(caught.value) == "no permission"

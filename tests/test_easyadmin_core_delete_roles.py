@@ -81,6 +81,14 @@ class DeletingGateway(FakeGateway):
                 kept.append(entry)
         self.users = kept
 
+    def role_prefs(self, role):
+        self.calls.append(("get_prefs", role))
+        return super(DeletingGateway, self).role_prefs(role)
+
+    def delete_role_prefs(self, role):
+        self.calls.append(("delete_prefs", role))
+        super(DeletingGateway, self).delete_role_prefs(role)
+
     @property
     def deleted(self):
         return [call[1] for call in self.calls if call[0] == "delete"]
@@ -431,3 +439,242 @@ def test_the_log_lines_hold_no_user_name(caplog):
     lines = [r.getMessage() for r in caplog.records if "role=a" in r.getMessage()]
     assert lines == ["user=alice role=a deleted"]
     assert "secret-person" not in caplog.text
+
+
+# ------------------------------------- the deleted role's default app (item 294)
+# splunkd keeps [role_<name>] in user-prefs after the role is deleted, and a role created again
+# under that name gets the default app back (observed on 10.6.1).
+
+def stanza(role, app="launcher", can_write=True, writers=("admin",), in_app="user-prefs"):
+    content = {} if app is None else {"default_namespace": app}
+    return {"name": "role_" + role, "content": content,
+            "acl": {"app": in_app, "can_write": can_write,
+                    "perms": {"read": ["*"], "write": list(writers)}}}
+
+
+def prefs_calls(gateway):
+    return [call for call in gateway.calls if call[0] in ("get_prefs", "delete_prefs")]
+
+
+def log_lines(caplog, role):
+    return [r for r in caplog.records if "role=%s " % role in r.getMessage() + " "]
+
+
+TAIL = (' A new role named "%s" would start with it, so check its default app if you create one.')
+LEFT = ('Deleted, but its default app ("%s") is still in Splunk\'s user preferences: ')
+
+
+def test_the_default_app_is_removed_after_the_role_and_the_result_says_so(caplog):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r")])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["r"], user="alice")
+    assert result_for(summary, "r") == {"role": "r", "status": "deleted", "message": "",
+                                        "default_app": "removed"}
+    order = [call for call in gateway.calls if call[0] in ("delete", "get_prefs", "delete_prefs")]
+    assert order == [("delete", "r"), ("get_prefs", "r"), ("delete_prefs", "r")]
+    assert gateway.prefs == []
+    (line,) = log_lines(caplog, "r")
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == \
+        'user=alice role=r deleted (default app "launcher" removed from user preferences)'
+
+
+def test_a_role_without_a_stanza_is_reported_and_logged_as_before(caplog):
+    gateway = DeletingGateway({"r": {}})
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["r"], user="alice")
+    assert result_for(summary, "r") == {"role": "r", "status": "deleted", "message": ""}
+    assert ("delete_prefs", "r") not in gateway.calls
+    assert [r.getMessage() for r in log_lines(caplog, "r")] == ["user=alice role=r deleted"]
+
+
+@pytest.mark.parametrize("app", [None, ""])
+def test_a_stanza_with_no_default_app_is_removed_without_a_word(app, caplog):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", app=app)])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["r"], user="alice")
+    assert result_for(summary, "r") == {"role": "r", "status": "deleted", "message": ""}
+    assert gateway.prefs == []
+    assert [r.getMessage() for r in log_lines(caplog, "r")] == ["user=alice role=r deleted"]
+
+
+def test_an_account_that_cannot_write_preferences_sends_no_delete_and_is_told(caplog):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", can_write=False)])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["r"], user="alice")
+    assert result_for(summary, "r") == {
+        "role": "r", "status": "deleted", "default_app": "left",
+        "message": LEFT % "launcher" + "only roles that can write user preferences (admin) can "
+                   "remove it." + TAIL % "r"}
+    assert summary["deleted"] == 1 and summary["failed"] == 0
+    assert ("delete_prefs", "r") not in gateway.calls and len(gateway.prefs) == 1
+    (line,) = log_lines(caplog, "r")
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == ('user=alice role=r deleted (default app "launcher" left in user '
+                                 'preferences: no write permission)')
+
+
+@pytest.mark.parametrize("app", [None, ""])
+def test_a_stanza_with_no_default_app_that_cannot_be_written_is_not_mentioned(app):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", app=app, can_write=False)])
+    summary = delete(gateway, ["r"])
+    assert result_for(summary, "r") == {"role": "r", "status": "deleted", "message": ""}
+    assert ("delete_prefs", "r") not in gateway.calls
+
+
+@pytest.mark.parametrize("writers", [[], ["*"]])
+def test_without_a_writer_role_to_name_the_parenthesis_is_left_out(writers):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", can_write=False, writers=writers)])
+    message = result_for(delete(gateway, ["r"]), "r")["message"]
+    assert "only roles that can write user preferences can remove it." in message
+
+
+@pytest.mark.parametrize("status, text", [
+    (403, "[HTTP 403] You (user=u) do not have permission to perform this operation "
+          "(requires capability: admin_all_objects)."),
+    (503, "busy; https://127.0.0.1:8089/servicesNS/nobody/user-prefs?output_mode=json"),
+])
+def test_a_refused_removal_leaves_the_role_deleted_and_the_next_one_is_still_done(status, text, caplog):
+    class Refusing(DeletingGateway):
+        def delete_role_prefs(self, role):
+            if role == "a":
+                self.prefs_delete_error = core.GatewayError(text, status=status)
+            else:
+                self.prefs_delete_error = None
+            super(Refusing, self).delete_role_prefs(role)
+
+    gateway = Refusing({"a": {}, "b": {}}, prefs=[stanza("a"), stanza("b", app="search")])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["a", "b"], user="alice")
+    said = core.plain_refusal(text).rstrip(".")
+    assert result_for(summary, "a") == {
+        "role": "a", "status": "deleted", "default_app": "left",
+        "message": LEFT % "launcher" + "Splunk did not remove it (%s)." % said + TAIL % "a"}
+    assert "127.0.0.1" not in result_for(summary, "a")["message"] and "127.0.0.1" not in caplog.text
+    assert result_for(summary, "b")["default_app"] == "removed"
+    assert summary["deleted"] == 2 and summary["failed"] == 0
+    (line,) = log_lines(caplog, "a")
+    assert line.levelno == logging.INFO
+    assert line.getMessage() == ('user=alice role=a deleted (default app "launcher" left in user '
+                                 'preferences: status=%d %s)' % (status, core.plain_refusal(text)))
+
+
+def test_a_stanza_already_gone_when_removed_counts_as_removed():
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r")])
+    gateway.prefs_delete_error = core.GatewayError("Could not find object id=role_r", status=404)
+    assert result_for(delete(gateway, ["r"]), "r")["default_app"] == "removed"
+
+
+def test_a_failed_removal_of_an_empty_stanza_is_not_mentioned():
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", app="")])
+    gateway.prefs_delete_error = core.GatewayError("busy", status=503)
+    assert result_for(delete(gateway, ["r"]), "r") == {"role": "r", "status": "deleted", "message": ""}
+
+
+def test_a_stanza_that_cannot_be_read_is_reported_and_the_next_role_is_still_deleted(caplog):
+    class Unreadable(DeletingGateway):
+        def role_prefs(self, role):
+            if role == "a":
+                raise core.GatewayError("busy.", status=503)
+            return super(Unreadable, self).role_prefs(role)
+
+    gateway = Unreadable({"a": {}, "b": {}}, prefs=[stanza("b")])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["a", "b"], user="alice")
+    assert result_for(summary, "a") == {
+        "role": "a", "status": "deleted", "default_app": "left",
+        "message": "Deleted, but Easy Admin could not check whether Splunk still keeps its default "
+                   "app (busy). If it does, a new role named \"a\" would start with it, so check its "
+                   "default app if you create one."}
+    assert result_for(summary, "b")["default_app"] == "removed"
+    assert summary["deleted"] == 2 and summary["failed"] == 0
+    assert [r.getMessage() for r in log_lines(caplog, "a")] == [
+        "user=alice role=a deleted (default app not checked in user preferences: status=503 busy.)"]
+
+
+def test_a_stanza_shared_from_another_app_is_left_alone():
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", in_app="myapp")])
+    assert result_for(delete(gateway, ["r"]), "r") == {"role": "r", "status": "deleted", "message": ""}
+    assert ("delete_prefs", "r") not in gateway.calls
+
+
+@pytest.mark.parametrize("value", [
+    "x" * 5000, u'a "quoted"\nname caf\u00e9', u"\ud800", ["a", "b"] * 500, {"a": "b" * 500}, 7,
+])
+@pytest.mark.parametrize("can_write", [True, False])
+def test_a_hostile_default_app_stays_short_and_on_one_log_line(value, can_write, caplog):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r", app=value, can_write=can_write)])
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = delete(gateway, ["r"], user="alice")
+    result = result_for(summary, "r")
+    assert result["status"] == "deleted"
+    assert len(result["message"]) < 500
+    (line,) = log_lines(caplog, "r")
+    text = line.getMessage()
+    assert len(text) < 300 and "\n" not in text
+    text.encode("ascii")   # json.dumps escapes what a log file could choke on
+
+
+def test_splunks_own_text_is_cut_and_kept_on_one_line(caplog):
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r")])
+    gateway.prefs_delete_error = core.GatewayError(
+        "no\nuser=mallory role=admin deleted " + "y" * 5000, status=500)
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        result = result_for(delete(gateway, ["r"]), "r")
+    assert result["default_app"] == "left" and len(result["message"]) < 700
+    assert "y...). A new role named" in result["message"]   # a cut reason does not look complete
+    (line,) = log_lines(caplog, "r")
+    assert "\n" not in line.getMessage() and len(line.getMessage()) < 500
+
+
+@pytest.mark.parametrize("where", ["delete_error", "prefs_error", "prefs_delete_error"])
+def test_the_audit_line_reaches_the_file_whatever_splunk_said(where, tmp_path):
+    # A lone surrogate, which JSON can carry, made the handler drop the role's only audit line.
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r")])
+    setattr(gateway, where, core.GatewayError(u"bad \ud800 caf\u00e9", status=500))
+    path = tmp_path / "easyadmin.log"
+    handler = logging.FileHandler(str(path), encoding="utf-8")
+    handler.setFormatter(core.AuditFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logger = logging.getLogger("easyadmin")
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        summary = delete(gateway, ["r"], user="alice")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        handler.close()
+    assert result_for(summary, "r")["status"] == "deleted"
+    (line,) = path.read_text(encoding="utf-8").splitlines()
+    assert " INFO user=alice role=r deleted (" in line and u"bad ? caf\u00e9" in line
+
+
+def test_the_clean_up_follows_a_delete_that_answered_an_error_but_deleted():
+    gateway = DeletingGateway({"r": {}}, prefs=[stanza("r")], delete_error=core.GatewayError(
+        "got request for grantable roles of non-existing role=r", status=400))
+    result = result_for(delete(gateway, ["r"]), "r")
+    assert result["status"] == "deleted" and result["default_app"] == "removed"
+    assert gateway.prefs == []
+
+
+@pytest.mark.parametrize("name, setup", [
+    ("power", {}),
+    ("ghost", {}),
+    ("solo", {"roles": {"solo": {}}, "users": [user("amy", "solo")]}),
+    ("kept", {"roles": {"kept": {}}, "still_there": True,
+              "delete_error": core.GatewayError("no", status=403)}),
+])
+def test_a_role_that_is_not_deleted_keeps_its_default_app(name, setup):
+    gateway = DeletingGateway(prefs=[stanza(name)], **setup)
+    summary = delete(gateway, [name])
+    assert result_for(summary, name)["status"] == "error"
+    assert "default_app" not in result_for(summary, name)
+    assert prefs_calls(gateway) == [] and len(gateway.prefs) == 1
+
+
+def test_a_rename_keeps_the_clones_default_app_and_removes_only_the_old_one():
+    gateway = DeletingGateway({"old": {}}, prefs=[stanza("old"), stanza("new_name"), stanza("older")])
+    core.submit_changes(gateway, [], raw_new_roles=[new("new_name", clone_of="old")],
+                        raw_delete_roles=["old"])
+    assert [entry["name"] for entry in gateway.prefs] == ["role_new_name", "role_older"]

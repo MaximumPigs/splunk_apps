@@ -75,6 +75,12 @@ class AuditFormatter(logging.Formatter):
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(record.created))
         return "%s,%03d+0000" % (stamp, min(int(record.msecs), 999))
 
+    def format(self, record):
+        # Splunk's own words are logged, and JSON can carry a lone surrogate in them. The file cannot
+        # be written with one, and the handler would drop the whole audit line: it becomes "?".
+        line = super(AuditFormatter, self).format(record)
+        return line.encode("utf-8", "replace").decode("utf-8")
+
 # ---------------------------------------------------------------- the tabs
 #
 # The app changes only what Splunk Web's own role editor (Settings > Roles >
@@ -1338,13 +1344,82 @@ def _fresh_holders(gateway, context, role_names):
         return None
 
 
+# splunkd's own words are cut to this in a message and a log line: outside text of unknown size.
+_SPLUNK_SAID_CHARS = 300
+
+
+def _said_by_splunk(error):
+    """A refusal's text on one line, without the management URL, and short."""
+    text = " ".join(plain_refusal(error).split())
+    return text[:_SPLUNK_SAID_CHARS] + "..." if len(text) > _SPLUNK_SAID_CHARS else text
+
+
+def _in_brackets(said):
+    """Splunk's words as they sit in "(...)": without their own full stop. The "..." that marks a
+    cut text stays, or the reason would look complete."""
+    return said if said.endswith("...") else said.rstrip(".")
+
+
+def _remove_default_app(gateway, role):
+    """Remove the default app splunkd keeps for a role that has just been deleted.
+
+    splunkd leaves the stanza [role_<name>] in user-prefs behind, and a role created again under
+    that name gets the old default app back (observed on 10.6.1). Only this role's stanza is
+    touched: sweeping up others could remove the default app of a role this account cannot see.
+
+    Returns ``(state, message, note)``: ``state`` is "removed", "left" or None (there is no default
+    app to speak of), ``message`` explains a "left", and ``note`` ends the audit line. No
+    GatewayError leaves here: the role is gone and must be reported as deleted.
+    """
+    again = 'A new role named "%s" would start with it, so check its default app if you create one.' % role
+    try:
+        prefs = gateway.role_prefs(role)
+    except GatewayError as error:
+        said = _said_by_splunk(error)
+        return ("left", "Deleted, but Easy Admin could not check whether Splunk still keeps its "
+                "default app (%s). If it does, a new role named \"%s\" would start with it, so check "
+                "its default app if you create one." % (_in_brackets(said), role),
+                " (default app not checked in user preferences: status=%s %s)" % (error.status, said))
+    # A read in an app's namespace also answers with objects other apps share into it.
+    if prefs is None or prefs["acl"].get("app") != _USER_PREFS_APP:
+        return None, "", ""
+    value = as_text(prefs["content"].get("default_namespace"))
+    reason = note = None
+    if prefs["acl"].get("can_write") is False:
+        writers = _acl_writers(prefs["acl"])
+        reason = "only roles that can write user preferences%s can remove it" % (
+            " (%s)" % writers if writers else "")
+        note = "no write permission"
+    else:
+        # Also for a stanza with no default app in it: nothing is left for a later role to find.
+        try:
+            gateway.delete_role_prefs(role)
+        except GatewayError as error:
+            if error.status != 404:
+                said = _said_by_splunk(error)
+                reason = "Splunk did not remove it (%s)" % _in_brackets(said)
+                note = "status=%s %s" % (error.status, said)
+    if not value:
+        return None, "", ""
+    if len(value) > _REFUSAL_VALUE_CHARS:
+        value = value[:_REFUSAL_VALUE_CHARS] + "..."
+    # json.dumps in the log: the value comes from a conf file and must not break or forge a line.
+    logged = json.dumps(value)
+    if reason is None:
+        return "removed", "", " (default app %s removed from user preferences)" % logged
+    return ("left", "Deleted, but its default app (\"%s\") is still in Splunk's user preferences: %s. %s"
+            % (value, reason, again),
+            " (default app %s left in user preferences: %s)" % (logged, note))
+
+
 def _delete_roles(gateway, names, user, results):
     """Step 4: delete each role, after every check is made again with fresh reads.
 
     The page's own flags are only for display: a hand-made request gets the same refusals.
     A refused role is never sent to splunkd. splunkd was observed to answer an error to a DELETE
     that still deleted the role (the caller's own last role), so after an error the role is read
-    again and a 404 counts as deleted.
+    again and a 404 counts as deleted. A deleted role's saved default app is then removed, or the
+    result says why it is still there (``default_app``: "removed" or "left").
     """
     if not names:
         return
@@ -1401,8 +1476,14 @@ def _delete_roles(gateway, names, user, results):
                 results.append({"role": name, "status": "error",
                                 "message": "Not deleted: %s" % error})
                 continue
-        logger.info("user=%s role=%s deleted%s", user, name, said)
-        results.append({"role": name, "status": "deleted", "message": ""})
+        state, message, note = _remove_default_app(gateway, name)
+        # One line per role, at INFO: a second line, or a warning, would show in Recent changes as
+        # another deletion, or as one that was not applied.
+        logger.info("user=%s role=%s deleted%s%s", user, name, said, note)
+        result = {"role": name, "status": "deleted", "message": message}
+        if state:
+            result["default_app"] = state
+        results.append(result)
         deleted_any = True
 
 
@@ -1425,7 +1506,8 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw
     reported individually; one refusal does not stop the rest. A role that could not be created
     gets none of its staged changes (the name may belong to a role the caller cannot see), and an
     existing role that would import it is not written either. Deletions come last, so a clone
-    of a role deleted in the same save has read it first (how a role is renamed).
+    of a role deleted in the same save has read it first (how a role is renamed). Each deletion
+    also removes the default app splunkd keeps for the role (see _remove_default_app).
     """
     new_roles = parse_new_roles(raw_new_roles)
     new_names = set(entry["name"] for entry in new_roles)

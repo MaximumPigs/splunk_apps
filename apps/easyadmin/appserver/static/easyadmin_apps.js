@@ -1053,7 +1053,8 @@ require([
                 state.message = { kind: state.message ? state.message.kind : 'info', lines: lines };
             }
         }).fail(function (xhr) {
-            state.message = { kind: 'error', lines: ['Could not load the apps. ' + errorText(xhr)] };
+            state.message = common.readFailed(state.message, 'apps', 'page',
+                (state.message ? '' : 'Could not load the apps. ') + errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();

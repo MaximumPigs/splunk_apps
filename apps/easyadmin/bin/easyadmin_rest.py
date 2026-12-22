@@ -214,8 +214,9 @@ class SplunkdGateway(object):
         One request lists them all (observed on 10.6.1: 1,769 stanzas in 0.1 s). splunkd works
         ``acl.can_write`` out for the caller, so it is right for an account that can write
         through admin_all_objects or an imported role, which a comparison of names is not. A role
-        with no default app has no stanza; a deleted role's stanza stays behind. f=disabled
-        drops what the page does not need; the acl still comes.
+        with no default app has no stanza. splunkd leaves a deleted role's stanza behind, so one
+        deleted elsewhere (or by an account that cannot write preferences) is still listed.
+        f=disabled drops what the page does not need; the acl still comes.
         """
         document = self._request(
             "/servicesNS/nobody/user-prefs/configs/conf-user-prefs",
@@ -231,13 +232,17 @@ class SplunkdGateway(object):
         return [{"name": entry.get("name"), "acl": entry.get("acl") or {}}
                 for entry in entries if isinstance(entry, dict)]
 
-    def role_prefs_acl(self, role):
-        """One role's user-prefs acl, or None when it has no stanza (observed: 404) or the answer
-        has no acl. Called after a write was refused, so it must not raise anything but a
-        GatewayError: the save's other results are already written."""
+    @staticmethod
+    def _role_prefs_path(role):
+        # One path segment, whatever the role's name holds.
+        return "/servicesNS/nobody/user-prefs/configs/conf-user-prefs/%s" % quote("role_" + role, safe="")
+
+    def role_prefs(self, role):
+        """One role's user-prefs stanza as ``{"acl": ..., "content": ...}``, or None when it has
+        none (observed: 404) or the answer has no acl. Called after writes, so it must not raise
+        anything but a GatewayError: the save's other results are already written."""
         try:
-            document = self._request("/servicesNS/nobody/user-prefs/configs/conf-user-prefs/%s"
-                                     % quote("role_" + role, safe=""))
+            document = self._request(self._role_prefs_path(role))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -245,7 +250,20 @@ class SplunkdGateway(object):
         entries = document.get("entry") if isinstance(document, dict) else None
         first = entries[0] if isinstance(entries, list) and entries else None
         acl = first.get("acl") if isinstance(first, dict) else None
-        return acl if isinstance(acl, dict) and acl else None
+        if not isinstance(acl, dict) or not acl:
+            return None
+        content = first.get("content")
+        return {"acl": acl, "content": content if isinstance(content, dict) else {}}
+
+    def role_prefs_acl(self, role):
+        """One role's user-prefs acl, or None (see role_prefs)."""
+        prefs = self.role_prefs(role)
+        return prefs["acl"] if prefs else None
+
+    def delete_role_prefs(self, role):
+        # The stanza of a role that was just deleted, with the caller's own token: splunkd refuses
+        # an account without admin_all_objects with 403 (observed on 10.6.1).
+        self._request(self._role_prefs_path(role), method="DELETE")
 
     def delete_role(self, name):
         # With the caller's own token, so splunkd's edit_roles check applies. The name is quoted

@@ -31,6 +31,7 @@ class FakeGateway(object):
         # user-prefs stanzas as list_role_prefs returns them, [{"name": "role_x", "acl": {...}}].
         self.prefs = list(prefs)
         self.prefs_error = prefs_error
+        self.prefs_delete_error = None
         self.list_prefs_calls = 0
         # Roles whose defaultApp splunkd refuses with 403. Like splunkd (observed on 10.6.1) the
         # other attributes of the same request are written first and the refusal comes after.
@@ -49,6 +50,21 @@ class FakeGateway(object):
             if entry["name"] == "role_" + role:
                 return entry["acl"]
         return None
+
+    # One stanza with its content, as SplunkdGateway.role_prefs returns it; an entry of
+    # ``prefs`` without "content" is a stanza that sets nothing.
+    def role_prefs(self, role):
+        if self.prefs_error:
+            raise self.prefs_error
+        for entry in self.prefs:
+            if entry["name"] == "role_" + role:
+                return {"acl": entry["acl"], "content": entry.get("content", {})}
+        return None
+
+    def delete_role_prefs(self, role):
+        if self.prefs_delete_error:
+            raise self.prefs_delete_error
+        self.prefs = [entry for entry in self.prefs if entry["name"] != "role_" + role]
 
     def list_roles(self):
         return [{"name": name, "content": content} for name, content in self.roles.items()]

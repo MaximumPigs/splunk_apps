@@ -368,6 +368,16 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return count + ' ' + (count === 1 ? one : many);
     }
 
+    // The page's message when its data could not be read. ``message`` is what a save has just said (null
+    // on a first load or Reload): it is still true, so it stays, above why ``shown`` is out of date.
+    function readFailed(message, what, shown, reason) {
+        if (!message) { return { kind: 'error', lines: [reason] }; }
+        message.kind = 'error';
+        message.lines.push('The ' + what + ' could not be read again, so the ' + shown + ' may show ' +
+            'values from before the save: ' + reason);
+        return message;
+    }
+
     // What is selected among the rows on show: how many can be ticked, how many are, and which.
     // Computed once per pass so a table of thousands is not walked once per button.
     function selectionStats(rows, selected, tickable) {
@@ -1792,6 +1802,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         refreshSelectBoxes: refreshSelectBoxes,
         lineChanged: lineChanged,
         plural: plural,
+        readFailed: readFailed,
         selectionStats: selectionStats,
         targetCount: targetCount,
         setSelectAllBox: setSelectAllBox,
