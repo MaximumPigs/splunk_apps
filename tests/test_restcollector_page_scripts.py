@@ -1580,3 +1580,193 @@ def test_a_failed_save_of_an_account_with_no_key_file_reads_nothing_again(node, 
     assert page["errors"] == [], failures(page)
     assert [r["url"] for r in page["requests"] if r["url"].split("?")[0] == ACCOUNTS + "/shop"
             and r["method"] == "GET"] == []
+
+
+# ---------------------------------------------- deleting the stored refresh token
+
+TOGGLE = '[data-fid="secret-remove:refresh_token"]'
+TOGGLE_ROW = ".rc-secret-remove-row"
+BADGE = '[data-field="refresh_token"] .rc-secret'
+WILL_GO = "Will be deleted when you save"
+EDIT_IDP = {"click": '[data-name="idp"] .rc-edit'}
+PRESS = {"click": TOGGLE}
+SAVE = {"click": ".rc-save"}
+IDP = ACCOUNTS + "/idp"
+REMOVAL_PROBES = [TOGGLE, TOGGLE_ROW, BADGE, "#rc-f-refresh_token", '[data-field="refresh_token"] .rc-secret-line',
+                  ".rc-secret-remove", ".rc-form-error", "#rc-f-refresh_token-error",
+                  '[data-name="idp"] .rc-secrets-cell .rc-secret']
+
+
+def removal_page(node, tmp_path, steps=(), account=None, answers=None, **more):
+    """The oauth account idp (holding a refresh token unless ``account`` says), after ``steps``."""
+    base = with_google(account or oauth_account())
+    base.update(answers or {})
+    page = configuration(node, tmp_path, base, steps=list(steps), probe=REMOVAL_PROBES, **more)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def toggle_state(page):
+    """(badge, button, its name, the input disabled, the input's value)."""
+    button, field = probe(page, TOGGLE)[0], probe(page, "#rc-f-refresh_token")[0]
+    return (texts(page, BADGE)[0], button["text"], button["attrs"]["aria-label"], field["disabled"], field["value"])
+
+
+STORED = ("Set", "Delete", "Delete the secret Refresh token", False, "")
+CHOSEN = (WILL_GO, "Keep", "Keep the secret Refresh token", True, "")
+
+
+def test_a_stored_refresh_token_can_be_chosen_for_deletion_and_kept_again(node, tmp_path):
+    page = removal_page(node, tmp_path, [EDIT_IDP])
+    assert toggle_state(page) == STORED
+    assert probe(page, TOGGLE_ROW)[0]["hidden"] is False and len(probe(page, ".rc-secret-remove")) == 1
+    assert probe(page, '[data-field="refresh_token"] .rc-secret-line')[0]["attrs"]["aria-live"] == "polite"
+    typed = {"fill": "#rc-f-refresh_token", "value": "half-typed"}
+    page = removal_page(node, tmp_path, [EDIT_IDP, typed, {"focus": TOGGLE}, PRESS])
+    assert toggle_state(page) == CHOSEN
+    assert page["active"]["attrs"]["data-fid"] == "secret-remove:refresh_token"
+    assert posts(page) == []
+    assert toggle_state(removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS])) == STORED
+
+
+@pytest.mark.parametrize("account", [oauth_account(held=("client_secret",)), None],
+                         ids=["no token stored", "add account"])
+def test_there_is_no_delete_button_without_a_stored_refresh_token(node, tmp_path, account):
+    steps = [EDIT_IDP] if account else [{"click": ".rc-add"}, OAUTH_SELECT]
+    page = removal_page(node, tmp_path, steps, account=account)
+    assert [p["hidden"] for p in probe(page, TOGGLE_ROW)] == [True]
+
+
+@pytest.mark.parametrize("kind", ["basic", "login", "token", "hmac", "google_service_account"])
+def test_no_other_types_secret_gets_a_delete_button(node, tmp_path, kind):
+    page = removal_page(node, tmp_path, [{"click": ".rc-add"},
+                                         {"fill": "#rc-f-authentication", "value": kind, "change": True}])
+    assert probe(page, ".rc-secret-remove") == []
+
+
+def test_a_stored_sign_in_password_gets_no_delete_button(node, tmp_path):
+    feed = accountscore.to_public("idp", {"authentication": "login", "username": "bob",
+                                          "login_url": "https://feed.example.com/login"}, {"password"})
+    page = removal_page(node, tmp_path, [EDIT_IDP], account=feed)
+    assert probe(page, ".rc-secret-remove") == []
+
+
+def test_saving_after_delete_sends_the_null_and_the_row_says_not_set(node, tmp_path):
+    saved = oauth_account(held=("client_secret",))
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE], post_answers={IDP: {"json": {"account": saved}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["secrets"] == {"refresh_token": None} and "refresh_token" not in body
+    assert "Refresh token: not set" in texts(page, '[data-name="idp"] .rc-secrets-cell .rc-secret')
+    kept = removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS, SAVE],
+                        post_answers={IDP: {"json": {"account": oauth_account()}}})
+    assert "secrets" not in json.loads(posts(kept)[0]["data"])
+
+
+def test_cancel_asks_after_delete_and_not_after_delete_and_keep(node, tmp_path):
+    cancel = {"click": ".rc-cancel"}
+    assert len(removal_page(node, tmp_path, [EDIT_IDP, PRESS, cancel])["confirms"]) == 1
+    assert removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS, cancel])["confirms"] == []
+
+
+def test_the_choice_survives_a_change_of_type_and_nothing_is_sent_for_another_type(node, tmp_path):
+    away = {"fill": "#rc-f-authentication", "value": "none", "change": True}
+    assert toggle_state(removal_page(node, tmp_path, [EDIT_IDP, PRESS, away, OAUTH_SELECT])) == CHOSEN
+    saved = accountscore.to_public("idp", {"authentication": "none"}, set())
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, away, SAVE],
+                        post_answers={IDP: {"json": {"account": saved}}})
+    assert json.loads(posts(page)[0]["data"]) == {"action": "update", "authentication": "none"}
+
+
+def test_pressing_the_button_clears_a_refusal_of_the_token(node, tmp_path):
+    text = "refresh_token must be at most 8192 characters."
+    steps = [EDIT_IDP, {"fill": "#rc-f-refresh_token", "value": "typed"}, SAVE]
+    refused = {IDP: error(text, 400)}
+    page = removal_page(node, tmp_path, steps, post_answers=refused)
+    assert texts(page, "#rc-f-refresh_token-error") == [text]
+    page = removal_page(node, tmp_path, steps + [PRESS], post_answers=refused)
+    assert texts(page, "#rc-f-refresh_token-error") == [""] and texts(page, ".rc-form-error") == [""]
+
+
+FAILED_DELETE = "The settings of idp were saved but its secrets could not all be changed (HTTP 500)."
+
+
+def failed_delete(node, tmp_path, reread, steps=(), failure=None):
+    """A save that deletes the token and fails; ``reread`` is what GET accounts/idp answers."""
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE] + list(steps), answers={IDP: reread},
+                        post_answers={IDP: failure or error(FAILED_DELETE, 503)})
+    assert len([r for r in page["requests"] if r["method"] == "GET" and r["url"].split("?")[0] == IDP]) == 1
+    return page
+
+
+@pytest.mark.parametrize("failure", [None, {"reject": {"status": 0, "text": "timeout"}}], ids=["503", "no answer"])
+def test_a_failed_deletion_reads_the_account_and_shows_that_the_token_is_gone(node, tmp_path, failure):
+    reread = {"json": {"account": oauth_account(held=("client_secret",))}}
+    page = failed_delete(node, tmp_path, reread, failure=failure)
+    assert texts(page, BADGE) == ["Not set"]
+    assert probe(page, TOGGLE_ROW)[0]["hidden"] is True
+    assert probe(page, "#rc-f-refresh_token")[0]["disabled"] is False
+    assert texts(page, ".rc-form-error")[0]
+
+
+def test_a_failed_deletion_of_a_token_still_stored_keeps_the_choice(node, tmp_path):
+    page = failed_delete(node, tmp_path, {"json": {"account": oauth_account()}})
+    assert toggle_state(page) == CHOSEN
+
+
+def test_a_failed_deletion_that_cannot_be_read_again_keeps_the_choice_and_says_nothing_of_a_key(node, tmp_path):
+    page = failed_delete(node, tmp_path, error("x", 503))
+    assert toggle_state(page) == CHOSEN
+    google = failed_delete(node, tmp_path, error("x", 503), steps=[GOOGLE_SELECT])
+    assert RELOAD not in google["root_text"]
+
+
+def test_a_failed_save_that_dropped_the_token_for_a_new_token_url_shows_that_it_is_gone(node, tmp_path):
+    """The endpoint deletes the token when the token URL changes, without being asked to."""
+    url = {"fill": "#rc-f-login_url", "value": "https://other.example.com/token"}
+    page = removal_page(node, tmp_path, [EDIT_IDP, url, SAVE],
+                        answers={IDP: {"json": {"account": oauth_account(held=("client_secret",))}}},
+                        post_answers={IDP: error(FAILED_DELETE, 503)})
+    assert "secrets" not in json.loads(posts(page)[0]["data"])
+    assert texts(page, BADGE) == ["Not set"] and probe(page, TOGGLE_ROW)[0]["hidden"] is True
+
+
+def test_a_failed_save_as_another_type_shows_that_the_old_types_secrets_are_gone(node, tmp_path):
+    """A change of type deletes the old type's secrets, so going back must not show them as set."""
+    away = {"fill": "#rc-f-authentication", "value": "none", "change": True}
+    gone = accountscore.to_public("idp", {"authentication": "none"}, set())
+    page = removal_page(node, tmp_path, [EDIT_IDP, away, SAVE, OAUTH_SELECT],
+                        answers={IDP: {"json": {"account": gone}}}, post_answers={IDP: error(FAILED_DELETE, 503)})
+    assert texts(page, BADGE) == ["Not set"] and probe(page, TOGGLE_ROW)[0]["hidden"] is True
+
+
+def test_deleting_a_named_secret_clears_the_refusal_of_the_last_save(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("shop", {"authentication": "basic", "username": "ann"},
+                                                 {"password", "a"})]
+    text = "secrets.a must be at most 8192 characters."
+    steps = [{"click": ".rc-edit"}, {"fill": '[data-fid="secret-value:a"]', "value": "typed"}, SAVE]
+    for more, shown in (([], text), ([{"click": '[data-fid="secret-remove:a"]'}], "")):
+        page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps + more,
+                             probe=[".rc-form-error", "#rc-f-secret-0-error"],
+                             post_answers={ACCOUNTS + "/shop": error(text, 400)})
+        assert page["errors"] == [], failures(page)
+        assert texts(page, ".rc-form-error") == [shown] and texts(page, "#rc-f-secret-0-error") == [shown]
+
+
+def test_a_refused_deletion_reads_nothing_and_keeps_the_choice(node, tmp_path):
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE], post_answers={IDP: error("No.", 400)})
+    assert toggle_state(page) == CHOSEN
+    assert [r for r in page["requests"] if r["method"] == "GET" and r["url"].split("?")[0] == IDP] == []
+
+
+def test_a_named_secrets_typed_value_is_still_shown_after_the_section_is_redrawn(node, tmp_path):
+    """It is still sent on Save, so the field must not look blank."""
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("shop", {"authentication": "basic", "username": "ann"},
+                                                 {"password", "a", "b"})]
+    edit = [{"click": ".rc-edit"}, {"fill": '[data-fid="secret-value:a"]', "value": "rotated"}]
+    for redraw in ([{"click": '[data-fid="secret-remove:b"]'}],
+                   [{"fill": "#rc-f-authentication", "value": "none", "change": True}]):
+        page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=edit + redraw,
+                             probe=['[data-fid="secret-value:a"]'])
+        assert probe(page, '[data-fid="secret-value:a"]')[0]["value"] == "rotated"

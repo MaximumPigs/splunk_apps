@@ -156,6 +156,38 @@ def test_the_endpoint_keeps_the_refresh_token_across_saves_and_drops_it_with_the
     assert realm_secrets(splunk, name) == ["client_secret"]
 
 
+def test_a_revoked_refresh_token_is_deleted_through_the_endpoint_and_no_refresh_is_tried(
+        collector, events, collector_log, mock_url, mock_client, account, splunk):
+    """With the token gone a run goes straight to the token request: no refusal, no WARNING
+    (test_a_refused_stored_refresh_token_falls_back_to_the_token_request shows the one there is
+    while it is stored)."""
+    name, _ = oauth(account, mock_url, mock_client, refresh_token="splktest-not-a-refresh-token-0003")
+    assert realm_secrets(splunk, name) == ["client_secret", "refresh_token"]
+    # An update replaces the settings, so they are all sent again; the client secret is kept.
+    client_id, _secret = mock_client
+    settings = dict(authentication="oauth", login_url=mock_url + "/auth/oauth/token",
+                    auth_request_params=token_params(client_id), refresh_grant_params=refresh_params(client_id))
+    # A top-level null keeps the token, and setting it while deleting it is refused.
+    answer = account.update(name, refresh_token=None, **settings)
+    assert answer["account"]["refresh_token_set"] is True
+    with pytest.raises(SplunkError) as refused:
+        account.update(name, refresh_token="splktest-another-0004", secrets={"refresh_token": None}, **settings)
+    assert refused.value.status == 400
+    assert "both set and deleted" in json.loads(refused.value.body)["messages"][0]["text"]
+    assert realm_secrets(splunk, name) == ["client_secret", "refresh_token"]
+    answer = account.update(name, secrets={"refresh_token": None}, **settings)
+    assert answer["account"]["refresh_token_set"] is False and answer["account"]["client_secret_set"] is True
+    assert realm_secrets(splunk, name) == ["client_secret"]
+    # Again, on an account that holds none: accepted, and nothing changes.
+    answer = account.update(name, secrets={"refresh_token": None}, **settings)
+    assert answer["account"]["refresh_token_set"] is False
+    assert realm_secrets(splunk, name) == ["client_secret"]
+    c = collector(collect_url="%s/auth/bearer?total=2" % mock_url, data_field="items", account=name)
+    events(c, 2)
+    lines = collector_log(c)
+    assert not [line for line in lines if "was refused" in line or " ERROR " in line], lines
+
+
 # ------------------------------------------------- what the write-back needs
 
 def probe_write(client, name, field="refresh_token", value="splktest-write-probe-0001"):

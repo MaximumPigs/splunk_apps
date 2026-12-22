@@ -145,6 +145,8 @@ refresh_grant_params = <JSON array>
 * Default: [{"name": "grant_type", "value": "refresh_token"}]
 * The secrets of an oauth account are `client_secret` (required) and `refresh_token` (optional,
 * an admin may set it, and a run saves each new one with rotate_refresh_token = true).
+* To clear a revoked refresh token, use Delete under Refresh token on the Configuration page's
+* account form, or send "secrets": {"refresh_token": null} in an update to the accounts endpoint.
 * Neither can be used as ${secret:...} in a template: the app sends them to the token server only.
 
 hmac_algorithm = sha256 | sha512 | sha1

@@ -592,6 +592,17 @@
     margin: 4px 0 0;
 }
 
+/* Room below for the button's focus ring, clear of the help text. */
+#restcollector-configuration .rc-secret-remove-row {
+    margin: 4px 0 8px;
+}
+
+/* A secret chosen for deletion takes no typing, and looks it, as a disabled button does. */
+#restcollector-configuration .rc-secret-input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
 #restcollector-configuration .rc-key-file-status:empty {
     display: none;
 }

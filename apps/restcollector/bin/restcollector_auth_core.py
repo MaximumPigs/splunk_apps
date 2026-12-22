@@ -107,6 +107,8 @@ TYPE_SECRETS = {"none": (), "basic": ("password",), "token": ("api_token",), "lo
                 "oauth": ("client_secret", "refresh_token"),
                 "google_service_account": ("service_account_key",), "hmac": ("hmac_key",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
+# The type secrets an account works without, and so the only ones a save may delete.
+OPTIONAL_SECRETS = {"oauth": ("refresh_token",)}
 
 # How the account form shows each setting (the REST endpoint sends this with the
 # accounts, so the page and the endpoint cannot disagree about a setting's name,
@@ -351,7 +353,8 @@ SECRET_FIELDS = {
         "label": "Refresh token",
         "help": "Optional. A refresh token to start from. Stored in Splunk's secret store and "
                 "never shown again. With Rotate refresh token on, each new one the server "
-                "returns is saved here. Leave it blank when editing to keep the stored one."},
+                "returns is saved here. Leave it blank when editing to keep the stored one, or use "
+                "Delete to remove it, for example when the server has revoked it."},
 }
 # Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
 # when its body or headers use ${password}, which the default body does.
@@ -1013,8 +1016,8 @@ def required_secrets(auth):
 
 def optional_secrets(auth):
     """The type secrets an account may hold and works without: an OAuth account's
-    refresh token (a save keeps it, and an admin may set it)."""
-    return ("refresh_token",) if auth.type == "oauth" else ()
+    refresh token (a save keeps it, and an admin may set or delete it)."""
+    return OPTIONAL_SECRETS.get(auth.type, ())
 
 
 def check_with_samples(auth):

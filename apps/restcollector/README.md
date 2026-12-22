@@ -189,7 +189,9 @@ not change collectors has neither tab: the read-only view shows the same few val
 * **Accounts**: the accounts of "Accounts" below. Add, edit and delete one; each type shows only its
   own settings, each with help text, checked as you type by the same rules the input uses. A
   password and a named secret are write-only: the page shows "set" or "not set", leaves a blank
-  password field as it is to keep the stored one, and never receives a value. Deleting an account
+  password field as it is to keep the stored one, and never receives a value. An OAuth account with
+  a stored refresh token has a **Delete** button under that field: it shows "Will be deleted when
+  you save" (**Keep** undoes it), and the token is removed when you save. Deleting an account
   that collectors use is refused, naming them. For a Google service account with a stored key, the
   list and the edit form show which one it is: its email address and key ID (see
   `google_service_account`).
@@ -1105,6 +1107,15 @@ one. Other secrets go in `secrets`, an object of names and values, where a value
 A secret is at most 8192 characters, an account holds at most 20 named secrets, and a request is at
 most 256 KiB. A secret name is 1 to 128 letters, digits, `.`, `_` or `-`, and `password`, `client_secret`,
 `api_token`, `refresh_token`, `service_account_key` and `hmac_key` are set with their own fields, not in `secrets`.
+The one exception: `"secrets": {"refresh_token": null}` in an update of an `oauth` account deletes its
+stored refresh token (and does nothing when none is stored). A top-level `"refresh_token": null` keeps
+it, and a request that both sets it and deletes it is refused. As with every update, send the
+account's settings too:
+
+```
+{"action": "update", "authentication": "oauth", "login_url": "https://idp.example.com/oauth/token",
+ "auth_request_params": "<as before>", "secrets": {"refresh_token": null}}
+```
 
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
@@ -1266,6 +1277,11 @@ token of the account idp was refused (HTTP 401, invalid_token); getting a token 
 instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
 answer that is not JSON or has no token) ends the run. A refresh token that the server returns is read
 from `refresh_token_field` (default `refresh_token`; a dotted path) and used for the rest of the run.
+
+**Clearing a revoked refresh token.** With rotation off nothing replaces a stored refresh token, so one
+the server has revoked is refused, with that WARNING, run after run. Delete it: edit the account, press
+**Delete** under **Refresh token** and save (or send the `null` shown in "Accounts"). Runs then make the
+token request directly. With rotation on, a refresh token the server returns later is stored again.
 
 **Rotation.** With `rotate_refresh_token = true` (a checkbox on the page; default false), each refresh
 token the server returns that differs from the one held is saved to the account's `refresh_token` secret,
@@ -1463,7 +1479,7 @@ refused (the line names the account whose user name and password to check), the 
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
 or the sign-in response is over 1 MiB. For `token`: a missing token names the account (`the account keyed has no secret api_token; set it on the account (see the README's Accounts)`), and a stored token that cannot be sent says why (`the API token of the account keyed cannot be used: it is blank; paste the token; set it again on the account`); both end the run before any request. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
-Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), the token is not refreshed early from `expires_in` (only on a 401), and a stored refresh token can be replaced, or removed by changing the account's token URL or type, but there is no button that only clears it.
+Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), and the token is not refreshed early from `expires_in` (only on a 401).
 
 ## What a role needs
 
