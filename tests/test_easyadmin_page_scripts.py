@@ -1935,6 +1935,84 @@ def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):
     assert "not shown; sort by State" not in page["root_text"]
 
 
+# Sorting the other way after selecting what was drawn puts selected rows past the cap (item 288). The
+# names sort "Errors per hour", m0000.., "Slow requests", and a click on the Name header reverses them.
+REVERSE = {"click": 'button[data-sort="name"]'}
+
+
+def cut_bar(node, tmp_path, extra, *steps):
+    page = run_page(node, tmp_path, "app_management", model=big_model(extra),
+                    steps=[TO_TABLE, {"check": SHOWN_TICK}] + list(steps), probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    return bar_text(page)
+
+
+def test_the_bar_says_how_many_selected_objects_are_past_the_table_cap(node, tmp_path):
+    # 1202 rows: the header tick takes "Errors per hour" and m0000-m0998. Reversed, the drawn
+    # thousand starts at "Slow requests" and ends at m0201, so m0000-m0200 and the first are cut.
+    text = cut_bar(node, tmp_path, 1200, REVERSE)
+    assert "1000 objects selected (202 not shown in the table)" in text, text
+    assert "hidden by the filters" not in text, text
+    # Nothing selected is cut in the first order, or once back in it.
+    assert "not shown" not in cut_bar(node, tmp_path, 1200)
+    assert "not shown" not in cut_bar(node, tmp_path, 1200, REVERSE, REVERSE)
+
+
+def test_the_bar_counts_one_selected_object_past_the_cap_and_none_at_the_cap(node, tmp_path):
+    # 1001 rows: the header tick leaves "Slow requests" out, and reversed it is "Errors per hour" that is cut.
+    text = cut_bar(node, tmp_path, 999, REVERSE)
+    assert "1000 objects selected (1 not shown in the table)" in text, text
+    # Exactly 1000 rows: every one is drawn, whichever way they are sorted.
+    text = cut_bar(node, tmp_path, 998, REVERSE)
+    assert "1000 objects selected" in text and "not shown" not in text, text
+
+
+def test_the_boxes_view_has_no_cap_so_the_bar_has_no_note(node, tmp_path):
+    text = cut_bar(node, tmp_path, 1200, REVERSE, {"click": 'button[data-fid="view:boxes"]'})
+    assert "1000 objects selected" in text and "not shown" not in text, text
+
+
+def test_an_object_a_filter_hides_is_not_also_counted_past_the_cap(node, tmp_path):
+    # The filter "m" leaves the 1200 macros: "Errors per hour" is hidden by it, and of the selected
+    # macros m0000-m0199 are past the cap once reversed.
+    narrow = {"fill": ".ea-filter", "value": "m"}
+    text = cut_bar(node, tmp_path, 1200, REVERSE, narrow)
+    assert "1000 objects selected (1 hidden by the filters) (200 not shown in the table)" in text, text
+    # The app filter hides every one of them: all hidden, none "not shown".
+    text = cut_bar(node, tmp_path, 1200, REVERSE, {"fill": ".ea-app-filter", "value": "no_such_app_zz"})
+    assert "1000 objects selected (1000 hidden by the filters)" in text and "not shown" not in text, text
+    # Narrowed to what fits the table, nothing is past the cap; widened again, the note is back.
+    fits = {"fill": ".ea-filter", "value": "m00"}
+    text = cut_bar(node, tmp_path, 1200, REVERSE, fits)
+    assert "not shown" not in text, text
+    text = cut_bar(node, tmp_path, 1200, REVERSE, fits, {"fill": ".ea-filter", "value": ""})
+    assert "(202 not shown in the table)" in text, text
+
+
+def test_a_staged_clone_past_the_cap_does_not_break_the_page_or_the_count(node, tmp_path):
+    # A clone's row has no object behind it. This one sorts just after "Slow requests", so both are past the cap.
+    model = big_model(1200)
+    slow = select_fid(node, tmp_path, "Slow requests", model=model)
+    steps = [{"check": '.ea-select[data-fid="%s"]' % slow},
+             {"click": '.ea-object-name[data-fid="%s"]' % slow.replace("sel:", "open:", 1)},
+             {"click": 'button[data-fid="panel-clone"]'}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, details=PANEL_DETAILS,
+                    probe=[BAR, "tr.ea-ghost"])
+    assert page["errors"] == [], failures(page)
+    assert "Showing the first 1000 of 1203 objects" in page["root_text"], "premise: the clone has a row"
+    assert page["probes"]["tr.ea-ghost"] == [], "premise: that row is past the cap"
+    assert "1 object selected (1 not shown in the table)" in bar_text(page), bar_text(page)
+
+
+def test_the_note_follows_the_ticks_made_after_the_table_is_drawn(node, tmp_path):
+    # A tick redraws the bar alone. Row 0 of the reversed table is "Slow requests", not yet selected;
+    # the last drawn row, m0201, is.
+    text = cut_bar(node, tmp_path, 1200, REVERSE, tick_step(0))
+    assert "1001 objects selected (202 not shown in the table)" in text, text
+    text = cut_bar(node, tmp_path, 1200, REVERSE, tick_step(999))
+    assert "999 objects selected (202 not shown in the table)" in text, text
+
+
 def test_the_table_scrolls_in_its_own_box_under_the_cap_message(node, tmp_path):
     # The header row stays in view only while the rows scroll inside a box (the stylesheet makes
     # its thead sticky); the cap message stays above that box, seen without scrolling.

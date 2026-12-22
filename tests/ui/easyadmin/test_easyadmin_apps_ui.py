@@ -2981,6 +2981,63 @@ def test_the_bar_says_how_many_selected_objects_the_filters_hide(open_view, macr
     assert _object(page, "search", first).locator(".ea-select").is_checked()
 
 
+def _stub_many_macros(page, count):
+    """Add ``count`` macros in search to the model, past the table's 1000-row cap.
+
+    They do not exist on the target: never Apply in a test that uses this.
+    """
+    import json
+
+    def stub(route):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+        if route.request.method != "GET" or "name" in query:
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        template = next(o for o in document["objects"] if o["type"] == "macro")
+        for i in range(count):
+            obj = json.loads(json.dumps(template))
+            obj.update(name="zz_cap_obj_%04d" % i, app="search", key="macro|cap|%d" % i)
+            document["objects"].append(obj)
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers={**response.headers, "content-type": "application/json"})
+
+    page.route("**/services/easyadmin/apps?**", stub)
+
+
+def test_the_bar_says_how_many_selected_objects_are_past_the_table_cap(open_view, macro, page, shot):
+    macro()   # the template the stubbed objects are copied from
+    _stub_many_macros(page, 1003)
+    _open(open_view)
+    _filter(page, "zz_cap_obj_")
+    _to_table(page)
+    page.locator(TABLE + " .ea-select-shown").check()
+    assert _bar_text(page) == "1000 objects selected"
+    # Reversed, the three that were not drawn come first and three ticked ones fall past the cap.
+    page.locator(TABLE + ' button[data-fid="sort:name"]').click()
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text(
+        "1000 objects selected (3 not shown in the table)")
+    assert _row(page, "zz_cap_obj_1002").count() == 1 and _row(page, "zz_cap_obj_0000").count() == 0
+    expect(page.locator(ROOT + " .ea-table-wrap .ea-message")).to_contain_text(
+        "Showing the first 1000 of 1003 objects")
+    shot(page, "app_management_bar_past_cap")
+    # The other theme: flip the class the page sets itself, as the table's theme test does.
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    assert _contrast(page.locator(ROOT + " .ea-selection strong")) >= 4.5
+    shot(page, "app_management_bar_past_cap_other_theme")
+    # Narrowed to what fits the table, every ticked one is drawn again and the note goes.
+    _filter(page, "zz_cap_obj_0")
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text("1000 objects selected")
+    _filter(page, "zz_cap_obj_")
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text(
+        "1000 objects selected (3 not shown in the table)")
+    # Boxes draws every object, so there is nothing to say.
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text("1000 objects selected")
+
+
 def test_table_keeps_the_filters_and_redraws_after_a_pause(open_view, macro):
     first, second = macro(), macro()
     page = _open(open_view)

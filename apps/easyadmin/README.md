@@ -1261,6 +1261,10 @@ tick every row between.`
   filters)`, because its buttons act on every selected object, hidden or not. The note counts an
   object as hidden when the name, owner, sharing or state filter, the type menu, the app filter or the
   built-in apps box keeps it off the page, and goes away when the filters show it again.
+- A ticked object can also sort past the 1000 rows drawn, for example when you tick every row shown
+  and then sort the other way. The bar says how many, for example `1000 objects selected (3 not shown
+  in the table)`, because its buttons act on those too. An object the filters hide is counted as
+  hidden only, never in both notes. Boxes has no such limit, so it has no such note.
 - A staged clone is not an object yet, so its row has an empty cell instead of a tick box.
 - Nothing can be dragged from the table; use **To app...**.
 

@@ -2001,30 +2001,38 @@ require([
         return $wrap.append($menu);
     }
 
-    // How many selected objects are not on show: the filters (matches) or the app filter and built-in
-    // switch hide them. The bar's buttons act on every selected object, hidden or not, so the bar says
-    // how many that is. Each object goes through matches() and appsOnShow(), the tests that draw
-    // the page, so the count cannot disagree with it. Walking the selection is O(selected); the O(model)
+    // Keys of the objects whose rows the table, as last drawn, left out past MAX_TABLE_ROWS. Which rows
+    // those are depends on the filters and the sort, so renderGrid empties it and renderTable fills it.
+    var pastCap = newMap();
+
+    // How many selected objects are not on show, and why: ``hidden`` by the filters (matches) or the app
+    // filter and built-in switch, ``cut`` for those that pass them but sort past the table's cap. The
+    // bar's buttons act on every selected object, seen or not, so the bar says how many are not. Each
+    // object goes through matches() and appsOnShow(), the tests that draw the page, so the count cannot
+    // disagree with it, and is counted once. Walking the selection is O(selected); the O(model)
     // appsOnShow runs only when a selected object's app is one the app filter or built-in switch hides,
     // because a box with staged changes stays on show whatever those say.
-    function hiddenSelectedCount() {
+    function unseenSelected() {
         var shownApps = null;
         var hiddenCount = 0;
+        var cutCount = 0;
         $.each(keys(state.selected), function (i, objKey) {
             var obj = state.byKey[objKey];
             if (!obj) { return; }
             if (!matches(obj)) { hiddenCount += 1; return; }
             var app = state.apps[appOf(obj)];
-            if (!app || (appMatches(app) && !(app.builtin && !state.showBuiltin))) { return; }
-            if (!shownApps) {
-                shownApps = newMap();
-                $.each(appsOnShow(objectsByApp(), hiddenStagedByApp()).shown, function (j, shown) {
-                    shownApps[shown.name] = true;
-                });
+            if (app && (!appMatches(app) || (app.builtin && !state.showBuiltin))) {
+                if (!shownApps) {
+                    shownApps = newMap();
+                    $.each(appsOnShow(objectsByApp(), hiddenStagedByApp()).shown, function (j, shown) {
+                        shownApps[shown.name] = true;
+                    });
+                }
+                if (!shownApps[app.name]) { hiddenCount += 1; return; }
             }
-            if (!shownApps[app.name]) { hiddenCount += 1; }
+            if (pastCap[objKey]) { cutCount += 1; }
         });
-        return hiddenCount;
+        return { hidden: hiddenCount, cut: cutCount };
     }
 
     function renderSelectionBar() {
@@ -2043,9 +2051,10 @@ require([
                 'another app (hold Ctrl, or Cmd on a Mac, to copy instead of moving).'));
             return $bar;
         }
-        var hiddenCount = hiddenSelectedCount();
+        var unseen = unseenSelected();
         $bar.append(el('strong', null, plural(count, 'object') + ' selected' +
-            (hiddenCount ? ' (' + hiddenCount + ' hidden by the filters)' : '')));
+            (unseen.hidden ? ' (' + unseen.hidden + ' hidden by the filters)' : '') +
+            (unseen.cut ? ' (' + unseen.cut + ' not shown in the table)' : '')));
         var $target = appOptions(el('select', 'ea-move-target').attr({ 'aria-label': 'Move or copy selected objects to app',
             'data-fid': 'move-target' }), '', 'To app...');
         $bar.append($target);
@@ -2679,7 +2688,9 @@ require([
             if (rows.length > MAX_TABLE_ROWS) {
                 // Above the table, so it is seen without scrolling past a thousand rows.
                 // A staged change past the cap is not drawn, and the toolbar still counts it: say so.
-                var staged = $.grep(rows.slice(MAX_TABLE_ROWS), function (row) { return row.state === 0; }).length;
+                var cut = rows.slice(MAX_TABLE_ROWS);
+                $.each(cut, function (i, row) { if (row.obj) { pastCap[row.obj.key] = true; } });
+                var staged = $.grep(cut, function (row) { return row.state === 0; }).length;
                 $wrap.append(el('p', 'ea-message ea-info', 'Showing the first ' + MAX_TABLE_ROWS + ' of ' +
                     rows.length + ' objects; narrow them with the filters.' + (staged ? ' ' +
                     plural(staged, 'row with a staged change is', 'rows with staged changes are') +
@@ -2704,6 +2715,7 @@ require([
     }
 
     function renderGrid() {
+        pastCap = newMap();
         var byApp = objectsByApp();
         var hidden = hiddenStagedByApp();
         var onShow = appsOnShow(byApp, hidden);
@@ -4589,9 +4601,11 @@ require([
         $panel.append(renderToolbar());
         if (state.restartNotice) { $panel.append(renderRestartNotice()); }
         $panel.append(renderMessages());
+        // Drawn before the bar, which counts the selected objects the table left out.
+        var $grid = renderGrid();
         $panel.append(renderSelectionBar());
         $panel.append(renderLegend());
-        $panel.append(renderGrid());
+        $panel.append($grid);
         buildPanel();
         restore(snap);
     }
