@@ -58,8 +58,9 @@ see "Troubleshooting".
 ## Pages
 
 The app has two pages, in this order in its navigation; **Inputs** is the default. Both follow
-your Splunk light or dark theme and can be used with the keyboard. They call the app's REST
-endpoints with your own session, so Splunk decides what you may do.
+your Splunk light or dark theme and can be used with the keyboard. A default or hint shown in an
+empty box is in the muted colour of the help text, so it does not read as something typed. They
+call the app's REST endpoints with your own session, so Splunk decides what you may do.
 
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,

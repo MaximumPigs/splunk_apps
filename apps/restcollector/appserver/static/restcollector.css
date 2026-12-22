@@ -238,6 +238,7 @@
 #restcollector-inputs summary:focus-visible,
 #restcollector-inputs input:focus-visible,
 #restcollector-inputs select:focus-visible,
+#restcollector-inputs textarea:focus-visible,
 #restcollector-inputs .rc-table-wrap:focus-visible,
 #restcollector-configuration a:focus-visible,
 #restcollector-configuration button:focus-visible,
@@ -266,6 +267,14 @@
 #restcollector-inputs .rc-filter {
     display: inline-block;
     width: 280px;
+}
+
+/* A blank field's placeholder often shows what blank means ("Authorization", the default), so it
+   is drawn like help text, never like a typed value. Opacity 1: Firefox otherwise fades it further. */
+#restcollector-inputs ::placeholder,
+#restcollector-configuration ::placeholder {
+    color: var(--rc-muted);
+    opacity: 1;
 }
 
 #restcollector-configuration .rc-checkbox {

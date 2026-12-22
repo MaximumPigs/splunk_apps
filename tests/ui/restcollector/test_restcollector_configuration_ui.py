@@ -20,7 +20,7 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
-from splk.sandbox import new_name
+from splk.sandbox import new_name, write_user_prefs
 
 import restcollector_sa_testkeys as sa_keys
 from restcollector_ui_helpers import APP, error_answer
@@ -491,6 +491,55 @@ def test_the_page_follows_the_users_theme_and_loads_its_data_once(open_view):
     assert len(fetched) == 1, "the accounts were fetched %d times: %r" % (len(fetched), fetched)
     classes = (page.locator(ROOT).get_attribute("class") or "").split()
     assert ("rc-dark" in classes) == (preference == "dark"), classes
+
+
+def _placeholders(page, root):
+    """[[colour, opacity]] of every placeholder under ``root``, as the browser draws it."""
+    return page.locator(root + " [placeholder]").evaluate_all(
+        "els => els.map(e => { const s = getComputedStyle(e, '::placeholder'); return [s.color, s.opacity]; })")
+
+
+def _colour(locator):
+    return locator.evaluate("e => getComputedStyle(e).color")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_placeholder_is_drawn_fainter_than_typed_text(sandbox, web, shot, theme):
+    """A blank field shows its default as a placeholder: it takes the muted colour of the help text on
+    both pages, not the typed text's. The pages follow the saved theme, so a throwaway admin holds each."""
+    name, password = sandbox.create_user(roles=["admin"], label="rcui_placeholder")
+    write_user_prefs(sandbox.client, name, {"theme": theme})
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY, settle_ms=1000)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-authentication").select_option("token")
+    page.locator("#rc-f-name").fill("orders_api")
+    header = page.locator("#rc-f-auth_header")
+    expect(header).to_have_attribute("placeholder", "Authorization")
+    shot(page, "configuration-account-form-placeholders-%s" % theme)
+    muted = _colour(page.locator(ROOT + " .rc-help").first)
+    assert muted != _colour(page.locator("#rc-f-name"))
+    drawn = _placeholders(page, ROOT)
+    assert len(drawn) >= 2 and all(one == [muted, "1"] for one in drawn), (muted, drawn)
+
+    # The Inputs page: the filter box, then the collector form's defaults.
+    inputs = "#restcollector-inputs"
+    web.open_view(page, APP, "inputs", ready_selector="%s table, %s .rc-empty" % (inputs, inputs),
+                  settle_ms=1000)
+    muted = _colour(page.locator(inputs + " .rc-intro"))
+    drawn = _placeholders(page, inputs)
+    assert drawn and all(one == [muted, "1"] for one in drawn), (muted, drawn)
+    page.locator(inputs + " .rc-add").click()
+    expect(page.locator("#rc-f-collect_url")).to_be_visible()
+    page.locator("#rc-f-collect_url").fill("https://api.example.com/v1/orders")
+    shot(page, "inputs-collector-form-placeholders-%s" % theme)
+    drawn = _placeholders(page, inputs)
+    assert len(drawn) >= 3 and all(one == [muted, "1"] for one in drawn), (muted, drawn)
 
 
 # ------------------------------------------------------------------- HMAC
