@@ -15,6 +15,7 @@ import pytest
 
 import restcollector_auth_core as auth
 import restcollector_core as core
+import restcollector_discovercore as discovercore
 import restcollector_sa_testkeys as keys
 
 SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
@@ -329,6 +330,79 @@ def test_a_collector_of_a_google_account_may_use_token_and_not_the_authorization
                                 authentication=account.type, has_account=True)
     with pytest.raises(core.SettingError):
         auth.check_against_collector(account, clash)
+
+
+KEY_REFUSED = ("the secret service_account_key of a Google service account signs the token request "
+               "only; it cannot be used in a template")
+USE = "${secret:service_account_key}"
+
+
+def pair(name, value):
+    return json.dumps([{"name": name, "value": value}])
+
+
+def collector_of(account, **more):
+    return core.parse_settings(dict({"collect_url": URL}, **more), authentication=account.type,
+                               has_account=True)
+
+
+@pytest.mark.parametrize("setting,more", [
+    ("collect_url", {"collect_url": URL + "?k=" + USE}),
+    ("collect_params", {"collect_params": pair("k", USE)}),
+    ("collect_params", {"collect_params": pair(USE, "v")}),
+    ("collect_headers", {"collect_headers": pair("X-K", USE)}),
+    ("collect_body", {"collect_method": "post_with_body", "collect_body": "k=" + USE}),
+    ("collect_body", {"collect_method": "other", "collect_verb": "PUT", "collect_body": USE}),
+    # A branch no sample value takes, and a filtered value: found in the parsed template.
+    ("collect_params", {"collect_params": pair("k", "${if earliest == 0 then secret:service_account_key}")}),
+    ("collect_params", {"collect_params": pair("k", "${secret:service_account_key|base64}")}),
+    ("collect_params", {"collect_params": pair("k", "${latest}-" + USE)}),
+], ids=["url", "param value", "param name", "header", "body", "body other verb", "untaken branch",
+        "filtered", "second placeholder"])
+def test_a_collector_template_that_reads_the_key_is_refused_naming_the_setting(setting, more):
+    account = auth.parse_account(google())
+    settings = collector_of(account, **more)
+    with pytest.raises(core.SettingError) as info:
+        auth.check_against_collector(account, settings)
+    assert info.value.setting == setting and str(info.value) == setting + ": " + KEY_REFUSED
+
+
+@pytest.mark.parametrize("more", [
+    {"collect_params": pair("k", "${secret:other}")},
+    {"collect_params": pair("k", "$${secret:service_account_key}")},
+    {"collect_params": pair("service_account_key", "v")},
+    # splunkd finds a secret by its exact name only, so this is another (named) secret.
+    {"collect_params": pair("k", "${secret:Service_Account_Key}")},
+    # A body that collect_method does not send is never rendered.
+    {"collect_body": USE},
+    {"collect_method": "post", "collect_body": USE},
+], ids=["another secret", "literal", "a parameter of that name", "another case", "body unsent by get",
+        "body unsent by post"])
+def test_a_collector_that_never_reads_the_key_is_accepted(more):
+    account = auth.parse_account(google())
+    auth.check_against_collector(account, collector_of(account, **more))
+
+
+def test_another_account_type_may_use_a_secret_called_service_account_key():
+    account = auth.parse_account({"authentication": "none"})
+    auth.check_against_collector(account, collector_of(account, collect_params=pair("k", USE)))
+
+
+@pytest.mark.parametrize("setting,more", [
+    ("discover_url", {"discover_url": URL + "?k=" + USE}),
+    ("discover_params", {"discover_params": pair("k", USE)}),
+    ("discover_headers", {"discover_headers": pair("X-K", USE)}),
+    ("discover_body", {"discover_method": "post_with_body", "discover_body": USE}),
+], ids=["url", "params", "headers", "body"])
+def test_a_discover_template_that_reads_the_key_is_refused_naming_the_setting(setting, more):
+    account = auth.parse_account(google())
+    raw = dict({"collect_url": URL + "/${id}", "discover_type": "http_request", "discover_url": URL}, **more)
+    settings = core.parse_settings(raw, item_fields=True, authentication=account.type, has_account=True)
+    with pytest.raises(core.SettingError) as info:
+        discovercore.parse_discover(raw, settings, account)
+    assert info.value.setting == setting and str(info.value) == setting + ": " + KEY_REFUSED
+    # With the account's type unknown at save, the check is left to the run.
+    discovercore.parse_discover(raw, settings, None)
 
 
 # ---------------------------------------------------------------- session

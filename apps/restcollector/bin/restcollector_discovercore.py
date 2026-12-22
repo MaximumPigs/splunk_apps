@@ -349,6 +349,7 @@ def parse_discover(raw, settings, auth=None):
                 shown = [h for h in auth_core.auth_headers(auth) if h.lower() == name.lower()][0]
                 raise SettingError("discover_headers", "the %s header is set by authentication; "
                                                        "remove it from the headers" % shown)
+        auth_core.refuse_reserved_secrets(auth.type, request)
     return Discover(kind, None, data_field, item_field, request, pagination, fmt, removals, uses)
 
 

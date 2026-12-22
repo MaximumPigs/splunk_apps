@@ -11,8 +11,9 @@ import pytest
 import restcollector as rc
 import restcollector_core as core
 import restcollector_sa_testkeys as keys
-from test_restcollector_input import (  # noqa: F401  (env is a fixture)
-    NOW, FakeWriter, Reply, Transport, env, log_text, run, sent, state_file)
+from test_restcollector_input import (  # noqa: F401  (env and validating are fixtures)
+    NOW, AccountDefinition, FakeWriter, Reply, Transport, env, log_text, run, sent, state_file,
+    validating)
 import os
 
 SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
@@ -112,13 +113,34 @@ def test_a_missing_key_names_the_account(env):
     assert not ok and "the account orders has no secret service_account_key" in log_text(env)
 
 
+KEY_PARAMS = '[{"name":"k","value":"${secret:service_account_key}"}]'
+
+
 def test_a_template_cannot_read_the_key(env):
-    params = dict(GOOGLE, collect_params='[{"name":"k","value":"${secret:service_account_key}"}]')
-    transport = Transport(token_reply())
-    ok, _ = run(env, transport, params, secrets=secrets())
-    assert not ok and "cannot be used in a template" in log_text(env)
-    assert len(transport.requests) <= 1
-    assert all("private_key" not in (r[0].data or b"").decode() for r in transport.requests)
+    """A collector saved before the save-time check, or written into the conf by hand."""
+    params = dict(GOOGLE, collect_params=KEY_PARAMS)
+    transport = Transport()
+    ok, writer = run(env, transport, params, secrets=secrets())
+    assert not ok and writer.events == []
+    assert ("collect_params: the secret service_account_key of a Google service account signs the "
+            "token request only; it cannot be used in a template") in log_text(env)
+    # Refused with the settings, so not even the token is asked for.
+    assert transport.requests == []
+
+
+@pytest.mark.parametrize("setting,more", [
+    ("collect_params", {"collect_params": KEY_PARAMS}),
+    ("discover_params", {"collect_url": API + "/${id}", "discover_type": "http_request",
+                         "discover_url": API, "discover_params": KEY_PARAMS}),
+], ids=["collect", "discover"])
+def test_saving_a_collector_that_reads_the_key_is_refused(validating, setting, more):
+    accounts, _ = validating
+    accounts["orders"] = {"authentication": "google_service_account", "scopes": SCOPE}
+    params = dict({"collect_url": API, "account": "orders"}, **more)
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(AccountDefinition(**params))
+    assert str(info.value) == (setting + ": the secret service_account_key of a Google service "
+                               "account signs the token request only; it cannot be used in a template")
 
 
 class Capture(logging.Handler):

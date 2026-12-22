@@ -591,11 +591,53 @@ def account_type(raw):
     return kind
 
 
+# The secrets of an account that no template of its collectors may read, by account type, with what
+# the refusal says. The save-time check and the run's resolver both read this table, so the form and
+# the log say the same thing.
+RESERVED_SECRETS = {
+    # The key only signs the token request: a template that could read it would send the private
+    # key to the API being collected.
+    "google_service_account": {
+        "service_account_key": "the secret service_account_key of a Google service account signs "
+                               "the token request only; it cannot be used in a template"},
+}
+
+
+def _request_templates(settings):
+    """``(setting name, text)`` of every template the collect or discover request of ``settings``
+    renders."""
+    prefix = settings.prefix
+    yield prefix + "_url", settings.collect_url
+    for name, value in settings.params:
+        yield prefix + "_params", name
+        yield prefix + "_params", value
+    for _, value in settings.headers:
+        yield prefix + "_headers", value
+    # A body left over under another collect_method is never rendered.
+    if settings.method in ("post_with_body", "other"):
+        yield prefix + "_body", settings.body
+
+
+def refuse_reserved_secrets(kind, settings):
+    """Raise ``SettingError``, naming the setting, when a template of ``settings`` (a
+    ``core.parse_settings`` result) reads a secret that an account of type ``kind`` keeps to
+    itself. The parsed templates are read, not rendered, so a branch the sample values do not
+    take counts too."""
+    reserved = RESERVED_SECRETS.get(kind)
+    if not reserved:
+        return
+    for setting, text in _request_templates(settings):
+        for name in sorted(template.parse_template(text).secret_names):
+            if name in reserved:
+                raise core.SettingError(setting, reserved[name])
+
+
 def check_against_collector(auth, settings, pagination=None):
     """What an account and a collector must agree on: the header the account
     sets for the collector's requests must not also be one of its headers,
-    because a second one would be replaced without a word; and a token that the
-    account sends in the body must have a place in what the collector sends.
+    because a second one would be replaced without a word; a token that the
+    account sends in the body must have a place in what the collector sends; and
+    no template may read a secret the account keeps to itself.
 
     ``settings`` is the collector's ``core.parse_settings`` result and ``pagination`` its
     ``parse_pagination`` result."""
@@ -604,6 +646,8 @@ def check_against_collector(auth, settings, pagination=None):
     if auth.type != "none":
         for name in auth_headers(auth):
             _refuse_header_clash(settings, name)
+    # After the header clash: removing a clashing header settles both.
+    refuse_reserved_secrets(auth.type, settings)
 
 
 def _uses_token(text):
@@ -1744,11 +1788,9 @@ class AuthSession(object):
     # secrets ---------------------------------------------------------
     def resolver(self, name):
         """For ``${secret:<name>}``: read once per run, then cached."""
-        if self.type == "google_service_account" and name == "service_account_key":
-            # The key only signs the token request: a template that could read
-            # it would send the private key to the API being collected.
-            raise AuthError("the secret service_account_key of a Google service account signs "
-                            "the token request only; it cannot be used in a template")
+        reserved = RESERVED_SECRETS.get(self.type, {})
+        if name in reserved:
+            raise AuthError(reserved[name])
         if self.type == "oauth" and name in ("client_secret", "refresh_token"):
             # Both are sent to the token server by the app itself: a template that
             # could read one would send it to the API being collected.

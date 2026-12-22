@@ -17,6 +17,7 @@ import time
 import pytest
 from playwright.sync_api import expect
 
+import restcollector_sa_testkeys as sa_keys
 from splk.sandbox import modinput_name, new_name
 
 from restcollector_ui_helpers import APP, SCHEME, is_disabled
@@ -221,6 +222,30 @@ def test_a_template_the_server_refuses_lands_beside_the_url_and_keeps_what_was_t
     expect(_field(page, "collect_url")).to_have_value(URL + "/${nope}")
     expect(_field(page, "collect_url")).to_have_attribute("aria-invalid", "true")
     shot(page, "collector-form-refused")
+    assert inputs(name) is None
+
+
+def test_a_template_that_reads_a_google_key_is_refused_beside_the_parameters(
+        open_view, sandbox, inputs, accounts, shot):
+    account = accounts.create(authentication="google_service_account",
+                              scopes="https://www.googleapis.com/auth/admin.directory.user.readonly",
+                              service_account_key=sa_keys.key_file_json(2048))
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "account").select_option(account)
+    typed = '[{"name":"k","value":"${secret:service_account_key}"}]'
+    _field(page, "collect_params").fill(typed)
+    page.locator(ROOT + " .rc-save").click()
+    refused = ("collect_params: the secret service_account_key of a Google service account signs the "
+               "token request only; it cannot be used in a template")
+    expect(page.locator("#rc-f-collect_params-error")).to_contain_text(refused)
+    expect(page.locator(ROOT + " .rc-form-buttons .rc-save-error")).to_contain_text(refused)
+    expect(_field(page, "collect_params")).to_have_value(typed)
+    expect(_field(page, "collect_params")).to_have_attribute("aria-invalid", "true")
+    shot(page, "collector-form-google-key-refused")
     assert inputs(name) is None
 
 

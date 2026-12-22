@@ -382,6 +382,7 @@ class _Parser:
         # [(root, position)] of each path with more than one field after the
         # root, for a root whose values have no fields of their own.
         self.deep_uses = []
+        self.secret_names = []
 
     # -- helpers
 
@@ -512,6 +513,7 @@ class _Parser:
                           % MAX_SECRET_NAME_LENGTH)
             self.pos = match.end()
             self.uses.append(("secret", start + 1))
+            self.secret_names.append(match.group())
             return _Secret(match.group(), start + 1)
         segments = []
         self.pos += len(word)
@@ -660,8 +662,10 @@ class _Parser:
 class Template:
     """A parsed text with placeholders. ``render(context)`` returns text."""
 
-    def __init__(self, parts, root_uses, field_uses=(), deep_uses=()):
+    def __init__(self, parts, root_uses, field_uses=(), deep_uses=(), secret_names=()):
         self.parts = parts
+        # The <name> of every ${secret:<name>}, a branch no run has taken included.
+        self.secret_names = frozenset(secret_names)
         self.deep_uses = list(deep_uses)
         # [(root name, 1-based position)] in the order they appear, so a
         # caller can refuse a root with the position of its first use.
@@ -703,7 +707,7 @@ def parse_template(text):
     ``$${`` is a literal ``${``; a ``$`` not followed by ``{`` is literal text,
     so existing URLs with a ``$`` in them are unchanged.
     """
-    parts, literal, uses, field_uses, deep_uses = [], [], [], [], []
+    parts, literal, uses, field_uses, deep_uses, secret_names = [], [], [], [], [], []
     count = 0
     index = 0
     while index < len(text):
@@ -727,13 +731,14 @@ def parse_template(text):
             uses.extend(parser.uses)
             field_uses.extend(parser.field_uses)
             deep_uses.extend(parser.deep_uses)
+            secret_names.extend(parser.secret_names)
             index = parser.pos
         else:
             literal.append("$")
             index = found + 1
     if literal:
         parts.append("".join(literal))
-    return Template([p for p in parts if p != ""], uses, field_uses, deep_uses)
+    return Template([p for p in parts if p != ""], uses, field_uses, deep_uses, secret_names)
 
 
 def parse_condition(text):

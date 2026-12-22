@@ -1344,10 +1344,12 @@ with a message naming the two hosts. This is deliberate: a key file is text anyo
 without the pin an edited `token_uri` would send a signed JWT, which Google accepts for up to an
 hour, to a host you never meant to trust. The private key, the JWT and the access token are never
 written to a log, an event, an error message or the page. `${secret:service_account_key}` cannot
-be used in a collector's templates, because it would send the private key to the API being
-collected: saving such a collector is not refused, but each run ends with `the secret
-service_account_key of a Google service account signs the token request only; it cannot be used
-in a template` before any collect request is sent (`${secret:<other name>}` still works).
+be used in a collector's collect or discover templates, because it would send the private key to the
+API being collected. Saving such a collector is refused, as is a test run of it, naming the setting,
+for example `collect_params: the secret service_account_key of a Google service account signs the
+token request only; it cannot be used in a template`. A collector that already holds one (its
+account was changed to this type after it was saved, say) fails its next run with the same message,
+before any request is sent. `${secret:<other name>}` still works.
 
 A refused token request ends the run with one ERROR line: `the token request was refused (HTTP 400,
 invalid_grant); check ...` names Google's OAuth error code and what to check, but only for the codes
