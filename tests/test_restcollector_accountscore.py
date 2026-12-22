@@ -80,8 +80,8 @@ def call(gateway, method, name=None, body=None, log=None):
     return ac.handle_request(method, name, raw, gateway, user="alice", log=log)
 
 
-def create(gateway, **body):
-    return call(gateway, "POST", None, dict({"action": "create"}, **body))
+def create(gateway, log=None, **body):
+    return call(gateway, "POST", None, dict({"action": "create"}, **body), log=log)
 
 
 def message(payload):
@@ -595,6 +595,19 @@ GOOGLE = {"name": "g", "authentication": "google_service_account", "scopes": SCO
           "service_account_key": KEY_TEXT}
 
 
+KEY_ID = sa_keys.key_file(2048)["private_key_id"]
+OTHER_EMAIL = "rotated@example-project.iam.gserviceaccount.com"
+OTHER_KEY_ID = "fedcba9876543210fedcba9876543210fedcba98"
+OTHER_KEY = sa_keys.key_file_json(4096, client_email=OTHER_EMAIL, private_key_id=OTHER_KEY_ID)
+KEEP = {"action": "update", "authentication": "google_service_account", "scopes": "a"}
+IDENTITY_NAMES = ("service_account_email", "service_account_key_id")
+
+
+def identity(mapping):
+    """The (email, key ID) an answer or a conf stanza holds; None for one that is not there."""
+    return tuple(mapping.get(name) for name in IDENTITY_NAMES)
+
+
 def key_runs(text):
     """Every 16-character run of the key's private part (base64 body, JSON-escaped PEM)."""
     pem = sa_keys.pem(2048)
@@ -609,8 +622,11 @@ def test_create_google_stores_the_settings_and_the_key_whole_as_compact_json():
     assert payload == {"account": {
         "name": "g", "authentication": "google_service_account", "scopes": "a b",
         "subject": "boss@example.com", "service_account_key_set": True,
+        "service_account_email": sa_keys.EMAIL, "service_account_key_id": KEY_ID,
         "secret_names": ["service_account_key"]}}
-    assert set(g.accounts["g"]) == {"authentication", "scopes", "subject"}
+    assert set(g.accounts["g"]) == {"authentication", "scopes", "subject",
+                                    "service_account_email", "service_account_key_id"}
+    assert identity(g.accounts["g"]) == (sa_keys.EMAIL, KEY_ID)
     stored = g.secrets[("g", "service_account_key")]
     assert "\n" not in stored and stored.isascii() and json.loads(stored) == sa_keys.key_file(2048)
     for run in key_runs(KEY_TEXT):
@@ -729,3 +745,156 @@ def test_the_audit_and_every_answer_hold_no_key_material_on_create_update_and_re
     for run in key_runs(KEY_TEXT) | {body[i:i + 16] for i in range(0, 1500, 5)}:
         assert run not in blob
     assert "accounts endpoint: alice created account g (google_service_account; secrets set: service_account_key)" in lines
+
+
+# ------------------------------------------ which service account and key are stored
+
+def test_every_answer_names_the_service_account_and_key_that_are_stored():
+    g = Gateway()
+    create(g, **GOOGLE)
+    assert identity(call(g, "GET", "g")[1]["account"]) == (sa_keys.EMAIL, KEY_ID)
+    assert identity(call(g, "GET")[1]["accounts"][0]) == (sa_keys.EMAIL, KEY_ID)
+
+
+def test_a_blank_key_keeps_the_recorded_identity_and_a_new_key_replaces_it():
+    g = Gateway()
+    create(g, **GOOGLE)
+    status, payload = call(g, "POST", "g", dict(KEEP, service_account_key=""))
+    assert status == 200 and identity(payload["account"]) == (sa_keys.EMAIL, KEY_ID)
+    assert identity(g.accounts["g"]) == (sa_keys.EMAIL, KEY_ID)
+    status, payload = call(g, "POST", "g", dict(KEEP, service_account_key=OTHER_KEY))
+    assert status == 200 and identity(payload["account"]) == (OTHER_EMAIL, OTHER_KEY_ID)
+    assert identity(g.accounts["g"]) == (OTHER_EMAIL, OTHER_KEY_ID)
+
+
+@pytest.mark.parametrize("to", [{"authentication": "none"},
+                                {"authentication": "basic", "username": "u", "password": PASSWORD}],
+                         ids=["none", "basic"])
+def test_a_change_of_type_removes_the_recorded_identity(to):
+    g = Gateway()
+    create(g, **GOOGLE)
+    status, payload = call(g, "POST", "g", dict({"action": "update"}, **to))
+    assert status == 200, message(payload)
+    assert identity(payload["account"]) == (None, None)
+    assert identity(g.accounts["g"]) == ("", "")
+
+
+@pytest.mark.parametrize("key_id", [None, "", "a b", 5, "x" * 129], ids=["absent", "empty", "space", "number", "long"])
+def test_a_key_file_with_no_usable_key_id_is_saved_with_the_email_alone(key_id):
+    g = Gateway()
+    status, payload = create(g, **dict(GOOGLE, service_account_key=sa_keys.key_file_json(2048, private_key_id=key_id)))
+    assert status == 201, message(payload)
+    assert identity(payload["account"]) == (sa_keys.EMAIL, "")
+    assert identity(g.accounts["g"]) == (sa_keys.EMAIL, "")
+
+
+def test_left_over_values_are_not_shown_for_a_key_that_was_never_parsed():
+    # A named secret that happens to be called service_account_key, on a none account, then
+    # changed to google with no key sent: nothing says which key that is.
+    g = Gateway()
+    create(g, name="n", authentication="none")
+    g.accounts["n"].update(service_account_email="old@x.co", service_account_key_id="old")
+    g.secrets[("n", "service_account_key")] = "the admins own value"
+    status, payload = call(g, "POST", "n", KEEP)
+    assert status == 200, message(payload)
+    assert identity(payload["account"]) == ("", "") and identity(g.accounts["n"]) == ("", "")
+
+
+def test_the_public_view_shows_an_identity_only_beside_a_stored_key():
+    conf = {"authentication": "google_service_account", "service_account_email": "a@x.co",
+            "service_account_key_id": "k1"}
+    assert identity(ac.to_public("g", conf, {"service_account_key"})) == ("a@x.co", "k1")
+    assert identity(ac.to_public("g", conf, set())) == ("", "")
+    bare = {"authentication": "google_service_account"}
+    assert identity(ac.to_public("g", bare, {"service_account_key"})) == ("", "")
+    assert identity(ac.to_public("b", dict(conf, authentication="basic"), {"password"})) == (None, None)
+
+
+@pytest.mark.parametrize("field", IDENTITY_NAMES)
+@pytest.mark.parametrize("value", ["forged@x.co", ""], ids=["value", "blank"])
+def test_a_request_can_never_name_the_identity(field, value):
+    words = "%s is written by the endpoint from the key file and cannot be sent; leave it out." % field
+    g = Gateway()
+    status, payload = create(g, **dict(GOOGLE, **{field: value}))
+    assert (status, message(payload)) == (400, words)
+    status, payload = create(g, **dict(BASIC, **{field: value}))
+    assert (status, message(payload)) == (400, words)
+    assert g.accounts == {} and g.secrets == {}
+    create(g, **GOOGLE)
+    before = dict(g.accounts["g"])
+    status, payload = call(g, "POST", "g", dict(KEEP, **{field: value}))
+    assert (status, message(payload)) == (400, words) and g.accounts["g"] == before
+
+
+def test_a_key_that_cannot_be_saved_leaves_the_identity_unrecorded_never_wrong():
+    g = Gateway()
+    create(g, **GOOGLE)
+    old = g.secrets[("g", "service_account_key")]
+    g.fail_on["write_secret"] = 500
+    status, payload = call(g, "POST", "g", dict(KEEP, service_account_key=OTHER_KEY))
+    assert status == 503 and g.secrets[("g", "service_account_key")] == old
+    assert identity(g.accounts["g"]) == ("", "")
+    del g.fail_on["write_secret"]
+    assert identity(call(g, "GET", "g")[1]["account"]) == ("", "")
+
+
+def test_an_identity_that_cannot_be_recorded_says_so_and_how_to_record_it():
+    g = Gateway()
+    create(g, **GOOGLE)
+    original, seen = g.update, []
+
+    def second_update_fails(name, settings):
+        seen.append(settings)
+        if len(seen) == 2:
+            raise auth.AccountStoreError(500)
+        original(name, settings)
+    g.update = second_update_fails
+    lines = []
+    status, payload = call(g, "POST", "g", dict(KEEP, service_account_key=OTHER_KEY), log=lines.append)
+    assert status == 503
+    assert message(payload) == (
+        "The settings and secrets of g were saved, but which service account and key are now stored "
+        "could not be recorded (HTTP 500). Paste or choose the key file again and save to record it.")
+    assert json.loads(g.secrets[("g", "service_account_key")])["client_email"] == OTHER_EMAIL
+    assert identity(g.accounts["g"]) == ("", "")
+    assert lines == ["accounts endpoint: alice changed account g (google_service_account; "
+                     "service_account_key set) but could not record which key is stored: the store "
+                     "answered HTTP 500"]
+
+
+def test_a_new_account_whose_key_cannot_be_saved_leaves_no_identity_behind():
+    g = Gateway()
+    g.fail_on["write_secret"] = 500
+    status, _ = create(g, **GOOGLE)
+    assert status == 503 and g.accounts == {}
+
+
+def test_a_key_changed_directly_in_the_store_does_not_change_the_recorded_identity():
+    # Listing and reading accounts never reads a secret to work out which key it is.
+    g = Gateway()
+    create(g, **GOOGLE)
+    g.secrets[("g", "service_account_key")] = OTHER_KEY
+    assert identity(call(g, "GET", "g")[1]["account"]) == (sa_keys.EMAIL, KEY_ID)
+
+
+def test_a_roll_back_that_fails_too_leaves_no_identity_beside_a_left_over_key():
+    g = Gateway()
+    g.secrets[("g", "service_account_key")] = OTHER_KEY  # left by an account removed by hand
+    g.fail_on["write_secret"] = 500
+    g.fail_on["delete"] = 500
+    status, _ = create(g, **GOOGLE)
+    assert status == 503 and "g" in g.accounts
+    assert identity(call(g, "GET", "g")[1]["account"]) == ("", "")
+
+
+def test_a_new_account_whose_identity_cannot_be_recorded_is_created_without_it():
+    g = Gateway()
+    g.fail_on["update"] = 500
+    lines = []
+    status, payload = create(g, log=lines.append, **GOOGLE)
+    assert status == 201, message(payload)
+    assert identity(payload["account"]) == ("", "") and payload["account"]["service_account_key_set"] is True
+    assert ("g", "service_account_key") in g.secrets
+    assert lines == [
+        "accounts endpoint: alice could not record which key account g holds: the store answered HTTP 500",
+        "accounts endpoint: alice created account g (google_service_account; secrets set: service_account_key)"]

@@ -34,12 +34,13 @@ from splunklib import binding, client
 
 import restcollector_secrets as secrets
 from restcollector_auth_core import (
-    ACCOUNT_SETTING_NAMES, REALM_PREFIX, AccountStoreError, account_realm, entity_name)
+    ACCOUNT_SETTING_NAMES, KEY_IDENTITY_NAMES, REALM_PREFIX, AccountStoreError, account_realm,
+    entity_name)
 
 CONF = "restcollector_accounts"
 INPUT_KIND = "restcollector"
 PATH_STANZAS = "configs/conf-" + CONF
-READ_KEYS = ("authentication",) + ACCOUNT_SETTING_NAMES
+READ_KEYS = ("authentication",) + ACCOUNT_SETTING_NAMES + KEY_IDENTITY_NAMES
 
 
 def _quoted(text):

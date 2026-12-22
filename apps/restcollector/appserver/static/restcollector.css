@@ -596,6 +596,32 @@
     display: none;
 }
 
+/* Which service account and key is stored, in the table and under the key field. The width
+   cap keeps a long email from squeezing the Name column; it still fits "Key ID: " and 40 hex. */
+#restcollector-configuration .rc-key-identity {
+    max-width: 52ch;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+/* Space below, so the key ID is not read as part of the help that follows it. */
+#restcollector-configuration .rc-field .rc-key-identity {
+    margin: 4px 0 8px;
+}
+
+#restcollector-configuration .rc-key-identity:empty {
+    display: none;
+}
+
+#restcollector-configuration .rc-key-email {
+    color: var(--rc-fg);
+}
+
+#restcollector-configuration .rc-key-id,
+#restcollector-configuration .rc-key-note {
+    color: var(--rc-muted);
+}
+
 /* ------------------------------------------- the collector form (Inputs page) */
 
 /* The form opens in place of the list; the list is kept, only hidden, so Cancel returns to the

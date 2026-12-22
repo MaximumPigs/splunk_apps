@@ -961,10 +961,17 @@ GOOGLE_SELECT = {"fill": "#rc-f-authentication", "value": "google_service_accoun
 GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"
 
 
-def google_account(held=True):
-    return accountscore.to_public(
-        "gsa", {"authentication": "google_service_account", "scopes": GOOGLE_SCOPE, "subject": "boss@example.com"},
-        {"service_account_key"} if held else set())
+EMAIL = sa_keys.EMAIL
+KEY_ID = "0123456789abcdef0123456789abcdef01234567"
+NEW_EMAIL = "rotated@example-project.iam.gserviceaccount.com"
+NEW_KEY_ID = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def google_account(held=True, email=EMAIL, key_id=KEY_ID):
+    conf = {"authentication": "google_service_account", "scopes": GOOGLE_SCOPE, "subject": "boss@example.com"}
+    if email:
+        conf.update(service_account_email=email, service_account_key_id=key_id)
+    return accountscore.to_public("gsa", conf, {"service_account_key"} if held else set())
 
 
 def test_choosing_google_service_account_draws_scopes_subject_and_the_key_field_with_a_file_button(node, tmp_path):
@@ -1040,9 +1047,9 @@ def test_the_list_row_shows_the_type_and_that_the_key_is_set(node, tmp_path):
     answer = accounts_answer()
     answer["accounts"].append(google_account())
     page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, probe=[
-        '[data-name="gsa"] .rc-auth', '[data-name="gsa"] .rc-secrets-cell'])
+        '[data-name="gsa"] .rc-auth', '[data-name="gsa"] .rc-secrets-cell .rc-secret'])
     assert texts(page, '[data-name="gsa"] .rc-auth') == ["Google service account"]
-    assert texts(page, '[data-name="gsa"] .rc-secrets-cell') == ["Service account key (JSON): set"]
+    assert texts(page, '[data-name="gsa"] .rc-secrets-cell .rc-secret') == ["Service account key (JSON): set"]
 
 
 def test_a_refusal_from_the_endpoint_is_shown_beside_the_key_field_and_the_typing_is_kept(node, tmp_path):
@@ -1366,3 +1373,195 @@ def test_changing_where_the_token_goes_keeps_the_problem_of_another_field(node, 
         {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, TOKEN_SELECT, BODY_CHOICE],
         probe=["#rc-f-name-error"])
     assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+
+
+# --------------------------------------------- which service account and key are stored
+
+ROW = '[data-name="gsa"] '
+FORM = '.rc-form [data-field="service_account_key"] '
+IDENTITY = [ROW + ".rc-key-email", ROW + ".rc-key-id", ROW + ".rc-key-note", FORM + ".rc-key-email",
+            FORM + ".rc-key-id", FORM + ".rc-key-note", ".rc-key-identity"]
+EDIT = {"click": '[data-name="gsa"] .rc-edit'}
+NOT_RECORDED_ROW = "Identity not recorded: save the key again to record it."
+NOT_RECORDED_FORM = ("The service account of the stored key is not recorded. Paste or choose its key file again "
+                     "and save to record it.")
+RELOAD = "Reload the page to see which key is stored."
+
+
+def shown(page, where):
+    """(email, key ID, note) lines shown under ``where`` (the table row or the form)."""
+    return tuple(texts(page, where + selector) for selector in (".rc-key-email", ".rc-key-id", ".rc-key-note"))
+
+
+def with_google(account):
+    answer = accounts_answer()
+    answer["accounts"].append(account)
+    return {ACCOUNTS: {"json": answer}}
+
+
+def identity_page(node, tmp_path, account, steps=(), **more):
+    page = configuration(node, tmp_path, with_google(account), steps=list(steps), probe=IDENTITY + [
+        ".rc-form-error", "#rc-f-service_account_key", '[data-name="shop"] .rc-key-identity'], **more)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_the_row_and_the_edit_form_name_the_stored_service_account_and_its_whole_key_id(node, tmp_path):
+    page = identity_page(node, tmp_path, google_account())
+    assert shown(page, ROW) == ([EMAIL], ["Key ID: " + KEY_ID], [])
+    assert probe(page, '[data-name="shop"] .rc-key-identity') == []
+    page = identity_page(node, tmp_path, google_account(), [EDIT])
+    assert shown(page, FORM) == (["Stored key: " + EMAIL], ["Key ID: " + KEY_ID], [])
+
+
+def test_a_key_file_with_no_key_id_is_said_in_the_row_and_the_form(node, tmp_path):
+    words = ["Key ID: no valid one in the key file"]
+    assert shown(identity_page(node, tmp_path, google_account(key_id="")), ROW) == ([EMAIL], words, [])
+    page = identity_page(node, tmp_path, google_account(key_id=""), [EDIT])
+    assert shown(page, FORM) == (["Stored key: " + EMAIL], words, [])
+
+
+def test_a_key_saved_before_the_identity_was_recorded_says_how_to_record_it(node, tmp_path):
+    assert shown(identity_page(node, tmp_path, google_account(email="")), ROW) == ([], [], [NOT_RECORDED_ROW])
+    page = identity_page(node, tmp_path, google_account(email=""), [EDIT])
+    assert shown(page, FORM) == ([], [], [NOT_RECORDED_FORM])
+
+
+def test_no_identity_is_drawn_without_a_stored_key_on_a_new_account_or_for_another_type(node, tmp_path):
+    page = identity_page(node, tmp_path, google_account(held=False), [EDIT])
+    assert probe(page, ".rc-key-identity") == []
+    for steps in ([{"click": ".rc-add"}, GOOGLE_SELECT],
+                  [EDIT, {"fill": "#rc-f-authentication", "value": "basic", "change": True}]):
+        assert probe(identity_page(node, tmp_path, google_account(), steps), ".rc-key-identity") == []
+
+
+def test_the_identity_survives_a_change_of_type_and_back_and_is_not_an_unsaved_change(node, tmp_path):
+    away = {"fill": "#rc-f-authentication", "value": "basic", "change": True}
+    page = identity_page(node, tmp_path, google_account(), [EDIT, away, GOOGLE_SELECT])
+    assert shown(page, FORM) == (["Stored key: " + EMAIL], ["Key ID: " + KEY_ID], [])
+    page = identity_page(node, tmp_path, google_account(), [EDIT, {"click": ".rc-cancel"}])
+    assert page["confirms"] == []
+
+
+def test_an_identity_that_looks_like_markup_is_shown_as_text(node, tmp_path):
+    email = "<img src=x onerror=y()>@x.co"
+    page = configuration(node, tmp_path, with_google(google_account(email=email, key_id="<b>k</b>")),
+                         steps=[], probe=[ROW + ".rc-key-email", ROW + ".rc-key-id", "img", "b"])
+    assert texts(page, ROW + ".rc-key-email") == [email] and texts(page, ROW + ".rc-key-id") == ["Key ID: <b>k</b>"]
+    assert probe(page, "img") == [] and probe(page, "b") == []
+
+
+TYPED = sa_keys.key_file_json(2048)
+SAVE_A_NEW_KEY = [EDIT, {"fill": "#rc-f-service_account_key", "value": TYPED}, {"click": ".rc-save"}]
+STORE_FAILED = "The settings of gsa were saved but its secrets could not all be changed (HTTP 500)."
+GSA = ACCOUNTS + "/gsa"
+
+
+def reads(page):
+    return [r for r in page["requests"] if r["method"] == "GET" and r["url"].split("?")[0] == GSA]
+
+
+def failed_save(node, tmp_path, answer, steps=SAVE_A_NEW_KEY, failure=None, **more):
+    """A save of a new key that fails, then what GET accounts/gsa answers."""
+    base = with_google(google_account())
+    base[GSA] = answer
+    page = configuration(node, tmp_path, base, steps=list(steps),
+                         post_answers={GSA: failure or error(STORE_FAILED, 503)}, probe=IDENTITY + [
+                             ".rc-form-error", "#rc-f-service_account_key"], **more)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+@pytest.mark.parametrize("failure", [error(STORE_FAILED, 503), {"reject": {"status": 0, "text": "timeout"}},
+                                     {"reject": {"status": 200, "text": "parsererror"}}],
+                         ids=["503", "no answer", "unreadable answer"])
+def test_a_save_that_may_have_replaced_the_key_reads_the_account_again(node, tmp_path, failure):
+    answer = {"json": {"account": google_account(email=NEW_EMAIL, key_id=NEW_KEY_ID)}}
+    page = failed_save(node, tmp_path, answer, failure=failure)
+    assert len(reads(page)) == 1
+    assert shown(page, FORM) == (["Stored key: " + NEW_EMAIL], ["Key ID: " + NEW_KEY_ID], [])
+    # Only the identity is redrawn: what was typed stays, and so does the error.
+    assert probe(page, "#rc-f-service_account_key")[0]["value"] == TYPED
+    assert texts(page, ".rc-form-error")[0]
+    page = failed_save(node, tmp_path, answer, SAVE_A_NEW_KEY + [{"click": ".rc-cancel"}], failure=failure)
+    assert shown(page, ROW) == ([NEW_EMAIL], ["Key ID: " + NEW_KEY_ID], [])
+
+
+def test_when_the_account_cannot_be_read_again_neither_form_nor_list_shows_the_old_key(node, tmp_path):
+    page = failed_save(node, tmp_path, error("The accounts could not be read or saved.", 503))
+    assert shown(page, FORM) == ([], [], [RELOAD])
+    page = failed_save(node, tmp_path, error("x", 503), SAVE_A_NEW_KEY + [{"click": ".rc-cancel"}])
+    assert shown(page, ROW) == ([], [], [RELOAD])
+    page = failed_save(node, tmp_path, error("x", 503), SAVE_A_NEW_KEY + [{"click": ".rc-cancel"}, EDIT])
+    assert shown(page, FORM) == ([], [], [RELOAD])
+
+
+def test_the_old_key_is_not_shown_while_the_account_is_being_read_again(node, tmp_path):
+    page = failed_save(node, tmp_path, {"pending": True})
+    assert shown(page, FORM) == ([], [], [RELOAD])
+
+
+SHOP_TO_GOOGLE = [{"click": '[data-name="shop"] .rc-edit'}, GOOGLE_SELECT, {"fill": "#rc-f-scopes", "value": "a"},
+                  {"fill": "#rc-f-service_account_key", "value": TYPED}, {"click": ".rc-save"}]
+
+
+def shop_to_google(node, tmp_path, answer, steps=()):
+    """A basic account changed to google in the form, whose save fails part way; then what GET answers."""
+    page = configuration(node, tmp_path, {ACCOUNTS + "/shop": answer}, steps=SHOP_TO_GOOGLE + list(steps),
+                         post_answers={ACCOUNTS + "/shop": error("Saved, but not recorded.", 503)},
+                         probe=IDENTITY + [FORM + ".rc-secret", FORM + ".rc-required", FORM + ".rc-field-error",
+                                           "#rc-f-service_account_key"])
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_a_failed_change_to_google_that_stored_the_key_says_it_is_set_and_may_be_left_blank(node, tmp_path):
+    answer = {"json": {"account": dict(google_account(email=""), name="shop")}}
+    page = shop_to_google(node, tmp_path, answer)
+    assert texts(page, FORM + ".rc-secret") == ["Set"] and probe(page, FORM + ".rc-required") == []
+    control = probe(page, "#rc-f-service_account_key")[0]
+    assert control["value"] == TYPED and "aria-required" not in control["attrs"]
+    assert shown(page, FORM) == ([], [], [NOT_RECORDED_FORM])
+    page = shop_to_google(node, tmp_path, answer, [{"fill": "#rc-f-service_account_key", "value": ""}])
+    assert texts(page, FORM + ".rc-field-error") == [""]
+
+
+def test_a_failed_change_to_google_that_stored_no_key_still_asks_for_it(node, tmp_path):
+    page = shop_to_google(node, tmp_path, {"json": {"account": dict(google_account(held=False), name="shop")}})
+    assert texts(page, FORM + ".rc-secret") == ["Not set"] and len(probe(page, FORM + ".rc-required")) == 1
+    assert shown(page, FORM) == ([], [], [])
+
+
+def test_a_failed_change_to_google_that_cannot_be_read_again_says_to_reload(node, tmp_path):
+    page = shop_to_google(node, tmp_path, error("x", 503))
+    assert shown(page, FORM) == ([], [], [RELOAD])
+
+
+def test_an_answer_that_comes_after_the_form_was_closed_updates_the_list(node, tmp_path):
+    answer = {"hold": True, "json": {"account": google_account(email=NEW_EMAIL, key_id=NEW_KEY_ID)}}
+    page = failed_save(node, tmp_path, answer, SAVE_A_NEW_KEY + [{"click": ".rc-cancel"}, {"release": True}])
+    assert shown(page, ROW) == ([NEW_EMAIL], ["Key ID: " + NEW_KEY_ID], [])
+
+
+def test_an_answer_older_than_the_next_save_is_ignored(node, tmp_path):
+    base = with_google(google_account())
+    base[GSA] = {"hold": True, "json": {"account": google_account(email="stale@x.co", key_id="stale")}}
+    saved = {"json": {"account": google_account(email=NEW_EMAIL, key_id=NEW_KEY_ID)}}
+    page = configuration(node, tmp_path, base, post_answers={GSA: [error(STORE_FAILED, 503), saved]},
+                         steps=SAVE_A_NEW_KEY + [{"click": ".rc-save"}, {"release": True}], probe=IDENTITY)
+    assert page["errors"] == [], failures(page)
+    assert shown(page, ROW) == ([NEW_EMAIL], ["Key ID: " + NEW_KEY_ID], [])
+
+
+def test_a_refused_save_changed_nothing_and_reads_nothing(node, tmp_path):
+    page = failed_save(node, tmp_path, {"json": {}}, failure=error("scopes: is not valid", 400))
+    assert reads(page) == []
+    assert shown(page, FORM) == (["Stored key: " + EMAIL], ["Key ID: " + KEY_ID], [])
+
+
+def test_a_failed_save_of_an_account_with_no_key_file_reads_nothing_again(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": '[data-name="shop"] .rc-edit'}, {"click": ".rc-save"}],
+                         post_answers={ACCOUNTS + "/shop": error("x", 503)})
+    assert page["errors"] == [], failures(page)
+    assert [r["url"] for r in page["requests"] if r["url"].split("?")[0] == ACCOUNTS + "/shop"
+            and r["method"] == "GET"] == []

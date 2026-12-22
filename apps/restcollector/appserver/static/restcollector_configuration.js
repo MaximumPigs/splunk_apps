@@ -35,13 +35,18 @@ require([
         'line for each request; Warning and Error leave out each run\'s summary. The endpoints\' audit lines are ' +
         'always written.';
     var DISCARD = 'Discard what you typed? The account has not been saved.';
+    var NOT_RECORDED_ROW = 'Identity not recorded: save the key again to record it.';
+    var NOT_RECORDED_FORM = 'The service account of the stored key is not recorded. Paste or choose its key file ' +
+        'again and save to record it.';
+    var IDENTITY_UNKNOWN = 'Reload the page to see which key is stored.';
 
     var state = {
         tab: 'accounts',
         settings: { loaded: false, failed: false, canEdit: null, level: 'INFO', draft: 'INFO', saving: false },
         accounts: { loaded: false, failed: false, forbidden: false, list: [], schema: null },
         form: null,
-        busy: Object.create(null)
+        busy: Object.create(null),
+        writes: 0   // saves and deletes sent, so a read that is older than the last one is dropped
     };
 
     var live;
@@ -122,6 +127,89 @@ require([
         selectTab(TABS[next][0], true);
     }
 
+    // ---------------------------------------------------------------- the stored key's identity
+
+    function usesKeyFile(typeId) {
+        var found = false;
+        var type = typeOf(typeId);
+        $.each((type && type.secrets) || [], function (i, secret) { if (secret.kind === 'json_key') { found = true; } });
+        return found;
+    }
+
+    // Which service account and key a stored key file is. The endpoint writes both from the key
+    // file and neither is secret; the conf they come from can be edited by hand, so they are shown
+    // as text only. `identity_unknown` is set by this page when a save failed part way.
+    function fillKeyIdentity($box, account, inForm) {
+        $box.empty();
+        function note(text) { $box.append(el('div', 'rc-key-note', text)); }
+        if (account.identity_unknown) { note(IDENTITY_UNKNOWN); return; }
+        if (account.service_account_key_set !== true) { return; }
+        var email = account.service_account_email;
+        if (!email) { note(inForm ? NOT_RECORDED_FORM : NOT_RECORDED_ROW); return; }
+        $box.append(el('div', 'rc-key-email', (inForm ? 'Stored key: ' : '') + email),
+            el('div', 'rc-key-id', 'Key ID: ' + (account.service_account_key_id || 'no valid one in the key file')));
+    }
+
+    function keyIdentity(account, inForm) {
+        var $box = el('div', 'rc-key-identity').attr('aria-live', 'polite');
+        fillKeyIdentity($box, account, inForm);
+        return $box;
+    }
+
+    // Under the key field of an open form. Also drawn for a key not known to be stored when a save
+    // failed part way, because that save may have stored it.
+    function drawFormIdentity(form) {
+        if (!form.$keyControl) { return; }
+        if (form.$identity) {
+            fillKeyIdentity(form.$identity, form.account, true);
+        } else if (form.account && (form.held.service_account_key || form.account.identity_unknown)) {
+            form.$identity = keyIdentity(form.account, true);
+            form.$keyControl.after(form.$identity);
+        }
+    }
+
+    function drawHeld($pill, held) {
+        $pill.toggleClass('rc-secret-set', held).toggleClass('rc-secret-unset', !held).text(held ? 'Set' : 'Not set');
+    }
+
+    function readHeld(form, account) {
+        $.each(secretNamesOfTypes(), function (name) { form.held[name] = !!(account && account[name + '_set'] === true); });
+    }
+
+    // Puts a newer view of an account in the list and in whatever is showing it. An open form has
+    // only what it says is stored redrawn: its controls, what was typed and the focus stay.
+    function showIdentity(account) {
+        replaceAccount(account);
+        var form = state.form;
+        if (!form) { drawAccounts(); return; }
+        if (form.mode !== 'edit' || form.name !== account.name) { return; }
+        form.account = account;
+        if (!account.identity_unknown) {
+            readHeld(form, account);
+            $.each(form.$held, function (secret, $pill) {
+                drawHeld($pill, form.held[secret]);
+                if (!form.held[secret]) { return; }
+                // A stored secret may be left blank, so it is no longer required.
+                form.fields[secret].$field.find('.rc-required').remove();
+                form.fields[secret].$control.removeAttr('aria-required');
+            });
+        }
+        drawFormIdentity(form);
+    }
+
+    // A save that failed with anything but a refusal may have replaced the stored key, or not, so
+    // the old identity is no longer shown, and the account is read again.
+    function rereadKeyIdentity(form) {
+        if (!usesKeyFile(form.account.authentication) && !usesKeyFile(form.auth)) { return; }
+        var name = form.name;
+        var writes = state.writes;
+        showIdentity($.extend({}, form.account, { identity_unknown: true }));
+        common.request('GET', 'accounts/' + encodeURIComponent(name)).done(function (body) {
+            var account = body && body.account;
+            if (writes === state.writes && account && account.name === name) { showIdentity(account); }
+        });
+    }
+
     // ---------------------------------------------------------------- the account list
 
     function secretsCell(account) {
@@ -134,6 +222,7 @@ require([
             var isSet = account[secret.name + '_set'] === true;
             $cell.append(el('span', 'rc-secret ' + (isSet ? 'rc-secret-set' : 'rc-secret-unset'),
                 secret.label + ': ' + (isSet ? 'set' : 'not set')));
+            if (secret.kind === 'json_key' && isSet) { $cell.append(keyIdentity(account, false)); }
             shown += 1;
         });
         var everyType = secretNamesOfTypes();
@@ -242,6 +331,7 @@ require([
         if (!window.confirm(question)) { return; }
         live.clear();
         state.busy[name] = true;
+        state.writes += 1;
         drawAccounts('delete:' + name);
         common.request('POST', 'accounts/' + encodeURIComponent(name), { action: 'delete' }).done(function () {
             var list = state.accounts.list;
@@ -550,8 +640,8 @@ require([
         var $file = el('input', 'rc-visually-hidden').attr('type', 'file')
             .attr('accept', '.json,application/json').attr('tabindex', '-1').attr('aria-hidden', 'true')
             .attr('data-fid', 'key-file-input');
-        var $choose = common.button('rc-choose-file', 'Choose key file', 'Choose the JSON key file of the service account',
-            'key-file');
+        // No aria-label: the name a screen reader or voice control hears is the visible text.
+        var $choose = common.button('rc-choose-file', 'Choose key file', null, 'key-file');
         $choose.on('click', function () { $file.trigger('click'); });
         $file.on('change', function () {
             var chosen = $file[0].files && $file[0].files[0];
@@ -585,6 +675,9 @@ require([
     function drawSecrets(form) {
         var $box = form.$secrets;
         $box.empty();
+        form.$identity = null;
+        form.$keyControl = null;
+        form.$held = Object.create(null);
         var type = typeOf(form.auth);
         $.each((type && type.secrets) || [], function (i, secret) {
             var name = secret.name;
@@ -597,10 +690,15 @@ require([
             if (form.held[name] && !/blank/i.test(help)) { help += ' Leave it blank to keep the stored one.'; }
             var $field = field(form, name, secret.label, $control, $.trim(help), secret.required && !form.held[name]);
             var $stateLine = el('div', 'rc-secret-line');
-            $stateLine.append(el('span', 'rc-secret ' + (form.held[name] ? 'rc-secret-set' : 'rc-secret-unset'),
-                form.held[name] ? 'Set' : 'Not set'));
+            form.$held[name] = el('span', 'rc-secret');
+            drawHeld(form.$held[name], form.held[name]);
+            $stateLine.append(form.$held[name]);
             $field.find('.rc-label').after($stateLine);
-            if (secret.kind === 'json_key') { keyFileControl(form, secret, $field, $control); }
+            if (secret.kind === 'json_key') {
+                keyFileControl(form, secret, $field, $control);
+                form.$keyControl = $control;
+                drawFormIdentity(form);
+            }
             $box.append($field);
         });
         // Named secrets: the ones held (replaceable, deletable) and one more to add.
@@ -752,6 +850,7 @@ require([
             return;
         }
         form.saving = true;
+        state.writes += 1;
         form.$save.prop('disabled', true);
         live.status('Saving the account...');
         var path = form.mode === 'create' ? 'accounts' : 'accounts/' + encodeURIComponent(form.name);
@@ -769,6 +868,7 @@ require([
             live.status('');
             showServerError(form, common.errorText(xhr));
             form.$error.attr('tabindex', '-1').focus();
+            if (form.mode === 'edit' && !(xhr.status >= 400 && xhr.status < 500)) { rereadKeyIdentity(form); }
         });
     }
 
@@ -777,12 +877,14 @@ require([
         live.clear();
         var schema = state.accounts.schema;
         var form = {
+            // The account as last read, for what the form shows and never sends.
+            account: account, $identity: null, $keyControl: null, $held: Object.create(null),
             mode: mode, name: account ? account.name : '', auth: account ? account.authentication : 'none',
             values: {}, typed: {}, named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
             held: Object.create(null), fields: Object.create(null), saving: false, initial: ''
         };
         if (!typeOf(form.auth)) { form.auth = schema.types.length ? schema.types[0].id : 'none'; }
-        $.each(secretNamesOfTypes(), function (name) { form.held[name] = !!(account && account[name + '_set'] === true); });
+        readHeld(form, account);
         if (account) {
             $.each(schema.types, function (i, type) {
                 $.each(type.settings, function (j, setting) {

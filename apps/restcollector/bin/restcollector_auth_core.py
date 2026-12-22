@@ -98,6 +98,10 @@ ACCOUNT_SETTINGS = {
              "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header"),
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
+# Which service account and key a stored key file is (its client_email and private_key_id).
+# Neither is secret. The accounts endpoint writes them from the key file; they are not settings,
+# so no request can name them and the form never draws them as fields.
+KEY_IDENTITY_NAMES = ("service_account_email", "service_account_key_id")
 # The secret each type keeps under its own name (reported as ``<name>_set``).
 TYPE_SECRETS = {"none": (), "basic": ("password",), "token": ("api_token",), "login": ("password",),
                 "oauth": ("client_secret", "refresh_token"),

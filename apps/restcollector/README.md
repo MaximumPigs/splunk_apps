@@ -190,7 +190,9 @@ not change collectors has neither tab: the read-only view shows the same few val
   own settings, each with help text, checked as you type by the same rules the input uses. A
   password and a named secret are write-only: the page shows "set" or "not set", leaves a blank
   password field as it is to keep the stored one, and never receives a value. Deleting an account
-  that collectors use is refused, naming them.
+  that collectors use is refused, naming them. For a Google service account with a stored key, the
+  list and the edit form show which one it is: its email address and key ID (see
+  `google_service_account`).
 * **Logging**: the log level (see "Logging").
 
 ## Settings
@@ -1076,7 +1078,8 @@ JSON, and a call is made with the signed-in user's own permissions:
 
 An account in an answer is its name, its `authentication`, the settings of that type, `password_set`,
 `api_token_set`, `client_secret_set` and `refresh_token_set`, `service_account_key_set` or `hmac_key_set` (`true` or `false`, for a type that has that secret) and `secret_names`, the names of the secrets it
-holds:
+holds. A `google_service_account` account also has `service_account_email` and
+`service_account_key_id` (see `google_service_account`):
 
 ```
 POST /services/restcollector/accounts
@@ -1090,6 +1093,7 @@ POST /services/restcollector/accounts
 Send the body from a file or a prompt, never typed on a command line.
 
 **Secrets are write-only.** No call ever returns a secret; an answer says only whether one is set.
+(The email address and key ID of a service account key are not secret, and are returned.)
 `password` sets the type's password; on an update a blank (or absent) `password` keeps the stored
 one. Other secrets go in `secrets`, an object of names and values, where a value sets the secret,
 `""` keeps it and `null` deletes it:
@@ -1316,6 +1320,19 @@ collect_url = https://admin.googleapis.com/admin/directory/v1/users?customer=my_
 data_field = users
 account = gsuite
 ```
+
+**Which key is stored.** When a key file is saved, its `client_email` and `private_key_id` are
+written to the account's stanza as `service_account_email` and `service_account_key_id`. Neither is
+secret. The Accounts list, the edit form and the endpoint's answers show both, the key ID in full.
+A new key file replaces them, a save with the key left blank keeps them, and changing the account to
+another authentication type removes them. They come from the key file only: a request that names
+either is refused with a 400 and stores nothing. A key file with no usable `private_key_id` (1 to
+128 letters, digits, `_` or `-`) is still saved, and the page says there is no valid key ID in the
+file. An account whose key was saved by an earlier version has neither (an answer holds `""`) and
+the page says the identity is not recorded: paste or choose the key file again and save. The same
+holds after a save with a new key file that failed part way: the old values are cleared before the
+key is replaced, so another key's are not left in place. They are written by the endpoint only, so a
+key changed directly in `storage/passwords` does not update them.
 
 The key is checked when it is entered and again at every run (the store can be edited): it must be
 JSON of `"type": "service_account"` with `client_email`, `private_key` and `token_uri`, and the

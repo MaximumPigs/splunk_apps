@@ -90,6 +90,12 @@ class UiAccounts(object):
                 return None
             raise
 
+    def forget_identity(self, name):
+        """Blank which service account and key are recorded, where the app records it
+        (``sandbox.update`` would post to the creator's own namespace, which the app never reads)."""
+        self.client.request("POST", "%s/%s" % (ACCOUNT_CONF, urllib.parse.quote(name, safe="")),
+                            {"service_account_email": "", "service_account_key_id": ""})
+
     def delete(self, name):
         return self.client.request("POST", "%s/%s" % (ACCOUNTS, urllib.parse.quote(name, safe="")),
                                    json_body={"action": "delete"})

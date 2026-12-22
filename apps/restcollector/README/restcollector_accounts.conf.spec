@@ -100,6 +100,18 @@ subject = <email address>
 * (domain-wide delegation), sent as the JWT's sub claim. Blank: the service account itself.
 * The service account's JSON key file is the secret `service_account_key` of the account.
 
+service_account_email = <email address>
+* Used by google_service_account. The client_email of the stored key file. The accounts
+* endpoint writes it when a key file is saved; do not set it by hand. It is not secret, and a
+* run does not use it. Blank: not recorded (a key saved by an earlier version of the app, or a
+* save that failed part way); save the key file again to record it. A key changed directly in
+* storage/passwords does not update it.
+
+service_account_key_id = <string>
+* Used by google_service_account. The private_key_id of the stored key file, written and
+* cleared with service_account_email. Also blank when the key file holds no usable
+* private_key_id (1 to 128 letters, digits, _ or -).
+
 auth_request_params = <JSON array>
 * Used by oauth. The form fields of the token request, sent as application/x-www-form-urlencoded:
 * a JSON array of {"name": "...", "value": "..."} objects. Up to 50. ${secret:<name>} is

@@ -20,6 +20,7 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk import ux
 from splk.sandbox import new_name, write_user_prefs
 
 import restcollector_sa_testkeys as sa_keys
@@ -247,7 +248,9 @@ def test_a_google_account_is_made_by_pasting_the_key_and_the_key_is_never_shown(
     expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
     row = _row(page, name)
     expect(row.locator(".rc-auth")).to_have_text("Google service account")
-    expect(row.locator(".rc-secrets-cell")).to_have_text("Service account key (JSON): set")
+    expect(row.locator(".rc-secrets-cell .rc-secret")).to_have_text("Service account key (JSON): set")
+    expect(row.locator(".rc-key-email")).to_have_text(sa_keys.EMAIL)
+    expect(row.locator(".rc-key-id")).to_have_text("Key ID: " + sa_keys.key_file(2048)["private_key_id"])
     stored = accounts.stanza(name)
     assert stored["authentication"] == "google_service_account" and stored["scopes"] == GOOGLE_SCOPE
     assert accounts.secret_names(name) == ["service_account_key"]
@@ -258,6 +261,9 @@ def test_a_google_account_is_made_by_pasting_the_key_and_the_key_is_never_shown(
     row.locator(".rc-edit").click()
     expect(page.locator("#rc-f-service_account_key")).to_have_value("")
     expect(page.locator(ROOT + " .rc-secret-line")).to_have_text("Set")
+    stored_key = page.locator(ROOT + ' [data-field="service_account_key"] .rc-key-identity')
+    expect(stored_key.locator(".rc-key-email")).to_have_text("Stored key: " + sa_keys.EMAIL)
+    expect(stored_key.locator(".rc-key-id")).to_have_text("Key ID: " + sa_keys.key_file(2048)["private_key_id"])
     page.locator("#rc-f-subject").fill("boss@example.com")
     page.locator(ROOT + " .rc-save").click()
     expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
@@ -701,3 +707,95 @@ def test_the_servers_refusal_of_a_pasted_token_is_shown_beside_it_and_the_typing
     expect(page.locator("#rc-f-api_token")).to_have_value("t\u00f6ken-not-for-a-header")
     shot(page, "configuration-account-form-token-refused")
     assert accounts.stanza(name) is None
+
+
+def _page_in_theme(sandbox, web, theme):
+    """The view as a throwaway admin whose saved theme is ``theme``: the page follows the saved one."""
+    user, password = sandbox.create_user(roles=["admin"], label="rcui_identity")
+    write_user_prefs(sandbox.client, user, {"theme": theme})
+    try:
+        page = web.new_user_page(user, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY, settle_ms=1000)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
+    return page
+
+
+LONG_EMAIL = "c" * 64 + "@" + "-".join(["project"] * 24)[:185] + ".com"   # 254 characters
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_the_stored_keys_identity_reads_in_both_themes_and_fits_beside_a_long_name(
+        sandbox, web, accounts, shot, theme):
+    """The longest email beside a long account name, at a normal and a narrow width, and a key whose
+    identity was never recorded. The pages follow the saved theme, so a throwaway admin holds each."""
+    long_name = (new_name("acct") + "_" + "n" * 64)[:64]
+    old_name = new_name("acct")
+    key_id = sa_keys.key_file(2048)["private_key_id"]
+    for name, key in ((long_name, sa_keys.key_file_json(2048, client_email=LONG_EMAIL)),
+                      (old_name, sa_keys.key_file_json(2048))):
+        accounts.create(name, authentication="google_service_account", scopes=GOOGLE_SCOPE,
+                        service_account_key=key)
+    # As a key saved by an earlier version of the app left the stanza.
+    accounts.forget_identity(old_name)
+    page = _page_in_theme(sandbox, web, theme)
+    row, old = _row(page, long_name), _row(page, old_name)
+    expect(row.locator(".rc-key-email")).to_have_text(LONG_EMAIL)
+    expect(row.locator(".rc-key-id")).to_have_text("Key ID: " + key_id)
+    expect(old.locator(".rc-key-note")).to_have_text(
+        "Identity not recorded: save the key again to record it.")
+    for width in (1400, 1000):
+        page.set_viewport_size({"width": width, "height": 900})
+        shot(page, "configuration-accounts-identity-%s-%d" % (theme, width))
+        # Neither the email nor the name pushes the table out of its panel.
+        assert page.locator(ROOT + " .rc-table").evaluate(
+            "t => t.getBoundingClientRect().right <= t.parentNode.getBoundingClientRect().right + 1")
+        assert row.locator(".rc-key-email").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    ux.assert_accessible(page, APP, VIEW, "accounts-identity-%s" % theme)
+    for name, account, words in ((long_name, row, ".rc-key-email"), (old_name, old, ".rc-key-note")):
+        account.locator(".rc-edit").click()
+        identity = page.locator(ROOT + ' [data-field="service_account_key"] .rc-key-identity')
+        expect(identity.locator(words)).to_be_visible()
+        # Read after the key field, before the help for typing a new one.
+        assert identity.evaluate("e => e.previousElementSibling.id") == "rc-f-service_account_key"
+        for width in (1400, 1000):
+            page.set_viewport_size({"width": width, "height": 900})
+            shot(page, "configuration-account-form-identity-%s-%s-%d" % (words[8:], theme, width))
+        ux.assert_accessible(page, APP, VIEW, "account-form-identity-%s-%s" % (words[8:], theme))
+        page.locator(ROOT + " .rc-cancel").click()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_save_whose_answer_failed_after_the_key_was_stored_shows_the_key_that_is_stored(
+        sandbox, web, accounts, shot, theme):
+    """The endpoint stores the key and the page is told the save failed: beside the error, the form
+    says what the account now holds, and what was typed is still there."""
+    name = new_name("acct")
+    accounts.create(name, authentication="basic", username="u", password=PASSWORD)
+    page = _page_in_theme(sandbox, web, theme)
+
+    def store_then_fail(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        assert route.fetch().ok
+        route.fulfill(**error_answer(503, "The accounts could not be read or saved (HTTP 500)."))
+
+    page.route("**/services/restcollector/accounts/%s?*" % name, store_then_fail)
+    _row(page, name).locator(".rc-edit").click()
+    page.locator("#rc-f-authentication").select_option("google_service_account")
+    key = page.locator(ROOT + ' [data-field="service_account_key"]')
+    expect(key.locator(".rc-secret")).to_have_text("Not set")
+    expect(key.locator(".rc-required")).to_have_count(1)
+    page.locator("#rc-f-scopes").fill(GOOGLE_SCOPE)
+    page.locator("#rc-f-service_account_key").fill(sa_keys.key_file_json(2048))
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-form-error")).to_contain_text("could not be read or saved")
+    expect(key.locator(".rc-key-email")).to_have_text("Stored key: " + sa_keys.EMAIL)
+    expect(key.locator(".rc-key-id")).to_have_text("Key ID: " + sa_keys.key_file(2048)["private_key_id"])
+    expect(key.locator(".rc-secret")).to_have_text("Set")
+    expect(key.locator(".rc-required")).to_have_count(0)
+    expect(page.locator("#rc-f-service_account_key")).not_to_have_value("")
+    shot(page, "configuration-account-form-save-failed-%s" % theme)

@@ -23,7 +23,7 @@
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
- *            post_answers (optional: {url path: {status, json, pending, reject}} or a list of them, the answer to a POST to that URL; the last repeats; pending: true is never answered; reject: {status, text} fails as jQuery does, e.g. {status: 200, text: "parsererror"}), get_answers values may also be a list (the first, second... GET of that URL), confirm_result (false: the page's confirm dialogs are cancelled), hash (the page's #fragment),
+ *            post_answers (optional: {url path: {status, json, pending, reject}} or a list of them, the answer to a POST to that URL; the last repeats; pending: true is never answered; reject: {status, text} fails as jQuery does, e.g. {status: 200, text: "parsererror"}), get_answers values may also be a list (the first, second... GET of that URL) and {hold: true} keeps an answer back until a {release: true} step, confirm_result (false: the page's confirm dialogs are cancelled), hash (the page's #fragment),
  *            probe (optional): a list of selectors to report on once the steps have run.
  *   result:  errors, requests (method, url and the body a POST sent), confirms (the text of each confirm dialog), downloads (file names the page saved, and the
  *            text of a file it built from strings), reloads, root_text,
@@ -90,6 +90,7 @@ function note(err) {
 // waits for real time. Callbacks that jQuery or RequireJS would run later never run inline.
 
 var tasks = [];
+var held = [];   // answers marked {hold: true}, kept until a {release: true} step
 var now = 0;
 var seq = 0;
 var cancelled = new Set();
@@ -720,13 +721,20 @@ function ajax(options) {
                 other = other[Math.min(answerCounts[key], other.length) - 1];
             }
             xhr.status = other.status || 200;
+            var answer = function () {
+                if (xhr.status >= 400) {
+                    xhr.responseJSON = other.json;
+                    deferred.reject(xhr, 'error', 'error');
+                } else {
+                    deferred.resolve(newContextValue(JSON.stringify(other.json)), 'success', xhr);
+                }
+            };
             if (other.pending) {
                 // Never answered: the page stays in its loading state.
-            } else if (xhr.status >= 400) {
-                xhr.responseJSON = other.json;
-                deferred.reject(xhr, 'error', 'error');
+            } else if (other.hold) {
+                held.push(answer);   // answered when a {release: true} step says so
             } else {
-                deferred.resolve(newContextValue(JSON.stringify(other.json)), 'success', xhr);
+                answer();
             }
         } else if (method === 'GET' && url === config.endpoint && config.details && options.data &&
                 typeof options.data === 'object' && options.data.type) {
@@ -1056,6 +1064,11 @@ var lastHover = null;   // the element the last hover step pointed at
             var focused = document.activeElement;
             dispatch(focused && document.contains(focused) ? focused : document.body, 'keydown',
                 { key: step.key, which: step.key === 'Escape' ? 27 : 0, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
+            drain();
+            return;
+        }
+        if (step.release) {
+            held.splice(0).forEach(function (answer) { later(answer, 0); });
             drain();
             return;
         }

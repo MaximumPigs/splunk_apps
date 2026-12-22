@@ -20,8 +20,10 @@ No splunklib import, so it is unit tested without Splunk. The calls to splunkd
 are in restcollector_accounts (the SDK adapter, the ``gateway`` here), the
 endpoint's script is restcollector_accounts_rest.
 
-Secrets are write-only: a response is built from the account's settings and
-from the *names* of its secrets only, so no value can reach it. A value in a
+Secrets are write-only: a response is built from the account's conf stanza and
+from the *names* of its secrets only, so no value can reach it. The stanza holds
+the settings and, for a service account key, which account and key it is (not
+secret, written here from the key file). A value in a
 request is registered with a per-request ``Redactor`` before anything is
 logged. Every setting is checked by ``auth_core.parse_account``, the same
 definition the input uses.
@@ -99,6 +101,10 @@ def _check_keys(data, action):
     if action == "delete":
         allowed = {"action", "name"}
     for key in data:
+        if key in auth_core.KEY_IDENTITY_NAMES:
+            # Taken from a request, the identity shown could differ from the stored key.
+            raise RequestError(400, "%s is written by the endpoint from the key file and cannot be "
+                                    "sent; leave it out." % key)
         if key not in allowed:
             # The key is the caller's own text: print only what is safe to show.
             raise RequestError(400, "%s is not a setting of an account." % (
@@ -254,6 +260,12 @@ def to_public(name, settings, secret_names):
         view[field] = settings.get(field) or ""
     for field in auth_core.TYPE_SECRETS[kind]:
         view[field + "_set"] = field in secret_names
+    if kind == "google_service_account":
+        # An identity with no key beside it would mislead. Blank means "not recorded" (a key
+        # saved by an earlier version, or a save that failed part way).
+        held = "service_account_key" in secret_names
+        for field in auth_core.KEY_IDENTITY_NAMES:
+            view[field] = (settings.get(field) or "") if held else ""
     view["secret_names"] = sorted(secret_names)
     return view
 
@@ -309,7 +321,8 @@ class _Empty(Exception):
 
 def _check_type_secrets(auth, given, held):
     """Refuse a type secret the type does not use, and a missing one it needs.
-    Returns ``given`` with a service account key in its canonical form."""
+    Returns ``(checked, identity)``: ``given`` with a service account key in its canonical
+    form, and the conf values that say which account and key it is (``None`` without one)."""
     needed = auth_core.required_secrets(auth)
     allowed = needed + auth_core.optional_secrets(auth)
     for field in sorted(given):
@@ -334,6 +347,7 @@ def _check_type_secrets(auth, given, held):
                                   " (its login_body or auth_request_headers uses ${password})"
                                   if auth.type == "login" else "", field))
     checked = dict(given)
+    identity = None
     if "api_token" in checked:
         try:
             # Stored trimmed, and refused now rather than at the first run.
@@ -343,11 +357,12 @@ def _check_type_secrets(auth, given, held):
             raise RequestError(400, str(exc))
     if "service_account_key" in checked:
         try:
-            checked["service_account_key"] = auth_core.parse_service_account_key(
-                checked["service_account_key"])[1]
+            key, checked["service_account_key"] = auth_core.parse_service_account_key(
+                checked["service_account_key"])
         except core.SettingError as exc:
             raise RequestError(400, str(exc))
-    return checked
+        identity = dict(zip(auth_core.KEY_IDENTITY_NAMES, (key.client_email, key.key_id)))
+    return checked, identity
 
 
 def _create(data, gateway, audit, redactor):
@@ -358,7 +373,7 @@ def _create(data, gateway, audit, redactor):
     auth, raw, given = _account_settings(data)
     named = {field: value for field, value in _named_secrets(data).items() if value}
     _register(redactor, given, named)
-    given = _check_type_secrets(auth, given, set())
+    given, identity = _check_type_secrets(auth, given, set())
     _register(redactor, given, {})
 
     gateway.create(name, _stored_settings(auth, raw, clear=False))
@@ -373,6 +388,14 @@ def _create(data, gateway, audit, redactor):
         raise RequestError(503, "The account %s was not created: its secrets could not be "
                                 "saved%s. Nothing was kept; try again." % (
                                     name, " (HTTP %d)" % error.status if error.status else ""))
+    if identity:
+        # Only now, so a roll-back that fails too never leaves it beside another key. The account
+        # is complete without it: it reads as "not recorded" until the key is saved again.
+        try:
+            gateway.update(name, identity)
+        except auth_core.AccountStoreError as error:
+            audit("could not record which key account %s holds: the store answered HTTP %d"
+                  % (name, error.status))
     audit("created account %s (%s%s)" % (name, auth.type, _secrets_text(written)))
     return 201, {"account": to_public(name, gateway.read(name) or {}, set(written))}
 
@@ -433,7 +456,7 @@ def _update(name, data, gateway, audit, redactor):
     named = _named_secrets(data)
     held = _held(gateway, name)
     _register(redactor, given, {k: v for k, v in named.items() if v})
-    given = _check_type_secrets(auth, given, held)
+    given, identity = _check_type_secrets(auth, given, held)
     _register(redactor, given, {})
 
     # Only what this type keeps under its own name is a type secret: a named
@@ -458,7 +481,14 @@ def _update(name, data, gateway, audit, redactor):
         raise RequestError(400, "An account holds at most %d named secrets; delete some first "
                                 "(a null value in secrets deletes one)." % MAX_NAMED_SECRETS)
 
-    gateway.update(name, _stored_settings(auth, raw, clear=True))
+    settings = _stored_settings(auth, raw, clear=True)
+    # The conf and the secret store cannot be written together, so a save that fails part way
+    # may only leave "not recorded": blank the identity before the key can change, and write the
+    # new one only once the new key is stored. Only a google account keeping its key keeps it.
+    # (Two key saves of one account at the same moment can still cross: nothing here locks.)
+    if identity or not (auth.type == old == "google_service_account"):
+        settings.update(dict.fromkeys(auth_core.KEY_IDENTITY_NAMES, ""))
+    gateway.update(name, settings)
     changed = []
     try:
         for field in sorted(dropped):
@@ -482,6 +512,16 @@ def _update(name, data, gateway, audit, redactor):
         raise RequestError(503, "The settings of %s were saved but its secrets could not all be "
                                 "changed%s. Open the account and save it again."
                            % (name, " (HTTP %d)" % error.status if error.status else ""))
+    if identity:
+        try:
+            gateway.update(name, identity)
+        except auth_core.AccountStoreError as error:
+            audit("changed account %s (%s; %s) but could not record which key is stored: the "
+                  "store answered HTTP %d" % (name, auth.type, ", ".join(changed), error.status))
+            raise RequestError(503, "The settings and secrets of %s were saved, but which service "
+                                    "account and key are now stored could not be recorded%s. Paste "
+                                    "or choose the key file again and save to record it."
+                               % (name, " (HTTP %d)" % error.status if error.status else ""))
     audit("changed account %s (%s%s)" % (name, auth.type, "; " + ", ".join(changed) if changed else ""))
     return 200, {"account": to_public(name, gateway.read(name) or {}, _held(gateway, name))}
 

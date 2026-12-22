@@ -77,6 +77,13 @@ def test_read_gets_one_stanza_by_its_quoted_name_and_keeps_only_the_accounts_set
     assert dict(message["headers"])["Authorization"] == "Splunk sess-key-123"
 
 
+def test_read_and_all_keep_which_service_account_and_key_are_stored():
+    keys = {"authentication": "google_service_account", "service_account_email": "a@x.co",
+            "service_account_key_id": "k1"}
+    assert accounts(Transport(body=feed(entry("g", keys)))).read("g") == keys
+    assert accounts(Transport(body=feed(entry("g", keys)))).all() == {"g": keys}
+
+
 def test_a_name_is_read_in_its_own_case_never_folded():
     """splunkd matches a conf stanza's name exactly (``| rest .../conf-props/SPLUNKD_ACCESS``
     finds nothing where ``splunkd_access`` finds the stanza), and the README says a

@@ -184,6 +184,10 @@ REFUSALS = [
     ("a NUL in a secret", {"authentication": "none", "secrets": {"k": "a\x00b"}}, 400, "cannot be stored"),
     ("a setting that is not text", {"authentication": "basic", "username": ["u"], "password": PASSWORD}, 400,
      "username must be text"),
+    ("a service account email named by the caller", dict(GOOGLE_BODY, service_account_email="forged@x.co"), 400,
+     "service_account_email is written by the endpoint from the key file and cannot be sent; leave it out."),
+    ("a key ID named by the caller", {"authentication": "none", "service_account_key_id": ""}, 400,
+     "service_account_key_id is written by the endpoint from the key file and cannot be sent; leave it out."),
 ]
 
 
@@ -304,12 +308,34 @@ def no_key_in(answer):
     return text
 
 
+KEY_ID = sa_keys.key_file(2048)["private_key_id"]
+OTHER_EMAIL = "rotated@example-project.iam.gserviceaccount.com"
+OTHER_KEY_ID = "fedcba9876543210fedcba9876543210fedcba98"
+OTHER_KEY = sa_keys.key_file_json(4096, client_email=OTHER_EMAIL, private_key_id=OTHER_KEY_ID)
+
+
+def identity(content):
+    """The (email, key ID) an answer or a conf stanza holds; None for one that is not there."""
+    return content.get("service_account_email"), content.get("service_account_key_id")
+
+
+def stored_identity(splunk, name):
+    # splunkd answers a blank value as "" or leaves it null.
+    return tuple(value or "" for value in identity(conf_of(splunk, name)["entry"][0]["content"]))
+
+
 def test_a_google_account_saves_and_its_key_is_never_readable_back(account, splunk, secret_names):
     name, created = account.create(**dict(GOOGLE_BODY, subject="boss@example.com"))
     assert created["account"]["authentication"] == "google_service_account"
     assert created["account"]["scopes"] == GOOGLE_SCOPE and created["account"]["subject"] == "boss@example.com"
     assert created["account"]["service_account_key_set"] is True
     assert created["account"]["secret_names"] == ["service_account_key"]
+    # Which account and key were stored: from the key file, in the answers and in conf.
+    assert identity(created["account"]) == (sa_keys.EMAIL, KEY_ID)
+    assert stored_identity(splunk, name) == (sa_keys.EMAIL, KEY_ID)
+    assert identity(account.get(name)["account"]) == (sa_keys.EMAIL, KEY_ID)
+    listed_one = [a for a in splunk.request("GET", ENDPOINT)["accounts"] if a["name"] == name]
+    assert identity(listed_one[0]) == (sa_keys.EMAIL, KEY_ID)
     no_key_in(created)
     # The conf holds the settings, never the key; the key is a secret of the account's realm.
     content = conf_of(splunk, name)["entry"][0]["content"]
@@ -329,14 +355,41 @@ def test_a_blank_key_is_kept_a_new_one_replaces_it_and_another_type_deletes_it(a
     name, _ = account.create(**GOOGLE_BODY)
     kept = account.update(name, authentication="google_service_account", scopes="a b", service_account_key="")
     assert kept["account"]["scopes"] == "a b" and kept["account"]["service_account_key_set"] is True
+    assert identity(kept["account"]) == (sa_keys.EMAIL, KEY_ID)
+    assert stored_identity(splunk, name) == (sa_keys.EMAIL, KEY_ID)
     replaced = account.update(name, authentication="google_service_account", scopes="a",
-                              service_account_key=sa_keys.key_file_json(4096))
+                              service_account_key=OTHER_KEY)
+    assert identity(replaced["account"]) == (OTHER_EMAIL, OTHER_KEY_ID)
+    assert stored_identity(splunk, name) == (OTHER_EMAIL, OTHER_KEY_ID)
     no_key_in(replaced)
     assert secret_names(name) == ["service_account_key"]
     basic = account.update(name, authentication="basic", username="u", password=PASSWORD)
     assert basic["account"]["secret_names"] == ["password"] and "service_account_key_set" not in basic["account"]
     assert secret_names(name) == ["password"]
     assert not conf_of(splunk, name)["entry"][0]["content"].get("scopes")
+    assert identity(basic["account"]) == (None, None) and stored_identity(splunk, name) == ("", "")
+
+
+def test_a_key_stored_before_its_identity_was_recorded_is_recorded_when_it_is_saved_again(account, splunk):
+    name, _ = account.create(**GOOGLE_BODY)
+    # As a key saved by an earlier version of the app left the stanza. Written where the app
+    # writes it: sandbox.update would post to the creator's own namespace, which the app never reads.
+    splunk.request("POST", account.conf_path(name), {"service_account_email": "", "service_account_key_id": ""})
+    old = account.get(name)["account"]
+    assert old["service_account_key_set"] is True and identity(old) == ("", "")
+    # A save without the key file does not record it: nothing reads the stored secret for this.
+    kept = account.update(name, authentication="google_service_account", scopes=GOOGLE_SCOPE)
+    assert identity(kept["account"]) == ("", "")
+    saved = account.update(name, **GOOGLE_BODY)
+    assert identity(saved["account"]) == (sa_keys.EMAIL, KEY_ID)
+    assert identity(account.get(name)["account"]) == (sa_keys.EMAIL, KEY_ID)
+
+
+def test_a_key_file_with_no_key_id_is_saved_with_the_email_alone(account, splunk):
+    name, created = account.create(**dict(GOOGLE_BODY, service_account_key=sa_keys.key_file_json(
+        2048, private_key_id=None)))
+    assert identity(created["account"]) == (sa_keys.EMAIL, "")
+    assert stored_identity(splunk, name) == (sa_keys.EMAIL, "")
 
 
 def test_a_named_secret_called_service_account_key_on_another_type_survives_a_save(account, sandbox, secret_names):
