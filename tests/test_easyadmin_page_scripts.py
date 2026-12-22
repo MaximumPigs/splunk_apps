@@ -1989,6 +1989,85 @@ def test_an_object_a_filter_hides_is_not_also_counted_past_the_cap(node, tmp_pat
     assert "(202 not shown in the table)" in text, text
 
 
+# The bar is not a live region, so a screen reader hears what it says about selected objects that are out
+# of sight only if the announcement after a filter or a sort repeats it (item 289). STATUS and the menus
+# are defined further down the file.
+def announced(node, tmp_path, *steps, model=None):
+    """The whole status text and the grid's count sentence after the steps."""
+    given = {} if model is None else {"model": model}
+    page = run_page(node, tmp_path, "app_management", steps=list(steps), probe=[STATUS, ".ea-summary"], **given)
+    assert page["errors"] == [], failures(page)
+    summary = page["probes"][".ea-summary"][0]["text"]
+    return status_text(page), summary.split(").")[0] + ")."
+
+
+PICK_THREE = [TO_TABLE, {"check": SHOWN_TICK}]
+TWO_HIDDEN = " 3 objects selected (2 hidden by the filters)."
+
+
+@pytest.mark.parametrize("narrow", [
+    [{"fill": ".ea-filter", "value": "Slow"}],
+    [{"fill": ".ea-filter", "value": "Slow"}, {"click": 'button[data-fid="view:boxes"]'},
+     {"fill": ".ea-filter", "value": "Slow r"}],
+    [{"fill": ".ea-app-filter", "value": "myapp"}],
+], ids=["name-in-table", "name-in-boxes", "app-name"])
+def test_a_filter_announces_the_selected_objects_it_hides(node, tmp_path, narrow):
+    text, count = announced(node, tmp_path, *(PICK_THREE + narrow))
+    assert text == count + TWO_HIDDEN
+
+
+@pytest.mark.parametrize("menu,value,model", [
+    ("select.ea-state-filter", "disabled", lambda: toggle_model(**{"Errors per hour": {"disabled": True}})),
+    ("select.ea-owner-filter", "user:alice", lambda: owned_model()),
+    ("select.ea-sharing-filter", "user", lambda: owned_model()),
+], ids=["state", "owner", "sharing"])
+def test_a_menu_filter_announces_the_selected_objects_it_hides(node, tmp_path, menu, value, model):
+    text, count = announced(node, tmp_path, *(PICK_THREE + [pick(menu, value)]), model=model())
+    assert text == count + TWO_HIDDEN
+
+
+def test_a_filter_that_matches_nothing_announces_every_selected_object_as_hidden(node, tmp_path):
+    text, count = announced(node, tmp_path, *(PICK_THREE + [{"fill": ".ea-filter", "value": "no_such_object_zz"}]))
+    assert count.startswith("Showing 0 apps and 0 objects"), count
+    assert text == count + " 3 objects selected (3 hidden by the filters)."
+
+
+def test_a_filter_announces_the_count_alone_when_nothing_selected_is_out_of_sight(node, tmp_path):
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    widen = {"fill": ".ea-filter", "value": ""}
+    for steps in ([TO_TABLE, narrow], PICK_THREE + [narrow, widen],
+                  PICK_THREE + [{"fill": ".ea-filter", "value": "s"}, {"fill": ".ea-filter", "value": ""}]):
+        text, count = announced(node, tmp_path, *steps)
+        assert text == count, steps
+    # Cleared after some were hidden: the note does not linger into the next filter change.
+    clear = {"click": 'button[data-fid="clear-selection"]'}
+    text, count = announced(node, tmp_path, *(PICK_THREE + [narrow, clear, widen]))
+    assert text == count
+
+
+def test_a_filter_announces_the_selected_objects_past_the_table_cap(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"fill": ".ea-filter", "value": "m"}]
+    text, count = announced(node, tmp_path, *steps, model=big_model(1200))
+    assert text == count + " 1000 objects selected (1 hidden by the filters) (200 not shown in the table)."
+
+
+def test_a_sort_announces_the_selected_objects_it_pushes_out_of_the_table(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE]
+    text, _ = announced(node, tmp_path, *steps, model=big_model(1200))
+    assert text == "Sorted by Name, descending. 1000 objects selected (202 not shown in the table)."
+    # Sorted back, nothing is out of sight: the order alone, as before.
+    text, _ = announced(node, tmp_path, *(steps + [REVERSE]), model=big_model(1200))
+    assert text == "Sorted by Name, ascending."
+
+
+def test_a_sort_repeats_what_a_filter_already_hides(node, tmp_path):
+    steps = PICK_THREE + [{"fill": ".ea-filter", "value": "Slow"}, REVERSE]
+    text, _ = announced(node, tmp_path, *steps)
+    assert text == "Sorted by Name, descending." + TWO_HIDDEN
+    text, _ = announced(node, tmp_path, TO_TABLE, REVERSE)
+    assert text == "Sorted by Name, descending."
+
+
 def test_a_staged_clone_past_the_cap_does_not_break_the_page_or_the_count(node, tmp_path):
     # A clone's row has no object behind it. This one sorts just after "Slow requests", so both are past the cap.
     model = big_model(1200)
@@ -4882,6 +4961,17 @@ def test_a_range_that_unticks_everything_says_nothing_is_selected(node, tmp_path
     assert ticked_rows(page) == []
     assert "3 objects unticked; nothing selected." in status_text(page), status_text(page)
     assert "Tick objects to move" in bar_text(page)
+
+
+def test_a_range_announces_the_selected_objects_that_are_out_of_sight(node, tmp_path):
+    # "Slow requests" is ticked, then the filter leaves only the m000n rows: the bar still counts it.
+    steps = [tick_step(7), {"fill": ".ea-filter", "value": "m000"}, tick_step(0), tick_step(2, shift=True)]
+    page = range_page(node, tmp_path, steps)
+    assert status_text(page) == "3 objects ticked; 4 objects selected (1 hidden by the filters)."
+    # Unticking every row on show leaves only the hidden one, which the buttons still act on.
+    page = range_page(node, tmp_path, steps + [tick_step(2, shift=True)])
+    assert ticked_rows(page) == []
+    assert status_text(page) == "3 objects unticked; 1 object selected (1 hidden by the filters)."
 
 
 def test_a_shift_click_with_no_anchor_acts_as_a_plain_click_and_becomes_the_anchor(node, tmp_path):

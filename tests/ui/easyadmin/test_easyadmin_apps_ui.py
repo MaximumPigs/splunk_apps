@@ -56,8 +56,9 @@ def _sweep_orphans(client):
             # Also the conf tab's clashing macro (easyadmin_ui_conf_<ms>): its fixture
             # swallows a failed delete, and one left over made these counts one too high.
             # A clone left behind (``_clone1``, ``_clone1(1)``) would also break those counts,
-            # as would a private one of the Owner and Sharing filter test or the conf tab's.
-            found = re.fullmatch(r"easyadmin_ui_(?:conf_|priv_|private_)?(\d{13})(?:_clone\d+)?(?:\(\d+\))?",
+            # as would a private one of the Owner and Sharing filter test or the conf tab's, or a
+            # range test's (``_range_row``).
+            found = re.fullmatch(r"easyadmin_ui_(?:conf_|priv_|private_)?(\d{13})(?:_clone\d+|_range_row)?(?:\(\d+\))?",
                                  entry["name"])
             acl = entry["acl"]
             if found and int(found.group(1)) < _STARTED_MS and acl["app"] == app:
@@ -2967,6 +2968,8 @@ def test_the_bar_says_how_many_selected_objects_the_filters_hide(open_view, macr
     # Narrowing to one object: the other is still selected, and the bar says it is out of sight.
     _filter(page, second)
     assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
+    # The bar is not a live region, so the announcement after the filter repeats it.
+    _wait_status(page, _summary_sentence(page) + " 2 objects selected (1 hidden by the filters).")
     shot(page, "app_management_bar_hidden_selection")
     # The same in Boxes, and with the app filter hiding the app the objects are in.
     page.locator(VIEW_BOXES).click()
@@ -2974,8 +2977,10 @@ def test_the_bar_says_how_many_selected_objects_the_filters_hide(open_view, macr
     assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
     _filter(page, "easyadmin_ui_")
     assert _bar_text(page) == "2 objects selected"
+    _wait_status(page, _summary_sentence(page))   # everything selected is on show again: the count alone
     _app_filter(page, "launcher")
     assert _bar_text(page) == "2 objects selected (2 hidden by the filters)"
+    _wait_status(page, _summary_sentence(page) + " 2 objects selected (2 hidden by the filters).")
     _app_filter(page, "")
     assert _bar_text(page) == "2 objects selected"
     assert _object(page, "search", first).locator(".ea-select").is_checked()
@@ -3018,6 +3023,7 @@ def test_the_bar_says_how_many_selected_objects_are_past_the_table_cap(open_view
     page.locator(TABLE + ' button[data-fid="sort:name"]').click()
     expect(page.locator(ROOT + " .ea-selection strong")).to_have_text(
         "1000 objects selected (3 not shown in the table)")
+    _wait_status(page, "Sorted by Name, descending. 1000 objects selected (3 not shown in the table).")
     assert _row(page, "zz_cap_obj_1002").count() == 1 and _row(page, "zz_cap_obj_0000").count() == 0
     expect(page.locator(ROOT + " .ea-table-wrap .ea-message")).to_contain_text(
         "Showing the first 1000 of 1003 objects")
@@ -3286,8 +3292,9 @@ def test_a_long_owner_name_is_cut_short_and_shown_in_full_on_hover(open_view, ma
 
 def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, macro, shot):
     """Shift-click on a row's box ticks every row from the last box clicked; Shift+Space does the same."""
-    for _ in range(4):
-        macro()
+    # The first three share a suffix, so a filter can hide the fourth.
+    for suffix in ("_range_row", "_range_row", "_range_row", ""):
+        macro(suffix=suffix)
     page = _open(open_view)
     _filter(page, "easyadmin_ui_")
     _to_table(page)
@@ -3315,6 +3322,15 @@ def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, mac
     page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
     ticks.nth(3).click(modifiers=["Shift"])
     assert [ticks.nth(i).is_checked() for i in range(4)] == [True, True, True, True]
+    # With one of them hidden by a filter, the range's announcement says so, as the bar does.
+    _filter(page, "_range_row")
+    assert ticks.count() == 3
+    ticks.nth(2).click(modifiers=["Shift"])
+    assert _bar_text(page) == "1 object selected (1 hidden by the filters)"
+    _wait_status(page, "3 objects unticked; 1 object selected (1 hidden by the filters).")
+    ticks.nth(2).click(modifiers=["Shift"])
+    _wait_status(page, "3 objects ticked; 4 objects selected (1 hidden by the filters).")
+    _filter(page, "easyadmin_ui_")
     # The Boxes view keeps single clicks.
     page.locator(VIEW_BOXES).click()
     page.wait_for_selector(READY)

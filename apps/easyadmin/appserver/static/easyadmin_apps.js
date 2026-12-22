@@ -1566,7 +1566,7 @@ require([
     // part each render rebuilds, and only their text changes (A5). The
     // visible messages below them carry no role, to avoid a double reading.
     // Three things write to the status region: announce() (the page's message),
-    // the Copy button, and announceCount() (the result count after a name filter).
+    // the Copy button, and announceCount() (after a filter, a sort or a range of ticks).
     var $liveStatus = el('div', 'ea-sr-only').attr({ role: 'status', 'aria-live': 'polite' });
     var $liveAlert = el('div', 'ea-sr-only').attr({ role: 'alert', 'aria-live': 'assertive' });
     var $body = el('div', 'ea-body');
@@ -1594,6 +1594,9 @@ require([
     };
     var hiddenTargets = { empty: [], builtin: [] };   // apps in each area that take a drop, from the last grid drawn
     var gridCount = '';        // "Showing N apps and M objects (...)." of the last grid drawn, for announceCount()
+    // What the last selection bar drawn said about selected objects out of sight, else ''. The bar is not a
+    // live region (it would be read on every tick), so what announceCount() speaks repeats it.
+    var unseenNote = '';
     var countTimer = null;
     var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
     var lastAlert = '';
@@ -1682,7 +1685,8 @@ require([
         $hiddenDrop.find('.ea-drop').removeClass('ea-drop');
     }
 
-    // After a name filter redraws the grid, speak the new count. The region is
+    // Speak a change the page shows without moving focus: the new count after a
+    // filter, the new order after a sort, the rows a range ticked. The region is
     // cleared first and set from a timer, as for Copy, so the count is read
     // even when it equals the last one (each change is announced).
     function announceCount(text) {
@@ -2036,6 +2040,7 @@ require([
     }
 
     function renderSelectionBar() {
+        unseenNote = '';
         var count = size(state.selected);
         var $bar = el('div', 'ea-selection').attr('aria-label', 'Selected objects');
         if (!count && state.view === 'table') {
@@ -2052,9 +2057,11 @@ require([
             return $bar;
         }
         var unseen = unseenSelected();
-        $bar.append(el('strong', null, plural(count, 'object') + ' selected' +
+        var summary = plural(count, 'object') + ' selected' +
             (unseen.hidden ? ' (' + unseen.hidden + ' hidden by the filters)' : '') +
-            (unseen.cut ? ' (' + unseen.cut + ' not shown in the table)' : '')));
+            (unseen.cut ? ' (' + unseen.cut + ' not shown in the table)' : '');
+        if (unseen.hidden || unseen.cut) { unseenNote = ' ' + summary + '.'; }
+        $bar.append(el('strong', null, summary));
         var $target = appOptions(el('select', 'ea-move-target').attr({ 'aria-label': 'Move or copy selected objects to app',
             'data-fid': 'move-target' }), '', 'To app...');
         $bar.append($target);
@@ -4644,7 +4651,7 @@ require([
             var found = $(next).find('[data-fid]').filter(function () { return this.getAttribute('data-fid') === fid; })[0];
             if (found) { found.focus(); }
         }
-        announceCount(gridCount);
+        announceCount(gridCount + unseenNote);
     }
 
     // The selection changed (a tick, or an app's select-all): update what it drives
@@ -4728,10 +4735,11 @@ require([
         // can see; a pending filter redraws the grid later from state.selected.
         selectionChanged($(this).closest('.ea-app, .ea-objtable')[0]);
         if (counted > 1) {
-            // Only the box clicked speaks for itself; the others in the range change silently.
+            // Only the box clicked speaks for itself; the others in the range change silently. The bar,
+            // just redrawn, has the whole sentence when some of what is left selected is out of sight.
             var left = size(state.selected);
             announceCount(plural(counted, 'object') + (this.checked ? ' ticked; ' : ' unticked; ') +
-                (left ? plural(left, 'object') + ' selected.' : 'nothing selected.'));
+                (unseenNote ? unseenNote.trim() : left ? plural(left, 'object') + ' selected.' : 'nothing selected.'));
         }
     });
 
@@ -4827,8 +4835,10 @@ require([
         renderFilterResults();
         // A new order is read from its first row: the header stays in view, the rows go back to the top.
         $root.find('.ea-table-scroll').each(function () { this.scrollTop = 0; });
-        // After the redraw, which announces the count itself: the order is what changed.
-        announceCount('Sorted by ' + TABLE_COLUMN_LABELS[column] + ', ' + (dir === 'desc' ? 'descending' : 'ascending') + '.');
+        // After the redraw, which announces the count itself: the order is what changed, and what
+        // it pushed past the table's cap.
+        announceCount('Sorted by ' + TABLE_COLUMN_LABELS[column] + ', ' + (dir === 'desc' ? 'descending' : 'ascending') +
+            '.' + unseenNote);
     });
 
     // Drag and drop. Dragging a selected object carries every selected one;
