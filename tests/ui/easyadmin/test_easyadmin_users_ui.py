@@ -15,12 +15,15 @@ names share prefixes).
 """
 
 import json
+import re
 
 import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk import ux
 from splk.rest import SplunkError
+from splk.sandbox import write_user_prefs
 
 APP = "easyadmin"
 VIEW = "user_management"
@@ -171,7 +174,7 @@ def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_pa
     _open_tab(page, "Settings")
     shot(page, "user_management-settings")
     heads = [t.strip().split("\n")[0] for t in page.locator(ROOT + " thead th").all_inner_texts()]
-    assert heads == ["User", "Full name", "Email", "Time zone", "Default app",
+    assert heads == ["", "User", "Full name", "Email", "Time zone", "Default app",
                      "Last sign-in", "Locked out", "Next sign-in"]
     assert _input(page, user, "realname").count() == 1
     assert _input(page, user, "defaultApp").evaluate("e => e.tagName") == "SELECT"
@@ -634,6 +637,10 @@ def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     info = page.locator(ROOT + " .ea-message.ea-info").inner_text()
     assert "Read-only: your account does not hold the edit_user capability" in info
     assert page.locator(ROOT + " .ea-save").count() == 0
+    _open_tab(page, "Settings")
+    assert page.locator(ROOT + " .ea-select-user, " + ROOT + " .ea-select-all").count() == 0
+    assert page.locator(ROOT + " thead th").first.inner_text().strip() == "User"
+    _open_tab(page, "Roles")
     # Every row is read-only without edit_user, so the box would only empty the page.
     assert page.locator(ROOT + " .ea-hide-read-only").count() == 0
     assert _box(page, name, viewer_role).is_disabled()
@@ -1648,7 +1655,8 @@ def _two_users(sandbox):
 
 def _login_cell(page, user):
     row = page.locator('%s tr:has(th.ea-user .ea-user-name:text-is("%s"))' % (ROOT, user))
-    return row.locator("td").nth(4)  # full name, email, time zone, default app, then Last sign-in
+    # full name, email, time zone, default app, then Last sign-in (the tick cell is not a setting cell)
+    return row.locator("td.ea-setting-cell").nth(4)
 
 
 def test_the_settings_tab_shows_the_browsers_date_of_the_last_sign_in_and_never(sandbox, open_view, shot):
@@ -1719,3 +1727,229 @@ def test_the_role_default_choice_names_the_apps_the_roles_give(open_view, sandbo
     expect(first(own)).to_have_text("(role default: search)")
     expect(first(plain)).to_have_text("(role default: search)")
     assert _input(page, own, "defaultApp").input_value() == "easyadmin"
+
+
+# ------------------------------------------------- copy a staged setting to selected users (item 284)
+#
+# Only sandbox users are ever ticked in a test that saves: the header box would reach the owner's
+# own accounts.
+
+def _tick(page, user):
+    return page.locator('%s input.ea-select-user[data-user="%s"]' % (ROOT, user))
+
+
+def _copy_button(page, user, field):
+    return page.locator('%s .ea-copy-selected[data-user="%s"][data-field="%s"]' % (ROOT, user, field))
+
+
+def _type_and_leave(page, user, field, value):
+    _input(page, user, field).fill(value)
+    _input(page, user, field).blur()
+
+
+def _two_to_copy(sandbox, label):
+    """A source and two targets whose names share a prefix, to filter the table to them."""
+    return [sandbox.create_user(roles=["user"], label=label)[0] for _ in range(3)]
+
+
+def test_a_time_zone_is_copied_to_selected_users_and_saved(sandbox, open_view, splunk, shot):
+    source, first, second = _two_to_copy(sandbox, "easyadmin_uui_cp")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _type_and_leave(page, source, "tz", "Europe/London")
+    button = _copy_button(page, source, "tz")
+    expect(button).to_be_hidden()                      # nobody else is ticked yet
+    _tick(page, first).check()
+    _tick(page, second).check()
+    expect(button).to_have_text("Copy to 2 selected")
+    expect(button).to_have_attribute(
+        "aria-label", "Copy to 2 selected: Time zone Europe/London to 2 selected users")
+    button.click()
+    expect(_input(page, first, "tz")).to_have_value("Europe/London")
+    expect(_input(page, second, "tz")).to_have_value("Europe/London")
+    expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text(
+        "Copied Time zone Europe/London to 2 selected users.")
+    expect(page.locator(ROOT + " .ea-save")).to_have_text("Save 3 change(s)")
+    expect(button).to_be_focused()
+    shot(page, "user_management-copied")
+    assert _save(page) == "Apply 3 change(s) to 3 user(s)?"
+    for name in (source, first, second):
+        assert _content(splunk, name)["tz"] == "Europe/London", name
+    # Still ticked after the save.
+    expect(_tick(page, first)).to_be_checked()
+
+
+def test_copy_pressed_straight_after_typing_copies_the_new_value(sandbox, open_view):
+    """A real click: the change that typing ends with must not move the button from under the pointer
+    (the copy message above the table goes away with it)."""
+    source, first, second = _two_to_copy(sandbox, "easyadmin_uui_cq")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _type_and_leave(page, source, "tz", "Europe/London")
+    _tick(page, first).check()
+    _tick(page, second).check()
+    button = _copy_button(page, source, "tz")
+    button.click()
+    message = page.locator(ROOT + " .ea-message.ea-info")
+    expect(message).to_contain_text("Copied Time zone Europe/London")
+    _input(page, source, "tz").fill("Asia/Tokyo")      # not left: the click is what ends the typing
+    button.click()
+    expect(message).to_contain_text("Copied Time zone Asia/Tokyo to 2 selected users.")
+    expect(_input(page, first, "tz")).to_have_value("Asia/Tokyo")
+    expect(_input(page, second, "tz")).to_have_value("Asia/Tokyo")
+    expect(button).to_be_focused()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_the_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox, web, shot, theme):
+    """The page follows the signed-in user's saved theme, so a throwaway admin holds each one; the
+    axe scan of the UX audit is run while the button and then the message show. Nothing is saved."""
+    source, first, second = _two_to_copy(sandbox, "easyadmin_uui_ct")
+    name, password = sandbox.create_user(roles=["admin"], label="easyadmin_uui_theme")
+    write_user_prefs(sandbox.client, name, {"theme": theme})
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    expect(page.locator(ROOT)).to_have_class(re.compile(r"\bea-dark\b") if theme == "dark"
+                                             else re.compile(r"^(?!.*\bea-dark\b)"))
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _type_and_leave(page, source, "realname", "A full name long enough to be cut in the button's name " * 2)
+    _type_and_leave(page, source, "tz", "Europe/London")
+    _tick(page, first).check()
+    _tick(page, second).check()
+    button = _copy_button(page, source, "tz")
+    expect(button).to_have_text("Copy to 2 selected")
+    assert button.bounding_box()["height"] >= 24
+    button.focus()
+    shot(page, "user_management-copy-button-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "copy-button-" + theme)
+    button.click()
+    expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text("Copied Time zone")
+    shot(page, "user_management-copy-message-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "copy-message-" + theme)
+
+
+def test_a_read_only_users_tick_box_is_disabled_with_the_reason(page, web, user, shot):
+    """No LDAP or SAML on the dev target, so the model is stubbed (render-only, nothing is saved)."""
+    reason = "Signed in through SAML: roles come from its group mappings, so change them there."
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["users"]:
+            if row["name"] == user:
+                row.update({"type": "SAML", "editable": False, "reason": reason})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    _open_tab(page, "Settings")
+    box = _tick(page, user)
+    expect(box).to_be_disabled()
+    expect(box).to_have_attribute("title", reason)
+    expect(box.locator("xpath=ancestor::td[1]")).to_have_attribute("title", reason)
+    _filter_users(page, user)
+    header = page.locator(ROOT + " input.ea-select-all")
+    expect(header).to_be_disabled()
+    expect(header).to_have_attribute("title", "No user shown can be changed by your account")
+    shot(page, "user_management-read-only-tick")
+
+
+def test_the_tick_and_user_columns_stay_put_when_settings_scroll_sideways(users_page, user, shot):
+    page = users_page
+    page.set_viewport_size({"width": 1000, "height": 800})
+    _open_tab(page, "Settings")
+    shot(page, "user_management-settings-narrow")
+    wrap = page.locator(ROOT + " .ea-table-wrap")
+    row = '%s tr:has(th.ea-user .ea-user-name:text-is("%s"))' % (ROOT, user)
+    tick, name = page.locator(row + " td.ea-select-cell"), page.locator(row + " th.ea-user")
+    tick.scroll_into_view_if_needed()
+    before = [tick.bounding_box(), name.bounding_box()]
+    assert abs(before[1]["x"] - (before[0]["x"] + before[0]["width"])) <= 1, "no gap or overlap"
+    wrap.evaluate("el => { el.scrollLeft = 300; }")
+    expect(wrap).to_have_js_property("scrollLeft", 300)
+    after = [tick.bounding_box(), name.bounding_box()]
+    assert [round(b["x"]) for b in after] == [round(b["x"]) for b in before]
+    assert abs(after[1]["x"] - (after[0]["x"] + after[0]["width"])) <= 1
+    head = page.locator(ROOT + " thead th.ea-select-head").bounding_box()
+    assert round(head["x"]) == round(after[0]["x"])
+    shot(page, "user_management-settings-scrolled")
+
+
+def test_the_tick_column_does_not_narrow_the_user_column_at_1280_wide(users_page, user, shot):
+    page = users_page
+    page.set_viewport_size({"width": 1280, "height": 800})
+    _open_tab(page, "Settings")
+    shot(page, "user_management-settings-1280")
+    head = page.locator(ROOT + " thead th.ea-name-head")
+    with_ticks = head.bounding_box()["width"]
+    # The same table with the tick column taken out, which is how it was drawn before it had one.
+    page.evaluate("""root => {
+        document.querySelectorAll(root + ' .ea-select-cell, ' + root + ' .ea-select-head').forEach(c => c.remove());
+    }""", ROOT)
+    without = page.locator(ROOT + " thead th.ea-name-head").bounding_box()["width"]
+    assert with_ticks >= without - 1, "%s with the tick column, %s without" % (with_ticks, without)
+
+
+def test_a_copied_time_zone_that_is_refused_refuses_the_whole_save_and_can_be_copied_again(sandbox, open_view,
+                                                                                           splunk):
+    """What the README says: the zone is checked on Apply; then an emptied Full name is copied too."""
+    source, first, second = _two_to_copy(sandbox, "easyadmin_uui_cr")
+    for name in (source, first, second):
+        splunk.request("POST", "/services/authentication/users/%s" % name, {"realname": "Before"})
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _type_and_leave(page, source, "tz", "Not/AZone")
+    _tick(page, first).check()
+    _tick(page, second).check()
+    _copy_button(page, source, "tz").click()
+    _save(page)
+    expect(page.locator(ROOT + " .ea-message.ea-error")).to_contain_text("time zone")
+    for name in (source, first, second):
+        assert _content(splunk, name).get("tz") in (None, ""), "nothing was written for " + name
+    _type_and_leave(page, source, "tz", "Asia/Tokyo")
+    _copy_button(page, source, "tz").click()
+    _type_and_leave(page, source, "realname", "")
+    _copy_button(page, source, "realname").click()
+    expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text(
+        "Copied Full name (empty) to 2 selected users.")
+    _save(page)
+    for name in (source, first, second):
+        content = _content(splunk, name)
+        assert (content.get("tz"), content.get("realname") or "") == ("Asia/Tokyo", ""), name
+
+
+def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
+    """A real click: the copy button that the typed value brings makes its row taller, which must not
+    move the box under the pointer. Short names (a long one makes the row tall enough already), so the
+    model is stubbed; nothing is saved."""
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        source = [row for row in document["users"] if row["name"] == user][0]
+        document["users"].extend(dict(source, name=name) for name in ("zz_a", "zz_b", "zz_c"))
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    _open_tab(page, "Settings")
+    _filter_users(page, "zz_")
+    _tick(page, "zz_c").check()
+    height = _tick(page, "zz_a").locator("xpath=ancestor::tr[1]").bounding_box()["height"]
+    _input(page, "zz_a", "tz").fill("Europe/London")   # not left: the click is what ends the typing
+    _tick(page, "zz_b").click()
+    expect(_tick(page, "zz_b")).to_be_checked()
+    expect(_copy_button(page, "zz_a", "tz")).to_have_text("Copy to 2 selected")
+    assert _tick(page, "zz_a").locator("xpath=ancestor::tr[1]").bounding_box()["height"] > height, "the premise"

@@ -94,6 +94,7 @@ require([
         roleFilter: '',      // role filter text the grid shows (every tab)
         roleFilterDraft: '', // what the Filter roles field holds
         hideInternal: true,      // Hide internal indexes (page-wide, not remembered)
+        hideDisabled: false,     // Hide disabled indexes (page-wide, not remembered)
         hideEmptyRows: false,    // Hide rows with no ticks
         hideEmptyColumns: false, // Hide columns with no ticks
         grid: null,              // what the matrix on show was drawn with (see shownGrid)
@@ -345,7 +346,7 @@ require([
                     { kind: 'info', lines: locked };
             }
         }).fail(function (xhr) {
-            state.message = { kind: 'error', lines: [errorText(xhr)] };
+            state.message = common.readFailed(state.message, 'roles', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();
@@ -726,6 +727,10 @@ require([
         }).done(function (body) {
             var failed = newMap();
             var lines = [];
+            // A deleted role's saved default app: explained per role when it is still there,
+            // counted in one line when it went with the role.
+            var left = [];
+            var cleared = 0;
             $.each(body.results || [], function (i, result) {
                 if (result.status === 'error') {
                     failed[result.role] = true;
@@ -737,7 +742,11 @@ require([
                     delete state.newRoles[result.role];
                 }
                 // Gone from Splunk: no longer staged. A refusal keeps it staged, with the reason above.
-                if (result.status === 'deleted') { delete state.deleteRoles[result.role]; }
+                if (result.status === 'deleted') {
+                    delete state.deleteRoles[result.role];
+                    if (result.default_app === 'left') { left.push(result.role + ': ' + result.message); }
+                    if (result.default_app === 'removed') { cleared += 1; }
+                }
             });
             // Keep the edits for roles that failed, so they can be retried or
             // corrected; everything else has been applied. A role that was made but not fully
@@ -758,14 +767,17 @@ require([
                 said.push((made ? 'updated ' : 'Updated ') + (body.updated || 0) + ' role(s)');
             }
             if (removed) { said.push((said.length ? 'deleted ' : 'Deleted ') + removed + ' role(s)'); }
+            var about = left.concat(cleared ?
+                ['Also removed the default app saved for ' + plural(cleared, 'deleted role') + '.'] : []);
             if (body.failed) {
                 lines.unshift((said.length ? said.join('; ') + '; ' : '') + body.failed + ' could not be ' +
                     (newRoles.length || deletes.length ? 'saved' : 'updated') + ' and still show as unsaved:');
                 // unsavedHead: load() may drop what was left (a default app found locked), and then
                 // takes back "still show as unsaved".
-                state.message = { kind: 'error', lines: lines, unsavedHead: true };
+                state.message = { kind: 'error', lines: lines.concat(about), unsavedHead: true };
             } else {
-                state.message = { kind: 'success', lines: [said.join('; ') + '.'] };
+                // Something left behind is not a plain success: it is read in the information box.
+                state.message = { kind: left.length ? 'info' : 'success', lines: [said.join('; ') + '.'].concat(about) };
             }
             load();
         }).fail(function (xhr) {
@@ -1147,7 +1159,9 @@ require([
     // What the grid draws, in this order:
     //   a. the columns the column filter leaves, less internal indexes when
     //      "Hide internal indexes" is ticked (a wildcard such as _* is a grant,
-    //      not an index, and a column with an unsaved change stays);
+    //      not an index) and less disabled ones when "Hide disabled indexes" is
+    //      (one that is both counts as internal); a column with an unsaved
+    //      change stays;
     //   b. the roles the role filter leaves;
     //   c. "Hide rows with no ticks": of (b), the roles with a tick or an
     //      unsaved change among the columns of (a);
@@ -1167,25 +1181,38 @@ require([
         return $.grep(tab.columns, function (column) { return column.internal; }).length > 0;
     }
 
+    // Only a listed index can be tagged disabled: a wildcard or an added name never is.
+    function hasDisabled(tab) {
+        return $.grep(tab.columns, function (column) { return column.disabled; }).length > 0;
+    }
+
     function shownGrid(tab) {
         var field = state.fieldByTab[tab.id];
         var named = visibleColumns(tab);
         var namedRoles = visibleRoles();
         var columns = named;
         var roles = namedRoles;
-        var hidden = { internal: 0, rows: 0, columns: 0 };
+        var hidden = { internal: 0, disabled: 0, rows: 0, columns: 0 };
         var staged = newMap();
         var name;
 
-        if (state.hideInternal) {
+        if (state.hideInternal || state.hideDisabled) {
             for (name in state.matrixPending) {
                 var parts = name.split(SEP);
                 if (parts[1] === field) { staged[parts[2]] = true; }
             }
             columns = $.grep(named, function (column) {
-                return !(column.internal && column.kind !== 'wildcard' && !staged[column.name]);
+                if (staged[column.name]) { return true; }
+                if (state.hideInternal && column.internal && column.kind !== 'wildcard') {
+                    hidden.internal += 1;
+                    return false;
+                }
+                if (state.hideDisabled && column.disabled) {
+                    hidden.disabled += 1;
+                    return false;
+                }
+                return true;
             });
-            hidden.internal = named.length - columns.length;
         }
         if (state.hideEmptyRows) {
             roles = $.grep(namedRoles, function (role) {
@@ -1215,13 +1242,15 @@ require([
     }
 
     function anyHidden(grid) {
-        return !!(grid && (grid.hidden.internal || grid.hidden.rows || grid.hidden.columns));
+        return !!(grid && (grid.hidden.internal || grid.hidden.disabled || grid.hidden.rows ||
+            grid.hidden.columns));
     }
 
     // The text under the boxes: what they hid, so a short grid is never a mystery.
     function hiddenNote(grid) {
         var parts = [];
         if (grid.hidden.internal) { parts.push(grid.hidden.internal + ' internal index column(s)'); }
+        if (grid.hidden.disabled) { parts.push(grid.hidden.disabled + ' disabled index column(s)'); }
         if (grid.hidden.rows) { parts.push(grid.hidden.rows + ' row(s) with no ticks'); }
         if (grid.hidden.columns) { parts.push(grid.hidden.columns + ' column(s) with no ticks'); }
         return parts.length ? 'Hidden: ' + parts.join(', ') + '.' : '';
@@ -1232,26 +1261,28 @@ require([
     function hideStamp(tab) {
         var on = [];
         if (state.hideInternal && hasInternal(tab)) { on.push('internal'); }
+        if (state.hideDisabled && hasDisabled(tab)) { on.push('disabled'); }
         if (state.hideEmptyRows) { on.push('rows'); }
         if (state.hideEmptyColumns) { on.push('columns'); }
         return on.join(',');
     }
 
-    // "A", "B" or "C": the boxes that are ticked, named the way their labels read.
-    function orList(names) {
-        if (names.length < 2) { return names.join(''); }
-        return names.slice(0, -1).join(', ') + ' or ' + names[names.length - 1];
-    }
-
     // The message when the boxes (not the name filters) left nothing to draw.
-    // When no column is left no row has a tick either, so the rows box is named too.
-    function emptyByBoxes(tab, grid) {
+    // An index box is named only when it hid a column. The rows box is named with the
+    // no-ticks columns box: columns with no tick leave rows with no tick. When the index
+    // boxes alone took every column, unticking the rows box would bring none back.
+    function emptyByBoxes(grid) {
         var boxes = [];
         if (!grid.columns.length) {
-            if (state.hideEmptyColumns) { boxes.push('"Hide columns with no ticks"'); }
-            if (state.hideInternal && hasInternal(tab)) { boxes.push('"Hide internal indexes"'); }
-            if (state.hideEmptyRows) { boxes.push('"Hide rows with no ticks"'); }
-            return 'No column shown has a tick. Untick ' + orList(boxes) + ' to see them.';
+            // "No column shown has a tick" is true only when the no-ticks box took one: the
+            // index boxes hide columns whether or not they are ticked.
+            var noTicks = grid.hidden.columns > 0;
+            if (noTicks) { boxes.push('"Hide columns with no ticks"'); }
+            if (grid.hidden.internal) { boxes.push('"Hide internal indexes"'); }
+            if (grid.hidden.disabled) { boxes.push('"Hide disabled indexes"'); }
+            if (noTicks && state.hideEmptyRows) { boxes.push('"Hide rows with no ticks"'); }
+            return (noTicks ? 'No column shown has a tick.' : 'The boxes above hide every column.') +
+                ' Untick ' + common.orList(boxes) + ' to see them.';
         }
         return 'No role shown has a tick. Untick "Hide rows with no ticks" to see them.';
     }
@@ -1268,6 +1299,11 @@ require([
             options.push({ cls: 'ea-hide-internal', prop: 'hideInternal', label: 'Hide internal indexes',
                 title: 'Hides indexes whose name starts with an underscore. A wildcard such as _* ' +
                     'is not an index and stays. A column with an unsaved change stays.' });
+        }
+        if (hasDisabled(tab)) {
+            options.push({ cls: 'ea-hide-disabled', prop: 'hideDisabled', label: 'Hide disabled indexes',
+                title: 'Hides indexes tagged disabled: Splunk is not indexing into them. A column with ' +
+                    'an unsaved change stays.' });
         }
         $.each(options, function (i, option) {
             var $input = el('input', option.cls).attr('type', 'checkbox')
@@ -1300,7 +1336,7 @@ require([
             return;
         }
         if (!roles.length || !columns.length) {
-            $wrap.append(el('p', 'ea-empty', emptyByBoxes(tab, grid)));
+            $wrap.append(el('p', 'ea-empty', emptyByBoxes(grid)));
             return;
         }
 
@@ -2021,6 +2057,9 @@ require([
             if (grid.hidden.internal) {
                 lines.push(grid.hidden.internal + ' internal index column(s) were left out.');
             }
+            if (grid.hidden.disabled) {
+                lines.push(grid.hidden.disabled + ' disabled index column(s) were left out.');
+            }
             if (grid.hidden.rows) {
                 lines.push(grid.hidden.rows + ' role(s) with no ticks were left out.');
             }
@@ -2056,7 +2095,7 @@ require([
                 'not saved yet: tick it for a role and save, or discard it with the \u00d7 before its name. ' +
                 'Click an outlined cell again to undo that change. The box in a column ' +
                 'or row header ticks or unticks every cell shown in it. The boxes above the grid ' +
-                'hide rows or columns with no ticks, and internal indexes; a row or column with ' +
+                'hide rows or columns with no ticks, internal indexes and disabled indexes; a row or column with ' +
                 'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
                 'Space ticks, and Tab moves on past the grid.' + USERS_LEGEND + newRoleLegend();

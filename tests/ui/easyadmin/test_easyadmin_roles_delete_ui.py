@@ -7,8 +7,11 @@ Role names are found by their name element with ``:text-is()``, never by a subst
 """
 
 import pytest
+from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk.rest import SplunkError
+from splk.sandbox import role_prefs_path
 from easyadmin_panel_sections import expand_panel_sections
 
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _as_set, _draw_palette, _open_tab,
@@ -44,6 +47,21 @@ def roles_page(open_view, doomed):
 
 def _text(locator):
     return " ".join(locator.inner_text().split())
+
+
+def _has_role_prefs(client, role):
+    try:
+        client.request("GET", role_prefs_path(role))
+    except SplunkError as error:
+        assert error.status == 404, error
+        return False
+    return True
+
+
+def _stage_delete(page, role):
+    _delete_button(page, role).click()
+    page.locator(PANEL + " .ea-delete-none").wait_for()
+    page.locator(STAGE).click()
 
 
 def test_delete_lists_who_is_affected_stages_the_deletion_and_applies_it(roles_page, doomed, sandbox, shot):
@@ -229,3 +247,75 @@ def test_a_deleted_role_still_named_by_an_object_shows_as_an_ordinary_row_in_its
         shot(page, "app_management-deleted-role-in-permissions")
     finally:
         splunk.request("DELETE", "/servicesNS/nobody/search/admin/macros/%s" % name)
+
+
+def test_deleting_a_role_with_a_default_app_says_it_was_removed_too(open_view, sandbox, shot):
+    role = sandbox.create_role(label="easyadmin_uiapp", defaultApp="launcher")
+    assert _has_role_prefs(sandbox.client, role)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _stage_delete(page, role)
+    _save(page)
+    expect(page.locator(ROOT + " .ea-message.ea-success div")).to_have_text(
+        ["Deleted 1 role(s).", "Also removed the default app saved for 1 deleted role."])
+    assert not _has_role_prefs(sandbox.client, role)
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        shot(page, "role_management-deleted-default-app-%s" % theme)
+
+
+def test_a_default_app_that_cannot_be_removed_is_explained_beside_the_deletion(sandbox, web, shot):
+    editor = sandbox.create_role(label="easyadmin_uiprefed", imported_roles="user",
+                                 capabilities=["edit_roles", "edit_user"])
+    name, password = sandbox.create_user(roles=[editor], label="easyadmin_uiprefu")
+    role = sandbox.create_role(label="easyadmin_uileft", defaultApp="launcher")
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [editor])
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as a role editor failed: %s" % exc)
+    _show_internal(page)
+    _stage_delete(page, role)
+    page.locator(ROOT + " .ea-save").click()
+    page.locator(ROOT + " .ea-review-apply").click()
+    # Not the green box: something was left behind.
+    info = page.locator(ROOT + " .ea-message.ea-info", has_text="Deleted 1 role(s).")
+    expect(info.locator("div")).to_have_text([
+        "Deleted 1 role(s).",
+        '%s: Deleted, but its default app ("launcher") is still in Splunk\'s user preferences: only roles '
+        'that can write user preferences (admin) can remove it. A new role named "%s" would start with '
+        'it, so check its default app if you create one.' % (role, role)])
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-message.ea-error")).to_have_count(0)
+    expect(_row(page, role)).to_have_count(0)
+    assert _has_role_prefs(sandbox.client, role)
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        shot(page, "role_management-deleted-default-app-left-%s" % theme)
+
+
+def test_a_failed_reload_after_a_deletion_keeps_what_the_save_said(open_view, sandbox, shot):
+    role = sandbox.create_role(label="easyadmin_uireload", defaultApp="launcher")
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    _stage_delete(page, role)
+
+    def handle(route):
+        # The save goes through; only reading the roles again fails.
+        if route.request.method == "GET":
+            route.fulfill(status=503, content_type="application/json",
+                          body='{"messages": [{"type": "ERROR", "text": "Splunk is busy."}]}')
+        else:
+            route.continue_()
+    page.route("**/services/easyadmin/roles?**", handle)
+    _save(page)
+    # Not the reload's error alone: the role is gone, and the table still shows it.
+    expect(page.locator(ROOT + " .ea-message.ea-error div")).to_have_text([
+        "Deleted 1 role(s).", "Also removed the default app saved for 1 deleted role.",
+        "The roles could not be read again, so the table may show values from before the save: Splunk is busy."])
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_count(0)
+    assert not _has_role_prefs(sandbox.client, role)
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        shot(page, "role_management-deleted-reload-failed-%s" % theme)

@@ -18,7 +18,7 @@ import pytest
 
 import easyadmin_live_support as ea
 from splk.rest import SplunkError
-from splk.sandbox import new_name
+from splk.sandbox import new_name, role_prefs_path
 
 BUILT_IN = ("admin", "power", "user", "can_delete")
 
@@ -52,6 +52,24 @@ def user_exists(client, user):
 
 def delete_state(document, name):
     return next(role for role in document["roles"] if role["name"] == name)["delete"]
+
+
+def role_prefs(client, role):
+    """The role's user-prefs stanza as splunkd holds it (its default app), or None without one."""
+    try:
+        return client.request("GET", role_prefs_path(role))["entry"][0]["content"]
+    except SplunkError as error:
+        assert error.status == 404, error
+        return None
+
+
+def default_app_of_a_new_role(splunk, name):
+    """Create ``name`` again through splunkd, naming no default app, and say which one it has.
+
+    The name is already in the sandbox's ledger, so the role is cleaned up with the rest.
+    """
+    splunk.request("POST", "/services/authorization/roles", {"name": name})
+    return ea.role_content(splunk, name).get("defaultApp") or ""
 
 
 @pytest.fixture
@@ -253,3 +271,36 @@ def test_a_role_deleted_elsewhere_is_reported_not_deleted(splunk, sandbox):
     assert summary["results"] == [{
         "role": gone, "status": "error",
         "message": "Not deleted: Splunk has no role named %s; it may have been deleted elsewhere." % gone}]
+
+
+def test_splunk_keeps_a_deleted_roles_default_app_and_gives_it_to_a_new_role_of_the_name(splunk, sandbox):
+    """Why the app removes it, pinned against splunkd itself (observed on 10.6.1)."""
+    role = sandbox.create_role(label="easyadmin_inherit", defaultApp="launcher")
+    splunk.request("DELETE", "/services/authorization/roles/%s" % q(role))
+    assert role_prefs(splunk, role)["default_namespace"] == "launcher"
+    assert default_app_of_a_new_role(splunk, role) == "launcher"
+
+
+def test_deleting_a_role_removes_its_default_app_so_a_new_role_of_the_name_starts_without(splunk, sandbox):
+    role = sandbox.create_role(label="easyadmin_defapp", defaultApp="launcher")
+    assert role_prefs(splunk, role)["default_namespace"] == "launcher"
+    summary = delete(splunk, role)
+    assert summary["results"] == [{"role": role, "status": "deleted", "message": "",
+                                   "default_app": "removed"}], summary
+    assert role_prefs(splunk, role) is None
+    assert default_app_of_a_new_role(splunk, role) == ""
+
+
+def test_an_account_that_cannot_write_preferences_deletes_the_role_and_is_told_what_is_left(splunk, sandbox):
+    editor = sandbox.create_role(label="easyadmin_prefed", capabilities=["edit_roles", "edit_user"])
+    user, password = sandbox.create_user(roles=[editor], label="easyadmin_prefu")
+    role = sandbox.create_role(label="easyadmin_defleft", defaultApp="launcher")
+    summary = delete(splunk.as_user(user, password), role)
+    assert summary["results"] == [{
+        "role": role, "status": "deleted", "default_app": "left",
+        "message": "Deleted, but its default app (\"launcher\") is still in Splunk's user preferences: "
+                   "only roles that can write user preferences (admin) can remove it. A new role named "
+                   "\"%s\" would start with it, so check its default app if you create one." % role}], summary
+    assert summary["deleted"] == 1 and summary["failed"] == 0
+    assert role not in role_names(splunk)
+    assert role_prefs(splunk, role)["default_namespace"] == "launcher"

@@ -12,6 +12,10 @@
  * signing in (those who never have included); the Settings tab's Last sign-in column and its CSV
  * column come from the same model. All of it is read-only: nothing about it is ever sent back.
  *
+ * On Settings a tick box beside each user selects them; a staged setting then offers "Copy to N
+ * selected", which stages the same value in the same setting for every selected user shown (each an
+ * ordinary unsaved change).
+ *
  * Clicking a user's name opens a read-only panel with what the user ends up with through all
  * their roles (see "effective access panel" below); it follows the unsaved role ticks.
  *
@@ -44,6 +48,7 @@ require([
     var TABS = [{ id: 'roles', label: 'Roles' }, { id: 'settings', label: 'Settings' }];
 
     var $root = $('#easyadmin-users');
+    var redrawAfterPress = common.afterPress($root);
 
     // ---------------------------------------------------------------- shared helpers
     //
@@ -104,11 +109,13 @@ require([
         settingRefused: newMap(), // user+field -> the text typed, held back for being too long
         actionPending: newMap(),  // user+action -> true
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
+        selected: newMap(),    // user name -> true: ticked on Settings (kept for the visit, never stored)
+        drawn: [],             // the users the Settings table shows now: what a tick or a copy reaches
         exportInheritance: true,  // CSV: mark inherited roles, add the roles' default app
         busy: false,
         review: false,         // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
-        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
+        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set}
         rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
         panelUser: null        // the user whose effective access the open panel shows
     };
@@ -247,6 +254,120 @@ require([
         }
     }
 
+    // ---------------------------------------------------------------- selection (Settings tab)
+    //
+    // The tick boxes only choose which users a copy reaches. A user the account may not change has a
+    // disabled box, and without edit_user the tab has no tick column at all.
+
+    function tickable(user) {
+        return !!(state.data.can_edit && user.editable);
+    }
+
+    function selectionStats(users) {
+        return common.selectionStats(users, state.selected, tickable);
+    }
+
+    // Keeps the selection to users who are still listed and may still be changed.
+    function pruneSelection() {
+        var name;
+        for (name in state.selected) {
+            var user = state.byName[name];
+            if (!(user && tickable(user))) { delete state.selected[name]; }
+        }
+    }
+
+    // The value a cell would copy: the staged one, never refused text. An empty one is a value (it
+    // clears the setting, and for Default app means "(role default)"), so only null is "nothing".
+    function copySource(name, field) {
+        var cellKey = key(name, field);
+        if (cellKey in state.settingRefused) { return null; }
+        return cellKey in state.settingPending ? state.settingPending[cellKey].value : null;
+    }
+
+    // Names are compared as attribute values, never built into a selector.
+    function cellControl(selector, name, field) {
+        return $root.find(selector).filter(function () {
+            return this.getAttribute('data-user') === name && this.getAttribute('data-field') === field;
+        });
+    }
+
+    // Shows the button with how many users it reaches, or hides it when none. In place: it never
+    // recreates the button, because change fires on mousedown and a new one would lose the click.
+    function updateCopyButton($button, stats) {
+        var name = $button.attr('data-user');
+        var field = $button.attr('data-field');
+        var count = common.targetCount(stats, name);
+        var value = copySource(name, field);
+        if (!count || value === null) {
+            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
+            return;
+        }
+        var label = common.copyLabel(count, fieldLabel(field), settingText(field, value),
+            'selected user', 'selected users');
+        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+    }
+
+    function copyButton(name, field) {
+        return el('button', 'btn-link ea-copy-selected').attr({
+            type: 'button', hidden: 'hidden', 'data-user': name, 'data-field': field
+        }).prop('disabled', state.busy);
+    }
+
+    function setSelectAllBox($box, stats) {
+        common.setSelectAllBox($box, stats, 'user', 'users');
+    }
+
+    // After a tick: the header box and every copy button, in place, so focus and scroll stay.
+    function selectionChanged() {
+        var stats = selectionStats(state.drawn);
+        setSelectAllBox($root.find('.ea-select-all'), stats);
+        $root.find('.ea-copy-selected').each(function () { updateCopyButton($(this), stats); });
+        $root.find('.ea-table-wrap').attr('data-selected', String(stats.ticked));
+    }
+
+    // Stages the source's value in ``field`` for every ticked user who is shown and editable, other
+    // than the source, as typing it there would. One redraw however many users. "Shown" is what is
+    // drawn, not what a filter still being typed will keep.
+    function copyToSelected(name, field) {
+        if (state.busy) { return; }
+        var value = copySource(name, field);
+        if (value === null) { return; }
+        var users = state.drawn;
+        var stats = selectionStats(users);
+        var copied = 0;
+        var already = 0;
+        $.each(users, function (i, user) {
+            if (user.name === name || !stats.names[user.name]) { return; }
+            var cellKey = key(user.name, field);
+            delete state.settingRefused[cellKey];
+            if (user[field] === value) {
+                // Splunk already holds it: nothing to stage, and a different staged value there
+                // goes, as typing the saved value back would drop it.
+                already += 1;
+                delete state.settingPending[cellKey];
+                return;
+            }
+            state.settingPending[cellKey] = { value: value, previous: user[field] };
+            copied += 1;
+        });
+        var hidden = 0;
+        $.each(state.selected, function (selectedName) {
+            if (selectedName !== name && !stats.names[selectedName] && state.byName[selectedName]) { hidden += 1; }
+        });
+        redrawKeepingScroll();
+        refreshTabCounts();
+        if (field === 'defaultApp') { refreshPanel(); }
+        if (state.review) { drawReview(); }
+        // Set after refreshTabCounts, which ends the message of the staged set this one replaces.
+        state.message = { kind: 'info', copy: true, lines: common.copyOutcome({ copied: copied, already: already,
+            hidden: hidden, label: fieldLabel(field), value: settingText(field, value),
+            one: 'selected user', many: 'selected users' }) };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        var $again = cellControl('.ea-copy-selected', name, field)
+            .filter(function () { return !this.hasAttribute('hidden'); });
+        ($again.length ? $again : cellControl('.ea-setting-input', name, field)).first().trigger('focus');
+    }
+
     // A reload that no longer lists the user whose panel is open closes it, and says why.
     function closeGonePanel() {
         if (!state.panelUser || state.byName[state.panelUser]) { return; }
@@ -272,9 +393,10 @@ require([
             state.data = data;
             indexUsers(data);
             pruneSatisfied();
+            pruneSelection();
             closeGonePanel();
         }).fail(function (xhr) {
-            state.message = { kind: 'error', lines: [errorText(xhr)] };
+            state.message = common.readFailed(state.message, 'users', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();
@@ -332,6 +454,14 @@ require([
             if (field.name === fieldName) { found = field.max_length; }
         });
         return found || common.MAX_VALUE_LENGTH;
+    }
+
+    function fieldLabel(fieldName) {
+        var label = fieldName;
+        $.each(state.data.fields, function (i, field) {
+            if (field.name === fieldName) { label = field.label; }
+        });
+        return label;
     }
 
     // The note the review adds when a value was held back for being too long: what is not
@@ -525,6 +655,16 @@ require([
         focusSaveOrFilter();
     }
 
+    // Redraws the grid where it was scrolled to.
+    function redrawKeepingScroll() {
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody();
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+    }
+
     // The x on a line undoes the change the way the grid's own controls do, then the grid, the tab
     // counts and the Save count are brought up to date at once and the list is drawn again.
     function discardReviewLine(line, index) {
@@ -536,12 +676,7 @@ require([
         } else {
             delete state.actionPending[line.key];
         }
-        var wrap = $root.find('.ea-table-wrap')[0];
-        var top = wrap ? wrap.scrollTop : 0;
-        var left = wrap ? wrap.scrollLeft : 0;
-        renderBody();
-        wrap = $root.find('.ea-table-wrap')[0];
-        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        redrawKeepingScroll();
         refreshTabCounts();
         if (pendingCount()) {
             drawReview(index);
@@ -726,6 +861,7 @@ require([
             .on('click', exportCsv));
         $actions.append(el('button', 'btn ea-reload', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
+            state.selected = newMap();
             load();
         }));
         if (canEdit) {
@@ -1282,10 +1418,36 @@ require([
         return $label.append(el('span', null, label));
     }
 
+    // The tick box beside a user. One the account may not change has a disabled box, with the reason
+    // on the box and on its cell (some browsers show no hover text on a disabled control).
+    function selectCell(user) {
+        var $td = el('td', 'ea-select-cell');
+        var $box = el('input', 'ea-select-user').attr({
+            type: 'checkbox', 'data-user': user.name, 'aria-label': 'Select user ' + user.name
+        });
+        if (tickable(user)) {
+            $box.prop('checked', !!state.selected[user.name]);
+        } else {
+            $box.prop('disabled', true);
+            $box.attr('title', user.reason || '');
+            $td.attr('title', user.reason || '');
+        }
+        return $td.append($box);
+    }
+
     function renderSettings($wrap, users) {
         var $table = el('table', 'ea-table ea-settings');
         var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'User'));
+        var selecting = !!state.data.can_edit;
+        var stats = selectionStats(users);
+        state.drawn = users;
+        if (selecting) {
+            var $all = el('input', 'ea-select-all').attr('type', 'checkbox');
+            setSelectAllBox($all, stats);
+            $table.addClass('ea-has-select');
+            $head.append(el('th', 'ea-corner ea-select-head').append($all));
+        }
+        $head.append(el('th', 'ea-corner' + (selecting ? ' ea-name-head' : ''), 'User'));
         $.each(state.data.fields, function (i, field) {
             var $th = el('th', 'ea-setting');
             $th.append(el('div', null, field.label));
@@ -1301,7 +1463,9 @@ require([
         var $body = el('tbody');
         $.each(users, function (j, user) {
             var canEdit = state.data.can_edit && user.editable;
-            var $tr = el('tr').append(userHeader(user, false));
+            var $tr = el('tr');
+            if (selecting) { $tr.append(selectCell(user)); }
+            $tr.append(userHeader(user, false));
             $.each(state.data.fields, function (i, field) {
                 var $td = el('td', 'ea-cell ea-setting-cell');
                 var $row = el('div', 'ea-setting-row');
@@ -1317,6 +1481,11 @@ require([
                     $row.append(discardButton(user.name, field));
                 }
                 $td.append($row);
+                if (copySource(user.name, field.name) !== null) {
+                    var $copy = copyButton(user.name, field.name);
+                    updateCopyButton($copy, stats);
+                    $td.append($copy);
+                }
                 // A redraw keeps a refused value, so it keeps the mark and the note too.
                 if (cellKey in state.settingRefused) { markLength($row.find('.ea-setting-input')); }
                 $tr.append($td);
@@ -1341,6 +1510,7 @@ require([
             $body.append($tr);
         });
         $wrap.append($table.append($body));
+        $wrap.attr('data-selected', String(stats.ticked));
     }
 
     // Why the grid is empty, in the words of the filters that are on.
@@ -1370,8 +1540,9 @@ require([
         var $wrap = $root.find('.ea-table-wrap').empty();
         var inactive = inactiveFilter();
         $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter,
-            'data-inactive': inactive.on ? String(inactive.days) : '' });
+            'data-inactive': inactive.on ? String(inactive.days) : '', 'data-selected': '0' });
         state.grid = null;
+        state.drawn = [];
         var unreported = unreportedLeftOut(inactive);
         var readOnly = hiddenReadOnly();
         var note = hiddenNote(null, unreported, readOnly);
@@ -1955,6 +2126,9 @@ require([
             'signing in, users who never have included; leave it blank to show everyone. ' +
             'Hide read-only users hides the users tagged read-only, on both tabs; ' +
             'a user with an unsaved change stays. ' +
+            'Tick the box beside a user to select them (the box in the header selects every user shown ' +
+            'that you can change). A staged value then shows Copy to N selected: it stages the same value ' +
+            'for each selected user shown, and each is an ordinary unsaved change you can review or discard. ' +
             'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
@@ -2035,10 +2209,14 @@ require([
     }
 
     function refreshTabCounts() {
-        // A size refusal described the staged set as it was: any change to it ends it.
-        if (state.message && state.message.cap) {
+        // A size refusal, or the outcome of a copy, described the staged set as it was: any change to
+        // it ends the message. Ticking a box changes no staged value, so it does not.
+        if (state.message && (state.message.cap || state.message.copy)) {
             state.message = null;
-            $root.find('.ea-messages').replaceWith(renderMessage());
+            // Not under a pressed button: the table would move and the click be lost.
+            redrawAfterPress(function () {
+                $root.find('.ea-messages').replaceWith(renderMessage());
+            });
         }
         $root.find('.ea-tabs').replaceWith(renderTabs());
         updateSaveButtons();
@@ -2179,8 +2357,35 @@ require([
         } else {
             $button.remove();
         }
+        syncCopyButton($row, userName, field);
         refreshTabCounts();
     });
+
+    // Brings the cell's copy button in line with its value: added when there is one to copy, removed
+    // when there is none. A button on show is only refreshed: the one pressed right after typing must
+    // be the same element. Adding or removing it changes the row's height, so that waits for the
+    // mouse button, or a click on a row below would miss.
+    function syncCopyButton($row, name, field) {
+        var $cell = $row.closest('td');
+        if (copySource(name, field) !== null && $cell.find('.ea-copy-selected').length) {
+            updateCopyButton($cell.find('.ea-copy-selected'), selectionStats(state.drawn));
+            return;
+        }
+        redrawAfterPress(function () {
+            // The click may have redrawn the table, with the button already right.
+            if (!document.contains($cell[0])) { return; }
+            var $button = $cell.find('.ea-copy-selected');
+            if (copySource(name, field) === null) {
+                $button.remove();
+                return;
+            }
+            if (!$button.length) {
+                $button = copyButton(name, field);
+                $row.after($button);
+            }
+            updateCopyButton($button, selectionStats(state.drawn));
+        });
+    }
 
     // While typing: only the mark and the note, so a long paste is told at once. Nothing is
     // staged here and no tab is redrawn; that waits for "change".
@@ -2203,6 +2408,7 @@ require([
         $input.val(loaded === null || loaded === undefined ? '' : loaded);
         markLength($input);
         $cell.removeClass('ea-changed');
+        $cell.find('.ea-copy-selected').remove();
         $(this).remove();
         refreshTabCounts();
         if (field === 'defaultApp') { refreshPanel(userName); }
@@ -2218,6 +2424,28 @@ require([
         }
         $(this).closest('td').toggleClass('ea-changed', this.checked);
         refreshTabCounts();
+    });
+
+    // A tick box on Settings: the selection and what depends on it are updated in place, never redrawn.
+    $root.on('change', '.ea-select-user', function () {
+        var name = this.getAttribute('data-user');
+        if (this.checked) { state.selected[name] = true; } else { delete state.selected[name]; }
+        selectionChanged();
+    });
+
+    $root.on('change', '.ea-select-all', function () {
+        var on = this.checked;
+        $root.find('.ea-select-user').each(function () {
+            if (this.disabled) { return; }
+            this.checked = on;
+            if (on) { state.selected[this.getAttribute('data-user')] = true; }
+            else { delete state.selected[this.getAttribute('data-user')]; }
+        });
+        selectionChanged();
+    });
+
+    $root.on('click', '.ea-copy-selected', function () {
+        copyToSelected(this.getAttribute('data-user'), this.getAttribute('data-field'));
     });
 
     // Leaving with unsaved changes silently discards them; let the browser ask.

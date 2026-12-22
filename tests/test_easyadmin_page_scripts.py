@@ -1935,6 +1935,163 @@ def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):
     assert "not shown; sort by State" not in page["root_text"]
 
 
+# Sorting the other way after selecting what was drawn puts selected rows past the cap (item 288). The
+# names sort "Errors per hour", m0000.., "Slow requests", and a click on the Name header reverses them.
+REVERSE = {"click": 'button[data-sort="name"]'}
+
+
+def cut_bar(node, tmp_path, extra, *steps):
+    page = run_page(node, tmp_path, "app_management", model=big_model(extra),
+                    steps=[TO_TABLE, {"check": SHOWN_TICK}] + list(steps), probe=[BAR])
+    assert page["errors"] == [], failures(page)
+    return bar_text(page)
+
+
+def test_the_bar_says_how_many_selected_objects_are_past_the_table_cap(node, tmp_path):
+    # 1202 rows: the header tick takes "Errors per hour" and m0000-m0998. Reversed, the drawn
+    # thousand starts at "Slow requests" and ends at m0201, so m0000-m0200 and the first are cut.
+    text = cut_bar(node, tmp_path, 1200, REVERSE)
+    assert "1000 objects selected (202 not shown in the table)" in text, text
+    assert "hidden by the filters" not in text, text
+    # Nothing selected is cut in the first order, or once back in it.
+    assert "not shown" not in cut_bar(node, tmp_path, 1200)
+    assert "not shown" not in cut_bar(node, tmp_path, 1200, REVERSE, REVERSE)
+
+
+def test_the_bar_counts_one_selected_object_past_the_cap_and_none_at_the_cap(node, tmp_path):
+    # 1001 rows: the header tick leaves "Slow requests" out, and reversed it is "Errors per hour" that is cut.
+    text = cut_bar(node, tmp_path, 999, REVERSE)
+    assert "1000 objects selected (1 not shown in the table)" in text, text
+    # Exactly 1000 rows: every one is drawn, whichever way they are sorted.
+    text = cut_bar(node, tmp_path, 998, REVERSE)
+    assert "1000 objects selected" in text and "not shown" not in text, text
+
+
+def test_the_boxes_view_has_no_cap_so_the_bar_has_no_note(node, tmp_path):
+    text = cut_bar(node, tmp_path, 1200, REVERSE, {"click": 'button[data-fid="view:boxes"]'})
+    assert "1000 objects selected" in text and "not shown" not in text, text
+
+
+def test_an_object_a_filter_hides_is_not_also_counted_past_the_cap(node, tmp_path):
+    # The filter "m" leaves the 1200 macros: "Errors per hour" is hidden by it, and of the selected
+    # macros m0000-m0199 are past the cap once reversed.
+    narrow = {"fill": ".ea-filter", "value": "m"}
+    text = cut_bar(node, tmp_path, 1200, REVERSE, narrow)
+    assert "1000 objects selected (1 hidden by the filters) (200 not shown in the table)" in text, text
+    # The app filter hides every one of them: all hidden, none "not shown".
+    text = cut_bar(node, tmp_path, 1200, REVERSE, {"fill": ".ea-app-filter", "value": "no_such_app_zz"})
+    assert "1000 objects selected (1000 hidden by the filters)" in text and "not shown" not in text, text
+    # Narrowed to what fits the table, nothing is past the cap; widened again, the note is back.
+    fits = {"fill": ".ea-filter", "value": "m00"}
+    text = cut_bar(node, tmp_path, 1200, REVERSE, fits)
+    assert "not shown" not in text, text
+    text = cut_bar(node, tmp_path, 1200, REVERSE, fits, {"fill": ".ea-filter", "value": ""})
+    assert "(202 not shown in the table)" in text, text
+
+
+# The bar is not a live region, so a screen reader hears what it says about selected objects that are out
+# of sight only if the announcement after a filter or a sort repeats it (item 289). STATUS and the menus
+# are defined further down the file.
+def announced(node, tmp_path, *steps, model=None):
+    """The whole status text and the grid's count sentence after the steps."""
+    given = {} if model is None else {"model": model}
+    page = run_page(node, tmp_path, "app_management", steps=list(steps), probe=[STATUS, ".ea-summary"], **given)
+    assert page["errors"] == [], failures(page)
+    summary = page["probes"][".ea-summary"][0]["text"]
+    return status_text(page), summary.split(").")[0] + ")."
+
+
+PICK_THREE = [TO_TABLE, {"check": SHOWN_TICK}]
+TWO_HIDDEN = " 3 objects selected (2 hidden by the filters)."
+
+
+@pytest.mark.parametrize("narrow", [
+    [{"fill": ".ea-filter", "value": "Slow"}],
+    [{"fill": ".ea-filter", "value": "Slow"}, {"click": 'button[data-fid="view:boxes"]'},
+     {"fill": ".ea-filter", "value": "Slow r"}],
+    [{"fill": ".ea-app-filter", "value": "myapp"}],
+], ids=["name-in-table", "name-in-boxes", "app-name"])
+def test_a_filter_announces_the_selected_objects_it_hides(node, tmp_path, narrow):
+    text, count = announced(node, tmp_path, *(PICK_THREE + narrow))
+    assert text == count + TWO_HIDDEN
+
+
+@pytest.mark.parametrize("menu,value,model", [
+    ("select.ea-state-filter", "disabled", lambda: toggle_model(**{"Errors per hour": {"disabled": True}})),
+    ("select.ea-owner-filter", "user:alice", lambda: owned_model()),
+    ("select.ea-sharing-filter", "user", lambda: owned_model()),
+], ids=["state", "owner", "sharing"])
+def test_a_menu_filter_announces_the_selected_objects_it_hides(node, tmp_path, menu, value, model):
+    text, count = announced(node, tmp_path, *(PICK_THREE + [pick(menu, value)]), model=model())
+    assert text == count + TWO_HIDDEN
+
+
+def test_a_filter_that_matches_nothing_announces_every_selected_object_as_hidden(node, tmp_path):
+    text, count = announced(node, tmp_path, *(PICK_THREE + [{"fill": ".ea-filter", "value": "no_such_object_zz"}]))
+    assert count.startswith("Showing 0 apps and 0 objects"), count
+    assert text == count + " 3 objects selected (3 hidden by the filters)."
+
+
+def test_a_filter_announces_the_count_alone_when_nothing_selected_is_out_of_sight(node, tmp_path):
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    widen = {"fill": ".ea-filter", "value": ""}
+    for steps in ([TO_TABLE, narrow], PICK_THREE + [narrow, widen],
+                  PICK_THREE + [{"fill": ".ea-filter", "value": "s"}, {"fill": ".ea-filter", "value": ""}]):
+        text, count = announced(node, tmp_path, *steps)
+        assert text == count, steps
+    # Cleared after some were hidden: the note does not linger into the next filter change.
+    clear = {"click": 'button[data-fid="clear-selection"]'}
+    text, count = announced(node, tmp_path, *(PICK_THREE + [narrow, clear, widen]))
+    assert text == count
+
+
+def test_a_filter_announces_the_selected_objects_past_the_table_cap(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"fill": ".ea-filter", "value": "m"}]
+    text, count = announced(node, tmp_path, *steps, model=big_model(1200))
+    assert text == count + " 1000 objects selected (1 hidden by the filters) (200 not shown in the table)."
+
+
+def test_a_sort_announces_the_selected_objects_it_pushes_out_of_the_table(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE]
+    text, _ = announced(node, tmp_path, *steps, model=big_model(1200))
+    assert text == "Sorted by Name, descending. 1000 objects selected (202 not shown in the table)."
+    # Sorted back, nothing is out of sight: the order alone, as before.
+    text, _ = announced(node, tmp_path, *(steps + [REVERSE]), model=big_model(1200))
+    assert text == "Sorted by Name, ascending."
+
+
+def test_a_sort_repeats_what_a_filter_already_hides(node, tmp_path):
+    steps = PICK_THREE + [{"fill": ".ea-filter", "value": "Slow"}, REVERSE]
+    text, _ = announced(node, tmp_path, *steps)
+    assert text == "Sorted by Name, descending." + TWO_HIDDEN
+    text, _ = announced(node, tmp_path, TO_TABLE, REVERSE)
+    assert text == "Sorted by Name, descending."
+
+
+def test_a_staged_clone_past_the_cap_does_not_break_the_page_or_the_count(node, tmp_path):
+    # A clone's row has no object behind it. This one sorts just after "Slow requests", so both are past the cap.
+    model = big_model(1200)
+    slow = select_fid(node, tmp_path, "Slow requests", model=model)
+    steps = [{"check": '.ea-select[data-fid="%s"]' % slow},
+             {"click": '.ea-object-name[data-fid="%s"]' % slow.replace("sel:", "open:", 1)},
+             {"click": 'button[data-fid="panel-clone"]'}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, details=PANEL_DETAILS,
+                    probe=[BAR, "tr.ea-ghost"])
+    assert page["errors"] == [], failures(page)
+    assert "Showing the first 1000 of 1203 objects" in page["root_text"], "premise: the clone has a row"
+    assert page["probes"]["tr.ea-ghost"] == [], "premise: that row is past the cap"
+    assert "1 object selected (1 not shown in the table)" in bar_text(page), bar_text(page)
+
+
+def test_the_note_follows_the_ticks_made_after_the_table_is_drawn(node, tmp_path):
+    # A tick redraws the bar alone. Row 0 of the reversed table is "Slow requests", not yet selected;
+    # the last drawn row, m0201, is.
+    text = cut_bar(node, tmp_path, 1200, REVERSE, tick_step(0))
+    assert "1001 objects selected (202 not shown in the table)" in text, text
+    text = cut_bar(node, tmp_path, 1200, REVERSE, tick_step(999))
+    assert "999 objects selected (202 not shown in the table)" in text, text
+
+
 def test_the_table_scrolls_in_its_own_box_under_the_cap_message(node, tmp_path):
     # The header row stays in view only while the rows scroll inside a box (the stylesheet makes
     # its thead sticky); the cap message stays above that box, seen without scrolling.
@@ -4806,6 +4963,17 @@ def test_a_range_that_unticks_everything_says_nothing_is_selected(node, tmp_path
     assert "Tick objects to move" in bar_text(page)
 
 
+def test_a_range_announces_the_selected_objects_that_are_out_of_sight(node, tmp_path):
+    # "Slow requests" is ticked, then the filter leaves only the m000n rows: the bar still counts it.
+    steps = [tick_step(7), {"fill": ".ea-filter", "value": "m000"}, tick_step(0), tick_step(2, shift=True)]
+    page = range_page(node, tmp_path, steps)
+    assert status_text(page) == "3 objects ticked; 4 objects selected (1 hidden by the filters)."
+    # Unticking every row on show leaves only the hidden one, which the buttons still act on.
+    page = range_page(node, tmp_path, steps + [tick_step(2, shift=True)])
+    assert ticked_rows(page) == []
+    assert status_text(page) == "3 objects unticked; 1 object selected (1 hidden by the filters)."
+
+
 def test_a_shift_click_with_no_anchor_acts_as_a_plain_click_and_becomes_the_anchor(node, tmp_path):
     page = range_page(node, tmp_path, [tick_step(2, shift=True)])
     assert ticked_rows(page) == [2]
@@ -5224,6 +5392,7 @@ def test_the_page_moving_focus_into_a_collapsed_section_opens_it(node, tmp_path)
 # ------------------------------- Hide read-only users and indexes (item 279)
 
 RO_BOX = ".ea-hide-read-only"
+SHOW_INTERNAL = {"uncheck": ".ea-hide-internal"}
 RO_PROBES = LOGIN_PROBES + [RO_BOX, ".ea-export", ".ea-view-options .ea-check", ".ea-message"]
 RO_HIDE_ON = [{"check": RO_BOX}]
 RO_UNTICK = 'Untick "Hide read-only users" to see them.'
@@ -5405,7 +5574,8 @@ def test_the_index_premise_web_is_read_only_through_the_acl(node, tmp_path):
 
 def test_the_index_page_hides_read_only_indexes_when_the_box_is_ticked(node, tmp_path):
     page = ro_indexes_page(node, tmp_path)
-    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide read-only indexes"]
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide internal indexes", "Hide disabled indexes", "Hide read-only indexes"]
     assert "web" in page["root_text"]
     page = ro_indexes_page(node, tmp_path, RO_HIDE_ON + [{"uncheck": ".ea-hide-internal"}])
     assert "web" not in page["root_text"].replace("Hide read-only indexes", "") and "_internal" in page["root_text"]
@@ -5454,7 +5624,7 @@ def test_without_indexes_edit_there_is_no_read_only_box(node, tmp_path):
     model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
     page = ro_indexes_page(node, tmp_path, [], model=model)
     assert page["probes"][".ea-hide-read-only"] == []
-    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes"]
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide disabled indexes"]
 
 
 def test_a_read_only_index_with_an_unsaved_change_stays_on_show(node, tmp_path):
@@ -5773,3 +5943,864 @@ def test_a_created_index_missing_after_a_failed_reload_is_not_called_hidden(node
     page = copy_page(node, tmp_path, steps, post_answer=created_reply("splktest_x"), later_status=503)
     assert "Copied Max hot buckets 5 to 1 selected index." in page["root_text"]
     assert "hidden by the filters" not in page["root_text"]
+
+
+# --------------------------------- Hide disabled indexes (item 281)
+
+OFF_BOX = ".ea-hide-disabled"
+OFF_ON = [{"check": OFF_BOX}]
+OFF_PROBES = [".ea-view-options .ea-check", OFF_BOX, ".ea-hide-read-only", ".ea-table-wrap", ".ea-hidden-note",
+              ".ea-empty", ".ea-export", ".ea-user-name", ".ea-badge-new", ".ea-save"]
+DISABLED_ONE = '1 disabled index is hidden. Untick "Hide disabled indexes" to show it.'
+INTERNAL_ONE = '1 internal index is hidden. Untick "Hide internal indexes" to show it.'
+
+
+class DisabledIndexes(IndexesGateway):
+    """web and _internal as IndexesGateway has them, one plain read-only index, and disabled ones:
+    old_logs (only disabled), _old (internal too), locked (read-only too) and _gone (all three)."""
+
+    extra = (("old_logs", True, True), ("_old", True, True), ("locked", True, False),
+             ("_gone", True, False), ("audit_ro", False, False))
+
+    def list_indexes(self):
+        listed = super(DisabledIndexes, self).list_indexes()
+        template = listed[0]["content"]
+        for name, disabled, can_write in self.extra:
+            listed.append({"name": name, "content": dict(template, disabled=disabled),
+                           "acl": {"app": "search", "can_write": can_write}})
+        return listed
+
+
+class OneDisabledIndex(DisabledIndexes):
+    extra = (("old_logs", True, True),)
+
+
+def disabled_model(gateway=DisabledIndexes):
+    return _ok(indexes_core.handle_request("GET", None, gateway()))
+
+
+def off_page(node, tmp_path, steps=(), gateway=DisabledIndexes, **extra):
+    extra.setdefault("model", disabled_model(gateway))
+    return indexes_page(node, tmp_path, list(steps), probe=OFF_PROBES, **extra)
+
+
+def off_rows(page):
+    return sorted(names(page, ".ea-user-name"))
+
+
+def off_stamp(page):
+    return page["probes"][".ea-table-wrap"][0]["attrs"]["data-hide"]
+
+
+def test_the_disabled_index_premise():
+    rows = {row["name"]: (row["internal"], row["disabled"], row["editable"])
+            for row in disabled_model()["indexes"]}
+    assert rows == {"web": (False, False, True), "_internal": (True, False, True),
+                    "old_logs": (False, True, True), "_old": (True, True, True),
+                    "locked": (False, True, False), "_gone": (True, True, False),
+                    "audit_ro": (False, False, False)}
+
+
+def test_the_index_page_has_an_unticked_hide_disabled_box_between_the_others(node, tmp_path):
+    page = off_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide internal indexes", "Hide disabled indexes", "Hide read-only indexes"]
+    assert not page["probes"][OFF_BOX][0]["checked"]
+    assert "old_logs" in off_rows(page) and off_stamp(page) == "internal"
+
+
+@pytest.mark.parametrize("gateway, sentence, left", [
+    (OneDisabledIndex, DISABLED_ONE, ["web"]),
+    (DisabledIndexes, '2 disabled indexes are hidden. Untick "Hide disabled indexes" to show them.',
+     ["audit_ro", "web"]),
+])
+def test_ticking_hide_disabled_takes_the_disabled_rows_out_and_says_so(node, tmp_path, gateway, sentence, left):
+    page = off_page(node, tmp_path, OFF_ON, gateway=gateway)
+    assert off_rows(page) == left
+    note = names(page, ".ea-hidden-note")[0]
+    assert note.endswith(sentence), note
+    assert off_stamp(page) == "internal,disabled"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    back = off_page(node, tmp_path, OFF_ON + [{"uncheck": OFF_BOX}], gateway=gateway)
+    assert "old_logs" in off_rows(back) and off_stamp(back) == "internal"
+    assert "disabled index" not in " ".join(names(back, ".ea-hidden-note"))
+
+
+def test_the_hide_disabled_box_stays_ticked_over_a_reload(node, tmp_path):
+    page = off_page(node, tmp_path, OFF_ON + [{"click": ".ea-reload"}])
+    assert page["probes"][OFF_BOX][0]["checked"]
+    assert off_rows(page) == ["audit_ro", "web"] and off_stamp(page) == "internal,disabled"
+
+
+def test_an_index_several_boxes_would_hide_is_counted_once_under_the_first(node, tmp_path):
+    both = OFF_ON + [{"check": ".ea-hide-read-only"}]
+    page = off_page(node, tmp_path, both)
+    assert off_rows(page) == ["web"]
+    assert names(page, ".ea-hidden-note") == [
+        '3 internal indexes are hidden. Untick "Hide internal indexes" to show them. '
+        '2 disabled indexes are hidden. Untick "Hide disabled indexes" to show them. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    assert off_stamp(page) == "internal,disabled,readonly"
+    page = off_page(node, tmp_path, both + [SHOW_INTERNAL])
+    assert off_rows(page) == ["_internal", "web"]
+    assert names(page, ".ea-hidden-note") == [
+        '4 disabled indexes are hidden. Untick "Hide disabled indexes" to show them. '
+        '1 read-only index is hidden. Untick "Hide read-only indexes" to show it.']
+    page = off_page(node, tmp_path, both + [SHOW_INTERNAL, {"uncheck": OFF_BOX}])
+    assert off_rows(page) == ["_internal", "_old", "old_logs", "web"]
+    assert names(page, ".ea-hidden-note") == [
+        '3 read-only indexes are hidden. Untick "Hide read-only indexes" to show them.']
+
+
+@pytest.mark.parametrize("filtered, boxes, sentence", [
+    ('"old_logs"', OFF_ON, 'Untick "Hide disabled indexes" to see the disabled ones.'),
+    # Disabled and read-only: counted under disabled, the only box named.
+    ('"locked"', OFF_ON + [{"check": ".ea-hide-read-only"}],
+     'Untick "Hide disabled indexes" to see the disabled ones.'),
+    ("old", OFF_ON, 'Untick "Hide internal indexes" or "Hide disabled indexes" to see the ones they hide.'),
+    ("lo", OFF_ON + [{"check": ".ea-hide-read-only"}], 'Untick "Hide disabled indexes" to see the disabled ones.'),
+    ("d", OFF_ON + [{"check": ".ea-hide-read-only"}, SHOW_INTERNAL],
+     'Untick "Hide disabled indexes" or "Hide read-only indexes" to see the ones they hide.'),
+    ("_", OFF_ON + [{"check": ".ea-hide-read-only"}],
+     'Untick "Hide internal indexes", "Hide disabled indexes" or "Hide read-only indexes" to see the ones '
+     'they hide.'),
+])
+def test_the_index_empty_state_names_the_boxes_that_hid_something(node, tmp_path, filtered, boxes, sentence):
+    page = off_page(node, tmp_path, boxes + [{"fill": ".ea-filter", "value": filtered}])
+    assert names(page, ".ea-empty") == ["No indexes match these filters. " + sentence]
+    assert page["probes"][".ea-export"][0]["disabled"]
+
+
+def test_the_index_export_leaves_the_disabled_rows_out_and_says_so(node, tmp_path):
+    steps = OFF_ON + [{"check": ".ea-hide-read-only"}, {"click": ".ea-export"}]
+    page = off_page(node, tmp_path, steps)
+    assert [row[0] for row in csv_rows(page["downloads"][0])[1:]] == ["web"]
+    text = page["root_text"]
+    internal, disabled, read_only = (text.index("%d %s index(es) were left out." % pair)
+                                     for pair in ((3, "internal"), (2, "disabled"), (1, "read-only")))
+    assert internal < disabled < read_only
+    plain = off_page(node, tmp_path, [{"click": ".ea-export"}])
+    assert "disabled index(es) were left out" not in plain["root_text"]
+
+
+@pytest.mark.parametrize("typed", ["5", "abc"], ids=["staged", "refused"])
+def test_a_disabled_index_with_unsaved_work_stays_on_show_until_it_is_discarded(node, tmp_path, typed):
+    steps = [type_value(cell_input("old_logs"), typed)] + OFF_ON
+    page = off_page(node, tmp_path, steps)
+    assert "old_logs" in off_rows(page)
+    assert names(page, ".ea-hidden-note")[0].endswith(DISABLED_ONE)   # locked only
+    discard = {"click": '.ea-discard-one[data-index="old_logs"][data-field="maxHotBuckets"]'}
+    again = off_page(node, tmp_path, steps + [discard, {"uncheck": OFF_BOX}] + OFF_ON)
+    assert "old_logs" not in off_rows(again)
+
+
+def test_a_staged_clone_of_a_disabled_index_is_not_hidden(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-index="old_logs"]'}, {"click": STAGE_INDEX}] + OFF_ON
+    page = off_page(node, tmp_path, steps)
+    assert "old_logs_copy" in off_rows(page) and "old_logs" not in off_rows(page)
+    assert names(page, ".ea-badge-new") == ["new, copy of old_logs"]
+
+
+def test_hide_disabled_works_without_indexes_edit(node, tmp_path):
+    model = disabled_model()
+    model = dict(model, can_edit=False, indexes=[dict(row, editable=False) for row in model["indexes"]])
+    page = off_page(node, tmp_path, OFF_ON, model=model)
+    assert page["probes"][".ea-hide-read-only"] == []
+    assert names(page, ".ea-view-options .ea-check") == ["Hide internal indexes", "Hide disabled indexes"]
+    assert off_rows(page) == ["audit_ro", "web"]
+    assert off_stamp(page) == "internal,disabled"
+
+
+def test_a_copy_does_not_reach_a_selected_index_that_hide_disabled_took_away(node, tmp_path):
+    steps = [SHOW_INTERNAL, tick_row("_internal"), tick_row("old_logs")] + OFF_ON + [STAGE_WEB_FIVE, COPY_WEB]
+    page = off_page(node, tmp_path, steps)
+    assert "1 selected index is hidden by the filters and was not changed." in page["root_text"]
+    done = off_page(node, tmp_path, steps + [{"click": ".ea-save"}, {"click": ".ea-review-apply"}])
+    assert sorted(c["index"] for c in posted(done)[0]["changes"]) == ["_internal", "web"]
+
+
+class DisabledRoleIndexes(RolesGateway):
+    """RolesGateway with disabled indexes: zz_old (ticked on admin), _zz (internal too), and zz_live,
+    enabled, that no role ticks. ``disabled`` empty makes them all enabled."""
+
+    disabled = ("zz_old", "_zz")
+
+    def list_roles(self):
+        roles = super(DisabledRoleIndexes, self).list_roles()
+        roles[0]["content"]["srchIndexesAllowed"] = ["main", "web", "zz_old", "zz*"]
+        return roles
+
+    def list_indexes(self):
+        return [{"name": name, "content": {"datatype": "event", "disabled": name in self.disabled}}
+                for name in ("main", "web", "_internal", "zz_old", "_zz", "zz_live")]
+
+
+class NoDisabledRoleIndexes(DisabledRoleIndexes):
+    disabled = ()
+
+
+ROLE_PROBES = [GRID_NAMES, ".ea-view-options .ea-check", OFF_BOX, ".ea-table-wrap", ".ea-hidden-note",
+               ".ea-empty", ".ea-export"]
+COLUMN_FILTER = ".ea-column-filter"
+# Role management's Reload has no class of its own: the toolbar's second button, after Export.
+ROLES_RELOAD = {"click": ".ea-actions .btn", "nth": 1}
+ROWS_BOX, COLUMNS_BOX = ".ea-hide-empty-rows", ".ea-hide-empty-columns"
+
+
+def off_roles_model(gateway=DisabledRoleIndexes):
+    return _ok(core.handle_request("GET", None, gateway()))
+
+
+def off_roles_page(node, tmp_path, steps=(), gateway=DisabledRoleIndexes, **extra):
+    extra.setdefault("model", off_roles_model(gateway))
+    page = run_page(node, tmp_path, "role_management", steps=list(steps), probe=ROLE_PROBES, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_the_role_index_columns_premise():
+    tab = off_roles_model()["tabs"][0]
+    got = {c["name"]: (c["kind"], c["internal"], c["disabled"]) for c in tab["columns"]}
+    assert got["zz_old"] == ("known", False, True) and got["_zz"] == ("known", True, True)
+    assert got["zz_live"] == ("known", False, False) and got["zz*"] == ("wildcard", False, False)
+
+
+def test_role_management_offers_hide_disabled_only_where_a_tab_has_a_disabled_index(node, tmp_path):
+    page = off_roles_page(node, tmp_path)
+    assert names(page, ".ea-view-options .ea-check") == [
+        "Hide rows with no ticks", "Hide columns with no ticks", "Hide internal indexes",
+        "Hide disabled indexes"]
+    assert not page["probes"][OFF_BOX][0]["checked"]
+    assert "zz_old" in names(page, GRID_NAMES)
+    assert off_stamp(page) == "internal"
+    # Either choice in Show has the same columns.
+    assert len(off_roles_page(node, tmp_path, [SHOW_DEFAULT])["probes"][OFF_BOX]) == 1
+    for tab in (TAB_CAPS, TAB_ROLES):
+        assert off_roles_page(node, tmp_path, [tab])["probes"][OFF_BOX] == []
+    none = off_roles_page(node, tmp_path, gateway=NoDisabledRoleIndexes)
+    assert none["probes"][OFF_BOX] == []
+
+
+def test_role_management_hides_disabled_index_columns_even_when_a_role_ticks_them(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON)
+    shown = names(page, GRID_NAMES)
+    assert "zz_old" not in shown and "_zz" not in shown
+    assert {"main", "web", "zz_live", "zz*"} <= set(shown)
+    # _zz is internal and disabled: counted under internal only.
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s), 1 disabled index column(s)."]
+    assert off_stamp(page) == "internal,disabled"
+    assert names(page, ".ea-export") == ["Export filtered CSV"]
+    page = off_roles_page(node, tmp_path, OFF_ON + [SHOW_INTERNAL])
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 disabled index column(s)."]
+    assert off_stamp(page) == "disabled"
+
+
+def test_the_disabled_count_comes_before_the_no_ticks_counts(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}])
+    note = names(page, ".ea-hidden-note")[0]
+    assert note.startswith("Hidden: 2 internal index column(s), 1 disabled index column(s), "), note
+    assert note.endswith("column(s) with no ticks."), note
+    assert off_stamp(page) == "internal,disabled,columns"
+
+
+def test_the_roles_export_leaves_the_disabled_columns_out_and_says_so(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"click": "button.ea-export"}])
+    head = csv_rows(page["downloads"][0])[0]
+    assert "zz_live" in head and "zz_old" not in head
+    assert "1 disabled index column(s) were left out." in page["root_text"]
+
+
+def test_a_disabled_column_with_an_unsaved_tick_stays_on_show(node, tmp_path):
+    page = off_roles_page(node, tmp_path, [{"check": cellbox("user", "zz_old")}] + OFF_ON)
+    assert "zz_old" in names(page, GRID_NAMES) and "_zz" not in names(page, GRID_NAMES)
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s)."]
+    # The change is to the other attribute: the column shown has none, so it is hidden.
+    page = off_roles_page(node, tmp_path, [{"check": cellbox("user", "zz_old")}, SHOW_DEFAULT] + OFF_ON)
+    assert "zz_old" not in names(page, GRID_NAMES)
+
+
+def test_the_empty_grid_names_each_index_box_only_when_it_hid_a_column(node, tmp_path):
+    only_old = {"fill": COLUMN_FILTER, "value": "zz_old"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [only_old])
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    # The rows box hid no column: unticking it alone would leave the same empty grid, so it is not named.
+    rows_too = OFF_ON + [{"check": ROWS_BOX}, only_old]
+    page = off_roles_page(node, tmp_path, rows_too)
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    page = off_roles_page(node, tmp_path, rows_too + [{"uncheck": ROWS_BOX}])
+    assert names(page, ".ea-empty") == [
+        'The boxes above hide every column. Untick "Hide disabled indexes" to see them.']
+    page = off_roles_page(node, tmp_path, rows_too + [{"uncheck": OFF_BOX}])
+    assert names(page, ".ea-empty") == [] and "zz_old" in names(page, GRID_NAMES)
+    # The columns box takes "zz_live" and the disabled box "zz_old".
+    two = {"fill": COLUMN_FILTER, "value": "zz_"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}, two])
+    assert names(page, ".ea-empty") == [
+        'No column shown has a tick. Untick "Hide columns with no ticks" or "Hide disabled indexes" '
+        'to see them.']
+    every = {"fill": COLUMN_FILTER, "value": "zz"}
+    page = off_roles_page(node, tmp_path, OFF_ON + [{"check": COLUMNS_BOX}, {"check": ROWS_BOX}, every])
+    assert "zz*" in names(page, GRID_NAMES), "a wildcard is a grant: it stays, so this grid is not empty"
+
+
+def test_the_empty_grid_names_both_index_boxes_in_order(node, tmp_path):
+    class NoWildcard(DisabledRoleIndexes):
+        def list_roles(self):
+            return RolesGateway.list_roles(self)
+
+    steps = OFF_ON + [{"check": COLUMNS_BOX}, {"check": ROWS_BOX}, {"fill": COLUMN_FILTER, "value": "zz"}]
+    page = off_roles_page(node, tmp_path, steps, gateway=NoWildcard)
+    assert names(page, ".ea-empty") == [
+        'No column shown has a tick. Untick "Hide columns with no ticks", "Hide internal indexes", '
+        '"Hide disabled indexes" or "Hide rows with no ticks" to see them.']
+
+
+def test_a_reload_that_leaves_no_disabled_index_drops_the_box_and_what_it_hid(node, tmp_path):
+    page = off_roles_page(node, tmp_path, OFF_ON + [ROLES_RELOAD],
+                          later_models=[off_roles_model(NoDisabledRoleIndexes)])
+    assert page["probes"][OFF_BOX] == []
+    assert "zz_old" in names(page, GRID_NAMES)
+    assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s)."]
+    assert off_stamp(page) == "internal"
+
+
+# ------------------------------------------- copy a staged setting to selected users (item 284)
+
+class SettingsGateway(UsersGateway):
+    """alice and bob (above), carol and dan who can be changed, and sam who signs in through SAML.
+
+    ``saved`` overrides a user's saved content: {user: {field: value}}."""
+
+    saved = {}
+
+    def list_users(self):
+        listed = super(SettingsGateway, self).list_users()
+        for name, kind in (("carol", "Splunk"), ("dan", "Splunk"), ("sam", "SAML")):
+            listed.append({"name": name, "content": {
+                "type": kind, "roles": ["user"], "realname": "", "email": "", "tz": "", "defaultApp": "launcher",
+                "defaultAppIsUserOverride": False, "defaultAppSourceRole": "system", "locked-out": False}})
+        for entry in listed:
+            entry["content"].update(self.saved.get(entry["name"], {}))
+        return listed
+
+
+class CarolHoldsLondonGateway(SettingsGateway):
+    saved = {"carol": {"tz": "Europe/London"}}
+
+
+class CarolOwnAppGateway(SettingsGateway):
+    saved = {"carol": {"defaultApp": "search", "defaultAppIsUserOverride": True, "defaultAppSourceRole": "user"}}
+
+
+def settings_model(gateway=SettingsGateway):
+    return _ok(users_core.handle_request("GET", None, gateway()))
+
+
+def settings_page(node, tmp_path, steps, gateway=SettingsGateway, tab=True, **extra):
+    extra.setdefault("model", settings_model(gateway))
+    page = run_page(node, tmp_path, "user_management", steps=([SETTINGS] if tab else []) + steps, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+SAVED = {"results": [], "updated": 3, "unchanged": 0, "failed": 0}
+
+
+def tick_user(name):
+    return {"tick": 'input.ea-select-user[data-user="%s"]' % name}
+
+
+def user_field(name, field="tz"):
+    return '.ea-setting-input[data-user="%s"][data-field="%s"]' % (name, field)
+
+
+def user_copy(name, field="tz"):
+    return 'button.ea-copy-selected[data-user="%s"][data-field="%s"]' % (name, field)
+
+
+LONDON = "Europe/London"
+ALICE_LONDON = type_value(user_field("alice"), LONDON)
+ALICE_COPY = {"click": user_copy("alice")}
+TWO_TICKED = [ALICE_LONDON, tick_user("carol"), tick_user("dan")]
+
+
+def ticked(page):
+    return sorted(e["attrs"]["data-user"] for e in page["probes"]["input.ea-select-user"] if e["checked"])
+
+
+def test_every_user_has_a_tick_box_and_a_read_only_one_is_disabled_with_the_reason(node, tmp_path):
+    page = settings_page(node, tmp_path, [], probe=["input.ea-select-user", "input.ea-select-all",
+                                                    "td.ea-select-cell", "thead th"])
+    boxes = {e["attrs"]["data-user"]: e for e in page["probes"]["input.ea-select-user"]}
+    assert sorted(boxes) == ["alice", "bob", "carol", "dan", "sam"]
+    assert [n for n, e in boxes.items() if e["disabled"]] == ["sam"]
+    reason = [u for u in settings_model()["users"] if u["name"] == "sam"][0]["reason"]
+    assert reason and boxes["sam"]["attrs"]["title"] == reason
+    assert reason in {e["attrs"].get("title") for e in page["probes"]["td.ea-select-cell"]}
+    assert boxes["carol"]["attrs"]["aria-label"] == "Select user carol"
+    head = page["probes"]["input.ea-select-all"]
+    assert len(head) == 1 and not head[0]["disabled"]
+    assert head[0]["attrs"]["aria-label"] == "Select all 4 users shown that you can change"
+    assert [e["text"] for e in page["probes"]["thead th"]][:2] == ["", "User"]
+
+
+def test_the_users_header_box_is_half_ticked_for_some_and_ticks_or_clears_every_user_that_can_change(node, tmp_path):
+    watched = ["input.ea-select-all", "input.ea-select-user", ".ea-table-wrap"]
+    some = settings_page(node, tmp_path, [tick_user("carol")], probe=watched)
+    head = some["probes"]["input.ea-select-all"][0]
+    assert head["indeterminate"] and not head["checked"]
+    assert some["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "1"
+    every = settings_page(node, tmp_path, [tick_user("carol"), SELECT_ALL], probe=watched)
+    assert every["probes"]["input.ea-select-all"][0]["checked"]
+    assert ticked(every) == ["alice", "bob", "carol", "dan"]
+    none = settings_page(node, tmp_path, [SELECT_ALL, SELECT_ALL], probe=watched)
+    assert ticked(none) == [] and not none["probes"]["input.ea-select-all"][0]["checked"]
+    assert none["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "0"
+    # Only the SAML user on show: the box cannot be used and says why.
+    cannot = settings_page(node, tmp_path, [{"fill": ".ea-filter", "value": "sam"}], probe=watched)
+    box = cannot["probes"]["input.ea-select-all"][0]
+    assert box["disabled"] and box["attrs"]["title"] == box["attrs"]["aria-label"] == \
+        "No user shown can be changed by your account"
+
+
+def test_ticking_a_user_keeps_the_table_drawn_where_it_is(node, tmp_path):
+    page = settings_page(node, tmp_path, [tick_user("carol")])
+    assert page["active"]["attrs"]["data-user"] == "carol" and "ea-select-user" in page["active"]["classes"]
+
+
+def test_the_user_copy_button_counts_the_other_selected_users(node, tmp_path):
+    two = settings_page(node, tmp_path, TWO_TICKED + [tick_user("alice")], probe=[user_copy("alice")])
+    button = visible(two, user_copy("alice"))
+    assert [e["text"] for e in button] == ["Copy to 2 selected"], "alice is the source"
+    assert button[0]["attrs"]["aria-label"] == \
+        "Copy to 2 selected: Time zone Europe/London to 2 selected users"
+    one = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol")], probe=[user_copy("alice")])
+    assert visible(one, user_copy("alice"))[0]["attrs"]["aria-label"] == \
+        "Copy to 1 selected: Time zone Europe/London to 1 selected user"
+    gone = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol"), tick_user("carol")],
+                         probe=[user_copy("alice")])
+    assert visible(gone, user_copy("alice")) == []
+
+
+def test_copying_a_setting_stages_it_on_every_selected_user_and_each_is_saved(node, tmp_path):
+    steps = TWO_TICKED + [ALICE_COPY]
+    staged = settings_page(node, tmp_path, steps, probe=[".ea-save", ".ea-discard-one", user_field("dan"),
+                                                         ".ea-tab-count"])
+    assert save_label(staged) == ["Save 3 change(s)"]
+    assert "Copied Time zone Europe/London to 2 selected users." in staged["root_text"]
+    assert staged["probes"][user_field("dan")][0]["value"] == LONDON
+    assert len(staged["probes"][".ea-discard-one"]) == 3, "each copied cell has its own x"
+    assert [e["text"] for e in staged["probes"][".ea-tab-count"]] == ["3"]
+    assert posted(staged) == [], "nothing is sent before Apply"
+    assert staged["active"]["attrs"]["data-user"] == "alice" and "ea-copy-selected" in staged["active"]["classes"]
+    done = settings_page(node, tmp_path, steps + SAVE)
+    assert sorted((c["user"], c["field"], c["value"], c["previous"]) for c in posted(done)[0]["changes"]) == [
+        ("alice", "tz", LONDON, ""), ("carol", "tz", LONDON, ""), ("dan", "tz", LONDON, "")]
+
+
+@pytest.mark.parametrize("field,value,previous,words", [
+    ("realname", "Sam Smith", "", "Full name Sam Smith"),
+    ("email", "team@example.com", "", "Email team@example.com"),
+    ("tz", "Asia/Tokyo", "", "Time zone Asia/Tokyo"),
+    ("defaultApp", "search", "", "Default app search"),
+])
+def test_each_of_the_four_settings_can_be_copied(node, tmp_path, field, value, previous, words):
+    steps = [type_value(user_field("alice", field), value), tick_user("carol"),
+             {"click": user_copy("alice", field)}]
+    page = settings_page(node, tmp_path, steps + SAVE)
+    sent = {c["user"]: c for c in posted(page)[0]["changes"]}
+    assert (sent["carol"]["field"], sent["carol"]["value"], sent["carol"]["previous"]) == (field, value, previous)
+    staged = settings_page(node, tmp_path, steps)
+    assert "Copied %s to 1 selected user." % words in staged["root_text"]
+
+
+def test_an_emptied_setting_and_role_default_are_copied_like_any_value(node, tmp_path):
+    class Set(SettingsGateway):
+        saved = {"carol": {"tz": "Asia/Tokyo"}}
+    empty = [type_value(user_field("bob"), ""), tick_user("carol"), {"click": user_copy("bob")}]
+    page = settings_page(node, tmp_path, empty, gateway=Set, probe=[user_field("carol")])
+    assert page["probes"][user_field("carol")][0]["value"] == ""
+    assert "Copied Time zone (empty) to 1 selected user." in page["root_text"]
+    done = settings_page(node, tmp_path, empty + SAVE, gateway=Set)
+    assert ("carol", "", "Asia/Tokyo") in [(c["user"], c["value"], c["previous"]) for c in posted(done)[0]["changes"]]
+    app = user_field("bob", "defaultApp")
+    role_default = [type_value(app, ""), tick_user("carol"), {"click": user_copy("bob", "defaultApp")}]
+    page = settings_page(node, tmp_path, role_default + SAVE, gateway=CarolOwnAppGateway)
+    assert ("carol", "", "search") in [(c["user"], c["value"], c["previous"]) for c in posted(page)[0]["changes"]]
+    said = settings_page(node, tmp_path, role_default, gateway=CarolOwnAppGateway)
+    assert "Copied Default app (role default) to 1 selected user." in said["root_text"]
+
+
+def test_a_copy_to_a_user_who_already_holds_the_value_stages_nothing_for_them_and_says_so(node, tmp_path):
+    some = settings_page(node, tmp_path, TWO_TICKED + [ALICE_COPY], gateway=CarolHoldsLondonGateway,
+                         probe=[".ea-save"])
+    assert save_label(some) == ["Save 2 change(s)"]
+    assert "Copied Time zone Europe/London to 1 selected user." in some["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in some["root_text"]
+    every = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol"), ALICE_COPY],
+                          gateway=CarolHoldsLondonGateway, probe=[".ea-save", ".ea-messages"])
+    assert [e["text"] for e in every["probes"][".ea-messages"]] == [
+        "Nothing was staged: 1 selected user already holds Time zone Europe/London."]
+    assert save_label(every) == ["Save 1 change(s)"]
+
+
+def test_a_copy_replaces_a_different_staged_value_and_a_refused_text_on_a_selected_user(node, tmp_path):
+    name = user_field("carol", "realname")
+    steps = [type_value(user_field("carol", "realname"), "Other"),
+             type_value(user_field("dan", "realname"), "x" * 1024),
+             type_value(user_field("alice", "realname"), "Ops"),
+             tick_user("carol"), tick_user("dan"), {"click": user_copy("alice", "realname")}]
+    page = settings_page(node, tmp_path, steps, probe=[name, user_field("dan", "realname"), ".ea-save",
+                                                       ".ea-setting-problem"])
+    assert [page["probes"][s][0]["value"] for s in (name, user_field("dan", "realname"))] == ["Ops", "Ops"]
+    assert page["probes"][".ea-setting-problem"] == []
+    assert save_label(page) == ["Save 3 change(s)"]
+    # The saved value copied over a staged one drops it, as typing it back would.
+    back = [type_value(user_field("carol"), "Asia/Tokyo"), type_value(user_field("alice"), "x"),
+            type_value(user_field("alice"), LONDON), tick_user("carol"), ALICE_COPY]
+    dropped = settings_page(node, tmp_path, back, gateway=CarolHoldsLondonGateway,
+                            probe=[user_field("carol"), ".ea-save"])
+    assert dropped["probes"][user_field("carol")][0]["value"] == LONDON
+    assert save_label(dropped) == ["Save 1 change(s)"]
+
+
+@pytest.mark.parametrize("hide", [
+    {"fill": ".ea-filter", "value": "a"},          # alice, carol, dan and sam have an "a"; bob does not
+    {"fill": ".ea-inactive-days", "value": "30"},  # only those who have gone 30 days
+])
+def test_a_selected_user_the_filters_hide_is_not_counted_or_changed(node, tmp_path, hide):
+    model = settings_model()
+    model["last_login_reported"] = True
+    for user in model["users"]:
+        recent = user["name"] == "bob"
+        user.update(last_login_status="signed_in" if recent else "never", last_login=1 if recent else None,
+                    last_login_days=0 if recent else None)
+    steps = [ALICE_LONDON, tick_user("bob"), tick_user("carol"), hide]
+    page = settings_page(node, tmp_path, steps, model=model, probe=[user_copy("alice")])
+    assert [e["text"] for e in visible(page, user_copy("alice"))] == ["Copy to 1 selected"]
+    done = settings_page(node, tmp_path, steps + [ALICE_COPY] + SAVE, model=model)
+    assert sorted(c["user"] for c in posted(done)[0]["changes"]) == ["alice", "carol"]
+    copied = settings_page(node, tmp_path, steps + [ALICE_COPY], model=model)
+    assert "1 selected user is hidden by the filters and was not changed." in copied["root_text"]
+    back = settings_page(node, tmp_path, steps + [dict(hide, value="")], model=model,
+                         probe=["input.ea-select-user"])
+    assert ticked(back) == ["bob", "carol"]
+
+
+def test_a_copy_pressed_before_a_typed_filter_has_redrawn_reaches_the_users_on_screen(node, tmp_path):
+    steps = [ALICE_LONDON, tick_user("carol"), {"fill": ".ea-filter", "value": "alice", "drain": False},
+             dict(ALICE_COPY, drain=False)]
+    page = settings_page(node, tmp_path, steps)
+    assert "Copied Time zone Europe/London to 1 selected user." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]
+
+
+def test_no_user_copy_button_for_refused_text_an_unstaged_cell_or_only_the_source_ticked(node, tmp_path):
+    long_name = type_value(user_field("alice", "realname"), "x" * 1024)
+    for steps, why in (([tick_user("carol"), long_name], "refused"), ([tick_user("carol")], "nothing is staged"),
+                       ([ALICE_LONDON, tick_user("alice")], "only the source is ticked"),
+                       ([tick_user("carol"), ALICE_LONDON, type_value(user_field("alice"), "")], "typed back")):
+        page = settings_page(node, tmp_path, steps, probe=[".ea-copy-selected"])
+        assert visible(page, ".ea-copy-selected") == [], why
+    turned = settings_page(node, tmp_path, [tick_user("carol"),
+                                            type_value(user_field("alice", "realname"), "Ops"), long_name],
+                           probe=[".ea-copy-selected", '.ea-discard-one[data-user="alice"]'])
+    assert turned["probes"][".ea-copy-selected"] == []
+    assert len(turned["probes"]['.ea-discard-one[data-user="alice"]']) == 1
+    crossed = settings_page(node, tmp_path, [tick_user("carol"), ALICE_LONDON,
+                                             {"click": '.ea-discard-one[data-user="alice"][data-field="tz"]'}],
+                            probe=[".ea-copy-selected"])
+    assert crossed["probes"][".ea-copy-selected"] == []
+
+
+def test_pressing_copy_right_after_editing_a_setting_copies_the_new_value(node, tmp_path):
+    steps = TWO_TICKED + [{"fill": user_field("alice"), "value": "Asia/Tokyo"},
+                          {"mousedown": user_copy("alice"), "hold": True},
+                          {"fill": user_field("alice"), "value": "Asia/Tokyo", "change": True},
+                          {"release": True}] + SAVE
+    page = settings_page(node, tmp_path, steps)
+    assert sorted((c["user"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("alice", "Asia/Tokyo"), ("carol", "Asia/Tokyo"), ("dan", "Asia/Tokyo")]
+
+
+def test_the_copy_message_is_not_taken_away_under_a_pressed_mouse_button(node, tmp_path):
+    # change fires on mousedown: removing the message then would move the control being clicked, and
+    # a browser would drop the click. It goes once the button is up.
+    pressed = TWO_TICKED + [ALICE_COPY, {"mousedown": user_copy("alice"), "hold": True},
+                            type_value(user_field("alice"), "Asia/Tokyo")]
+    held = settings_page(node, tmp_path, pressed, probe=[".ea-messages"])
+    assert "Copied Time zone Europe/London" in held["probes"][".ea-messages"][0]["text"]
+    released = settings_page(node, tmp_path, pressed + [{"release": True}], probe=[".ea-messages"])
+    assert [e["text"] for e in released["probes"][".ea-messages"]] == [
+        "Copied Time zone Asia/Tokyo to 2 selected users."]
+    other = TWO_TICKED + [ALICE_COPY, {"mousedown": ".ea-filter", "hold": True},
+                          type_value(user_field("bob", "email"), "b@example.com"), {"release": True}]
+    after = settings_page(node, tmp_path, other, probe=[".ea-messages"])
+    assert [e["text"] for e in after["probes"][".ea-messages"]] == [""]
+
+
+def test_index_managements_copy_message_also_waits_for_the_mouse_button(node, tmp_path):
+    pressed = [STAGE_WEB_FIVE, tick_row("fw"), COPY_WEB, {"mousedown": copy_button("web"), "hold": True},
+               type_value(WEB_HOT, "7")]
+    held = copy_page(node, tmp_path, pressed, probe=[".ea-messages"])
+    assert "Copied Max hot buckets 5" in held["probes"][".ea-messages"][0]["text"]
+    released = copy_page(node, tmp_path, pressed + [{"release": True}], probe=[".ea-messages"])
+    assert [e["text"] for e in released["probes"][".ea-messages"]] == [
+        "Copied Max hot buckets 7 to 1 selected index."]
+
+
+def held_on(selector):
+    return {"mousedown": selector, "hold": True}
+
+
+def test_a_copy_button_that_would_grow_or_shrink_a_row_waits_for_the_mouse_button(node, tmp_path):
+    # The change that typing ends with fires as the mouse goes down on a tick box in a row below: a
+    # button added there and then moves that box from under the pointer and the click misses it.
+    bob = 'input.ea-select-user[data-user="bob"]'
+    grow = [tick_user("carol"), held_on(bob), ALICE_LONDON]
+    assert settings_page(node, tmp_path, grow, probe=[user_copy("alice")])["probes"][user_copy("alice")] == []
+    after = settings_page(node, tmp_path, grow + [{"release": True}], probe=[user_copy("alice")])
+    assert [e["text"] for e in visible(after, user_copy("alice"))] == ["Copy to 1 selected"]
+    shrink = [tick_user("carol"), ALICE_LONDON, held_on(bob), type_value(user_field("alice"), "")]
+    held = settings_page(node, tmp_path, shrink, probe=[user_copy("alice")])
+    assert len(visible(held, user_copy("alice"))) == 1
+    after = settings_page(node, tmp_path, shrink + [{"release": True}], probe=[user_copy("alice")])
+    assert after["probes"][user_copy("alice")] == []
+
+
+def test_a_copy_button_waiting_for_the_mouse_is_not_added_twice_when_the_click_redraws(node, tmp_path):
+    steps = [tick_user("carol"), held_on(".ea-save"), ALICE_LONDON, {"release": True}]
+    page = settings_page(node, tmp_path, steps + [{"click": ".ea-review-keep"}], probe=[user_copy("alice")])
+    assert len(page["probes"][user_copy("alice")]) == 1
+    gone = settings_page(node, tmp_path, [tick_user("carol"), held_on(".ea-reload"), ALICE_LONDON,
+                                          {"release": True}], probe=[user_copy("alice")])
+    assert len(gone["probes"][user_copy("alice")]) == 1 and visible(gone, user_copy("alice")) == []
+
+
+def test_index_managements_copy_button_also_waits_for_the_mouse_button(node, tmp_path):
+    steps = [tick_row("fw"), held_on('input.ea-select-row[data-index="app_logs"]'), STAGE_WEB_FIVE]
+    assert copy_page(node, tmp_path, steps, probe=[copy_button("web")])["probes"][copy_button("web")] == []
+    after = copy_page(node, tmp_path, steps + [{"release": True}], probe=[copy_button("web")])
+    assert [e["text"] for e in visible(after, copy_button("web"))] == ["Copy to 1 selected"]
+
+
+def test_choosing_from_a_list_or_ending_a_drag_does_not_leave_an_old_copy_message(node, tmp_path):
+    copied = TWO_TICKED + [ALICE_COPY]
+    # The list opens on mousedown: a choice made in it does not wait for a mouseup.
+    app = user_field("bob", "defaultApp")
+    chosen = settings_page(node, tmp_path, copied + [held_on(app), type_value(app, "search")],
+                           probe=[".ea-messages"])
+    assert [e["text"] for e in chosen["probes"][".ea-messages"]] == [""]
+    # A browser sends dragend, and no mouseup, at the end of a drag.
+    dragged = settings_page(node, tmp_path, copied + [held_on(".ea-user-open"), {"release": "drag"},
+                                                      type_value(user_field("bob", "email"), "b@example.com")],
+                            probe=[".ea-messages"])
+    assert [e["text"] for e in dragged["probes"][".ea-messages"]] == [""]
+
+
+COPIED = "Copied Time zone Europe/London"
+
+
+@pytest.mark.parametrize("then", [
+    [type_value(user_field("bob", "email"), "bob@example.com")],
+    [{"click": '.ea-discard-one[data-user="carol"][data-field="tz"]'}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-tab", "nth": 0}, {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'}],
+    [{"click": ".ea-tab", "nth": 0}, {"tick": "input.ea-select-column"}],
+    [{"check": 'input.ea-action[data-user="alice"][data-action="force_password_change"]'}],
+    [{"click": ".ea-discard"}],
+    [{"click": ".ea-reload"}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-apply"}],
+], ids=["field", "cell-x", "review-x", "role-tick", "column-tick", "action", "discard", "reload", "save"])
+def test_the_user_copy_message_goes_with_any_later_change_to_what_is_staged(node, tmp_path, then):
+    steps = TWO_TICKED + [ALICE_COPY]
+    assert COPIED in settings_page(node, tmp_path, steps)["root_text"], "the premise"
+    assert COPIED not in settings_page(node, tmp_path, steps + then, post_answer=SAVED)["root_text"]
+
+
+def test_ticking_keeps_the_user_copy_message(node, tmp_path):
+    page = settings_page(node, tmp_path, TWO_TICKED + [ALICE_COPY, tick_user("bob"), SELECT_ALL])
+    assert COPIED in page["root_text"]
+
+
+def test_user_ticks_survive_a_tab_change_discard_and_save_and_reload_clears_them(node, tmp_path):
+    probe = ["input.ea-select-user"]
+    for then in ([{"click": ".ea-tab", "nth": 0}, SETTINGS], [{"click": ".ea-discard"}], SAVE):
+        page = settings_page(node, tmp_path, TWO_TICKED + then, probe=probe, post_answer=SAVED)
+        assert ticked(page) == ["carol", "dan"], then
+    page = settings_page(node, tmp_path, TWO_TICKED + [{"click": ".ea-reload"}], probe=probe)
+    assert ticked(page) == []
+
+
+def test_a_ticked_user_gone_after_a_save_is_dropped_from_the_selection(node, tmp_path):
+    later = settings_model()
+    later["users"] = [u for u in later["users"] if u["name"] != "dan"]
+    gone_and_back = [later, settings_model()]
+    steps = TWO_TICKED + SAVE + [type_value(user_field("bob", "email"), "b@example.com")] + SAVE
+    page = settings_page(node, tmp_path, steps, later_models=gone_and_back, post_answer=SAVED,
+                         probe=["input.ea-select-user"])
+    assert ticked(page) == ["carol"], "a new user of the same name starts unticked"
+
+
+def test_a_copied_default_app_shows_in_the_selected_users_open_panel(node, tmp_path):
+    steps = [{"click": '.ea-user-open[data-user="carol"]'}, SETTINGS,
+             type_value(user_field("alice", "defaultApp"), "search"), tick_user("carol"),
+             {"click": user_copy("alice", "defaultApp")}]
+    page = settings_page(node, tmp_path, steps, tab=False)
+    text = panel_of(page, "carol")
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+
+
+def test_the_roles_tab_has_no_selection_and_its_row_boxes_still_work_after_selecting(node, tmp_path):
+    watched = [".ea-select-user", ".ea-select-all", ".ea-select-cell", ".ea-copy-selected", ".ea-has-select",
+               ".ea-save"]
+    steps = TWO_TICKED + [{"click": ".ea-tab", "nth": 0}, {"tick": "input.ea-select-row"}]
+    page = settings_page(node, tmp_path, steps, probe=watched)
+    for selector in watched[:-1]:
+        assert page["probes"][selector] == [], selector
+    assert save_label(page) == ["Save 3 change(s)"], "alice's time zone and the two roles the row box ticked"
+
+
+def test_without_edit_user_the_settings_tab_has_no_tick_column(node, tmp_path):
+    class NoEdit(SettingsGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    page = settings_page(node, tmp_path, [], gateway=NoEdit,
+                         probe=["input.ea-select-user", "input.ea-select-all", "thead th", ".ea-has-select"])
+    assert page["probes"]["input.ea-select-user"] == [] and page["probes"]["input.ea-select-all"] == []
+    assert page["probes"][".ea-has-select"] == []
+    assert page["probes"]["thead th"][0]["text"] == "User"
+
+
+def test_a_long_copied_value_is_cut_in_the_message_and_the_accessible_name(node, tmp_path):
+    long_name = "n" * 200
+    steps = [type_value(user_field("alice", "realname"), long_name), tick_user("carol")]
+    button = user_copy("alice", "realname")
+    label = settings_page(node, tmp_path, steps, probe=[button])["probes"][button][0]["attrs"]["aria-label"]
+    assert label == "Copy to 1 selected: Full name %s\u2026 to 1 selected user" % ("n" * 60)
+    done = settings_page(node, tmp_path, steps + [{"click": button}], probe=[".ea-messages",
+                                                                             user_field("carol", "realname")])
+    assert [e["text"] for e in done["probes"][".ea-messages"]] == [
+        "Copied Full name %s\u2026 to 1 selected user." % ("n" * 60)]
+    assert done["probes"][user_field("carol", "realname")][0]["value"] == long_name, "the value is not cut"
+
+
+def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
+    class Many(SettingsGateway):
+        def list_users(self):
+            listed = super(Many, self).list_users()
+            for n in range(1000):
+                listed.append({"name": "bulk%04d" % n, "content": dict(listed[0]["content"])})
+            return listed
+    began = time.time()
+    page = settings_page(node, tmp_path, [ALICE_LONDON, SELECT_ALL, ALICE_COPY, {"click": ".ea-save"}],
+                         gateway=Many, probe=[".ea-save"])
+    assert time.time() - began < 60
+    assert "Copied Time zone Europe/London to 1002 selected users." in page["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in page["root_text"]
+    assert save_label(page) == ["Save 1003 change(s)"]
+
+
+# ------------------------------------------ the deleted role's default app (item 294)
+
+def deleted(role, default_app=None, message=""):
+    result = {"role": role, "status": "deleted", "message": message}
+    if default_app:
+        result["default_app"] = default_app
+    return result
+
+
+def deletion_answer(*results):
+    failed = sum(1 for result in results if result["status"] == "error")
+    return {"results": list(results), "created": 0, "updated": 0,
+            "deleted": len(results) - failed, "unchanged": 0, "failed": failed}
+
+
+DELETE_TWO = [open_delete("analyst"), STAGE_DELETE, open_delete("lead"), STAGE_DELETE]
+
+
+def message_box(page, kind):
+    """The lines of the message box of one style, [] when there is no such box."""
+    return [p["text"] for p in page["probes"][".ea-messages .ea-message.ea-%s div" % kind]]
+
+
+def delete_and_save(node, tmp_path, answer, steps=(open_delete("analyst"), STAGE_DELETE)):
+    page = delete_page(node, tmp_path, steps=list(steps) + SAVE, post_answer=answer,
+                       probe=[".ea-messages .ea-message.ea-%s div" % kind
+                              for kind in ("success", "info", "error")])
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_a_removed_default_app_adds_one_summary_line_to_the_green_box(node, tmp_path):
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "removed")))
+    assert message_box(page, "success") == [
+        "Deleted 1 role(s).", "Also removed the default app saved for 1 deleted role."]
+    assert message_box(page, "info") == [] and message_box(page, "error") == []
+
+
+def test_the_summary_line_counts_the_roles_and_names_none(node, tmp_path):
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "removed"),
+                                                           deleted("lead", "removed")), steps=DELETE_TWO)
+    assert message_box(page, "success") == [
+        "Deleted 2 role(s).", "Also removed the default app saved for 2 deleted roles."]
+
+
+def test_a_default_app_left_behind_is_explained_in_the_information_box(node, tmp_path):
+    message = 'Deleted, but its default app ("launcher") is still there <b>now</b>.'
+    page = delete_and_save(node, tmp_path, deletion_answer(deleted("analyst", "left", message)))
+    assert message_box(page, "info") == ["Deleted 1 role(s).", "analyst: " + message]
+    assert message_box(page, "success") == [] and message_box(page, "error") == []
+    assert "will be deleted" not in page["root_text"]   # no longer staged
+    assert "Save changes" in page["root_text"]
+
+
+def test_left_and_removed_beside_a_failure_follow_the_failures_in_the_red_box(node, tmp_path):
+    answer = deletion_answer(deleted("analyst", "left", "Deleted, but left."),
+                             deleted("lead", "removed"),
+                             {"role": "mine", "status": "error", "message": "Not deleted: no"})
+    page = delete_and_save(node, tmp_path, answer, steps=DELETE_TWO)
+    assert message_box(page, "error") == [
+        "Deleted 2 role(s); 1 could not be saved and still show as unsaved:",
+        "mine: Not deleted: no",
+        "analyst: Deleted, but left.",
+        "Also removed the default app saved for 1 deleted role."]
+    assert message_box(page, "success") == [] and message_box(page, "info") == []
+
+
+def test_a_failed_reload_after_a_deletion_keeps_what_the_save_said(node, tmp_path):
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + SAVE, later_status=503,
+                       post_answer=deletion_answer(deleted("analyst", "left", "Deleted, but left.")),
+                       probe=[".ea-messages .ea-message.ea-%s div" % kind for kind in ("success", "info", "error")])
+    assert page["errors"] == [], failures(page)
+    lines = message_box(page, "error")
+    assert lines[:2] == ["Deleted 1 role(s).", "analyst: Deleted, but left."] and len(lines) == 3
+    assert lines[2].startswith("The roles could not be read again, so the table may show values from before the save: ")
+    assert message_box(page, "success") == [] and message_box(page, "info") == []
+
+
+def test_a_failed_reload_after_a_user_save_keeps_what_the_save_said(node, tmp_path):
+    steps = [{"check": '.ea-cell input[data-user="alice"][data-item="admin"]'}] + SAVE
+    answer = {"results": [{"user": "alice", "status": "updated", "message": ""}], "updated": 1,
+              "unchanged": 0, "failed": 0}
+    page = run_page(node, tmp_path, "user_management", steps=steps, post_answer=answer, later_status=503,
+                    probe=[".ea-messages .ea-message.ea-error div"])
+    assert page["errors"] == [], failures(page)
+    lines = message_box(page, "error")
+    assert lines[0] == "Updated 1 user(s)." and len(lines) == 2
+    assert lines[1].startswith("The users could not be read again, so the table may show values from before the save: ")
+
+
+def test_a_failed_reload_after_applying_to_objects_keeps_what_was_applied(node, tmp_path):
+    model = toggle_model()
+    answer = {"apps": [], "app_acls": [], "applied": 1, "failed": 0, "restart_required": False, "results": [
+        {"key": key_of(model, "errors_only"), "status": "applied", "message": 'Disabled "errors_only".'}]}
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, post_answer=answer, later_status=503)
+    assert page["errors"] == [], failures(page)
+    assert "Applied changes to 1 object:" in page["root_text"]
+    assert 'Disabled "errors_only".' in page["root_text"]
+    assert "The apps could not be read again, so the page may show values from before the save: " in page["root_text"]
+    assert "Could not load the apps." not in page["root_text"]

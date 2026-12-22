@@ -760,3 +760,54 @@ def test_the_default_view_is_the_one_the_navigation_defaults_to(node, tmp_path):
     default = re.search(r'<view\s+name="([^"]+)"\s+default="true"', nav)
     assert default, "default/data/ui/nav/default.xml has no default view"
     assert one(node, tmp_path, "DEFAULT_VIEW") == default.group(1)
+
+
+# ------------------------------------------- the words of "Copy to N selected" (items 280 and 284)
+
+USERS = ("selected user", "selected users")
+
+
+def outcome(node, tmp_path, copied=0, already=0, hidden=0, value="Europe/London"):
+    return one(node, tmp_path, "copyOutcome", {"copied": copied, "already": already, "hidden": hidden,
+                                                "label": "Time zone", "value": value,
+                                                "one": USERS[0], "many": USERS[1]})
+
+
+@pytest.mark.parametrize("counts,lines", [
+    ({"copied": 1}, ["Copied Time zone Europe/London to 1 selected user."]),
+    ({"copied": 2}, ["Copied Time zone Europe/London to 2 selected users."]),
+    ({"copied": 2, "already": 1}, ["Copied Time zone Europe/London to 2 selected users.",
+                                   "1 already holds it, so nothing was staged for it."]),
+    ({"copied": 1, "already": 2}, ["Copied Time zone Europe/London to 1 selected user.",
+                                   "2 already hold it, so nothing was staged for them."]),
+    ({"already": 1}, ["Nothing was staged: 1 selected user already holds Time zone Europe/London."]),
+    ({"already": 2}, ["Nothing was staged: 2 selected users already hold Time zone Europe/London."]),
+    ({"copied": 1, "hidden": 1}, ["Copied Time zone Europe/London to 1 selected user.",
+                                  "1 selected user is hidden by the filters and was not changed."]),
+    ({"already": 1, "hidden": 2}, ["Nothing was staged: 1 selected user already holds Time zone Europe/London.",
+                                   "2 selected users are hidden by the filters and were not changed."]),
+])
+def test_copyOutcome_says_what_was_copied_what_was_held_and_what_was_hidden(node, tmp_path, counts, lines):
+    assert outcome(node, tmp_path, **counts) == lines
+
+
+def test_copyLabel_has_the_visible_words_first_and_then_what_is_copied(node, tmp_path):
+    got = one(node, tmp_path, "copyLabel", 1, "Time zone", "Europe/London", *USERS)
+    assert got == {"text": "Copy to 1 selected",
+                   "name": "Copy to 1 selected: Time zone Europe/London to 1 selected user"}
+    got = one(node, tmp_path, "copyLabel", 3, "Max hot buckets", "5", "selected index", "selected indexes")
+    assert got == {"text": "Copy to 3 selected",
+                   "name": "Copy to 3 selected: Max hot buckets 5 to 3 selected indexes"}
+
+
+@pytest.mark.parametrize("value,shown", [
+    ("x" * 60, "x" * 60),
+    ("x" * 61, "x" * 60 + "\u2026"),
+    ("x" * 1023, "x" * 60 + "\u2026"),
+    ("x" * 59 + EMOJI + "tail", "x" * 59 + "\u2026"),  # never half of a surrogate pair
+])
+def test_a_long_copied_value_is_cut_without_splitting_a_character(node, tmp_path, value, shown):
+    assert outcome(node, tmp_path, copied=1, value=value) == [
+        "Copied Time zone %s to 1 selected user." % shown]
+    assert one(node, tmp_path, "copyLabel", 1, "Time zone", value, *USERS)["name"] == \
+        "Copy to 1 selected: Time zone %s to 1 selected user" % shown

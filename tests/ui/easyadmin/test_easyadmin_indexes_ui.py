@@ -157,6 +157,41 @@ def test_read_only_indexes_are_hidden_until_the_box_is_unticked(page, web, shot)
     assert "read-only" not in page.locator(ROOT + " .ea-hidden-note").inner_text()
 
 
+def test_disabled_indexes_are_hidden_when_the_box_is_ticked(page, web, shot):
+    """Item 281. The model is stubbed (render-only, nothing is saved): the test index is reported as
+    disabled, so no index has to be disabled for the test."""
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        for row in document["indexes"]:
+            if row["name"] == INDEX:
+                row["disabled"] = True
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/indexes?**", handle)
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+    label = page.locator(ROOT + " label.ea-check:has(input.ea-hide-disabled)")
+    expect(label).to_have_text("Hide disabled indexes")
+    box = page.locator(ROOT + " input.ea-hide-disabled")
+    expect(box).not_to_be_checked()
+    expect(_name_cell(page, INDEX)).to_have_count(1)
+    box.check()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal,disabled"]')
+    expect(_name_cell(page, INDEX)).to_have_count(0)
+    note = page.locator(ROOT + " .ea-hidden-note")
+    expect(note).to_contain_text(re.compile(
+        'disabled (index is|indexes are) hidden\\. Untick "Hide disabled indexes" to show (it|them)\\.'))
+    expect(page.locator(ROOT + " .ea-export")).to_have_text("Export filtered CSV")
+    shot(page, "index_management-hide-disabled")
+    box.uncheck()
+    page.wait_for_selector(ROOT + ' .ea-table-wrap[data-hide="internal"]')
+    expect(_name_cell(page, INDEX)).to_have_count(1)
+    expect(note).not_to_contain_text("disabled")
+
+
 def test_the_filter_narrows_the_rows_and_a_quoted_name_is_exact(index_page):
     page = index_page
     page.locator(ROOT + " .ea-filter").fill("splk_te")
@@ -406,3 +441,23 @@ def test_the_tick_and_name_columns_stay_put_when_the_table_scrolls_sideways(inde
     head = page.locator(ROOT + " thead th.ea-select-head").bounding_box()
     assert round(head["x"]) == round(after[0]["x"])
     shot(page, "index_management-scrolled-sideways")
+
+
+def test_index_copy_pressed_straight_after_typing_copies_the_new_value(index_page):
+    """A real click while the last copy's message shows: it must not move the button from under the
+    pointer (item 284). A staged clone is the target; nothing is saved."""
+    page = index_page
+    clone = new_name("eaixcq")
+    page.locator('%s .ea-clone[data-index="%s"]' % (ROOT, INDEX)).click()
+    page.locator(ROOT + " .ea-new-index-name").fill(clone)
+    page.locator(ROOT + " .ea-new-index-stage").click()
+    _stage(page, "maxHotBuckets", "7")
+    _tick(page, clone).check()
+    button = _copy_button(page, INDEX, "maxHotBuckets")
+    button.click()
+    message = page.locator(ROOT + " .ea-message.ea-info")
+    expect(message).to_contain_text("Copied Max hot buckets 7 to 1 selected index.")
+    _input(page, "maxHotBuckets").fill("9")          # not left: the click is what ends the typing
+    button.click()
+    expect(message).to_contain_text("Copied Max hot buckets 9 to 1 selected index.")
+    expect(_input(page, "maxHotBuckets", clone)).to_have_value("9")

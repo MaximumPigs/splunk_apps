@@ -110,8 +110,9 @@ from LDAP or SAML are listed read-only. Passwords are never typed into the page.
 Index management lists every index with its type, app, size, event count and event times, and edits six
 settings of each in bulk: retention, the total, home and cold size limits, bucket size and hot buckets. A
 review lists every change first and warns when one lowers a limit, because lowering a limit can freeze
-and delete older data. It needs the `indexes_edit` capability to save, and cannot create, delete or
-disable an index.
+and delete older data. A new index can be created, or cloned from an existing one. Tick boxes hide
+internal, disabled and read-only indexes. It needs the `indexes_edit` capability to save, and cannot
+delete or disable an index.
 
 It runs on the search head only, collects no data, and needs no configuration.
 

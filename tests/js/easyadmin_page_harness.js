@@ -1045,11 +1045,19 @@ var lastHover = null;   // the element the last hover step pointed at
         }
         if (step.release) {
             // The mouse button comes up on the element {mousedown, hold: true} went down on. As in a
-            // browser, no click happens when a handler has since removed that element from the page.
+            // browser, no click happens when a handler has since removed that element from the page;
+            // the button still comes up, over whatever is there now. {release: 'drag'} ends a drag,
+            // which sends dragend and neither mouseup nor click.
             if (!held) { throw new Error('release without a held mousedown'); }
             var pressed = held;
             held = null;
-            if (document.contains(pressed)) { dispatch(pressed, 'click'); }
+            var stays = document.contains(pressed);
+            if (step.release === 'drag') {
+                dispatch(stays ? pressed : document.body, 'dragend');
+            } else {
+                dispatch(stays ? pressed : document.body, 'mouseup', { button: 0 });
+                if (stays) { dispatch(pressed, 'click'); }
+            }
             drain();
             return;
         }
