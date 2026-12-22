@@ -184,7 +184,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                 params, item_fields=discovercore.discover_type(params) != "none",
                 authentication=auth.type, has_account=bool(account))
             pagination = paging.parse_pagination(params)
-            auth_core.check_against_collector(auth, settings)
+            auth_core.check_against_collector(auth, settings, pagination)
             discover = discovercore.parse_discover(params, settings, auth)
             timeout = settings.timeout
             policy = retry.parse_retry(params)

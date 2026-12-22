@@ -564,3 +564,91 @@ def test_the_servers_refusal_of_an_hmac_setting_is_shown_beside_it_and_the_typin
     expect(page.locator("#rc-f-hmac_string_to_sign-error")).to_contain_text("unknown placeholder")
     expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_value("${nope}")
     assert accounts.stanza(name) is None
+
+
+# ------------------------------------------------------------------- token
+
+API_TOKEN = "ui-api-token-7731-Qz"
+
+
+def test_a_token_account_is_made_with_where_the_token_goes_chosen_from_the_keyboard(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("token")
+    location = page.locator("#rc-f-token_location")
+    header, value = page.locator("#rc-f-auth_header"), page.locator("#rc-f-authorize_expression")
+    expect(page.locator('label[for="rc-f-token_location"]')).to_contain_text("Where the token goes")
+    expect(location).to_have_value("header")
+    expect(header).to_have_attribute("placeholder", "Authorization")
+    expect(value).to_have_attribute("placeholder", "Bearer ${token}")
+    expect(page.locator("#rc-f-api_token")).to_have_attribute("type", "password")
+    header.fill("X-API-Key")
+    value.fill("Bearer")
+    expect(page.locator("#rc-f-authorize_expression-error")).to_have_text(
+        "Header value must contain ${token}, where the token goes.")
+    shot(page, "configuration-account-form-token")
+    # The token is required: nothing is sent without it.
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-api_token-error")).to_have_text("API token is required.")
+    assert accounts.stanza(name) is None
+    # From the keyboard: the arrows choose, focus stays, and what does not apply goes.
+    location.focus()
+    page.keyboard.press("ArrowDown")
+    expect(location).to_have_value("body")
+    expect(location).to_be_focused()
+    expect(header).to_be_hidden()
+    expect(value).to_be_hidden()
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    shot(page, "configuration-account-form-token-body")
+    page.keyboard.press("ArrowUp")
+    expect(header).to_be_visible()
+    expect(header).to_have_value("X-API-Key")
+    value.fill("${token}")
+    page.locator("#rc-f-api_token").fill("  %s  " % API_TOKEN)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    row = _row(page, name)
+    expect(row.locator(".rc-auth")).to_have_text("Token")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("API token: set")
+    stored = accounts.stanza(name)
+    assert stored["authentication"] == "token" and stored["token_location"] == "header"
+    assert stored["auth_header"] == "X-API-Key" and stored["authorize_expression"] == "${token}"
+    assert accounts.secret_names(name) == ["api_token"]
+    assert API_TOKEN not in page.content() and API_TOKEN not in json.dumps(stored)
+    # Editing shows the token as set and never its value; moving it to the body drops the header settings.
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-api_token")).to_have_value("")
+    expect(page.locator(ROOT + " .rc-secret-line").first).to_have_text("Set")
+    page.locator("#rc-f-token_location").select_option("body")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    stored = accounts.stanza(name)
+    assert stored["token_location"] == "body"
+    assert not stored.get("auth_header") and not stored.get("authorize_expression")
+    assert accounts.secret_names(name) == ["api_token"]
+    row.locator(".rc-edit").click()
+    expect(page.locator("#rc-f-token_location")).to_have_value("body")
+    expect(page.locator("#rc-f-auth_header")).to_be_hidden()
+    assert API_TOKEN not in page.content()
+    assert page_log(page).page_errors == []
+
+
+def test_the_servers_refusal_of_a_pasted_token_is_shown_beside_it_and_the_typing_is_kept(open_view, accounts, shot):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("token")
+    page.locator("#rc-f-api_token").fill("t\u00f6ken-not-for-a-header")
+    page.locator(ROOT + " .rc-save").click()
+    error = page.locator("#rc-f-api_token-error")
+    expect(error).to_contain_text("api_token: holds a character a header cannot carry")
+    expect(error).not_to_contain_text("not-for-a-header")
+    expect(page.locator("#rc-f-api_token")).to_have_value("t\u00f6ken-not-for-a-header")
+    shot(page, "configuration-account-form-token-refused")
+    assert accounts.stanza(name) is None

@@ -261,6 +261,32 @@ require([
 
     // ---------------------------------------------------------------- the account form
 
+    // Whether a setting of the chosen type applies to what the form holds: each of its `when` entries
+    // names another setting and the words that one may hold (a blank one counts as its default).
+    function applies(type, setting, values) {
+        var shown = true;
+        $.each(setting.when || {}, function (other, allowed) {
+            var word = $.trim(values[other] || '').toLowerCase();
+            if (!word) {
+                $.each(type.settings, function (i, item) { if (item.name === other) { word = item['default'] || ''; } });
+            }
+            if ($.inArray(word, allowed) < 0) { shown = false; }
+        });
+        return shown;
+    }
+
+    // Hides the settings that do not apply. The controls are never redrawn, so typed text and focus
+    // stay, and choosing back shows what was typed.
+    function applyVisibility(form) {
+        var type = typeOf(form.auth);
+        $.each((type && type.settings) || [], function (i, setting) {
+            if (!setting.when || !form.fields[setting.name]) { return; }
+            var shown = applies(type, setting, form.values);
+            form.fields[setting.name].$field.prop('hidden', !shown);
+            if (!shown) { showProblem(form, setting.name, ''); }
+        });
+    }
+
     // What a value must be, from the schema's kind. Returns the problem as a sentence, or ''.
     function settingProblem(setting, value) {
         var label = setting.label;
@@ -270,6 +296,10 @@ require([
         }
         if (setting.kind !== 'choice' && setting.max_length && text.length > setting.max_length) {
             return label + ' must be at most ' + setting.max_length + ' characters.';
+        }
+        // Loose on purpose (a filtered ${token|base64} is fine): the server decides the rest.
+        if (setting.must_use && !new RegExp('\\$\\{[\\s\\S]*' + setting.must_use).test(text)) {
+            return label + ' must contain ${' + setting.must_use + '}, where the ' + setting.must_use + ' goes.';
         }
         if (setting.kind === 'url' && !/^https:\/\/[^\s\/?#]+\S*$/.test($.trim(text))) {
             return label + ' must be an https URL with no spaces, such as https://example.com/login.';
@@ -374,6 +404,7 @@ require([
             if (problem) { found.name = problem; }
         }
         $.each((type && type.settings) || [], function (i, setting) {
+            if (!applies(type, setting, form.values)) { return; }
             var message = settingProblem(setting, form.values[setting.name]);
             if (message) { found[setting.name] = message; }
         });
@@ -418,7 +449,7 @@ require([
         var $help = el('div', 'rc-help', help).attr('id', id + '-help');
         var $error = el('div', 'rc-field-error').attr('id', id + '-error');
         $field.append($label, $control, $help, $error);
-        form.fields[key] = { $control: $control, $error: $error };
+        form.fields[key] = { $control: $control, $error: $error, $field: $field };
         return $field;
     }
 
@@ -464,10 +495,26 @@ require([
         if (stored && !known) { $select.append(el('option', null, stored).attr('value', stored)); }
         $select.val(stored || setting.default || '');
         $select.on('change input', function () {
+            if (form.values[setting.name] === $select.val()) { return; }
             form.values[setting.name] = $select.val();
+            if (decidesWhatShows(typeOf(form.auth), setting.name)) {
+                // A refusal of the last save spoke of the fields as they were: its banner and
+                // what it said of the secret go; a problem of another field stays.
+                form.$error.text('');
+                $.each(typeOf(form.auth).secrets || [], function (i, secret) { showProblem(form, secret.name, ''); });
+                applyVisibility(form);
+            }
             recheck(form, setting.name);
         });
         return $select;
+    }
+
+    function decidesWhatShows(type, name) {
+        var found = false;
+        $.each((type && type.settings) || [], function (i, item) {
+            if (item.when && item.when[name]) { found = true; }
+        });
+        return found;
     }
 
     function settingControl(form, setting) {
@@ -620,6 +667,7 @@ require([
             form.$fields.append(field(form, setting.name, setting.label, settingControl(form, setting),
                 setting.help || '', setting.required));
         });
+        applyVisibility(form);
         drawSecrets(form);
     }
 
@@ -647,7 +695,7 @@ require([
         if (form.mode === 'create') { body.name = form.name; }
         // An update clears every setting it leaves out, so every setting of the chosen type is sent.
         $.each((type && type.settings) || [], function (i, setting) {
-            body[setting.name] = form.values[setting.name] || '';
+            body[setting.name] = applies(type, setting, form.values) ? form.values[setting.name] || '' : '';
         });
         // A secret is sent only when typed; a blank one keeps the stored value.
         $.each((type && type.secrets) || [], function (i, secret) {

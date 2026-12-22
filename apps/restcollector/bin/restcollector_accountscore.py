@@ -161,6 +161,11 @@ def _account_settings(data):
         auth = auth_core.parse_account(raw)
     except core.SettingError as exc:
         raise RequestError(400, str(exc))
+    if auth.type == "token":
+        raw["token_location"] = auth.token_location
+        if auth.token_location == "body":
+            # Not read for a body token, so not kept either.
+            raw["auth_header"] = raw["authorize_expression"] = ""
     if auth.type == "google_service_account":
         # The normalised text is stored, so the conf never holds a newline or a double space.
         raw["scopes"] = " ".join(auth.scopes)
@@ -315,8 +320,13 @@ def _check_type_secrets(auth, given, held):
             raise RequestError(400, "password: a %s account does not use a password%s."
                                % (auth.type, " in its sign-in (login_body and auth_request_headers "
                                              "do not use ${password})" if auth.type == "login" else ""))
-        raise RequestError(400, "%s: a %s account does not use a %s." % (
-            field, auth.type, label.lower().split(" (")[0]))
+        # The label mid-sentence, with its initials kept ("an API token", "an HMAC key").
+        what = label.split(" (")[0]
+        if what.split()[0].isupper():
+            what = "an " + what
+        else:
+            what = "a " + what.lower()
+        raise RequestError(400, "%s: a %s account does not use %s." % (field, auth.type, what))
     for field in needed:
         if field not in given and field not in held:
             raise RequestError(400, "%s is required for %s%s: set it with the %s field."
@@ -324,6 +334,13 @@ def _check_type_secrets(auth, given, held):
                                   " (its login_body or auth_request_headers uses ${password})"
                                   if auth.type == "login" else "", field))
     checked = dict(given)
+    if "api_token" in checked:
+        try:
+            # Stored trimmed, and refused now rather than at the first run.
+            checked["api_token"] = auth_core.check_api_token(
+                auth, checked["api_token"], lambda name: core.SAMPLE_VALUE)
+        except core.SettingError as exc:
+            raise RequestError(400, str(exc))
     if "service_account_key" in checked:
         try:
             checked["service_account_key"] = auth_core.parse_service_account_key(

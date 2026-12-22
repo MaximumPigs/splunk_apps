@@ -35,7 +35,7 @@ def login(**more):
 # ------------------------------------------------------- save-time refusals
 
 @pytest.mark.parametrize("raw,setting,words", [
-    ({"authentication": "sideways"}, "authentication", "must be one of none, basic, login"),
+    ({"authentication": "sideways"}, "authentication", "must be one of none, basic, token, login"),
     ({"authentication": "basic"}, "username", "is required"),
     ({"authentication": "basic", "username": "a:b"}, "username", "colon"),
     ({"authentication": "login", "username": "a"}, "login_url", "required"),
@@ -450,9 +450,10 @@ def test_the_settings_each_type_reads_cover_every_account_setting():
     assert set(auth.ACCOUNT_SETTING_NAMES) == (set(auth.ACCOUNT_SETTINGS["login"])
                                                | set(auth.ACCOUNT_SETTINGS["oauth"])
                                                | set(auth.ACCOUNT_SETTINGS["google_service_account"])
-                                               | set(auth.ACCOUNT_SETTINGS["hmac"]))
-    assert auth.TYPE_SECRET_NAMES == ("client_secret", "hmac_key", "password", "refresh_token",
-                                      "service_account_key")
+                                               | set(auth.ACCOUNT_SETTINGS["hmac"])
+                                               | set(auth.ACCOUNT_SETTINGS["token"]))
+    assert auth.TYPE_SECRET_NAMES == ("api_token", "client_secret", "hmac_key", "password",
+                                      "refresh_token", "service_account_key")
     assert auth.ACCOUNT_SETTINGS["basic"] == ("username",) and auth.ACCOUNT_SETTINGS["none"] == ()
 
 

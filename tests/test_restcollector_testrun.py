@@ -502,3 +502,17 @@ def test_a_whole_response_is_cut_at_the_time_the_test_has_left():
     ticks = iter(range(100))
     with pytest.raises(TimeoutError):
         http._read_capped(Trickle(), 10 ** 6, lambda: next(ticks) * 1000, None)
+
+
+def test_a_token_sent_in_the_body_is_masked_in_the_shown_request(env):
+    account = {"authentication": "token", "token_location": "body"}
+    token = 'body-tok "1" /+=&'
+    params = {"collect_method": "post_with_body", "collect_body": '{"api_token": "${token|json}"}'}
+    transport = Transport(records(1))
+    result = go(transport, params, secrets={"api_token": token}, account=account)
+    assert result["ok"] is True, result["message"]
+    request = result["exchanges"][0]["request"]
+    assert request["body"] == '{"api_token": "%s"}' % MASK, request["body"]
+    assert "body-tok" not in json.dumps(result)
+    # The sweep is not vacuous: the token was sent.
+    assert json.loads(transport.requests[0][0].data.decode()) == {"api_token": token}

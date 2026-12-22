@@ -281,3 +281,24 @@ def test_the_first_collector_steps_of_the_readme_index_records(open_view, sandbo
             break
         time.sleep(3)
     assert result == "3 records"
+
+
+def test_a_body_token_account_with_get_is_refused_beside_the_method_and_saves_with_a_body(
+        open_view, sandbox, inputs, accounts, shot):
+    account = accounts.create(authentication="token", token_location="body", api_token="ui-form-token-4471")
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "account").select_option(account)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-collect_method-error")).to_contain_text("is get, which sends no body")
+    shot(page, "collector-form-token-in-body")
+    assert inputs(name) is None
+    _field(page, "collect_method").select_option("post_with_body")
+    _field(page, "collect_body").fill('{"api_token": "${token|json}"}')
+    page.locator(ROOT + " .rc-save").click()
+    expect(_row(page, name)).to_have_count(1)
+    assert inputs(name)["account"] == account
+    assert "ui-form-token-4471" not in page.content()

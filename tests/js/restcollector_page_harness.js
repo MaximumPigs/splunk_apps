@@ -1014,7 +1014,7 @@ function writeResult() {
             var attrs = {};
             el.attrs.forEach(function (value, name) { attrs[name] = value; });
             return { text: el.textContent, attrs: attrs, disabled: !!el.disabled, checked: !!el.checked,
-                value: typeof el.value === 'string' ? el.value : null };
+                hidden: !!el.hidden, value: typeof el.value === 'string' ? el.value : null };
         });
     });
     fs.writeFileSync(resultPath, JSON.stringify({

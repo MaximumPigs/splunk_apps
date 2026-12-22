@@ -15,8 +15,8 @@
 # the License.
 
 """Pure logic of authentication for the restcollector input: ``none``,
-``basic``, ``login``, ``oauth``, ``google_service_account`` and ``hmac``, as the
-settings of an account.
+``basic``, ``token``, ``login``, ``oauth``, ``google_service_account`` and
+``hmac``, as the settings of an account.
 
 An account is defined once (restcollector_accounts.conf and the secrets in
 storage/passwords) and each collector names one. ``parse_account`` is the one
@@ -86,6 +86,7 @@ HOP_BY_HOP = ("host", "content-length", "transfer-encoding", "connection")
 ACCOUNT_SETTINGS = {
     "none": (),
     "basic": ("username",),
+    "token": ("token_location", "auth_header", "authorize_expression"),
     "login": ("username", "login_url", "login_body", "token_from_header", "token_attribute",
               "auth_header", "authorize_expression", "auth_request_headers"),
     "oauth": ("login_url", "auth_request_params", "client_secret_param", "token_attribute",
@@ -98,7 +99,7 @@ ACCOUNT_SETTINGS = {
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
 # The secret each type keeps under its own name (reported as ``<name>_set``).
-TYPE_SECRETS = {"none": (), "basic": ("password",), "login": ("password",),
+TYPE_SECRETS = {"none": (), "basic": ("password",), "token": ("api_token",), "login": ("password",),
                 "oauth": ("client_secret", "refresh_token"),
                 "google_service_account": ("service_account_key",), "hmac": ("hmac_key",)}
 TYPE_SECRET_NAMES = tuple(sorted({n for names in TYPE_SECRETS.values() for n in names}))
@@ -112,6 +113,10 @@ AUTH_TYPE_LABELS = {
     "none": ("None", "No authentication. The account may still hold named secrets (an API "
                      "key, for example), which a collector's templates read as ${secret:<name>}."),
     "basic": ("Basic", "Sends Authorization: Basic with the user name and the password."),
+    "token": ("Token", "Sends a fixed API token with each request, in a header or in the request "
+                       "body. ${token} is then also available in a collector's URL, parameters, "
+                       "headers and body. A 401 answer causes the token to be read again and one "
+                       "retry."),
     "login": ("Sign-in", "Signs in once per run at the sign-in URL, then sends the token with "
                          "each request. ${token} is then also available in a collector's URL, "
                          "parameters, headers and body. A 401 answer causes one sign-in again "
@@ -159,7 +164,7 @@ ACCOUNT_FIELDS = {
                     "max_length": core.MAX_NAME_LENGTH, "default": DEFAULT_AUTH_HEADER,
                     "help": "The request header each collector request carries the token in. "
                             "Blank uses Authorization."},
-    "authorize_expression": {"label": "Header value", "kind": "text",
+    "authorize_expression": {"label": "Header value", "kind": "text", "must_use": "token",
                              "max_length": core.MAX_VALUE_LENGTH, "default": DEFAULT_AUTHORIZE,
                              "help": "The value of that header. It must contain ${token}, where "
                                      "the token goes. Blank uses Bearer ${token}."},
@@ -271,8 +276,27 @@ ACCOUNT_FIELDS.update({
                 "Needed when the string to sign uses ${nonce}, unless ${nonce} is in the "
                 "signature header value."},
 })
-# What an OAuth account shows differently from the sign-in type that shares the field.
-TYPE_FIELD_OVERRIDES = {"oauth": {
+# Where a token account puts its token.
+TOKEN_LOCATIONS = (("header", "Header"), ("body", "Body"))
+ACCOUNT_FIELDS["token_location"] = {
+    "label": "Where the token goes", "kind": "choice", "max_length": 6, "default": "header",
+    "choices": [list(pair) for pair in TOKEN_LOCATIONS],
+    "help": "Header: each request carries the token in a header. Body: no header is added; put "
+            "${token} where the API wants it, in the collector's body, or in its parameters with "
+            "the post method."}
+# The header settings of a token account are only read, so only shown, for a header.
+_IN_HEADER = {"token_location": ["header"]}
+
+# What a type shows differently from the other types that share the field.
+TYPE_FIELD_OVERRIDES = {"token": {
+    "auth_header": {"when": _IN_HEADER,
+                    "help": "The request header each collector request carries the token in, for "
+                            "example X-API-Key. Blank uses Authorization."},
+    "authorize_expression": {"when": _IN_HEADER,
+                             "help": "The value of that header. It must contain ${token}, where "
+                                     "the token goes; ${token} alone sends the bare token. Blank "
+                                     "uses Bearer ${token}."},
+}, "oauth": {
     "login_url": {"label": "Token URL",
                   "help": "Required. The https:// URL the token request is sent to (POST). It "
                           "takes no ${...} placeholders."},
@@ -294,7 +318,8 @@ def field_for(kind, field):
     return entry
 
 
-REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "login": ("username", "login_url"),
+REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "token": (),
+                     "login": ("username", "login_url"),
                      "oauth": ("login_url",), "google_service_account": ("scopes",),
                      "hmac": ()}
 SECRET_FIELDS = {
@@ -303,6 +328,10 @@ SECRET_FIELDS = {
         "help": "The whole JSON key file of the service account, from the Google Cloud console. "
                 "Stored in Splunk's secret store and never shown again. Leave it blank when "
                 "editing to keep the stored one."},
+    "api_token": {
+        "label": "API token",
+        "help": "Stored in Splunk's secret store and never shown again. Spaces and line breaks "
+                "around it are removed. Leave it blank when editing to keep the stored one."},
     "password": {"label": "Password",
                  "help": "Stored in Splunk's secret store and never shown again. Leave it blank "
                          "when editing to keep the stored one."},
@@ -322,7 +351,7 @@ SECRET_FIELDS = {
 }
 # Whether a type needs its secret (see ``required_secrets``): a sign-in account needs it only
 # when its body or headers use ${password}, which the default body does.
-SECRET_REQUIRED = {"basic": ("password",), "oauth": ("client_secret",),
+SECRET_REQUIRED = {"basic": ("password",), "token": ("api_token",), "oauth": ("client_secret",),
                    "google_service_account": ("service_account_key",), "hmac": ("hmac_key",)}
 
 LOGIN_ROOTS = ("username", "password", "secret")
@@ -341,6 +370,14 @@ OAUTH_REASONS = {
                 "into the token request parameters",
     "password": "uses ${password}, which an OAuth account does not have; the app adds the "
                 "client secret to the token and refresh requests itself",
+}
+API_TOKEN_IN_TEMPLATE = ("the secret api_token of a token account cannot be used as "
+                         "${secret:api_token}; use ${token}")
+# A token account's header value: what it is told about the sign-in names it does not have.
+TOKEN_REASONS = {
+    "username": "uses ${username}, which a token account does not have",
+    "password": "uses ${password}, which a token account does not have; type the token into the "
+                "API token field",
 }
 # What the write-back of a rotated refresh token needs of the input's session. Observed on a live
 # Splunk (see the README's "What a role needs"): a role that holds only one of the
@@ -471,8 +508,8 @@ AuthSettings = namedtuple("AuthSettings", [
     "uses_password", "scopes", "subject", "client_secret_param", "token_params", "refresh_url",
     "refresh_params", "refresh_token_field", "rotate",
     "hmac_algorithm", "hmac_encoding", "sign_template", "signature_header", "signature_template",
-    "timestamp_header", "nonce_header",
-], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", ""))
+    "timestamp_header", "nonce_header", "token_location",
+], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", "", "header"))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -537,6 +574,8 @@ def auth_headers(auth):
     if auth.type == "hmac":
         return [name for name in (auth.signature_header, auth.timestamp_header, auth.nonce_header)
                 if name]
+    if auth.type == "token" and auth.token_location == "body":
+        return []
     return [auth.auth_header]
 
 
@@ -548,15 +587,63 @@ def account_type(raw):
     return kind
 
 
-def check_against_collector(auth, settings):
+def check_against_collector(auth, settings, pagination=None):
     """What an account and a collector must agree on: the header the account
     sets for the collector's requests must not also be one of its headers,
-    because a second one would be replaced without a word.
+    because a second one would be replaced without a word; and a token that the
+    account sends in the body must have a place in what the collector sends.
 
-    ``settings`` is the collector's ``core.parse_settings`` result."""
+    ``settings`` is the collector's ``core.parse_settings`` result and ``pagination`` its
+    ``parse_pagination`` result."""
+    if auth.type == "token" and auth.token_location == "body":
+        _require_token_in_body(settings, pagination)
     if auth.type != "none":
         for name in auth_headers(auth):
             _refuse_header_clash(settings, name)
+
+
+def _uses_token(text):
+    """Whether a template that already parsed reads ${token} ($${token} is literal text)."""
+    return "token" in template.parse_template(text).roots
+
+
+def _set_by_pagination(pagination):
+    """The parameter names pagination sends, which replace the collector's own."""
+    if pagination is None:
+        return set()
+    if pagination.type == "offset_limit":
+        return {pagination.offset_field, pagination.limit_field}
+    if pagination.type == "page_size":
+        return {pagination.page_field, pagination.size_field}
+    # From the second page on, a next-page value is sent under next_parameter.
+    return {pagination.next_parameter} if pagination.next_parameter else set()
+
+
+def _require_token_in_body(settings, pagination):
+    """Refuse a collector whose requests would go out without the token of an account
+    that sends it in the body: the API would answer 401 on every run."""
+    if settings.method == "get":
+        raise core.SettingError("collect_method", "is get, which sends no body, and the account "
+                                "sends its token in the body; use post or post_with_body, or set "
+                                "the account's token_location (Where the token goes) to "
+                                "header")
+    if settings.method == "post":
+        query = urllib.parse.urlsplit(settings.collect_url).query
+        in_url = {name for name, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)}
+        # A parameter named like one in the URL is dropped when the request is built, and
+        # one named like a paging parameter is replaced.
+        in_url |= _set_by_pagination(pagination)
+        if any(name not in in_url and (_uses_token(name) or _uses_token(value))
+               for name, value in settings.params):
+            return
+        raise core.SettingError("collect_params", "must contain ${token}: the account sends its "
+                                "token in the body, which with collect_method = post is these "
+                                "parameters (one already named in the URL, or by pagination, is "
+                                "not sent)")
+    if not _uses_token(settings.body):
+        raise core.SettingError("collect_body", "must contain ${token}: the account sends its "
+                                "token in the body (with this collect_method the parameters go "
+                                "in the URL)")
 
 
 def parse_account(raw):
@@ -577,6 +664,8 @@ def parse_account(raw):
                                     roots=AUTHORIZE_ROOTS, no_state=core.SIGN_IN_NO_STATE))
     if kind == "oauth":
         return _parse_oauth(raw)
+    if kind == "token":
+        return _parse_token(raw)
     if kind == "hmac":
         return _parse_hmac(raw)
     username = _text(raw, "username")
@@ -685,7 +774,7 @@ def _form_pairs(raw, name, default, reserved):
     return pairs
 
 
-def _parse_authorize(raw):
+def _parse_authorize(raw, reasons=OAUTH_REASONS):
     """``(auth_header, authorize_template)`` of a type that sends a token in a header."""
     auth_header = _header_name(raw, "auth_header", DEFAULT_AUTH_HEADER)
     if auth_header.lower() in HOP_BY_HOP:
@@ -696,7 +785,7 @@ def _parse_authorize(raw):
         raise core.SettingError("authorize_expression", "must be at most %d characters"
                                 % core.MAX_VALUE_LENGTH)
     template_ = core.compile_template(authorize, "authorize_expression", roots=AUTHORIZE_ROOTS,
-                                      no_state=core.SIGN_IN_NO_STATE, reasons=OAUTH_REASONS)
+                                      no_state=core.SIGN_IN_NO_STATE, reasons=reasons)
     if "token" not in template_.roots:
         raise core.SettingError("authorize_expression", "must contain ${token}, where the token "
                                                         "goes")
@@ -756,6 +845,18 @@ def _choice(raw, name, allowed, default):
     if value not in [word for word, _ in allowed]:
         raise core.SettingError(name, "must be one of %s" % ", ".join(word for word, _ in allowed))
     return value
+
+
+def _parse_token(raw):
+    location = _choice(raw, "token_location", TOKEN_LOCATIONS, "header")
+    if location == "body":
+        # The header settings are not read: nothing left over in them can block the save.
+        return NO_AUTH._replace(type="token", token_location=location)
+    auth_header, authorize_template = _parse_authorize(raw, TOKEN_REASONS)
+    result = NO_AUTH._replace(type="token", token_location=location, auth_header=auth_header,
+                              authorize_template=authorize_template)
+    check_with_samples(result)
+    return result
 
 
 def _unescaped(parsed):
@@ -857,6 +958,8 @@ def required_secrets(auth):
         return ("client_secret",)
     if auth.type == "hmac":
         return ("hmac_key",)
+    if auth.type == "token":
+        return ("api_token",)
     return ()
 
 
@@ -887,6 +990,14 @@ def check_with_samples(auth):
 
     if auth.type == "google_service_account":
         # Nothing here is templated by the admin: the header is Bearer ${token}.
+        return
+    if auth.type == "token":
+        if auth.token_location == "header":
+            def token_sample(name):
+                if name == "api_token":
+                    raise core.SettingError("authorize_expression", API_TOKEN_IN_TEMPLATE)
+                return core.SAMPLE_VALUE
+            authorization_value(auth, core.SAMPLE_VALUE, token_sample)
         return
     if auth.type == "hmac":
         # The string to sign first, on its own, so a refusal names it and not the header value.
@@ -1156,6 +1267,38 @@ def authorization_value(auth, token, resolver):
     text = core.render_template(auth.authorize_template, {"token": token, "secret": resolver},
                                 "authorize_expression")
     return core._header_value(text, "the header value", "authorize_expression")
+
+
+def check_api_token(auth, text, resolver):
+    """The API token of a token account as it is sent: ``text`` without the blank
+    space around it (a pasted value usually ends in a line break). Raises
+    ``core.SettingError`` naming ``api_token``, never the value, for one that
+    cannot be used. What a header can carry is checked on the header value as
+    authorize_expression renders it, not on the raw token."""
+    token = text.strip()
+    if not token:
+        raise core.SettingError("api_token", "is blank; paste the token")
+    if "\x00" in token or any("\ud800" <= c <= "\udfff" for c in token):
+        raise core.SettingError("api_token", "holds a character that cannot be stored (a NUL or "
+                                             "an unpaired surrogate); copy the token again")
+    if auth.token_location != "header":
+        return token
+    try:
+        value = core.render_template(auth.authorize_template,
+                                     {"token": token, "secret": resolver},
+                                     "authorize_expression").strip()
+    except core.SettingError:
+        raise core.SettingError("api_token", "cannot be used in the header value; check "
+                                             "authorize_expression") from None
+    if len(value) > core.MAX_VALUE_LENGTH:
+        raise core.SettingError("api_token", "is too long for a header: with authorize_expression "
+                                             "it comes to more than %d characters"
+                                             % core.MAX_VALUE_LENGTH)
+    if any(ord(c) > 126 or (ord(c) < 32 and c != "\t") for c in value):
+        raise core.SettingError("api_token", "holds a character a header cannot carry (a line "
+                                             "break, a control character or a non-ASCII "
+                                             "character); copy the token again")
+    return token
 
 
 def _checked_token(token):
@@ -1610,6 +1753,9 @@ class AuthSession(object):
         if self.type == "hmac" and name == "hmac_key":
             # The key only signs: a template that could read it would send it to the API.
             raise AuthError(HMAC_KEY_IN_TEMPLATE)
+        if self.type == "token" and name == "api_token":
+            # One way to write it: ${token} is the checked, trimmed value.
+            raise AuthError(API_TOKEN_IN_TEMPLATE)
         return self._named(name)
 
     def _named(self, name):
@@ -1779,6 +1925,39 @@ class AuthSession(object):
             self._report(logging.INFO, "saved the new refresh token of the account %s"
                          % self.account)
 
+    def _token_start(self):
+        # Read at the start of a run and again after a 401, so a rotated token is picked up;
+        # nothing is sent. Checked again: the store can be edited after the account was saved.
+        self._secrets.pop("api_token", None)
+        stored = self._named("api_token")
+        in_header = self.auth.token_location == "header"
+        if in_header:
+            # With a harmless token first: a fault left over is authorize_expression's or a
+            # named secret's, and blaming the token would send the admin to the wrong place.
+            try:
+                authorization_value(self.auth, core.SAMPLE_VALUE, self.resolver)
+            except core.SettingError as exc:
+                raise AuthError("the header of the account %s cannot be sent: %s; check "
+                                "authorize_expression and the secrets it uses"
+                                % (self.account, exc)) from None
+        try:
+            token = check_api_token(self.auth, stored, self.resolver)
+        except core.SettingError as exc:
+            raise AuthError("the API token of the account %s cannot be used: it %s; set it again "
+                            "on the account" % (self.account, exc.message)) from None
+        self._token = token
+        self._redactor.add(token)
+        # An API may echo the base64 form a template sent: ${token|base64}.
+        self._redactor.add(base64.b64encode(token.encode("utf-8")).decode("ascii"))
+        if in_header:
+            value = authorization_value(self.auth, token, self.resolver)
+            # The credential without its scheme word, as for basic. Only when that word is typed
+            # before the first placeholder: in "${token} json" the rest is plain text, and
+            # masking it would blank the word json in every event.
+            if " " in self.auth.authorize_template.literal_prefix().lstrip():
+                self._redactor.add(value.partition(" ")[2])
+            self._set_header(value)
+
     def renew_if_due(self):
         """Get a new token when the current one is about to expire."""
         if self.type == "google_service_account" and self._renew_at is not None \
@@ -1795,6 +1974,8 @@ class AuthSession(object):
             # The bare base64 credential too: an API may echo it without "Basic ".
             self._redactor.add(header[len("Basic "):])
             self._set_header(header)
+        elif self.type == "token":
+            self._token_start()
         elif self.type == "hmac":
             # Read at the start of a run and again after a 401, so a rotated key is picked
             # up; nothing is sent.
@@ -1841,8 +2022,8 @@ class AuthSession(object):
         self._redactor.add(value)
 
     def reauthenticate(self):
-        """Sign in again. A basic credential is read again, so a password
-        changed since the run began is picked up."""
+        """Sign in again. A basic credential and an API token are read again, so
+        one changed since the run began is picked up."""
         self._secrets.pop("password", None)
         self._secrets.pop("service_account_key", None)
         if self.type == "oauth":

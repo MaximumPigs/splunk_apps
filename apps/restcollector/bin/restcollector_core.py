@@ -96,7 +96,7 @@ USER_AGENT = "restcollector/1.0"
 DEFAULT_ACCEPT = "application/json, */*;q=0.5"
 
 # The roots a ${...} can name. earliest, latest and secret always exist and
-# token needs a type that signs in (TOKEN_TYPES). With a discover type every
+# token needs a type that has one (TOKEN_TYPES). With a discover type every
 # other name is a field of the discovered item (see compile_template). The
 # rest are part of the grammar but need a feature that is not built yet, and
 # say so rather than being sent as empty text.
@@ -105,13 +105,13 @@ AVAILABLE_ROOTS = ("earliest", "latest")
 # same name never replaces one, or an API response could change which secret
 # or token is sent.
 RESERVED_ROOTS = ("earliest", "latest", "secret", "token", "state", "username", "password")
-TOKEN_TYPES = ("login", "oauth", "google_service_account")
-AUTH_TYPES = ("none", "basic", "login", "oauth", "google_service_account", "hmac")
+TOKEN_TYPES = ("login", "oauth", "google_service_account", "token")
+AUTH_TYPES = ("none", "basic", "token", "login", "oauth", "google_service_account", "hmac")
 # Text values, never objects: a field after them would always come out empty.
 SCALAR_ROOTS = ("earliest", "latest", "token", "username", "password")
 LATER_ROOTS = {
     "token": "uses ${token}, which needs an account with authentication = login, "
-             "oauth or google_service_account (see the README's Accounts)",
+             "oauth, google_service_account or token (see the README's Accounts)",
     "secret": "uses ${secret:<name>}, which needs an account (see the README's Accounts)",
     "username": "uses ${username}, which is only available in login_body and auth_request_headers",
     "password": "uses ${password}, which is only available in login_body and auth_request_headers",
@@ -124,7 +124,7 @@ def roots_for(authentication, state=False, has_account=False):
     """The roots a collect template may use under the collector's account.
     ``has_account``: the collector names an account, whose secrets
     ``${secret:<name>}`` reads; ``authentication`` is that account's type
-    (``token`` needs one that signs in). ``state`` (state_tracking is on)
+    (``token`` needs one that has a token). ``state`` (state_tracking is on)
     adds ``state``."""
     return (AVAILABLE_ROOTS + (("secret",) if has_account else ())
             + (("token",) if authentication in TOKEN_TYPES else ())

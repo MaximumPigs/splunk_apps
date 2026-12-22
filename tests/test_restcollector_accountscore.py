@@ -286,7 +286,7 @@ def test_a_name_equal_to_an_existing_one_ignoring_case_is_a_409():
 
 @pytest.mark.parametrize("body,words", [
     ({"unknown": "x"}, "unknown is not a setting"),
-    ({"authentication": "sideways"}, "authentication: must be one of none, basic, login"),
+    ({"authentication": "sideways"}, "authentication: must be one of none, basic, token, login"),
     ({"authentication": "login", "username": "u", "login_url": "http://x.example.test/"},
      "login_url: must start with https://"),
     ({"authentication": "basic", "username": ["u"]}, "username must be text"),
@@ -496,7 +496,7 @@ def test_a_caller_that_cannot_be_looked_up_gets_the_plain_answer():
 
 def test_the_schema_covers_exactly_the_settings_and_secrets_the_types_use():
     schema = ac.account_schema()
-    assert [t["id"] for t in schema["types"]] == ["none", "basic", "login", "oauth", "google_service_account", "hmac"]
+    assert [t["id"] for t in schema["types"]] == ["none", "basic", "token", "login", "oauth", "google_service_account", "hmac"]
     for kind in schema["types"]:
         assert tuple(s["name"] for s in kind["settings"]) == auth.ACCOUNT_SETTINGS[kind["id"]]
         assert tuple(s["name"] for s in kind["secrets"]) == auth.TYPE_SECRETS[kind["id"]]

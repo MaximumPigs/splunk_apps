@@ -35,7 +35,7 @@ prose, wrap them in backticks so no renderer mistakes them for a tag.
 The listing claims only what apps/restcollector/README.md says: the same
 numbers and the same message text. Change both together.
 
-Last reviewed against app version 1.19.4.
+Last reviewed against app version 1.20.0.
 
 
 ===============================================================================
@@ -87,7 +87,7 @@ the app does the rest: it asks for the data, follows the API's pages, and writes
 each record as an event. Around that it offers:
 
 - accounts that hold credentials once, so a secret is never typed into a
-  collector or a configuration file: basic, sign-in with a token, OAuth with
+  collector or a configuration file: basic, API token, sign-in, OAuth with
   refresh, Google service account and HMAC request signing;
 - five kinds of pagination, from next links to offsets and page numbers;
 - discovery, which asks the API for a list first and collects once for each
@@ -169,7 +169,7 @@ index=_internal source=*restcollector.log "collector <name>:"
 
 | Feature | What it does |
 | --- | --- |
-| Authentication | An account holds the credentials once and a collector chooses it by name: `basic`, `login` (sign in and use the token), `oauth` (with refresh and refresh-token rotation), `google` (a service account) and `hmac` (request signing). |
+| Authentication | An account holds the credentials once and a collector chooses it by name: `basic`, `token` (an API token in a header or the body), `login` (sign in and use the token), `oauth` (with refresh and refresh-token rotation), `google_service_account` and `hmac` (request signing). |
 | Pagination | `response_body`, `response_header`, `rfc5988`, `offset_limit` and `page_size`, with a stop rule for each and a guard against a next link that repeats. |
 | Discover | Collects once per item of a list the app finds first: a fixed list, a JSON value, or the response of a request. |
 | Templates and conditions | `${earliest}`, `${latest}`, `${secret:<name>}`, `${state.<key>}` and filters such as `urlencode` and `iso8601`, in a small language the app parses itself. Nothing is passed to `eval` or any interpreter. |

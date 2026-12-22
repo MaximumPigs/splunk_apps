@@ -1245,3 +1245,124 @@ def test_a_stored_word_longer_than_the_list_allows_is_sent_for_the_server_to_jud
         post_answers={ACCOUNTS + "/signer": refusal}, probe=["#rc-f-hmac_algorithm-error"])
     assert len(posts(page)) == 1 and json.loads(posts(page)[0]["data"])["hmac_algorithm"] == "SHA-256-LONG"
     assert texts(page, "#rc-f-hmac_algorithm-error") == ["hmac_algorithm: must be one of sha256, sha512, sha1"]
+
+
+# ------------------------------------------------------------- the token type
+
+TOKEN_SELECT = {"fill": "#rc-f-authentication", "value": "token", "change": True}
+TOKEN_FIELDS = ["name", "authentication", "token_location", "auth_header", "authorize_expression",
+                "api_token", "newname", "newvalue"]
+HEADER_FIELDS = ['[data-field="auth_header"]', '[data-field="authorize_expression"]']
+BODY_CHOICE = {"fill": "#rc-f-token_location", "value": "body", "change": True}
+HEADER_CHOICE = {"fill": "#rc-f-token_location", "value": "header", "change": True}
+
+
+def token_account(held=True, **more):
+    settings = {"authentication": "token", "token_location": "header"}
+    settings.update(more)
+    return accountscore.to_public("keyed", settings, {"api_token"} if held else set())
+
+
+def hidden(page):
+    return [probe(page, selector)[0]["hidden"] for selector in HEADER_FIELDS]
+
+
+def test_choosing_token_draws_where_it_goes_the_header_fields_and_the_masked_token(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, TOKEN_SELECT], probe=[
+        FORM_FIELDS, "#rc-f-token_location", "#rc-f-token_location option", "#rc-f-api_token",
+        ".rc-secret-line", "#rc-f-authentication option"] + HEADER_FIELDS)
+    assert page["errors"] == [], failures(page)
+    assert fields(page) == TOKEN_FIELDS
+    assert texts(page, "#rc-f-authentication option")[:3] == ["None", "Basic", "Token"]
+    assert probe(page, "#rc-f-token_location")[0]["value"] == "header"
+    assert texts(page, "#rc-f-token_location option") == ["Header", "Body"]
+    token = probe(page, "#rc-f-api_token")[0]
+    assert token["attrs"]["type"] == "password" and token["attrs"]["autocomplete"] == "new-password"
+    assert token["attrs"]["aria-required"] == "true"
+    assert texts(page, ".rc-secret-line") == ["Not set"]
+    assert hidden(page) == [False, False]
+
+
+def test_choosing_the_body_hides_the_header_fields_and_back_keeps_what_was_typed(node, tmp_path):
+    typed = [{"click": ".rc-add"}, TOKEN_SELECT, {"fill": "#rc-f-auth_header", "value": "X-API-Key"}]
+    page = configuration(node, tmp_path, steps=typed + [BODY_CHOICE], probe=HEADER_FIELDS)
+    assert page["errors"] == [], failures(page)
+    assert hidden(page) == [True, True]
+    back = configuration(node, tmp_path, steps=typed + [BODY_CHOICE, HEADER_CHOICE],
+                         probe=HEADER_FIELDS + ["#rc-f-auth_header"])
+    assert hidden(back) == [False, False]
+    assert probe(back, "#rc-f-auth_header")[0]["value"] == "X-API-Key"
+
+
+def test_a_body_token_account_posts_blank_header_settings(node, tmp_path):
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "keyed"}, TOKEN_SELECT,
+             # A problem in a field that is then hidden must not stop the save.
+             {"fill": "#rc-f-auth_header", "value": "bad header"}, BODY_CHOICE,
+             {"fill": "#rc-f-api_token", "value": "tok-12345"}, {"click": ".rc-save"}]
+    saved = {ACCOUNTS: {"json": {"account": token_account(token_location="body")}}}
+    page = configuration(node, tmp_path, steps=steps, post_answers=saved, probe=[".rc-form"])
+    assert page["errors"] == [], failures(page)
+    assert [json.loads(r["data"]) for r in posts(page)] == [
+        {"action": "create", "name": "keyed", "authentication": "token", "token_location": "body",
+         "auth_header": "", "authorize_expression": "", "api_token": "tok-12345"}]
+    assert probe(page, ".rc-form") == []
+
+
+def test_a_token_form_asks_for_the_token_and_sends_nothing_without_it(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "keyed"}, TOKEN_SELECT, {"click": ".rc-save"}],
+        probe=["#rc-f-api_token-error"])
+    assert posts(page) == []
+    assert texts(page, "#rc-f-api_token-error") == ["API token is required."]
+
+
+@pytest.mark.parametrize("kind", ["token", "login", "oauth"])
+def test_a_header_value_without_the_token_is_said_as_it_is_typed(node, tmp_path, kind):
+    select = {"fill": "#rc-f-authentication", "value": kind, "change": True}
+    probes = ["#rc-f-authorize_expression-error"]
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, select, {"fill": "#rc-f-authorize_expression", "value": "Bearer"}], probe=probes)
+    assert texts(page, probes[0]) == ["Header value must contain ${token}, where the token goes."]
+    for good in ("${token}", "Basic ${token|base64}", "Token ${ token }"):
+        page = configuration(node, tmp_path, steps=[
+            {"click": ".rc-add"}, select, {"fill": "#rc-f-authorize_expression", "value": good}], probe=probes)
+        assert texts(page, probes[0]) == [""], good
+
+
+def test_editing_a_token_account_shows_the_token_as_set_and_never_sends_a_blank_one(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(token_account(token_location="body"))
+    opened = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="keyed"] .rc-edit'}],
+        probe=[".rc-secret-line", "#rc-f-api_token", "#rc-f-token_location"] + HEADER_FIELDS)
+    assert texts(opened, ".rc-secret-line") == ["Set"]
+    assert probe(opened, "#rc-f-api_token")[0]["value"] == ""
+    assert probe(opened, "#rc-f-token_location")[0]["value"] == "body"
+    assert hidden(opened) == [True, True]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[
+        {"click": '[data-name="keyed"] .rc-edit'}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS + "/keyed": {"json": {"account": token_account(token_location="body")}}})
+    assert json.loads(posts(page)[0]["data"]) == {
+        "action": "update", "authentication": "token", "token_location": "body", "auth_header": "",
+        "authorize_expression": ""}
+
+
+def test_a_refusal_of_the_token_is_beside_it_and_goes_when_where_it_goes_changes(node, tmp_path):
+    text = "api_token: holds a character a header cannot carry (a line break, a control character or a non-ASCII character); copy the token again"
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "keyed"}, TOKEN_SELECT,
+             {"fill": "#rc-f-api_token", "value": "t\u00f6ken-1"}, {"click": ".rc-save"}]
+    probes = [".rc-form-error", "#rc-f-api_token-error", "#rc-f-api_token"]
+    page = configuration(node, tmp_path, steps=steps, post_answers={ACCOUNTS: error(text, 400)}, probe=probes)
+    assert texts(page, ".rc-form-error") == [text] and texts(page, "#rc-f-api_token-error") == [text]
+    assert probe(page, "#rc-f-api_token")[0]["value"] == "t\u00f6ken-1"
+    changed = configuration(node, tmp_path, steps=steps + [BODY_CHOICE], post_answers={ACCOUNTS: error(text, 400)},
+                            probe=probes)
+    assert texts(changed, ".rc-form-error") == [""] and texts(changed, "#rc-f-api_token-error") == [""]
+    assert probe(changed, "#rc-f-api_token")[0]["value"] == "t\u00f6ken-1"
+
+
+def test_changing_where_the_token_goes_keeps_the_problem_of_another_field(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, TOKEN_SELECT, BODY_CHOICE],
+        probe=["#rc-f-name-error"])
+    assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")

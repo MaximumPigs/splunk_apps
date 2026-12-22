@@ -83,3 +83,17 @@ name = "account-form-hmac"
 click = ['#restcollector-configuration .rc-add']
 select = [['#rc-f-authentication', 'hmac']]
 ready = "#rc-f-hmac_algorithm"
+
+# The account form with the Token type chosen: where the token goes, the two header settings and the
+# write-only token; then with the body chosen, which hides the header settings.
+[[views.configuration.states]]
+name = "account-form-token"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'token']]
+ready = "#rc-f-token_location"
+
+[[views.configuration.states]]
+name = "account-form-token-body"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'token'], ['#rc-f-token_location', 'body']]
+ready = "#rc-f-api_token"

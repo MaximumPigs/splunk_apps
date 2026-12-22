@@ -74,9 +74,9 @@ def check_collector(parameters, read_account, warn=None, typed=True):
     settings = core.parse_settings(
         parameters, item_fields=discovercore.discover_type(parameters) != "none",
         authentication=auth.type, has_account=bool(account))
-    paging.parse_pagination(parameters)
+    pagination = paging.parse_pagination(parameters)
     if known:
-        auth_core.check_against_collector(auth, settings)
+        auth_core.check_against_collector(auth, settings, pagination)
     discovercore.parse_discover(parameters, settings, auth if known else None)
     retry.parse_retry(parameters)
     statecore.parse_state(parameters)
