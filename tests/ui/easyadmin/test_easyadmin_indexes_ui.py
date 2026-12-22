@@ -441,3 +441,23 @@ def test_the_tick_and_name_columns_stay_put_when_the_table_scrolls_sideways(inde
     head = page.locator(ROOT + " thead th.ea-select-head").bounding_box()
     assert round(head["x"]) == round(after[0]["x"])
     shot(page, "index_management-scrolled-sideways")
+
+
+def test_index_copy_pressed_straight_after_typing_copies_the_new_value(index_page):
+    """A real click while the last copy's message shows: it must not move the button from under the
+    pointer (item 284). A staged clone is the target; nothing is saved."""
+    page = index_page
+    clone = new_name("eaixcq")
+    page.locator('%s .ea-clone[data-index="%s"]' % (ROOT, INDEX)).click()
+    page.locator(ROOT + " .ea-new-index-name").fill(clone)
+    page.locator(ROOT + " .ea-new-index-stage").click()
+    _stage(page, "maxHotBuckets", "7")
+    _tick(page, clone).check()
+    button = _copy_button(page, INDEX, "maxHotBuckets")
+    button.click()
+    message = page.locator(ROOT + " .ea-message.ea-info")
+    expect(message).to_contain_text("Copied Max hot buckets 7 to 1 selected index.")
+    _input(page, "maxHotBuckets").fill("9")          # not left: the click is what ends the typing
+    button.click()
+    expect(message).to_contain_text("Copied Max hot buckets 9 to 1 selected index.")
+    expect(_input(page, "maxHotBuckets", clone)).to_have_value("9")

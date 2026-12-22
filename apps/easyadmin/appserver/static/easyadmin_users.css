@@ -1087,3 +1087,77 @@
     outline: 2px solid var(--ea-fg);
     outline-offset: 2px;
 }
+
+/* The tick column on Settings (only with edit_user) is the first sticky column and the name column
+   sticks beside it, so both stay put when the table scrolls sideways: the name's left is the tick
+   column's width. */
+#easyadmin-users .ea-table th.ea-select-head,
+#easyadmin-users .ea-table td.ea-select-cell {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    box-sizing: border-box;
+    width: 36px;
+    min-width: 36px;
+    max-width: 36px;
+    padding: 4px 0;
+    text-align: center;
+    vertical-align: top;
+    background: var(--ea-head);
+}
+
+#easyadmin-users .ea-table th.ea-select-head {
+    z-index: 3;
+    vertical-align: bottom;
+}
+
+#easyadmin-users .ea-table.ea-has-select th.ea-user,
+#easyadmin-users .ea-table.ea-has-select th.ea-name-head {
+    left: 36px;
+}
+
+#easyadmin-users .ea-select-head input,
+#easyadmin-users .ea-select-cell input {
+    margin: 0;
+}
+
+#easyadmin-users .ea-select-cell input:disabled,
+#easyadmin-users .ea-select-head input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* "Copy to N selected" under a staged value. Splunk styles .btn-link, so it takes its colours from
+   the palette; 24 px high is the smallest target WCAG 2.5.8 accepts. */
+#easyadmin-users .ea-copy-selected {
+    display: inline-block;
+    min-height: 24px;
+    margin: 2px 0 0;
+    padding: 0 2px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-size: 12px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+#easyadmin-users .ea-copy-selected[hidden] {
+    display: none;
+}
+
+#easyadmin-users .ea-copy-selected:hover:not(:disabled) {
+    background: var(--ea-hover);
+}
+
+#easyadmin-users .ea-copy-selected:focus-visible,
+#easyadmin-users .ea-select-head input:focus-visible,
+#easyadmin-users .ea-select-cell input:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-users .ea-copy-selected:disabled {
+    cursor: not-allowed;
+    color: var(--ea-muted);
+}

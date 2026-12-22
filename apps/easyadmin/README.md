@@ -12,8 +12,8 @@ It has five pages:
 - **User management** shows every user against every role as checkboxes, and a
   table of their other settings (full name, email, time zone, default app),
   with an unlock and a require-a-new-password action for each user. Change
-  any number of cells, then save them all at once. See
-  [User management](#user-management).
+  any number of cells (or type a setting once and copy it to the users you tick), then save them all
+  at once. See [User management](#user-management).
 - **Index management** lists every index with its type, app, size, event count and
   event times, and lets you change six of its settings (retention, total, home and
   cold size limits, bucket size, hot buckets) in bulk: change any number of fields
@@ -725,6 +725,7 @@ What the page can change, and what it deliberately cannot:
 
 | Control | What it writes | Notes |
 | --- | --- | --- |
+| *(tick box on Settings)* | Nothing by itself | Selects the user for **Copy to N selected** (see [below](#copying-a-setting-to-selected-users)). The box in the header selects every user shown that you can change. Only with `edit_user`: without it the column is not drawn. |
 | Role checkboxes | `roles` | The whole list is written, built from the user's roles read again just before the write, so a role granted elsewhere in the meantime is kept. |
 | Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London` (Splunk accepts anything in both, so the app checks them). |
 | **Unlock** (shown only on a locked-out user) | `locked-out=0` | Splunk cannot be told to lock an account, so only unlocking is offered. |
@@ -762,6 +763,36 @@ left out.`
 
 The badges (these two, and "you" on your own account) sit on a line under the
 user's name, so a long name does not push them out of the column.
+
+### Copying a setting to selected users
+
+To give several users the same **Full name**, **Email**, **Time zone** or **Default app**, set it once
+on the **Settings** tab and copy it. Tick the box at the left of each user who should get it (the box
+in the header ticks every user shown that you can change; it is half-ticked when only some are ticked,
+and ticking it when every one is ticked clears them). Then set the value on one user and leave the field:
+under it a button reads **Copy to N selected**, where N is the number of ticked users who are shown and
+that you can change, not counting the user you set it on. Press it and the same value is staged for each
+of them. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
+the review lists it. Nothing is sent until you press **Apply**.
+
+- The box of a user you cannot change is disabled, and hovering it shows why. Without `edit_user` there
+  are no boxes at all. The **Roles** tab has none: the box beside a name there ticks that user's roles.
+- The button appears only under a value that is staged and accepted. A field showing refused text, or a
+  field you have not changed, has none, and there is none when nothing else is ticked.
+- An emptied **Full name**, **Email** or **Time zone**, and the "role default" choice of **Default app**,
+  are values like any other: copying one clears that setting for each ticked user.
+- Pressing the button says what it did, for example "Copied Time zone Europe/London to 2 selected
+  users." A user who already holds that saved value gets nothing staged, and the line says so ("1 already
+  holds it, so nothing was staged for it."). A ticked user that the filters hide is not counted and not
+  changed; the line says how many. The line goes as soon as you change what
+  is staged. A value longer than 60 characters is cut with an ellipsis in that line.
+- If a ticked user already had a different staged value or refused text in that field, the copied value
+  replaces it.
+- A time zone or email address is checked when you press **Apply**, not when you type it, and one that is
+  refused refuses the whole save. Correct it on the user you set it on and copy again: the corrected value
+  replaces the refused one on the others.
+- The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**,
+  a save and a change of tab keep them for the users still listed and editable.
 
 ### A user's effective access
 
@@ -1071,6 +1102,8 @@ What differs, on purpose:
   tab has them.
 - The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
   User management, because roles have no such things.
+- The tick box per row and **Copy to N selected** are on User management's **Settings** tab (see
+  [Copying a setting to selected users](#copying-a-setting-to-selected-users)), not on Role management.
 - The per-user view is on User management: click a user's name for what they get through all their
   roles (see [A user's effective access](#a-users-effective-access)). Role management shows the
   same question one role at a time, with the shaded cells and their reasons.

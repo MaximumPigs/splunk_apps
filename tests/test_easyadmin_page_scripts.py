@@ -6096,3 +6096,440 @@ def test_a_reload_that_leaves_no_disabled_index_drops_the_box_and_what_it_hid(no
     assert "zz_old" in names(page, GRID_NAMES)
     assert names(page, ".ea-hidden-note") == ["Hidden: 2 internal index column(s)."]
     assert off_stamp(page) == "internal"
+
+
+# ------------------------------------------- copy a staged setting to selected users (item 284)
+
+class SettingsGateway(UsersGateway):
+    """alice and bob (above), carol and dan who can be changed, and sam who signs in through SAML.
+
+    ``saved`` overrides a user's saved content: {user: {field: value}}."""
+
+    saved = {}
+
+    def list_users(self):
+        listed = super(SettingsGateway, self).list_users()
+        for name, kind in (("carol", "Splunk"), ("dan", "Splunk"), ("sam", "SAML")):
+            listed.append({"name": name, "content": {
+                "type": kind, "roles": ["user"], "realname": "", "email": "", "tz": "", "defaultApp": "launcher",
+                "defaultAppIsUserOverride": False, "defaultAppSourceRole": "system", "locked-out": False}})
+        for entry in listed:
+            entry["content"].update(self.saved.get(entry["name"], {}))
+        return listed
+
+
+class CarolHoldsLondonGateway(SettingsGateway):
+    saved = {"carol": {"tz": "Europe/London"}}
+
+
+class CarolOwnAppGateway(SettingsGateway):
+    saved = {"carol": {"defaultApp": "search", "defaultAppIsUserOverride": True, "defaultAppSourceRole": "user"}}
+
+
+def settings_model(gateway=SettingsGateway):
+    return _ok(users_core.handle_request("GET", None, gateway()))
+
+
+def settings_page(node, tmp_path, steps, gateway=SettingsGateway, tab=True, **extra):
+    extra.setdefault("model", settings_model(gateway))
+    page = run_page(node, tmp_path, "user_management", steps=([SETTINGS] if tab else []) + steps, **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+SAVED = {"results": [], "updated": 3, "unchanged": 0, "failed": 0}
+
+
+def tick_user(name):
+    return {"tick": 'input.ea-select-user[data-user="%s"]' % name}
+
+
+def user_field(name, field="tz"):
+    return '.ea-setting-input[data-user="%s"][data-field="%s"]' % (name, field)
+
+
+def user_copy(name, field="tz"):
+    return 'button.ea-copy-selected[data-user="%s"][data-field="%s"]' % (name, field)
+
+
+LONDON = "Europe/London"
+ALICE_LONDON = type_value(user_field("alice"), LONDON)
+ALICE_COPY = {"click": user_copy("alice")}
+TWO_TICKED = [ALICE_LONDON, tick_user("carol"), tick_user("dan")]
+
+
+def ticked(page):
+    return sorted(e["attrs"]["data-user"] for e in page["probes"]["input.ea-select-user"] if e["checked"])
+
+
+def test_every_user_has_a_tick_box_and_a_read_only_one_is_disabled_with_the_reason(node, tmp_path):
+    page = settings_page(node, tmp_path, [], probe=["input.ea-select-user", "input.ea-select-all",
+                                                    "td.ea-select-cell", "thead th"])
+    boxes = {e["attrs"]["data-user"]: e for e in page["probes"]["input.ea-select-user"]}
+    assert sorted(boxes) == ["alice", "bob", "carol", "dan", "sam"]
+    assert [n for n, e in boxes.items() if e["disabled"]] == ["sam"]
+    reason = [u for u in settings_model()["users"] if u["name"] == "sam"][0]["reason"]
+    assert reason and boxes["sam"]["attrs"]["title"] == reason
+    assert reason in {e["attrs"].get("title") for e in page["probes"]["td.ea-select-cell"]}
+    assert boxes["carol"]["attrs"]["aria-label"] == "Select user carol"
+    head = page["probes"]["input.ea-select-all"]
+    assert len(head) == 1 and not head[0]["disabled"]
+    assert head[0]["attrs"]["aria-label"] == "Select all 4 users shown that you can change"
+    assert [e["text"] for e in page["probes"]["thead th"]][:2] == ["", "User"]
+
+
+def test_the_users_header_box_is_half_ticked_for_some_and_ticks_or_clears_every_user_that_can_change(node, tmp_path):
+    watched = ["input.ea-select-all", "input.ea-select-user", ".ea-table-wrap"]
+    some = settings_page(node, tmp_path, [tick_user("carol")], probe=watched)
+    head = some["probes"]["input.ea-select-all"][0]
+    assert head["indeterminate"] and not head["checked"]
+    assert some["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "1"
+    every = settings_page(node, tmp_path, [tick_user("carol"), SELECT_ALL], probe=watched)
+    assert every["probes"]["input.ea-select-all"][0]["checked"]
+    assert ticked(every) == ["alice", "bob", "carol", "dan"]
+    none = settings_page(node, tmp_path, [SELECT_ALL, SELECT_ALL], probe=watched)
+    assert ticked(none) == [] and not none["probes"]["input.ea-select-all"][0]["checked"]
+    assert none["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "0"
+    # Only the SAML user on show: the box cannot be used and says why.
+    cannot = settings_page(node, tmp_path, [{"fill": ".ea-filter", "value": "sam"}], probe=watched)
+    box = cannot["probes"]["input.ea-select-all"][0]
+    assert box["disabled"] and box["attrs"]["title"] == box["attrs"]["aria-label"] == \
+        "No user shown can be changed by your account"
+
+
+def test_ticking_a_user_keeps_the_table_drawn_where_it_is(node, tmp_path):
+    page = settings_page(node, tmp_path, [tick_user("carol")])
+    assert page["active"]["attrs"]["data-user"] == "carol" and "ea-select-user" in page["active"]["classes"]
+
+
+def test_the_user_copy_button_counts_the_other_selected_users(node, tmp_path):
+    two = settings_page(node, tmp_path, TWO_TICKED + [tick_user("alice")], probe=[user_copy("alice")])
+    button = visible(two, user_copy("alice"))
+    assert [e["text"] for e in button] == ["Copy to 2 selected"], "alice is the source"
+    assert button[0]["attrs"]["aria-label"] == \
+        "Copy to 2 selected: Time zone Europe/London to 2 selected users"
+    one = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol")], probe=[user_copy("alice")])
+    assert visible(one, user_copy("alice"))[0]["attrs"]["aria-label"] == \
+        "Copy to 1 selected: Time zone Europe/London to 1 selected user"
+    gone = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol"), tick_user("carol")],
+                         probe=[user_copy("alice")])
+    assert visible(gone, user_copy("alice")) == []
+
+
+def test_copying_a_setting_stages_it_on_every_selected_user_and_each_is_saved(node, tmp_path):
+    steps = TWO_TICKED + [ALICE_COPY]
+    staged = settings_page(node, tmp_path, steps, probe=[".ea-save", ".ea-discard-one", user_field("dan"),
+                                                         ".ea-tab-count"])
+    assert save_label(staged) == ["Save 3 change(s)"]
+    assert "Copied Time zone Europe/London to 2 selected users." in staged["root_text"]
+    assert staged["probes"][user_field("dan")][0]["value"] == LONDON
+    assert len(staged["probes"][".ea-discard-one"]) == 3, "each copied cell has its own x"
+    assert [e["text"] for e in staged["probes"][".ea-tab-count"]] == ["3"]
+    assert posted(staged) == [], "nothing is sent before Apply"
+    assert staged["active"]["attrs"]["data-user"] == "alice" and "ea-copy-selected" in staged["active"]["classes"]
+    done = settings_page(node, tmp_path, steps + SAVE)
+    assert sorted((c["user"], c["field"], c["value"], c["previous"]) for c in posted(done)[0]["changes"]) == [
+        ("alice", "tz", LONDON, ""), ("carol", "tz", LONDON, ""), ("dan", "tz", LONDON, "")]
+
+
+@pytest.mark.parametrize("field,value,previous,words", [
+    ("realname", "Sam Smith", "", "Full name Sam Smith"),
+    ("email", "team@example.com", "", "Email team@example.com"),
+    ("tz", "Asia/Tokyo", "", "Time zone Asia/Tokyo"),
+    ("defaultApp", "search", "", "Default app search"),
+])
+def test_each_of_the_four_settings_can_be_copied(node, tmp_path, field, value, previous, words):
+    steps = [type_value(user_field("alice", field), value), tick_user("carol"),
+             {"click": user_copy("alice", field)}]
+    page = settings_page(node, tmp_path, steps + SAVE)
+    sent = {c["user"]: c for c in posted(page)[0]["changes"]}
+    assert (sent["carol"]["field"], sent["carol"]["value"], sent["carol"]["previous"]) == (field, value, previous)
+    staged = settings_page(node, tmp_path, steps)
+    assert "Copied %s to 1 selected user." % words in staged["root_text"]
+
+
+def test_an_emptied_setting_and_role_default_are_copied_like_any_value(node, tmp_path):
+    class Set(SettingsGateway):
+        saved = {"carol": {"tz": "Asia/Tokyo"}}
+    empty = [type_value(user_field("bob"), ""), tick_user("carol"), {"click": user_copy("bob")}]
+    page = settings_page(node, tmp_path, empty, gateway=Set, probe=[user_field("carol")])
+    assert page["probes"][user_field("carol")][0]["value"] == ""
+    assert "Copied Time zone (empty) to 1 selected user." in page["root_text"]
+    done = settings_page(node, tmp_path, empty + SAVE, gateway=Set)
+    assert ("carol", "", "Asia/Tokyo") in [(c["user"], c["value"], c["previous"]) for c in posted(done)[0]["changes"]]
+    app = user_field("bob", "defaultApp")
+    role_default = [type_value(app, ""), tick_user("carol"), {"click": user_copy("bob", "defaultApp")}]
+    page = settings_page(node, tmp_path, role_default + SAVE, gateway=CarolOwnAppGateway)
+    assert ("carol", "", "search") in [(c["user"], c["value"], c["previous"]) for c in posted(page)[0]["changes"]]
+    said = settings_page(node, tmp_path, role_default, gateway=CarolOwnAppGateway)
+    assert "Copied Default app (role default) to 1 selected user." in said["root_text"]
+
+
+def test_a_copy_to_a_user_who_already_holds_the_value_stages_nothing_for_them_and_says_so(node, tmp_path):
+    some = settings_page(node, tmp_path, TWO_TICKED + [ALICE_COPY], gateway=CarolHoldsLondonGateway,
+                         probe=[".ea-save"])
+    assert save_label(some) == ["Save 2 change(s)"]
+    assert "Copied Time zone Europe/London to 1 selected user." in some["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in some["root_text"]
+    every = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("carol"), ALICE_COPY],
+                          gateway=CarolHoldsLondonGateway, probe=[".ea-save", ".ea-messages"])
+    assert [e["text"] for e in every["probes"][".ea-messages"]] == [
+        "Nothing was staged: 1 selected user already holds Time zone Europe/London."]
+    assert save_label(every) == ["Save 1 change(s)"]
+
+
+def test_a_copy_replaces_a_different_staged_value_and_a_refused_text_on_a_selected_user(node, tmp_path):
+    name = user_field("carol", "realname")
+    steps = [type_value(user_field("carol", "realname"), "Other"),
+             type_value(user_field("dan", "realname"), "x" * 1024),
+             type_value(user_field("alice", "realname"), "Ops"),
+             tick_user("carol"), tick_user("dan"), {"click": user_copy("alice", "realname")}]
+    page = settings_page(node, tmp_path, steps, probe=[name, user_field("dan", "realname"), ".ea-save",
+                                                       ".ea-setting-problem"])
+    assert [page["probes"][s][0]["value"] for s in (name, user_field("dan", "realname"))] == ["Ops", "Ops"]
+    assert page["probes"][".ea-setting-problem"] == []
+    assert save_label(page) == ["Save 3 change(s)"]
+    # The saved value copied over a staged one drops it, as typing it back would.
+    back = [type_value(user_field("carol"), "Asia/Tokyo"), type_value(user_field("alice"), "x"),
+            type_value(user_field("alice"), LONDON), tick_user("carol"), ALICE_COPY]
+    dropped = settings_page(node, tmp_path, back, gateway=CarolHoldsLondonGateway,
+                            probe=[user_field("carol"), ".ea-save"])
+    assert dropped["probes"][user_field("carol")][0]["value"] == LONDON
+    assert save_label(dropped) == ["Save 1 change(s)"]
+
+
+@pytest.mark.parametrize("hide", [
+    {"fill": ".ea-filter", "value": "a"},          # alice, carol, dan and sam have an "a"; bob does not
+    {"fill": ".ea-inactive-days", "value": "30"},  # only those who have gone 30 days
+])
+def test_a_selected_user_the_filters_hide_is_not_counted_or_changed(node, tmp_path, hide):
+    model = settings_model()
+    model["last_login_reported"] = True
+    for user in model["users"]:
+        recent = user["name"] == "bob"
+        user.update(last_login_status="signed_in" if recent else "never", last_login=1 if recent else None,
+                    last_login_days=0 if recent else None)
+    steps = [ALICE_LONDON, tick_user("bob"), tick_user("carol"), hide]
+    page = settings_page(node, tmp_path, steps, model=model, probe=[user_copy("alice")])
+    assert [e["text"] for e in visible(page, user_copy("alice"))] == ["Copy to 1 selected"]
+    done = settings_page(node, tmp_path, steps + [ALICE_COPY] + SAVE, model=model)
+    assert sorted(c["user"] for c in posted(done)[0]["changes"]) == ["alice", "carol"]
+    copied = settings_page(node, tmp_path, steps + [ALICE_COPY], model=model)
+    assert "1 selected user is hidden by the filters and was not changed." in copied["root_text"]
+    back = settings_page(node, tmp_path, steps + [dict(hide, value="")], model=model,
+                         probe=["input.ea-select-user"])
+    assert ticked(back) == ["bob", "carol"]
+
+
+def test_a_copy_pressed_before_a_typed_filter_has_redrawn_reaches_the_users_on_screen(node, tmp_path):
+    steps = [ALICE_LONDON, tick_user("carol"), {"fill": ".ea-filter", "value": "alice", "drain": False},
+             dict(ALICE_COPY, drain=False)]
+    page = settings_page(node, tmp_path, steps)
+    assert "Copied Time zone Europe/London to 1 selected user." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]
+
+
+def test_no_user_copy_button_for_refused_text_an_unstaged_cell_or_only_the_source_ticked(node, tmp_path):
+    long_name = type_value(user_field("alice", "realname"), "x" * 1024)
+    for steps, why in (([tick_user("carol"), long_name], "refused"), ([tick_user("carol")], "nothing is staged"),
+                       ([ALICE_LONDON, tick_user("alice")], "only the source is ticked"),
+                       ([tick_user("carol"), ALICE_LONDON, type_value(user_field("alice"), "")], "typed back")):
+        page = settings_page(node, tmp_path, steps, probe=[".ea-copy-selected"])
+        assert visible(page, ".ea-copy-selected") == [], why
+    turned = settings_page(node, tmp_path, [tick_user("carol"),
+                                            type_value(user_field("alice", "realname"), "Ops"), long_name],
+                           probe=[".ea-copy-selected", '.ea-discard-one[data-user="alice"]'])
+    assert turned["probes"][".ea-copy-selected"] == []
+    assert len(turned["probes"]['.ea-discard-one[data-user="alice"]']) == 1
+    crossed = settings_page(node, tmp_path, [tick_user("carol"), ALICE_LONDON,
+                                             {"click": '.ea-discard-one[data-user="alice"][data-field="tz"]'}],
+                            probe=[".ea-copy-selected"])
+    assert crossed["probes"][".ea-copy-selected"] == []
+
+
+def test_pressing_copy_right_after_editing_a_setting_copies_the_new_value(node, tmp_path):
+    steps = TWO_TICKED + [{"fill": user_field("alice"), "value": "Asia/Tokyo"},
+                          {"mousedown": user_copy("alice"), "hold": True},
+                          {"fill": user_field("alice"), "value": "Asia/Tokyo", "change": True},
+                          {"release": True}] + SAVE
+    page = settings_page(node, tmp_path, steps)
+    assert sorted((c["user"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("alice", "Asia/Tokyo"), ("carol", "Asia/Tokyo"), ("dan", "Asia/Tokyo")]
+
+
+def test_the_copy_message_is_not_taken_away_under_a_pressed_mouse_button(node, tmp_path):
+    # change fires on mousedown: removing the message then would move the control being clicked, and
+    # a browser would drop the click. It goes once the button is up.
+    pressed = TWO_TICKED + [ALICE_COPY, {"mousedown": user_copy("alice"), "hold": True},
+                            type_value(user_field("alice"), "Asia/Tokyo")]
+    held = settings_page(node, tmp_path, pressed, probe=[".ea-messages"])
+    assert "Copied Time zone Europe/London" in held["probes"][".ea-messages"][0]["text"]
+    released = settings_page(node, tmp_path, pressed + [{"release": True}], probe=[".ea-messages"])
+    assert [e["text"] for e in released["probes"][".ea-messages"]] == [
+        "Copied Time zone Asia/Tokyo to 2 selected users."]
+    other = TWO_TICKED + [ALICE_COPY, {"mousedown": ".ea-filter", "hold": True},
+                          type_value(user_field("bob", "email"), "b@example.com"), {"release": True}]
+    after = settings_page(node, tmp_path, other, probe=[".ea-messages"])
+    assert [e["text"] for e in after["probes"][".ea-messages"]] == [""]
+
+
+def test_index_managements_copy_message_also_waits_for_the_mouse_button(node, tmp_path):
+    pressed = [STAGE_WEB_FIVE, tick_row("fw"), COPY_WEB, {"mousedown": copy_button("web"), "hold": True},
+               type_value(WEB_HOT, "7")]
+    held = copy_page(node, tmp_path, pressed, probe=[".ea-messages"])
+    assert "Copied Max hot buckets 5" in held["probes"][".ea-messages"][0]["text"]
+    released = copy_page(node, tmp_path, pressed + [{"release": True}], probe=[".ea-messages"])
+    assert [e["text"] for e in released["probes"][".ea-messages"]] == [
+        "Copied Max hot buckets 7 to 1 selected index."]
+
+
+def held_on(selector):
+    return {"mousedown": selector, "hold": True}
+
+
+def test_a_copy_button_that_would_grow_or_shrink_a_row_waits_for_the_mouse_button(node, tmp_path):
+    # The change that typing ends with fires as the mouse goes down on a tick box in a row below: a
+    # button added there and then moves that box from under the pointer and the click misses it.
+    bob = 'input.ea-select-user[data-user="bob"]'
+    grow = [tick_user("carol"), held_on(bob), ALICE_LONDON]
+    assert settings_page(node, tmp_path, grow, probe=[user_copy("alice")])["probes"][user_copy("alice")] == []
+    after = settings_page(node, tmp_path, grow + [{"release": True}], probe=[user_copy("alice")])
+    assert [e["text"] for e in visible(after, user_copy("alice"))] == ["Copy to 1 selected"]
+    shrink = [tick_user("carol"), ALICE_LONDON, held_on(bob), type_value(user_field("alice"), "")]
+    held = settings_page(node, tmp_path, shrink, probe=[user_copy("alice")])
+    assert len(visible(held, user_copy("alice"))) == 1
+    after = settings_page(node, tmp_path, shrink + [{"release": True}], probe=[user_copy("alice")])
+    assert after["probes"][user_copy("alice")] == []
+
+
+def test_a_copy_button_waiting_for_the_mouse_is_not_added_twice_when_the_click_redraws(node, tmp_path):
+    steps = [tick_user("carol"), held_on(".ea-save"), ALICE_LONDON, {"release": True}]
+    page = settings_page(node, tmp_path, steps + [{"click": ".ea-review-keep"}], probe=[user_copy("alice")])
+    assert len(page["probes"][user_copy("alice")]) == 1
+    gone = settings_page(node, tmp_path, [tick_user("carol"), held_on(".ea-reload"), ALICE_LONDON,
+                                          {"release": True}], probe=[user_copy("alice")])
+    assert len(gone["probes"][user_copy("alice")]) == 1 and visible(gone, user_copy("alice")) == []
+
+
+def test_index_managements_copy_button_also_waits_for_the_mouse_button(node, tmp_path):
+    steps = [tick_row("fw"), held_on('input.ea-select-row[data-index="app_logs"]'), STAGE_WEB_FIVE]
+    assert copy_page(node, tmp_path, steps, probe=[copy_button("web")])["probes"][copy_button("web")] == []
+    after = copy_page(node, tmp_path, steps + [{"release": True}], probe=[copy_button("web")])
+    assert [e["text"] for e in visible(after, copy_button("web"))] == ["Copy to 1 selected"]
+
+
+def test_choosing_from_a_list_or_ending_a_drag_does_not_leave_an_old_copy_message(node, tmp_path):
+    copied = TWO_TICKED + [ALICE_COPY]
+    # The list opens on mousedown: a choice made in it does not wait for a mouseup.
+    app = user_field("bob", "defaultApp")
+    chosen = settings_page(node, tmp_path, copied + [held_on(app), type_value(app, "search")],
+                           probe=[".ea-messages"])
+    assert [e["text"] for e in chosen["probes"][".ea-messages"]] == [""]
+    # A browser sends dragend, and no mouseup, at the end of a drag.
+    dragged = settings_page(node, tmp_path, copied + [held_on(".ea-user-open"), {"release": "drag"},
+                                                      type_value(user_field("bob", "email"), "b@example.com")],
+                            probe=[".ea-messages"])
+    assert [e["text"] for e in dragged["probes"][".ea-messages"]] == [""]
+
+
+COPIED = "Copied Time zone Europe/London"
+
+
+@pytest.mark.parametrize("then", [
+    [type_value(user_field("bob", "email"), "bob@example.com")],
+    [{"click": '.ea-discard-one[data-user="carol"][data-field="tz"]'}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-tab", "nth": 0}, {"check": '.ea-cell input[data-user="alice"][data-item="admin"]'}],
+    [{"click": ".ea-tab", "nth": 0}, {"tick": "input.ea-select-column"}],
+    [{"check": 'input.ea-action[data-user="alice"][data-action="force_password_change"]'}],
+    [{"click": ".ea-discard"}],
+    [{"click": ".ea-reload"}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-apply"}],
+], ids=["field", "cell-x", "review-x", "role-tick", "column-tick", "action", "discard", "reload", "save"])
+def test_the_user_copy_message_goes_with_any_later_change_to_what_is_staged(node, tmp_path, then):
+    steps = TWO_TICKED + [ALICE_COPY]
+    assert COPIED in settings_page(node, tmp_path, steps)["root_text"], "the premise"
+    assert COPIED not in settings_page(node, tmp_path, steps + then, post_answer=SAVED)["root_text"]
+
+
+def test_ticking_keeps_the_user_copy_message(node, tmp_path):
+    page = settings_page(node, tmp_path, TWO_TICKED + [ALICE_COPY, tick_user("bob"), SELECT_ALL])
+    assert COPIED in page["root_text"]
+
+
+def test_user_ticks_survive_a_tab_change_discard_and_save_and_reload_clears_them(node, tmp_path):
+    probe = ["input.ea-select-user"]
+    for then in ([{"click": ".ea-tab", "nth": 0}, SETTINGS], [{"click": ".ea-discard"}], SAVE):
+        page = settings_page(node, tmp_path, TWO_TICKED + then, probe=probe, post_answer=SAVED)
+        assert ticked(page) == ["carol", "dan"], then
+    page = settings_page(node, tmp_path, TWO_TICKED + [{"click": ".ea-reload"}], probe=probe)
+    assert ticked(page) == []
+
+
+def test_a_ticked_user_gone_after_a_save_is_dropped_from_the_selection(node, tmp_path):
+    later = settings_model()
+    later["users"] = [u for u in later["users"] if u["name"] != "dan"]
+    gone_and_back = [later, settings_model()]
+    steps = TWO_TICKED + SAVE + [type_value(user_field("bob", "email"), "b@example.com")] + SAVE
+    page = settings_page(node, tmp_path, steps, later_models=gone_and_back, post_answer=SAVED,
+                         probe=["input.ea-select-user"])
+    assert ticked(page) == ["carol"], "a new user of the same name starts unticked"
+
+
+def test_a_copied_default_app_shows_in_the_selected_users_open_panel(node, tmp_path):
+    steps = [{"click": '.ea-user-open[data-user="carol"]'}, SETTINGS,
+             type_value(user_field("alice", "defaultApp"), "search"), tick_user("carol"),
+             {"click": user_copy("alice", "defaultApp")}]
+    page = settings_page(node, tmp_path, steps, tab=False)
+    text = panel_of(page, "carol")
+    assert 'Includes an unsaved default app change: sets it to "search".' in text
+
+
+def test_the_roles_tab_has_no_selection_and_its_row_boxes_still_work_after_selecting(node, tmp_path):
+    watched = [".ea-select-user", ".ea-select-all", ".ea-select-cell", ".ea-copy-selected", ".ea-has-select",
+               ".ea-save"]
+    steps = TWO_TICKED + [{"click": ".ea-tab", "nth": 0}, {"tick": "input.ea-select-row"}]
+    page = settings_page(node, tmp_path, steps, probe=watched)
+    for selector in watched[:-1]:
+        assert page["probes"][selector] == [], selector
+    assert save_label(page) == ["Save 3 change(s)"], "alice's time zone and the two roles the row box ticked"
+
+
+def test_without_edit_user_the_settings_tab_has_no_tick_column(node, tmp_path):
+    class NoEdit(SettingsGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    page = settings_page(node, tmp_path, [], gateway=NoEdit,
+                         probe=["input.ea-select-user", "input.ea-select-all", "thead th", ".ea-has-select"])
+    assert page["probes"]["input.ea-select-user"] == [] and page["probes"]["input.ea-select-all"] == []
+    assert page["probes"][".ea-has-select"] == []
+    assert page["probes"]["thead th"][0]["text"] == "User"
+
+
+def test_a_long_copied_value_is_cut_in_the_message_and_the_accessible_name(node, tmp_path):
+    long_name = "n" * 200
+    steps = [type_value(user_field("alice", "realname"), long_name), tick_user("carol")]
+    button = user_copy("alice", "realname")
+    label = settings_page(node, tmp_path, steps, probe=[button])["probes"][button][0]["attrs"]["aria-label"]
+    assert label == "Copy to 1 selected: Full name %s\u2026 to 1 selected user" % ("n" * 60)
+    done = settings_page(node, tmp_path, steps + [{"click": button}], probe=[".ea-messages",
+                                                                             user_field("carol", "realname")])
+    assert [e["text"] for e in done["probes"][".ea-messages"]] == [
+        "Copied Full name %s\u2026 to 1 selected user." % ("n" * 60)]
+    assert done["probes"][user_field("carol", "realname")][0]["value"] == long_name, "the value is not cut"
+
+
+def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
+    class Many(SettingsGateway):
+        def list_users(self):
+            listed = super(Many, self).list_users()
+            for n in range(1000):
+                listed.append({"name": "bulk%04d" % n, "content": dict(listed[0]["content"])})
+            return listed
+    began = time.time()
+    page = settings_page(node, tmp_path, [ALICE_LONDON, SELECT_ALL, ALICE_COPY, {"click": ".ea-save"}],
+                         gateway=Many, probe=[".ea-save"])
+    assert time.time() - began < 60
+    assert "Copied Time zone Europe/London to 1002 selected users." in page["root_text"]
+    assert "1 already holds it, so nothing was staged for it." in page["root_text"]
+    assert save_label(page) == ["Save 1003 change(s)"]

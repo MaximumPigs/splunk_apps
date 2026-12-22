@@ -358,6 +358,116 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             columnCells(table, td.cellIndex - 1), cellEligible);
     }
 
+    // ---------------------------------------------------------------- copy to selected rows
+    //
+    // Index management and User management tick rows and copy one row's staged setting to them.
+    // The counting and the words live here so the two pages cannot drift. A row is anything with a
+    // ``name``; the nouns ("selected index", "selected users") are each page's.
+
+    function plural(count, one, many) {
+        return count + ' ' + (count === 1 ? one : many);
+    }
+
+    // What is selected among the rows on show: how many can be ticked, how many are, and which.
+    // Computed once per pass so a table of thousands is not walked once per button.
+    function selectionStats(rows, selected, tickable) {
+        var stats = { eligible: 0, ticked: 0, names: newMap() };
+        $.each(rows, function (i, row) {
+            if (!tickable(row)) { return; }
+            stats.eligible += 1;
+            if (selected[row.name]) {
+                stats.ticked += 1;
+                stats.names[row.name] = true;
+            }
+        });
+        return stats;
+    }
+
+    // How many rows a copy from ``name`` reaches: the ticked ones on show, never the source.
+    function targetCount(stats, name) {
+        return stats.ticked - (stats.names[name] ? 1 : 0);
+    }
+
+    // The header box of the tick column, and its words. ``one`` / ``many`` name what the rows are.
+    function setSelectAllBox($box, stats, one, many) {
+        var none = 'No ' + one + ' shown can be changed by your account';
+        $box.each(function () { setSelectBox(this, stats.ticked, stats.eligible); });
+        $box.attr({
+            title: stats.eligible ? 'Select every ' + one + ' shown that you can change' : none,
+            'aria-label': stats.eligible ? 'Select all ' + plural(stats.eligible, one, many) +
+                ' shown that you can change' : none
+        });
+    }
+
+    // A copied value as it is said aloud or in a message: a long one (a full name can be 1,023
+    // characters) is cut as in the review, never between the two halves of a surrogate pair.
+    function copiedValue(value) {
+        var text = String(value);
+        if (!reviewIsLong(text)) { return text; }
+        return text.slice(0, REVIEW_CUT).replace(/[\uD800-\uDBFF]$/, '') + REVIEW_ELLIPSIS;
+    }
+
+    // "Copy to N selected": the visible words, and the accessible name, which starts with them
+    // (WCAG label in name) and then says what is copied.
+    function copyLabel(count, label, value, one, many) {
+        var text = 'Copy to ' + count + ' selected';
+        return { text: text, name: text + ': ' + label + ' ' + copiedValue(value) + ' to ' +
+            plural(count, one, many) };
+    }
+
+    // The lines of the message after a copy. told: copied, already (held it, so nothing staged),
+    // hidden (selected but not on show), label, value, one, many.
+    function copyOutcome(told) {
+        var what = told.label + ' ' + copiedValue(told.value);
+        var lines = [];
+        if (told.copied) {
+            lines.push('Copied ' + what + ' to ' + plural(told.copied, told.one, told.many) + '.');
+        }
+        if (told.already && !told.copied) {
+            lines.push('Nothing was staged: ' + plural(told.already, told.one + ' already holds ',
+                told.many + ' already hold ') + what + '.');
+        } else if (told.already) {
+            lines.push(told.already + (told.already === 1 ? ' already holds it, so nothing was staged for it.'
+                : ' already hold it, so nothing was staged for them.'));
+        }
+        if (told.hidden) {
+            lines.push(plural(told.hidden, told.one + ' is', told.many + ' are') +
+                ' hidden by the filters and ' + (told.hidden === 1 ? 'was' : 'were') + ' not changed.');
+        }
+        return lines;
+    }
+
+    // ---------------------------------------------------------------- redraws during a click
+
+    // A field's "change" fires as the mouse goes down on whatever is clicked next. Taking a message
+    // away above the table, or making a row taller, right then moves that control from under the
+    // pointer before the button comes up, and the click is lost. The returned function runs a redraw
+    // at once, or, while the main button is held, just after the click (several run in the order they
+    // were asked for). A redraw must draw what the state holds when it runs, not when it was asked for.
+    function afterPress($root) {
+        var held = false;
+        var waiting = [];
+        $root.on('mousedown', function (event) {
+            // A select opens its list on mousedown, so it has no click to lose, and a choice made in
+            // the list must not wait for a mouseup.
+            if (!event.button && !$(event.target).closest('select').length) { held = true; }
+        });
+        // A drag (of a link, or of selected text) ends with dragend and no mouseup.
+        $(document).on('mouseup dragend', function () {
+            held = false;
+            if (!waiting.length) { return; }
+            var redraws = waiting;
+            waiting = [];
+            // After the click, which follows mouseup in the same turn.
+            window.setTimeout(function () {
+                $.each(redraws, function (i, redraw) { redraw(); });
+            }, 0);
+        });
+        return function (redraw) {
+            if (held) { waiting.push(redraw); } else { redraw(); }
+        };
+    }
+
     // ---------------------------------------------------------------- request cap
 
     // The whole request body in UTF-8 bytes; mirrors easyadmin_core.MAX_REQUEST_BYTES, which
@@ -1681,6 +1791,13 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         updateLineBox: updateLineBox,
         refreshSelectBoxes: refreshSelectBoxes,
         lineChanged: lineChanged,
+        plural: plural,
+        selectionStats: selectionStats,
+        targetCount: targetCount,
+        setSelectAllBox: setSelectAllBox,
+        copyLabel: copyLabel,
+        copyOutcome: copyOutcome,
+        afterPress: afterPress,
         csvCell: csvCell,
         csvText: csvText,
         orList: orList,

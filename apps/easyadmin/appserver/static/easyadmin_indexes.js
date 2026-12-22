@@ -47,6 +47,7 @@ require([
     var RESERVED = ['default', 'kvstore'];
 
     var $root = $('#easyadmin-indexes');
+    var redrawAfterPress = common.afterPress($root);
 
     var key = common.key;
     var newMap = common.newMap;
@@ -325,28 +326,9 @@ require([
         return !!(state.data.can_edit && row.editable);
     }
 
-    function plural(count, one, many) {
-        return count + ' ' + (count === 1 ? one : many);
-    }
-
-    // What is selected among the rows on show: how many can be ticked, how many are, and which.
-    // Computed once per pass so a table of thousands is not walked once per button.
+    // What is selected among the rows on show (the counting and the words are User management's too).
     function selectionStats(rows) {
-        var stats = { eligible: 0, ticked: 0, names: newMap() };
-        $.each(rows, function (i, row) {
-            if (!tickable(row)) { return; }
-            stats.eligible += 1;
-            if (state.selected[row.name]) {
-                stats.ticked += 1;
-                stats.names[row.name] = true;
-            }
-        });
-        return stats;
-    }
-
-    // Selected rows that are on show and editable, other than the source.
-    function targetCount(stats, name) {
-        return stats.ticked - (stats.names[name] ? 1 : 0);
+        return common.selectionStats(rows, state.selected, tickable);
     }
 
     // Keeps the selection to rows that are still listed and may still be changed: a name that is
@@ -380,16 +362,14 @@ require([
     function updateCopyButton($button, stats) {
         var name = $button.attr('data-index');
         var field = $button.attr('data-field');
-        var count = targetCount(stats, name);
+        var count = common.targetCount(stats, name);
         var value = copySource(name, field);
         if (!count || value === null) {
             $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
             return;
         }
-        // The accessible name starts with the visible words (WCAG label in name) and then says what is copied.
-        $button.removeAttr('hidden').text('Copy to ' + count + ' selected').attr('aria-label',
-            'Copy to ' + count + ' selected: ' + state.fields[field].label + ' ' + value + ' to ' +
-            plural(count, 'selected index', 'selected indexes'));
+        var label = common.copyLabel(count, state.fields[field].label, value, 'selected index', 'selected indexes');
+        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
     }
 
     function copyButton(name, field) {
@@ -399,15 +379,7 @@ require([
     }
 
     function setSelectAllBox($box, stats) {
-        $box.prop('disabled', !stats.eligible);
-        $box.prop('checked', stats.eligible > 0 && stats.ticked === stats.eligible);
-        $box.prop('indeterminate', stats.ticked > 0 && stats.ticked < stats.eligible);
-        var none = 'No index shown can be changed by your account';
-        $box.attr({
-            title: stats.eligible ? 'Select every index shown that you can change' : none,
-            'aria-label': stats.eligible ? 'Select all ' + plural(stats.eligible, 'index', 'indexes') +
-                ' shown that you can change' : none
-        });
+        common.setSelectAllBox($box, stats, 'index', 'indexes');
     }
 
     // After a tick: the header box and every copy button, in place, so focus and scroll stay.
@@ -464,22 +436,8 @@ require([
         if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
         refreshCounts();
         if (state.review) { drawReview(); }
-        var lines = [];
-        if (copied) {
-            lines.push('Copied ' + state.fields[field].label + ' ' + value + ' to ' +
-                plural(copied, 'selected index', 'selected indexes') + '.');
-        }
-        if (already && !copied) {
-            lines.push('Nothing was staged: ' + plural(already, 'selected index already holds ',
-                'selected indexes already hold ') + state.fields[field].label + ' ' + value + '.');
-        } else if (already) {
-            lines.push(already + (already === 1 ? ' already holds it, so nothing was staged for it.'
-                : ' already hold it, so nothing was staged for them.'));
-        }
-        if (hidden) {
-            lines.push(hidden === 1 ? '1 selected index is hidden by the filters and was not changed.'
-                : hidden + ' selected indexes are hidden by the filters and were not changed.');
-        }
+        var lines = common.copyOutcome({ copied: copied, already: already, hidden: hidden,
+            label: state.fields[field].label, value: value, one: 'selected index', many: 'selected indexes' });
         // Set after refreshCounts, which ends the message of the staged set it replaces.
         state.message = { kind: 'info', copy: true, lines: lines };
         $root.find('.ea-messages').replaceWith(renderMessage());
@@ -1620,7 +1578,10 @@ require([
     function clearCopyMessage() {
         if (state.message && (state.message.cap || state.message.copy)) {
             state.message = null;
-            $root.find('.ea-messages').replaceWith(renderMessage());
+            // Not under a pressed button: the table would move and the click be lost.
+            redrawAfterPress(function () {
+                $root.find('.ea-messages').replaceWith(renderMessage());
+            });
         }
     }
 
@@ -1681,20 +1642,30 @@ require([
         refreshCounts();
     });
 
-    // Adds the cell's copy button when it has a value to copy, removes it when it has none, and
-    // otherwise only refreshes it: the one pressed right after typing must be the same element.
+    // Brings the cell's copy button in line with its value: added when there is one to copy, removed
+    // when there is none. A button on show is only refreshed: the one pressed right after typing must
+    // be the same element. Adding or removing it changes the row's height, so that waits for the
+    // mouse button, or a click on a row below would miss.
     function syncCopyButton($row, name, field) {
         var $cell = $row.closest('td');
-        var $button = $cell.find('.ea-copy-selected');
-        if (copySource(name, field) === null) {
-            $button.remove();
+        if (copySource(name, field) !== null && $cell.find('.ea-copy-selected').length) {
+            updateCopyButton($cell.find('.ea-copy-selected'), selectionStats(state.drawn));
             return;
         }
-        if (!$button.length) {
-            $button = copyButton(name, field);
-            $row.after($button);
-        }
-        updateCopyButton($button, selectionStats(state.drawn));
+        redrawAfterPress(function () {
+            // The click may have redrawn the table, with the button already right.
+            if (!document.contains($cell[0])) { return; }
+            var $button = $cell.find('.ea-copy-selected');
+            if (copySource(name, field) === null) {
+                $button.remove();
+                return;
+            }
+            if (!$button.length) {
+                $button = copyButton(name, field);
+                $row.after($button);
+            }
+            updateCopyButton($button, selectionStats(state.drawn));
+        });
     }
 
     // While typing: only the note, so a bad value is told at once. Nothing is staged here; that

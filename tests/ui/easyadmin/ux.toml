@@ -112,6 +112,17 @@ name = "help-open"
 click = ['#easyadmin-users .ea-legend summary']
 ready = "#easyadmin-users details.ea-help[open]"
 
+# Every user ticked on the Settings tab with the header box (item 284): the tick column, the header
+# box and the disabled boxes. The copy button needs a staged value and a second user who can be
+# changed, so tests/ui/easyadmin/test_easyadmin_users_ui.py draws and scans it. Nothing is staged.
+[[views.user_management.states]]
+name = "settings-rows-selected"
+click = [
+    '#easyadmin-users .ea-tab:text-is("Settings")',
+    '#easyadmin-users input.ea-select-all',
+]
+ready = '#easyadmin-users .ea-table-wrap:not([data-selected="0"])'
+
 # Hide read-only users ticked (item 279): the box and its note in both themes. The sandbox may
 # list no read-only user; the box is drawn and ticked either way.
 [[views.user_management.states]]
