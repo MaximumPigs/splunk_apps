@@ -10,12 +10,14 @@ Every collector the form makes is tracked before the save is clicked (``splktest
 failure part-way still removes it.
 """
 
+import json
 import os
 import time
 
 import pytest
 from playwright.sync_api import expect
 
+import restcollector_sa_testkeys as sa_keys
 from splk.sandbox import modinput_name, new_name
 
 from restcollector_ui_helpers import APP, SCHEME, is_disabled
@@ -36,6 +38,11 @@ def _field(page, name):
     return page.locator("#rc-f-" + name)
 
 
+def _section(page, section):
+    """A section's heading button."""
+    return page.locator('%s [data-fid="section:%s"]' % (ROOT, section))
+
+
 def _new_name(sandbox):
     name = new_name("rcform")
     sandbox.track("modinput", modinput_name(SCHEME, name))
@@ -47,8 +54,11 @@ def test_the_form_opens_from_add_with_every_section_and_serves_its_schema(open_v
     page.locator(ROOT + " .rc-add").click()
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
     expect(page.locator(ROOT + " legend")).to_have_text(
-        ["General", "Collect", "Discover", "Pagination", "Authentication", "Retries", "State", "Results", "Advanced",
+        ["General", "Authentication", "Discover", "Collect", "Pagination", "Results", "Retries", "State", "Advanced",
          "Test run"])
+    # Each of the nine headings is a button, open to begin with; Test run is not one.
+    expect(page.locator(ROOT + " legend button[aria-expanded='true']")).to_have_count(9)
+    expect(page.locator(ROOT + " legend button")).to_have_count(9)
     expect(page.locator(ROOT + " .rc-list")).to_be_hidden()
     expect(_field(page, "collect_url")).to_be_visible()
     # Only the settings of the chosen types: no offset or verb on a fresh form.
@@ -57,6 +67,85 @@ def test_the_form_opens_from_add_with_every_section_and_serves_its_schema(open_v
     expect(page.locator(ROOT + ' input[type="password"]')).to_have_count(0)
     shot(page, "collector-form")
     assert page_log(page).page_errors == []
+
+
+def test_a_section_closes_and_opens_from_the_keyboard_and_a_refused_save_opens_it(open_view, shot, page_log):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    advanced = _section(page, "advanced")
+    fieldset = page.locator(ROOT + ' fieldset[data-section="advanced"]')
+    timeout = _field(page, "request_timeout")
+    expect(advanced).to_have_attribute("aria-expanded", "true")
+    advanced.focus()
+    page.keyboard.press("Enter")
+    expect(advanced).to_have_attribute("aria-expanded", "false")
+    expect(advanced).to_be_focused()
+    expect(timeout).to_be_hidden()
+    # The heading and its one line of help stay, so a closed section still says what it holds.
+    expect(fieldset.locator(".rc-section-help")).to_be_visible()
+    expect(advanced).to_have_text("Advanced")
+    page.keyboard.press("Space")
+    expect(advanced).to_have_attribute("aria-expanded", "true")
+    expect(timeout).to_be_visible()
+    expect(advanced).to_be_focused()
+
+    _field(page, "name").fill("half")
+    _field(page, "collect_url").fill(URL)
+    timeout.fill("999")
+    advanced.click()
+    _section(page, "results").click()
+    expect(timeout).to_be_hidden()
+    # Typing elsewhere leaves it closed, although it holds a problem.
+    _field(page, "interval").fill("60")
+    expect(advanced).to_have_attribute("aria-expanded", "false")
+    fieldset.scroll_into_view_if_needed()
+    shot(page, "collector-form-section-closed")
+    page.locator(ROOT + " .rc-save").click()
+    expect(advanced).to_have_attribute("aria-expanded", "true")
+    expect(timeout).to_be_visible()
+    expect(timeout).to_be_focused()
+    expect(page.locator("#rc-f-request_timeout-error")).to_have_text(
+        "request_timeout: must be a whole number of seconds from 1 to 300")
+    expect(_section(page, "results")).to_have_attribute("aria-expanded", "false")
+    shot(page, "collector-form-section-reopened")
+    assert page_log(page).page_errors == []
+
+
+def test_a_closed_section_opens_for_test_run_the_server_and_the_json(open_view, sandbox, inputs):
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL + "/${nope}")
+    collect, advanced = _section(page, "collect"), _section(page, "advanced")
+
+    # Test run finds a problem itself, before anything is sent.
+    _field(page, "request_timeout").fill("999")
+    advanced.click()
+    page.locator(ROOT + " .rc-test").click()
+    expect(advanced).to_have_attribute("aria-expanded", "true")
+    expect(_field(page, "request_timeout")).to_be_focused()
+    _field(page, "request_timeout").fill("30")
+
+    # A refusal only the server can make: of the test, then of the save.
+    for button, message in ((".rc-test", ".rc-test-error"), (".rc-save", ".rc-save-error")):
+        collect.click()
+        expect(_field(page, "collect_url")).to_be_hidden()
+        page.locator(ROOT + " " + button).click()
+        expect(page.locator(ROOT + " " + message)).to_contain_text("collect_url: position")
+        expect(collect).to_have_attribute("aria-expanded", "true")
+        expect(page.locator("#rc-f-collect_url-error")).to_contain_text("collect_url: position")
+
+    # A bad value written in the JSON opens its section when the form is chosen again.
+    advanced.click()
+    page.locator("#rc-view-json").click()
+    document = json.loads(page.locator("#rc-json-text").input_value())
+    document["settings"]["request_timeout"] = "0"
+    page.locator("#rc-json-text").fill(json.dumps(document))
+    page.locator("#rc-view-form").click()
+    expect(advanced).to_have_attribute("aria-expanded", "true")
+    expect(page.locator("#rc-f-request_timeout-error")).to_contain_text("request_timeout: must be")
+    assert inputs(name) is None
 
 
 def test_create_with_a_wrong_value_fixed_as_typed_then_saved(open_view, sandbox, inputs, target, shot):
@@ -136,6 +225,30 @@ def test_a_template_the_server_refuses_lands_beside_the_url_and_keeps_what_was_t
     assert inputs(name) is None
 
 
+def test_a_template_that_reads_a_google_key_is_refused_beside_the_parameters(
+        open_view, sandbox, inputs, accounts, shot):
+    account = accounts.create(authentication="google_service_account",
+                              scopes="https://www.googleapis.com/auth/admin.directory.user.readonly",
+                              service_account_key=sa_keys.key_file_json(2048))
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "account").select_option(account)
+    typed = '[{"name":"k","value":"${secret:service_account_key}"}]'
+    _field(page, "collect_params").fill(typed)
+    page.locator(ROOT + " .rc-save").click()
+    refused = ("collect_params: the secret service_account_key of a Google service account signs the "
+               "token request only; it cannot be used in a template")
+    expect(page.locator("#rc-f-collect_params-error")).to_contain_text(refused)
+    expect(page.locator(ROOT + " .rc-form-buttons .rc-save-error")).to_contain_text(refused)
+    expect(_field(page, "collect_params")).to_have_value(typed)
+    expect(_field(page, "collect_params")).to_have_attribute("aria-invalid", "true")
+    shot(page, "collector-form-google-key-refused")
+    assert inputs(name) is None
+
+
 def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_field(open_view, shot):
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()
@@ -194,18 +307,21 @@ def test_the_form_can_be_completed_with_the_keyboard_alone(open_view, sandbox, i
     page.keyboard.press("Tab")
     expect(page.locator("#rc-view-form")).to_be_focused()
     page.keyboard.press("Tab")
+    expect(_section(page, "general")).to_be_focused()
+    page.keyboard.press("Tab")
     expect(_field(page, "name")).to_be_focused()
     page.keyboard.type(name)
     visited = []
-    for _ in range(90):
+    for _ in range(100):
         page.keyboard.press("Tab")
         visited.append(page.evaluate("document.activeElement && (document.activeElement.id || document.activeElement.getAttribute('data-fid') || '')"))
         if visited[-1] == "save":
             break
     assert visited[-1] == "save", visited
     # The order follows the sections of the form, and each control is one a person can name.
-    assert visited.index("rc-f-interval") < visited.index("rc-f-collect_url") < visited.index("rc-f-pagination_type") \
-        < visited.index("rc-f-account") < visited.index("rc-f-retry_type") < visited.index("rc-f-index") \
+    assert visited.index("rc-f-interval") < visited.index("section:authentication") < visited.index("rc-f-account") \
+        < visited.index("rc-f-discover_type") < visited.index("rc-f-collect_url") \
+        < visited.index("rc-f-pagination_type") < visited.index("rc-f-index") < visited.index("rc-f-retry_type") \
         < visited.index("rc-f-request_timeout") < visited.index("save")
     _field(page, "collect_url").fill(URL)
     page.locator(ROOT + " .rc-save").focus()
@@ -281,3 +397,24 @@ def test_the_first_collector_steps_of_the_readme_index_records(open_view, sandbo
             break
         time.sleep(3)
     assert result == "3 records"
+
+
+def test_a_body_token_account_with_get_is_refused_beside_the_method_and_saves_with_a_body(
+        open_view, sandbox, inputs, accounts, shot):
+    account = accounts.create(authentication="token", token_location="body", api_token="ui-form-token-4471")
+    name = _new_name(sandbox)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "account").select_option(account)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-collect_method-error")).to_contain_text("is get, which sends no body")
+    shot(page, "collector-form-token-in-body")
+    assert inputs(name) is None
+    _field(page, "collect_method").select_option("post_with_body")
+    _field(page, "collect_body").fill('{"api_token": "${token|json}"}')
+    page.locator(ROOT + " .rc-save").click()
+    expect(_row(page, name)).to_have_count(1)
+    assert inputs(name)["account"] == account
+    assert "ui-form-token-4471" not in page.content()

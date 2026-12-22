@@ -65,6 +65,28 @@ def test_the_json_never_carries_a_secret_value_of_the_account_the_collector_name
     assert page_log(page).page_errors == []
 
 
+def _focus_outline(page, selector):
+    """The outline the browser draws round ``selector`` while it has the keyboard focus."""
+    control = page.locator(selector)
+    control.focus()
+    expect(control).to_be_focused()
+    return control.evaluate("e => { const s = getComputedStyle(e);"
+                            " return [s.outlineStyle, s.outlineWidth, s.outlineColor, s.outlineOffset]; }")
+
+
+def test_a_text_area_shows_the_same_keyboard_focus_as_a_one_line_box(open_view, shot):
+    """The parameters, the headers and the JSON are text areas: the focus is as visible on them as elsewhere."""
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    expected = _focus_outline(page, "#rc-f-collect_url")
+    assert expected[:2] == ["solid", "2px"], expected
+    assert _focus_outline(page, "#rc-f-collect_headers") == expected
+    _open_json(page)
+    drawn = _focus_outline(page, JSON_TEXT)
+    shot(page, "collector-json-focused")
+    assert drawn == expected
+
+
 def test_an_edit_made_in_the_json_is_saved_and_the_rest_of_the_collector_is_left_as_it_was(
         collector, open_view, inputs, shot):
     spaced = '[ {"name":"Accept",  "value":"application/json"} ]'

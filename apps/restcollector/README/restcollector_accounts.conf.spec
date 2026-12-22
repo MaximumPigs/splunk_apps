@@ -7,16 +7,21 @@
 #
 # Secrets are never in this file. They live in storage/passwords in this app's
 # namespace, with the realm restcollector_account_<name> and the secret's name as the
-# user name (`password`, `client_secret`, `refresh_token`, `service_account_key`, `hmac_key`, or a named secret such as `apikey`). Create, change and delete
+# user name (`password`, `api_token`, `client_secret`, `refresh_token`, `service_account_key`,
+# `hmac_key`, or a named secret such as `apikey`). Create, change and delete
 # accounts with the app's REST endpoint (/services/restcollector/accounts), which takes
 # the secrets and never returns them; see the README's Accounts.
 
 [<name>]
-authentication = none | basic | login | oauth | google_service_account | hmac
+authentication = none | basic | token | login | oauth | google_service_account | hmac
 * How each request of a collector that uses this account is authenticated. Default: none.
 * none: no authentication. The account may still hold named secrets (an API key, for
 * example), which a collector's templates read as ${secret:<name>}.
 * basic: sends Authorization: Basic with username and the password.
+* token: sends a fixed API token (the secret api_token) with each request, in a header or in
+* the request body (token_location). ${token} is then also available in collect_url,
+* collect_params, collect_headers and collect_body. A 401 answer causes the token to be read
+* again and one retry.
 * login: signs in once per run at login_url, then sends the token with each request.
 * ${token} is then also available in collect_url, collect_params, collect_headers
 * and collect_body. A 401 answer causes one sign-in again and one retry.
@@ -35,6 +40,16 @@ authentication = none | basic | login | oauth | google_service_account | hmac
 * request is signed again with a new timestamp and nonce, so each page and each retry has its
 * own. Nothing is signed in at, and ${token} is not available. A 401 answer causes the key to
 * be read again and one retry. Only the collector's own requests are signed.
+
+token_location = header | body
+* Used by token. Where the token goes. Case does not matter. Default: header
+* header: every request carries auth_header with authorize_expression.
+* body: no header is added, and auth_header and authorize_expression are not used. A collector
+* puts ${token} in collect_body (post_with_body or other) or in collect_params (post); one that
+* does not, or that uses get, is refused. The discover request gets no header either, and is
+* not checked: put ${token} in it when the API wants the token there.
+* The token of a token account is the secret `api_token` (required). Spaces and line breaks
+* around it are removed. It cannot be used as ${secret:...} in a template: write ${token}.
 
 username = <string>
 * Used by basic and login. Required for them. For basic it must not hold a colon.
@@ -62,10 +77,12 @@ token_attribute = <string>
 * access_token.
 
 auth_header = <header name>
-* Used by login and oauth. The request header that carries the token. Default: Authorization.
+* Used by login, oauth and token (with token_location = header). The request header that carries
+* the token. Default: Authorization.
 
 authorize_expression = <string>
-* Used by login and oauth. The value of auth_header; ${token} is replaced. Default: Bearer ${token}
+* Used by login, oauth and token (with token_location = header). The value of auth_header;
+* ${token} is replaced, and ${token} alone sends the bare token. Default: Bearer ${token}
 
 auth_request_headers = <JSON array>
 * Used by login and oauth. Headers sent with the sign-in request (login) or with the token and
@@ -82,6 +99,18 @@ subject = <email address>
 * Used by google_service_account. Optional. The user the service account acts as
 * (domain-wide delegation), sent as the JWT's sub claim. Blank: the service account itself.
 * The service account's JSON key file is the secret `service_account_key` of the account.
+
+service_account_email = <email address>
+* Used by google_service_account. The client_email of the stored key file. The accounts
+* endpoint writes it when a key file is saved; do not set it by hand. It is not secret, and a
+* run does not use it. Blank: not recorded (a key saved by an earlier version of the app, or a
+* save that failed part way); save the key file again to record it. A key changed directly in
+* storage/passwords does not update it.
+
+service_account_key_id = <string>
+* Used by google_service_account. The private_key_id of the stored key file, written and
+* cleared with service_account_email. Also blank when the key file holds no usable
+* private_key_id (1 to 128 letters, digits, _ or -).
 
 auth_request_params = <JSON array>
 * Used by oauth. The form fields of the token request, sent as application/x-www-form-urlencoded:

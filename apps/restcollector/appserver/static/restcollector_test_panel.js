@@ -336,7 +336,7 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
 
     // options: $host, $form (the form's element, to see where focus goes), schema, live, request() -> {body, account}
     // | {refused: 'sentence'} (account is the collector's account name), fieldFor(setting, text) marks the form's
-    // field a 400 names. Returns {markChanged, destroy,
+    // field a 400 names, reveal(setting) opens the form's section that holds it. Returns {markChanged, destroy,
     // isRunning}.
     function attach(options) {
         var schema = options.schema;
@@ -538,6 +538,10 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
                 focusResult($button);
                 return;
             }
+            // "Correct <setting> in the <section> section" is no help while that section is closed. Opened before the
+            // result is drawn and focused, so the page has its new height when it scrolls there.
+            var named = !answer.ok && /^([A-Za-z_][A-Za-z0-9_]*):/.exec(typeof answer.message === 'string' ? answer.message : '');
+            if (named) { options.reveal(named[1]); }
             var said = draw(answer, changedWhileRunning);
             // A failure is said in the page's alert, not in its status line, which is drawn as a success.
             if (answer.ok) { live.status(said); } else { live.status(''); live.alert(said); }

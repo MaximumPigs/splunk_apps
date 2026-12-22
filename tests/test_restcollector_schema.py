@@ -37,7 +37,12 @@ def test_every_setting_has_a_section_label_help_kind_and_rule():
     data = raw_schema()
     sections = {s["id"] for s in data["sections"]}
     assert [s["id"] for s in data["sections"]] == [
-        "general", "collect", "discover", "pagination", "authentication", "retries", "state", "results", "advanced"]
+        "general", "authentication", "discover", "collect", "pagination", "results", "retries", "state", "advanced"]
+    # The settings are written in blocks in that same order: the first problem a save finds, the keys of
+    # "Configure as JSON" and the server's first refusal all follow the settings, not the sections.
+    blocks = [item["section"] for i, item in enumerate(data["settings"])
+              if i == 0 or data["settings"][i - 1]["section"] != item["section"]]
+    assert blocks == [s["id"] for s in data["sections"]]
     for item in data["settings"]:
         assert item["section"] in sections, item["name"]
         assert item["kind"] in schema.KINDS, item["name"]

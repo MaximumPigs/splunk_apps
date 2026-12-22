@@ -304,9 +304,9 @@ def test_a_user_without_admin_or_sc_admin_reads_the_level_but_cannot_change_it(s
 def test_the_accounts_list_carries_the_form_schema_with_no_secret(splunk, account):
     name, _ = account.create(authentication="basic", username="u", password="Pw-live-9915-aB")
     answer = splunk.request("GET", "/services/restcollector/accounts")
-    assert [t["id"] for t in answer["schema"]["types"]] == ["none", "basic", "login", "oauth", "google_service_account", "hmac"]
+    assert [t["id"] for t in answer["schema"]["types"]] == ["none", "basic", "token", "login", "oauth", "google_service_account", "hmac"]
     assert "Pw-live-9915-aB" not in json.dumps(answer)
-    login = answer["schema"]["types"][2]
+    login = next(t for t in answer["schema"]["types"] if t["id"] == "login")
     assert {"login_url", "username", "auth_header"} <= {s["name"] for s in login["settings"]}
 
 

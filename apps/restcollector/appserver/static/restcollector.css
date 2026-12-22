@@ -238,6 +238,7 @@
 #restcollector-inputs summary:focus-visible,
 #restcollector-inputs input:focus-visible,
 #restcollector-inputs select:focus-visible,
+#restcollector-inputs textarea:focus-visible,
 #restcollector-inputs .rc-table-wrap:focus-visible,
 #restcollector-configuration a:focus-visible,
 #restcollector-configuration button:focus-visible,
@@ -266,6 +267,14 @@
 #restcollector-inputs .rc-filter {
     display: inline-block;
     width: 280px;
+}
+
+/* A blank field's placeholder often shows what blank means ("Authorization", the default), so it
+   is drawn like help text, never like a typed value. Opacity 1: Firefox otherwise fades it further. */
+#restcollector-inputs ::placeholder,
+#restcollector-configuration ::placeholder {
+    color: var(--rc-muted);
+    opacity: 1;
 }
 
 #restcollector-configuration .rc-checkbox {
@@ -587,6 +596,32 @@
     display: none;
 }
 
+/* Which service account and key is stored, in the table and under the key field. The width
+   cap keeps a long email from squeezing the Name column; it still fits "Key ID: " and 40 hex. */
+#restcollector-configuration .rc-key-identity {
+    max-width: 52ch;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+/* Space below, so the key ID is not read as part of the help that follows it. */
+#restcollector-configuration .rc-field .rc-key-identity {
+    margin: 4px 0 8px;
+}
+
+#restcollector-configuration .rc-key-identity:empty {
+    display: none;
+}
+
+#restcollector-configuration .rc-key-email {
+    color: var(--rc-fg);
+}
+
+#restcollector-configuration .rc-key-id,
+#restcollector-configuration .rc-key-note {
+    color: var(--rc-muted);
+}
+
 /* ------------------------------------------- the collector form (Inputs page) */
 
 /* The form opens in place of the list; the list is kept, only hidden, so Cancel returns to the
@@ -631,6 +666,40 @@
     font-weight: 600;
     color: inherit;
     border: 0;
+}
+
+/* A section's heading is the button that closes and opens it. Splunk styles button by tag, so the look is set
+   here; the chevron is drawn with borders, not a character, so it is not part of the button's name. */
+#restcollector-inputs .rc-section-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 28px;
+    margin: 0;
+    padding: 2px 6px;
+    font: inherit;
+    color: var(--rc-fg);
+    background: transparent;
+    border: 0;
+    border-radius: 3px;
+    cursor: pointer;
+}
+
+#restcollector-inputs .rc-section-toggle:hover {
+    background: var(--rc-hover);
+}
+
+#restcollector-inputs .rc-section-toggle::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+}
+
+#restcollector-inputs .rc-section-toggle[aria-expanded="true"]::before {
+    transform: rotate(45deg);
 }
 
 #restcollector-inputs .rc-section-help {
