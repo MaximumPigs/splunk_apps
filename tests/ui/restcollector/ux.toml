@@ -103,3 +103,26 @@ name = "account-form-token-body"
 click = ['#restcollector-configuration .rc-add']
 select = [['#rc-f-authentication', 'token'], ['#rc-f-token_location', 'body']]
 ready = "#rc-f-api_token"
+
+# The account form with the Basic type chosen: the user name and the write-only password, in both themes.
+[[views.configuration.states]]
+name = "account-form-basic"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'basic']]
+ready = "#rc-f-password"
+
+# The account form with the Sign-in type chosen: the sign-in request's settings and the write-only
+# password, in both themes.
+[[views.configuration.states]]
+name = "account-form-login"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'login']]
+ready = "#rc-f-login_body"
+
+# The account form with the Google service account type chosen: the scopes, the masked key field and
+# the Choose key file button, in both themes.
+[[views.configuration.states]]
+name = "account-form-google"
+click = ['#restcollector-configuration .rc-add']
+select = [['#rc-f-authentication', 'google_service_account']]
+ready = "#rc-f-scopes"
