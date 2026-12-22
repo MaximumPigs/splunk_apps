@@ -2070,6 +2070,15 @@ index=_internal source=*easyadmin.log
 
 Each page is backed by one endpoint, which can also be scripted.
 
+An answer from splunkd that the app cannot read (an entry without a name or without its content, for
+example) counts as a failed request. The message is `splunkd returned an unexpected answer for
+<path>; see easyadmin.log on the search head`, where `<path>` is the splunkd path that was asked
+for, and the log says what was wrong with the answer without quoting it. The endpoint answers
+HTTP 502, or carries on where it already does when a list fails (for example Role management's user
+counts and app choice, or App management's list of one object type). A save does not change a role,
+user, index or object it could not read: it reports that one as failed and goes on with the rest.
+When the unreadable answer is to the check after a write, the write has already been made.
+
 ### Role management
 
 ```

@@ -475,8 +475,8 @@ def parse_changes(raw, known_roles):
         if not isinstance(change, dict):
             raise EasyAdminError("Change %d is not an object." % position)
         user = core._clean_string(change.get("user"), "user", position)
-        # Never a path segment that climbs, and never a line break in the audit log.
-        if user in (".", "..") or CONTROL_RE.search(user):
+        # Never a path segment that climbs or cannot be quoted, nor a line break in the audit log.
+        if user in (".", "..") or CONTROL_RE.search(user) or not core.is_encodable(user):
             raise EasyAdminError("Change %d: %r is not a user name." % (position, user))
         field = change.get("field")
         if field is not None and not isinstance(field, str):

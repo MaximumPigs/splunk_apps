@@ -306,7 +306,7 @@ def test_plain_refusal_drops_the_management_url_only(raw, expected):
 
 # --------------------------------------------- role names that would leave their path segment
 
-@pytest.mark.parametrize("bad", [".", ".."])
+@pytest.mark.parametrize("bad", [".", "..", "a\ud800"])
 def test_a_clone_of_dot_or_dot_dot_is_refused_before_any_request(bad):
     """quote(safe="") leaves "." and ".." alone, so they would climb out of roles/<name>."""
     gateway = CreatingGateway({"user": {}})
@@ -316,7 +316,7 @@ def test_a_clone_of_dot_or_dot_dot_is_refused_before_any_request(bad):
     assert gateway.calls == []
 
 
-@pytest.mark.parametrize("bad", [".", "..", "user\nrole=admin", "a\x7fb"])
+@pytest.mark.parametrize("bad", [".", "..", "user\nrole=admin", "a\x7fb", "a\ud800"])
 def test_a_change_to_a_role_named_dot_dot_or_with_a_control_character_is_refused(bad):
     gateway = CreatingGateway({"user": {}})
     for change in (grant(bad, "main"), setting(bad, "srchJobsQuota", "3", "")):

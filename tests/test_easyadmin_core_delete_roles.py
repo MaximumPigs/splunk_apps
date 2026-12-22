@@ -123,6 +123,7 @@ def roles_of(model):
     (["..", ], "not a role name"),
     (["a\nb"], "not a role name"),
     (["a\x00"], "not a role name"),
+    (["a\ud800"], "not a role name"),
     (["a", "a"], "named twice"),
     (["r%d" % i for i in range(core.MAX_DELETE_ROLES + 1)], "at most 100"),
     (["x" * (core.MAX_VALUE_LENGTH + 1)], "longer than"),
