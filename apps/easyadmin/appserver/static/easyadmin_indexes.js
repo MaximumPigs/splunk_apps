@@ -53,6 +53,8 @@ require([
     var newMap = common.newMap;
     var size = common.size;
     var el = common.el;
+    var quoted = common.quoted;
+    var quotedList = common.quotedList;
     var errorText = common.errorText;
     var csvText = common.csvText;
     var pad = common.pad;
@@ -303,7 +305,7 @@ require([
             var count = sorted.hidden[rule.key];
             if (!count) { return; }
             sentences.push(count + ' ' + rule.word + ' ' + (count === 1 ? 'index is' : 'indexes are') +
-                ' hidden. Untick "' + rule.label + '" to show ' + (count === 1 ? 'it.' : 'them.'));
+                ' hidden. Untick ' + quoted(rule.label) + ' to show ' + (count === 1 ? 'it.' : 'them.'));
         });
         return sentences.join(' ');
     }
@@ -497,7 +499,7 @@ require([
         });
         if (existing.length) {
             addInfoLine('Splunk now has ' + (existing.length === 1 ? 'an index' : 'indexes') + ' named ' +
-                $.map(existing, function (name) { return '"' + name + '"'; }).join(', ') + ', so the new ' + (existing.length === 1 ? 'index' : 'indexes') +
+                quotedList(existing) + ', so the new ' + (existing.length === 1 ? 'index' : 'indexes') +
                 ' you staged with ' + (existing.length === 1 ? 'that name was' : 'those names were') +
                 ' dropped.');
         }
@@ -672,8 +674,8 @@ require([
         var notes = [];
         if (state.form && state.form.name) {
             // Typed but not staged: Apply would leave it out, so say so before anyone finds out later.
-            notes.push({ text: 'The form for "' + state.form.name +
-                '" is still open: it is not staged, so it is not created.' });
+            notes.push({ text: 'The form for ' + quoted(state.form.name) +
+                ' is still open: it is not staged, so it is not created.' });
         }
         common.reviewPanel($root, {
             summary: reviewSummary(changes, newIndexes),
@@ -1132,10 +1134,10 @@ require([
     // Why no row is drawn: the filter text, else the boxes that hid something, and only those.
     function noIndexesText(sorted) {
         if (state.filter && !matching().length) {
-            return 'No indexes match these filters. Clear "' + state.filter + '" in Filter indexes to see them.';
+            return 'No indexes match these filters. Clear ' + quoted(state.filter) + ' in Filter indexes to see them.';
         }
         var rules = $.grep(hideRules(), function (rule) { return sorted.hidden[rule.key]; });
-        var names = $.map(rules, function (rule) { return '"' + rule.label + '"'; });
+        var names = $.map(rules, function (rule) { return quoted(rule.label); });
         return 'No indexes match these filters. Untick ' + common.orList(names) + ' to see the ' +
             (rules.length === 1 ? rules[0].word + ' ones.' : 'ones they hide.');
     }
@@ -1218,7 +1220,7 @@ require([
         var lines = ['Exported ' + fileName + ': ' + rows.length + ' index(es), ' +
             (table[0].length) + ' column(s).'];
         if (state.filter) {
-            lines.push('Only the indexes matching "' + state.filter + '" were exported.');
+            lines.push('Only the indexes matching ' + quoted(state.filter) + ' were exported.');
         }
         $.each(hideRules(), function (i, rule) {
             if (sorted.hidden[rule.key]) {
@@ -1299,14 +1301,14 @@ require([
         } else if (!INDEX_NAME_RE.test(name)) {
             message = 'Use lower-case letters, digits, "_" and "-" only.';
         } else if ($.inArray(name, RESERVED) !== -1) {
-            message = '"' + name + '" is reserved by Splunk and cannot name an index.';
+            message = quoted(name) + ' is reserved by Splunk and cannot name an index.';
         } else if (indexNameTaken(name)) {
-            message = 'An index named "' + name + '" already exists.';
+            message = 'An index named ' + quoted(name) + ' already exists.';
         } else if (state.newIndexes[name]) {
-            message = 'A new index named "' + name + '" is already staged.';
+            message = 'A new index named ' + quoted(name) + ' is already staged.';
         } else if ((owner = folderOwner(name)) !== null) {
-            message = 'Splunk would keep this index in the folder $SPLUNK_DB/' + name + ', which index "' +
-                owner + '" already uses.';
+            message = 'Splunk would keep this index in the folder $SPLUNK_DB/' + name + ', which index ' +
+                quoted(owner) + ' already uses.';
         } else if (size(state.newIndexes) >= MAX_NEW_INDEXES) {
             message = 'At most ' + MAX_NEW_INDEXES + ' new indexes can be staged at once. Save or discard some first.';
         }
@@ -1349,7 +1351,7 @@ require([
             if (appOffered(source.app)) {
                 form.app = source.app;
             } else {
-                form.why = '"' + cloneOf + '" is defined in ' + (source.app ? 'the app "' + source.app + '"' : 'an app') +
+                form.why = quoted(cloneOf) + ' is defined in ' + (source.app ? 'the app ' + quoted(source.app) : 'an app') +
                     ', which is not an app you can create indexes in, so the app starts as ' +
                     appTextOf(form.app) + '. Choose another if you prefer.';
             }
@@ -1399,16 +1401,16 @@ require([
             latest: null, home_path: '', cold_path: '', values: fresh.values };
         state.newIndexes[fresh.name] = fresh;
         state.form = null;
-        var lines = ['Staged a new index "' + fresh.name + '". Save to create it.'];
+        var lines = ['Staged a new index ' + quoted(fresh.name) + '. Save to create it.'];
         if (fresh.cloneOf) {
-            lines[0] += ' It starts with the type and retention and size settings of "' + fresh.cloneOf + '"; its ' +
+            lines[0] += ' It starts with the type and retention and size settings of ' + quoted(fresh.cloneOf) + '; its ' +
                 'paths are Splunk\'s defaults for the new name, and no data is copied.';
         }
         if (notCopied.length) {
             lines.push('Not copied, because Splunk would refuse the value for a new index: ' + notCopied.join(', ') + '.');
         }
         if (state.filter && !nameMatches(fresh.name)) {
-            lines.push('The filter "' + state.filter + '" hides it. Clear the filter to see it.');
+            lines.push('The filter ' + quoted(state.filter) + ' hides it. Clear the filter to see it.');
         }
         state.message = { kind: 'info', lines: lines };
         render();
@@ -1430,7 +1432,7 @@ require([
             return 'Splunk keeps the new index in its default folders for the name, so it needs no restart. ' +
                 'A setting left empty uses Splunk\'s default. The type and app are chosen now.';
         }
-        return 'The new index starts with the type and retention and size settings of "' + form.cloneOf + '", ' +
+        return 'The new index starts with the type and retention and size settings of ' + quoted(form.cloneOf) + ', ' +
             'shown as unsaved values you can edit first. Its paths are Splunk\'s defaults for the new name, ' +
             'and no data is copied.' + (form.why ? ' ' + form.why : '');
     }
@@ -1492,7 +1494,7 @@ require([
         if (state.busy) { return; }
         var name = this.getAttribute('data-index');
         dropNewIndex(name);
-        state.message = { kind: 'info', lines: ['Discarded the new index "' + name + '".'] };
+        state.message = { kind: 'info', lines: ['Discarded the new index ' + quoted(name) + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
         var left = wrap ? wrap.scrollLeft : 0;

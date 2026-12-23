@@ -51,7 +51,7 @@ except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
 import easyadmin_conf_core as conf_core
 import easyadmin_export_core as export_core
 from easyadmin_core import (MAX_REQUEST_BYTES, EasyAdminError, GatewayError, as_list, as_text,
-                            check_request_size, error_payload, request_size)
+                            check_request_size, error_payload, is_encodable, request_size)
 
 logger = logging.getLogger("easyadmin")
 
@@ -716,6 +716,9 @@ def _clean_name(value, what):
         raise EasyAdminError("%s is longer than %d characters." % (what, MAX_NAME_LENGTH))
     if CONTROL_RE.search(value):
         raise EasyAdminError("%s contains control characters." % what)
+    if not is_encodable(value):
+        # Refused before anything is written: it would fail part way through an Apply.
+        raise EasyAdminError("%s contains a character that is not valid text." % what)
     # quote(safe="") encodes "/", but leaves a bare "." or ".." as is, which
     # would make it a relative path segment in the splunkd URL.
     if value.strip() in (".", ".."):

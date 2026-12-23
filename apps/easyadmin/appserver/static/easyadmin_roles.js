@@ -55,10 +55,14 @@ require([
     var key = common.key;
     var size = common.size;
     var el = common.el;
+    var quoted = common.quoted;
+    var quotedList = common.quotedList;
     var errorText = common.errorText;
     var fitColumnHeads = common.fitColumnHeads;
+    var redrawAfterPress = common.afterPress($root);
     var rowCells = common.rowCells;
     var columnCells = common.columnCells;
+    var explainCell = common.explainCell;
     var csvText = common.csvText;
     var pad = common.pad;
     var parseList = common.parseList;
@@ -264,7 +268,7 @@ require([
             for (name in state.newRoles) {
                 if (saved[name]) {
                     var dropped = dropNewRole(name);
-                    lines.push('A role named "' + name + '" was created elsewhere since you staged it. ' +
+                    lines.push('A role named ' + quoted(name) + ' was created elsewhere since you staged it. ' +
                         'The staged role and its ' + dropped + ' unsaved change(s) were discarded.');
                 }
             }
@@ -281,10 +285,10 @@ require([
                 var target = byName[name];
                 if (!target) {
                     delete state.deleteRoles[name];
-                    gone.push('The role "' + name + '" no longer exists, so its staged deletion was dropped.');
+                    gone.push('The role ' + quoted(name) + ' no longer exists, so its staged deletion was dropped.');
                 } else if (!target.delete || !target.delete.allowed) {
                     delete state.deleteRoles[name];
-                    gone.push('The staged deletion of "' + name + '" was dropped: ' +
+                    gone.push('The staged deletion of ' + quoted(name) + ' was dropped: ' +
                         (target.delete ? target.delete.reason : name + ' cannot be deleted here.'));
                 }
             }
@@ -329,7 +333,7 @@ require([
                 } else if (settingLocked(parts[0], parts[1])) {
                     // A save found the default app locked for this account (or it became so): it
                     // cannot be saved, so it does not stay staged, and the person is told.
-                    locked.push('The staged default app of "' + parts[0] + '" was dropped: ' +
+                    locked.push('The staged default app of ' + quoted(parts[0]) + ' was dropped: ' +
                         lowerFirst(settingLocked(parts[0], parts[1])));
                     delete state.settingsPending[name];
                 }
@@ -483,7 +487,7 @@ require([
         });
         var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
         if (own.length) {
-            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + quoted(own).join(', ') +
+            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + quotedList(own) +
                 '). Removing capabilities from them can lock you out of this page.' });
         }
         var reach = reachNotes(roles);
@@ -492,8 +496,8 @@ require([
         if (refused) { notes.push({ text: refused }); }
         if (state.form && state.form.name) {
             // Typed but not staged: Save would leave it out, so say so before anyone finds out later.
-            notes.push({ text: 'The form for "' + state.form.name +
-                '" is still open: it is not staged, so it is not created.' });
+            notes.push({ text: 'The form for ' + quoted(state.form.name) +
+                ' is still open: it is not staged, so it is not created.' });
         }
         return notes;
     }
@@ -513,10 +517,10 @@ require([
         var notes = [];
         if (!state.data.users_shown) {
             notes.push('Takes effect immediately for every user holding these roles directly (' +
-                cutNames(quoted(names), names.length) + '). ' + (state.data.users_note || USERS_NOT_SHOWN));
+                cutNames($.map(names, quoted), names.length) + '). ' + (state.data.users_note || USERS_NOT_SHOWN));
         } else {
             var counted = $.map(state.data.roles, function (role) {
-                return changed[role.name] ? '"' + role.name + '" (' + plural(role.users ? role.users.count : 0, 'user') + ')' : null;
+                return changed[role.name] ? quoted(role.name) + ' (' + plural(role.users ? role.users.count : 0, 'user') + ')' : null;
             });
             notes.push('Takes effect immediately for the users holding these roles directly: ' +
                 cutNames(counted, counted.length) + '.');
@@ -524,7 +528,7 @@ require([
         var passed = passedOnTo(changed);
         if (passed.length) {
             notes.push('Roles that import these roles pass the change on to their own users too: ' +
-                cutNames(quoted(passed), passed.length) + '.');
+                cutNames($.map(passed, quoted), passed.length) + '.');
         }
         return notes;
     }
@@ -618,10 +622,6 @@ require([
         if (!parts.length) { return ''; }
         var text = parts.join('; ');
         return text.charAt(0).toUpperCase() + text.slice(1) + '.';
-    }
-
-    function quoted(names) {
-        return $.map(names, function (name) { return '"' + name + '"'; });
     }
 
     function plural(count, one, many) {
@@ -1137,14 +1137,14 @@ require([
 
     // The filter as the person typed it, in quotes once, for a message: a quoted filter already has them.
     function roleFilterText() {
-        return exactRoleFilter() !== null ? state.roleFilter : '"' + state.roleFilter + '"';
+        return exactRoleFilter() !== null ? state.roleFilter : quoted(state.roleFilter);
     }
 
     // What the grid says when the role filter leaves no role.
     function noRolesText() {
         return exactRoleFilter() !== null
-            ? 'No role is called "' + state.roleFilter.slice(1, -1) + '"'
-            : 'No roles match "' + state.roleFilter + '"';
+            ? 'No role is called ' + quoted(state.roleFilter.slice(1, -1))
+            : 'No roles match ' + quoted(state.roleFilter);
     }
 
     // The roles the grid shows: every role the role filter keeps.
@@ -1277,12 +1277,12 @@ require([
             // "No column shown has a tick" is true only when the no-ticks box took one: the
             // index boxes hide columns whether or not they are ticked.
             var noTicks = grid.hidden.columns > 0;
-            if (noTicks) { boxes.push('"Hide columns with no ticks"'); }
-            if (grid.hidden.internal) { boxes.push('"Hide internal indexes"'); }
-            if (grid.hidden.disabled) { boxes.push('"Hide disabled indexes"'); }
-            if (noTicks && state.hideEmptyRows) { boxes.push('"Hide rows with no ticks"'); }
+            if (noTicks) { boxes.push('Hide columns with no ticks'); }
+            if (grid.hidden.internal) { boxes.push('Hide internal indexes'); }
+            if (grid.hidden.disabled) { boxes.push('Hide disabled indexes'); }
+            if (noTicks && state.hideEmptyRows) { boxes.push('Hide rows with no ticks'); }
             return (noTicks ? 'No column shown has a tick.' : 'The boxes above hide every column.') +
-                ' Untick ' + common.orList(boxes) + ' to see them.';
+                ' Untick ' + common.orList($.map(boxes, quoted)) + ' to see them.';
         }
         return 'No role shown has a tick. Untick "Hide rows with no ticks" to see them.';
     }
@@ -1330,9 +1330,9 @@ require([
         if (!grid.namedRoles || !grid.namedColumns) {
             $wrap.append(el('p', 'ea-empty',
                 !grid.namedRoles && !grid.namedColumns
-                    ? noRolesText() + ' and no columns match "' + columnFilterText(tab) + '".'
+                    ? noRolesText() + ' and no columns match ' + quoted(columnFilterText(tab)) + '.'
                     : !grid.namedRoles ? noRolesText() + '.'
-                        : 'No columns match "' + columnFilterText(tab) + '".'));
+                        : 'No columns match ' + quoted(columnFilterText(tab)) + '.'));
             return;
         }
         if (!roles.length || !columns.length) {
@@ -1401,10 +1401,7 @@ require([
                     'data-item': column.name,
                     'aria-label': role.name + ' / ' + column.name
                 }).prop('checked', checked).prop('disabled', !canEdit || !!locked);
-                if (reason) {
-                    $td.addClass('ea-effective').attr('title', reason);
-                }
-                if (locked) { $td.attr('title', locked); }
+                if (reason) { $td.addClass('ea-effective'); }
                 if (column.kind === 'added') {
                     $td.addClass('ea-added');
                 }
@@ -1412,6 +1409,7 @@ require([
                     $td.addClass('ea-changed');
                 }
                 $tr.append($td.append($box));
+                if (locked || reason) { explainCell($td[0], $box[0], locked || reason); }
             });
             $body.append($tr);
         });
@@ -1434,6 +1432,7 @@ require([
     // holds the shading to it on a real Splunk), and the reasons are the server's words
     // (easyadmin_core._effective_by_import and _inherited_roles, which it mirrors) so, with nothing
     // staged, the page and the CSV export agree (shadingLeftOutCount says when they do not). A role the page does not list contributes nothing.
+    // The "imported:" lines of the settings tabs walk the same staged imports (importedModel).
 
     // The attributes that take * wildcards (MATRIX_TABS "wildcards" on the server).
     var WILDCARD_FIELDS = { srchIndexesAllowed: true, srchIndexesDefault: true };
@@ -1459,6 +1458,7 @@ require([
         var lists = newMap();       // role -> attribute -> the role's own entries as they will be
         var reaches = newMap();     // role -> {role reached: the directly imported role it comes through}
         var contexts = newMap();    // role -> what its cells need, for one attribute
+        var everyReach = newMap();  // role -> the names of every role it reaches
         var name;
 
         for (name in pending) {
@@ -1517,6 +1517,21 @@ require([
             return reasons;
         }
 
+        // Every role reached through the role's imports, at any depth, never the role itself.
+        function reached(role) {
+            if (everyReach[role]) { return everyReach[role]; }
+            var found = newMap();
+            var names = [];
+            function add(other) {
+                if (other !== role && !found[other]) { found[other] = true; names.push(other); }
+            }
+            $.each(imports(role), function (i, direct) { add(direct); });
+            var via;
+            for (via in chain(role)) { add(via); }
+            everyReach[role] = names;
+            return names;
+        }
+
         function context(role) {
             if (contexts[role]) { return contexts[role]; }
             var ctx = { ticked: newMap(), inherited: newMap(), ownPatterns: [], importedPatterns: [] };
@@ -1524,13 +1539,7 @@ require([
                 ctx.ticked[item] = true;
                 if (wild && item.indexOf('*') >= 0) { ctx.ownPatterns.push(item); }
             });
-            var reached = [];
-            $.each(imports(role), function (i, direct) { reached.push(direct); });
-            var through = chain(role);
-            var via;
-            for (via in through) { reached.push(via); }
-            $.each(reached, function (i, other) {
-                if (other === role) { return; }
+            $.each(reached(role), function (i, other) {
                 $.each(own(other, field), function (j, item) {
                     if (ctx.inherited[item]) { return; }
                     ctx.inherited[item] = true;
@@ -1550,6 +1559,7 @@ require([
         }
 
         return {
+            reached: reached,
             // Why the role will have `item` without listing it, or '' (also when it lists it).
             reason: function (role, item) {
                 if (deleting[role]) { return ''; }
@@ -1598,12 +1608,169 @@ require([
                 var reason = input.checked ? '' : model.reason(role, input.getAttribute('data-item'));
                 var locked = deletionLock(role, input.getAttribute('data-field'), input.getAttribute('data-item'));
                 if (reason) { td.classList.add('ea-effective'); } else { td.classList.remove('ea-effective'); }
-                if (locked || reason) {
-                    td.setAttribute('title', locked || reason);
-                } else {
-                    td.removeAttribute('title');
-                }
+                explainCell(td, input, locked || reason);
             }
+        });
+    }
+
+    // ------------------------------------------------- the "imported:" values of a settings tab
+
+    // tab.values[role][field].imported is what Splunk reports for what is saved. Where a staged
+    // import, deletion, clone, new role or typed value changes what an importing role will be told,
+    // the value is worked out here by the rules splunkd was seen to follow (common.importedSetting).
+    // It never guesses: with a value it cannot know (a role not listed, a new role's value that
+    // Splunk will choose, a Splunk that combines otherwise) the line says so instead.
+    // Built once per draw or refresh. Answers, for one role and field, {line, title, differs}: the
+    // line under the field ('' for none), the cell's hover text, and whether what the page shows is
+    // other than what is saved.
+    function importedModel(tab) {
+        var now = inheritanceModel('imported_roles');
+        var saved = inheritanceModel('imported_roles', true);
+        var verdicts = newMap();    // field name -> what trust(field) found
+
+        function listed(role) { return Object.prototype.hasOwnProperty.call(tab.values, role); }
+
+        function savedValue(role, field) {
+            return listed(role) ? tab.values[role][field.name].value : undefined;
+        }
+
+        // What an imported role will hold after Save, or undefined when that cannot be known.
+        function valueAfterSave(role, field) {
+            var pending = state.settingsPending[key(role, field.name)];
+            if (pending) { return pending.value; }
+            var fresh = state.newRoles[role];
+            if (!fresh) { return savedValue(role, field); }
+            if (fresh.initial[field.name] !== undefined) { return fresh.initial[field.name]; }
+            // A new role starts with no filter. Its other values are Splunk's defaults, which are
+            // not known before the role exists.
+            return field.kind === 'text' ? '' : undefined;
+        }
+
+        // The rule over the roles reached, or null when one of their values is not known.
+        function combined(reached, field, valueOf) {
+            var sources = [];
+            var i;
+            for (i = 0; i < reached.length; i += 1) {
+                var value = valueOf(reached[i], field);
+                if (value === undefined) { return null; }
+                sources.push({ role: reached[i], value: value });
+            }
+            return common.importedSetting(field.name, sources);
+        }
+
+        function matches(field, worked, reported) {
+            if (field.kind === 'list') { return sameList(worked, reported); }
+            if (field.kind === 'int') { return Number(worked) === Number(reported); }
+            return worked === reported;
+        }
+
+        // Does the rule give what this Splunk reports for what is saved? 'no' when it combines
+        // otherwise somewhere or reports the value for some roles only, 'absent' when it reports it
+        // for none.
+        function trust(field) {
+            if (verdicts[field.name]) { return verdicts[field.name]; }
+            var roles = Object.keys(tab.values);
+            var missing = $.grep(roles, function (role) {
+                var reported = tab.values[role][field.name].imported;
+                return reported === null || reported === undefined;
+            }).length;
+            var verdict = !missing ? 'yes' : (missing === roles.length ? 'absent' : 'no');
+            $.each(verdict === 'yes' ? roles : [], function (i, role) {
+                var reported = tab.values[role][field.name].imported;
+                var reached = saved.reached(role);
+                // A role the account cannot see is part of the reported value and not of ours.
+                if (!reached.every(listed)) { return true; }
+                var worked = combined(reached, field, savedValue);
+                if (worked !== null && !matches(field, worked, reported)) { verdict = 'no'; return false; }
+            });
+            verdicts[field.name] = verdict;
+            return verdict;
+        }
+
+        // Do the staged changes touch what the saved role imports for this field?
+        function touched(role, field) {
+            var after = now.reached(role);
+            var before = saved.reached(role);
+            var was = newMap();
+            $.each(before, function (i, other) { was[other] = true; });
+            return after.length !== before.length || after.some(function (other) {
+                return !was[other] || !!state.settingsPending[key(other, field.name)];
+            });
+        }
+
+        var NONE = { line: '', title: '', differs: false };
+
+        return function (role, field) {
+            if (state.deleteRoles[role]) { return NONE; }   // the row is about to go
+            var isNew = !!state.newRoles[role];
+            var reported = isNew ? null : tab.values[role][field.name].imported;
+            var before = reported === null || reported === undefined ? ''
+                : String(displayValue(field, reported));
+            var asSaved = before === '' ? NONE
+                : { line: 'imported: ' + before, title: 'From imported roles: ' + before, differs: false };
+            var reached = now.reached(role);
+            var ruled = common.importedSetting(field.name, []) !== null;
+            if (isNew) {
+                if (!ruled || !reached.length) { return NONE; }
+            } else if (!ruled || !touched(role, field)) {
+                return asSaved;   // so with nothing staged the server's own value, no rule used
+            }
+            var verdict = trust(field);
+            if (verdict === 'absent') { return NONE; }
+            var worked = verdict === 'yes' ? combined(reached, field, valueAfterSave) : null;
+            if (worked === null) {
+                // The caveat stands before the value: the line is cut with an ellipsis when long.
+                return before === '' ? {
+                    line: 'imported: not known until you save',
+                    title: 'Easy Admin cannot tell what the imported roles will give before you save.',
+                    differs: true
+                } : {
+                    line: 'imported (may change on Save): ' + before,
+                    title: 'From imported roles, as saved: ' + before +
+                        '. Easy Admin cannot tell what your unsaved changes will make it.',
+                    differs: true
+                };
+            }
+            if (!isNew && matches(field, worked, reported)) { return asSaved; }
+            var after = String(displayValue(field, worked));
+            if (after === '') { return { line: '', title: '', differs: before !== '' }; }
+            return {
+                line: 'imported: ' + after,
+                title: 'From imported roles after Save: ' + after + '.' +
+                    (before === '' ? '' : ' Saved now: ' + before + '.'),
+                differs: true
+            };
+        };
+    }
+
+    // The line under a settings field and the cell's hover text. The draw and the refresh both
+    // come through here, so they cannot drift.
+    function showImported($td, shown) {
+        var $line = $td.find('.ea-imported');
+        if (!shown.line) {
+            $line.remove();
+            $td.removeAttr('title');
+            return;
+        }
+        if (!$line.length) {
+            $line = el('div', 'ea-imported');
+            $td.append($line);
+        }
+        $line.text(shown.line);
+        $td.attr('title', shown.title);
+    }
+
+    // After a staged value changed: brings the lines of the settings table on show up to date
+    // without drawing it again, so the scroll, the focus and what is being typed stay.
+    function refreshImported() {
+        var tab = currentTab();
+        if (!tab || tab.type !== 'settings') { return; }
+        var imported = importedModel(tab);
+        var fields = newMap();
+        $.each(tab.fields, function (i, field) { fields[field.name] = field; });
+        $.each($root.find('table.ea-settings .ea-setting-input'), function (i, input) {
+            showImported($(input).closest('td'),
+                imported(input.getAttribute('data-role'), fields[input.getAttribute('data-field')]));
         });
     }
 
@@ -1767,11 +1934,12 @@ require([
         $table.append(el('thead').append($head));
 
         var $body = el('tbody');
+        var imported = importedModel(tab);
         $.each(roles, function (j, role) {
             var $tr = el('tr').append(roleHeader(role, false));
             $.each(tab.fields, function (i, field) {
                 var loaded = role.isNew
-                    ? { value: settingBase(role.name, field.name, field.kind), imported: null }
+                    ? { value: settingBase(role.name, field.name, field.kind) }
                     : tab.values[role.name][field.name];
                 var cellKey = key(role.name, field.name);
                 var pending = state.settingsPending[cellKey];
@@ -1830,11 +1998,7 @@ require([
                 if (describedBy.length) { $input.attr('aria-describedby', describedBy.join(' ')); }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
-                if (loaded.imported !== null && loaded.imported !== undefined &&
-                        String(displayValue(field, loaded.imported)) !== '') {
-                    $td.attr('title', 'From imported roles: ' + displayValue(field, loaded.imported));
-                    $td.append(el('div', 'ea-imported', 'imported: ' + displayValue(field, loaded.imported)));
-                }
+                showImported($td, imported(role.name, field));
                 if (pending) { $td.addClass('ea-changed'); }
                 $tr.append($td);
             });
@@ -2028,6 +2192,21 @@ require([
         return count;
     }
 
+    // How many of the file's "(imported)" values the page shows otherwise because of unsaved
+    // changes. A staged new role has no row, and a staged deletion is counted by leftOutCount.
+    function importedLeftOutCount(tab) {
+        if (tab.type !== 'settings' || !state.exportInheritance) { return 0; }
+        var imported = importedModel(tab);
+        var count = 0;
+        $.each(exportRoles(tab), function (i, role) {
+            if (state.deleteRoles[role.name]) { return; }
+            $.each(tab.fields, function (j, field) {
+                if (imported(role.name, field).differs) { count += 1; }
+            });
+        });
+        return count;
+    }
+
     function exportCsv(tab) {
         if (exportIsEmpty(tab)) { return; }
         var rows = tab.type === 'matrix' ? matrixRows(tab) : settingsRows(tab);
@@ -2047,10 +2226,10 @@ require([
         if (state.roleFilter) {
             lines.push(exactRoleFilter() !== null ?
                 'Only the role ' + state.roleFilter + ' was exported.' :
-                'Only the roles matching "' + state.roleFilter + '" were exported.');
+                'Only the roles matching ' + quoted(state.roleFilter) + ' were exported.');
         }
         if (columnFilterText(tab)) {
-            lines.push('Only the columns matching "' + columnFilterText(tab) + '" were exported.');
+            lines.push('Only the columns matching ' + quoted(columnFilterText(tab)) + ' were exported.');
         }
         if (tab.type === 'matrix') {
             var grid = drawnGrid(tab);
@@ -2075,6 +2254,11 @@ require([
         if (shadedOtherwise) {
             lines.push(shadedOtherwise + ' cell(s) are shaded differently on the page because of unsaved ' +
                 'changes elsewhere: the file\'s I cells are what Splunk has saved.');
+        }
+        var importedOtherwise = importedLeftOutCount(tab);
+        if (importedOtherwise) {
+            lines.push(importedOtherwise + ' "(imported)" value(s) are different on the page because of ' +
+                'unsaved changes: the file holds what Splunk has saved.');
         }
         state.message = { kind: 'info', lines: lines };
         render();
@@ -2101,7 +2285,8 @@ require([
                 'Space ticks, and Tab moves on past the grid.' + USERS_LEGEND + newRoleLegend();
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
-            'imported roles provide. An outlined cell is an unsaved change. ' +
+            'imported roles provide. It follows unsaved changes: it shows what Splunk will report ' +
+            'after Save. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
             'A value that cannot be saved is marked, with the reason, and not saved.' +
             USERS_LEGEND + newRoleLegend();
@@ -2331,6 +2516,9 @@ require([
             $row.append(discardButton(role, { name: fieldName, label: this.getAttribute('data-label') }));
         }
         refreshTabCounts();
+        // The roles that import this one show the value too. "change" fires as the mouse goes down
+        // on the next control, and a line that comes or goes would move it from under the pointer.
+        redrawAfterPress(refreshImported);
     });
 
     // While typing: only the mark and the note, so a long paste is told at once. Nothing is
@@ -2355,6 +2543,7 @@ require([
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
+        redrawAfterPress(refreshImported);
         $input.trigger('focus');
     });
 
@@ -2378,7 +2567,7 @@ require([
                 dropped += 1;
             }
         });
-        state.message = { kind: 'info', lines: ['Discarded the added column "' + name + '"' +
+        state.message = { kind: 'info', lines: ['Discarded the added column ' + quoted(name) +
             (dropped ? ' and its ' + dropped + ' unsaved tick(s)' : '') + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap.scrollTop;
@@ -2418,9 +2607,9 @@ require([
         } else if (!ROLE_NAME_RE.test(name)) {
             message = 'Use lower-case letters, digits, "_", "-" and ".", starting with a letter or digit.';
         } else if (roleNameTaken(name)) {
-            message = 'A role named "' + name + '" already exists.';
+            message = 'A role named ' + quoted(name) + ' already exists.';
         } else if (state.newRoles[name]) {
-            message = 'A new role named "' + name + '" is already staged.';
+            message = 'A new role named ' + quoted(name) + ' is already staged.';
         } else if (size(state.newRoles) >= MAX_NEW_ROLES) {
             message = 'At most ' + MAX_NEW_ROLES + ' new roles can be staged at once. Save or discard some first.';
         }
@@ -2501,17 +2690,17 @@ require([
         if (fresh.cloneOf) { stageCloneOf(fresh); }
         state.newRoles[fresh.name] = fresh;
         state.form = null;
-        var lines = ['Staged a new role "' + fresh.name + '". Save to create it.'];
+        var lines = ['Staged a new role ' + quoted(fresh.name) + '. Save to create it.'];
         if (fresh.cloneOf) {
-            lines[0] += ' It starts with the ticks and settings set on "' + fresh.cloneOf +
-                '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
+            lines[0] += ' It starts with the ticks and settings set on ' + quoted(fresh.cloneOf) +
+                ' itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
         }
         if (fresh.leftBehind !== undefined) {
-            lines[0] += ' Its default app, "' + fresh.leftBehind +
-                '", is not an app your account can see, so it is not copied.';
+            lines[0] += ' Its default app, ' + quoted(fresh.leftBehind) +
+                ', is not an app your account can see, so it is not copied.';
         }
         if (fresh.leftBehindLocked !== undefined) {
-            lines[0] += ' Its default app, "' + fresh.leftBehindLocked.name + '", is not copied: ' +
+            lines[0] += ' Its default app, ' + quoted(fresh.leftBehindLocked.name) + ', is not copied: ' +
                 lowerFirst(fresh.leftBehindLocked.reason);
         }
         if (state.roleFilter && !roleFilterMatches(fresh.name)) {
@@ -2628,7 +2817,7 @@ require([
         var name = this.getAttribute('data-role');
         var dropped = dropNewRoleConfirmed(name);
         if (dropped < 0) { return; }
-        state.message = { kind: 'info', lines: ['Discarded the new role "' + name + '"' +
+        state.message = { kind: 'info', lines: ['Discarded the new role ' + quoted(name) +
             (dropped ? ' and its ' + dropped + ' unsaved change(s)' : '') + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
@@ -2688,13 +2877,13 @@ require([
         $.each(model.objects || [], function (i, object) {
             var kinds = where(object);
             if (kinds) {
-                refs.push((types[object.type] || object.type) + ' "' + object.name + '" in "' + object.app +
-                    '" (' + kinds + ')');
+                refs.push((types[object.type] || object.type) + ' ' + quoted(object.name) + ' in ' + quoted(object.app) +
+                    ' (' + kinds + ')');
             }
         });
         $.each(model.apps || [], function (i, app) {
             var kinds = where(app);
-            if (kinds) { refs.push('App "' + app.name + '" (' + kinds + ')'); }
+            if (kinds) { refs.push('App ' + quoted(app.name) + ' (' + kinds + ')'); }
         });
         return refs;
     }
@@ -2858,7 +3047,7 @@ require([
         var discarded = [];
         if (own) { discarded.push(plural(own, 'unsaved change') + ' to it'); }
         if (imports) { discarded.push(plural(imports, 'unsaved tick') + (imports === 1 ? ' that imports' : ' that import') + ' it'); }
-        var lines = ['Staged the deletion of "' + name + '". Save to delete it.' +
+        var lines = ['Staged the deletion of ' + quoted(name) + '. Save to delete it.' +
             (discarded.length ? ' Discarded ' + discarded.join(' and ') + '.' : '')];
         if (state.roleFilter && !roleFilterMatches(name)) {
             lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');
@@ -2877,7 +3066,7 @@ require([
         if (state.busy) { return; }
         var name = this.getAttribute('data-role');
         delete state.deleteRoles[name];
-        state.message = { kind: 'info', lines: ['Undid the deletion of "' + name + '".'] };
+        state.message = { kind: 'info', lines: ['Undid the deletion of ' + quoted(name) + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
         var left = wrap ? wrap.scrollLeft : 0;

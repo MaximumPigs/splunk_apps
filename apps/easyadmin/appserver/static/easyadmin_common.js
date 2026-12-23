@@ -307,6 +307,32 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return inputs;
     }
 
+    var cellReasons = 0;    // numbers the ids of the hidden reasons
+
+    // Says why a grid cell is shaded or locked, or takes that back when `why` is ''. The title is
+    // the hover text. The keyboard is on the box, and a screen reader does not read the cell's title
+    // from there, so the same words are the box's description, from a hidden span. The span goes
+    // after the box: rowCells and columnCells take the box to be the cell's first child.
+    function explainCell(td, input, why) {
+        var note = input.nextSibling;
+        if (!why) {
+            td.removeAttribute('title');
+            if (note) {
+                td.removeChild(note);
+                input.removeAttribute('aria-describedby');
+            }
+            return;
+        }
+        td.setAttribute('title', why);
+        if (!note) {
+            cellReasons += 1;
+            note = el('span', 'ea-sr-only ea-cell-why').attr('id', 'ea-cell-why-' + cellReasons)[0];
+            td.appendChild(note);
+            input.setAttribute('aria-describedby', note.getAttribute('id'));
+        }
+        note.textContent = why;
+    }
+
     function updateLineBox(box, inputs, cellEligible) {
         var ticked = 0;
         var eligible = 0;
@@ -669,6 +695,18 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return text;
     }
 
+    // A name (or a filter, or a box's label) inside a page's message: quoted, so one that is an
+    // ordinary word ("user") still reads as a name. For words only: the quotes that make a filter
+    // an exact name are part of what the filter means and do not come from here.
+    function quoted(name) {
+        return '"' + name + '"';
+    }
+
+    // '"A", "B", "C"'
+    function quotedList(names) {
+        return $.map(names, quoted).join(', ');
+    }
+
     // "A", "B" or "C": how the pages name the boxes to untick, the way their labels read.
     function orList(names) {
         if (names.length < 2) { return names.join(''); }
@@ -928,6 +966,74 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             per_role: perRole,
             default_app: defaultApp
         };
+    }
+
+    // ------------------------------------------------- what splunkd will report as imported
+
+    // The settings splunkd reports an imported_<field> for, and how it combines the roles reached.
+    // Observed on Splunk 10.6.1 (tests/live/easyadmin/test_easyadmin_imported_live.py holds each rule
+    // against splunkd). It reports none for a default app or for the two cumulative quotas.
+    var IMPORTED_RULES = {
+        srchJobsQuota: 'quota', rtSrchJobsQuota: 'quota', srchDiskQuota: 'quota',
+        srchTimeWin: 'window', srchTimeEarliest: 'earliest', srchFilter: 'filter',
+        srchFederatedProvidersAllowed: 'union', srchFederatedProvidersDefault: 'union'
+    };
+
+    // splunkd's order, by code point. JavaScript's own is by UTF-16 unit, which puts a character
+    // beyond the basic plane before U+E000 to U+FFFF.
+    function byCodePoint(a, b) {
+        var i = 0;
+        while (i < a.length && i < b.length) {
+            var x = a.codePointAt(i);
+            var y = b.codePointAt(i);
+            if (x !== y) { return x - y; }
+            i += x > 0xffff ? 2 : 1;
+        }
+        return a.length - b.length;
+    }
+
+    // What splunkd will report as imported_<field> for a role that reaches `sources`: one
+    // {role, value} for each role reached through imported_roles at any depth, never the role
+    // itself, the value in the model's shape. Text or a list, like the model's `imported`; null for
+    // a field with no rule, and for a number that is not a whole one.
+    // This is what splunkd *reports*, not what a user is held to, so combineLimit is no help: here a
+    // 0 on either time field is reported as -1, and the earliest time is not a limit at all but the
+    // value of whichever role comes last by name.
+    function importedSetting(field, sources) {
+        var rule = hasOwn(IMPORTED_RULES, field) ? IMPORTED_RULES[field] : null;
+        var i;
+        if (!rule) { return null; }
+        if (rule === 'union' || rule === 'filter') {
+            var seen = newMap();
+            var found = [];
+            var add = function (item) {
+                if (item !== '' && !seen[item]) { seen[item] = true; found.push(item); }
+            };
+            for (i = 0; i < sources.length; i += 1) {
+                if (rule === 'filter') {
+                    add(textOf(sources[i].value));
+                } else {
+                    listOf(sources[i].value).forEach(add);
+                }
+            }
+            found.sort(byCodePoint);
+            return rule === 'union' ? found : found.join(' OR ');
+        }
+        var numbers = [];
+        var last = null;
+        for (i = 0; i < sources.length; i += 1) {
+            var text = textOf(sources[i].value);
+            if (!/^-?[0-9]+$/.test(text)) { return null; }
+            numbers.push(Number(text));
+            if (!last || byCodePoint(sources[i].role, last.role) > 0) {
+                last = {role: sources[i].role, number: Number(text)};
+            }
+        }
+        if (rule === 'earliest') { return String(last && last.number > 0 ? last.number : -1); }
+        var unlimited = numbers.indexOf(0) >= 0;
+        var highest = numbers.reduce(function (a, b) { return Math.max(a, b); }, 0);
+        if (rule === 'quota') { return String(unlimited ? 0 : highest); }
+        return String(unlimited || highest === 0 ? -1 : highest);
     }
 
     // ------------------------------------------------------ review before saving
@@ -1798,6 +1904,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         setSelectBox: setSelectBox,
         rowCells: rowCells,
         columnCells: columnCells,
+        explainCell: explainCell,
         updateLineBox: updateLineBox,
         refreshSelectBoxes: refreshSelectBoxes,
         lineChanged: lineChanged,
@@ -1811,6 +1918,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         afterPress: afterPress,
         csvCell: csvCell,
         csvText: csvText,
+        quoted: quoted,
+        quotedList: quotedList,
         orList: orList,
         pad: pad,
         copyName: copyName,
@@ -1845,6 +1954,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         parseList: parseList,
         settingProblem: settingProblem,
         globMatch: globMatch,
-        effectiveAccess: effectiveAccess
+        effectiveAccess: effectiveAccess,
+        importedSetting: importedSetting
     };
 });

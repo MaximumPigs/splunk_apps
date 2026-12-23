@@ -70,12 +70,12 @@ class UsersGateway(roles_rest.SplunkdGateway):
     def list_users(self):
         # count=0 lifts the default page size of 30. splunkd lists only the
         # users the caller may see, which is all the page shows.
-        return self._entries(self._request("/services/authentication/users",
-                                           getargs={"count": 0}))
+        return self._entries(self._read("/services/authentication/users",
+                                        getargs={"count": 0}))
 
     def get_user(self, name):
         try:
-            entries = self._entries(self._request(
+            entries = self._entries(self._read(
                 "/services/authentication/users/%s" % quote(name, safe="")))
         except core.GatewayError as error:
             if error.status != 404:

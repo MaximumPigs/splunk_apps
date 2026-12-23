@@ -406,7 +406,7 @@ def test_a_non_text_field_is_a_400_not_a_crash():
     refused([{"user": "u", "field": {"a": 1}}], "must be a name")
 
 
-@pytest.mark.parametrize("name", [".", "..", "a\nb"])
+@pytest.mark.parametrize("name", [".", "..", "a\nb", "a\ud800"])
 def test_user_names_that_climb_a_path_or_break_a_log_line_are_refused(name):
     refused([action(name, "unlock")], "user")
 

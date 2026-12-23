@@ -210,7 +210,9 @@ is exported.
   inheritance in CSV** on, each attribute is followed by an
   `<attribute> (imported)` column holding what the imported roles provide.
   A list, such as several providers, is written as one cell with the values
-  separated by commas.
+  separated by commas. These columns hold the saved values too: when unsaved
+  changes make the page show other `imported` values, the message after the
+  export says how many.
 - Every tab has a `user count` column after `role`: how many users hold the role
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
@@ -242,7 +244,9 @@ closes again on the next visit. The text below says the same in full.
 - **Shaded** means the role already has the item without listing it. It may
   come from an imported role (including roles further up the inheritance
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. Unticking cannot remove inherited
+  Hover over the cell for the reason. A shaded box, and one that a staged
+  deletion locks, also has the cell's hover text as its accessible
+  description, for screen readers. Unticking cannot remove inherited
   access: change the role it comes from.
 - **Shading follows unsaved changes.** It shows what the role will have after
   Save, not what is saved. Untick an entry a role lists itself and also gets
@@ -317,8 +321,8 @@ be seen and removed:
 ### Settings tabs
 
 Each field holds the value set on the role itself. Beneath it, **imported**
-shows the value the role's imported roles provide, where there is one. List
-settings are edited comma-separated. The two time fields accept negative
+shows what the role's imported roles provide, where there is something (see
+"Imported values" below). List settings are edited comma-separated. The two time fields accept negative
 numbers, since Splunk uses `-1` for "unset" (a stock `user` role has
 `srchTimeWin = -1`). The four search job limits and the disk space limit take
 `0` or more: splunkd refuses a negative one, `-0` included, and refuses that
@@ -336,6 +340,37 @@ was; the **Save** count and the tab counts drop by one. Tick boxes on the
 checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
+
+**Imported values.** With nothing unsaved, the `imported` line and its hover
+text are exactly what Splunk reports for the role. They follow unsaved changes:
+ticking or unticking an import (on this role or on one it imports), staging a
+deletion, **New role** or **Clone**, and typing a value on an imported role all
+change the line at once to what Splunk will report after **Save**, and hovering
+a changed line also gives the saved value, if there was one. A role staged for deletion shows none, and a new
+role shows none until it imports a role. A role that imports nothing reports
+`0` for the search and disk limits and `-1` for the two times, so that is what
+its lines read.
+
+What Splunk reports, over every role reached through imports at any depth and
+never the role itself (seen on Splunk 10.6.1):
+
+| Setting | The `imported` value |
+| --- | --- |
+| User and real-time user search limits, disk space limit | The highest value; `0` when any of them is `0`. |
+| Role search time window limit | The highest value above `0`; `-1` when any of them is `0` or none is above it. |
+| Earliest searchable event time | The value of the imported role that comes **last by name**, not the highest; `-1` when that is `0` or negative. It repeats Splunk's report: the limit a user is held to differs (see "A user's effective access"). |
+| Search filter | The different filters that are not empty, sorted and joined with ` OR `. |
+| Federated providers | Every provider any of them lists, sorted. |
+| Default app, standard and real-time role search limits | Splunk reports none, so there is no line. |
+
+Where unsaved changes affect a value that cannot be worked out, the page says so
+instead of guessing:
+`imported (may change on Save): 3`, where `3` is the saved value, or
+`imported: not known until you save` when there is none. That happens when the
+role imports a new role whose limits or providers Splunk will choose (its filter
+is known: it has none) or a role your account cannot see. Before using a rule
+the page also checks it against what Splunk reports for your saved roles; on a
+Splunk that combines that setting otherwise it says the same.
 
 **Default app.** On the Resources tab a role's **Default app** is a list, not free text:
 `(not set)`, then the apps your account can see, sorted ignoring case, disabled and hidden apps
@@ -468,6 +503,7 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   one of those, they are all listed together as the attributes.
 - **A staged role can be imported** by an existing role, or import another staged role, in
   the same save: it appears as a column on the Inheritance tab, marked `new role`.
+  On the settings tabs the `imported` lines of both sides follow (see "Settings tabs").
 - **Export CSV** never contains a staged role, and its message says how many unsaved
   changes were left out. **Hide rows with no ticks** never hides a staged role.
 - Create and clone use your own session, so Splunk's own checks decide: a user with
@@ -674,7 +710,8 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   that is disabled (a user's last role).
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
-  (hover for the reason). A user's last ticked role cannot be unticked, because
+  (hover for the reason, which is also the box's accessible description, for
+  screen readers). A user's last ticked role cannot be unticked, because
   Splunk refuses a user with no role. The key above the grid shows a sample of
   ticked, shaded and outlined cells, and a `read-only` sample when at least one
   listed user is read-only; "Click a user's name to see what they can search and
@@ -882,9 +919,9 @@ searched (the live tests repeat it), and the panel applies only these rules:
 | Default app | Not inherited through imports. The user's own value wins, otherwise the first of the user's own roles, in name order, that sets one, otherwise `launcher`. |
 
 The time limits are worked out from each role's own values over the whole import chain, not from
-the `imported_` fields Splunk reports: for a role that imports one role at 3600 and one at -1,
-Splunk reported `imported_srchTimeEarliest` as -1 on one run (and 3600 on another), yet a user holding
-it was held to 3600 seconds either way.
+the `imported_` fields Splunk reports: Splunk's `imported_srchTimeEarliest` is the value of the
+imported role that comes last by name, so a role that imports one role at 3600 and one at -1
+reports -1 when the second sorts last, yet a user holding it was held to 3600 seconds.
 With no unsaved role or default app change the default app shown is the one Splunk reports for the user.
 
 ### Exporting a users tab to CSV
@@ -901,8 +938,16 @@ the server, and read-only users can use it too.
   default), `last_successful_login` (the time of the last successful sign-in as ISO 8601
   UTC to the second, such as `2026-12-14T10:26:21Z`, or `never`, or `not reported`) and
   `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
-  on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user
-  gets in the end. **Next sign-in** is not exported: Splunk does not report it.
+  on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user's
+  saved roles give, also for a user who has set one of their own. So the app a user
+  gets is `defaultApp` where that is filled in, and this column otherwise. For a user
+  with an app of their own, Splunk reports that app as the default, so the page works
+  this column out from the roles, naming `launcher` when none of them sets one. It is
+  left blank when one of that user's roles is not in the role list the page was given,
+  because the roles' app cannot be worked out then. Before version 1.54.1 the column
+  held the user's own app for such users, so a script that reads it as the app a user
+  gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
+  does not report it.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
 - The export follows **Filter users** and **Not signed in for N days**: only the users
@@ -2069,6 +2114,15 @@ index=_internal source=*easyadmin.log
 ## REST endpoints
 
 Each page is backed by one endpoint, which can also be scripted.
+
+An answer from splunkd that the app cannot read (an entry without a name or without its content, for
+example) counts as a failed request. The message is `splunkd returned an unexpected answer for
+<path>; see easyadmin.log on the search head`, where `<path>` is the splunkd path that was asked
+for, and the log says what was wrong with the answer without quoting it. The endpoint answers
+HTTP 502, or carries on where it already does when a list fails (for example Role management's user
+counts and app choice, or App management's list of one object type). A save does not change a role,
+user, index or object it could not read: it reports that one as failed and goes on with the rest.
+When the unreadable answer is to the check after a write, the write has already been made.
 
 ### Role management
 

@@ -128,41 +128,71 @@ class SplunkdGateway(object):
         except ValueError:
             raise core.GatewayError("splunkd returned a non-JSON response for %s" % path)
 
+    def _read(self, path, getargs=None):
+        """The entries of splunkd's answer to a GET, or a GatewayError when it has another shape.
+
+        Every entry needs a text name and a content object, and its id, acl, links and fields must
+        have their usual types where present (see _entry_fault). One bad entry refuses the whole
+        answer. It is not skipped, nor its content read as empty, because a save applies deltas to
+        these answers (a role read as holding nothing is written with only the new grant), a
+        deletion counts a role's users from them (a user left out could lose their last role, which
+        deletes them) and a 404 means the role is gone.
+        """
+        document = self._request(path, getargs=getargs)
+        entries = document.get("entry") if isinstance(document, dict) else None
+        fault = None
+        if not isinstance(document, dict):
+            fault = "the answer is a %s" % type(document).__name__
+        elif not isinstance(entries, list):
+            fault = "its entry list is a %s" % type(entries).__name__
+        else:
+            for position, entry in enumerate(entries):
+                wrong = _entry_fault(entry)
+                if wrong:
+                    fault = "entry %d %s" % (position, wrong)
+                    break
+        if fault:
+            # Type names and a position only: nothing from the answer goes to the log or the page.
+            logger.warning("Unexpected answer from splunkd for %s: %s", path, fault)
+            # A clause, not a sentence: the pages put it inside their own.
+            raise core.GatewayError("splunkd returned an unexpected answer for %s; "
+                                    "see easyadmin.log on the search head" % path, status=502)
+        return entries
+
     @staticmethod
-    def _entries(document):
-        return [{"name": entry.get("name"), "content": entry.get("content") or {}}
-                for entry in document.get("entry") or []]
+    def _entries(entries):
+        return [{"name": entry["name"], "content": entry["content"]} for entry in entries]
 
     def list_roles(self):
         # count=0 lifts the default page size of 30; the page shows every role.
-        return self._entries(self._request("/services/authorization/roles", getargs={"count": 0}))
+        return self._entries(self._read("/services/authorization/roles", getargs={"count": 0}))
 
     def list_apps(self):
         # count=0 lifts the default page size. The list includes disabled and hidden apps (as
         # splunkd accepts them as a default app) but only those the caller may read.
-        return self._entries(self._request("/services/apps/local", getargs={"count": 0}))
+        return self._entries(self._read("/services/apps/local", getargs={"count": 0}))
 
     def list_users(self):
         # Role management counts holders from this. count=0 lifts the page size of 30, and f=roles
         # drops each user's ~250 capabilities, which the counts do not need (observed with
         # | rest). UsersGateway overrides this without f: User management needs every field.
-        return self._entries(self._request("/services/authentication/users",
-                                           getargs={"count": 0, "f": "roles"}))
+        return self._entries(self._read("/services/authentication/users",
+                                        getargs={"count": 0, "f": "roles"}))
 
     def list_indexes(self):
         # datatype=all includes metrics indexes, which the default omits.
-        return self._entries(self._request(
+        return self._entries(self._read(
             "/services/data/indexes", getargs={"count": 0, "datatype": "all"}))
 
     def list_capabilities(self):
         # One entry whose content.capabilities lists every capability splunkd
         # defines, including those added by installed apps (249 on 10.6.1).
-        entries = self._entries(self._request("/services/authorization/capabilities"))
+        entries = self._entries(self._read("/services/authorization/capabilities"))
         return core.as_list(entries[0]["content"].get("capabilities")) if entries else []
 
     def _context_content(self):
         """The caller's authentication/current-context content, or {} when none."""
-        entries = self._entries(self._request("/services/authentication/current-context"))
+        entries = self._entries(self._read("/services/authentication/current-context"))
         return entries[0]["content"] if entries else {}
 
     def caller_capabilities(self):
@@ -179,7 +209,7 @@ class SplunkdGateway(object):
 
     def get_role(self, name):
         try:
-            entries = self._entries(self._request(
+            entries = self._entries(self._read(
                 "/services/authorization/roles/%s" % quote(name, safe="")))
         except core.GatewayError as error:
             if error.status != 404:
@@ -305,6 +335,35 @@ class SplunkdGateway(object):
         postargs = self._postargs(fields)
         postargs["name"] = name
         self._request("/services/authorization/roles", method="POST", postargs=postargs)
+
+
+def _entry_fault(entry):
+    """What is wrong with one entry of a splunkd answer, or None."""
+    if not isinstance(entry, dict):
+        return "is a %s" % type(entry).__name__
+    name = entry.get("name")
+    if not isinstance(name, str) or not name:
+        return "has no text name"
+    if not core.is_encodable(name):
+        return "has a name that is not valid text"
+    if not isinstance(entry.get("content"), dict):
+        return "has no content object"
+    for key in ("acl", "links", "fields"):
+        value = entry.get(key)
+        if value is not None and not isinstance(value, dict):
+            return "has a %s as its %s" % (type(value).__name__, key)
+    # The parts of those the app management page takes apart: one object it cannot read would
+    # otherwise fail the whole page. splunkd leaves out, or nulls, what an object has none of.
+    if not isinstance(entry.get("id"), (str, type(None))):
+        return "has a %s as its id" % type(entry["id"]).__name__
+    perms = (entry.get("acl") or {}).get("perms")
+    if perms is not None and not isinstance(perms, dict):
+        return "has a %s as its acl.perms" % type(perms).__name__
+    for key in ("required", "optional", "wildcard"):
+        names = (entry.get("fields") or {}).get(key)
+        if names is not None and not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+            return "has something other than a list of names as its fields.%s" % key
+    return None
 
 
 def _read_default_authorize(path, etc_real):

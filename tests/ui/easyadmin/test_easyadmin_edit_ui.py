@@ -1957,6 +1957,34 @@ def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(open
     assert not cell.get_attribute("title")
 
 
+def test_a_shaded_or_locked_box_is_described_with_the_cells_reason(open_view, sandbox):
+    """The browser's accessible description of a box is what its cell's hover text says (item 311)."""
+    parent = sandbox.create_role(label="easyadmin_ui_dp", srchIndexesAllowed="main")
+    child = sandbox.create_role(label="easyadmin_ui_dk", imported_roles=parent)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    box = _box(page, child, "main")
+    inherited = "Inherited from an imported role"
+    expect(box).to_have_accessible_description(inherited)
+    # The words are for a screen reader only: they take no room, and they sit inside the grid's own
+    # scroll box, so those of the far rows and columns cannot stretch the page.
+    hidden = _cell(box).locator(".ea-cell-why")
+    assert hidden.bounding_box()["width"] <= 1
+    assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
+    box.check()
+    expect(box).to_have_accessible_description("")
+    box.uncheck()
+    expect(box).to_have_accessible_description(inherited)
+    page.locator('%s .ea-delete[data-role="%s"]' % (ROOT, parent)).click()
+    page.locator(ROOT + " .ea-delete-panel .ea-delete-none").wait_for()
+    page.locator(ROOT + " .ea-delete-stage").click()
+    own = _box(page, parent, "main")
+    expect(own).to_have_accessible_description("%s is staged for deletion." % parent)
+    expect(_box(page, child, "main")).to_have_accessible_description("")
+    page.locator(ROOT + " .ea-discard-delete").click()
+    expect(_box(page, parent, "main")).to_have_accessible_description("")
+    expect(_box(page, child, "main")).to_have_accessible_description(inherited)
+
+
 def test_ticking_an_import_shades_what_it_gives_without_a_save(open_view, sandbox):
     """Staging an import shades its capabilities on the Capabilities tab and its imports on Inheritance."""
     plain = sandbox.create_role(label="easyadmin_ui_plain", srchIndexesAllowed="main")
@@ -2008,3 +2036,140 @@ def test_the_page_shades_what_the_server_says_when_nothing_is_staged(open_view, 
                 assert shaded == bool(expected), (tab["id"], field["name"], role, item, title, expected)
                 if expected:
                     assert same_reason(title, expected), (role, item, title, expected)
+
+
+# ------------------------------------------- "imported:" values follow what is staged (item 313)
+
+# Each box's role and setting, the line under it and the cell's hover text.
+_IMPORTED_JS = """inputs => inputs.map(input => {
+    const cell = input.closest('td'), line = cell.querySelector('.ea-imported');
+    return [input.getAttribute('data-role'), input.getAttribute('data-field'),
+            line ? line.textContent : '', cell.getAttribute('title') || ''];
+})"""
+
+_IMPORTED_VALUES = {
+    "srchJobsQuota": "7", "rtSrchJobsQuota": "9", "srchDiskQuota": "250", "srchTimeWin": "3600",
+    "srchTimeEarliest": "86400", "srchFilter": "host=splktest_imported",
+    "srchFederatedProvidersAllowed": "splktest_prov_a", "srchFederatedProvidersDefault": "splktest_prov_b",
+}
+
+
+def _imported_lines(page, role=None):
+    """{(role, field): (line, hover text)} on the settings tab on show."""
+    drawn = page.locator(ROOT + " table.ea-settings .ea-setting-input").evaluate_all(_IMPORTED_JS)
+    assert drawn
+    return dict(((r, field), (line, title)) for r, field, line, title in drawn
+                if (line or title) and role in (None, r))
+
+
+def _imported_line(page, role, field):
+    return _cell(_setting(page, role, field)).locator(".ea-imported")
+
+
+def _settings_tabs(client):
+    model = client.request("GET", "/services/easyadmin/roles")
+    return [tab for tab in model["tabs"] if tab["type"] == "settings"]
+
+
+def test_the_imported_lines_are_the_servers_when_nothing_is_staged(open_view, sandbox):
+    """On real splunkd, every line and hover text on the three tabs is what the endpoint answered."""
+    parent = sandbox.create_role(label="easyadmin_ui_ip", **_IMPORTED_VALUES)
+    sandbox.create_role(label="easyadmin_ui_ic", imported_roles=parent)
+    tabs = _settings_tabs(sandbox.client)
+    assert len(tabs) == 3
+    page = open_view(APP, VIEW, ready=READY)
+    for tab in tabs:
+        _open_tab(page, tab["label"])
+        expected = {}
+        for role, fields in tab["values"].items():
+            for field, loaded in fields.items():
+                value = loaded["imported"]
+                value = ", ".join(value) if isinstance(value, list) else value
+                if value not in (None, ""):
+                    expected[(role, field)] = ("imported: " + value, "From imported roles: " + value)
+        assert expected and _imported_lines(page) == expected, tab["id"]
+
+
+def test_a_ticked_import_shows_its_values_before_the_save_as_splunk_reports_them_after(open_view, sandbox):
+    parent = sandbox.create_role(label="easyadmin_ui_ip", **_IMPORTED_VALUES)
+    child = sandbox.create_role(label="easyadmin_ui_ic", srchIndexesAllowed="main")
+    tabs = _settings_tabs(sandbox.client)
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Resources")
+    expect(_imported_line(page, child, "srchJobsQuota")).to_have_text("imported: 0")
+    _open_tab(page, "Inheritance")
+    _box(page, child, parent, field="imported_roles").check()
+
+    before = {}
+    for tab in tabs:
+        _open_tab(page, tab["label"])
+        before.update(_imported_lines(page, child))
+    assert dict((field, line) for (_role, field), (line, _title) in before.items()) == \
+        dict((field, "imported: " + value) for field, value in _IMPORTED_VALUES.items())
+    assert before[(child, "srchJobsQuota")][1] == "From imported roles after Save: 7. Saved now: 0."
+    assert before[(child, "srchFilter")][1] == "From imported roles after Save: host=splktest_imported."
+
+    _save(page)
+    content = sandbox.client.request("GET", "/services/authorization/roles/" + child)["entry"][0]["content"]
+    after = {}
+    for tab in tabs:
+        _open_tab(page, tab["label"])
+        after.update(_imported_lines(page, child))
+    assert dict((key, line) for key, (line, _title) in after.items()) == \
+        dict((key, line) for key, (line, _title) in before.items())
+    for (_role, field), (line, title) in after.items():
+        value = content["imported_" + field]
+        value = ", ".join(value) if isinstance(value, list) else str(value)
+        assert (line, title) == ("imported: " + value, "From imported roles: " + value), field
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_imported_values_follow_typed_values_and_staged_roles(open_view, sandbox, shot, theme):
+    """A value typed on an imported role, and the two ways a value cannot be known before a save."""
+    parent = sandbox.create_role(label="easyadmin_ui_ip", srchJobsQuota="7", rtSrchJobsQuota="9",
+                                 srchFilter="host=splktest_a_long_search_filter_that_does_not_fit_under_its_field")
+    child = sandbox.create_role(label="easyadmin_ui_ic", imported_roles=parent)
+    page = open_view(APP, VIEW, theme=theme, ready=READY)
+    _draw_palette(page, theme)
+    _role_filter(page, "splktest_")
+    _open_tab(page, "Resources")
+    line = _imported_line(page, child, "srchJobsQuota")
+    expect(line).to_have_text("imported: 7")
+
+    # Typed and left: the importer's line follows at once, and the x puts it back.
+    _setting(page, parent, "srchJobsQuota").fill("11")
+    _setting(page, parent, "srchJobsQuota").press("Tab")
+    expect(line).to_have_text("imported: 11")
+    expect(_cell(_setting(page, child, "srchJobsQuota"))).to_have_attribute(
+        "title", "From imported roles after Save: 11. Saved now: 7.")
+    expect(_imported_line(page, child, "rtSrchJobsQuota")).to_have_text("imported: 9")
+    # A real click on the x, which the line's redraw must not move from under the pointer.
+    page.locator('%s .ea-discard-one[data-role="%s"]' % (ROOT, parent)).click()
+    expect(line).to_have_text("imported: 7")
+
+    # A new role has no values until Splunk picks them.
+    for name, imported in (("splktest_ui_new_a", None), ("splktest_ui_new_b", "splktest_ui_new_a")):
+        page.locator(ROOT + " .ea-new-role-open").click()
+        page.locator(ROOT + " input.ea-new-role-name").fill(name)
+        page.locator(ROOT + " .ea-new-role-stage").click()
+        if imported:
+            _open_tab(page, "Inheritance")
+            _box(page, name, imported, field="imported_roles").check()
+    _box(page, child, "splktest_ui_new_a", field="imported_roles").check()
+    _open_tab(page, "Resources")
+    _draw_palette(page, theme)
+    expect(line).to_have_text("imported (may change on Save): 7")
+    unknown = _imported_line(page, "splktest_ui_new_b", "srchJobsQuota")
+    expect(unknown).to_have_text("imported: not known until you save")
+    # Neither short sentence is cut by the line's width.
+    for locator in (line, unknown):
+        assert locator.evaluate("node => node.scrollWidth <= node.clientWidth"), locator.inner_text()
+    shot(page, "imported-unsaved-resources-" + theme)
+    _open_tab(page, "Restrictions")
+    _draw_palette(page, theme)
+    long = _imported_line(page, child, "srchFilter")
+    expect(long).to_contain_text("imported: host=splktest_a_long_search_filter")
+    shot(page, "imported-unsaved-restrictions-" + theme)
+    _open_tab(page, "Providers")
+    _draw_palette(page, theme)
+    shot(page, "imported-unsaved-providers-" + theme)

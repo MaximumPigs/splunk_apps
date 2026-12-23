@@ -126,33 +126,32 @@ class AppsGateway(roles_rest.SplunkdGateway):
     """The splunkd calls easyadmin_apps_core needs, made as the calling user."""
 
     @staticmethod
-    def _full_entries(document):
+    def _full_entries(entries):
         # The page needs each object's acl and links as well as its content:
         # the links say whether splunkd will move or delete it.
-        return [{"name": entry.get("name"), "id": entry.get("id"),
+        return [{"name": entry["name"], "id": entry.get("id"),
                  "acl": entry.get("acl") or {}, "links": entry.get("links") or {},
                  # Which fields the endpoint accepts on create: a copy sends these.
                  "fields": entry.get("fields") or {},
-                 "content": entry.get("content") or {}}
-                for entry in document.get("entry") or []]
+                 "content": entry["content"]}
+                for entry in entries]
 
     @staticmethod
-    def _app_entries(document):
+    def _app_entries(entries):
         # Own list, not SplunkdGateway._entries (the role page uses that and
         # needs no acl): the page shows each app's own permissions.
-        return [{"name": entry.get("name"), "content": entry.get("content") or {},
-                 "acl": entry.get("acl") or {}}
-                for entry in document.get("entry") or []]
+        return [{"name": entry["name"], "content": entry["content"], "acl": entry.get("acl") or {}}
+                for entry in entries]
 
     def list_apps(self):
-        return self._app_entries(self._request("/services/apps/local", getargs={"count": 0}))
+        return self._app_entries(self._read("/services/apps/local", getargs={"count": 0}))
 
     def get_app(self, name):
         """One app as list_apps gives it, or GatewayError 404."""
         # ``name`` is checked by easyadmin_apps_core.parse_app_acls and quoted
         # here, so it cannot change the path.
         try:
-            entries = self._app_entries(self._request("/services/apps/local/%s" % quote(name, safe="")))
+            entries = self._app_entries(self._read("/services/apps/local/%s" % quote(name, safe="")))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -172,21 +171,21 @@ class AppsGateway(roles_rest.SplunkdGateway):
         # private ones included. f=disabled trims content to one field: a
         # dashboard's content holds its whole source, which the list does not
         # need (the details panel fetches one object in full).
-        return self._full_entries(self._request(
+        return self._full_entries(self._read(
             "/servicesNS/-/-/%s" % endpoint, getargs={"count": 0, "f": "disabled"}))
 
     def list_objects_full(self, endpoint):
         # As list_objects but with every field: a props-based object's stanza
         # and line are in its content, which f=disabled drops. Only the export
         # asks, for the five props types, whose content is small.
-        return self._full_entries(self._request("/servicesNS/-/-/%s" % endpoint, getargs={"count": 0}))
+        return self._full_entries(self._read("/servicesNS/-/-/%s" % endpoint, getargs={"count": 0}))
 
     def list_role_names(self):
-        return [e["name"] for e in self._entries(self._request(
+        return [e["name"] for e in self._entries(self._read(
             "/services/authorization/roles", getargs={"count": 0, "f": "imported_roles"}))]
 
     def list_user_names(self):
-        return [e["name"] for e in self._entries(self._request(
+        return [e["name"] for e in self._entries(self._read(
             "/services/authentication/users", getargs={"count": 0, "f": "realname"}))]
 
     def current_context(self):
@@ -234,7 +233,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
         # type and quoted parts, never taken from the request as is.
         getargs = {} if full else {"f": "disabled"}
         try:
-            entries = self._full_entries(self._request(path, getargs=getargs))
+            entries = self._full_entries(self._read(path, getargs=getargs))
         except core.GatewayError as error:
             if error.status != 404:
                 raise

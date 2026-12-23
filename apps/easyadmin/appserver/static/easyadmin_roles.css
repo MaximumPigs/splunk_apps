@@ -198,6 +198,22 @@
     padding: 0 16px 16px 0;
     border: 1px solid var(--ea-border);
     background: var(--ea-bg);
+    /* The containing block for the cells' hidden reasons (.ea-sr-only, absolute): without it those
+       of rows and columns scrolled out of this box would stretch the whole page. */
+    position: relative;
+}
+
+/* Heard, not seen: why a cell is shaded or locked, as its box's description. */
+#easyadmin-roles .ea-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
 }
 
 #easyadmin-roles .ea-table {

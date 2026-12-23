@@ -394,6 +394,34 @@ def test_shared_helpers_are_not_copied_back(js):
     assert not copied
 
 
+# A string that ends in a double quote and has a value added to it, or one that starts with a double
+# quote and is added to a value.
+HAND_QUOTING = re.compile("\"'\\s*\\+|\\+\\s*'\"")
+# The places that write the quotes themselves on purpose, by their exact text. Each must still be there.
+# Runs when easyadmin_common.js may be the script that did not load.
+BOOT_QUOTES = r"""'the script "' + missing.join('", "') + '" did not load. '"""
+MANAGEMENT_PAGES = ["easyadmin_apps.js", "easyadmin_indexes.js", "easyadmin_roles.js", "easyadmin_users.js"]
+OWN_QUOTES = {js: [BOOT_QUOTES] for js in MANAGEMENT_PAGES}
+# Not message wording: in Filter roles the quotes ask for an exact name (exactRoleFilter).
+OWN_QUOTES["easyadmin_users.js"].append(r"""'"' + wanted + '"'""")
+PAGE_SCRIPTS = sorted(name for name in os.listdir(STATIC)
+                      if name.endswith(".js") and name != "easyadmin_common.js")
+
+
+@pytest.mark.parametrize("js", PAGE_SCRIPTS)
+def test_page_scripts_leave_quoting_a_name_to_the_shared_helper(js):
+    """Item 333: the quotes round a name in a message come from common.quoted or quotedList, so the
+    style is kept in one place."""
+    with open(os.path.join(STATIC, js), encoding="utf-8") as handle:
+        source = handle.read()
+    for allowed in OWN_QUOTES.get(js, []):
+        assert source.count(allowed) == 1, "a stale exception: %s" % allowed
+        source = source.replace(allowed, "")
+    found = ["%s:%d: %s" % (js, number, line.strip())
+             for number, line in enumerate(source.split("\n"), 1) if HAND_QUOTING.search(line)]
+    assert not found, "use common.quoted or common.quotedList:\n" + "\n".join(found)
+
+
 def test_the_shared_script_holds_the_request_cap_and_its_test_hook():
     """Item 153: the User management page refuses an oversized save before sending it, using the
     cap kept in easyadmin_common.js. It must equal the server's 16 MiB and keep the hook name the
@@ -592,6 +620,16 @@ def test_the_column_under_the_pointer_is_tinted_like_the_row(css, page):
     assert _background(css, root + " td") == ["transparent"]
     assert _background(css, root + " th") == ["var(--ea-bg)"]
     assert _background(css, "#easyadmin-%s .ea-table-wrap" % page) == ["var(--ea-bg)"]
+
+
+@pytest.mark.parametrize("page", ["roles", "users"])
+def test_the_hidden_reasons_of_a_grid_stay_inside_its_scroll_box(page):
+    """Item 311: every shaded cell holds an absolutely positioned reason. Without a containing block on
+    the scroll box, those of far rows and columns stretch the whole page."""
+    css = "easyadmin_%s.css" % page
+    root = "#easyadmin-%s" % page
+    assert _declared(css, root + " .ea-sr-only", "position") == ["absolute"]
+    assert _declared(css, root + " .ea-table-wrap", "position") == ["relative"]
 
 
 @pytest.mark.parametrize("page", ["roles", "users", "indexes", "apps", "changes"])

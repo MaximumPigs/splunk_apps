@@ -55,11 +55,11 @@ class IndexesGateway(roles_rest.SplunkdGateway):
     """The splunkd calls easyadmin_indexes_core needs, made as the calling user."""
 
     @staticmethod
-    def _index_entries(document):
+    def _index_entries(entries):
         # The shared _entries drops acl, and the app an index is defined in (acl.app) and whether
         # the caller may write it (acl.can_write) are what this page needs.
-        return [{"name": entry.get("name"), "content": entry.get("content") or {},
-                 "acl": entry.get("acl") or {}} for entry in document.get("entry") or []]
+        return [{"name": entry["name"], "content": entry["content"], "acl": entry.get("acl") or {}}
+                for entry in entries]
 
     def current_context(self):
         content = self._context_content()
@@ -71,12 +71,12 @@ class IndexesGateway(roles_rest.SplunkdGateway):
 
     def list_indexes(self):
         # count=0 lifts the default page size of 30; datatype=all includes metrics indexes.
-        return self._index_entries(self._request(
+        return self._index_entries(self._read(
             "/services/data/indexes", getargs={"count": 0, "datatype": "all"}))
 
     def get_index(self, name):
         try:
-            entries = self._index_entries(self._request(
+            entries = self._index_entries(self._read(
                 "/services/data/indexes/%s" % quote(name, safe="")))
         except core.GatewayError as error:
             if error.status != 404:
@@ -90,7 +90,7 @@ class IndexesGateway(roles_rest.SplunkdGateway):
     def list_apps(self):
         # The shared list drops acl, and which apps the caller can write (acl.can_write) is what
         # decides where a new index may be created. count=0 lifts the page size of 30.
-        return self._index_entries(self._request("/services/apps/local", getargs={"count": 0}))
+        return self._index_entries(self._read("/services/apps/local", getargs={"count": 0}))
 
     def create_index(self, app, postargs):
         # The new index lives in the app in the path (its acl.app, observed). Quoted: an app name

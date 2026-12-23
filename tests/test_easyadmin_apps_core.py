@@ -390,6 +390,7 @@ def test_get_rejects_an_unknown_type():
     ([{"type": "bogus", "ns": "nobody", "app": "a", "name": "n", "delete": True}], "unknown object type"),
     ([change("macro", "", "search", delete=True)], "name must be a non-empty string"),
     ([change("macro", "m\n", "search", delete=True)], "control characters"),
+    ([change("macro", "m\ud800", "search", delete=True)], "not valid text"),
     ([change("macro", "..", "search", delete=True)], "not a valid name"),
     ([change("macro", "m", "..", delete=True)], "not a valid name"),
     ([change("macro", "m", "search", ns=".", delete=True)], "not a valid name"),

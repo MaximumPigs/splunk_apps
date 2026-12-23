@@ -294,6 +294,18 @@ def plain_refusal(text):
     return text
 
 
+def is_encodable(text):
+    """False for text holding half a surrogate pair, which JSON can carry ("\\ud800").
+
+    It cannot be written as UTF-8, so quoting it into a splunkd path raises UnicodeEncodeError.
+    """
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def as_list(value):
     """Normalise a multi-valued REST field to a list of non-empty strings.
 
@@ -862,9 +874,10 @@ def _clean_setting(value, kind, field, position):
 def _check_role_in_path(name, what):
     """Refuse a role name that would not stay one segment of a splunkd path, or that would split
     a log line. quote(safe="") encodes "/", but leaves a bare "." or ".." as is, which would make
-    it a relative segment of /services/authorization/roles/<name>. The users and apps pages
-    refuse the same."""
-    if name in (".", "..") or any(ord(char) < 32 or ord(char) == 127 for char in name):
+    it a relative segment of /services/authorization/roles/<name>, and it raises on text that is
+    not encodable, part way through a save. The users and apps pages refuse the same."""
+    if (name in (".", "..") or any(ord(char) < 32 or ord(char) == 127 for char in name)
+            or not is_encodable(name)):
         raise EasyAdminError("%s %r is not a role name." % (what, name))
 
 
