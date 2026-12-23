@@ -162,7 +162,11 @@ with unsaved changes shows how many on its label.
 | **Reload** | Fetches the current state again. Pending changes are kept. |
 
 The app follows the light or dark theme chosen in your Splunk account
-preferences. The review warns you when a save changes a role you hold yourself.
+preferences. With Default System Theme, the choice an account that never picked
+a theme has, it follows the light or dark setting of your operating system or
+browser.
+
+The review warns you when a save changes a role you hold yourself.
 
 ### Creating, cloning and deleting roles
 

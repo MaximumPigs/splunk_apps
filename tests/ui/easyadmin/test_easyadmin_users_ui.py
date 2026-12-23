@@ -131,11 +131,12 @@ def users_page(open_view, user, role):
 
 
 def _theme_preference(web, page):
-    """The signed-in user's saved theme ("light", "dark" or None).
+    """The theme the page should be in for the signed-in user ("light", "dark" or None).
 
     Read inside the page, as the browser's own session, the way the page's
     script does it: current-context for the name, then that user's user-prefs.
-    The rule is the page's: only an explicit light or dark counts.
+    The rule is the page's: a saved light or dark, the browser's setting for
+    "system default", and otherwise none.
     """
     stored = page.evaluate(
         """async () => {
@@ -151,8 +152,10 @@ def _theme_preference(web, page):
                               + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
         }"""
     )
-    text = str(stored or "").strip().lower()
-    return text if text in ("light", "dark") else None
+    if stored == "default_system_theme":
+        dark = page.evaluate("() => window.matchMedia('(prefers-color-scheme: dark)').matches")
+        return "dark" if dark else "light"
+    return stored if stored in ("light", "dark") else None
 
 
 # ---------------------------------------------------------------- rendering

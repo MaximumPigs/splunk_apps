@@ -19,6 +19,9 @@
  *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), details_status (optional: with details, an HTTP error status that GET is refused with), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
+ *            system_dark (optional: whether the operating system asks for dark; defines window.matchMedia,
+ *            which answers only (prefers-color-scheme: dark) and throws on any other query, or on every
+ *            query when it is "throws"; absent, there is no window.matchMedia),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector}, {tick: selector, shift: bool} (a person's click on a tick box: it flips and click, with shiftKey, input and change follow), {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
@@ -936,6 +939,14 @@ var windowObject = {
     $: jq,
     jQuery: jq
 };
+if (config.system_dark !== undefined) {
+    windowObject.matchMedia = function (query) {
+        if (config.system_dark === 'throws' || query !== '(prefers-color-scheme: dark)') {
+            throw new Error('matchMedia refused ' + query);
+        }
+        return { matches: config.system_dark };
+    };
+}
 windowObject.window = windowObject;
 windowObject.self = windowObject;
 windowObject.define.amd = true;

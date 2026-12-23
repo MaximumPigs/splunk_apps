@@ -28,12 +28,16 @@ MIB = 1024 * 1024
 
 
 def call(node, tmp_path, cases, common=COMMON):
-    """Run each ``(fn, args[, search])`` in the page script; returns the values, in order."""
+    """Run each ``(fn, args[, search[, media]])`` in the page script; returns the values, in order.
+
+    ``media`` defines the browser's matchMedia for that case (see the runner); without it there is none.
+    """
     config = tmp_path / "helpers.config.json"
     result = tmp_path / "helpers.result.json"
     # ensure_ascii (the default) writes a lone surrogate as an escape, so the file stays valid.
     config.write_text(json.dumps({"cases": [
-        {"fn": c[0], "args": c[1], "search": c[2] if len(c) > 2 else ""} for c in cases]}))
+        dict({"fn": c[0], "args": c[1], "search": c[2] if len(c) > 2 else ""},
+             **({"media": c[3]} if len(c) > 3 else {})) for c in cases]}))
     done = run_node(node, [RUNNER, common, str(config), str(result)])
     assert done.returncode == 0, "the runner itself failed:\n%s%s" % (done.stdout, done.stderr)
     results = json.loads(result.read_text())["results"]
@@ -864,3 +868,43 @@ def test_importedSetting_will_not_guess_from_a_value_that_is_not_a_whole_number(
     assert got == [None] * len(got)
     # A typed "007" is what splunkd will store as 7.
     assert one(node, tmp_path, "importedSetting", "srchJobsQuota", _sources([("a", "007")])) == "7"
+
+
+# ---------------------------------------------------------------- the theme a user wants
+
+NO_MATCH_MEDIA = object()
+
+PREFERRED = [
+    # (saved theme, what the browser's matchMedia answers, the theme wanted)
+    ("light", True, "light"),
+    ("dark", False, "dark"),
+    ("light", NO_MATCH_MEDIA, "light"),
+    ("dark", "throws", "dark"),
+    ("default_system_theme", True, "dark"),
+    ("default_system_theme", False, "light"),
+    # Nothing usable from the browser: no preference, as before the operating system was asked.
+    ("default_system_theme", NO_MATCH_MEDIA, None),
+    ("default_system_theme", "throws", None),
+    ("default_system_theme", None, None),
+    ("default_system_theme", "true", None),
+    ("default_system_theme", 1, None),
+    # Only Splunk's own "system default" value follows the operating system.
+    ("default", True, None),
+    ("", True, None),
+    (None, True, None),
+    (7, True, None),
+    ({"theme": "dark"}, True, None),
+    (["dark"], True, None),
+    ("Dark", True, None),
+    (" default_system_theme", True, None),
+    ("<script>", True, None),
+    ("\ud800", True, None),
+]
+
+
+@pytest.mark.parametrize("saved, media, wanted", PREFERRED)
+def test_preferredTheme_follows_the_operating_system_only_for_system_default(node, tmp_path, saved, media, wanted):
+    case = ("preferredTheme", [saved], "")
+    if media is not NO_MATCH_MEDIA:
+        case += (media,)
+    assert call(node, tmp_path, [case]) == [wanted]
