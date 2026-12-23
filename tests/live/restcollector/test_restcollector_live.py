@@ -303,10 +303,10 @@ def count_text(count, noun):
     return "%d %s%s" % (count, noun, "" if count == 1 else "s")
 
 
-def indexed_ids(search, target, c):
-    rows = search('search index=%s source="%s" | spath id | table id' % (target.test_index, c.source),
-                  earliest="-1h", latest="+1d")
-    return sorted(int(r["id"]) for r in rows)
+def indexed_ids(events, c, count):
+    """The sorted ids of the collector's events, once ``count`` of them are searchable: the run's
+    end line can reach _internal before its events reach the index."""
+    return sorted(int(r["id"]) for r in events(c, count, fields=("id",)))
 
 
 PAGED = {"total": 12, "limit": 5}
@@ -331,29 +331,29 @@ PAGING_CASES = [
 
 
 @pytest.mark.parametrize("label,settings,query,count,pages", PAGING_CASES, ids=[c[0] for c in PAGING_CASES])
-def test_every_record_of_every_page_is_indexed_once(collector, collector_log, search, target, mock_url,
-                                                    label, settings, query, count, pages):
+def test_every_record_of_every_page_is_indexed_once(collector, collector_log, events, mock_url, label,
+                                                    settings, query, count, pages):
     """Each pagination type pages through the mock's /records: ids 1..N, each once, in `pages` requests."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(**query)), data_field="items", **settings)
     summary, lines = run_summary(collector_log, c)
     assert "%s, %s" % (count_text(count, "record"), count_text(pages, "page")) in summary, lines
-    assert indexed_ids(search, target, c) == list(range(1, count + 1))
+    assert indexed_ids(events, c, count) == list(range(1, count + 1))
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
 
 
-def test_stop_on_empty_results_ends_an_api_that_never_says_it_is_done(collector, collector_log, search,
-                                                                      target, mock_url):
+def test_stop_on_empty_results_ends_an_api_that_never_says_it_is_done(collector, collector_log, events,
+                                                                      mock_url):
     """endless=1: the API always claims another page. Two full pages, one short, one empty: the run stops."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=7, limit=5, endless=1)),
                   data_field="items", pagination_type="response_body", response_attribute="next_url")
     summary, lines = run_summary(collector_log, c)
     assert "7 records, 3 pages" in summary
-    assert indexed_ids(search, target, c) == list(range(1, 8))
+    assert indexed_ids(events, c, 7) == list(range(1, 8))
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
 
 
 def test_page_limit_stops_the_run_with_a_warning_and_keeps_what_was_collected(collector, collector_log,
-                                                                              search, target, mock_url):
+                                                                              events, mock_url):
     """page_limit = 2 of 3 pages: 10 events, a WARNING that pages were left, and no address in the log."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(**PAGED)), data_field="items",
                   pagination_type="response_body", response_attribute="next_url", page_limit="2")
@@ -361,12 +361,11 @@ def test_page_limit_stops_the_run_with_a_warning_and_keeps_what_was_collected(co
     assert "10 records, 2 pages" in summary
     warnings = [line for line in lines if "WARNING" in line]
     assert len(warnings) == 1 and "stopped after 2 pages (page_limit)" in warnings[0]
-    assert indexed_ids(search, target, c) == list(range(1, 11))
+    assert indexed_ids(events, c, 10) == list(range(1, 11))
     assert mock_url.split("//", 1)[1] not in "\n".join(lines)
 
 
-def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, collector_log, search,
-                                                                 target, mock_url):
+def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, collector_log, events, mock_url):
     """repeat_cursor=1: the API's next link is the page just fetched. The run stops with a WARNING
     after the second page instead of looping, and the range moves on."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5, repeat_cursor=1)),
@@ -374,11 +373,10 @@ def test_a_next_link_that_repeats_the_current_page_stops_the_run(collector, coll
     summary, lines = run_summary(collector_log, c)
     assert "10 records, 2 pages" in summary
     assert any("WARNING" in line and "repeated one already requested" in line for line in lines)
-    assert len(indexed_ids(search, target, c)) == 10
+    assert len(indexed_ids(events, c, 10)) == 10
 
 
-def test_a_cursor_handed_back_under_next_parameter_stops_the_run(collector, collector_log, search,
-                                                                 target, mock_url):
+def test_a_cursor_handed_back_under_next_parameter_stops_the_run(collector, collector_log, events, mock_url):
     """repeat_cursor=1 with cursor=0 already in the URL: the API hands back the 0 the first request
     sent, so the run stops after page 1 with the repeat WARNING instead of asking for it again."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5, cursor=0,
@@ -388,28 +386,26 @@ def test_a_cursor_handed_back_under_next_parameter_stops_the_run(collector, coll
     summary, lines = run_summary(collector_log, c)
     assert "5 records, 1 page in" in summary, lines
     assert any("WARNING" in line and "repeated one already requested" in line for line in lines), lines
-    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+    assert indexed_ids(events, c, 5) == [1, 2, 3, 4, 5]
 
 
-def test_a_run_of_one_record_and_one_page_says_so_in_the_singular(collector, collector_log, search, target,
-                                                                  mock_url):
+def test_a_run_of_one_record_and_one_page_says_so_in_the_singular(collector, collector_log, events, mock_url):
     """The end-of-run line an admin reads says '1 record, 1 page', not '1 records, 1 pages'."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=1, limit=5)), data_field="items",
                   pagination_type="response_body", response_attribute="no.such.attribute")
     summary, lines = run_summary(collector_log, c)
     assert "GET 1 record, 1 page in" in summary, lines
-    assert indexed_ids(search, target, c) == [1]
+    assert indexed_ids(events, c, 1) == [1]
 
 
-def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, search, target,
-                                                             mock_url):
+def test_a_missing_next_page_attribute_ends_the_run_normally(collector, collector_log, events, mock_url):
     """An attribute the response does not have means the first page is the last: its records are
     indexed, the run succeeds and nothing is logged as a problem."""
     c = collector(collect_url="%s/records?%s" % (mock_url, encode(total=12, limit=5)), data_field="items",
                   pagination_type="response_body", response_attribute="no.such.attribute")
     summary, lines = run_summary(collector_log, c)
     assert "5 records, 1 page in" in summary
-    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+    assert indexed_ids(events, c, 5) == [1, 2, 3, 4, 5]
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line]
 
 

@@ -27,15 +27,15 @@ def test_a_default_hmac_account_signs_each_request_and_the_collector_indexes_the
     assert realm_secrets(splunk, name) == ["hmac_key"]
 
 
-def test_every_page_is_signed_for_its_own_query(collector, collector_log, search, target, mock_url,
-                                                mock_hmac_secret, account):
+def test_every_page_is_signed_for_its_own_query(collector, collector_log, events, mock_url, mock_hmac_secret,
+                                                account):
     """total=5, limit=2: three requests, each a different query (the next URL), each accepted."""
     name, _ = signed(account, mock_hmac_secret)
     c = collector(collect_url="%s/auth/hmac?%s" % (mock_url, encode(total=5, limit=2)), data_field="items",
                   pagination_type="response_body", response_attribute="next_url", account=name)
     summary, lines = run_summary(collector_log, c)
     assert "5 records, 3 pages" in summary, lines
-    assert indexed_ids(search, target, c) == [1, 2, 3, 4, 5]
+    assert indexed_ids(events, c, 5) == [1, 2, 3, 4, 5]
     assert not [line for line in lines if "WARNING" in line or "ERROR" in line], lines
 
 
