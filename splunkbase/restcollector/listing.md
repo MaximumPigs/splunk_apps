@@ -169,7 +169,7 @@ index=_internal source=*restcollector.log "collector <name>:"
 
 | Feature | What it does |
 | --- | --- |
-| Authentication | An account holds the credentials once and a collector chooses it by name: `basic`, `token` (an API token in a header or the body), `login` (sign in and use the token), `oauth` (client credentials sent as form fields or as HTTP Basic, with refresh and refresh-token rotation), `google_service_account` and `hmac` (request signing). For a service account, the pages show the email address and key ID of the stored key. |
+| Authentication | An account holds the credentials once and a collector chooses it by name: `basic`, `token` (an API token in a header or the body), `login` (sign in and use the token), `oauth` (client credentials sent as form fields or as HTTP Basic, with refresh and refresh-token rotation), `google_service_account` and `hmac` (request signing, with a key given as text, base64 or hex). For a service account, the pages show the email address and key ID of the stored key. |
 | Pagination | `response_body`, `response_header`, `rfc5988`, `offset_limit` and `page_size`, with a stop rule for each and a guard against a next link that repeats. |
 | Discover | Collects once per item of a list the app finds first: a fixed list, a JSON value, or the response of a request. |
 | Templates and conditions | `${earliest}`, `${latest}`, `${secret:<name>}`, `${state.<key>}` and filters such as `urlencode` and `iso8601`, in a small language the app parses itself. Nothing is passed to `eval` or any interpreter. |

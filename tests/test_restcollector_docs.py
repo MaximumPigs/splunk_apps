@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import restcollector_auth_core as auth_core
 import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_http as http
@@ -375,3 +376,15 @@ def test_discover_paging_settings_say_their_real_default_not_the_collect_one():
         with pytest.raises(paginationcore.SettingError) as caught:
             default(kind)
         assert caught.value.setting == "discover_response_attribute"
+
+
+# ------------------------------------------------------------- HMAC key encoding
+
+def test_the_readme_and_the_spec_name_exactly_the_hmac_key_encodings():
+    words = [word for word, _ in auth_core.HMAC_KEY_ENCODINGS]
+    spec = (APP / "README" / "restcollector_accounts.conf.spec").read_text(encoding="utf-8")
+    listed = re.findall(r"^hmac_key_encoding = (.+)$", spec, flags=re.M)
+    assert [line.split(" | ") for line in listed] == [words]
+    rows = [line for line in README.splitlines() if line.startswith("| `hmac_key_encoding` |")]
+    assert len(rows) == 1
+    assert re.findall(r"`([a-z0-9]+)`", rows[0].split("|")[2]) == words

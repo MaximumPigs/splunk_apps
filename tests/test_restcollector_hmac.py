@@ -33,7 +33,8 @@ def nothing(_name):
 
 
 def signed(auth, prepared=None, key=KEY, timestamp=NOW, nonce=NONCE):
-    return auth_core.sign_request(auth, prepared or request(), key, timestamp, nonce, nothing)
+    return auth_core.sign_request(auth, prepared or request(), key.encode("utf-8"), timestamp, nonce,
+                                  nothing)
 
 
 def header(prepared, name):
@@ -261,8 +262,9 @@ def test_a_setting_that_cannot_work_is_refused_naming_it(settings, message):
 
 
 @pytest.mark.parametrize("name", [
-    "hmac_algorithm", "hmac_encoding", "hmac_string_to_sign", "hmac_signature_header",
-    "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header"])
+    "hmac_algorithm", "hmac_encoding", "hmac_key_encoding", "hmac_string_to_sign",
+    "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header",
+    "hmac_nonce_header"])
 @pytest.mark.parametrize("value", [5, ["a"], {"a": 1}, True])
 def test_a_setting_of_the_wrong_type_is_refused_naming_it(name, value):
     with pytest.raises(core.SettingError) as caught:
@@ -371,6 +373,13 @@ def test_the_account_form_describes_every_hmac_setting():
     assert fields["hmac_algorithm"]["choices"] == [["sha256", "SHA-256"], ["sha512", "SHA-512"],
                                                    ["sha1", "SHA-1"]]
     assert fields["hmac_encoding"]["choices"][0][0] == "hex"
+    assert fields["hmac_key_encoding"]["label"] == "Key encoding"
+    assert fields["hmac_key_encoding"]["default"] == "text"
+    assert fields["hmac_key_encoding"]["choices"] == [["text", "Text (UTF-8)"], ["base64", "Base64"],
+                                                      ["hex", "Hex"]]
+    # The form draws the settings in this order: the key's encoding follows the signature's.
+    names = [f["name"] for f in kind["settings"]]
+    assert names.index("hmac_key_encoding") == names.index("hmac_encoding") + 1
     assert fields["hmac_signature_header"]["default"] == "X-Signature"
     assert [s["name"] for s in kind["secrets"]] == ["hmac_key"]
     assert kind["secrets"][0]["required"] is True
@@ -409,3 +418,115 @@ def test_a_discover_header_named_like_any_header_the_account_sets_is_refused():
             discovercore.parse_discover(raw, settings, auth)
         assert str(caught.value) == ("discover_headers: the %s header is set by authentication; "
                                      "remove it from the headers" % shown)
+
+
+# ------------------------------------------------------------- the key's encoding
+
+# RFC 4231 test case 1: the key is 20 bytes of 0x0b and the data "Hi There".
+RFC_4231_1 = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+RFC_4231_1_KEYS = [("text", "\x0b" * 20), ("hex", "0b" * 20), ("hex", "0B" * 20),
+                   ("base64", "CwsLCwsLCwsLCwsLCwsLCwsLCws=")]
+
+
+@pytest.mark.parametrize("encoding,typed", RFC_4231_1_KEYS)
+def test_one_key_in_every_encoding_gives_the_published_signature(encoding, typed):
+    auth = account(hmac_key_encoding=encoding, hmac_string_to_sign="${body}")
+    key = auth_core.decode_hmac_key(auth.hmac_key_encoding, typed)
+    assert key == b"\x0b" * 20
+    prepared = auth_core.sign_request(
+        auth, request("https://h.example.test/p", "POST", b"Hi There"), key, NOW, NONCE, nothing)
+    assert header(prepared, "X-Signature") == RFC_4231_1
+
+
+@pytest.mark.parametrize("settings", [{}, {"hmac_key_encoding": ""}, {"hmac_key_encoding": None}])
+def test_an_account_without_the_setting_takes_the_key_as_text(settings):
+    assert account(**settings).hmac_key_encoding == "text"
+
+
+@pytest.mark.parametrize("word,expected", [(" Base64 ", "base64"), ("HEX", "hex"), ("Text", "text")])
+def test_the_key_encoding_is_read_in_any_case(word, expected):
+    assert account(hmac_key_encoding=word).hmac_key_encoding == expected
+
+
+@pytest.mark.parametrize("word", ["base64url", "utf-8", "b64", "\ud800"])
+def test_an_unknown_key_encoding_is_refused(word):
+    with pytest.raises(core.SettingError) as caught:
+        account(hmac_key_encoding=word)
+    assert str(caught.value).startswith("hmac_key_encoding: ")
+    assert "\ud800" not in str(caught.value)
+
+
+@pytest.mark.parametrize("encoding", ["text", "base64", "hex"])
+def test_every_encoding_is_accepted_as_a_setting_without_reading_a_key(encoding):
+    # The settings are checked by signing a sample, whose key is no base64 or hex.
+    assert account(hmac_key_encoding=encoding).hmac_key_encoding == encoding
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+@pytest.mark.parametrize("around", [" ", "\n", "\t\r\n  ", "\u00a0"])
+def test_whitespace_around_a_base64_or_hex_key_is_ignored(encoding, around):
+    typed = {"base64": "a2V5", "hex": "6b6579"}[encoding]
+    assert auth_core.decode_hmac_key(encoding, around + typed + around) == b"key"
+
+
+@pytest.mark.parametrize("typed", [" key ", "key\n", " ", "a b", "0b0b", "a2V5", "cl\u00e9", "a\x00b"])
+def test_a_text_key_is_taken_exactly_as_typed(typed):
+    assert auth_core.decode_hmac_key("text", typed) == typed.encode("utf-8")
+
+
+BAD_BASE64 = ("hmac_key: is not valid base64, which hmac_key_encoding says it is: copy the key again "
+              "as the API issued it (letters, digits, + and /, with = padding; - and _ are not "
+              "accepted), or choose another key encoding")
+BAD_HEX = ("hmac_key: is not valid hex, which hmac_key_encoding says it is: use an even number of "
+           "the characters 0-9 and a-f with nothing between them, or choose another key encoding")
+
+
+# 3.9 and 3.13 disagree on some of these (b64decode(validate=True) takes "QUI==" and "=" on 3.9)
+# and bytes.fromhex takes "0b 0b" on both, so the form is checked before the decoding.
+@pytest.mark.parametrize("typed", [
+    "QUI", "QUI==", "=", "====", "A", "QQ=", "QQ==QQ==", "QU\nJD", "QU JD", "-_-_", "\u00e9\u00e9\u00e9\u00e9",
+    "\ud800", "QUJD\x00", "A" * 8191])
+def test_text_that_is_not_base64_is_refused_without_showing_it(typed):
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key("base64", typed)
+    assert str(caught.value) == BAD_BASE64
+    assert caught.value.__context__ is None  # no decode error that could hold the key
+
+
+@pytest.mark.parametrize("typed", [
+    "0b0", "b", "0x0b", "0b 0b", "0b:0b", "zz", "0b0g", "\u0660\u0661", "\uff10\uff11", "\ud800\ud800",
+    "0b\x00", "0" * 8191])
+def test_text_that_is_not_hex_is_refused_without_showing_it(typed):
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key("hex", typed)
+    assert str(caught.value) == BAD_HEX
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+@pytest.mark.parametrize("typed", ["", " ", "\n\t", "\u00a0\u2028"])
+def test_a_blank_key_is_refused(encoding, typed):
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key(encoding, typed)
+    assert str(caught.value) == ("hmac_key: is blank; type the key in %s, as hmac_key_encoding says "
+                                 "it is" % encoding)
+
+
+def test_an_empty_text_key_is_refused():
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key("text", "")
+    assert str(caught.value) == "hmac_key: is blank; type the key"
+
+
+def test_a_text_key_with_a_surrogate_is_refused_without_showing_it():
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key("text", "secret\ud800tail")
+    assert str(caught.value).startswith("hmac_key: holds a character that cannot be stored")
+    assert "secret" not in str(caught.value) and caught.value.__suppress_context__
+
+
+@pytest.mark.parametrize("encoding,typed,length", [
+    ("base64", "A" * 8192, 6144), ("hex", "0" * 8192, 4096), ("base64", "QQ==", 1),
+    ("base64", "QUI=", 2), ("hex", "00", 1), ("text", "k" * 8192, 8192)])
+def test_the_sizes_a_key_may_have(encoding, typed, length):
+    assert len(auth_core.decode_hmac_key(encoding, typed)) == length

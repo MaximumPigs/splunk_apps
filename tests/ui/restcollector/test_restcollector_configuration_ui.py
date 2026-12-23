@@ -655,7 +655,7 @@ def test_a_placeholder_is_drawn_fainter_than_typed_text(sandbox, web, shot, them
 HMAC_KEY = "ui-hmac-key-5527-Qz"
 
 
-def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
+def test_an_hmac_account_is_made_with_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
         open_view, accounts, shot, page_log):
     name = new_name("acct")
     accounts.track(name)
@@ -665,9 +665,13 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     page.locator("#rc-f-authentication").select_option("hmac")
     algorithm = page.locator("#rc-f-hmac_algorithm")
     encoding = page.locator("#rc-f-hmac_encoding")
+    key_encoding = page.locator("#rc-f-hmac_key_encoding")
     expect(page.locator('label[for="rc-f-hmac_algorithm"]')).to_contain_text("Algorithm")
+    expect(page.locator('label[for="rc-f-hmac_encoding"]')).to_have_text("Signature encoding")
+    expect(page.locator('label[for="rc-f-hmac_key_encoding"]')).to_have_text("Key encoding")
     expect(algorithm).to_have_value("sha256")
     expect(encoding).to_have_value("hex")
+    expect(key_encoding).to_have_value("text")
     expect(page.locator("#rc-f-hmac_key")).to_have_attribute("type", "password")
     expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_attribute("placeholder", "${method}\\n${path}\\n${query}\\n${timestamp}\\n${body_sha256}")
     shot(page, "configuration-account-form-hmac")
@@ -682,6 +686,14 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     encoding.focus()
     page.keyboard.press("ArrowDown")
     expect(encoding).to_have_value("base64")
+    key_encoding.focus()
+    page.keyboard.press("ArrowDown")
+    expect(key_encoding).to_have_value("base64")
+    page.keyboard.press("ArrowDown")
+    expect(key_encoding).to_have_value("hex")
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    expect(key_encoding).to_have_value("text")
     page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
     page.locator(ROOT + " .rc-save").click()
     expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
@@ -691,6 +703,7 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     stored = accounts.stanza(name)
     assert stored["authentication"] == "hmac"
     assert stored["hmac_algorithm"] == "sha512" and stored["hmac_encoding"] == "base64"
+    assert stored["hmac_key_encoding"] == "text"
     assert accounts.secret_names(name) == ["hmac_key"]
     assert HMAC_KEY not in page.content() and HMAC_KEY not in json.dumps(stored)
     # Editing shows the stored words in the selects and the key as set, never its value.
@@ -706,6 +719,39 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     assert accounts.secret_names(name) == ["hmac_key"]
     assert HMAC_KEY not in page.content()
     assert page_log(page).page_errors == []
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_key_that_is_not_base64_is_refused_beside_it_until_another_key_encoding_is_chosen(
+        accounts, shot, sandbox, web, theme):
+    name = new_name("acct")
+    accounts.track(name)
+    page = _page_in_theme(sandbox, web, theme)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    page.locator("#rc-f-hmac_key_encoding").select_option("base64")
+    key = page.locator("#rc-f-hmac_key")
+    key.fill("abc123-_" + "Zq81")
+    page.locator(ROOT + " .rc-save").click()
+    refusal = ("hmac_key: is not valid base64, which hmac_key_encoding says it is: copy the key again "
+               "as the API issued it (letters, digits, + and /, with = padding; - and _ are not "
+               "accepted), or choose another key encoding")
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text(refusal)
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text(refusal)
+    expect(key).to_have_attribute("aria-invalid", "true")
+    expect(key).to_have_value("abc123-_Zq81")
+    assert accounts.stanza(name) is None
+    shot(page, "configuration-account-hmac-key-refused-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "account-hmac-key-refused-%s" % theme)
+    page.locator("#rc-f-hmac_key_encoding").select_option("text")
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text("")
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    expect(key).to_have_attribute("aria-invalid", "false")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    assert accounts.stanza(name)["hmac_key_encoding"] == "text"
+    assert accounts.secret_names(name) == ["hmac_key"]
 
 
 def test_the_servers_refusal_of_an_hmac_setting_is_shown_beside_it_and_the_typing_is_kept(open_view, accounts):

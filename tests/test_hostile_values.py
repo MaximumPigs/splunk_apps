@@ -69,6 +69,14 @@ RESPONSE = (rc.ResponseError,)
 TEXT_ONLY = (TEXT,)
 TEXT_OR_NONE = (TEXT, NONE)
 
+def _or_refused(read, *args):
+    """``read(*args)``, or its own refusal as a value, for a reader swept more than one way."""
+    try:
+        return read(*args)
+    except rc.SettingError as exc:
+        return exc
+
+
 REGISTRY = {
     # ------------------------------------------------------------ easyadmin
     # The page posts JSON, so a value of any JSON shape reaches each of these.
@@ -133,6 +141,13 @@ REGISTRY = {
         lambda v: auth_core.parse_subject(v), takes=TEXT_OR_NONE, refusals=SETTING),
     "restcollector_auth_core.parse_service_account_key": reader(
         lambda v: auth_core.parse_service_account_key(v), takes=TEXT_ONLY, refusals=SETTING),
+    # A stored key is always text; each encoding takes it apart its own way, and a refusal by one
+    # must not keep the value from the next.
+    "restcollector_auth_core.decode_hmac_key": reader(
+        lambda v: (_or_refused(auth_core.decode_hmac_key, "base64", v),
+                   _or_refused(auth_core.decode_hmac_key, "hex", v),
+                   auth_core.decode_hmac_key("text", v)),
+        takes=TEXT_ONLY, refusals=SETTING),
     # A token answer is bytes off the wire; its refusal is an AuthError with fixed text.
     "restcollector_auth_core.parse_oauth_answer": reader(
         lambda v: auth_core.parse_oauth_answer(

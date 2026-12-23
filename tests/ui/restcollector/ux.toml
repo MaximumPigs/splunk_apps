@@ -89,7 +89,7 @@ click = ['#restcollector-configuration .rc-add']
 select = [['#rc-f-authentication', 'oauth'], ['#rc-f-client_authentication', 'basic']]
 ready = "#rc-f-client_id"
 
-# The account form with the HMAC type chosen: the two selects, the string to sign and the header
+# The account form with the HMAC type chosen: the selects, the string to sign and the header
 # settings, and the write-only key, in both themes.
 [[views.configuration.states]]
 name = "account-form-hmac"

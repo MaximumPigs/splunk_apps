@@ -62,6 +62,10 @@ class Gateway:
         self._maybe_fail("write_secret")
         self.secrets[(account, field)] = value
 
+    def read_secret(self, account, field):
+        self._maybe_fail("read_secret")
+        return self.secrets.get((account, field))
+
     def delete_secret(self, account, field):
         self._maybe_fail("delete_secret")
         self.secrets.pop((account, field), None)

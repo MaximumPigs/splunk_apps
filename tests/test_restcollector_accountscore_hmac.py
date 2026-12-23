@@ -131,3 +131,176 @@ def test_the_listing_shows_the_settings_and_never_the_key():
     assert listed["hmac_algorithm"] == "sha1" and listed["hmac_key_set"] is True
     assert KEY not in json.dumps(payload)
     assert any(t["id"] == "hmac" for t in payload["schema"]["types"])
+
+
+# ------------------------------------------------------------- the key's encoding
+
+B64_KEY = "aG1hYy1rZXktWnE4MXhU"  # "hmac-key-Zq81xT"
+HEX_KEY = "686d61632d6b65792d5a713831785478"
+ENCODED = {"base64": B64_KEY, "hex": HEX_KEY}
+
+
+def writes(gateway):
+    return [c for c in gateway.calls if c in ("create", "update", "delete", "write_secret",
+                                              "delete_secret")]
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_an_encoded_key_is_stored_trimmed_and_the_word_as_the_spec_names_it(encoding):
+    g = Gateway()
+    status, payload = create(g, **dict(HMAC, hmac_key_encoding=" %s " % encoding.upper(),
+                                       hmac_key=" \t%s\r\n" % ENCODED[encoding]))
+    assert status == 201, message(payload)
+    assert g.secrets == {("signed", "hmac_key"): ENCODED[encoding]}
+    assert g.accounts["signed"]["hmac_key_encoding"] == encoding
+    assert payload["account"]["hmac_key_encoding"] == encoding
+    assert ENCODED[encoding] not in json.dumps(payload)
+    assert "read_secret" not in g.calls
+
+
+def test_a_text_key_is_stored_exactly_as_typed():
+    g = Gateway()
+    status, payload = create(g, **dict(HMAC, hmac_key="  spaced key \n"))
+    assert status == 201, message(payload)
+    assert g.secrets == {("signed", "hmac_key"): "  spaced key \n"}
+    assert g.accounts["signed"]["hmac_key_encoding"] == "text"
+
+
+BAD_KEYS = [("base64", "not base64 Zq81!", "hmac_key: is not valid base64"),
+            ("hex", "not hex Zq81", "hmac_key: is not valid hex"),
+            ("base64", "  \n ", "hmac_key: is blank; type the key in base64"),
+            ("hex", "  ", "hmac_key: is blank; type the key in hex")]
+
+
+@pytest.mark.parametrize("encoding,typed,expected", BAD_KEYS)
+def test_a_key_that_does_not_decode_is_refused_on_create_and_nothing_is_written(
+        encoding, typed, expected):
+    g = Gateway()
+    audit = []
+    status, payload = call(g, "POST", None, dict(HMAC, action="create", hmac_key_encoding=encoding,
+                                                 hmac_key=typed), log=audit.append)
+    assert status == 400 and message(payload).startswith(expected), message(payload)
+    assert g.accounts == {} and g.secrets == {} and writes(g) == []
+    assert "Zq81" not in json.dumps(payload) + "".join(audit)
+
+
+@pytest.mark.parametrize("encoding,typed,expected", BAD_KEYS)
+def test_a_key_that_does_not_decode_is_refused_on_update_and_nothing_is_written(
+        encoding, typed, expected):
+    g = Gateway()
+    create(g, **HMAC)
+    before = dict(g.accounts["signed"])
+    del g.calls[:]
+    status, payload = update(g, authentication="hmac", hmac_key_encoding=encoding, hmac_key=typed)
+    assert status == 400 and message(payload).startswith(expected), message(payload)
+    assert g.accounts["signed"] == before and g.secrets == {("signed", "hmac_key"): KEY}
+    assert writes(g) == []
+    # The key typed now is the one judged: the stored one is not read.
+    assert "read_secret" not in g.calls
+
+
+def test_a_key_given_in_the_same_save_is_judged_instead_of_the_stored_one():
+    g = Gateway()
+    create(g, **HMAC)  # the stored key is no base64
+    status, payload = update(g, authentication="hmac", hmac_key_encoding="base64", hmac_key=B64_KEY)
+    assert status == 200, message(payload)
+    assert g.secrets[("signed", "hmac_key")] == B64_KEY and "read_secret" not in g.calls
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_changing_the_encoding_without_a_key_is_allowed_when_the_stored_key_fits(encoding):
+    g = Gateway()
+    create(g, **dict(HMAC, hmac_key=ENCODED[encoding]))  # saved as text
+    audit = []
+    status, payload = call(g, "POST", "signed", {"action": "update", "authentication": "hmac",
+                                                 "hmac_key_encoding": encoding}, log=audit.append)
+    assert status == 200, message(payload)
+    assert g.accounts["signed"]["hmac_key_encoding"] == encoding
+    assert g.secrets == {("signed", "hmac_key"): ENCODED[encoding]}
+    assert g.calls.count("read_secret") == 1
+    assert ENCODED[encoding] not in json.dumps(payload) + "".join(audit)
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_changing_the_encoding_is_refused_when_the_stored_key_does_not_fit(encoding):
+    g = Gateway()
+    create(g, **HMAC)
+    before = dict(g.accounts["signed"])
+    del g.calls[:]
+    audit = []
+    status, payload = call(g, "POST", "signed", {"action": "update", "authentication": "hmac",
+                                                 "hmac_key_encoding": encoding}, log=audit.append)
+    assert status == 400
+    assert message(payload).startswith("hmac_key: the stored key is not valid %s, " % encoding)
+    assert g.accounts["signed"] == before and writes(g) == []
+    assert KEY not in json.dumps(payload) + "".join(audit)
+
+
+def test_a_blank_stored_key_is_refused_as_the_stored_one():
+    g = Gateway()
+    create(g, **HMAC)
+    g.secrets[("signed", "hmac_key")] = "   "
+    status, payload = update(g, authentication="hmac", hmac_key_encoding="hex")
+    assert status == 400
+    assert message(payload) == ("hmac_key: the stored key is blank; type the key in hex, as "
+                                "hmac_key_encoding says it is")
+
+
+def test_a_stored_key_deleted_meanwhile_is_reported_as_required():
+    g = Gateway()
+    create(g, **HMAC)
+    g.read_secret = lambda account, field: None
+    status, payload = update(g, authentication="hmac", hmac_key_encoding="hex")
+    assert status == 400
+    assert message(payload) == "hmac_key is required for hmac: set it with the hmac_key field."
+    assert g.accounts["signed"]["hmac_key_encoding"] == "text"
+
+
+@pytest.mark.parametrize("failure,status", [(403, 403), (500, 503), (0, 503)])
+def test_a_store_that_cannot_give_the_stored_key_changes_nothing(failure, status):
+    g = Gateway()
+    create(g, **HMAC)
+    before = dict(g.accounts["signed"])
+    del g.calls[:]
+    g.fail_on = {"read_secret": failure}
+    got, payload = update(g, authentication="hmac", hmac_key_encoding="base64")
+    assert got == status, message(payload)
+    assert g.accounts["signed"] == before and writes(g) == []
+
+
+@pytest.mark.parametrize("body", [{}, {"hmac_key_encoding": "text"}])
+def test_a_save_with_a_text_key_never_reads_it(body):
+    g = Gateway()
+    create(g, **HMAC)
+    status, _ = update(g, authentication="hmac", **body)
+    assert status == 200 and "read_secret" not in g.calls
+
+
+def test_a_save_without_the_setting_goes_back_to_text():
+    g = Gateway()
+    create(g, **dict(HMAC, hmac_key_encoding="base64", hmac_key=B64_KEY))
+    status, payload = update(g, authentication="hmac")
+    assert status == 200 and payload["account"]["hmac_key_encoding"] == "text"
+
+
+def test_changing_to_hmac_judges_the_new_key_and_reads_none():
+    g = Gateway()
+    create(g, name="signed", authentication="basic", username="u", password="pw-123456")
+    status, payload = update(g, authentication="hmac", hmac_key_encoding="hex")
+    assert status == 400 and "hmac_key is required for hmac" in message(payload)
+    assert "read_secret" not in g.calls
+
+
+def test_changing_away_from_hmac_clears_the_key_encoding():
+    g = Gateway()
+    create(g, **dict(HMAC, hmac_key_encoding="base64", hmac_key=B64_KEY))
+    status, _ = update(g, authentication="none")
+    assert status == 200 and not g.accounts["signed"].get("hmac_key_encoding")
+
+
+def test_an_unknown_key_encoding_is_refused_naming_it():
+    g = Gateway()
+    status, payload = create(g, **dict(HMAC, hmac_key_encoding="base64url"))
+    assert status == 400
+    assert message(payload) == "hmac_key_encoding: must be one of text, base64, hex"
+    assert g.accounts == {} and g.secrets == {}

@@ -1117,6 +1117,11 @@ account's settings too:
  "auth_request_params": "<as before>", "secrets": {"refresh_token": null}}
 ```
 
+An update of an `hmac` account that sets `hmac_key_encoding` to `base64` or `hex` and sends no
+`hmac_key` checks the stored key first, reading it with the signed-in user's own permissions, and is
+refused when it does not fit (400, `hmac_key: the stored key is not valid base64, ...`; nothing is
+changed). No answer holds the key.
+
 **An update replaces the account's settings** (a form sends them all): only the chosen type's
 settings are kept and those of any other type are cleared. Changing `authentication` deletes the
 password (or the API token, or the client secret and refresh token, or the service account key, or the HMAC key) when the new type does not use it (`none`, or a `login`
@@ -1425,18 +1430,34 @@ Google: no real service account was available. Treat the first run against Googl
 and read `restcollector.log` for the line that names the code.
 
 **`hmac`.** For an API that wants each request signed with a shared key. The account holds the
-secret `hmac_key` (required; its text is used as typed, as UTF-8 bytes) and these settings, each with
-a default, so an account needs nothing else:
+secret `hmac_key` (required) and these settings, each with a default, so an account needs nothing
+else:
 
 | Setting | Does | Default |
 | --- | --- | --- |
 | `hmac_algorithm` | `sha256`, `sha512` or `sha1` (SHA-1 is for an API that requires it). | `sha256` |
-| `hmac_encoding` | `hex` (lower case) or `base64` (standard alphabet, with padding). | `hex` |
+| `hmac_encoding` | How the signature is written: `hex` (lower case) or `base64` (standard alphabet, with padding). | `hex` |
+| `hmac_key_encoding` | How `hmac_key` is written: `text`, `base64` or `hex` (below). | `text` |
 | `hmac_string_to_sign` | The text that is signed, on one line. | `${method}\n${path}\n${query}\n${timestamp}\n${body_sha256}` |
 | `hmac_signature_header` | The header the signature is sent in. | `X-Signature` |
 | `hmac_signature_expression` | The header's value; it must contain `${signature}`. | `${signature}` |
 | `hmac_timestamp_header` | The header the timestamp is sent in. | `X-Timestamp` |
 | `hmac_nonce_header` | The header the nonce is sent in; blank sends none. | blank |
+
+**The key.** With `text` the key is the UTF-8 bytes of what you typed, spaces included. Some APIs
+issue the key in base64 or hex and sign with the bytes it stands for: choose `base64` or `hex` for
+those (also the only way to give a key that is not text). The Configuration page calls this setting
+"Key encoding"; "Signature encoding" (`hmac_encoding`) is the other one, for what is sent.
+`base64` is the standard alphabet with `=` padding (`-` and `_` are not accepted); `hex` is an even
+number of `0`-`9` and `a`-`f` in either case. Spaces and line breaks around a base64 or hex key are
+ignored and not stored. A key that does not decode, or is blank, is refused when it is saved, for
+example `hmac_key: is not valid hex, which hmac_key_encoding says it is: use an even number of the
+characters 0-9 and a-f with nothing between them, or choose another key encoding`, and nothing is
+written. A run checks the stored key again and, when it does not fit, ends before any request with
+`the HMAC key of the account <name> cannot be used: it is not valid hex, ...`. The app cannot tell
+that a key was meant to be decoded: many base64 and hex strings are also usable as text, so a wrong
+choice shows up only as the server refusing the signature (HTTP 401). An update that leaves
+`hmac_key_encoding` out sets it back to `text`, as for every setting.
 
 The string to sign can use `${method}` (upper case), `${path}` (the URL's path as sent, `/` when
 empty), `${query}` (the query with its parameters sorted by name, then value, and URL-encoded with `+`
@@ -1456,6 +1477,7 @@ default is the layout of the mock API's `/auth/hmac` route (a unit test compares
 authentication = hmac
 hmac_algorithm = sha256
 hmac_encoding = hex
+hmac_key_encoding = text
 hmac_signature_header = X-Signature
 hmac_timestamp_header = X-Timestamp
 ```
@@ -1472,7 +1494,7 @@ requests only; it cannot be used in a template`, before any request), because th
 sent. A redirect is not signed again: the first request's headers go to the same host and port, as
 every configured header does, and are dropped when the redirect leaves them, so a redirected request
 carries a signature made for the original URL. The signature header is a credential for one request:
-the app never logs the key or a header, and masks the key in every log line and event (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
+the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
 
 The account's clock matters: the timestamp is this host's, and an API with a time window refuses a
 request when the clocks differ by more than the window.
@@ -1484,8 +1506,13 @@ On a live Splunk, against the owner's mock API's `/auth/hmac` route (which check
 live tests indexed the records of a signed request in hex and in base64, over three pages each signed for
 its own query, with a query written out of order and escaped, and saw a wrong key give the one ERROR line
 above and a deleted key give the missing-key line, with the key in no `_internal` line, event or conf
-stanza. The mock is the only signed API observed: a real API's string to sign, header names and clock
-tolerance may differ, and the settings above are how to match them.
+stanza. For `hmac_key_encoding`, the mock's key given as base64 and as hex (of its bytes, with spaces
+around it) was accepted and its records indexed; the same base64 left as `text`, and the key with spaces
+around it as `text`, were answered 401; a save and an update that kept a key that did not fit were refused;
+and a stored key edited outside the app to something that was not hex ended the run before any request.
+The mock's key is text: a key of bytes that are not text was checked by unit tests only. The mock is the
+only signed API observed: a real API's string to sign, header names and clock tolerance may differ, and
+the settings above are how to match them.
 
 **API keys.** For an API that takes one fixed key, use a `token` account (above). For one that needs
 more than one, use an account of type `none` that holds each as a named secret, say `apikey`, and a
@@ -1494,7 +1521,7 @@ collector that uses it with `account = <name>` and
 works the same way). `${secret:<name>}` reads a secret of the collector's own account, and a
 collector with no account cannot use it. A secret is read once per run.
 
-**When a request is answered 401.** The input signs in again (`login`), signs the request again with the key read again (`hmac`; a second 401 ends the run with `the server answered HTTP 401 again after signing the request again; check the HMAC key of the account <name>, its hmac_string_to_sign and this host's clock`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
+**When a request is answered 401.** The input signs in again (`login`), signs the request again with the key read again (`hmac`; a second 401 ends the run with `the server answered HTTP 401 again after signing the request again; check the HMAC key of the account <name>, its hmac_key_encoding and hmac_string_to_sign, and this host's clock`), refreshes (`oauth`: with the refresh token in hand, else with a token request; the token is not renewed early from `expires_in`), gets a new token with the key read
 again (`google_service_account`), reads the API token again (`token`) or reads the password again (`basic`, so a changed token or password is
 picked up) and retries that one
 request once. A second 401 ends the run with `the server answered HTTP 401 again
@@ -1510,7 +1537,7 @@ has no password or no secret that the run uses (`the account orders_api has no p
 it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
 refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
-or the sign-in response is over 1 MiB. For `token`: a missing token names the account (`the account keyed has no secret api_token; set it on the account (see the README's Accounts)`), and a stored token that cannot be sent says why (`the API token of the account keyed cannot be used: it is blank; paste the token; set it again on the account`); both end the run before any request. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters, and whether the server wants client_authentication = basic`, or for an account with `client_authentication = basic` `the token request was refused (HTTP 401, invalid_client); check the client secret and the Client ID of the account idp, and whether the server wants client_authentication = post` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
+or the sign-in response is over 1 MiB. For `token`: a missing token names the account (`the account keyed has no secret api_token; set it on the account (see the README's Accounts)`), and a stored token that cannot be sent says why (`the API token of the account keyed cannot be used: it is blank; paste the token; set it again on the account`); both end the run before any request. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`), and a stored key that does not fit `hmac_key_encoding` says why (`the HMAC key of the account signer cannot be used: it is not valid base64, ...`); both end the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters, and whether the server wants client_authentication = basic`, or for an account with `client_authentication = basic` `the token request was refused (HTTP 401, invalid_client); check the client secret and the Client ID of the account idp, and whether the server wants client_authentication = post` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
 Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client authenticates with its secret only (not with a signed JWT or a client certificate), and the token is not refreshed early from `expires_in` (only on a 401).
 
@@ -1615,7 +1642,8 @@ input (a search head, or a heavy forwarder) can reach DNS. It is never retried.
 
 **HTTP 401 again after signing in again.** The account's credentials were refused twice. The line says
 `the server answered HTTP 401 again after signing in again` (or `signing the request again`
-for HMAC); check the account's user name and secrets (see "Authentication", "Failures").
+for HMAC); check the account's user name and secrets (see "Authentication", "Failures"). For HMAC
+check the key and its `hmac_key_encoding`, `hmac_string_to_sign`, and this host's clock.
 
 **"Not run yet" for every collector.** The input runs on one node and the Inputs page reads the
 last-run record from the node that serves it; when they differ, the page cannot see it (see

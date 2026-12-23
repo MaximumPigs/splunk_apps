@@ -642,6 +642,7 @@ require([
         $select.on('change input', function () {
             if (form.values[setting.name] === $select.val()) { return; }
             form.values[setting.name] = $select.val();
+            recheckSecretsNaming(form, setting.name);
             if (decidesWhatShows(typeOf(form.auth), setting.name)) {
                 // A refusal of the last save spoke of the fields as they were: its banner and
                 // what it said of the secret go. What it said beside a setting is checked again,
@@ -658,6 +659,19 @@ require([
             recheck(form, setting.name);
         });
         return $select;
+    }
+
+    // A refusal of a secret that names this setting (an HMAC key that is not the base64 the key
+    // encoding says it is) no longer applies when the setting changes: it and its banner go, unless
+    // the page finds a fault of its own with the secret.
+    function recheckSecretsNaming(form, settingName) {
+        $.each(typeOf(form.auth).secrets || [], function (i, secret) {
+            var entry = form.fields[secret.name];
+            var said = entry ? entry.$error.text() : '';
+            if (said.indexOf(settingName) === -1) { return; }
+            form.$error.text('');
+            recheck(form, secret.name);
+        });
     }
 
     function decidesWhatShows(type, name) {

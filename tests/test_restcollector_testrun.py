@@ -5,6 +5,8 @@ redactor that masks nothing (``monkeypatch`` of ``Redactor.redact``) and failed 
 checks, so it bites. The rest tests new code and so did not fail first.
 """
 import base64
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -537,3 +539,30 @@ def test_a_basic_oauth_test_shows_neither_the_secret_nor_the_credential_even_whe
     sent_headers = [h for e in result["exchanges"] for h in e["request"]["headers"]
                     if h["name"].lower() == "authorization"]
     assert {h["value"] for h in sent_headers} >= {"Basic " + MASK}
+
+
+def test_a_test_run_signs_with_a_base64_key_and_never_shows_it(env):
+    raw = bytes(range(0xe0, 0x100))
+    stored = base64.b64encode(raw).decode()
+    transport = Transport(records(1))
+    result = go(transport, secrets={"hmac_key": stored},
+                account={"authentication": "hmac", "hmac_key_encoding": "base64"})
+    assert result["ok"] is True, result
+    request = transport.requests[0][0]
+    headers = {k.lower(): v for k, v in request.header_items()}
+    parts = urllib.parse.urlsplit(request.full_url)
+    canonical = urllib.parse.urlencode(sorted(urllib.parse.parse_qsl(parts.query)))
+    text = "\n".join([request.get_method(), parts.path, canonical, headers["x-timestamp"],
+                      hashlib.sha256(b"").hexdigest()])
+    assert headers["x-signature"] == hmac.new(raw, text.encode(), hashlib.sha256).hexdigest()
+    assert stored not in json.dumps(result)
+
+
+def test_a_test_run_says_why_a_stored_key_cannot_be_used_and_never_shows_it(env):
+    transport = Transport(records(1))
+    result = go(transport, secrets={"hmac_key": "not-hex-Zq81xT"},
+                account={"authentication": "hmac", "hmac_key_encoding": "hex"})
+    assert result["ok"] is False and transport.requests == []
+    dump = json.dumps(result)
+    assert "the HMAC key of the account orders cannot be used: it is not valid hex" in dump
+    assert "Zq81" not in dump

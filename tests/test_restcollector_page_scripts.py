@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 import pytest
 
 import restcollector_accountscore as accountscore
+import restcollector_auth_core as auth_core
+import restcollector_core as core
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_DIR = os.path.join(REPO_ROOT, "apps", "restcollector")
@@ -1169,8 +1171,8 @@ def test_an_oauth_account_that_has_rotation_off_shows_the_box_unticked(node, tmp
 
 HMAC_SELECT = {"fill": "#rc-f-authentication", "value": "hmac", "change": True}
 HMAC_FIELD_NAMES = [
-    "name", "authentication", "hmac_algorithm", "hmac_encoding", "hmac_string_to_sign",
-    "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header",
+    "name", "authentication", "hmac_algorithm", "hmac_encoding", "hmac_key_encoding",
+    "hmac_string_to_sign", "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header",
     "hmac_key", "newname", "newvalue"]
 
 
@@ -1180,10 +1182,11 @@ def hmac_account(**more):
     return accountscore.to_public("signer", settings, {"hmac_key"})
 
 
-def test_choosing_hmac_draws_two_selects_labelled_and_described_and_the_masked_key(node, tmp_path):
+def test_choosing_hmac_draws_the_selects_labelled_and_described_and_the_masked_key(node, tmp_path):
     page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, HMAC_SELECT], probe=[
         FORM_FIELDS, "#rc-f-hmac_algorithm", "#rc-f-hmac_algorithm option", "#rc-f-hmac_encoding option",
-        'label[for="rc-f-hmac_algorithm"]', "#rc-f-hmac_encoding", "#rc-f-hmac_key",
+        'label[for="rc-f-hmac_encoding"]', 'label[for="rc-f-hmac_key_encoding"]',
+        "#rc-f-hmac_key_encoding", "#rc-f-hmac_key_encoding option", 'label[for="rc-f-hmac_algorithm"]', "#rc-f-hmac_encoding", "#rc-f-hmac_key",
         "#rc-f-hmac_string_to_sign"])
     assert page["errors"] == [], failures(page)
     assert fields(page) == HMAC_FIELD_NAMES
@@ -1193,6 +1196,13 @@ def test_choosing_hmac_draws_two_selects_labelled_and_described_and_the_masked_k
     assert texts(page, "#rc-f-hmac_encoding option") == ["Hex (lower case)", "Base64"]
     assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "hex"
     assert texts(page, 'label[for="rc-f-hmac_algorithm"]') == ["Algorithm"]
+    # Two encodings, told apart by their labels: of the signature, and of the key.
+    assert texts(page, 'label[for="rc-f-hmac_encoding"]') == ["Signature encoding"]
+    assert texts(page, 'label[for="rc-f-hmac_key_encoding"]') == ["Key encoding"]
+    assert texts(page, "#rc-f-hmac_key_encoding option") == ["Text (UTF-8)", "Base64", "Hex"]
+    key_encoding = probe(page, "#rc-f-hmac_key_encoding")[0]
+    assert key_encoding["value"] == "text"
+    assert "rc-f-hmac_key_encoding-help" in key_encoding["attrs"]["aria-describedby"]
     assert probe(page, "#rc-f-hmac_key")[0]["attrs"]["type"] == "password"
     # the default string to sign is a placeholder, so a blank field is not an empty setting
     assert probe(page, "#rc-f-hmac_string_to_sign")[0]["attrs"]["placeholder"].startswith("${method}")
@@ -1212,22 +1222,27 @@ def test_the_chosen_words_and_the_key_are_posted_once_and_a_blank_choice_stays_b
     saved = {ACCOUNTS: {"json": {"account": hmac_account()}}}
     page = configuration(node, tmp_path, steps=steps + [
         {"fill": "#rc-f-hmac_algorithm", "value": "sha512", "change": True},
-        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True}, {"click": ".rc-save"}],
+        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True},
+        {"fill": "#rc-f-hmac_key_encoding", "value": "hex", "change": True}, {"click": ".rc-save"}],
         post_answers=saved)
     body = json.loads(posts(page)[0]["data"])
     assert len(posts(page)) == 1
     assert body["hmac_algorithm"] == "sha512" and body["hmac_encoding"] == "base64"
     assert body["hmac_key"] == "the-hmac-key" and body["authentication"] == "hmac"
+    assert body["hmac_key_encoding"] == "hex"
     page = configuration(node, tmp_path, steps=steps + [{"click": ".rc-save"}], post_answers=saved)
     body = json.loads(posts(page)[0]["data"])
     assert body["hmac_algorithm"] == "" and body["hmac_encoding"] == ""
+    assert body["hmac_key_encoding"] == ""
 
 
 def test_editing_an_hmac_account_shows_the_stored_words_and_the_key_as_set_never_its_value(node, tmp_path):
     answer = accounts_answer()
-    answer["accounts"].append(hmac_account())
+    answer["accounts"].append(hmac_account(hmac_key_encoding="base64"))
     page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="signer"] .rc-edit'}],
-                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_encoding", ".rc-secret-line", "#rc-f-hmac_key"])
+                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_encoding", "#rc-f-hmac_key_encoding",
+                                ".rc-secret-line", "#rc-f-hmac_key"])
+    assert probe(page, "#rc-f-hmac_key_encoding")[0]["value"] == "base64"
     assert probe(page, "#rc-f-hmac_algorithm")[0]["value"] == "sha512"
     assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "base64"
     assert texts(page, ".rc-secret-line") == ["Set"]
@@ -1237,6 +1252,7 @@ def test_editing_an_hmac_account_shows_the_stored_words_and_the_key_as_set_never
         post_answers={ACCOUNTS + "/signer": {"json": {"account": hmac_account()}}})
     body = json.loads(posts(page)[0]["data"])
     assert body["hmac_algorithm"] == "sha512" and "hmac_key" not in body
+    assert body["hmac_key_encoding"] == "base64"
 
 
 def test_a_stored_word_the_list_does_not_know_is_shown_as_it_is(node, tmp_path):
@@ -1268,6 +1284,58 @@ def test_a_stored_word_longer_than_the_list_allows_is_sent_for_the_server_to_jud
         post_answers={ACCOUNTS + "/signer": refusal}, probe=["#rc-f-hmac_algorithm-error"])
     assert len(posts(page)) == 1 and json.loads(posts(page)[0]["data"])["hmac_algorithm"] == "SHA-256-LONG"
     assert texts(page, "#rc-f-hmac_algorithm-error") == ["hmac_algorithm: must be one of sha256, sha512, sha1"]
+
+
+def key_refusal(encoding, typed, stored=False):
+    """The refusal the endpoint answers for a key that does not fit, in the app's own words."""
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key(encoding, typed)
+    return "hmac_key: the stored key " + caught.value.message if stored else str(caught.value)
+
+
+def refused_key(node, tmp_path, text, then):
+    """An HMAC account saved with a base64 key and refused with ``text``, then ``then``."""
+    return configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT,
+        {"fill": "#rc-f-hmac_key_encoding", "value": "base64", "change": True},
+        {"fill": "#rc-f-hmac_key", "value": "the-hmac-key"}, {"click": ".rc-save"}] + then,
+        post_answers={ACCOUNTS: error(text, 400)},
+        probe=["#rc-f-hmac_key-error", ".rc-form-error", "#rc-f-hmac_key", "#rc-f-hmac_key_encoding"])
+
+
+@pytest.mark.parametrize("typed,stored", [("the-hmac-key", False), ("  ", False),
+                                          ("the-hmac-key", True)])
+def test_a_refused_key_is_shown_beside_it_until_the_key_encoding_changes(node, tmp_path, typed, stored):
+    text = key_refusal("base64", typed, stored)
+    page = refused_key(node, tmp_path, text, [])
+    assert texts(page, "#rc-f-hmac_key-error") == [text]
+    assert texts(page, ".rc-form-error") == [text]
+    assert probe(page, "#rc-f-hmac_key")[0]["value"] == "the-hmac-key"  # typing is kept
+    page = refused_key(node, tmp_path, text, [
+        {"fill": "#rc-f-hmac_key_encoding", "value": "text", "change": True}])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-hmac_key-error") == [""]
+    assert texts(page, ".rc-form-error") == [""]
+    assert probe(page, "#rc-f-hmac_key")[0]["attrs"]["aria-invalid"] == "false"
+    assert probe(page, "#rc-f-hmac_key")[0]["value"] == "the-hmac-key"
+
+
+def test_a_refused_key_stays_when_a_choice_that_does_not_concern_it_changes(node, tmp_path):
+    text = key_refusal("base64", "the-hmac-key")
+    page = refused_key(node, tmp_path, text, [
+        {"fill": "#rc-f-hmac_algorithm", "value": "sha512", "change": True},
+        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True}])
+    assert texts(page, "#rc-f-hmac_key-error") == [text]
+    assert texts(page, ".rc-form-error") == [text]
+
+
+def test_a_missing_key_stays_marked_when_the_key_encoding_changes(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT, {"click": ".rc-save"},
+        {"fill": "#rc-f-hmac_key_encoding", "value": "hex", "change": True}],
+        probe=["#rc-f-hmac_key-error", ".rc-form-error"])
+    assert texts(page, "#rc-f-hmac_key-error") == ["HMAC key is required."]
+    assert texts(page, ".rc-form-error")[0].startswith("The account was not saved: ")
 
 
 # ------------------------------------------------------------- the token type

@@ -21,7 +21,9 @@ are in restcollector_accounts (the SDK adapter, the ``gateway`` here), the
 endpoint's script is restcollector_accounts_rest.
 
 Secrets are write-only: a response is built from the account's conf stanza and
-from the *names* of its secrets only, so no value can reach it. The stanza holds
+from the *names* of its secrets only, so no value can reach it. One value is read:
+an update that says an HMAC key is base64 or hex without giving a key checks the
+stored one (``_check_stored_hmac_key``), which is never answered or logged. The stanza holds
 the settings and, for a service account key, which account and key it is (not
 secret, written here from the key file). A value in a
 request is registered with a per-request ``Redactor`` before anything is
@@ -197,6 +199,7 @@ def _account_settings(data):
         # The words the conf spec names, whatever the caller typed (SHA512, Base64).
         raw["hmac_algorithm"] = auth.hmac_algorithm
         raw["hmac_encoding"] = auth.hmac_encoding
+        raw["hmac_key_encoding"] = auth.hmac_key_encoding
     given = {}
     for field in auth_core.TYPE_SECRET_NAMES:
         value = data.get(field)
@@ -371,6 +374,14 @@ def _check_type_secrets(auth, given, held):
                 auth, checked["api_token"], lambda name: core.SAMPLE_VALUE)
         except core.SettingError as exc:
             raise RequestError(400, str(exc))
+    if "hmac_key" in checked:
+        try:
+            auth_core.decode_hmac_key(auth.hmac_key_encoding, checked["hmac_key"])
+        except core.SettingError as exc:
+            raise RequestError(400, str(exc))
+        if auth.hmac_key_encoding != "text":
+            # A text key is kept exactly as typed: its spaces are part of it.
+            checked["hmac_key"] = checked["hmac_key"].strip()
     if "service_account_key" in checked:
         try:
             key, checked["service_account_key"] = auth_core.parse_service_account_key(
@@ -379,6 +390,19 @@ def _check_type_secrets(auth, given, held):
             raise RequestError(400, str(exc))
         identity = dict(zip(auth_core.KEY_IDENTITY_NAMES, (key.client_email, key.key_id)))
     return checked, identity
+
+
+def _check_stored_hmac_key(name, auth, gateway, redactor):
+    """Refuse a save that says the stored HMAC key is base64 or hex when it is not: the save
+    that gives no key is the only one that can leave the two apart, and the first run would fail."""
+    stored = gateway.read_secret(name, "hmac_key")
+    if stored is None:
+        raise RequestError(400, "hmac_key is required for hmac: set it with the hmac_key field.")
+    redactor.add(stored)
+    try:
+        auth_core.decode_hmac_key(auth.hmac_key_encoding, stored)
+    except core.SettingError as exc:
+        raise RequestError(400, "hmac_key: the stored key %s" % exc.message)
 
 
 def _create(data, gateway, audit, redactor):
@@ -474,6 +498,9 @@ def _update(name, data, gateway, audit, redactor):
     _register(redactor, given, {k: v for k, v in named.items() if v})
     given, identity = _check_type_secrets(auth, given, held)
     _register(redactor, given, {})
+    # Before the first write, so a refused save changes nothing.
+    if auth.type == "hmac" and auth.hmac_key_encoding != "text" and "hmac_key" not in given:
+        _check_stored_hmac_key(name, auth, gateway, redactor)
 
     # Only what this type keeps under its own name is a type secret: a named
     # secret that happens to share the name of another type's secret is the

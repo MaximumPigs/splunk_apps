@@ -175,6 +175,16 @@ hmac_encoding = hex | base64
 * Used by hmac. How the signature is written: hex is lower-case hexadecimal, base64 is
 * standard base64 with padding. Default: hex
 
+hmac_key_encoding = text | base64 | hex
+* Used by hmac. How the secret hmac_key is written. Case does not matter. Default: text
+* text: the key is its UTF-8 bytes, exactly as typed.
+* base64: the standard alphabet (letters, digits, + and /) with = padding; - and _ are not
+* accepted. hex: an even number of the characters 0-9 and a-f, in either case.
+* With base64 or hex the decoded bytes are the key, and spaces and line breaks around it are
+* ignored. A key that does not decode, or is blank, is refused when the account is saved (also
+* when an update changes this setting and keeps the stored key) and ends a run before any request.
+* It does not change how the signature is written (hmac_encoding does).
+
 hmac_string_to_sign = <string>
 * Used by hmac. The text that is signed, up to 8192 characters, on one line. ${method} (upper
 * case), ${path} (the URL's path as sent, / when empty), ${query} (the query with its
@@ -202,5 +212,5 @@ hmac_nonce_header = <header name>
 * Used by hmac. Optional. The request header the nonce is sent in. Blank: no nonce header.
 * When hmac_string_to_sign uses ${nonce}, this must be set or hmac_signature_expression must
 * hold ${nonce}, or the account is refused: the server could not check the signature.
-* The key of an hmac account is the secret `hmac_key` (required). Its text is used as typed
-* (its UTF-8 bytes), and it cannot be used as ${secret:...} in a template.
+* The key of an hmac account is the secret `hmac_key` (required). It is read as
+* hmac_key_encoding says, and it cannot be used as ${secret:...} in a template.

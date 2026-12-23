@@ -34,8 +34,8 @@ from splunklib import binding, client
 
 import restcollector_secrets as secrets
 from restcollector_auth_core import (
-    ACCOUNT_SETTING_NAMES, KEY_IDENTITY_NAMES, REALM_PREFIX, AccountStoreError, account_realm,
-    entity_name)
+    ACCOUNT_SETTING_NAMES, KEY_IDENTITY_NAMES, REALM_PREFIX, AccountStoreError, SecretStoreError,
+    account_realm)
 
 CONF = "restcollector_accounts"
 INPUT_KIND = "restcollector"
@@ -61,9 +61,9 @@ def _settings(entity):
 
 
 class Accounts(object):
-    """read / all / create / update / delete / secret_names / write_secret /
-    delete_secret / collectors_using / caller, as ``accountscore.handle_request``
-    needs them."""
+    """read / all / create / update / delete / secret_names / read_secret /
+    write_secret / delete_secret / collectors_using / caller, as
+    ``accountscore.handle_request`` needs them."""
 
     def __init__(self, service, statuses, inputs_service):
         self._service = service
@@ -157,6 +157,18 @@ class Accounts(object):
     def secret_names(self, account):
         """The names of the secrets one account holds."""
         return self.all_secret_names().get(account, set())
+
+    def read_secret(self, account, field):
+        """One secret of one account by its full name, or ``None`` when there is none. The
+        endpoint checks a stored HMAC key with it; the value is never answered or logged."""
+        realm = account_realm(account)
+
+        def read():
+            try:
+                return secrets.read_entry(self._service, self._statuses, realm, field)
+            except SecretStoreError as error:
+                raise AccountStoreError(error.status) from None
+        return self._call(read)
 
     def write_secret(self, account, field, value):
         """Create the secret, or replace it when it exists (the call a rotated

@@ -107,33 +107,41 @@ def make_reader(server_uri, session_key, account, transport=None):
     service = make_service(server_uri, session_key, SecretStoreError, transport, statuses)
 
     def read(name):
-        # Percent-encoded here and passed as already encoded, so the name stays
-        # one path segment ("/", "?", "#", ".." and a space included); the SDK
-        # would encode a space as "+".
-        key = binding.UrlEncoded(
-            urllib.parse.quote(entity_name(realm, name), safe=""), skip_encode=True)
-        del statuses[:]
-        try:
-            value = service.storage_passwords[key].clear_password
-        except KeyError:
-            # Only splunkd's 404 means the entry does not exist; the SDK raises
-            # KeyError for some unreadable 200 answers too, and those are failures.
-            if statuses == [404]:
-                return None
-            raise SecretStoreError(0) from None
-        except SecretStoreError:
-            raise
-        except binding.HTTPError as exc:
-            raise SecretStoreError(exc.status) from None
-        except Exception:
-            # The SDK raises a varied set on a malformed answer (ParseError,
-            # TypeError, AttributeError, ValueError) and the connection can
-            # raise OSError or ssl errors; none may carry its text out.
-            raise SecretStoreError(0) from None
-        if not isinstance(value, str):
-            raise SecretStoreError(0)  # an entry without a password is not "missing"
-        return value
+        return read_entry(service, statuses, realm, name)
     return read
+
+
+def read_entry(service, statuses, realm, name):
+    """The secret ``name`` of ``realm``, or ``None`` when there is no such entry.
+
+    The one copy of this call: a run reads its secrets with it and so does the accounts
+    endpoint, to check a stored HMAC key. ``statuses`` is the list the service's handler
+    appends to (``make_service``). Raises ``SecretStoreError`` with the status only."""
+    # Percent-encoded here and passed as already encoded, so the name stays one path
+    # segment ("/", "?", "#", ".." and a space included); the SDK would encode a space as "+".
+    key = binding.UrlEncoded(
+        urllib.parse.quote(entity_name(realm, name), safe=""), skip_encode=True)
+    del statuses[:]
+    try:
+        value = service.storage_passwords[key].clear_password
+    except KeyError:
+        # Only splunkd's 404 means the entry does not exist; the SDK raises
+        # KeyError for some unreadable 200 answers too, and those are failures.
+        if statuses == [404]:
+            return None
+        raise SecretStoreError(0) from None
+    except SecretStoreError:
+        raise
+    except binding.HTTPError as exc:
+        raise SecretStoreError(exc.status) from None
+    except Exception:
+        # The SDK raises a varied set on a malformed answer (ParseError,
+        # TypeError, AttributeError, ValueError) and the connection can
+        # raise OSError or ssl errors; none may carry its text out.
+        raise SecretStoreError(0) from None
+    if not isinstance(value, str):
+        raise SecretStoreError(0)  # an entry without a password is not "missing"
+    return value
 
 
 def write_entry(service, realm, name, value):

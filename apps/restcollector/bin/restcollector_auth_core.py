@@ -94,8 +94,9 @@ ACCOUNT_SETTINGS = {
               "auth_request_headers", "refresh_token_field", "rotate_refresh_token", "refresh_url",
               "refresh_grant_params"),
     "google_service_account": ("scopes", "subject"),
-    "hmac": ("hmac_algorithm", "hmac_encoding", "hmac_string_to_sign", "hmac_signature_header",
-             "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header"),
+    "hmac": ("hmac_algorithm", "hmac_encoding", "hmac_key_encoding", "hmac_string_to_sign",
+             "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header",
+             "hmac_nonce_header"),
 }
 ACCOUNT_SETTING_NAMES = tuple(sorted({n for names in ACCOUNT_SETTINGS.values() for n in names}))
 # Which service account and key a stored key file is (its client_email and private_key_id).
@@ -197,6 +198,22 @@ DEFAULT_TIMESTAMP_HEADER = "X-Timestamp"
 # Algorithm and encoding words, each with the name the form shows.
 HMAC_ALGORITHMS = (("sha256", "SHA-256"), ("sha512", "SHA-512"), ("sha1", "SHA-1"))
 HMAC_ENCODINGS = (("hex", "Hex (lower case)"), ("base64", "Base64"))
+# How the stored HMAC key is written: as text, or as an encoding of the bytes the API signs with.
+HMAC_KEY_ENCODINGS = (("text", "Text (UTF-8)"), ("base64", "Base64"), ("hex", "Hex"))
+# The whole form of an encoded key, checked before it is decoded: the standard library alone is
+# not strict, and not the same on every version (b64decode(validate=True) takes "QUI==" on 3.9
+# and refuses it on 3.13; bytes.fromhex skips spaces).
+HMAC_KEY_FORMS = {
+    "base64": re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z"),
+    "hex": re.compile(r"(?:[0-9A-Fa-f]{2})+\Z"),
+}
+HMAC_KEY_RULES = {
+    "base64": "is not valid base64, which hmac_key_encoding says it is: copy the key again as the "
+              "API issued it (letters, digits, + and /, with = padding; - and _ are not accepted), "
+              "or choose another key encoding",
+    "hex": "is not valid hex, which hmac_key_encoding says it is: use an even number of the "
+           "characters 0-9 and a-f with nothing between them, or choose another key encoding",
+}
 HMAC_DIGESTS = {"sha256": hashlib.sha256, "sha512": hashlib.sha512, "sha1": hashlib.sha1}
 # What a string to sign can read; the signature header's value reads the others.
 HMAC_ROOTS = ("method", "path", "query", "body", "body_sha256", "timestamp", "nonce", "secret")
@@ -254,6 +271,12 @@ ACCOUNT_FIELDS.update({
         "choices": [list(pair) for pair in HMAC_ENCODINGS],
         "help": "How the signature's bytes are written: lower-case hexadecimal, or standard "
                 "base64 with padding."},
+    "hmac_key_encoding": {
+        "label": "Key encoding", "kind": "choice", "max_length": 6, "default": "text",
+        "choices": [list(pair) for pair in HMAC_KEY_ENCODINGS],
+        "help": "How the HMAC key below is written. Text uses it as typed. Choose Base64 or Hex "
+                "when the API's documentation says the key is decoded before signing. It does not "
+                "change how the signature is written."},
     "hmac_string_to_sign": {
         "label": "String to sign", "kind": "text", "max_length": core.MAX_VALUE_LENGTH,
         "default": DEFAULT_STRING_TO_SIGN,
@@ -368,8 +391,8 @@ SECRET_FIELDS = {
                 "editing to keep the stored one."},
     "hmac_key": {
         "label": "HMAC key",
-        "help": "Stored in Splunk's secret store and never shown again. The key is used as typed "
-                "(its UTF-8 bytes). Leave it blank when editing to keep the stored one."},
+        "help": "Stored in Splunk's secret store and never shown again. It is read as Key "
+                "encoding says. Leave it blank when editing to keep the stored one."},
     "refresh_token": {
         "label": "Refresh token",
         "help": "Optional. A refresh token to start from. Stored in Splunk's secret store and "
@@ -538,8 +561,9 @@ AuthSettings = namedtuple("AuthSettings", [
     "refresh_params", "refresh_token_field", "rotate",
     "hmac_algorithm", "hmac_encoding", "sign_template", "signature_header", "signature_template",
     "timestamp_header", "nonce_header", "token_location", "client_authentication", "client_id",
+    "hmac_key_encoding",
 ], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", "", "header",
-             "post", ""))
+             "post", "", ""))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -1043,6 +1067,7 @@ def _hmac_header(raw, name, default, what):
 def _parse_hmac(raw):
     algorithm = _choice(raw, "hmac_algorithm", HMAC_ALGORITHMS, "sha256")
     encoding = _choice(raw, "hmac_encoding", HMAC_ENCODINGS, "hex")
+    key_encoding = _choice(raw, "hmac_key_encoding", HMAC_KEY_ENCODINGS, "text")
     typed = raw.get("hmac_string_to_sign")
     if isinstance(typed, str) and len(typed.strip().splitlines()) > 1:
         # Stored one line each: how a conf file round-trips a line break was never observed.
@@ -1076,7 +1101,7 @@ def _parse_hmac(raw):
         type="hmac", auth_header=signature_header, hmac_algorithm=algorithm,
         hmac_encoding=encoding, sign_template=sign_template, signature_header=signature_header,
         signature_template=signature_template, timestamp_header=timestamp_header,
-        nonce_header=nonce_header)
+        nonce_header=nonce_header, hmac_key_encoding=key_encoding)
     check_with_samples(result)
     return result
 
@@ -1137,7 +1162,8 @@ def check_with_samples(auth):
         # The string to sign first, on its own, so a refusal names it and not the header value.
         string_to_sign(auth, sign_context(SAMPLE_REQUEST, 1700000000, "0" * 32,
                                           hmac_sample("hmac_string_to_sign")))
-        sign_request(auth, SAMPLE_REQUEST, core.SAMPLE_VALUE, 1700000000, "0" * 32,
+        # A key of one byte, not a sample to decode: the sample text is no base64 or hex.
+        sign_request(auth, SAMPLE_REQUEST, b"1", 1700000000, "0" * 32,
                      hmac_sample("hmac_signature_expression"))
         return
     if auth.type == "oauth":
@@ -1182,22 +1208,45 @@ def string_to_sign(auth, context):
     return core.render_template(auth.sign_template, context, "hmac_string_to_sign")
 
 
+def decode_hmac_key(encoding, text):
+    """The bytes a request is signed with, from the key as it is stored and its account's
+    ``hmac_key_encoding``. A text key is its own UTF-8 bytes, exactly; around a base64 or hex one
+    whitespace is ignored. Raises ``core.SettingError`` for ``hmac_key``, whose text never holds
+    any part of the key (no decoding error is raised or chained: it could)."""
+    if encoding == "text":
+        if not text:
+            raise core.SettingError("hmac_key", "is blank; type the key")
+        # Only what cannot be encoded is refused: whatever else a stored key holds was signed
+        # with before this setting existed, and still is.
+        try:
+            return text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise core.SettingError("hmac_key", "holds a character that cannot be stored (an "
+                                                "unpaired surrogate); remove it") from None
+    text = text.strip()
+    if not text:
+        raise core.SettingError("hmac_key", "is blank; type the key in %s, as hmac_key_encoding "
+                                            "says it is" % encoding)
+    if not HMAC_KEY_FORMS[encoding].match(text):
+        raise core.SettingError("hmac_key", HMAC_KEY_RULES[encoding])
+    return base64.b64decode(text) if encoding == "base64" else bytes.fromhex(text)
+
+
 def hmac_signature(algorithm, encoding, key, text):
-    """The signature of ``text`` under ``key`` (both used as UTF-8), as hex (lower case) or
+    """The signature of ``text`` (as UTF-8) under the bytes ``key``, as hex (lower case) or
     standard base64."""
     try:
-        digest = hmac.new(key.encode("utf-8"), text.encode("utf-8"),
-                          HMAC_DIGESTS[algorithm]).digest()
+        digest = hmac.new(key, text.encode("utf-8"), HMAC_DIGESTS[algorithm]).digest()
     except UnicodeEncodeError:
-        raise AuthError("the string to sign or the HMAC key holds a character that cannot be "
-                        "used as text") from None
+        raise AuthError("the string to sign holds a character that cannot be used as text") from None
     if encoding == "base64":
         return base64.b64encode(digest).decode("ascii")
     return digest.hex()
 
 
 def sign_request(auth, prepared, key, timestamp, nonce, resolver):
-    """``prepared`` with the signature, timestamp and (when set) nonce headers added."""
+    """``prepared`` with the signature, timestamp and (when set) nonce headers added. ``key`` is
+    the bytes to sign with (``decode_hmac_key``)."""
     context = sign_context(prepared, timestamp, nonce, resolver)
     signature = hmac_signature(auth.hmac_algorithm, auth.hmac_encoding, key,
                                string_to_sign(auth, context))
@@ -1891,6 +1940,7 @@ class AuthSession(object):
         self._secrets = {}
         self._token = ""
         self._header_value = ""
+        self._hmac_key = b""
         self._clock = clock
         self._wall = wall
         self._renew_at = None
@@ -2159,7 +2209,7 @@ class AuthSession(object):
             # Read at the start of a run and again after a 401, so a rotated key is picked
             # up; nothing is sent.
             self._secrets.pop("hmac_key", None)
-            self._named("hmac_key")
+            self._hmac_key = self._decoded_hmac_key()
         elif self.type == "oauth":
             self._refresh_token = self._stored_refresh_token()
             self._oauth_obtain(self._refresh_token, True)
@@ -2196,6 +2246,26 @@ class AuthSession(object):
             self._redactor.add(self._token)
             self._set_header(authorization_value(self.auth, self._token, self.resolver))
 
+    def _decoded_hmac_key(self):
+        stored = self._named("hmac_key")
+        # A key edited in the store may carry whitespace that an echo of it would not.
+        self._redactor.add(stored.strip())
+        try:
+            key = decode_hmac_key(self.auth.hmac_key_encoding, stored)
+        except core.SettingError as exc:
+            raise AuthError("the HMAC key of the account %s cannot be used: it %s"
+                            % (self.account, exc.message)) from None
+        if self.auth.hmac_key_encoding != "text":
+            # The bytes are the secret, however an answer writes them: masking only the
+            # stored spelling would index the same key in another one.
+            for form in (key.hex(), key.hex().upper(), base64.b64encode(key).decode("ascii")):
+                self._redactor.add(form)
+            try:
+                self._redactor.add(key.decode("utf-8"))
+            except UnicodeDecodeError:
+                pass  # not text, so there is no text form to mask
+        return key
+
     def _set_header(self, value):
         self._header_value = value
         self._redactor.add(value)
@@ -2225,7 +2295,7 @@ class AuthSession(object):
         types return it as it is."""
         if self.type != "hmac":
             return prepared
-        return sign_request(self.auth, prepared, self._named("hmac_key"), int(self._wall()),
+        return sign_request(self.auth, prepared, self._hmac_key, int(self._wall()),
                             secrets.token_hex(16), self.resolver)
 
     def rejection(self):
@@ -2233,8 +2303,8 @@ class AuthSession(object):
         if self.type == "hmac":
             return AuthRejected(
                 "the server answered HTTP 401 again after signing the request again; check the "
-                "HMAC key of the account %s, its hmac_string_to_sign and this host's clock"
-                % self.account)
+                "HMAC key of the account %s, its hmac_key_encoding and hmac_string_to_sign, and "
+                "this host's clock" % self.account)
         return AuthRejected()
 
     def apply(self, prepared):
