@@ -1,7 +1,7 @@
 /*
- * Smoke harness for the Easy Admin page scripts: dev tooling, never packaged.
+ * Smoke harness for the restcollector page scripts: dev tooling, never packaged.
  *
- * Why it exists: in #155 a one-argument slip in applyTheme (splunkIsDark was called without the
+ * Why it exists: in Easy Admin's #155 a one-argument slip in applyTheme (splunkIsDark was called without the
  * page root) kept both pages on "Loading..." and was found only by the UI tests, about 50 minutes
  * into the full `live` stage. This loads the real page scripts in a Node `vm` against a small
  * stand-in for the browser, jQuery, RequireJS and Splunk Web, and reports what happened, in
@@ -10,7 +10,7 @@
  * It is a smoke test: it proves a page loads, asks for its data and draws. It does not prove how
  * the page looks or behaves under the mouse; the UI tests stay the judge of that.
  *
- * Usage: node easyadmin_page_harness.js <config.json> <result.json>
+ * Usage: node restcollector_page_harness.js <config.json> <result.json>
  *   config:  scripts (absolute paths, in the order the view lists them), root_id, loading_text,
  *            later_status (optional: an HTTP error status answered to every GET after the first),
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
@@ -32,9 +32,10 @@
  *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
  *
- * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
+ * Extending it: a page that starts using a jQuery method, selector form or DOM method the stub
  * lacks fails loudly ("the test's jQuery stub has no .x()"; "stub selector engine cannot parse")
- * instead of passing by accident. Add the missing piece here, keeping jQuery 3's meaning.
+ * instead of passing by accident. A DOM property it lacks does not: it reads as undefined.
+ * Add the missing piece here, keeping jQuery 3's meaning.
  *
  * Plain ES2015 and built-in modules only, so it runs on Node 18 or later.
  */
@@ -132,7 +133,7 @@ function drain() {
 // ---------------------------------------------------------------- DOM
 
 function unsupported(what) {
-    throw new Error('the test\'s DOM stub has no ' + what + '; add it to tests/js/easyadmin_page_harness.js');
+    throw new Error('the test\'s DOM stub has no ' + what + '; add it to tests/js/restcollector_page_harness.js');
 }
 
 class Text {
@@ -648,7 +649,7 @@ Object.setPrototypeOf(JQ.prototype, new Proxy(Object.prototype, {
         if (typeof name === 'symbol' || name in target) { return Reflect.get(target, name, receiver); }
         // An index past the end (an empty match's [0]) is undefined, as in jQuery.
         if (name === 'then' || name === 'toJSON' || name === 'inspect' || /^\d+$/.test(name)) { return undefined; }
-        throw new Error('the test\'s jQuery stub has no .' + name + '(); add it to tests/js/easyadmin_page_harness.js');
+        throw new Error('the test\'s jQuery stub has no .' + name + '(); add it to tests/js/restcollector_page_harness.js');
     }
 }));
 
@@ -884,7 +885,7 @@ $.when = function () {
 var jq = new Proxy($, {
     get: function (target, name, receiver) {
         if (typeof name === 'symbol' || name in target) { return Reflect.get(target, name, receiver); }
-        throw new Error('the test\'s jQuery stub has no $.' + name + '(); add it to tests/js/easyadmin_page_harness.js');
+        throw new Error('the test\'s jQuery stub has no $.' + name + '(); add it to tests/js/restcollector_page_harness.js');
     }
 });
 

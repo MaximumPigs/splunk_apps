@@ -3,8 +3,8 @@
 The pages are plain browser JavaScript, so nothing else in the unit stage would notice a slip in
 them (a call to a helper that is not there, a renamed class, an error thrown while drawing). These
 tests load each page's real scripts, in the order its view lists them, into Node's ``vm`` with a
-stand-in for the browser, jQuery, RequireJS and Splunk Web (``tests/js/restcollector_page_harness.js``,
-shared with the easyadmin page tests), answer the endpoints with models built to the contract of
+stand-in for the browser, jQuery, RequireJS and Splunk Web (``tests/js/restcollector_page_harness.js``),
+answer the endpoints with models built to the contract of
 the endpoints, and drive what a person does: switch, clone, delete, filter, fill in a form.
 
 They are fast checks of behaviour and wording. How the pages look, and how they behave in a real
@@ -209,6 +209,21 @@ SCRIPTS = sorted(glob.glob(os.path.join(STATIC_DIR, "restcollector_*.js")))
 def test_page_script_parses(node, path):
     done = run_node(node, ["--check", path])
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("body,missing", [
+    ("$('body').noSuchMethod();", "jQuery stub has no .noSuchMethod()"),
+    ("$.noSuchHelper();", "jQuery stub has no $.noSuchHelper()"),
+    ("document.body.addEventListener('click', function () {});", "DOM stub has no addEventListener"),
+], ids=["method", "static", "dom"])
+def test_the_harness_names_what_it_lacks_and_the_file_to_add_it_to(node, tmp_path, body, missing):
+    """The harness began as a copy of easyadmin's and sent people to that app's file."""
+    script = tmp_path / "uses_something_missing.js"
+    script.write_text("require(['jquery'], function ($) { %s });" % body, encoding="utf-8")
+    page = run_page(node, tmp_path, "inputs", scripts=[str(script)])
+    named = [e for e in page["errors"] if missing in e]
+    assert named, page["errors"]
+    assert "add it to tests/js/restcollector_page_harness.js" in named[0]
 
 
 def test_every_view_with_a_script_is_in_the_page_table():

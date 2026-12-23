@@ -33,9 +33,10 @@
  *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
  *            stdout, because page code may log.
  *
- * Extending it: a page that starts using a jQuery method, selector form or DOM property the stub
+ * Extending it: a page that starts using a jQuery method, selector form or DOM method the stub
  * lacks fails loudly ("the test's jQuery stub has no .x()"; "stub selector engine cannot parse")
- * instead of passing by accident. Add the missing piece here, keeping jQuery 3's meaning.
+ * instead of passing by accident. A DOM property it lacks does not: it reads as undefined.
+ * Add the missing piece here, keeping jQuery 3's meaning.
  *
  * Plain ES2015 and built-in modules only, so it runs on Node 18 or later.
  */
