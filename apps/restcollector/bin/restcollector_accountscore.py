@@ -21,7 +21,9 @@ are in restcollector_accounts (the SDK adapter, the ``gateway`` here), the
 endpoint's script is restcollector_accounts_rest.
 
 Secrets are write-only: a response is built from the account's conf stanza and
-from the *names* of its secrets only, so no value can reach it. The stanza holds
+from the *names* of its secrets only, so no value can reach it. One value is read:
+an update that says an HMAC key is base64 or hex without giving a key checks the
+stored one (``_check_stored_hmac_key``), which is never answered or logged. The stanza holds
 the settings and, for a service account key, which account and key it is (not
 secret, written here from the key file). A value in a
 request is registered with a per-request ``Redactor`` before anything is
@@ -134,21 +136,30 @@ def _secret_value(value, field):
     return value
 
 
-def _named_secrets(data):
+def _named_secrets(data, auth, given):
     """``{name: text | None}`` of the request's ``secrets`` (a value sets it,
-    "" keeps it, null deletes it)."""
+    "" keeps it, null deletes it). A type secret is set with its own field and
+    refused here, except a null for one the type works without, which deletes it
+    (``given``, the type secrets the request sets, must not hold it too)."""
     named = data.get("secrets")
     if named is None:
         return {}
     if not isinstance(named, dict):
         raise RequestError(400, "secrets must be an object of secret names and values.")
-    if len(named) > MAX_NAMED_SECRETS:
+    # A type secret is not a named one, so deleting it takes none of their places.
+    count = sum(1 for field in named if field not in auth_core.TYPE_SECRET_NAMES)
+    if count > MAX_NAMED_SECRETS:
         raise RequestError(400, "secrets holds %d entries; at most %d are accepted."
-                           % (len(named), MAX_NAMED_SECRETS))
+                           % (count, MAX_NAMED_SECRETS))
     for field, value in named.items():
         if not SECRET_NAME.match(field):
             raise RequestError(400, "A secret name must be 1 to 128 letters, digits, . _ or -.")
         if field in auth_core.TYPE_SECRET_NAMES:
+            if value is None and field in auth_core.optional_secrets(auth):
+                if field in given:
+                    raise RequestError(400, "%s is both set and deleted in this request; send "
+                                            "only one of the two." % field)
+                continue
             raise RequestError(400, "secrets.%s is set with the %s field, not in secrets."
                                % (field, field))
         if value is not None:
@@ -179,10 +190,16 @@ def _account_settings(data):
     if auth.type == "oauth":
         # Stored as the words the conf spec names, whatever the caller typed (yes, 1, ON).
         raw["rotate_refresh_token"] = "true" if auth.rotate else "false"
+        raw["client_authentication"] = auth.client_authentication
+        # The setting of the method that is not chosen is not read, so not kept either.
+        raw["client_id"] = auth.client_id
+        if auth.client_authentication == "basic":
+            raw["client_secret_param"] = ""
     if auth.type == "hmac":
         # The words the conf spec names, whatever the caller typed (SHA512, Base64).
         raw["hmac_algorithm"] = auth.hmac_algorithm
         raw["hmac_encoding"] = auth.hmac_encoding
+        raw["hmac_key_encoding"] = auth.hmac_key_encoding
     given = {}
     for field in auth_core.TYPE_SECRET_NAMES:
         value = data.get(field)
@@ -230,6 +247,8 @@ def account_schema():
             entry = dict(auth_core.SECRET_FIELDS[field])
             entry["name"] = field
             entry["required"] = field in auth_core.SECRET_REQUIRED.get(kind, ())
+            # Not the same as "not required": a sign-in account's password is usually needed.
+            entry["deletable"] = field in auth_core.OPTIONAL_SECRETS.get(kind, ())
             entry.setdefault("kind", "password")
             entry["max_chars"] = MAX_SECRET_CHARS
             secrets.append(entry)
@@ -355,6 +374,14 @@ def _check_type_secrets(auth, given, held):
                 auth, checked["api_token"], lambda name: core.SAMPLE_VALUE)
         except core.SettingError as exc:
             raise RequestError(400, str(exc))
+    if "hmac_key" in checked:
+        try:
+            auth_core.decode_hmac_key(auth.hmac_key_encoding, checked["hmac_key"])
+        except core.SettingError as exc:
+            raise RequestError(400, str(exc))
+        if auth.hmac_key_encoding != "text":
+            # A text key is kept exactly as typed: its spaces are part of it.
+            checked["hmac_key"] = checked["hmac_key"].strip()
     if "service_account_key" in checked:
         try:
             key, checked["service_account_key"] = auth_core.parse_service_account_key(
@@ -365,13 +392,26 @@ def _check_type_secrets(auth, given, held):
     return checked, identity
 
 
+def _check_stored_hmac_key(name, auth, gateway, redactor):
+    """Refuse a save that says the stored HMAC key is base64 or hex when it is not: the save
+    that gives no key is the only one that can leave the two apart, and the first run would fail."""
+    stored = gateway.read_secret(name, "hmac_key")
+    if stored is None:
+        raise RequestError(400, "hmac_key is required for hmac: set it with the hmac_key field.")
+    redactor.add(stored)
+    try:
+        auth_core.decode_hmac_key(auth.hmac_key_encoding, stored)
+    except core.SettingError as exc:
+        raise RequestError(400, "hmac_key: the stored key %s" % exc.message)
+
+
 def _create(data, gateway, audit, redactor):
     name = _path_name(data.get("name"))
     if any(existing.lower() == name.lower() for existing in gateway.all()):
         raise RequestError(409, "An account named %s already exists (names are compared ignoring "
                                 "case). Choose another name or change that account." % name)
     auth, raw, given = _account_settings(data)
-    named = {field: value for field, value in _named_secrets(data).items() if value}
+    named = {field: value for field, value in _named_secrets(data, auth, given).items() if value}
     _register(redactor, given, named)
     given, identity = _check_type_secrets(auth, given, set())
     _register(redactor, given, {})
@@ -453,11 +493,14 @@ def _update(name, data, gateway, audit, redactor):
     if previous is None:
         raise RequestError(404, "No account named %s. Create it first, or check the name." % name)
     auth, raw, given = _account_settings(data)
-    named = _named_secrets(data)
+    named = _named_secrets(data, auth, given)
     held = _held(gateway, name)
     _register(redactor, given, {k: v for k, v in named.items() if v})
     given, identity = _check_type_secrets(auth, given, held)
     _register(redactor, given, {})
+    # Before the first write, so a refused save changes nothing.
+    if auth.type == "hmac" and auth.hmac_key_encoding != "text" and "hmac_key" not in given:
+        _check_stored_hmac_key(name, auth, gateway, redactor)
 
     # Only what this type keeps under its own name is a type secret: a named
     # secret that happens to share the name of another type's secret is the
@@ -469,12 +512,17 @@ def _update(name, data, gateway, audit, redactor):
     # The secrets of the type it had, that this type does not keep: deleted by
     # this save, so not counted against the named-secret limit either.
     dropped = held & set(auth_core.TYPE_SECRETS[old]) - wanted - set(named)
+    # A null in secrets for an optional type secret (_named_secrets lets no other value of one
+    # through).
+    asked = set(auth_core.optional_secrets(auth)) & set(named)
+    for field in asked:
+        del named[field]
     # A refresh token was issued by one server: when the account now points at another, it is
     # not kept (and so never sent there), unless this save sets a new one.
-    stale = ("refresh_token" in held and "refresh_token" not in given and old == "oauth"
-             and auth.type == "oauth" and _token_servers(previous) != _token_servers(raw))
-    if stale:
-        dropped = dropped | {"refresh_token"}
+    stale = ("refresh_token" in held and "refresh_token" not in given and "refresh_token" not in asked
+             and old == "oauth" and auth.type == "oauth"
+             and _token_servers(previous) != _token_servers(raw))
+    first = (asked & held) | ({"refresh_token"} if stale else set())
     keep_named = held - set(auth_core.TYPE_SECRETS[auth.type]) - dropped
     after =(keep_named - {f for f, v in named.items() if v is None}) | {f for f, v in named.items() if v}
     if len(after) > MAX_NAMED_SECRETS:
@@ -488,13 +536,23 @@ def _update(name, data, gateway, audit, redactor):
     # (Two key saves of one account at the same moment can still cross: nothing here locks.)
     if identity or not (auth.type == old == "google_service_account"):
         settings.update(dict.fromkeys(auth_core.KEY_IDENTITY_NAMES, ""))
-    gateway.update(name, settings)
     changed = []
+    # Before the settings: a token whose deletion fails must not stay beside settings that name
+    # another server, where the next save would see no change of server and keep it. The account
+    # works without these, so losing one to a save that then fails costs a token request at most.
+    for field in sorted(first):
+        gateway.delete_secret(name, field)
+        changed.append("deleted " + field + (" (the token URL changed)" if stale else ""))
+    try:
+        gateway.update(name, settings)
+    except auth_core.AccountStoreError:
+        if changed:
+            audit("%s of account %s but could not save its settings" % (", ".join(changed), name))
+        raise
     try:
         for field in sorted(dropped):
             gateway.delete_secret(name, field)
-            changed.append("deleted " + field + (" (the token URL changed)"
-                                                 if stale and field == "refresh_token" else ""))
+            changed.append("deleted " + field)
         for field, value in sorted(given.items()):
             gateway.write_secret(name, field, value)
             changed.append("%s set" % field)
@@ -507,8 +565,8 @@ def _update(name, data, gateway, audit, redactor):
                 gateway.write_secret(name, field, value)
                 changed.append("%s set" % field)
     except auth_core.AccountStoreError as error:
-        audit("changed the settings of account %s but its secrets failed: the store answered "
-              "HTTP %d" % (name, error.status))
+        audit("changed the settings of account %s%s but its secrets failed: the store answered "
+              "HTTP %d" % (name, " (%s)" % ", ".join(changed) if changed else "", error.status))
         raise RequestError(503, "The settings of %s were saved but its secrets could not all be "
                                 "changed%s. Open the account and save it again."
                            % (name, " (HTTP %d)" % error.status if error.status else ""))

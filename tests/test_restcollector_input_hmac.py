@@ -1,6 +1,7 @@
 """Whole runs of a collector whose account is HMAC (a fake transport and secret store): every
 page and every retry is signed with its own timestamp and nonce, the 401 path, the missing
 key, and that the key reaches no log record or event."""
+import base64
 import hashlib
 import hmac
 import json
@@ -27,7 +28,8 @@ def signature_of(transport, index, key=KEY):
     canonical = urllib.parse.urlencode(sorted(urllib.parse.parse_qsl(parts.query, keep_blank_values=True)))
     text = "\n".join([method, parts.path, canonical, headers["x-timestamp"],
                       hashlib.sha256((body or "").encode()).hexdigest()])
-    return hmac.new(key.encode(), text.encode(), hashlib.sha256).hexdigest()
+    key = key.encode() if isinstance(key, str) else key
+    return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
 
 
 def go(env, answers, params=None, secrets=None, **kwargs):
@@ -106,7 +108,8 @@ def test_a_second_401_ends_the_run_with_the_signing_message_and_the_range_stays(
     assert not ok and not writer.events and len(transport.requests) == 2
     text = log_text(env)
     assert ("the server answered HTTP 401 again after signing the request again; check the HMAC "
-            "key of the account orders, its hmac_string_to_sign and this host's clock") in text
+            "key of the account orders, its hmac_key_encoding and hmac_string_to_sign, and this "
+            "host's clock") in text
     assert KEY not in text
     import os
     assert not os.path.exists(state_file(env))
@@ -167,7 +170,7 @@ def test_a_redirect_to_another_host_carries_no_signature_header():
     prepared = auth_core.sign_request(
         auth_core.parse_account({"authentication": "hmac"}),
         core.PreparedRequest("GET", "https://api.example.test/a", [("Accept", "x")], None),
-        KEY, NOW, "0" * 32, None)
+        KEY.encode(), NOW, "0" * 32, None)
     request = urllib.request.Request("https://api.example.test/a")
     for name, value in prepared.headers:
         request.add_header(name, value)
@@ -199,3 +202,127 @@ def test_the_discover_request_and_each_items_collect_request_are_signed(env):
     assert len(set(nonces)) == 3
     for i in range(3):
         assert sent(transport, i)[2]["x-signature"] == signature_of(transport, i)
+
+
+# ------------------------------------------------------------- the key's encoding
+
+# Bytes that are no UTF-8 text: what a binary shared key is like.
+RAW = bytes(range(0xe0, 0x100))
+ENCODED = {"base64": base64.b64encode(RAW).decode(), "hex": RAW.hex()}
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_a_run_signs_with_the_bytes_an_encoded_key_stands_for(env, encoding):
+    ok, writer, transport = go(env, [Reply(b'[{"id":1}]')], {"hmac_key_encoding": encoding},
+                               secrets={"hmac_key": " %s\n" % ENCODED[encoding]})
+    assert ok and len(writer.events) == 1
+    assert sent(transport, 0)[2]["x-signature"] == signature_of(transport, 0, RAW)
+
+
+def test_an_account_saved_without_the_setting_signs_with_the_text_of_the_key(env):
+    # Also a key that happens to be base64: nothing is decoded unless the account says so.
+    ok, _, transport = go(env, [Reply()], secrets={"hmac_key": ENCODED["base64"]})
+    assert ok
+    assert sent(transport, 0)[2]["x-signature"] == signature_of(transport, 0, ENCODED["base64"])
+
+
+@pytest.mark.parametrize("encoding,stored,why", [
+    ("base64", "not-base64-Zq81xT!", "is not valid base64, which hmac_key_encoding says it is"),
+    ("hex", "not-hex-Zq81xT", "is not valid hex, which hmac_key_encoding says it is"),
+    ("hex", "  ", "is blank; type the key in hex")])
+def test_a_stored_key_that_does_not_decode_ends_the_run_before_any_request(env, encoding, stored, why):
+    ok, writer, transport = go(env, [Reply()], {"hmac_key_encoding": encoding},
+                               secrets={"hmac_key": stored})
+    assert not ok and transport.requests == [] and not writer.events
+    text = log_text(env)
+    lines = [line for line in text.splitlines() if " ERROR " in line]
+    assert len(lines) == 1, lines
+    assert "the HMAC key of the account orders cannot be used: it %s" % why in lines[0]
+    assert "Zq81" not in text and "Traceback" not in text
+
+
+def test_a_stored_key_with_a_surrogate_ends_the_run_before_any_request(env):
+    for encoding in ("text", "base64", "hex"):
+        ok, _, transport = go(env, [Reply()], {"hmac_key_encoding": encoding},
+                              secrets={"hmac_key": "Zq81xT\ud800"})
+        assert not ok and transport.requests == []
+    text = log_text(env)
+    assert text.count("the secret hmac_key of the account orders holds a character that cannot be "
+                      "sent") == 3
+    assert "Zq81" not in text
+
+
+def test_an_unknown_key_encoding_in_the_conf_ends_the_run_naming_it(env):
+    ok, _, transport = go(env, [Reply()], {"hmac_key_encoding": "base32"})
+    assert not ok and transport.requests == []
+    assert "hmac_key_encoding: must be one of text, base64, hex" in log_text(env)
+
+
+class Changing(dict):
+    """A store whose key is ``first`` on the first read and ``then`` on every later one."""
+
+    def __init__(self, first, then):
+        dict.__init__(self)
+        self.values_, self.reads = [first, then], 0
+
+    def get(self, name, default=None):
+        if name != "hmac_key":
+            return default
+        self.reads += 1
+        return self.values_[min(self.reads, 2) - 1]
+
+
+def test_after_a_401_the_key_is_read_and_decoded_again(env):
+    old, new = bytes(range(16)), bytes(range(16, 32))
+    store = Changing(old.hex(), new.hex())
+    transport = Transport(Reply(status=401), Reply(b'[{"id":1}]'))
+    ok, writer = run(env, transport, dict(HMAC, hmac_key_encoding="hex"), secrets=store)
+    assert ok and len(writer.events) == 1 and store.reads == 2
+    assert sent(transport, 0)[2]["x-signature"] == signature_of(transport, 0, old)
+    assert sent(transport, 1)[2]["x-signature"] == signature_of(transport, 1, new)
+
+
+def test_a_key_that_no_longer_decodes_after_a_401_is_said_and_nothing_more_is_sent(env):
+    store = Changing(b"old".hex(), "broken-Zq81xT")
+    transport = Transport(Reply(status=401), Reply(b'[{"id":1}]'))
+    ok, writer = run(env, transport, dict(HMAC, hmac_key_encoding="hex"), secrets=store)
+    assert not ok and not writer.events and len(transport.requests) == 1
+    text = log_text(env)
+    assert "the HMAC key of the account orders cannot be used: it is not valid hex" in text
+    assert "Zq81" not in text
+
+
+def test_an_encoded_key_is_masked_in_an_echo_also_without_the_spaces_around_it(env):
+    stored = ENCODED["base64"]
+    echo = json.dumps([{"seen": stored}]).encode()
+    ok, writer, _ = go(env, [Reply(echo)], {"hmac_key_encoding": "base64"},
+                       secrets={"hmac_key": "  %s  " % stored})
+    assert ok and len(writer.events) == 1
+    assert stored not in writer.events[0].data and "********" in writer.events[0].data
+    assert stored not in log_text(env)
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_an_encoded_key_is_masked_however_an_answer_writes_it(env, encoding):
+    # Whoever holds any of these can sign, so an echo of each is as secret as the stored text.
+    raw = "k\u00e9y-Zq81xT/7".encode("utf-8")
+    forms = {"base64": base64.b64encode(raw).decode(), "hex": raw.hex(), "HEX": raw.hex().upper(),
+             "text": raw.decode("utf-8")}
+    echo = json.dumps([dict(forms, plain="the key was accepted")]).encode()
+    ok, writer, _ = go(env, [Reply(echo)], {"hmac_key_encoding": encoding},
+                       secrets={"hmac_key": forms[encoding]})
+    assert ok and len(writer.events) == 1
+    seen = json.loads(writer.events[0].data)
+    assert {name: seen[name] for name in forms} == dict.fromkeys(forms, "********")
+    assert seen["plain"] == "the key was accepted"
+
+
+def test_the_discover_and_collect_requests_are_signed_with_the_decoded_key(env):
+    from test_restcollector_input import ITEMS_URL, RECORDS, discovered, reply_json
+    transport = Transport(reply_json(["c"]), reply_json([{"n": 1}]))
+    ok, writer = discovered(env, transport, dict(HMAC, collect_url=RECORDS, discover_type="http_request",
+                                                 discover_url=ITEMS_URL, hmac_key_encoding="hex"),
+                            secrets={"hmac_key": ENCODED["hex"]})
+    assert ok and len(writer.events) == 1 and len(transport.requests) == 2
+    for i in range(2):
+        assert sent(transport, i)[2]["x-signature"] == signature_of(transport, i, RAW)

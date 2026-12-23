@@ -39,6 +39,7 @@ require([
     var NOT_RECORDED_FORM = 'The service account of the stored key is not recorded. Paste or choose its key file ' +
         'again and save to record it.';
     var IDENTITY_UNKNOWN = 'Reload the page to see which key is stored.';
+    var WILL_DELETE = 'Will be deleted when you save';
 
     var state = {
         tab: 'accounts',
@@ -176,6 +177,46 @@ require([
         $.each(secretNamesOfTypes(), function (name) { form.held[name] = !!(account && account[name + '_set'] === true); });
     }
 
+    // The badge, the field and the Delete or Keep button of a type secret, from what is stored and
+    // what was chosen. Updated in place, so the focus, the other fields and their problems stay.
+    function drawRemoval(form, name) {
+        var held = !!form.held[name];
+        // Nothing to delete: a choice made before the account was read again is forgotten.
+        if (!held) { delete form.removed[name]; }
+        var chosen = !!form.removed[name];
+        var $pill = form.$held[name];
+        drawHeld($pill, held && !chosen);
+        if (chosen) { $pill.text(WILL_DELETE); }
+        form.fields[name].$control.prop('disabled', chosen);
+        var removal = form.$removals[name];
+        if (!removal) { return; }
+        removal.$row.prop('hidden', !held);
+        removal.$button.text(chosen ? 'Keep' : 'Delete')
+            .attr('aria-label', (chosen ? 'Keep the secret ' : 'Delete the secret ') + removal.label);
+    }
+
+    function removalControl(form, secret) {
+        var name = secret.name;
+        var $button = common.button('rc-secret-remove', 'Delete', 'Delete the secret ' + secret.label,
+            'secret-remove:' + name);
+        var $row = el('div', 'rc-secret-remove-row').append($button);
+        form.$removals[name] = { $row: $row, $button: $button, label: secret.label };
+        $button.on('click', function () {
+            if (form.removed[name]) {
+                delete form.removed[name];
+            } else {
+                form.removed[name] = true;
+                delete form.typed[name];
+                form.fields[name].$control.val('');
+            }
+            // What was said of the typed value, or of the last save, no longer applies.
+            form.$error.text('');
+            showProblem(form, name, '');
+            drawRemoval(form, name);
+        });
+        return $row;
+    }
+
     // Puts a newer view of an account in the list and in whatever is showing it. An open form has
     // only what it says is stored redrawn: its controls, what was typed and the focus stay.
     function showIdentity(account) {
@@ -186,8 +227,8 @@ require([
         form.account = account;
         if (!account.identity_unknown) {
             readHeld(form, account);
-            $.each(form.$held, function (secret, $pill) {
-                drawHeld($pill, form.held[secret]);
+            $.each(form.$held, function (secret) {
+                drawRemoval(form, secret);
                 if (!form.held[secret]) { return; }
                 // A stored secret may be left blank, so it is no longer required.
                 form.fields[secret].$field.find('.rc-required').remove();
@@ -197,13 +238,27 @@ require([
         drawFormIdentity(form);
     }
 
-    // A save that failed with anything but a refusal may have replaced the stored key, or not, so
-    // the old identity is no longer shown, and the account is read again.
-    function rereadKeyIdentity(form) {
-        if (!usesKeyFile(form.account.authentication) && !usesKeyFile(form.auth)) { return; }
+    // Whether a save as this type may have deleted a stored secret: when asked to, and also when
+    // the type changed (the old type's secrets go) or the token URL did, which the endpoint decides.
+    function mayDeleteSecret(form, typeId) {
+        if (typeId !== form.account.authentication) { return true; }
+        var type = typeOf(typeId);
+        var found = false;
+        $.each((type && type.secrets) || [], function (i, secret) {
+            if (secret.deletable && form.held[secret.name]) { found = true; }
+        });
+        return found;
+    }
+
+    // A save that failed with anything but a refusal may have replaced the stored key or deleted a
+    // secret, or not, so the account is read again. Until it has been, the old key's identity is
+    // not shown.
+    function rereadAccount(form, deleting) {
+        var keyFile = usesKeyFile(form.account.authentication) || usesKeyFile(form.auth);
+        if (!keyFile && !deleting) { return; }
         var name = form.name;
         var writes = state.writes;
-        showIdentity($.extend({}, form.account, { identity_unknown: true }));
+        if (keyFile) { showIdentity($.extend({}, form.account, { identity_unknown: true })); }
         common.request('GET', 'accounts/' + encodeURIComponent(name)).done(function (body) {
             var account = body && body.account;
             if (writes === state.writes && account && account.name === name) { showIdentity(account); }
@@ -519,8 +574,8 @@ require([
     }
 
     function snapshot(form) {
-        return JSON.stringify([form.name, form.auth, form.values, form.typed, form.named, form.newName,
-            form.newValue]);
+        return JSON.stringify([form.name, form.auth, form.values, form.typed, form.removed, form.named,
+            form.newName, form.newValue]);
     }
 
     function dirty(form) {
@@ -587,16 +642,36 @@ require([
         $select.on('change input', function () {
             if (form.values[setting.name] === $select.val()) { return; }
             form.values[setting.name] = $select.val();
+            recheckSecretsNaming(form, setting.name);
             if (decidesWhatShows(typeOf(form.auth), setting.name)) {
                 // A refusal of the last save spoke of the fields as they were: its banner and
-                // what it said of the secret go; a problem of another field stays.
+                // what it said of the secret go. What it said beside a setting is checked again,
+                // so it goes too unless the page finds the same fault itself. A field with no
+                // message is not told anything new.
                 form.$error.text('');
                 $.each(typeOf(form.auth).secrets || [], function (i, secret) { showProblem(form, secret.name, ''); });
                 applyVisibility(form);
+                $.each(typeOf(form.auth).settings || [], function (i, item) {
+                    var entry = form.fields[item.name];
+                    if (entry && entry.$error.text()) { recheck(form, item.name); }
+                });
             }
             recheck(form, setting.name);
         });
         return $select;
+    }
+
+    // A refusal of a secret that names this setting (an HMAC key that is not the base64 the key
+    // encoding says it is) no longer applies when the setting changes: it and its banner go, unless
+    // the page finds a fault of its own with the secret.
+    function recheckSecretsNaming(form, settingName) {
+        $.each(typeOf(form.auth).secrets || [], function (i, secret) {
+            var entry = form.fields[secret.name];
+            var said = entry ? entry.$error.text() : '';
+            if (said.indexOf(settingName) === -1) { return; }
+            form.$error.text('');
+            recheck(form, secret.name);
+        });
     }
 
     function decidesWhatShows(type, name) {
@@ -678,6 +753,7 @@ require([
         form.$identity = null;
         form.$keyControl = null;
         form.$held = Object.create(null);
+        form.$removals = Object.create(null);
         var type = typeOf(form.auth);
         $.each((type && type.secrets) || [], function (i, secret) {
             var name = secret.name;
@@ -691,9 +767,14 @@ require([
             var $field = field(form, name, secret.label, $control, $.trim(help), secret.required && !form.held[name]);
             var $stateLine = el('div', 'rc-secret-line');
             form.$held[name] = el('span', 'rc-secret');
-            drawHeld(form.$held[name], form.held[name]);
             $stateLine.append(form.$held[name]);
             $field.find('.rc-label').after($stateLine);
+            // Not "not required": the endpoint says which secrets a save may delete.
+            if (secret.deletable) {
+                $stateLine.attr('aria-live', 'polite');
+                $control.after(removalControl(form, secret));
+            }
+            drawRemoval(form, name);
             if (secret.kind === 'json_key') {
                 keyFileControl(form, secret, $field, $control);
                 form.$keyControl = $control;
@@ -714,13 +795,15 @@ require([
             var $item = el('div', 'rc-named-item').attr('data-secret', name);
             $item.append(el('span', 'rc-named-name', name));
             $item.append(el('span', 'rc-secret ' + (item.remove ? 'rc-secret-unset' : 'rc-secret-set'),
-                item.remove ? 'Will be deleted when you save' : 'Set'));
+                item.remove ? WILL_DELETE : 'Set'));
             var $value = passwordControl(function (value) {
                 item.value = value;
                 recheck(form, 'secret:' + name);
             }, 'New value for ' + name);
             $value.attr('id', 'rc-f-secret-' + i).attr('placeholder', 'Leave blank to keep')
                 .attr('data-fid', 'secret-value:' + name);
+            // Still sent on Save, so a redraw must not make the field look blank.
+            $value.val(item.value);
             if (item.remove) { $value.prop('disabled', true); }
             // The problem is read with the control, as it is for every other field.
             var $error = el('div', 'rc-field-error').attr('id', 'rc-f-secret-' + i + '-error');
@@ -731,6 +814,8 @@ require([
             $toggle.on('click', function () {
                 item.remove = !item.remove;
                 if (item.remove) { item.value = ''; }
+                // The redraw drops what the last save's refusal said beside the fields; its banner goes too.
+                form.$error.text('');
                 drawSecrets(form);
                 common.focusFid(form.$view, 'secret-remove:' + name);
             });
@@ -796,11 +881,13 @@ require([
             body[setting.name] = applies(type, setting, form.values) ? form.values[setting.name] || '' : '';
         });
         // A secret is sent only when typed; a blank one keeps the stored value.
-        $.each((type && type.secrets) || [], function (i, secret) {
-            if (form.typed[secret.name]) { body[secret.name] = form.typed[secret.name]; }
-        });
         var secrets = Object.create(null);
         var any = false;
+        $.each((type && type.secrets) || [], function (i, secret) {
+            if (form.typed[secret.name]) { body[secret.name] = form.typed[secret.name]; }
+            // A choice made for one type says nothing about another, so only the chosen type's count.
+            if (form.removed[secret.name]) { secrets[secret.name] = null; any = true; }
+        });
         $.each(form.named, function (name, item) {
             if (item.remove) { secrets[name] = null; any = true; }
             else if (item.value) { secrets[name] = item.value; any = true; }
@@ -854,7 +941,8 @@ require([
         form.$save.prop('disabled', true);
         live.status('Saving the account...');
         var path = form.mode === 'create' ? 'accounts' : 'accounts/' + encodeURIComponent(form.name);
-        common.request('POST', path, requestBody(form)).done(function (body) {
+        var sent = requestBody(form);
+        common.request('POST', path, sent).done(function (body) {
             replaceAccount(body && body.account ? body.account : null);
             live.status((form.mode === 'create' ? 'Created the account "' : 'Saved the account "') + form.name + '".');
             form.saving = false;
@@ -868,7 +956,9 @@ require([
             live.status('');
             showServerError(form, common.errorText(xhr));
             form.$error.attr('tabindex', '-1').focus();
-            if (form.mode === 'edit' && !(xhr.status >= 400 && xhr.status < 500)) { rereadKeyIdentity(form); }
+            if (form.mode === 'edit' && !(xhr.status >= 400 && xhr.status < 500)) {
+                rereadAccount(form, mayDeleteSecret(form, sent.authentication));
+            }
         });
     }
 
@@ -880,7 +970,7 @@ require([
             // The account as last read, for what the form shows and never sends.
             account: account, $identity: null, $keyControl: null, $held: Object.create(null),
             mode: mode, name: account ? account.name : '', auth: account ? account.authentication : 'none',
-            values: {}, typed: {}, named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
+            values: {}, typed: {}, removed: {}, $removals: Object.create(null), named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
             held: Object.create(null), fields: Object.create(null), saving: false, initial: ''
         };
         if (!typeOf(form.auth)) { form.auth = schema.types.length ? schema.types[0].id : 'none'; }

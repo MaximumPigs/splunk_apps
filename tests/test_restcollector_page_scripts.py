@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 import pytest
 
 import restcollector_accountscore as accountscore
+import restcollector_auth_core as auth_core
+import restcollector_core as core
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_DIR = os.path.join(REPO_ROOT, "apps", "restcollector")
@@ -1103,7 +1105,8 @@ def test_choosing_oauth_draws_its_fields_with_a_checkbox_for_rotation(node, tmp_
         FORM_FIELDS, "#rc-f-rotate_refresh_token", 'label[for="rc-f-login_url"]', "#rc-f-client_secret"])
     assert page["errors"] == [], failures(page)
     assert fields(page) == [
-        "name", "authentication", "login_url", "auth_request_params", "client_secret_param", "token_attribute",
+        "name", "authentication", "login_url", "client_authentication", "client_id", "auth_request_params",
+        "client_secret_param", "token_attribute",
         "auth_header", "authorize_expression", "auth_request_headers", "refresh_token_field",
         "rotate_refresh_token", "refresh_url", "refresh_grant_params", "client_secret", "refresh_token",
         "newname", "newvalue"]
@@ -1168,8 +1171,8 @@ def test_an_oauth_account_that_has_rotation_off_shows_the_box_unticked(node, tmp
 
 HMAC_SELECT = {"fill": "#rc-f-authentication", "value": "hmac", "change": True}
 HMAC_FIELD_NAMES = [
-    "name", "authentication", "hmac_algorithm", "hmac_encoding", "hmac_string_to_sign",
-    "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header",
+    "name", "authentication", "hmac_algorithm", "hmac_encoding", "hmac_key_encoding",
+    "hmac_string_to_sign", "hmac_signature_header", "hmac_signature_expression", "hmac_timestamp_header", "hmac_nonce_header",
     "hmac_key", "newname", "newvalue"]
 
 
@@ -1179,10 +1182,11 @@ def hmac_account(**more):
     return accountscore.to_public("signer", settings, {"hmac_key"})
 
 
-def test_choosing_hmac_draws_two_selects_labelled_and_described_and_the_masked_key(node, tmp_path):
+def test_choosing_hmac_draws_the_selects_labelled_and_described_and_the_masked_key(node, tmp_path):
     page = configuration(node, tmp_path, steps=[{"click": ".rc-add"}, HMAC_SELECT], probe=[
         FORM_FIELDS, "#rc-f-hmac_algorithm", "#rc-f-hmac_algorithm option", "#rc-f-hmac_encoding option",
-        'label[for="rc-f-hmac_algorithm"]', "#rc-f-hmac_encoding", "#rc-f-hmac_key",
+        'label[for="rc-f-hmac_encoding"]', 'label[for="rc-f-hmac_key_encoding"]',
+        "#rc-f-hmac_key_encoding", "#rc-f-hmac_key_encoding option", 'label[for="rc-f-hmac_algorithm"]', "#rc-f-hmac_encoding", "#rc-f-hmac_key",
         "#rc-f-hmac_string_to_sign"])
     assert page["errors"] == [], failures(page)
     assert fields(page) == HMAC_FIELD_NAMES
@@ -1192,6 +1196,13 @@ def test_choosing_hmac_draws_two_selects_labelled_and_described_and_the_masked_k
     assert texts(page, "#rc-f-hmac_encoding option") == ["Hex (lower case)", "Base64"]
     assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "hex"
     assert texts(page, 'label[for="rc-f-hmac_algorithm"]') == ["Algorithm"]
+    # Two encodings, told apart by their labels: of the signature, and of the key.
+    assert texts(page, 'label[for="rc-f-hmac_encoding"]') == ["Signature encoding"]
+    assert texts(page, 'label[for="rc-f-hmac_key_encoding"]') == ["Key encoding"]
+    assert texts(page, "#rc-f-hmac_key_encoding option") == ["Text (UTF-8)", "Base64", "Hex"]
+    key_encoding = probe(page, "#rc-f-hmac_key_encoding")[0]
+    assert key_encoding["value"] == "text"
+    assert "rc-f-hmac_key_encoding-help" in key_encoding["attrs"]["aria-describedby"]
     assert probe(page, "#rc-f-hmac_key")[0]["attrs"]["type"] == "password"
     # the default string to sign is a placeholder, so a blank field is not an empty setting
     assert probe(page, "#rc-f-hmac_string_to_sign")[0]["attrs"]["placeholder"].startswith("${method}")
@@ -1211,22 +1222,27 @@ def test_the_chosen_words_and_the_key_are_posted_once_and_a_blank_choice_stays_b
     saved = {ACCOUNTS: {"json": {"account": hmac_account()}}}
     page = configuration(node, tmp_path, steps=steps + [
         {"fill": "#rc-f-hmac_algorithm", "value": "sha512", "change": True},
-        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True}, {"click": ".rc-save"}],
+        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True},
+        {"fill": "#rc-f-hmac_key_encoding", "value": "hex", "change": True}, {"click": ".rc-save"}],
         post_answers=saved)
     body = json.loads(posts(page)[0]["data"])
     assert len(posts(page)) == 1
     assert body["hmac_algorithm"] == "sha512" and body["hmac_encoding"] == "base64"
     assert body["hmac_key"] == "the-hmac-key" and body["authentication"] == "hmac"
+    assert body["hmac_key_encoding"] == "hex"
     page = configuration(node, tmp_path, steps=steps + [{"click": ".rc-save"}], post_answers=saved)
     body = json.loads(posts(page)[0]["data"])
     assert body["hmac_algorithm"] == "" and body["hmac_encoding"] == ""
+    assert body["hmac_key_encoding"] == ""
 
 
 def test_editing_an_hmac_account_shows_the_stored_words_and_the_key_as_set_never_its_value(node, tmp_path):
     answer = accounts_answer()
-    answer["accounts"].append(hmac_account())
+    answer["accounts"].append(hmac_account(hmac_key_encoding="base64"))
     page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=[{"click": '[data-name="signer"] .rc-edit'}],
-                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_encoding", ".rc-secret-line", "#rc-f-hmac_key"])
+                         probe=["#rc-f-hmac_algorithm", "#rc-f-hmac_encoding", "#rc-f-hmac_key_encoding",
+                                ".rc-secret-line", "#rc-f-hmac_key"])
+    assert probe(page, "#rc-f-hmac_key_encoding")[0]["value"] == "base64"
     assert probe(page, "#rc-f-hmac_algorithm")[0]["value"] == "sha512"
     assert probe(page, "#rc-f-hmac_encoding")[0]["value"] == "base64"
     assert texts(page, ".rc-secret-line") == ["Set"]
@@ -1236,6 +1252,7 @@ def test_editing_an_hmac_account_shows_the_stored_words_and_the_key_as_set_never
         post_answers={ACCOUNTS + "/signer": {"json": {"account": hmac_account()}}})
     body = json.loads(posts(page)[0]["data"])
     assert body["hmac_algorithm"] == "sha512" and "hmac_key" not in body
+    assert body["hmac_key_encoding"] == "base64"
 
 
 def test_a_stored_word_the_list_does_not_know_is_shown_as_it_is(node, tmp_path):
@@ -1269,6 +1286,58 @@ def test_a_stored_word_longer_than_the_list_allows_is_sent_for_the_server_to_jud
     assert texts(page, "#rc-f-hmac_algorithm-error") == ["hmac_algorithm: must be one of sha256, sha512, sha1"]
 
 
+def key_refusal(encoding, typed, stored=False):
+    """The refusal the endpoint answers for a key that does not fit, in the app's own words."""
+    with pytest.raises(core.SettingError) as caught:
+        auth_core.decode_hmac_key(encoding, typed)
+    return "hmac_key: the stored key " + caught.value.message if stored else str(caught.value)
+
+
+def refused_key(node, tmp_path, text, then):
+    """An HMAC account saved with a base64 key and refused with ``text``, then ``then``."""
+    return configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT,
+        {"fill": "#rc-f-hmac_key_encoding", "value": "base64", "change": True},
+        {"fill": "#rc-f-hmac_key", "value": "the-hmac-key"}, {"click": ".rc-save"}] + then,
+        post_answers={ACCOUNTS: error(text, 400)},
+        probe=["#rc-f-hmac_key-error", ".rc-form-error", "#rc-f-hmac_key", "#rc-f-hmac_key_encoding"])
+
+
+@pytest.mark.parametrize("typed,stored", [("the-hmac-key", False), ("  ", False),
+                                          ("the-hmac-key", True)])
+def test_a_refused_key_is_shown_beside_it_until_the_key_encoding_changes(node, tmp_path, typed, stored):
+    text = key_refusal("base64", typed, stored)
+    page = refused_key(node, tmp_path, text, [])
+    assert texts(page, "#rc-f-hmac_key-error") == [text]
+    assert texts(page, ".rc-form-error") == [text]
+    assert probe(page, "#rc-f-hmac_key")[0]["value"] == "the-hmac-key"  # typing is kept
+    page = refused_key(node, tmp_path, text, [
+        {"fill": "#rc-f-hmac_key_encoding", "value": "text", "change": True}])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, "#rc-f-hmac_key-error") == [""]
+    assert texts(page, ".rc-form-error") == [""]
+    assert probe(page, "#rc-f-hmac_key")[0]["attrs"]["aria-invalid"] == "false"
+    assert probe(page, "#rc-f-hmac_key")[0]["value"] == "the-hmac-key"
+
+
+def test_a_refused_key_stays_when_a_choice_that_does_not_concern_it_changes(node, tmp_path):
+    text = key_refusal("base64", "the-hmac-key")
+    page = refused_key(node, tmp_path, text, [
+        {"fill": "#rc-f-hmac_algorithm", "value": "sha512", "change": True},
+        {"fill": "#rc-f-hmac_encoding", "value": "base64", "change": True}])
+    assert texts(page, "#rc-f-hmac_key-error") == [text]
+    assert texts(page, ".rc-form-error") == [text]
+
+
+def test_a_missing_key_stays_marked_when_the_key_encoding_changes(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "signer"}, HMAC_SELECT, {"click": ".rc-save"},
+        {"fill": "#rc-f-hmac_key_encoding", "value": "hex", "change": True}],
+        probe=["#rc-f-hmac_key-error", ".rc-form-error"])
+    assert texts(page, "#rc-f-hmac_key-error") == ["HMAC key is required."]
+    assert texts(page, ".rc-form-error")[0].startswith("The account was not saved: ")
+
+
 # ------------------------------------------------------------- the token type
 
 TOKEN_SELECT = {"fill": "#rc-f-authentication", "value": "token", "change": True}
@@ -1285,8 +1354,8 @@ def token_account(held=True, **more):
     return accountscore.to_public("keyed", settings, {"api_token"} if held else set())
 
 
-def hidden(page):
-    return [probe(page, selector)[0]["hidden"] for selector in HEADER_FIELDS]
+def hidden(page, selectors=None):
+    return [probe(page, selector)[0]["hidden"] for selector in (selectors or HEADER_FIELDS)]
 
 
 def test_choosing_token_draws_where_it_goes_the_header_fields_and_the_masked_token(node, tmp_path):
@@ -1388,6 +1457,92 @@ def test_changing_where_the_token_goes_keeps_the_problem_of_another_field(node, 
         {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, TOKEN_SELECT, BODY_CHOICE],
         probe=["#rc-f-name-error"])
     assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+
+
+# --------------------------------------------- how an OAuth account sends its client credentials
+
+BASIC_CHOICE = {"fill": "#rc-f-client_authentication", "value": "basic", "change": True}
+POST_CHOICE = {"fill": "#rc-f-client_authentication", "value": "post", "change": True}
+CLIENT_FIELDS = ['[data-field="client_id"]', '[data-field="client_secret_param"]']
+CLIENT_PROBES = CLIENT_FIELDS + ["#rc-f-client_authentication", "#rc-f-client_id", "#rc-f-client_secret_param",
+                                 'label[for="rc-f-client_id"]', "#rc-f-client_id-error"]
+
+
+def test_basic_shows_the_client_id_and_hides_the_field_name_keeping_what_was_typed(node, tmp_path):
+    start = [{"click": ".rc-add"}, OAUTH_SELECT, {"fill": "#rc-f-client_secret_param", "value": "sec"}]
+    page = configuration(node, tmp_path, steps=start, probe=CLIENT_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert hidden(page, CLIENT_FIELDS) == [True, False]
+    assert probe(page, "#rc-f-client_authentication")[0]["value"] == "post"
+    basic = configuration(node, tmp_path, steps=start + [BASIC_CHOICE], probe=CLIENT_PROBES)
+    assert hidden(basic, CLIENT_FIELDS) == [False, True]
+    assert texts(basic, 'label[for="rc-f-client_id"]') == ["Client ID (required)"]
+    assert texts(basic, "#rc-f-client_id-error") == [""]
+    back = configuration(node, tmp_path, steps=start + [
+        BASIC_CHOICE, {"fill": "#rc-f-client_id", "value": "cid-7"}, POST_CHOICE, BASIC_CHOICE, POST_CHOICE],
+        probe=CLIENT_PROBES)
+    assert hidden(back, CLIENT_FIELDS) == [True, False]
+    assert probe(back, "#rc-f-client_secret_param")[0]["value"] == "sec"
+    assert probe(back, "#rc-f-client_id")[0]["value"] == "cid-7"
+
+
+def test_a_blank_client_id_is_asked_for_only_with_basic(node, tmp_path):
+    start = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT,
+             {"fill": "#rc-f-login_url", "value": "https://idp.example.test/token"},
+             {"fill": "#rc-f-client_secret", "value": "s3cret-value"}]
+    page = configuration(node, tmp_path, steps=start + [BASIC_CHOICE, {"click": ".rc-save"}], probe=CLIENT_PROBES)
+    assert posts(page) == [] and texts(page, "#rc-f-client_id-error") == ["Client ID is required."]
+    created = accountscore.to_public("idp", {"authentication": "oauth"}, {"client_secret"})
+    page = configuration(node, tmp_path, steps=start + [
+        BASIC_CHOICE, {"fill": "#rc-f-client_id", "value": "cid-7"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS: {"status": 201, "json": {"account": created}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["client_authentication"] == "basic" and body["client_id"] == "cid-7"
+    assert body["client_secret_param"] == ""
+    page = configuration(node, tmp_path, steps=start + [{"click": ".rc-save"}],
+                         post_answers={ACCOUNTS: {"status": 201, "json": {"account": created}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["client_authentication"] == "" and body["client_id"] == ""
+
+
+def test_an_account_saved_without_the_choice_opens_as_form_fields_and_is_not_dirty(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(oauth_account())
+    steps = [{"click": '[data-name="idp"] .rc-edit'}, {"click": ".rc-cancel"}]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps[:1], probe=CLIENT_PROBES)
+    assert probe(page, "#rc-f-client_authentication")[0]["value"] == "post"
+    assert hidden(page, CLIENT_FIELDS) == [True, False]
+    closed = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps, probe=[".rc-form"])
+    assert probe(closed, ".rc-form") == []
+
+
+@pytest.mark.parametrize("field,text,choose", [
+    ("auth_request_params", "auth_request_params: entry 1: client_id is sent in the Authorization header", POST_CHOICE),
+    ("auth_request_headers", "auth_request_headers: entry 1: the Authorization header holds the client id", POST_CHOICE),
+    ("client_id", "client_id: must not contain control characters", POST_CHOICE),
+])
+def test_a_refusal_of_a_basic_setting_goes_when_the_method_changes(node, tmp_path, field, text, choose):
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT, BASIC_CHOICE,
+             {"fill": "#rc-f-client_id", "value": "cid-7"},
+             {"fill": "#rc-f-login_url", "value": "https://idp.example.test/token"},
+             {"fill": "#rc-f-client_secret", "value": "s3cret-value"}, {"click": ".rc-save"}]
+    probes = [".rc-form-error", "#rc-f-%s-error" % field]
+    page = configuration(node, tmp_path, steps=steps, post_answers={ACCOUNTS: error(text, 400)}, probe=probes)
+    assert texts(page, "#rc-f-%s-error" % field) == [text]
+    changed = configuration(node, tmp_path, steps=steps + [choose], post_answers={ACCOUNTS: error(text, 400)},
+                            probe=probes)
+    assert texts(changed, ".rc-form-error") == [""] and texts(changed, "#rc-f-%s-error" % field) == [""]
+
+
+def test_changing_the_method_keeps_a_problem_the_page_itself_finds(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, OAUTH_SELECT,
+        {"fill": "#rc-f-auth_request_params", "value": "not json"}, BASIC_CHOICE],
+        probe=["#rc-f-name-error", "#rc-f-auth_request_params-error", "#rc-f-login_url-error"])
+    assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+    assert "JSON array" in texts(page, "#rc-f-auth_request_params-error")[0]
+    # A field not reached yet is told nothing.
+    assert texts(page, "#rc-f-login_url-error") == [""]
 
 
 # --------------------------------------------- which service account and key are stored
@@ -1580,3 +1735,193 @@ def test_a_failed_save_of_an_account_with_no_key_file_reads_nothing_again(node, 
     assert page["errors"] == [], failures(page)
     assert [r["url"] for r in page["requests"] if r["url"].split("?")[0] == ACCOUNTS + "/shop"
             and r["method"] == "GET"] == []
+
+
+# ---------------------------------------------- deleting the stored refresh token
+
+TOGGLE = '[data-fid="secret-remove:refresh_token"]'
+TOGGLE_ROW = ".rc-secret-remove-row"
+BADGE = '[data-field="refresh_token"] .rc-secret'
+WILL_GO = "Will be deleted when you save"
+EDIT_IDP = {"click": '[data-name="idp"] .rc-edit'}
+PRESS = {"click": TOGGLE}
+SAVE = {"click": ".rc-save"}
+IDP = ACCOUNTS + "/idp"
+REMOVAL_PROBES = [TOGGLE, TOGGLE_ROW, BADGE, "#rc-f-refresh_token", '[data-field="refresh_token"] .rc-secret-line',
+                  ".rc-secret-remove", ".rc-form-error", "#rc-f-refresh_token-error",
+                  '[data-name="idp"] .rc-secrets-cell .rc-secret']
+
+
+def removal_page(node, tmp_path, steps=(), account=None, answers=None, **more):
+    """The oauth account idp (holding a refresh token unless ``account`` says), after ``steps``."""
+    base = with_google(account or oauth_account())
+    base.update(answers or {})
+    page = configuration(node, tmp_path, base, steps=list(steps), probe=REMOVAL_PROBES, **more)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def toggle_state(page):
+    """(badge, button, its name, the input disabled, the input's value)."""
+    button, field = probe(page, TOGGLE)[0], probe(page, "#rc-f-refresh_token")[0]
+    return (texts(page, BADGE)[0], button["text"], button["attrs"]["aria-label"], field["disabled"], field["value"])
+
+
+STORED = ("Set", "Delete", "Delete the secret Refresh token", False, "")
+CHOSEN = (WILL_GO, "Keep", "Keep the secret Refresh token", True, "")
+
+
+def test_a_stored_refresh_token_can_be_chosen_for_deletion_and_kept_again(node, tmp_path):
+    page = removal_page(node, tmp_path, [EDIT_IDP])
+    assert toggle_state(page) == STORED
+    assert probe(page, TOGGLE_ROW)[0]["hidden"] is False and len(probe(page, ".rc-secret-remove")) == 1
+    assert probe(page, '[data-field="refresh_token"] .rc-secret-line')[0]["attrs"]["aria-live"] == "polite"
+    typed = {"fill": "#rc-f-refresh_token", "value": "half-typed"}
+    page = removal_page(node, tmp_path, [EDIT_IDP, typed, {"focus": TOGGLE}, PRESS])
+    assert toggle_state(page) == CHOSEN
+    assert page["active"]["attrs"]["data-fid"] == "secret-remove:refresh_token"
+    assert posts(page) == []
+    assert toggle_state(removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS])) == STORED
+
+
+@pytest.mark.parametrize("account", [oauth_account(held=("client_secret",)), None],
+                         ids=["no token stored", "add account"])
+def test_there_is_no_delete_button_without_a_stored_refresh_token(node, tmp_path, account):
+    steps = [EDIT_IDP] if account else [{"click": ".rc-add"}, OAUTH_SELECT]
+    page = removal_page(node, tmp_path, steps, account=account)
+    assert [p["hidden"] for p in probe(page, TOGGLE_ROW)] == [True]
+
+
+@pytest.mark.parametrize("kind", ["basic", "login", "token", "hmac", "google_service_account"])
+def test_no_other_types_secret_gets_a_delete_button(node, tmp_path, kind):
+    page = removal_page(node, tmp_path, [{"click": ".rc-add"},
+                                         {"fill": "#rc-f-authentication", "value": kind, "change": True}])
+    assert probe(page, ".rc-secret-remove") == []
+
+
+def test_a_stored_sign_in_password_gets_no_delete_button(node, tmp_path):
+    feed = accountscore.to_public("idp", {"authentication": "login", "username": "bob",
+                                          "login_url": "https://feed.example.com/login"}, {"password"})
+    page = removal_page(node, tmp_path, [EDIT_IDP], account=feed)
+    assert probe(page, ".rc-secret-remove") == []
+
+
+def test_saving_after_delete_sends_the_null_and_the_row_says_not_set(node, tmp_path):
+    saved = oauth_account(held=("client_secret",))
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE], post_answers={IDP: {"json": {"account": saved}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["secrets"] == {"refresh_token": None} and "refresh_token" not in body
+    assert "Refresh token: not set" in texts(page, '[data-name="idp"] .rc-secrets-cell .rc-secret')
+    kept = removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS, SAVE],
+                        post_answers={IDP: {"json": {"account": oauth_account()}}})
+    assert "secrets" not in json.loads(posts(kept)[0]["data"])
+
+
+def test_cancel_asks_after_delete_and_not_after_delete_and_keep(node, tmp_path):
+    cancel = {"click": ".rc-cancel"}
+    assert len(removal_page(node, tmp_path, [EDIT_IDP, PRESS, cancel])["confirms"]) == 1
+    assert removal_page(node, tmp_path, [EDIT_IDP, PRESS, PRESS, cancel])["confirms"] == []
+
+
+def test_the_choice_survives_a_change_of_type_and_nothing_is_sent_for_another_type(node, tmp_path):
+    away = {"fill": "#rc-f-authentication", "value": "none", "change": True}
+    assert toggle_state(removal_page(node, tmp_path, [EDIT_IDP, PRESS, away, OAUTH_SELECT])) == CHOSEN
+    saved = accountscore.to_public("idp", {"authentication": "none"}, set())
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, away, SAVE],
+                        post_answers={IDP: {"json": {"account": saved}}})
+    assert json.loads(posts(page)[0]["data"]) == {"action": "update", "authentication": "none"}
+
+
+def test_pressing_the_button_clears_a_refusal_of_the_token(node, tmp_path):
+    text = "refresh_token must be at most 8192 characters."
+    steps = [EDIT_IDP, {"fill": "#rc-f-refresh_token", "value": "typed"}, SAVE]
+    refused = {IDP: error(text, 400)}
+    page = removal_page(node, tmp_path, steps, post_answers=refused)
+    assert texts(page, "#rc-f-refresh_token-error") == [text]
+    page = removal_page(node, tmp_path, steps + [PRESS], post_answers=refused)
+    assert texts(page, "#rc-f-refresh_token-error") == [""] and texts(page, ".rc-form-error") == [""]
+
+
+FAILED_DELETE = "The settings of idp were saved but its secrets could not all be changed (HTTP 500)."
+
+
+def failed_delete(node, tmp_path, reread, steps=(), failure=None):
+    """A save that deletes the token and fails; ``reread`` is what GET accounts/idp answers."""
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE] + list(steps), answers={IDP: reread},
+                        post_answers={IDP: failure or error(FAILED_DELETE, 503)})
+    assert len([r for r in page["requests"] if r["method"] == "GET" and r["url"].split("?")[0] == IDP]) == 1
+    return page
+
+
+@pytest.mark.parametrize("failure", [None, {"reject": {"status": 0, "text": "timeout"}}], ids=["503", "no answer"])
+def test_a_failed_deletion_reads_the_account_and_shows_that_the_token_is_gone(node, tmp_path, failure):
+    reread = {"json": {"account": oauth_account(held=("client_secret",))}}
+    page = failed_delete(node, tmp_path, reread, failure=failure)
+    assert texts(page, BADGE) == ["Not set"]
+    assert probe(page, TOGGLE_ROW)[0]["hidden"] is True
+    assert probe(page, "#rc-f-refresh_token")[0]["disabled"] is False
+    assert texts(page, ".rc-form-error")[0]
+
+
+def test_a_failed_deletion_of_a_token_still_stored_keeps_the_choice(node, tmp_path):
+    page = failed_delete(node, tmp_path, {"json": {"account": oauth_account()}})
+    assert toggle_state(page) == CHOSEN
+
+
+def test_a_failed_deletion_that_cannot_be_read_again_keeps_the_choice_and_says_nothing_of_a_key(node, tmp_path):
+    page = failed_delete(node, tmp_path, error("x", 503))
+    assert toggle_state(page) == CHOSEN
+    google = failed_delete(node, tmp_path, error("x", 503), steps=[GOOGLE_SELECT])
+    assert RELOAD not in google["root_text"]
+
+
+def test_a_failed_save_that_dropped_the_token_for_a_new_token_url_shows_that_it_is_gone(node, tmp_path):
+    """The endpoint deletes the token when the token URL changes, without being asked to."""
+    url = {"fill": "#rc-f-login_url", "value": "https://other.example.com/token"}
+    page = removal_page(node, tmp_path, [EDIT_IDP, url, SAVE],
+                        answers={IDP: {"json": {"account": oauth_account(held=("client_secret",))}}},
+                        post_answers={IDP: error(FAILED_DELETE, 503)})
+    assert "secrets" not in json.loads(posts(page)[0]["data"])
+    assert texts(page, BADGE) == ["Not set"] and probe(page, TOGGLE_ROW)[0]["hidden"] is True
+
+
+def test_a_failed_save_as_another_type_shows_that_the_old_types_secrets_are_gone(node, tmp_path):
+    """A change of type deletes the old type's secrets, so going back must not show them as set."""
+    away = {"fill": "#rc-f-authentication", "value": "none", "change": True}
+    gone = accountscore.to_public("idp", {"authentication": "none"}, set())
+    page = removal_page(node, tmp_path, [EDIT_IDP, away, SAVE, OAUTH_SELECT],
+                        answers={IDP: {"json": {"account": gone}}}, post_answers={IDP: error(FAILED_DELETE, 503)})
+    assert texts(page, BADGE) == ["Not set"] and probe(page, TOGGLE_ROW)[0]["hidden"] is True
+
+
+def test_deleting_a_named_secret_clears_the_refusal_of_the_last_save(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("shop", {"authentication": "basic", "username": "ann"},
+                                                 {"password", "a"})]
+    text = "secrets.a must be at most 8192 characters."
+    steps = [{"click": ".rc-edit"}, {"fill": '[data-fid="secret-value:a"]', "value": "typed"}, SAVE]
+    for more, shown in (([], text), ([{"click": '[data-fid="secret-remove:a"]'}], "")):
+        page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps + more,
+                             probe=[".rc-form-error", "#rc-f-secret-0-error"],
+                             post_answers={ACCOUNTS + "/shop": error(text, 400)})
+        assert page["errors"] == [], failures(page)
+        assert texts(page, ".rc-form-error") == [shown] and texts(page, "#rc-f-secret-0-error") == [shown]
+
+
+def test_a_refused_deletion_reads_nothing_and_keeps_the_choice(node, tmp_path):
+    page = removal_page(node, tmp_path, [EDIT_IDP, PRESS, SAVE], post_answers={IDP: error("No.", 400)})
+    assert toggle_state(page) == CHOSEN
+    assert [r for r in page["requests"] if r["method"] == "GET" and r["url"].split("?")[0] == IDP] == []
+
+
+def test_a_named_secrets_typed_value_is_still_shown_after_the_section_is_redrawn(node, tmp_path):
+    """It is still sent on Save, so the field must not look blank."""
+    answer = accounts_answer()
+    answer["accounts"] = [accountscore.to_public("shop", {"authentication": "basic", "username": "ann"},
+                                                 {"password", "a", "b"})]
+    edit = [{"click": ".rc-edit"}, {"fill": '[data-fid="secret-value:a"]', "value": "rotated"}]
+    for redraw in ([{"click": '[data-fid="secret-remove:b"]'}],
+                   [{"fill": "#rc-f-authentication", "value": "none", "change": True}]):
+        page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=edit + redraw,
+                             probe=['[data-fid="secret-value:a"]'])
+        assert probe(page, '[data-fid="secret-value:a"]')[0]["value"] == "rotated"

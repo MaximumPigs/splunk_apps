@@ -62,6 +62,10 @@ class Gateway:
         self._maybe_fail("write_secret")
         self.secrets[(account, field)] = value
 
+    def read_secret(self, account, field):
+        self._maybe_fail("read_secret")
+        return self.secrets.get((account, field))
+
     def delete_secret(self, account, field):
         self._maybe_fail("delete_secret")
         self.secrets.pop((account, field), None)
@@ -550,6 +554,11 @@ def test_each_required_flag_agrees_with_parse_account():
     for kind in ac.account_schema()["types"]:
         for setting in kind["settings"]:
             raw = dict(VALID_RAW, authentication=kind["id"])
+            # A setting shown for one choice only is asked for with that choice made.
+            for other, words in setting.get("when", {}).items():
+                raw[other] = words[0]
+            if raw.get("client_authentication") == "basic":
+                raw["client_id"] = "cid-1"
             auth.parse_account(raw)  # the baseline is valid
             raw[setting["name"]] = ""
             try:

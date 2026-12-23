@@ -3,9 +3,11 @@
 
 The client id and secret come from the environment (see conftest.mock_client) and are never
 printed. A refresh token is compared by SHA-256 only, in no message."""
+import base64
 import hashlib
 import json
 import time
+import urllib.parse
 
 import pytest
 
@@ -38,6 +40,24 @@ def oauth(account, mock_url, mock_client, token_query="", refresh_query="", **mo
         settings["refresh_url"] = mock_url + "/auth/oauth/token" + refresh_query
     settings.update(more)
     return account.create(**settings)
+
+
+def basic_oauth(account, mock_url, mock_client, refresh_query="", **more):
+    """An account that sends the client id and secret as HTTP Basic. The id is in client_id only and
+    the request parameters are the defaults, so a token can only come of the header."""
+    client_id, secret = mock_client
+    settings = dict(authentication="oauth", login_url=mock_url + "/auth/oauth/token",
+                    client_authentication="basic", client_id=client_id, client_secret=secret)
+    if refresh_query:
+        settings["refresh_url"] = mock_url + "/auth/oauth/token" + refresh_query
+    settings.update(more)
+    return account.create(**settings)
+
+
+def credential(mock_client):
+    """What HTTP Basic sends for the mock's client (RFC 6749, section 2.3.1)."""
+    pair = ":".join(urllib.parse.quote_plus(part) for part in mock_client)
+    return base64.b64encode(pair.encode("ascii")).decode("ascii")
 
 
 def stored(splunk, name, field):
@@ -117,13 +137,15 @@ def test_a_wrong_client_secret_is_one_clear_error_and_no_secret_is_logged_or_ind
     assert "wrong-client-secret-0000" not in everything
 
 
+@pytest.mark.parametrize("method", ["post", "basic"])
 def test_no_secret_or_token_is_in_the_index_the_logs_or_the_conf(
-        collector, events, mock_url, mock_client, account, search, target, splunk):
+        collector, events, mock_url, mock_client, account, search, target, splunk, method):
     """/echo reflects the request, so the Authorization header would show a token: it is masked.
     Neither the client secret nor a refresh token is anywhere Splunk keeps text but storage/passwords."""
     client_id, secret = mock_client
-    name, _ = oauth(account, mock_url, mock_client, refresh_query="?rotate=1", rotate_refresh_token="true",
-                    refresh_token="splktest-refresh-token-seed-0001")
+    make = oauth if method == "post" else basic_oauth
+    name, _ = make(account, mock_url, mock_client, refresh_query="?rotate=1", rotate_refresh_token="true",
+                   refresh_token="splktest-refresh-token-seed-0001")
     c = collector(collect_url="%s/echo" % mock_url, data_field="headers", account=name)
     (row,) = events(c, 1)
     assert json.loads(row["_raw"])["authorization"] == "********"
@@ -138,7 +160,7 @@ def test_no_secret_or_token_is_in_the_index_the_logs_or_the_conf(
                  "/servicesNS/nobody/restcollector/configs/conf-restcollector_accounts",
                  "/servicesNS/nobody/restcollector/configs/conf-passwords"):
         everything += json.dumps(splunk.request("GET", path, {"count": 0}))
-    for value in (secret, refresh, "splktest-refresh-token-seed-0001"):
+    for value in (secret, refresh, "splktest-refresh-token-seed-0001", credential(mock_client)):
         assert value not in everything
     assert name in everything
 
@@ -154,6 +176,88 @@ def test_the_endpoint_keeps_the_refresh_token_across_saves_and_drops_it_with_the
     answer = account.update(name, authentication="oauth", login_url=mock_url + "/auth/oauth/token?other=1")
     assert answer["account"]["refresh_token_set"] is False and answer["account"]["client_secret_set"] is True
     assert realm_secrets(splunk, name) == ["client_secret"]
+
+
+def test_a_revoked_refresh_token_is_deleted_through_the_endpoint_and_no_refresh_is_tried(
+        collector, events, collector_log, mock_url, mock_client, account, splunk):
+    """With the token gone a run goes straight to the token request: no refusal, no WARNING
+    (test_a_refused_stored_refresh_token_falls_back_to_the_token_request shows the one there is
+    while it is stored)."""
+    name, _ = oauth(account, mock_url, mock_client, refresh_token="splktest-not-a-refresh-token-0003")
+    assert realm_secrets(splunk, name) == ["client_secret", "refresh_token"]
+    # An update replaces the settings, so they are all sent again; the client secret is kept.
+    client_id, _secret = mock_client
+    settings = dict(authentication="oauth", login_url=mock_url + "/auth/oauth/token",
+                    auth_request_params=token_params(client_id), refresh_grant_params=refresh_params(client_id))
+    # A top-level null keeps the token, and setting it while deleting it is refused.
+    answer = account.update(name, refresh_token=None, **settings)
+    assert answer["account"]["refresh_token_set"] is True
+    with pytest.raises(SplunkError) as refused:
+        account.update(name, refresh_token="splktest-another-0004", secrets={"refresh_token": None}, **settings)
+    assert refused.value.status == 400
+    assert "both set and deleted" in json.loads(refused.value.body)["messages"][0]["text"]
+    assert realm_secrets(splunk, name) == ["client_secret", "refresh_token"]
+    answer = account.update(name, secrets={"refresh_token": None}, **settings)
+    assert answer["account"]["refresh_token_set"] is False and answer["account"]["client_secret_set"] is True
+    assert realm_secrets(splunk, name) == ["client_secret"]
+    # Again, on an account that holds none: accepted, and nothing changes.
+    answer = account.update(name, secrets={"refresh_token": None}, **settings)
+    assert answer["account"]["refresh_token_set"] is False
+    assert realm_secrets(splunk, name) == ["client_secret"]
+    c = collector(collect_url="%s/auth/bearer?total=2" % mock_url, data_field="items", account=name)
+    events(c, 2)
+    lines = collector_log(c)
+    assert not [line for line in lines if "was refused" in line or " ERROR " in line], lines
+
+
+# ------------------------------------------------- HTTP Basic client authentication
+# The mock takes the header for a token and for a refresh. It does not refuse a wrong secret on a
+# refresh, and lets the header win over form fields, so what a request leaves out is held by the
+# unit tests, not here.
+
+def test_http_basic_gets_a_token_and_the_collector_indexes_the_records(
+        collector, events, collector_log, mock_url, mock_client, account):
+    name, answer = basic_oauth(account, mock_url, mock_client)
+    assert answer["account"]["client_authentication"] == "basic"
+    assert answer["account"]["client_id"] == mock_client[0]
+    c = collector(collect_url="%s/auth/bearer?total=3" % mock_url, data_field="items", account=name)
+    rows = events(c, 3, fields=("id",))
+    assert sorted(int(r["id"]) for r in rows) == [1, 2, 3]
+    assert not [line for line in collector_log(c) if "ERROR" in line]
+
+
+def test_http_basic_refreshes_with_the_stored_token(
+        collector, events, collector_log, mock_url, mock_client, account, splunk):
+    name, _ = basic_oauth(account, mock_url, mock_client, refresh_query="?rotate=1",
+                          rotate_refresh_token="true")
+    c = collector(collect_url="%s/auth/bearer?total=2" % mock_url, data_field="items", account=name,
+                  interval="60")
+    events(c, 2)
+    wait_for_marker(collector_log, c, "saved the new refresh token of the account", timeout=300)
+    first = digest(stored(splunk, name, "refresh_token"))
+    deadline = time.time() + 300
+    while time.time() < deadline and digest(stored(splunk, name, "refresh_token")) == first:
+        time.sleep(5)
+    assert digest(stored(splunk, name, "refresh_token")) != first, "the second run did not rotate the token"
+    lines = collector_log(c)
+    # A refresh the server refused would fall back to a token request with a WARNING.
+    assert not [line for line in lines if " ERROR " in line or "was refused" in line], lines
+
+
+def test_http_basic_with_a_wrong_secret_is_one_clear_error_and_nothing_is_logged_of_it(
+        collector, collector_log, mock_url, mock_client, account, search, target):
+    wrong = "wrong-client-secret-0001"
+    name, _ = basic_oauth(account, mock_url, mock_client, client_secret=wrong)
+    c = collector(collect_url="%s/auth/bearer?total=3" % mock_url, data_field="items", account=name)
+    lines = collector_log(c, wait=150)
+    errors = [line for line in lines if " ERROR " in line]
+    assert errors and "invalid_client" in errors[0], lines
+    assert "check the client secret and the Client ID of the account %s" % name in errors[0], lines
+    rows = search('search index=%s source="%s" | stats count' % (target.test_index, c.source),
+                  earliest="-1h", latest="+1d")
+    assert rows[0]["count"] == "0"
+    everything = "\n".join(lines) + read_all_logs(search)
+    assert wrong not in everything and credential((mock_client[0], wrong)) not in everything
 
 
 # ------------------------------------------------- what the write-back needs

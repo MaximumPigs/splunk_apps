@@ -59,6 +59,22 @@ login_url = <https URL>
 * Used by login and oauth. Required. The URL the sign-in request (login) or the token request
 * (oauth) is POSTed to. Takes no ${...}.
 
+client_authentication = post | basic
+* Used by oauth. How the client id and the client secret (the secret `client_secret`) are sent to
+* the token server, in the token request and in the refresh request. Case does not matter.
+* post: as form fields (client_secret_post). Put the client id in auth_request_params; the app
+* adds the client secret under client_secret_param.
+* basic: in the header Authorization: Basic (client_secret_basic): the id and the secret each
+* form-urlencoded, joined with ':' and base64-encoded (RFC 6749, section 2.3.1). Neither is sent
+* as a form field, and client_secret_param is not used. Refused when the account is saved: a
+* client_id, client_secret or client_secret_param field in auth_request_params or
+* refresh_grant_params, and an Authorization header in auth_request_headers.
+* Default: post
+
+client_id = <string>
+* Used by oauth with client_authentication = basic, and required then. The client id, up to 1024
+* characters, without ${...}. It is not secret.
+
 login_body = <string>
 * Used by login. The sign-in request body, up to 65536 characters; ${username},
 * ${password} and ${secret:<name>} are replaced. A body starting with { or [ is sent
@@ -88,7 +104,8 @@ auth_request_headers = <JSON array>
 * Used by login and oauth. Headers sent with the sign-in request (login) or with the token and
 * refresh requests (oauth) only, as a JSON array of {"name": "...", "value": "..."}
 * objects. Up to 50. ${username}, ${password} and ${secret:<name>} are replaced in values
-* (oauth: ${secret:<name>} only).
+* (oauth: ${secret:<name>} only). With client_authentication = basic an Authorization header
+* is refused.
 
 scopes = <string>
 * Used by google_service_account. Required. The OAuth scopes the token is for, separated by
@@ -115,13 +132,14 @@ service_account_key_id = <string>
 auth_request_params = <JSON array>
 * Used by oauth. The form fields of the token request, sent as application/x-www-form-urlencoded:
 * a JSON array of {"name": "...", "value": "..."} objects. Up to 50. ${secret:<name>} is
-* replaced in values. Put the client id here. A name that repeats, or that is the
-* client_secret_param, is refused: the app adds the client secret itself.
+* replaced in values. With client_authentication = post, put the client id here. A name that
+* repeats is refused, and so is one the app sends itself: client_secret_param, or with basic
+* client_id and client_secret.
 * Default: [{"name": "grant_type", "value": "client_credentials"}]
 
 client_secret_param = <string>
-* Used by oauth. The name of the form field the client secret (the secret `client_secret`)
-* is sent as, in the token request and in the refresh request. It cannot be refresh_token (the
+* Used by oauth with client_authentication = post. The name of the form field the client secret
+* (the secret `client_secret`) is sent as, in the token request and in the refresh request. It cannot be refresh_token (the
 * refresh request sends the refresh token under that name). Default: client_secret
 
 refresh_token_field = <string>
@@ -140,11 +158,14 @@ refresh_url = <https URL>
 
 refresh_grant_params = <JSON array>
 * Used by oauth. The form fields of the refresh request, as for auth_request_params. The app
-* adds refresh_token=<the stored token> and the client secret itself, so a field named
-* refresh_token or client_secret_param is refused. Up to 50.
+* adds refresh_token=<the stored token> itself, and the client secret as client_authentication
+* says, so a field named refresh_token or client_secret_param is refused, and with basic one
+* named client_id or client_secret. Up to 50.
 * Default: [{"name": "grant_type", "value": "refresh_token"}]
 * The secrets of an oauth account are `client_secret` (required) and `refresh_token` (optional,
 * an admin may set it, and a run saves each new one with rotate_refresh_token = true).
+* To clear a revoked refresh token, use Delete under Refresh token on the Configuration page's
+* account form, or send "secrets": {"refresh_token": null} in an update to the accounts endpoint.
 * Neither can be used as ${secret:...} in a template: the app sends them to the token server only.
 
 hmac_algorithm = sha256 | sha512 | sha1
@@ -153,6 +174,16 @@ hmac_algorithm = sha256 | sha512 | sha1
 hmac_encoding = hex | base64
 * Used by hmac. How the signature is written: hex is lower-case hexadecimal, base64 is
 * standard base64 with padding. Default: hex
+
+hmac_key_encoding = text | base64 | hex
+* Used by hmac. How the secret hmac_key is written. Case does not matter. Default: text
+* text: the key is its UTF-8 bytes, exactly as typed.
+* base64: the standard alphabet (letters, digits, + and /) with = padding; - and _ are not
+* accepted. hex: an even number of the characters 0-9 and a-f, in either case.
+* With base64 or hex the decoded bytes are the key, and spaces and line breaks around it are
+* ignored. A key that does not decode, or is blank, is refused when the account is saved (also
+* when an update changes this setting and keeps the stored key) and ends a run before any request.
+* It does not change how the signature is written (hmac_encoding does).
 
 hmac_string_to_sign = <string>
 * Used by hmac. The text that is signed, up to 8192 characters, on one line. ${method} (upper
@@ -181,5 +212,5 @@ hmac_nonce_header = <header name>
 * Used by hmac. Optional. The request header the nonce is sent in. Blank: no nonce header.
 * When hmac_string_to_sign uses ${nonce}, this must be set or hmac_signature_expression must
 * hold ${nonce}, or the account is refused: the server could not check the signature.
-* The key of an hmac account is the secret `hmac_key` (required). Its text is used as typed
-* (its UTF-8 bytes), and it cannot be used as ${secret:...} in a template.
+* The key of an hmac account is the secret `hmac_key` (required). It is read as
+* hmac_key_encoding says, and it cannot be used as ${secret:...} in a template.

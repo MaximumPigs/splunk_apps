@@ -2,6 +2,7 @@
 server and secret store): the token and refresh requests, the 401 path, rotation and its
 write-back, and that no secret or token reaches a log record, an event or the last-run
 record."""
+import base64
 import json
 import logging
 import os
@@ -341,3 +342,98 @@ def test_an_old_refresh_token_does_not_stay_in_the_session_of_the_next_run(env):
     assert store.values["refresh_token"] == NEW_RT
     _, _, transport, _ = go(env, [token_reply("access-2"), Reply()], {"rotate_refresh_token": "true"}, store)
     assert ("refresh_token", NEW_RT) in form_of(transport, 0)
+
+
+# ------------------------------------------------- HTTP Basic client authentication
+
+BASIC_CLIENT = {"client_authentication": "basic", "client_id": "cid-1",
+                "auth_request_params": "", "refresh_grant_params": ""}
+
+
+def credential(secret=CLIENT_SECRET):
+    return base64.b64encode(("cid-1:%s" % secret).encode()).decode()
+
+
+def test_a_basic_run_sends_the_credential_in_the_header_not_the_form(env):
+    ok, writer, transport, _ = go(env, [token_reply(), Reply(b'[{"id":1}]')], BASIC_CLIENT)
+    assert ok and len(writer.events) == 1
+    assert sent(transport, 0)[2]["authorization"] == "Basic " + credential()
+    assert form_of(transport, 0) == [("grant_type", "client_credentials")]
+    # the collect request carries the token, never the client's credential
+    assert sent(transport, 1)[2]["authorization"] == "Bearer access-0001"
+
+
+def test_a_basic_run_refreshes_with_the_header(env):
+    ok, _, transport, _ = go(env, [token_reply(), Reply()], BASIC_CLIENT, Store(refresh_token=STORED_RT))
+    assert ok and sent(transport, 0)[2]["authorization"] == "Basic " + credential()
+    assert form_of(transport, 0) == [("grant_type", "refresh_token"), ("refresh_token", STORED_RT)]
+
+
+def test_a_basic_refused_refresh_falls_back_to_a_token_request_with_the_header(env):
+    ok, _, transport, _ = go(env, [refusal(400), token_reply("access-2"), Reply()], BASIC_CLIENT,
+                             Store(refresh_token=STORED_RT))
+    assert ok and len(transport.requests) == 3
+    assert sent(transport, 1)[2]["authorization"] == "Basic " + credential()
+    assert form_of(transport, 1) == [("grant_type", "client_credentials")]
+
+
+def test_a_401_mid_run_sends_the_client_secret_as_it_is_now(env):
+    """The first collect request is refused, and by then the secret has been replaced."""
+    store = Store()
+    answers = [token_reply("access-1"), Reply(status=401), token_reply("access-2"), Reply(b"[]")]
+    transport = Transport(*answers)
+    inner = transport.open
+
+    def open_and_replace(request, timeout=None):
+        if len(transport.requests) == 1:
+            store.values["client_secret"] = "replaced-secret-Z9"
+        return inner(request, timeout=timeout)
+
+    transport.open = open_and_replace
+    ok, _ = run(env, transport, dict(OAUTH, **BASIC_CLIENT), secrets=store.values, write_secret=store.write)
+    assert ok
+    assert sent(transport, 0)[2]["authorization"] == "Basic " + credential()
+    assert sent(transport, 2)[2]["authorization"] == "Basic " + credential("replaced-secret-Z9")
+    text = log_text(env)
+    assert "replaced-secret-Z9" not in text and credential("replaced-secret-Z9") not in text
+
+
+def test_a_basic_refusal_names_the_account_and_the_client_id(env):
+    ok, writer, _, _ = go(env, [refusal(401, "invalid_client", credential())], BASIC_CLIENT)
+    assert not ok and writer.events == []
+    errors = [line for line in log_text(env).splitlines() if " ERROR " in line]
+    assert len(errors) == 1
+    assert "check the client secret and the Client ID of the account orders" in errors[0]
+    assert credential() not in log_text(env) and CLIENT_SECRET not in log_text(env)
+
+
+@pytest.mark.parametrize("secret", [CLIENT_SECRET, "s p+c:%&\u00e9-secret"])
+def test_no_secret_or_credential_is_logged_or_indexed_when_the_server_echoes_the_header(env, secret):
+    pair = "cid-1:%s" % urllib.parse.quote_plus(secret)
+    header = base64.b64encode(pair.encode()).decode()
+    echo = {"header": "Basic " + header, "bare": header, "decoded": pair, "secret": secret}
+    capture = Capture()
+    rc.log.handlers.insert(0, capture)
+    try:
+        ok, writer, transport, _ = go(env, [token_reply("access-1"), Reply(json.dumps(echo).encode())],
+                                      BASIC_CLIENT, Store(client_secret=secret))
+    finally:
+        rc.log.removeHandler(capture)
+    assert ok and sent(transport, 0)[2]["authorization"] == "Basic " + header
+    blob = "\n".join(capture.messages + [e.data for e in writer.events] + [log_text(env)])
+    status = os.path.join(env["checkpoints"], core.status_name("restcollector://my_collector"))
+    blob += open(status, encoding="utf-8").read()
+    assert writer.events and auth_core.MASK in writer.events[0].data
+    for value in (secret, header, urllib.parse.quote_plus(secret)):
+        assert value not in blob
+
+
+@pytest.mark.parametrize("client", [{}, BASIC_CLIENT])
+@pytest.mark.parametrize("name", ["client_secret", "refresh_token"])
+def test_a_stored_secret_that_cannot_be_encoded_is_named_and_nothing_is_sent(env, client, name):
+    ok, writer, transport, _ = go(env, [token_reply(), Reply()], client, Store(**{name: "odd\ud800secret-1"}))
+    assert not ok and transport.requests == [] and writer.events == []
+    text = log_text(env)
+    assert "the secret %s of the account orders holds a character that cannot be sent" % name in text
+    assert "set it again on the account" in text
+    assert "UnicodeEncodeError" not in text and "secret-1" not in text

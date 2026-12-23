@@ -379,6 +379,108 @@ def test_an_oauth_account_is_made_with_the_rotation_box_and_no_secret_is_shown(
     assert page_log(page).page_errors == []
 
 
+def test_an_oauth_account_that_uses_http_basic_is_made_and_moved_back_to_form_fields(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("oauth")
+    choice = page.locator("#rc-f-client_authentication")
+    expect(choice).to_have_value("post")
+    expect(page.locator("#rc-f-client_id")).to_be_hidden()
+    expect(page.locator("#rc-f-client_secret_param")).to_be_visible()
+    choice.select_option("basic")
+    expect(page.locator("#rc-f-client_id")).to_be_visible()
+    expect(page.locator("#rc-f-client_secret_param")).to_be_hidden()
+    expect(page.locator('label[for="rc-f-client_id"]')).to_have_text("Client ID (required)")
+    page.locator("#rc-f-login_url").fill("https://idp.example.test/oauth/token")
+    page.locator("#rc-f-client_secret").fill(CLIENT_SECRET)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-client_id-error")).to_have_text("Client ID is required.")
+    assert accounts.stanza(name) is None
+    page.locator("#rc-f-client_id").fill("splktest-client")
+    # The id typed where it went before: the server refuses it, beside the field.
+    params = page.locator("#rc-f-auth_request_params")
+    params.fill('[{"name": "client_id", "value": "splktest-client"}]')
+    page.locator(ROOT + " .rc-save").click()
+    refusal = page.locator("#rc-f-auth_request_params-error")
+    expect(refusal).to_contain_text("client_id is sent in the Authorization header")
+    shot(page, "configuration-account-form-oauth-basic-refused")
+    # With form fields the parameter is fine, and what was said of it goes.
+    choice.select_option("post")
+    expect(refusal).to_have_text("")
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    choice.select_option("basic")
+    params.fill("")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    stored = accounts.stanza(name)
+    assert stored["client_authentication"] == "basic" and stored["client_id"] == "splktest-client"
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    _row(page, name).locator(".rc-edit").click()
+    expect(choice).to_have_value("basic")
+    expect(page.locator("#rc-f-client_id")).to_have_value("splktest-client")
+    expect(page.locator("#rc-f-client_secret")).to_have_value("")
+    choice.select_option("post")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    stored = accounts.stanza(name)
+    assert stored["client_authentication"] == "post" and not stored.get("client_id")
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    assert page_log(page).page_errors == []
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_stored_refresh_token_is_deleted_from_the_keyboard_when_the_account_is_saved(
+        sandbox, web, accounts, shot, theme):
+    name = new_name("acct")
+    accounts.create(name, authentication="oauth", login_url="https://idp.example.test/oauth/token",
+                    client_secret=CLIENT_SECRET, refresh_token="ui-refresh-token-5521")
+    page = _page_in_theme(sandbox, web, theme)
+    row = _row(page, name)
+    row.locator(".rc-edit").click()
+    field = page.locator(ROOT + ' [data-field="refresh_token"]')
+    badge, box = field.locator(".rc-secret"), page.locator("#rc-f-refresh_token")
+    toggle = field.locator(".rc-secret-remove")
+    expect(badge).to_have_text("Set")
+    expect(toggle).to_have_text("Delete")
+    expect(page.locator(ROOT + " .rc-secret-remove:visible")).to_have_count(1)
+    shot(page, "configuration-account-form-refresh-token-stored-%s" % theme)
+    box.fill("typed-then-dropped")
+    box.press("Tab")
+    expect(toggle).to_be_focused()
+    expect(toggle).to_have_accessible_name("Delete the secret Refresh token")
+    page.keyboard.press("Enter")
+    expect(badge).to_have_text("Will be deleted when you save")
+    expect(box).to_be_disabled()
+    expect(box).to_have_value("")
+    expect(toggle).to_have_text("Keep")
+    expect(toggle).to_have_accessible_name("Keep the secret Refresh token")
+    expect(toggle).to_be_focused()
+    shot(page, "configuration-account-form-refresh-token-delete-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "account-form-refresh-token-delete-%s" % theme)
+    # Nothing is sent until Save.
+    assert accounts.secret_names(name) == ["client_secret", "refresh_token"]
+    page.keyboard.press("Space")
+    expect(badge).to_have_text("Set")
+    expect(box).to_be_enabled()
+    page.keyboard.press("Space")
+    expect(badge).to_have_text("Will be deleted when you save")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Refresh token: not set")
+    expect(row.locator(".rc-secrets-cell")).to_contain_text("Client secret: set")
+    assert accounts.secret_names(name) == ["client_secret"]
+    # Editing again: nothing is stored, so there is nothing to delete.
+    row.locator(".rc-edit").click()
+    expect(badge).to_have_text("Not set")
+    expect(toggle).to_be_hidden()
+
+
 def test_the_rotation_box_is_reached_with_tab_and_toggled_with_space(open_view, accounts):
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()
@@ -553,7 +655,7 @@ def test_a_placeholder_is_drawn_fainter_than_typed_text(sandbox, web, shot, them
 HMAC_KEY = "ui-hmac-key-5527-Qz"
 
 
-def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
+def test_an_hmac_account_is_made_with_selects_chosen_from_the_keyboard_and_the_key_is_never_shown(
         open_view, accounts, shot, page_log):
     name = new_name("acct")
     accounts.track(name)
@@ -563,9 +665,13 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     page.locator("#rc-f-authentication").select_option("hmac")
     algorithm = page.locator("#rc-f-hmac_algorithm")
     encoding = page.locator("#rc-f-hmac_encoding")
+    key_encoding = page.locator("#rc-f-hmac_key_encoding")
     expect(page.locator('label[for="rc-f-hmac_algorithm"]')).to_contain_text("Algorithm")
+    expect(page.locator('label[for="rc-f-hmac_encoding"]')).to_have_text("Signature encoding")
+    expect(page.locator('label[for="rc-f-hmac_key_encoding"]')).to_have_text("Key encoding")
     expect(algorithm).to_have_value("sha256")
     expect(encoding).to_have_value("hex")
+    expect(key_encoding).to_have_value("text")
     expect(page.locator("#rc-f-hmac_key")).to_have_attribute("type", "password")
     expect(page.locator("#rc-f-hmac_string_to_sign")).to_have_attribute("placeholder", "${method}\\n${path}\\n${query}\\n${timestamp}\\n${body_sha256}")
     shot(page, "configuration-account-form-hmac")
@@ -580,6 +686,14 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     encoding.focus()
     page.keyboard.press("ArrowDown")
     expect(encoding).to_have_value("base64")
+    key_encoding.focus()
+    page.keyboard.press("ArrowDown")
+    expect(key_encoding).to_have_value("base64")
+    page.keyboard.press("ArrowDown")
+    expect(key_encoding).to_have_value("hex")
+    page.keyboard.press("ArrowUp")
+    page.keyboard.press("ArrowUp")
+    expect(key_encoding).to_have_value("text")
     page.locator("#rc-f-hmac_key").fill(HMAC_KEY)
     page.locator(ROOT + " .rc-save").click()
     expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
@@ -589,6 +703,7 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     stored = accounts.stanza(name)
     assert stored["authentication"] == "hmac"
     assert stored["hmac_algorithm"] == "sha512" and stored["hmac_encoding"] == "base64"
+    assert stored["hmac_key_encoding"] == "text"
     assert accounts.secret_names(name) == ["hmac_key"]
     assert HMAC_KEY not in page.content() and HMAC_KEY not in json.dumps(stored)
     # Editing shows the stored words in the selects and the key as set, never its value.
@@ -604,6 +719,39 @@ def test_an_hmac_account_is_made_with_two_selects_chosen_from_the_keyboard_and_t
     assert accounts.secret_names(name) == ["hmac_key"]
     assert HMAC_KEY not in page.content()
     assert page_log(page).page_errors == []
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_key_that_is_not_base64_is_refused_beside_it_until_another_key_encoding_is_chosen(
+        accounts, shot, sandbox, web, theme):
+    name = new_name("acct")
+    accounts.track(name)
+    page = _page_in_theme(sandbox, web, theme)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("hmac")
+    page.locator("#rc-f-hmac_key_encoding").select_option("base64")
+    key = page.locator("#rc-f-hmac_key")
+    key.fill("abc123-_" + "Zq81")
+    page.locator(ROOT + " .rc-save").click()
+    refusal = ("hmac_key: is not valid base64, which hmac_key_encoding says it is: copy the key again "
+               "as the API issued it (letters, digits, + and /, with = padding; - and _ are not "
+               "accepted), or choose another key encoding")
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text(refusal)
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text(refusal)
+    expect(key).to_have_attribute("aria-invalid", "true")
+    expect(key).to_have_value("abc123-_Zq81")
+    assert accounts.stanza(name) is None
+    shot(page, "configuration-account-hmac-key-refused-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "account-hmac-key-refused-%s" % theme)
+    page.locator("#rc-f-hmac_key_encoding").select_option("text")
+    expect(page.locator("#rc-f-hmac_key-error")).to_have_text("")
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    expect(key).to_have_attribute("aria-invalid", "false")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    assert accounts.stanza(name)["hmac_key_encoding"] == "text"
+    assert accounts.secret_names(name) == ["hmac_key"]
 
 
 def test_the_servers_refusal_of_an_hmac_setting_is_shown_beside_it_and_the_typing_is_kept(open_view, accounts):

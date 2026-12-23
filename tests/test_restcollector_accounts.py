@@ -267,3 +267,34 @@ def test_caller_reads_the_current_context_with_the_callers_session():
     assert accounts(Transport(body=b'{"entry":[]}')).caller() == {"roles": [], "capabilities": []}
     with pytest.raises(auth.AccountStoreError):
         accounts(Transport(body=b"not json")).caller()
+
+
+def secret_entry(value):
+    return feed(entry("restcollector_account_a:hmac_key:",
+                      {"clear_password": value, "realm": "restcollector_account_a",
+                       "username": "hmac_key"}))
+
+
+def test_read_secret_gets_one_entry_of_the_accounts_realm_by_its_full_name():
+    transport = Transport(body=secret_entry("the-key"))
+    assert accounts(transport).read_secret("a", "hmac_key") == "the-key"
+    ((url, message),) = transport.requests
+    assert message["method"] == "GET"
+    assert url.split("?")[0].endswith(
+        "/servicesNS/nobody/restcollector/storage/passwords/restcollector_account_a%3Ahmac_key%3A")
+
+
+def test_read_secret_of_an_entry_that_is_not_there_is_none():
+    assert accounts(Transport(status=404, body=b"")).read_secret("a", "hmac_key") is None
+
+
+@pytest.mark.parametrize("transport,status", [
+    (Transport(status=403, body=b"never shown"), 403),
+    (Transport(status=500, body=b"never shown"), 500),
+    (Transport(body=b"not xml"), 0),
+    (Transport(error=OSError("never shown")), 0),
+])
+def test_read_secret_failures_carry_only_the_status(transport, status):
+    with pytest.raises(auth.AccountStoreError) as caught:
+        accounts(transport).read_secret("a", "hmac_key")
+    assert caught.value.status == status and "never shown" not in str(caught.value)
