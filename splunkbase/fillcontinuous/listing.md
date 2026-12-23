@@ -277,6 +277,11 @@ where the search has no such window.
   daily and weekly rows are no longer read as 23 or 25 hour buckets there. Two
   rows alone, 23 hours apart across a change, are read as one day: give
   `span=23h` if that is your bin.
+- From 1.1.25, where the clocks change at midnight itself (Egypt, Chile, the
+  Azores), filled day rows are where `bin` puts that day. A real row on a day
+  whose midnight was skipped (it reads 01:00) no longer pushes the days filled
+  next to it to 01:00, and a day with two midnights is filled at the second, not
+  an hour early at the first.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,

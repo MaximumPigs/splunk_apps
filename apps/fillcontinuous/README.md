@@ -186,8 +186,27 @@ another timezone, such as a summary index written by a search in UTC and read by
 a London user, show it: two of them a whole number of 24-hour days apart across
 the change. Then the filled rows are stepped in fixed seconds, so they stay on
 the same UTC midnight as the real ones. When every real row is on one side of the
-change, the results cannot show this, and buckets added past it by `start=` or
-`end=` follow the search's timezone.
+change, or, where the change skips midnight, the last one is exactly on the
+moment of the change, the results cannot show this, and buckets added past it by
+`start=` or `end=` follow the search's timezone.
+
+Where the clocks change at midnight itself, filled rows still go where `bin` puts
+each day's row (seen on Splunk for 2026):
+
+- Going forward (Cairo on 24 April, Santiago on 6 September), that local midnight
+  does not exist. The day's row, real or filled, is on the first moment after the
+  change, `01:00`, and the days around it are on `00:00`.
+- Going back over midnight (the Azores on 25 October), midnight happens twice and
+  the day is on the second one.
+
+Rows you keep at `01:00` every day, such as a report that runs at that hour, are
+filled at `01:00` around a skipped midnight too. The other rows show it: when more
+of them are at `01:00` than at `00:00`, the short day's row is not read as midnight.
+A row on the short day alone cannot show it, and is read as midnight.
+
+That holds from 1.1.25. Earlier versions could put the days filled next to a real
+row on the skipped midnight's day at `01:00` too, and filled a day with two
+midnights at the first one, an hour early.
 
 From 1.1.24 a `span` you leave out allows for the clock change too. A gap that is
 23 or 25 hours in seconds and a day on the search's local clock counts as one
@@ -211,10 +230,7 @@ day the clocks changed. Each filled row is then placed from the nearer real row
 (the middle one from the later), so some may be an hour from local midnight, and
 buckets added by `start=` and `end=` step a fixed 86400 seconds. A search with
 no daylight saving is unaffected either way. A note is written to the command's
-`search.log`; nothing is shown in Splunk Web. In a timezone whose clocks change at
-midnight itself, where that local midnight does not exist, the filled bucket goes
-on the first moment after the change, where `bin _time span=1d` puts that day's
-row too (seen for Cairo and Santiago in 2026).
+`search.log`; nothing is shown in Splunk Web.
 
 ## Examples
 

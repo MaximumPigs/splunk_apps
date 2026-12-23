@@ -504,6 +504,86 @@ def test_days_around_a_skipped_midnight_get_no_extra_row_without_a_span(splunk):
     assert "not a whole number" not in _texts(body), body
 
 
+# The labels `bin _time span=1d` gives around a clock change at midnight. Cairo
+# goes forward at midnight on 24 April 2026 and Santiago on 6 September, so those
+# days start at 01:00; the Azores have two midnights on 25 October.
+CAIRO_DAY = {23: 1776895200, 24: 1776981600, 25: 1777064400, 26: 1777150800,
+             27: 1777237200, 28: 1777323600}
+SANTIAGO_DAY = {5: 1788580800, 6: 1788667200, 7: 1788750000, 8: 1788836400,
+                9: 1788922800}
+AZORES_DAY = {24: 1792800000, 25: 1792890000, 26: 1792976400}
+
+
+def _noons_binned(days, wanted):
+    """SPL: one `web01` row at noon of each wanted day, binned by day."""
+    return (_rows_at([days[d] + 12 * 3600 for d in wanted])
+            + " | bin _time span=1d | stats count by _time, host")
+
+
+def _filled_days(splunk, spl, tz, options=""):
+    """(epoch, was filled) of each row of ``| fillcontinuous span=1d``."""
+    body = _run(splunk, spl + " | fillcontinuous span=1d %s marker=was_filled by host"
+                " | eval epoch=_time | table epoch was_filled" % options, tz=tz)
+    assert "not a whole number" not in _texts(body), body
+    return [(int(r["epoch"]), r["was_filled"]) for r in body.get("results", [])]
+
+
+def test_missing_days_after_a_skipped_midnight_are_filled_where_bin_puts_them(splunk):
+    """A real row on the short day used to put 25 and 26 April at 01:00."""
+    # bin's own labels for a run of days with none missing.
+    complete = _run(splunk, _noons_binned(CAIRO_DAY, range(23, 29))
+                    + " | eval epoch=_time | table epoch", tz="Africa/Cairo")
+    labels = [int(r["epoch"]) for r in complete.get("results", [])]
+    assert labels == [CAIRO_DAY[d] for d in range(23, 29)], complete
+
+    rows, text = _left_out_and_given(splunk, _noons_binned(CAIRO_DAY, (23, 24, 27)),
+                                     "Africa/Cairo", "1d")
+    assert [(epoch, filled) for epoch, _, filled in rows] == [
+        (CAIRO_DAY[23], "0"), (CAIRO_DAY[24], "0"), (CAIRO_DAY[25], "1"),
+        (CAIRO_DAY[26], "1"), (CAIRO_DAY[27], "0")], rows
+    assert "not a whole number" not in text, text
+
+
+def test_end_from_a_row_on_the_short_day_adds_midnights(splunk):
+    assert _filled_days(splunk, _noons_binned(CAIRO_DAY, (23, 24)), "Africa/Cairo",
+                        "end=%d" % CAIRO_DAY[28]) == [
+        (CAIRO_DAY[23], "0"), (CAIRO_DAY[24], "0"), (CAIRO_DAY[25], "1"),
+        (CAIRO_DAY[26], "1"), (CAIRO_DAY[27], "1")]
+
+
+def test_rows_kept_at_one_in_the_morning_are_filled_there_around_a_skipped_midnight(splunk):
+    """01:00 on 24 April is the moment Cairo's clocks change, but these rows are
+    at 01:00 every day, so the filled ones are too."""
+    # The short day's row is its first moment; every other day's is an hour in.
+    at_one = {d: CAIRO_DAY[d] + (0 if d == 24 else 3600) for d in CAIRO_DAY}
+    rows = _rows_at([at_one[23], at_one[24]])
+    expected = [(at_one[23], "0"), (at_one[24], "0"), (at_one[25], "1"),
+                (at_one[26], "1"), (at_one[27], "1")]
+    assert _filled_days(splunk, rows, "Africa/Cairo", "end=%d" % at_one[28]) == expected
+    # A row on the short day alone is read as midnight.
+    assert _filled_days(splunk, _rows_at([at_one[24]]), "Africa/Cairo",
+                        "end=%d" % CAIRO_DAY[27]) == [
+        (CAIRO_DAY[24], "0"), (CAIRO_DAY[25], "1"), (CAIRO_DAY[26], "1")]
+
+
+def test_santiago_days_after_a_skipped_midnight_are_filled_on_midnight(splunk):
+    assert _filled_days(splunk, _noons_binned(SANTIAGO_DAY, (5, 6, 9)),
+                        "America/Santiago") == [
+        (SANTIAGO_DAY[5], "0"), (SANTIAGO_DAY[6], "0"), (SANTIAGO_DAY[7], "1"),
+        (SANTIAGO_DAY[8], "1"), (SANTIAGO_DAY[9], "0")]
+
+
+def test_a_day_with_two_midnights_is_filled_at_the_second(splunk):
+    """The Azores' clocks go back over midnight on 25 October 2026; bin labels
+    the day with the second 00:00, and the command used to take the first."""
+    assert _filled_days(splunk, _noons_binned(AZORES_DAY, (24, 26)), "Atlantic/Azores") == [
+        (AZORES_DAY[24], "0"), (AZORES_DAY[25], "1"), (AZORES_DAY[26], "0")]
+    # A start between the two midnights: the 25th overlaps it, the 24th does not.
+    assert _filled_days(splunk, _noons_binned(AZORES_DAY, (26,)), "Atlantic/Azores",
+                        "start=%d" % (AZORES_DAY[25] - 1800)) == [
+        (AZORES_DAY[25], "1"), (AZORES_DAY[26], "0")]
+
+
 # ---------------------------------------------------------------------------
 # The bucket-limit error
 # ---------------------------------------------------------------------------

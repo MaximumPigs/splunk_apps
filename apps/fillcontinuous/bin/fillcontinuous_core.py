@@ -40,6 +40,7 @@ install or the vendored SDK on sys.path.
 import bisect
 import collections
 import difflib
+import functools
 import math
 import re
 
@@ -784,20 +785,12 @@ def _on_whole_days(seconds):
     return seconds > _DAY_SECONDS / 2 and abs(math.remainder(seconds, _DAY_SECONDS)) <= 1e-6
 
 
-def _wall_gap(offset, earlier, later):
-    """Seconds on the local clock from ``earlier`` to ``later``.
+def _wall_gap(row_wall, earlier, later):
+    """Seconds on the local clock from the real row ``earlier`` to ``later``.
 
-    ``offset`` is a _checked one.
+    ``row_wall`` is what _row_clock gave for the rows.
     """
-    gap = (later - earlier) + offset(later) - offset(earlier)
-    if not _on_whole_days(gap):
-        # Where midnight itself was skipped (Cairo, Santiago), bin labels that
-        # day with the moment of the change, so its row reads an hour late.
-        # Measured from the offset just before it, the days come out whole.
-        skipped = (later - earlier) + offset(later) - offset(earlier - 1)
-        if _on_whole_days(skipped):
-            return skipped
-    return gap
+    return row_wall(later) - row_wall(earlier)
 
 
 def _day_lengths(gaps, utc_offset):
@@ -812,9 +805,10 @@ def _day_lengths(gaps, utc_offset):
         offset = _checked(utc_offset)
         try:
             lengths = []
+            row_wall = _row_clock(offset, [gaps[0][0]] + [later for _, later, _ in gaps])
             for earlier, later, delta in gaps:
                 if delta >= _DAY_SECONDS - _MAX_CLOCK_SHIFT and not _on_whole_days(delta):
-                    wall = _wall_gap(offset, earlier, later)
+                    wall = _wall_gap(row_wall, earlier, later)
                     if _on_whole_days(wall):
                         delta = float(round(wall))
                 lengths.append(delta)
@@ -1029,15 +1023,59 @@ def _local(utc_offset, moment):
     return moment + utc_offset(moment)
 
 
+def _row_wall(utc_offset, moment):
+    """The wall-clock day boundary a real row stands for, or its wall-clock time.
+
+    Where the clocks go forward at midnight (Cairo, Santiago), that midnight
+    does not exist and bin labels the day with the moment of the change, so its
+    row reads 01:00. Taken at face value it would put every day stepped from it
+    at 01:00 too, and make the day before it look 25 hours long. Such a row is
+    read as midnight: the clock just before it had not yet passed midnight.
+    """
+    wall = _local(utc_offset, moment)
+    # Not floor(wall / day) * day: that is an int, too large for float
+    # arithmetic when a row's time is near 1.79e308.
+    midnight = wall - wall % _DAY_SECONDS
+    if moment + utc_offset(moment - 1) <= midnight:
+        return midnight
+    return wall
+
+
+def _row_clock(offset, ordered):
+    """Return the function giving the wall-clock time each real row stands for.
+
+    That is _row_wall, which reads a row on a skipped midnight as midnight,
+    unless the other rows show it is no midnight: rows kept at 01:00 every day
+    (a report that runs at that hour) have one at 01:00 on the short day too.
+    Read as midnight, it would put the days after it an hour early and the day
+    before it 23 hours away. ``offset`` is a _checked one; rows it cannot
+    answer for are no evidence either way.
+    """
+    shifted = set()
+    hours = collections.Counter()
+    for moment in ordered:
+        try:
+            wall = _local(offset, moment)
+            if _row_wall(offset, moment) != wall:
+                shifted.add(wall % _DAY_SECONDS)
+            else:
+                hours[wall % _DAY_SECONDS] += 1
+        except _NoOffset:
+            continue
+    read = _local if any(hours[hour] > hours[0] for hour in shifted) else _row_wall
+    return functools.partial(read, offset)
+
+
 def _epoch_of_local(utc_offset, wall, near):
     """Return the epoch whose local wall-clock time is ``wall``.
 
     ``near`` is a real row in the same stretch of time, whose offset starts the
-    search. Where the clocks fall back, a wall time that occurs twice gets its
-    first occurrence. Where they spring forward over it (a zone that changes at
-    midnight), no epoch has that wall time and the answer is the moment of the
-    change, the first instant of the new offset, so the bucket is neither lost
-    nor placed in the previous day.
+    search. Where the clocks fall back, a midnight that occurs twice gets its
+    second occurrence, which is where bin labels that day (seen for the Azores);
+    any other wall time gets its first. Where they spring forward over it (a
+    zone that changes at midnight), no epoch has that wall time and the answer
+    is the moment of the change, the first instant of the new offset, so the
+    bucket is neither lost nor placed in the previous day.
     """
     guess = wall - utc_offset(near)
     # Offsets either side of the guess. A change moves the clock by at most two
@@ -1050,6 +1088,8 @@ def _epoch_of_local(utc_offset, wall, near):
     exact = [wall - offset for offset in offsets
              if abs((wall - offset) + utc_offset(wall - offset) - wall) <= 1e-6]
     if exact:
+        if math.remainder(wall, _DAY_SECONDS) == 0:
+            return max(exact)
         return min(exact)
     return max(wall - offset for offset in offsets)
 
@@ -1073,7 +1113,7 @@ def _checked(utc_offset):
     return offset
 
 
-def _rows_in_fixed_days(offset, ordered, span, tolerance):
+def _rows_in_fixed_days(row_wall, ordered, span, tolerance):
     """True when the real rows show they were not binned in this zone's days.
 
     Rows a whole number of spans apart in seconds, but not in local wall-clock
@@ -1085,7 +1125,7 @@ def _rows_in_fixed_days(offset, ordered, span, tolerance):
     """
     for earlier, later in zip(ordered, ordered[1:]):
         try:
-            wall_gap = _local(offset, later) - _local(offset, earlier)
+            wall_gap = _wall_gap(row_wall, earlier, later)
         except _NoOffset:
             continue
         gap = later - earlier
@@ -1095,14 +1135,15 @@ def _rows_in_fixed_days(offset, ordered, span, tolerance):
     return False
 
 
-def _wall_clock_buckets(offset, earlier, later, span, tolerance):
+def _wall_clock_buckets(offset, row_wall, earlier, later, span, tolerance):
     """Yield the whole-day buckets strictly between two real rows, in local time.
 
     Steps in whole local days from ``earlier``, so every bucket keeps the real
-    rows' local time of day across a clock change. ``offset`` is a _checked one.
+    rows' local time of day across a clock change. ``offset`` is a _checked one
+    and ``row_wall`` what _row_clock gave for the rows.
     """
     wall_later = _local(offset, later)
-    wall_earlier = _local(offset, earlier)
+    wall_earlier = row_wall(earlier)
     step = 1
     while True:
         wall = wall_earlier + step * span
@@ -1130,17 +1171,18 @@ def _tolerance(span, moments):
 
 
 def _day_zone(utc_offset, ordered, span, tolerance):
-    """The checked zone function that places whole-day buckets, or None.
+    """The checked zone function that places whole-day buckets, and the rows' _row_clock.
 
-    None without a zone, for a span that is not a whole number of days, and when
+    Both None without a zone, for a span that is not a whole number of days, and when
     the real rows show they were binned in fixed 24-hour days across a change.
     """
     if utc_offset is None or _whole_days(span) is None:
-        return None
+        return None, None
     offset = _checked(utc_offset)
-    if _rows_in_fixed_days(offset, ordered, span, tolerance):
-        return None
-    return offset
+    row_wall = _row_clock(offset, ordered)
+    if _rows_in_fixed_days(row_wall, ordered, span, tolerance):
+        return None, None
+    return offset, row_wall
 
 
 def off_grid_gaps(times, span, utc_offset=None):
@@ -1162,7 +1204,7 @@ def off_grid_gaps(times, span, utc_offset=None):
     if len(ordered) < 2 or not _finite(span) or span <= 0:
         return 0, None
     tolerance = _tolerance(span, (ordered[0], ordered[-1]))
-    offset = _day_zone(utc_offset, ordered, span, tolerance)
+    offset, row_wall = _day_zone(utc_offset, ordered, span, tolerance)
     shifts = span >= _DAY_SECONDS - tolerance
 
     def off(distance, allowance):
@@ -1180,7 +1222,7 @@ def off_grid_gaps(times, span, utc_offset=None):
         wall_gap = None
         if offset is not None:
             try:
-                wall_gap = _wall_gap(offset, earlier, later)
+                wall_gap = _wall_gap(row_wall, earlier, later)
             except _NoOffset:
                 wall_gap = None
         if wall_gap is not None:
@@ -1319,7 +1361,7 @@ def build_grid(times, span, range_start=None, range_end=None,
         if len(grid) > max_buckets:
             raise too_many()
 
-    offset = _day_zone(utc_offset, ordered, span, tolerance)
+    offset, row_wall = _day_zone(utc_offset, ordered, span, tolerance)
 
     def add(wall_clock, fixed):
         """Append the buckets of one stretch, each checked against the limit.
@@ -1367,8 +1409,9 @@ def build_grid(times, span, range_start=None, range_end=None,
         # that is 25 hours long are a day further apart than its epochs suggest.
         # Walked from the earliest, carrying the following boundary, so the
         # range stays lazy.
-        wall_first = _local(offset, first)
-        quotient = (wall_first - _local(offset, range_start)) / span
+        wall_first = row_wall(first)
+        wall_start = _local(offset, range_start)
+        quotient = (wall_first - wall_start) / span
         if not math.isfinite(quotient) or quotient > max_buckets:
             raise too_many()
         steps = int(quotient + _QUOTIENT_EPSILON) + 2
@@ -1378,8 +1421,12 @@ def build_grid(times, span, range_start=None, range_end=None,
             following = (_epoch_of_local(offset, wall_first - (step - 1) * span, first)
                          if step > 1 else first)
             # Never a bucket on or after the one after it, or one that does not
-            # come after the one before it, whatever the zone says.
+            # come after the one before it, whatever the zone says. The one
+            # after must also begin later on the wall clock: a start inside a
+            # repeated midnight hour is before the second midnight's epoch but
+            # not before its day, so the day before does not overlap the window.
             if (following > range_start + tolerance
+                    and wall_first - (step - 1) * span > wall_start + tolerance
                     and moment < following - tolerance
                     and moment < first - tolerance
                     and (previous is None or moment > previous + tolerance)):
@@ -1395,7 +1442,7 @@ def build_grid(times, span, range_start=None, range_end=None,
             step += 1
 
     def trailing_wall_clock():
-        wall_last = _local(offset, last)
+        wall_last = row_wall(last)
         previous = last
         step = 1
         while True:
@@ -1414,7 +1461,7 @@ def build_grid(times, span, range_start=None, range_end=None,
     grid.append(first)
     for earlier, later in zip(ordered, ordered[1:]):
         add(
-            _wall_clock_buckets(offset, earlier, later, span, tolerance)
+            _wall_clock_buckets(offset, row_wall, earlier, later, span, tolerance)
             if offset is not None else None,
             _interior_buckets(earlier, later, span, tolerance),
         )
