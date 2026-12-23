@@ -10,7 +10,7 @@ Cloud vetting.
 | App ID | Splunkbase name | What it does |
 | --- | --- | --- |
 | [`fillcontinuous`](apps/fillcontinuous/) | MaximumPigs fillcontinuous Add-on | Fills the missing time buckets that `timechart` and `makecontinuous` cannot, across any number of group-by fields. Registers `fillcontinuous` and the alias `fillgaps`. |
-| [`easyadmin`](apps/easyadmin/) | MaximumPigs Easy Admin App | An admin page for bulk-editing settings with the logged-in user's own permissions. Role management: every role's indexes, capabilities, inheritance and other settings in tabbed grids, saved in one submit. User management: every user against every role, with their other settings in a table, saved in one submit. App management: every app's knowledge objects in boxes, moved by drag and drop, re-permissioned or deleted in bulk, applied at once; and a btool-style view of which app's setting wins. |
+| [`easyadmin`](apps/easyadmin/) | MaximumPigs Easy Admin App | Admin pages for bulk-editing settings with the logged-in user's own permissions. Role management: every role's indexes, capabilities, inheritance and other settings in tabbed grids, saved in one submit. User management: every user against every role, with their other settings in a table, saved in one submit. Index management: every index with its type, app, size, event count and event times; six of its settings (retention, total, home and cold size limits, bucket size, hot buckets) changed in bulk, and new indexes created or cloned. App management: every app's knowledge objects in boxes, moved by drag and drop, re-permissioned or deleted in bulk, applied at once; and a btool-style view of which app's setting wins. Recent changes: what was changed through the other pages, newest first: who made each change, on which page, what it was and whether Splunk applied it. |
 | [`restcollector`](apps/restcollector/) | MaximumPigs REST API Collector Add-on | A modular input that calls an HTTPS API on a schedule and indexes one event per record, set up on its own pages (Inputs for the collectors, Configuration for accounts and the log level). Accounts for basic, API token, sign-in, OAuth, Google service account and HMAC authentication; pagination, discovery of items to collect, retries, saved state between runs and a test run that indexes nothing. HTTPS only, certificates always verified. |
 
 Splunkbase requires the display name to follow
@@ -66,18 +66,37 @@ the app name.
 
 ### Page-script tests
 
-[`tests/test_easyadmin_page_scripts.py`](tests/test_easyadmin_page_scripts.py) syntax-checks
-every Easy Admin page script and loads each page (Role, User and App management) in a
-JavaScript engine, against a small stand-in for the browser, jQuery, RequireJS and Splunk Web
-([`tests/js/easyadmin_page_harness.js`](tests/js/easyadmin_page_harness.js)). It fails when a
-page throws while loading or is still on "Loading..." (the #155 slip, a call missing its
-argument, shows up in under a second instead of in the UI tests). It does not judge how a page
-looks or behaves: the UI tests do that. The data comes from the real Python cores.
+These load an app's page scripts in a JavaScript engine, against a small stand-in for the
+browser, jQuery, RequireJS and Splunk Web, so a slip shows up without a Splunk instance. They
+do not judge how a page looks, or how it behaves in a real browser against Splunk: the UI tests
+do that.
 
-It needs Node.js 18 or later on `PATH`, or the `playwright` Python package, whose bundled Node
-is used when there is none. Without either the tests skip locally with a message saying so,
-and fail when `CI` is set. If a page starts using a jQuery method, selector or DOM property the
-stand-in lacks, the test fails naming it; add it to the harness.
+- **Easy Admin:**
+  [`tests/test_easyadmin_page_scripts.py`](tests/test_easyadmin_page_scripts.py) syntax-checks
+  every page script, loads the Role, User, Index and App management pages and drives what a
+  person does on them
+  ([`tests/js/easyadmin_page_harness.js`](tests/js/easyadmin_page_harness.js)). It fails when a
+  page throws while loading or is still on "Loading..." (the #155 slip, a call missing its
+  argument). The data comes from the real Python cores.
+  [`tests/test_easyadmin_common_helpers.py`](tests/test_easyadmin_common_helpers.py) runs the
+  helpers the pages share. Recent changes is a Splunk dashboard and is not loaded there:
+  [`tests/test_easyadmin_recent_changes.py`](tests/test_easyadmin_recent_changes.py) checks its
+  view and script as text.
+- **restcollector:**
+  [`tests/test_restcollector_page_scripts.py`](tests/test_restcollector_page_scripts.py)
+  syntax-checks every page script, loads the Inputs and Configuration pages and drives what a
+  person does on them
+  ([`tests/js/restcollector_page_harness.js`](tests/js/restcollector_page_harness.js)). The
+  collector form, JSON view, saved state panel and test run section of the Inputs page have
+  their own `tests/test_restcollector_*_scripts.py` files;
+  `tests/test_restcollector_schema.py` and `tests/test_restcollector_test_panel_functions.py`
+  run single functions of those scripts.
+
+To run them you need Node.js 18 or later on `PATH`, or the `playwright` Python package, whose
+bundled Node is used when there is none. Without either, the tests that need it skip locally
+with a message saying so, and fail when `CI` is set. If a page starts using a jQuery method,
+selector or DOM method a stand-in lacks, the test fails naming it; add it to that app's
+harness. A DOM property it lacks reads as `undefined` instead, with no error of its own.
 
 ### Python version policy
 
@@ -172,10 +191,10 @@ earlier build of the same version stays as it was.
 1. **discover** — picks the apps this PR or push changed, using
    [`scripts/changed_apps.py`](scripts/changed_apps.py)
 2. **test** — pytest on Python 3.9 and 3.13, plus a 3.9 byte-compile of all scripts
-   (this includes the Easy Admin page-script tests, which use the Node.js that the
-   `ubuntu-24.04` runner image ships; there is no `setup-node` step yet, and the tests fail
-   rather than skip under CI if Node is ever missing. Pinning one by SHA is a workflow change
-   the owner makes, because the loop's push token cannot push workflow files)
+   (this includes the Easy Admin and restcollector page-script tests, which use the Node.js
+   that the `ubuntu-24.04` runner image ships; there is no `setup-node` step yet, and the tests
+   fail rather than skip under CI if Node is ever missing. Pinning one by SHA is a workflow
+   change the owner makes, because the loop's push token cannot push workflow files)
 3. **package** — builds each selected `.spl`
 4. **appinspect** — runs the AppInspect CLI against the built package, with **no
    tag filter**, so every check runs
