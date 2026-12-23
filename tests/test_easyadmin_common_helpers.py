@@ -682,6 +682,24 @@ def test_copyName_takes_the_first_free_suffix(node, tmp_path):
     assert all(len(name) <= 100 for name in got)
 
 
+# ---------------------------------------------------------------- quoted names (item 333)
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("user", '"user"'), ("", '""'),
+    # Nothing is escaped: the pages write the message as text, never as markup.
+    ('say "hi" <b>', '"say "hi" <b>"'),
+])
+def test_quoted_puts_a_name_in_double_quotes(node, tmp_path, name, expected):
+    assert one(node, tmp_path, "quoted", name) == expected
+
+
+def test_quotedList_quotes_each_name_and_joins_them_with_commas(node, tmp_path):
+    cases = [[], ["power"], ["admin", "constructor", "a, b"]]
+    got = call(node, tmp_path, [("quotedList", [names]) for names in cases])
+    assert got == ["", '"power"', '"admin", "constructor", "a, b"']
+
+
 # ---------------------------------------------------------------- carrying the theme on links
 
 APP = "/en-US/app/easyadmin"

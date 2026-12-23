@@ -55,6 +55,8 @@ require([
     var key = common.key;
     var size = common.size;
     var el = common.el;
+    var quoted = common.quoted;
+    var quotedList = common.quotedList;
     var errorText = common.errorText;
     var fitColumnHeads = common.fitColumnHeads;
     var redrawAfterPress = common.afterPress($root);
@@ -266,7 +268,7 @@ require([
             for (name in state.newRoles) {
                 if (saved[name]) {
                     var dropped = dropNewRole(name);
-                    lines.push('A role named "' + name + '" was created elsewhere since you staged it. ' +
+                    lines.push('A role named ' + quoted(name) + ' was created elsewhere since you staged it. ' +
                         'The staged role and its ' + dropped + ' unsaved change(s) were discarded.');
                 }
             }
@@ -283,10 +285,10 @@ require([
                 var target = byName[name];
                 if (!target) {
                     delete state.deleteRoles[name];
-                    gone.push('The role "' + name + '" no longer exists, so its staged deletion was dropped.');
+                    gone.push('The role ' + quoted(name) + ' no longer exists, so its staged deletion was dropped.');
                 } else if (!target.delete || !target.delete.allowed) {
                     delete state.deleteRoles[name];
-                    gone.push('The staged deletion of "' + name + '" was dropped: ' +
+                    gone.push('The staged deletion of ' + quoted(name) + ' was dropped: ' +
                         (target.delete ? target.delete.reason : name + ' cannot be deleted here.'));
                 }
             }
@@ -331,7 +333,7 @@ require([
                 } else if (settingLocked(parts[0], parts[1])) {
                     // A save found the default app locked for this account (or it became so): it
                     // cannot be saved, so it does not stay staged, and the person is told.
-                    locked.push('The staged default app of "' + parts[0] + '" was dropped: ' +
+                    locked.push('The staged default app of ' + quoted(parts[0]) + ' was dropped: ' +
                         lowerFirst(settingLocked(parts[0], parts[1])));
                     delete state.settingsPending[name];
                 }
@@ -485,7 +487,7 @@ require([
         });
         var own = $.grep(state.data.user_roles || [], function (role) { return roles[role]; });
         if (own.length) {
-            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + quoted(own).join(', ') +
+            notes.push({ error: true, text: 'This changes role(s) you hold yourself (' + quotedList(own) +
                 '). Removing capabilities from them can lock you out of this page.' });
         }
         var reach = reachNotes(roles);
@@ -494,8 +496,8 @@ require([
         if (refused) { notes.push({ text: refused }); }
         if (state.form && state.form.name) {
             // Typed but not staged: Save would leave it out, so say so before anyone finds out later.
-            notes.push({ text: 'The form for "' + state.form.name +
-                '" is still open: it is not staged, so it is not created.' });
+            notes.push({ text: 'The form for ' + quoted(state.form.name) +
+                ' is still open: it is not staged, so it is not created.' });
         }
         return notes;
     }
@@ -515,10 +517,10 @@ require([
         var notes = [];
         if (!state.data.users_shown) {
             notes.push('Takes effect immediately for every user holding these roles directly (' +
-                cutNames(quoted(names), names.length) + '). ' + (state.data.users_note || USERS_NOT_SHOWN));
+                cutNames($.map(names, quoted), names.length) + '). ' + (state.data.users_note || USERS_NOT_SHOWN));
         } else {
             var counted = $.map(state.data.roles, function (role) {
-                return changed[role.name] ? '"' + role.name + '" (' + plural(role.users ? role.users.count : 0, 'user') + ')' : null;
+                return changed[role.name] ? quoted(role.name) + ' (' + plural(role.users ? role.users.count : 0, 'user') + ')' : null;
             });
             notes.push('Takes effect immediately for the users holding these roles directly: ' +
                 cutNames(counted, counted.length) + '.');
@@ -526,7 +528,7 @@ require([
         var passed = passedOnTo(changed);
         if (passed.length) {
             notes.push('Roles that import these roles pass the change on to their own users too: ' +
-                cutNames(quoted(passed), passed.length) + '.');
+                cutNames($.map(passed, quoted), passed.length) + '.');
         }
         return notes;
     }
@@ -620,10 +622,6 @@ require([
         if (!parts.length) { return ''; }
         var text = parts.join('; ');
         return text.charAt(0).toUpperCase() + text.slice(1) + '.';
-    }
-
-    function quoted(names) {
-        return $.map(names, function (name) { return '"' + name + '"'; });
     }
 
     function plural(count, one, many) {
@@ -1139,14 +1137,14 @@ require([
 
     // The filter as the person typed it, in quotes once, for a message: a quoted filter already has them.
     function roleFilterText() {
-        return exactRoleFilter() !== null ? state.roleFilter : '"' + state.roleFilter + '"';
+        return exactRoleFilter() !== null ? state.roleFilter : quoted(state.roleFilter);
     }
 
     // What the grid says when the role filter leaves no role.
     function noRolesText() {
         return exactRoleFilter() !== null
-            ? 'No role is called "' + state.roleFilter.slice(1, -1) + '"'
-            : 'No roles match "' + state.roleFilter + '"';
+            ? 'No role is called ' + quoted(state.roleFilter.slice(1, -1))
+            : 'No roles match ' + quoted(state.roleFilter);
     }
 
     // The roles the grid shows: every role the role filter keeps.
@@ -1279,12 +1277,12 @@ require([
             // "No column shown has a tick" is true only when the no-ticks box took one: the
             // index boxes hide columns whether or not they are ticked.
             var noTicks = grid.hidden.columns > 0;
-            if (noTicks) { boxes.push('"Hide columns with no ticks"'); }
-            if (grid.hidden.internal) { boxes.push('"Hide internal indexes"'); }
-            if (grid.hidden.disabled) { boxes.push('"Hide disabled indexes"'); }
-            if (noTicks && state.hideEmptyRows) { boxes.push('"Hide rows with no ticks"'); }
+            if (noTicks) { boxes.push('Hide columns with no ticks'); }
+            if (grid.hidden.internal) { boxes.push('Hide internal indexes'); }
+            if (grid.hidden.disabled) { boxes.push('Hide disabled indexes'); }
+            if (noTicks && state.hideEmptyRows) { boxes.push('Hide rows with no ticks'); }
             return (noTicks ? 'No column shown has a tick.' : 'The boxes above hide every column.') +
-                ' Untick ' + common.orList(boxes) + ' to see them.';
+                ' Untick ' + common.orList($.map(boxes, quoted)) + ' to see them.';
         }
         return 'No role shown has a tick. Untick "Hide rows with no ticks" to see them.';
     }
@@ -1332,9 +1330,9 @@ require([
         if (!grid.namedRoles || !grid.namedColumns) {
             $wrap.append(el('p', 'ea-empty',
                 !grid.namedRoles && !grid.namedColumns
-                    ? noRolesText() + ' and no columns match "' + columnFilterText(tab) + '".'
+                    ? noRolesText() + ' and no columns match ' + quoted(columnFilterText(tab)) + '.'
                     : !grid.namedRoles ? noRolesText() + '.'
-                        : 'No columns match "' + columnFilterText(tab) + '".'));
+                        : 'No columns match ' + quoted(columnFilterText(tab)) + '.'));
             return;
         }
         if (!roles.length || !columns.length) {
@@ -2228,10 +2226,10 @@ require([
         if (state.roleFilter) {
             lines.push(exactRoleFilter() !== null ?
                 'Only the role ' + state.roleFilter + ' was exported.' :
-                'Only the roles matching "' + state.roleFilter + '" were exported.');
+                'Only the roles matching ' + quoted(state.roleFilter) + ' were exported.');
         }
         if (columnFilterText(tab)) {
-            lines.push('Only the columns matching "' + columnFilterText(tab) + '" were exported.');
+            lines.push('Only the columns matching ' + quoted(columnFilterText(tab)) + ' were exported.');
         }
         if (tab.type === 'matrix') {
             var grid = drawnGrid(tab);
@@ -2569,7 +2567,7 @@ require([
                 dropped += 1;
             }
         });
-        state.message = { kind: 'info', lines: ['Discarded the added column "' + name + '"' +
+        state.message = { kind: 'info', lines: ['Discarded the added column ' + quoted(name) +
             (dropped ? ' and its ' + dropped + ' unsaved tick(s)' : '') + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap.scrollTop;
@@ -2609,9 +2607,9 @@ require([
         } else if (!ROLE_NAME_RE.test(name)) {
             message = 'Use lower-case letters, digits, "_", "-" and ".", starting with a letter or digit.';
         } else if (roleNameTaken(name)) {
-            message = 'A role named "' + name + '" already exists.';
+            message = 'A role named ' + quoted(name) + ' already exists.';
         } else if (state.newRoles[name]) {
-            message = 'A new role named "' + name + '" is already staged.';
+            message = 'A new role named ' + quoted(name) + ' is already staged.';
         } else if (size(state.newRoles) >= MAX_NEW_ROLES) {
             message = 'At most ' + MAX_NEW_ROLES + ' new roles can be staged at once. Save or discard some first.';
         }
@@ -2692,17 +2690,17 @@ require([
         if (fresh.cloneOf) { stageCloneOf(fresh); }
         state.newRoles[fresh.name] = fresh;
         state.form = null;
-        var lines = ['Staged a new role "' + fresh.name + '". Save to create it.'];
+        var lines = ['Staged a new role ' + quoted(fresh.name) + '. Save to create it.'];
         if (fresh.cloneOf) {
-            lines[0] += ' It starts with the ticks and settings set on "' + fresh.cloneOf +
-                '" itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
+            lines[0] += ' It starts with the ticks and settings set on ' + quoted(fresh.cloneOf) +
+                ' itself, on every tab; inherited ones are not copied, the clone imports the same roles.';
         }
         if (fresh.leftBehind !== undefined) {
-            lines[0] += ' Its default app, "' + fresh.leftBehind +
-                '", is not an app your account can see, so it is not copied.';
+            lines[0] += ' Its default app, ' + quoted(fresh.leftBehind) +
+                ', is not an app your account can see, so it is not copied.';
         }
         if (fresh.leftBehindLocked !== undefined) {
-            lines[0] += ' Its default app, "' + fresh.leftBehindLocked.name + '", is not copied: ' +
+            lines[0] += ' Its default app, ' + quoted(fresh.leftBehindLocked.name) + ', is not copied: ' +
                 lowerFirst(fresh.leftBehindLocked.reason);
         }
         if (state.roleFilter && !roleFilterMatches(fresh.name)) {
@@ -2819,7 +2817,7 @@ require([
         var name = this.getAttribute('data-role');
         var dropped = dropNewRoleConfirmed(name);
         if (dropped < 0) { return; }
-        state.message = { kind: 'info', lines: ['Discarded the new role "' + name + '"' +
+        state.message = { kind: 'info', lines: ['Discarded the new role ' + quoted(name) +
             (dropped ? ' and its ' + dropped + ' unsaved change(s)' : '') + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
@@ -2879,13 +2877,13 @@ require([
         $.each(model.objects || [], function (i, object) {
             var kinds = where(object);
             if (kinds) {
-                refs.push((types[object.type] || object.type) + ' "' + object.name + '" in "' + object.app +
-                    '" (' + kinds + ')');
+                refs.push((types[object.type] || object.type) + ' ' + quoted(object.name) + ' in ' + quoted(object.app) +
+                    ' (' + kinds + ')');
             }
         });
         $.each(model.apps || [], function (i, app) {
             var kinds = where(app);
-            if (kinds) { refs.push('App "' + app.name + '" (' + kinds + ')'); }
+            if (kinds) { refs.push('App ' + quoted(app.name) + ' (' + kinds + ')'); }
         });
         return refs;
     }
@@ -3049,7 +3047,7 @@ require([
         var discarded = [];
         if (own) { discarded.push(plural(own, 'unsaved change') + ' to it'); }
         if (imports) { discarded.push(plural(imports, 'unsaved tick') + (imports === 1 ? ' that imports' : ' that import') + ' it'); }
-        var lines = ['Staged the deletion of "' + name + '". Save to delete it.' +
+        var lines = ['Staged the deletion of ' + quoted(name) + '. Save to delete it.' +
             (discarded.length ? ' Discarded ' + discarded.join(' and ') + '.' : '')];
         if (state.roleFilter && !roleFilterMatches(name)) {
             lines.push('The role filter ' + roleFilterText() + ' hides it. Clear the filter to see it.');
@@ -3068,7 +3066,7 @@ require([
         if (state.busy) { return; }
         var name = this.getAttribute('data-role');
         delete state.deleteRoles[name];
-        state.message = { kind: 'info', lines: ['Undid the deletion of "' + name + '".'] };
+        state.message = { kind: 'info', lines: ['Undid the deletion of ' + quoted(name) + '.'] };
         var wrap = $root.find('.ea-table-wrap')[0];
         var top = wrap ? wrap.scrollTop : 0;
         var left = wrap ? wrap.scrollLeft : 0;

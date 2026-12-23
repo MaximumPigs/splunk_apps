@@ -49,6 +49,8 @@ require([
     var newMap = common.newMap;
     var size = common.size;
     var el = common.el;
+    var quoted = common.quoted;
+    var quotedList = common.quotedList;
     var requestLimit = common.requestLimit;
     var megabytes = common.megabytes;
     var sizeText = common.sizeText;
@@ -329,11 +331,7 @@ require([
     // In quotes, so a name reads as a name inside a message.
     function appText(name) {
         var app = state.apps[name];
-        return app && app.label !== name ? '"' + app.label + '" (' + name + ')' : '"' + name + '"';
-    }
-
-    function quoted(text) {
-        return '"' + text + '"';
+        return app && app.label !== name ? quoted(app.label) + ' (' + name + ')' : quoted(name);
     }
 
     // "1 object ships in its app's..." / "2 objects ship in their apps'...".
@@ -565,7 +563,7 @@ require([
         if (clash.length) {
             lines.push(appText(app) + ' already has ' + (clash.length === 1 ? 'an object' : 'objects') + ' of the same ' +
                 'type and name, so ' + (clash.length === 1 ? 'it was' : 'they were') + ' not staged: ' +
-                $.map(clash.slice(0, 5), quoted).join(', ') + (clash.length > 5 ? ' and ' + (clash.length - 5) + ' more' : '') + '.');
+                quotedList(clash.slice(0, 5)) + (clash.length > 5 ? ' and ' + (clash.length - 5) + ' more' : '') + '.');
         }
         if (same && !moved && !copied && !refused) {
             lines.push('Nothing to do: ' + (same === 1 ? 'the object is' : 'the objects are') +
@@ -985,7 +983,7 @@ require([
             if (staleApps.length) {
                 syncApps();
                 state.message = { kind: 'info', lines: ['The staged new ' + (staleApps.length === 1 ? 'app' : 'apps') +
-                    ' ' + $.map(staleApps, quoted).join(', ') + ' now exist' + (staleApps.length === 1 ? 's' : '') +
+                    ' ' + quotedList(staleApps) + ' now exist' + (staleApps.length === 1 ? 's' : '') +
                     ', so ' + (staleApps.length === 1 ? 'it was' : 'they were') + ' dropped with the changes ' +
                     'staged into ' + (staleApps.length === 1 ? 'it' : 'them') + '.'] };
             }
@@ -1240,7 +1238,7 @@ require([
                         ' staged as a copy instead, because ' + (copiesInstead === 1 ? 'that object' : 'those objects') +
                         ' cannot be moved. Apply again to copy ' + (copiesInstead === 1 ? 'it.' : 'them.')] : [])
                     .concat(aclOnOriginal.length ? ['The staged permission change of ' +
-                        $.map(aclOnOriginal, quoted).join(', ') + ' now applies to the original, which stays where ' +
+                        quotedList(aclOnOriginal) + ' now applies to the original, which stays where ' +
                         'it is; set the copy\'s permissions after applying.'] : []) };
             } else {
                 // Say what was done, object by object (the server words each one).
@@ -2249,8 +2247,8 @@ require([
         if (kind === 'copy') { edits.copyTo = obj.app; }
         setPending(obj, edits);
         var left = changeParts(obj).length;
-        state.message = { kind: 'info', lines: ['Discarded the staged change "' + (part ? part.text : kind) +
-            '" for ' + quoted(obj.name) + '.' + (left ? ' Its other staged ' + (left === 1 ? 'change is' : 'changes are') +
+        state.message = { kind: 'info', lines: ['Discarded the staged change ' + quoted(part ? part.text : kind) +
+            ' for ' + quoted(obj.name) + '.' + (left ? ' Its other staged ' + (left === 1 ? 'change is' : 'changes are') +
             ' kept.' : '')] };
         render();
         // Keep the keyboard where it was: on this object's name. A filter can
@@ -2762,7 +2760,7 @@ require([
         if (onShow.empty.length) {
             summary += ' ' + plural(onShow.empty.length, 'app with no matching objects is',
                 'apps with no matching objects are') +
-                ' hidden; untick "' + HIDE_EMPTY_LABEL + '" to see ' + (onShow.empty.length === 1 ? 'it.' : 'them.');
+                ' hidden; untick ' + quoted(HIDE_EMPTY_LABEL) + ' to see ' + (onShow.empty.length === 1 ? 'it.' : 'them.');
         }
         $wrap.append(el('p', 'ea-muted ea-summary', summary));
         if (!typeCount) {
@@ -2777,11 +2775,11 @@ require([
         }
         if (!apps.length) {
             // The switch can hide every app: say so, rather than that none is visible.
-            var none = state.appFilter ? 'No apps match the filter "' + state.appFilter + '"' +
+            var none = state.appFilter ? 'No apps match the filter ' + quoted(state.appFilter) +
                 (onShow.empty.length ? ' that have objects to list.' : '.') :
                 (onShow.empty.length ? (menuFilterOn() ?
                     'No app has objects matching the filters: ' + filterWords(true) + '.' :
-                    state.filter !== '' ? 'No app has objects matching "' + state.filter + '".' :
+                    state.filter !== '' ? 'No app has objects matching ' + quoted(state.filter) + '.' :
                     'No app has any object to list.') :
                     'No apps are visible to your account.');
             $wrap.append(el('p', 'ea-empty', none));
@@ -3225,18 +3223,18 @@ require([
         var taken = false;
         $.each(details.explicit || [], function (i, own) { if (own.name === name) { taken = true; } });
         if (taken || stagedSettings(obj)[name]) {
-            return '"' + name + '" is already set or staged: edit it in the list.';
+            return quoted(name) + ' is already set or staged: edit it in the list.';
         }
         if (name.length > 256 || /[=\u0000-\u001f]/.test(name) || /^[\[#]/.test(name) || name !== $.trim(name) ||
                 name.indexOf('eai:') === 0) {
-            return '"' + name + '" is not a name a setting can have.';
+            return quoted(name) + ' is not a name a setting can have.';
         }
         if (details.free_text || $.inArray(name, details.addable) !== -1) { return ''; }
         var matched = false;
         $.each(details.addable_patterns, function (i, pattern) {
             try { if (new RegExp('^(?:' + pattern + ')$').test(name)) { matched = true; } } catch (ignore) { /* not a pattern JS reads */ }
         });
-        return matched ? '' : 'splunkd does not list "' + name + '" as a setting of this kind of object.';
+        return matched ? '' : 'splunkd does not list ' + quoted(name) + ' as a setting of this kind of object.';
     }
 
     function settingEditor(obj, details, setting) {
@@ -3486,7 +3484,7 @@ require([
                 shown.push(setting);
             });
             $panel.append(el('p', 'ea-muted ea-setting-count', plural(shown.length, 'setting') + ' match' +
-                (shown.length === 1 ? 'es' : '') + ' "' + $.trim(state.settingFilter[obj.key]) + '".'));
+                (shown.length === 1 ? 'es' : '') + ' ' + quoted($.trim(state.settingFilter[obj.key])) + '.'));
             if (shown.length) { $panel.append(settingsList(obj, details, shown, inheritedNames)); }
         } else if (explicit) {
             if (own.length) {
@@ -4552,7 +4550,7 @@ require([
         $wrap.append(el('p', 'ea-summary', summary));
         if (!stanzas.length) {
             var filters = [];
-            if (conf.filter) { filters.push('"' + conf.filter + '"'); }
+            if (conf.filter) { filters.push(quoted(conf.filter)); }
             if (conf.app) { filters.push('set by ' + (conf.app === 'system' ? 'etc/system' : conf.app)); }
             $wrap.append(el('p', 'ea-empty', conf.data.stanzas.length ? 'No stanzas match ' + filters.join(' ') + '.' :
                 (conf.all ? 'No settings were found in ' + conf.data.conf + '.conf.' :

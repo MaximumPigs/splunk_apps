@@ -3905,6 +3905,28 @@ def test_the_table_counts_a_hidden_staged_disable_and_a_hidden_deletion_in_the_s
     assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
 
 
+@pytest.mark.parametrize("count, listed", [
+    (2, '"m1", "m2"'),
+    (6, '"m1", "m2", "m3", "m4", "m5" and 1 more'),
+])
+def test_a_move_onto_objects_of_the_same_name_says_which_were_not_staged(node, tmp_path, count, listed):
+    model = toggle_model()
+    macro = [o for o in model["objects"] if o["name"] == "errors_only"][0]
+    ours = ["m%d" % i for i in range(1, count + 1)]
+    model["objects"] = [dict(macro, name=name, app=app,
+                             key=apps_core.object_key("macro", "nobody", app, name))
+                        for app in ("search", "myapp") for name in ours]
+    steps = [{"check": '.ea-select[data-fid="sel:%s"]' % apps_core.object_key("macro", "nobody", "search", name)}
+             for name in ours]
+    steps += [{"fill": "select.ea-move-target", "value": "myapp", "change": True},
+              {"click": 'button[data-fid="move-selected"]'}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BADGES])
+    assert page["errors"] == [], failures(page)
+    assert '"Myapp" (myapp) already has objects of the same type and name, so they were not staged: ' \
+        + listed + "." in page["root_text"], page["root_text"]
+    assert page["probes"][BADGES] == []
+
+
 def test_the_table_shows_the_badge_and_does_not_strike_the_row_through(node, tmp_path):
     steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, TO_TABLE]
     page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps,

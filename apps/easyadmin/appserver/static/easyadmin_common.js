@@ -695,6 +695,18 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return text;
     }
 
+    // A name (or a filter, or a box's label) inside a page's message: quoted, so one that is an
+    // ordinary word ("user") still reads as a name. For words only: the quotes that make a filter
+    // an exact name are part of what the filter means and do not come from here.
+    function quoted(name) {
+        return '"' + name + '"';
+    }
+
+    // '"A", "B", "C"'
+    function quotedList(names) {
+        return $.map(names, quoted).join(', ');
+    }
+
     // "A", "B" or "C": how the pages name the boxes to untick, the way their labels read.
     function orList(names) {
         if (names.length < 2) { return names.join(''); }
@@ -1906,6 +1918,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         afterPress: afterPress,
         csvCell: csvCell,
         csvText: csvText,
+        quoted: quoted,
+        quotedList: quotedList,
         orList: orList,
         pad: pad,
         copyName: copyName,

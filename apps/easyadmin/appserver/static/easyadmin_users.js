@@ -61,6 +61,8 @@ require([
     var key = common.key;
     var size = common.size;
     var el = common.el;
+    var quoted = common.quoted;
+    var quotedList = common.quotedList;
     var errorText = common.errorText;
     var fitColumnHeads = common.fitColumnHeads;
     var rowCells = common.rowCells;
@@ -132,6 +134,7 @@ require([
         var wanted = (common.urlParam('role') || '').replace(/^\s+|\s+$/g, '');
         if (!wanted) { return; }
         state.tabId = 'roles';
+        // Filter syntax, not message wording, so not common.quoted: a new quote style must not change it.
         state.roleFilter = state.roleFilterDraft = '"' + wanted + '"';
         state.hideEmptyRows = true;
     }());
@@ -584,11 +587,11 @@ require([
             });
             $.each(mine, function (held, tick) {
                 if (held !== role && tick && $.inArray(held, row.roles) === -1) { others += 1; }
-                if (!tick) { unticked.push('"' + held + '"'); }
+                if (!tick) { unticked.push(quoted(held)); }
             });
             if (others) { return ''; }
             unticked.sort();
-            return 'Kept: "' + userName + '" would have no role left. Discard the change to ' +
+            return 'Kept: ' + quoted(userName) + ' would have no role left. Discard the change to ' +
                 (unticked.length > 1 ? 'one of ' : '') + unticked.join(', ') + ' first.';
         };
         var name;
@@ -1520,9 +1523,9 @@ require([
 
     // Why the grid is empty, in the words of the filters that are on.
     function noUsersText(inactive) {
-        if (!inactive.on) { return 'No users match "' + state.filter + '".'; }
+        if (!inactive.on) { return 'No users match ' + quoted(state.filter) + '.'; }
         if (!state.filter) { return 'No user has gone ' + daysPhrase(inactive.days) + ' without signing in.'; }
-        return 'No users match "' + state.filter + '" and have gone ' + daysPhrase(inactive.days) +
+        return 'No users match ' + quoted(state.filter) + ' and have gone ' + daysPhrase(inactive.days) +
             ' without signing in.';
     }
 
@@ -1530,13 +1533,6 @@ require([
     function allReadOnlyText(inactive) {
         return (state.filter || inactive.on ? 'Every user that matches is read-only.' : 'Every user is read-only.') +
             ' Untick "Hide read-only users" to see them.';
-    }
-
-    // '"A"', '"A" or "B"', '"A", "B" or "C"'
-    function quotedOr(labels) {
-        var quoted = $.map(labels, function (label) { return '"' + label + '"'; });
-        if (quoted.length < 2) { return quoted.join(''); }
-        return quoted.slice(0, -1).join(', ') + ' or ' + quoted[quoted.length - 1];
     }
 
     // Redraws the grid only. Stamps the filter it was drawn with so a test
@@ -1572,19 +1568,19 @@ require([
             $root.find('.ea-hidden-note').text(hiddenNote(grid, unreported, readOnly));
             if (!grid.namedRoles && state.roleFilter) {
                 $wrap.append(el('p', 'ea-empty', exactRoleFilter() !== null ?
-                    'No role is called "' + state.roleFilter.slice(1, -1) + '".' :
-                    'No roles match "' + state.roleFilter + '".'));
+                    'No role is called ' + quoted(state.roleFilter.slice(1, -1)) + '.' :
+                    'No roles match ' + quoted(state.roleFilter) + '.'));
             } else if (!grid.roles.length) {
                 // No role column left means no user has a tick either: name both boxes.
                 var columnBoxes = ['Hide columns with no ticks'];
                 if (state.hideEmptyRows) { columnBoxes.push('Hide rows with no ticks'); }
                 if (readOnly) { columnBoxes.push('Hide read-only users'); }
                 $wrap.append(el('p', 'ea-empty', 'No role column shown has a tick. Untick ' +
-                    quotedOr(columnBoxes) + ' to see them.'));
+                    common.orList($.map(columnBoxes, quoted)) + ' to see them.'));
             } else if (!grid.users.length) {
                 $wrap.append(el('p', 'ea-empty', 'No user shown has a tick. Untick ' +
-                    quotedOr(readOnly ? ['Hide rows with no ticks', 'Hide read-only users']
-                        : ['Hide rows with no ticks']) + ' to see them.'));
+                    common.orList($.map(readOnly ? ['Hide rows with no ticks', 'Hide read-only users']
+                        : ['Hide rows with no ticks'], quoted)) + ' to see them.'));
             } else {
                 renderRoles($wrap, grid.users, grid.roles);
             }
@@ -1722,7 +1718,7 @@ require([
         var lines = ['Exported ' + fileName + ': ' + (rows.length - 1) + ' user(s), ' +
             (rows[0].length - 1) + ' column(s).'];
         if (state.filter) {
-            lines.push('Only the users matching "' + state.filter + '" were exported.');
+            lines.push('Only the users matching ' + quoted(state.filter) + ' were exported.');
         }
         var inactive = inactiveFilter();
         if (inactive.on) {
@@ -1736,7 +1732,7 @@ require([
         if (grid && state.roleFilter) {
             lines.push(exactRoleFilter() !== null ?
                 'Only the role column ' + state.roleFilter + ' was exported.' :
-                'Only the role columns matching "' + state.roleFilter + '" were exported.');
+                'Only the role columns matching ' + quoted(state.roleFilter) + ' were exported.');
         }
         if (grid && grid.hidden.rows) {
             lines.push(grid.hidden.rows + ' user(s) with no ticks were left out.');
@@ -1903,10 +1899,6 @@ require([
         }));
     }
 
-    function quotedList(names) {
-        return $.map(names, function (name) { return '"' + name + '"'; }).join(', ');
-    }
-
     // The note's role sentence: which roles the staged ticks add and remove.
     function roleChangeSentence(user, held) {
         var savedSet = newMap();
@@ -1974,7 +1966,7 @@ require([
             if (appChanged) {
                 // The app is quoted so a name that is an ordinary word ("search") reads as a name.
                 sentences.push('Includes an unsaved default app change: ' + (app ?
-                    'sets it to "' + app + '".' : 'clears the user\'s own, so their roles decide.'));
+                    'sets it to ' + quoted(app) + '.' : 'clears the user\'s own, so their roles decide.'));
             }
             $panel.append(el('p', 'ea-unsaved-note', sentences.join(' ')));
         }
