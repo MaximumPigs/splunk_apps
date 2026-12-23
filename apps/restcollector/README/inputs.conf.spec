@@ -59,7 +59,10 @@ account = <string>
 * exist, or lacks a secret its type needs, fails that run naming the account.
 * ${secret:<name>} in a template reads the secret <name> of this account, and ${token}
 * is available when the account's authentication is token, login, oauth or google_service_account. Neither is available to a
-* collector with no account. See restcollector_accounts.conf.spec.
+* collector with no account. A secret that an account's type keeps to itself cannot be read
+* this way (client_secret and refresh_token of oauth, hmac_key of hmac, api_token of token,
+* service_account_key of google_service_account): the collector is refused when it is saved
+* and when it runs. See restcollector_accounts.conf.spec.
 
 safe_headers = <string>
 * Header names, separated by commas, whose values a test run shows and

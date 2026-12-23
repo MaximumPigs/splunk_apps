@@ -425,6 +425,8 @@ OAUTH_REASONS = {
 }
 API_TOKEN_IN_TEMPLATE = ("the secret api_token of a token account cannot be used as "
                          "${secret:api_token}; use ${token}")
+OAUTH_SECRET_IN_TEMPLATE = ("the secret %s of an OAuth account is sent with the token request "
+                            "only; it cannot be used in a template")
 # A token account's header value: what it is told about the sign-in names it does not have.
 TOKEN_REASONS = {
     "username": "uses ${username}, which a token account does not have",
@@ -645,6 +647,14 @@ def account_type(raw):
 # the refusal says. The save-time check and the run's resolver both read this table, so the form and
 # the log say the same thing.
 RESERVED_SECRETS = {
+    # Both are sent to the token server by the app itself: a template that could read one would
+    # send it to the API being collected.
+    "oauth": {name: OAUTH_SECRET_IN_TEMPLATE % name
+              for name in ("client_secret", "refresh_token")},
+    # The key only signs: a template that could read it would send it to the API.
+    "hmac": {"hmac_key": HMAC_KEY_IN_TEMPLATE},
+    # One way to write it: ${token} is the checked, trimmed value.
+    "token": {"api_token": API_TOKEN_IN_TEMPLATE},
     # The key only signs the token request: a template that could read it would send the private
     # key to the API being collected.
     "google_service_account": {
@@ -673,13 +683,36 @@ def refuse_reserved_secrets(kind, settings):
     ``core.parse_settings`` result) reads a secret that an account of type ``kind`` keeps to
     itself. The parsed templates are read, not rendered, so a branch the sample values do not
     take counts too."""
-    reserved = RESERVED_SECRETS.get(kind)
-    if not reserved:
+    if kind not in RESERVED_SECRETS:
         return
     for setting, text in _request_templates(settings):
-        for name in sorted(template.parse_template(text).secret_names):
-            if name in reserved:
-                raise core.SettingError(setting, reserved[name])
+        _refuse_reserved(kind, setting, template.parse_template(text).secret_names)
+
+
+def _refuse_reserved(kind, setting, secret_names):
+    reserved = RESERVED_SECRETS.get(kind, {})
+    for name in sorted(secret_names):
+        if name in reserved:
+            raise core.SettingError(setting, reserved[name])
+
+
+def _account_templates(auth):
+    """``(setting, parsed template)`` of every template of the account itself that could read a
+    secret its type keeps: those of an OAuth, HMAC or token account."""
+    if auth.type == "oauth":
+        for setting, pairs in (("auth_request_params", auth.token_params),
+                               ("refresh_grant_params", auth.refresh_params)):
+            for name, value in pairs:
+                yield setting, template.parse_template(name)
+                yield setting, template.parse_template(value)
+        # Header names are literal text.
+        for _, value in auth.login_headers:
+            yield "auth_request_headers", template.parse_template(value)
+    if auth.type == "hmac":
+        yield "hmac_string_to_sign", auth.sign_template
+        yield "hmac_signature_expression", auth.signature_template
+    elif auth.type in ("oauth", "token"):
+        yield "authorize_expression", auth.authorize_template
 
 
 def check_against_collector(auth, settings, pagination=None):
@@ -1037,8 +1070,10 @@ def _unescaped(parsed):
                 index += 1
         return "".join(out)
 
+    # The secret names too: the check of what an account may read goes by them.
     return template.Template([one(p) if isinstance(p, str) else p for p in parsed.parts],
-                             parsed.root_uses, parsed.field_uses, parsed.deep_uses)
+                             parsed.root_uses, parsed.field_uses, parsed.deep_uses,
+                             parsed.secret_names)
 
 
 def _hmac_text(raw, name, default, roots):
@@ -1138,33 +1173,23 @@ def check_with_samples(auth):
     def sample(_name):
         return core.SAMPLE_VALUE
 
-    def hmac_sample(setting):
-        # The run refuses ${secret:hmac_key}, so refuse it here, with the run's own words and
-        # the setting that holds it: the account form marks the field the message names.
-        def resolve(name):
-            if name == "hmac_key":
-                raise core.SettingError(setting, HMAC_KEY_IN_TEMPLATE)
-            return core.SAMPLE_VALUE
-        return resolve
-
+    # A secret the type keeps to itself is refused from the parsed templates, so a branch the
+    # sample values do not take counts, and so does the refresh request of an account that has
+    # no refresh token. The setting is named: the account form marks that field.
+    for setting, parsed in _account_templates(auth):
+        _refuse_reserved(auth.type, setting, parsed.secret_names)
     if auth.type == "google_service_account":
         # Nothing here is templated by the admin: the header is Bearer ${token}.
         return
     if auth.type == "token":
         if auth.token_location == "header":
-            def token_sample(name):
-                if name == "api_token":
-                    raise core.SettingError("authorize_expression", API_TOKEN_IN_TEMPLATE)
-                return core.SAMPLE_VALUE
-            authorization_value(auth, core.SAMPLE_VALUE, token_sample)
+            authorization_value(auth, core.SAMPLE_VALUE, sample)
         return
     if auth.type == "hmac":
         # The string to sign first, on its own, so a refusal names it and not the header value.
-        string_to_sign(auth, sign_context(SAMPLE_REQUEST, 1700000000, "0" * 32,
-                                          hmac_sample("hmac_string_to_sign")))
+        string_to_sign(auth, sign_context(SAMPLE_REQUEST, 1700000000, "0" * 32, sample))
         # A key of one byte, not a sample to decode: the sample text is no base64 or hex.
-        sign_request(auth, SAMPLE_REQUEST, b"1", 1700000000, "0" * 32,
-                     hmac_sample("hmac_signature_expression"))
+        sign_request(auth, SAMPLE_REQUEST, b"1", 1700000000, "0" * 32, sample)
         return
     if auth.type == "oauth":
         build_token_request(auth, core.SAMPLE_VALUE, sample)
@@ -1953,20 +1978,10 @@ class AuthSession(object):
     # secrets ---------------------------------------------------------
     def resolver(self, name):
         """For ``${secret:<name>}``: read once per run, then cached."""
+        # The second line of defence: the settings are refused before a run sends anything.
         reserved = RESERVED_SECRETS.get(self.type, {})
         if name in reserved:
             raise AuthError(reserved[name])
-        if self.type == "oauth" and name in ("client_secret", "refresh_token"):
-            # Both are sent to the token server by the app itself: a template that
-            # could read one would send it to the API being collected.
-            raise AuthError("the secret %s of an OAuth account is sent with the token request "
-                            "only; it cannot be used in a template" % name)
-        if self.type == "hmac" and name == "hmac_key":
-            # The key only signs: a template that could read it would send it to the API.
-            raise AuthError(HMAC_KEY_IN_TEMPLATE)
-        if self.type == "token" and name == "api_token":
-            # One way to write it: ${token} is the checked, trimmed value.
-            raise AuthError(API_TOKEN_IN_TEMPLATE)
         return self._named(name)
 
     def _named(self, name):

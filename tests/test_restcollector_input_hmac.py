@@ -142,8 +142,8 @@ def test_the_key_cannot_be_read_by_a_template(env):
     params = {"collect_headers": '[{"name": "X-Key", "value": "${secret:hmac_key}"}]'}
     ok, _, transport = go(env, [Reply()], params)
     assert not ok and transport.requests == []
-    assert ("the secret hmac_key of an HMAC account signs requests only; it cannot be used in "
-            "a template") in log_text(env)
+    assert ("collect_headers: the secret hmac_key of an HMAC account signs requests only; it "
+            "cannot be used in a template") in log_text(env)
     assert KEY not in log_text(env)
 
 

@@ -130,6 +130,49 @@ def test_a_bad_setting_is_refused_naming_it():
     assert g.accounts == {}
 
 
+def account_reading(setting, secret):
+    """An OAuth account setting that reads the secret ``secret``."""
+    use = "${secret:%s}" % secret
+    if setting == "authorize_expression":
+        return {setting: "Bearer ${token} " + use}
+    return {setting: json.dumps([{"name": "X-Extra", "value": use}])}
+
+
+ACCOUNT_TEMPLATES = ["auth_request_params", "refresh_grant_params", "auth_request_headers",
+                     "authorize_expression"]
+
+
+@pytest.mark.parametrize("secret", ["client_secret", "refresh_token"])
+@pytest.mark.parametrize("setting", ACCOUNT_TEMPLATES)
+def test_an_account_whose_own_templates_read_either_secret_is_refused(setting, secret):
+    """The run refused these, so such an account saved and then failed every run."""
+    refusal = ("%s: the secret %s of an OAuth account is sent with the token request only; it "
+               "cannot be used in a template" % (setting, secret))
+    g = Gateway()
+    status, payload = create(g, **dict(OAUTH, **account_reading(setting, secret)))
+    assert status == 400 and message(payload) == refusal
+    assert g.accounts == {} and g.secrets == {}
+
+    create(g, **dict(OAUTH, refresh_token=REFRESH))
+    before = (dict(g.accounts["idp"]), dict(g.secrets))
+    status, payload = update(g, **settings(**account_reading(setting, secret)))
+    assert status == 400 and message(payload) == refusal
+    assert (g.accounts["idp"], g.secrets) == before
+
+
+@pytest.mark.parametrize("setting", ["auth_request_params", "refresh_grant_params"])
+def test_a_parameter_name_that_reads_the_client_secret_is_refused_too(setting):
+    named = json.dumps([{"name": "${secret:client_secret}", "value": "x"}])
+    status, payload = create(Gateway(), **dict(OAUTH, **{setting: named}))
+    assert status == 400 and message(payload).startswith(setting + ": the secret client_secret")
+
+
+@pytest.mark.parametrize("setting", ACCOUNT_TEMPLATES)
+def test_an_account_may_read_a_named_secret_in_its_own_templates(setting):
+    status, payload = create(Gateway(), **dict(OAUTH, **account_reading(setting, "aud")))
+    assert status == 201, message(payload)
+
+
 def test_the_schema_does_not_hold_a_secret():
     g = Gateway()
     create(g, **OAUTH)

@@ -128,7 +128,9 @@ def test_the_token_cannot_be_read_as_a_named_secret_by_a_collector(env):
     params = {"collect_headers": '[{"name": "X-Key", "value": "${secret:api_token}"}]'}
     ok, _, transport = go(env, [Reply()], params)
     assert not ok and transport.requests == []
-    assert "use ${token}" in log_text(env) and TOKEN not in log_text(env)
+    assert ("collect_headers: the secret api_token of a token account cannot be used as "
+            "${secret:api_token}; use ${token}") in log_text(env)
+    assert TOKEN not in log_text(env)
 
 
 def test_an_api_that_echoes_the_token_leaves_it_in_no_event_or_log(env):

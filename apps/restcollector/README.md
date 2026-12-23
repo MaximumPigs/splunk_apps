@@ -328,7 +328,8 @@ is not rendered.
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
 `${secret:<name>}` works everywhere a placeholder does in the collect settings
-when the collector has an `account` (it reads a secret of that account), and `${token}` when that
+when the collector has an `account` (it reads a secret of that account, except one the account's
+type keeps to itself, such as `client_secret` of `oauth`: see "Accounts"), and `${token}` when that
 account's `authentication` is `token`, `login`, `oauth` or `google_service_account` (see "Accounts"); without an account, or with another type, it is
 refused. `${id}` and the fields of an item work when a
 `discover_type` is set (see "Discover") and are refused without one, with a message
@@ -1147,7 +1148,9 @@ never a value (`accounts endpoint: alice created account orders_api (basic; secr
 **In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
 account does not exist is refused (`account: no account named orders_api exists; create it first`),
 and so is using `${token}` with an account that has no token (only `token`, `login`, `oauth` and `google_service_account` have one), `${secret:<name>}` with no
-account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `oauth` or `token` account refuses its `auth_header`, an `hmac` account a header named like its signature, timestamp or nonce header). A `token` account with `token_location = body` adds no header, and refuses a collector that does not send `${token}` in its body (see "Authentication"). If the session that saves
+account, a secret the account's type keeps to itself in a collect or discover template
+(`client_secret` and `refresh_token` of `oauth`, `hmac_key` of `hmac`, `api_token` of `token`,
+`service_account_key` of `google_service_account`; see "Authentication"), or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `oauth` or `token` account refuses its `auth_header`, an `hmac` account a header named like its signature, timestamp or nonce header). A `token` account with `token_location = body` adds no header, and refuses a collector that does not send `${token}` in its body (see "Authentication"). If the session that saves
 the collector cannot read the accounts, those checks that need the account are left to the run. The
 account is read at the start of every run, before any request, so a change to it, a replaced
 password included, reaches every collector that uses it on its next run, with no restart.
@@ -1220,8 +1223,11 @@ to the logs of servers and proxies, so prefer the header or the body.
 
 Spaces and line breaks around a pasted token are removed when it is saved. A blank token is refused,
 and so is one a header cannot carry (with `header`: a line break, a control or non-ASCII character in
-the header value, or a value over 8192 characters). `${secret:api_token}` is refused: in
-`authorize_expression` when the account is saved, and in a collector when it runs. Write `${token}`.
+the header value, or a value over 8192 characters). `${secret:api_token}` is refused: write
+`${token}`. In `authorize_expression` it is refused when the account is saved. In a collector's
+collect or discover templates it is refused when the collector is saved or test-run, naming the
+setting, and a collector that already holds it (saved by an earlier version, or its account was
+changed to this type afterwards) fails its next run with the same message, before any request.
 
 Observed on a live Splunk against the mock API only: a token saved with blank space around it and
 accepted by the mock's basic-authentication route (as `Basic ${token}`), a bare token in
@@ -1334,9 +1340,14 @@ refresh be refused, which it recovers from with the token request. Changing `log
 a token issued by one server is never sent to another.
 
 **Secrets cannot be used in templates.** `${secret:client_secret}` and `${secret:refresh_token}` are
-refused in every template of an account of this type and of its collectors (the run ends before any
-request, with `... is sent with the token request only; it cannot be used in a template`): the app
-sends both to the token server itself. The tokens are masked in logs and events like every secret.
+refused in every template of an account of this type and of its collectors, because the app sends
+both to the token server itself. Saving such an account or collector is refused, as is a test run of
+the collector, naming the setting, for example `collect_params: the secret client_secret of an OAuth
+account is sent with the token request only; it cannot be used in a template`. A collector that
+already holds one (saved by an earlier version, or its account was changed to this type
+afterwards), and a collector of an account saved by an earlier version with one, fails its next run
+before any request is sent; the line in the log ends with the same message.
+`${secret:<other name>}` still works. The tokens are masked in logs and events like every secret.
 
 **`google_service_account`.** For Google APIs that take a service account. The account holds
 `scopes` (one or more, separated by spaces or commas), an optional `subject` (the email address of
@@ -1489,10 +1500,13 @@ server is not sent it (neither `hmac_nonce_header` nor `${nonce}` in `hmac_signa
 because the server could never check the signature; the same goes for a `${...}` that does not exist or
 a template that cannot render. A collector header named like the signature, timestamp or nonce header is
 refused when the collector is saved and when it runs. `${token}` is not available, and
-`${secret:hmac_key}` is refused (the run ends with `the secret hmac_key of an HMAC account signs
-requests only; it cannot be used in a template`, before any request), because the key signs and is never
-sent. A redirect is not signed again: the first request's headers go to the same host and port, as
-every configured header does, and are dropped when the redirect leaves them, so a redirected request
+`${secret:hmac_key}` is refused, because the key signs and is never sent: in the string to sign and
+the signature header's value when the account is saved, and in a collector's collect or discover
+templates when the collector is saved or test-run, naming the setting (`collect_headers: the secret
+hmac_key of an HMAC account signs requests only; it cannot be used in a template`). A collector that
+already holds it (saved by an earlier version, or its account was changed to this type afterwards)
+fails its next run with the same message, before any request. A redirect is not signed again: the
+first request's headers go to the same host and port, as every configured header does, and are dropped when the redirect leaves them, so a redirected request
 carries a signature made for the original URL. The signature header is a credential for one request:
 the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
 
