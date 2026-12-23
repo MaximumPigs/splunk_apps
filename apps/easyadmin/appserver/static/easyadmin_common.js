@@ -956,6 +956,74 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         };
     }
 
+    // ------------------------------------------------- what splunkd will report as imported
+
+    // The settings splunkd reports an imported_<field> for, and how it combines the roles reached.
+    // Observed on Splunk 10.6.1 (tests/live/easyadmin/test_easyadmin_imported_live.py holds each rule
+    // against splunkd). It reports none for a default app or for the two cumulative quotas.
+    var IMPORTED_RULES = {
+        srchJobsQuota: 'quota', rtSrchJobsQuota: 'quota', srchDiskQuota: 'quota',
+        srchTimeWin: 'window', srchTimeEarliest: 'earliest', srchFilter: 'filter',
+        srchFederatedProvidersAllowed: 'union', srchFederatedProvidersDefault: 'union'
+    };
+
+    // splunkd's order, by code point. JavaScript's own is by UTF-16 unit, which puts a character
+    // beyond the basic plane before U+E000 to U+FFFF.
+    function byCodePoint(a, b) {
+        var i = 0;
+        while (i < a.length && i < b.length) {
+            var x = a.codePointAt(i);
+            var y = b.codePointAt(i);
+            if (x !== y) { return x - y; }
+            i += x > 0xffff ? 2 : 1;
+        }
+        return a.length - b.length;
+    }
+
+    // What splunkd will report as imported_<field> for a role that reaches `sources`: one
+    // {role, value} for each role reached through imported_roles at any depth, never the role
+    // itself, the value in the model's shape. Text or a list, like the model's `imported`; null for
+    // a field with no rule, and for a number that is not a whole one.
+    // This is what splunkd *reports*, not what a user is held to, so combineLimit is no help: here a
+    // 0 on either time field is reported as -1, and the earliest time is not a limit at all but the
+    // value of whichever role comes last by name.
+    function importedSetting(field, sources) {
+        var rule = hasOwn(IMPORTED_RULES, field) ? IMPORTED_RULES[field] : null;
+        var i;
+        if (!rule) { return null; }
+        if (rule === 'union' || rule === 'filter') {
+            var seen = newMap();
+            var found = [];
+            var add = function (item) {
+                if (item !== '' && !seen[item]) { seen[item] = true; found.push(item); }
+            };
+            for (i = 0; i < sources.length; i += 1) {
+                if (rule === 'filter') {
+                    add(textOf(sources[i].value));
+                } else {
+                    listOf(sources[i].value).forEach(add);
+                }
+            }
+            found.sort(byCodePoint);
+            return rule === 'union' ? found : found.join(' OR ');
+        }
+        var numbers = [];
+        var last = null;
+        for (i = 0; i < sources.length; i += 1) {
+            var text = textOf(sources[i].value);
+            if (!/^-?[0-9]+$/.test(text)) { return null; }
+            numbers.push(Number(text));
+            if (!last || byCodePoint(sources[i].role, last.role) > 0) {
+                last = {role: sources[i].role, number: Number(text)};
+            }
+        }
+        if (rule === 'earliest') { return String(last && last.number > 0 ? last.number : -1); }
+        var unlimited = numbers.indexOf(0) >= 0;
+        var highest = numbers.reduce(function (a, b) { return Math.max(a, b); }, 0);
+        if (rule === 'quota') { return String(unlimited ? 0 : highest); }
+        return String(unlimited || highest === 0 ? -1 : highest);
+    }
+
     // ------------------------------------------------------ review before saving
     //
     // Save on the two management pages opens this panel instead of a browser confirm box: every
@@ -1872,6 +1940,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         parseList: parseList,
         settingProblem: settingProblem,
         globMatch: globMatch,
-        effectiveAccess: effectiveAccess
+        effectiveAccess: effectiveAccess,
+        importedSetting: importedSetting
     };
 });

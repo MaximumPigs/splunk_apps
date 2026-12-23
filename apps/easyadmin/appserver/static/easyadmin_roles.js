@@ -57,6 +57,7 @@ require([
     var el = common.el;
     var errorText = common.errorText;
     var fitColumnHeads = common.fitColumnHeads;
+    var redrawAfterPress = common.afterPress($root);
     var rowCells = common.rowCells;
     var columnCells = common.columnCells;
     var explainCell = common.explainCell;
@@ -1433,6 +1434,7 @@ require([
     // holds the shading to it on a real Splunk), and the reasons are the server's words
     // (easyadmin_core._effective_by_import and _inherited_roles, which it mirrors) so, with nothing
     // staged, the page and the CSV export agree (shadingLeftOutCount says when they do not). A role the page does not list contributes nothing.
+    // The "imported:" lines of the settings tabs walk the same staged imports (importedModel).
 
     // The attributes that take * wildcards (MATRIX_TABS "wildcards" on the server).
     var WILDCARD_FIELDS = { srchIndexesAllowed: true, srchIndexesDefault: true };
@@ -1458,6 +1460,7 @@ require([
         var lists = newMap();       // role -> attribute -> the role's own entries as they will be
         var reaches = newMap();     // role -> {role reached: the directly imported role it comes through}
         var contexts = newMap();    // role -> what its cells need, for one attribute
+        var everyReach = newMap();  // role -> the names of every role it reaches
         var name;
 
         for (name in pending) {
@@ -1516,6 +1519,21 @@ require([
             return reasons;
         }
 
+        // Every role reached through the role's imports, at any depth, never the role itself.
+        function reached(role) {
+            if (everyReach[role]) { return everyReach[role]; }
+            var found = newMap();
+            var names = [];
+            function add(other) {
+                if (other !== role && !found[other]) { found[other] = true; names.push(other); }
+            }
+            $.each(imports(role), function (i, direct) { add(direct); });
+            var via;
+            for (via in chain(role)) { add(via); }
+            everyReach[role] = names;
+            return names;
+        }
+
         function context(role) {
             if (contexts[role]) { return contexts[role]; }
             var ctx = { ticked: newMap(), inherited: newMap(), ownPatterns: [], importedPatterns: [] };
@@ -1523,13 +1541,7 @@ require([
                 ctx.ticked[item] = true;
                 if (wild && item.indexOf('*') >= 0) { ctx.ownPatterns.push(item); }
             });
-            var reached = [];
-            $.each(imports(role), function (i, direct) { reached.push(direct); });
-            var through = chain(role);
-            var via;
-            for (via in through) { reached.push(via); }
-            $.each(reached, function (i, other) {
-                if (other === role) { return; }
+            $.each(reached(role), function (i, other) {
                 $.each(own(other, field), function (j, item) {
                     if (ctx.inherited[item]) { return; }
                     ctx.inherited[item] = true;
@@ -1549,6 +1561,7 @@ require([
         }
 
         return {
+            reached: reached,
             // Why the role will have `item` without listing it, or '' (also when it lists it).
             reason: function (role, item) {
                 if (deleting[role]) { return ''; }
@@ -1599,6 +1612,167 @@ require([
                 if (reason) { td.classList.add('ea-effective'); } else { td.classList.remove('ea-effective'); }
                 explainCell(td, input, locked || reason);
             }
+        });
+    }
+
+    // ------------------------------------------------- the "imported:" values of a settings tab
+
+    // tab.values[role][field].imported is what Splunk reports for what is saved. Where a staged
+    // import, deletion, clone, new role or typed value changes what an importing role will be told,
+    // the value is worked out here by the rules splunkd was seen to follow (common.importedSetting).
+    // It never guesses: with a value it cannot know (a role not listed, a new role's value that
+    // Splunk will choose, a Splunk that combines otherwise) the line says so instead.
+    // Built once per draw or refresh. Answers, for one role and field, {line, title, differs}: the
+    // line under the field ('' for none), the cell's hover text, and whether what the page shows is
+    // other than what is saved.
+    function importedModel(tab) {
+        var now = inheritanceModel('imported_roles');
+        var saved = inheritanceModel('imported_roles', true);
+        var verdicts = newMap();    // field name -> what trust(field) found
+
+        function listed(role) { return Object.prototype.hasOwnProperty.call(tab.values, role); }
+
+        function savedValue(role, field) {
+            return listed(role) ? tab.values[role][field.name].value : undefined;
+        }
+
+        // What an imported role will hold after Save, or undefined when that cannot be known.
+        function valueAfterSave(role, field) {
+            var pending = state.settingsPending[key(role, field.name)];
+            if (pending) { return pending.value; }
+            var fresh = state.newRoles[role];
+            if (!fresh) { return savedValue(role, field); }
+            if (fresh.initial[field.name] !== undefined) { return fresh.initial[field.name]; }
+            // A new role starts with no filter. Its other values are Splunk's defaults, which are
+            // not known before the role exists.
+            return field.kind === 'text' ? '' : undefined;
+        }
+
+        // The rule over the roles reached, or null when one of their values is not known.
+        function combined(reached, field, valueOf) {
+            var sources = [];
+            var i;
+            for (i = 0; i < reached.length; i += 1) {
+                var value = valueOf(reached[i], field);
+                if (value === undefined) { return null; }
+                sources.push({ role: reached[i], value: value });
+            }
+            return common.importedSetting(field.name, sources);
+        }
+
+        function matches(field, worked, reported) {
+            if (field.kind === 'list') { return sameList(worked, reported); }
+            if (field.kind === 'int') { return Number(worked) === Number(reported); }
+            return worked === reported;
+        }
+
+        // Does the rule give what this Splunk reports for what is saved? 'no' when it combines
+        // otherwise somewhere or reports the value for some roles only, 'absent' when it reports it
+        // for none.
+        function trust(field) {
+            if (verdicts[field.name]) { return verdicts[field.name]; }
+            var roles = Object.keys(tab.values);
+            var missing = $.grep(roles, function (role) {
+                var reported = tab.values[role][field.name].imported;
+                return reported === null || reported === undefined;
+            }).length;
+            var verdict = !missing ? 'yes' : (missing === roles.length ? 'absent' : 'no');
+            $.each(verdict === 'yes' ? roles : [], function (i, role) {
+                var reported = tab.values[role][field.name].imported;
+                var reached = saved.reached(role);
+                // A role the account cannot see is part of the reported value and not of ours.
+                if (!reached.every(listed)) { return true; }
+                var worked = combined(reached, field, savedValue);
+                if (worked !== null && !matches(field, worked, reported)) { verdict = 'no'; return false; }
+            });
+            verdicts[field.name] = verdict;
+            return verdict;
+        }
+
+        // Do the staged changes touch what the saved role imports for this field?
+        function touched(role, field) {
+            var after = now.reached(role);
+            var before = saved.reached(role);
+            var was = newMap();
+            $.each(before, function (i, other) { was[other] = true; });
+            return after.length !== before.length || after.some(function (other) {
+                return !was[other] || !!state.settingsPending[key(other, field.name)];
+            });
+        }
+
+        var NONE = { line: '', title: '', differs: false };
+
+        return function (role, field) {
+            if (state.deleteRoles[role]) { return NONE; }   // the row is about to go
+            var isNew = !!state.newRoles[role];
+            var reported = isNew ? null : tab.values[role][field.name].imported;
+            var before = reported === null || reported === undefined ? ''
+                : String(displayValue(field, reported));
+            var asSaved = before === '' ? NONE
+                : { line: 'imported: ' + before, title: 'From imported roles: ' + before, differs: false };
+            var reached = now.reached(role);
+            var ruled = common.importedSetting(field.name, []) !== null;
+            if (isNew) {
+                if (!ruled || !reached.length) { return NONE; }
+            } else if (!ruled || !touched(role, field)) {
+                return asSaved;   // so with nothing staged the server's own value, no rule used
+            }
+            var verdict = trust(field);
+            if (verdict === 'absent') { return NONE; }
+            var worked = verdict === 'yes' ? combined(reached, field, valueAfterSave) : null;
+            if (worked === null) {
+                // The caveat stands before the value: the line is cut with an ellipsis when long.
+                return before === '' ? {
+                    line: 'imported: not known until you save',
+                    title: 'Easy Admin cannot tell what the imported roles will give before you save.',
+                    differs: true
+                } : {
+                    line: 'imported (may change on Save): ' + before,
+                    title: 'From imported roles, as saved: ' + before +
+                        '. Easy Admin cannot tell what your unsaved changes will make it.',
+                    differs: true
+                };
+            }
+            if (!isNew && matches(field, worked, reported)) { return asSaved; }
+            var after = String(displayValue(field, worked));
+            if (after === '') { return { line: '', title: '', differs: before !== '' }; }
+            return {
+                line: 'imported: ' + after,
+                title: 'From imported roles after Save: ' + after + '.' +
+                    (before === '' ? '' : ' Saved now: ' + before + '.'),
+                differs: true
+            };
+        };
+    }
+
+    // The line under a settings field and the cell's hover text. The draw and the refresh both
+    // come through here, so they cannot drift.
+    function showImported($td, shown) {
+        var $line = $td.find('.ea-imported');
+        if (!shown.line) {
+            $line.remove();
+            $td.removeAttr('title');
+            return;
+        }
+        if (!$line.length) {
+            $line = el('div', 'ea-imported');
+            $td.append($line);
+        }
+        $line.text(shown.line);
+        $td.attr('title', shown.title);
+    }
+
+    // After a staged value changed: brings the lines of the settings table on show up to date
+    // without drawing it again, so the scroll, the focus and what is being typed stay.
+    function refreshImported() {
+        var tab = currentTab();
+        if (!tab || tab.type !== 'settings') { return; }
+        var imported = importedModel(tab);
+        var fields = newMap();
+        $.each(tab.fields, function (i, field) { fields[field.name] = field; });
+        $.each($root.find('table.ea-settings .ea-setting-input'), function (i, input) {
+            showImported($(input).closest('td'),
+                imported(input.getAttribute('data-role'), fields[input.getAttribute('data-field')]));
         });
     }
 
@@ -1762,11 +1936,12 @@ require([
         $table.append(el('thead').append($head));
 
         var $body = el('tbody');
+        var imported = importedModel(tab);
         $.each(roles, function (j, role) {
             var $tr = el('tr').append(roleHeader(role, false));
             $.each(tab.fields, function (i, field) {
                 var loaded = role.isNew
-                    ? { value: settingBase(role.name, field.name, field.kind), imported: null }
+                    ? { value: settingBase(role.name, field.name, field.kind) }
                     : tab.values[role.name][field.name];
                 var cellKey = key(role.name, field.name);
                 var pending = state.settingsPending[cellKey];
@@ -1825,11 +2000,7 @@ require([
                 if (describedBy.length) { $input.attr('aria-describedby', describedBy.join(' ')); }
                 // The value inherited from imported roles, so the person can
                 // see what the role gets even where its own value is empty.
-                if (loaded.imported !== null && loaded.imported !== undefined &&
-                        String(displayValue(field, loaded.imported)) !== '') {
-                    $td.attr('title', 'From imported roles: ' + displayValue(field, loaded.imported));
-                    $td.append(el('div', 'ea-imported', 'imported: ' + displayValue(field, loaded.imported)));
-                }
+                showImported($td, imported(role.name, field));
                 if (pending) { $td.addClass('ea-changed'); }
                 $tr.append($td);
             });
@@ -2023,6 +2194,21 @@ require([
         return count;
     }
 
+    // How many of the file's "(imported)" values the page shows otherwise because of unsaved
+    // changes. A staged new role has no row, and a staged deletion is counted by leftOutCount.
+    function importedLeftOutCount(tab) {
+        if (tab.type !== 'settings' || !state.exportInheritance) { return 0; }
+        var imported = importedModel(tab);
+        var count = 0;
+        $.each(exportRoles(tab), function (i, role) {
+            if (state.deleteRoles[role.name]) { return; }
+            $.each(tab.fields, function (j, field) {
+                if (imported(role.name, field).differs) { count += 1; }
+            });
+        });
+        return count;
+    }
+
     function exportCsv(tab) {
         if (exportIsEmpty(tab)) { return; }
         var rows = tab.type === 'matrix' ? matrixRows(tab) : settingsRows(tab);
@@ -2071,6 +2257,11 @@ require([
             lines.push(shadedOtherwise + ' cell(s) are shaded differently on the page because of unsaved ' +
                 'changes elsewhere: the file\'s I cells are what Splunk has saved.');
         }
+        var importedOtherwise = importedLeftOutCount(tab);
+        if (importedOtherwise) {
+            lines.push(importedOtherwise + ' "(imported)" value(s) are different on the page because of ' +
+                'unsaved changes: the file holds what Splunk has saved.');
+        }
         state.message = { kind: 'info', lines: lines };
         render();
     }
@@ -2096,7 +2287,8 @@ require([
                 'Space ticks, and Tab moves on past the grid.' + USERS_LEGEND + newRoleLegend();
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
-            'imported roles provide. An outlined cell is an unsaved change. ' +
+            'imported roles provide. It follows unsaved changes: it shows what Splunk will report ' +
+            'after Save. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
             'A value that cannot be saved is marked, with the reason, and not saved.' +
             USERS_LEGEND + newRoleLegend();
@@ -2326,6 +2518,9 @@ require([
             $row.append(discardButton(role, { name: fieldName, label: this.getAttribute('data-label') }));
         }
         refreshTabCounts();
+        // The roles that import this one show the value too. "change" fires as the mouse goes down
+        // on the next control, and a line that comes or goes would move it from under the pointer.
+        redrawAfterPress(refreshImported);
     });
 
     // While typing: only the mark and the note, so a long paste is told at once. Nothing is
@@ -2350,6 +2545,7 @@ require([
         $cell.removeClass('ea-changed');
         $(this).remove();
         refreshTabCounts();
+        redrawAfterPress(refreshImported);
         $input.trigger('focus');
     });
 

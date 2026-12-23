@@ -811,3 +811,38 @@ def test_a_long_copied_value_is_cut_without_splitting_a_character(node, tmp_path
         "Copied Time zone %s to 1 selected user." % shown]
     assert one(node, tmp_path, "copyLabel", 1, "Time zone", value, *USERS)["name"] == \
         "Copy to 1 selected: Time zone %s to 1 selected user" % shown
+
+
+# ---------------------------------------------------------------- imported settings (item 313)
+
+from easyadmin_imported_cases import CASES as IMPORTED_CASES, NOT_REPORTED, RULED, splunkd_imported  # noqa: E402
+
+
+def _sources(sources):
+    return [{"role": role, "value": value} for role, value in sources]
+
+
+@pytest.mark.parametrize("case", sorted(IMPORTED_CASES))
+def test_importedSetting_gives_what_splunkd_reports(node, tmp_path, case):
+    field, sources, expected = IMPORTED_CASES[case]
+    assert splunkd_imported(field, sources) == expected, "premise: the oracle agrees with the written answer"
+    assert one(node, tmp_path, "importedSetting", field, _sources(sources)) == expected
+    # The order the roles were reached in changes nothing.
+    assert one(node, tmp_path, "importedSetting", field, _sources(sources[::-1])) == expected
+
+
+def test_importedSetting_has_no_rule_for_what_splunkd_does_not_report(node, tmp_path):
+    got = call(node, tmp_path, [("importedSetting", [field, _sources([("a", "5")])])
+                                for field in NOT_REPORTED + ("nonsense", "__proto__", "constructor")])
+    assert got == [None] * len(got)
+    assert all(one(node, tmp_path, "importedSetting", field, []) is not None for field in RULED)
+
+
+def test_importedSetting_will_not_guess_from_a_value_that_is_not_a_whole_number(node, tmp_path):
+    bad = ["", "many", "1.5", "1e3", " ", None, "Infinity"]
+    fields = ("srchJobsQuota", "srchTimeWin", "srchTimeEarliest")
+    got = call(node, tmp_path, [("importedSetting", [field, _sources([("a", "1"), ("b", value)])])
+                                for field in fields for value in bad])
+    assert got == [None] * len(got)
+    # A typed "007" is what splunkd will store as 7.
+    assert one(node, tmp_path, "importedSetting", "srchJobsQuota", _sources([("a", "007")])) == "7"

@@ -34,6 +34,7 @@ import easyadmin_core as core
 import easyadmin_indexes_core as indexes_core
 import easyadmin_users_core as users_core
 from easyadmin_core import GatewayError
+from easyadmin_imported_cases import RULED as IMPORTED_RULED, splunkd_imported
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_DIR = os.path.join(REPO_ROOT, "apps", "easyadmin")
@@ -6920,3 +6921,397 @@ def test_a_failed_reload_after_applying_to_objects_keeps_what_was_applied(node, 
     assert 'Disabled "errors_only".' in page["root_text"]
     assert "The apps could not be read again, so the page may show values from before the save: " in page["root_text"]
     assert "Could not load the apps." not in page["root_text"]
+
+
+# ---------------------------------------- "imported:" values follow what is staged (item 313)
+
+# Values that differ role by role, so it shows whose value a line is. A role or field not named
+# here holds what splunkd gives a new role.
+NEW_ROLE_VALUES = {"srchJobsQuota": 3, "rtSrchJobsQuota": 6, "srchDiskQuota": 100, "srchTimeWin": -1,
+                   "srchTimeEarliest": -1, "srchFilter": "", "srchFederatedProvidersAllowed": ["*"],
+                   "srchFederatedProvidersDefault": ["*"]}
+ROLE_VALUES = {
+    "admin": {"srchJobsQuota": 50, "rtSrchJobsQuota": 100, "srchDiskQuota": 10000, "srchTimeWin": 0},
+    "power": {"srchJobsQuota": 10, "rtSrchJobsQuota": 20, "srchDiskQuota": 500, "srchTimeEarliest": 86400},
+    "user": {"srchFilter": "host=user"},
+    "rb": {"srchJobsQuota": 1, "srchTimeWin": 60, "srchFilter": "host=rb",
+           "srchFederatedProvidersAllowed": ["prov_b"], "srchFederatedProvidersDefault": []},
+    "rc": {"srchJobsQuota": 2, "srchFilter": "host=rc", "srchFederatedProvidersAllowed": ["prov_c"]},
+    "analyst": {"srchJobsQuota": 8, "rtSrchJobsQuota": 12, "srchDiskQuota": 200, "srchTimeWin": 3600,
+                "srchTimeEarliest": 7200, "srchFilter": "host=analyst",
+                "srchFederatedProvidersAllowed": ["prov_a"]},
+}
+
+
+class ImportedGateway(InheritGateway):
+    """InheritGateway's roles with settings, and the imported_* values splunkd would report."""
+    VALUES = ROLE_VALUES
+
+    def list_roles(self):
+        roles = InheritGateway.list_roles(self)
+        own = dict((role["name"], dict(NEW_ROLE_VALUES, **self.VALUES.get(role["name"], {})))
+                   for role in roles)
+        imports = dict((role["name"], role["content"]["imported_roles"]) for role in roles)
+        for role in roles:
+            seen, stack = set(), [role["name"]]
+            while stack:
+                for other in imports.get(stack.pop(), []):
+                    if other not in seen:
+                        seen.add(other)
+                        stack.append(other)
+            seen.discard(role["name"])
+            role["content"].update(own[role["name"]])
+            for field in IMPORTED_RULED:
+                sources = [(other, own[other][field] if isinstance(own[other][field], list)
+                            else str(own[other][field])) for other in seen if other in own]
+                role["content"]["imported_" + field] = splunkd_imported(field, sources)
+        return roles
+
+
+def imported_model(gateway=ImportedGateway):
+    return _ok(core.handle_request("GET", None, gateway()))
+
+
+SETTING_CELLS = "table.ea-settings td.ea-setting-cell"
+SETTING_INPUTS = "table.ea-settings .ea-setting-input"
+IMPORTED_LINES = "table.ea-settings .ea-imported"
+IMPORTED_PROBES = [SETTING_CELLS, SETTING_INPUTS, IMPORTED_LINES, "table.ea-settings"]
+SETTINGS_IDS = ("providers", "restrictions", "resources")
+MAY_CHANGE = ("From imported roles, as saved: %s. Easy Admin cannot tell what your unsaved changes "
+              "will make it.")
+NOT_KNOWN = "Easy Admin cannot tell what the imported roles will give before you save."
+
+
+def open_settings(tab_id):
+    ids = [tab["id"] for tab in imported_model()["tabs"]]
+    return {"click": ".ea-tab", "nth": ids.index(tab_id)}
+
+
+RESOURCES, RESTRICTIONS, PROVIDERS = (open_settings(tab_id) for tab_id in
+                                      ("resources", "restrictions", "providers"))
+
+
+def setting_input(role, field):
+    return '.ea-setting-input[data-role="%s"][data-field="%s"]' % (role, field)
+
+
+def type_setting(role, field, value):
+    return {"fill": setting_input(role, field), "value": value, "change": True}
+
+
+def imports(role, other, on=True):
+    """The steps that tick (or untick) ``other`` under ``role`` on the Inheritance tab."""
+    return [TAB_ROLES, {"check" if on else "uncheck": cellbox(role, other)}]
+
+
+def imported_page(node, tmp_path, steps, model=None, **overrides):
+    page = run_page(node, tmp_path, "role_management", steps=list(steps), probe=IMPORTED_PROBES,
+                    model=model or imported_model(), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def imported_lines(page):
+    """{(role, field): (the line, the cell's hover text)} of every line drawn on the settings tab."""
+    cells, inputs = page["probes"][SETTING_CELLS], page["probes"][SETTING_INPUTS]
+    shown = page["probes"][IMPORTED_LINES]
+    assert len(cells) == len(inputs) > 0
+    titled = [(cell, box) for cell, box in zip(cells, inputs) if cell["attrs"].get("title")]
+    assert len(titled) == len(shown), "a line and its hover text come together"
+    found = {}
+    for (cell, box), line in zip(titled, shown):
+        assert cell["text"].endswith(line["text"]), (cell["text"], line["text"])
+        found[(box["attrs"]["data-role"], box["attrs"]["data-field"])] = (line["text"], cell["attrs"]["title"])
+    return found
+
+
+def server_lines(model, tab_id):
+    """The lines and hover texts for what the endpoint itself answered."""
+    tab = next(tab for tab in model["tabs"] if tab["id"] == tab_id)
+    found = {}
+    for role, fields in tab["values"].items():
+        for field, loaded in fields.items():
+            imported = loaded["imported"]
+            text = ", ".join(imported) if isinstance(imported, list) else imported
+            if text not in (None, ""):
+                found[(role, field)] = ("imported: " + text, "From imported roles: " + text)
+    return found
+
+
+def after_save(value, saved=""):
+    """A line the staged changes make differ from the saved one."""
+    title = "From imported roles after Save: %s." % value
+    return ("imported: %s" % value, title + (" Saved now: %s." % saved if saved != "" else ""))
+
+
+def same(value):
+    return ("imported: %s" % value, "From imported roles: %s" % value)
+
+
+def of_role(lines, role):
+    return dict((field, line) for (name, field), line in lines.items() if name == role)
+
+
+@pytest.mark.parametrize("tab_id", SETTINGS_IDS)
+def test_with_nothing_staged_every_imported_line_is_the_servers(node, tmp_path, tab_id):
+    model = imported_model()
+    page = imported_page(node, tmp_path, [open_settings(tab_id)], model=model)
+    expected = server_lines(model, tab_id)
+    assert expected and imported_lines(page) == expected
+
+
+def test_ticking_an_import_shows_what_it_will_give_before_a_save(node, tmp_path):
+    page = imported_page(node, tmp_path, imports("lead", "power") + [RESOURCES])
+    assert of_role(imported_lines(page), "lead") == {
+        "srchJobsQuota": after_save("10", "8"), "rtSrchJobsQuota": after_save("20", "12"),
+        "srchDiskQuota": after_save("500", "200"), "srchTimeWin": same("3600"),
+        "srchTimeEarliest": same("-1")}
+
+
+def test_unticking_the_import_again_puts_the_saved_lines_back(node, tmp_path):
+    model = imported_model()
+    steps = imports("lead", "power") + imports("lead", "power", on=False) + [RESOURCES]
+    page = imported_page(node, tmp_path, steps, model=model)
+    assert imported_lines(page) == server_lines(model, "resources")
+
+
+def test_an_import_staged_on_an_imported_role_reaches_its_importers(node, tmp_path):
+    # analyst imports rb (which imports rc), and lead imports analyst.
+    steps = imports("analyst", "rb")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESTRICTIONS]))
+    assert lines[("analyst", "srchFilter")] == after_save("host=rb OR host=rc OR host=user", "host=user")
+    assert lines[("lead", "srchFilter")] == after_save(
+        "host=analyst OR host=rb OR host=rc OR host=user", "host=analyst OR host=user")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [PROVIDERS]))
+    assert lines[("lead", "srchFederatedProvidersAllowed")] == after_save(
+        "*, prov_a, prov_b, prov_c", "*, prov_a")
+
+
+def test_unticking_a_roles_last_import_shows_what_a_role_that_imports_nothing_reports(node, tmp_path):
+    steps = imports("lead", "analyst", on=False)
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESOURCES]))
+    assert of_role(lines, "lead") == {
+        "srchJobsQuota": after_save("0", "8"), "rtSrchJobsQuota": after_save("0", "12"),
+        "srchDiskQuota": after_save("0", "200"), "srchTimeWin": after_save("-1", "3600"),
+        "srchTimeEarliest": same("-1")}
+    for tab in (RESTRICTIONS, PROVIDERS):
+        assert not of_role(imported_lines(imported_page(node, tmp_path, steps + [tab])), "lead")
+
+
+def test_a_staged_deletion_of_an_imported_role_shows_on_its_importers(node, tmp_path):
+    stage = [open_delete("analyst"), STAGE_DELETE]
+    answers = {"get_answers": {APPS_URL: apps_answer()}}
+    lines = imported_lines(imported_page(node, tmp_path, stage + [RESOURCES], **answers))
+    assert of_role(lines, "lead")["srchJobsQuota"] == after_save("0", "8")
+    assert of_role(lines, "analyst") == {}, "the row that is about to go shows none"
+    model = imported_model()
+    page = imported_page(node, tmp_path, stage + [{"click": ".ea-discard-delete"}, RESOURCES],
+                         model=model, **answers)
+    assert imported_lines(page) == server_lines(model, "resources")
+
+
+def test_a_staged_new_role_shows_lines_only_once_it_imports_something(node, tmp_path):
+    lines = imported_lines(imported_page(node, tmp_path, NEW_ROLE_STEPS + [RESOURCES]))
+    assert not of_role(lines, "splktest_x")
+    lines = imported_lines(imported_page(
+        node, tmp_path, NEW_ROLE_STEPS + imports("splktest_x", "power") + [RESOURCES]))
+    assert of_role(lines, "splktest_x") == {
+        "srchJobsQuota": after_save("10"), "rtSrchJobsQuota": after_save("20"),
+        "srchDiskQuota": after_save("500"), "srchTimeWin": after_save("-1"),
+        "srchTimeEarliest": after_save("-1")}
+
+
+def test_a_staged_clone_shows_what_its_imports_give(node, tmp_path):
+    steps = [{"click": '.ea-clone[data-role="lead"]'}, {"click": ".ea-new-role-stage"}, RESOURCES]
+    lines = imported_lines(imported_page(node, tmp_path, steps))
+    assert of_role(lines, "lead_copy") == {
+        "srchJobsQuota": after_save("8"), "rtSrchJobsQuota": after_save("12"),
+        "srchDiskQuota": after_save("200"), "srchTimeWin": after_save("3600"),
+        "srchTimeEarliest": after_save("-1")}
+
+
+# The box left typed in and not left: a redraw would put the saved value back into it.
+UNSENT = {"fill": setting_input("power", "rtSrchJobsQuota"), "value": "77"}
+
+
+def unsent_value(page):
+    return next(box["value"] for box in page["probes"][SETTING_INPUTS]
+                if box["attrs"]["data-role"] == "power" and box["attrs"]["data-field"] == "rtSrchJobsQuota")
+
+
+def test_a_value_typed_on_an_imported_role_changes_its_importers_at_once(node, tmp_path):
+    page = imported_page(node, tmp_path, [RESOURCES, UNSENT, type_setting("user", "srchJobsQuota", "20")])
+    lines = imported_lines(page)
+    assert lines[("power", "srchJobsQuota")] == after_save("20", "3")
+    assert lines[("admin", "srchJobsQuota")] == after_save("20", "10")
+    assert lines[("lead", "srchJobsQuota")] == after_save("20", "8")
+    assert unsent_value(page) == "77", "the table was not drawn again"
+
+
+@pytest.mark.parametrize("undo", [
+    [{"click": '.ea-discard-one[data-role="user"]'}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-discard"}],
+    [type_setting("user", "srchJobsQuota", "3")],
+], ids=["the-x", "the-reviews-x", "discard-changes", "typing-it-back"])
+def test_undoing_a_typed_value_puts_the_saved_lines_back(node, tmp_path, undo):
+    model = imported_model()
+    page = imported_page(node, tmp_path, [RESOURCES, type_setting("user", "srchJobsQuota", "20")] + undo,
+                         model=model)
+    assert imported_lines(page) == server_lines(model, "resources")
+
+
+def test_a_refused_value_is_not_shown_to_the_importers(node, tmp_path):
+    model = imported_model()
+    refused = type_setting("user", "srchJobsQuota", "lots")
+    for steps in ([refused], [type_setting("user", "srchJobsQuota", "20"), refused]):
+        page = imported_page(node, tmp_path, [RESOURCES] + steps, model=model)
+        assert imported_lines(page) == server_lines(model, "resources"), steps
+
+
+def test_a_typed_filter_and_provider_list_reach_the_importers(node, tmp_path):
+    page = imported_page(node, tmp_path, [RESTRICTIONS, type_setting("power", "srchFilter", "  host=p  ")])
+    assert imported_lines(page)[("admin", "srchFilter")] == after_save("host=p OR host=user", "host=user")
+    page = imported_page(node, tmp_path, [
+        PROVIDERS, type_setting("user", "srchFederatedProvidersAllowed", "b, a, b")])
+    assert imported_lines(page)[("power", "srchFederatedProvidersAllowed")] == after_save("a, b", "*")
+
+
+def test_an_importer_of_a_new_role_without_values_is_told_it_may_change(node, tmp_path):
+    steps = NEW_ROLE_STEPS + imports("lead", "splktest_x")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESOURCES]))
+    lead = of_role(lines, "lead")
+    assert lead["srchJobsQuota"] == ("imported (may change on Save): 8", MAY_CHANGE % "8")
+    assert lead["srchTimeWin"] == ("imported (may change on Save): 3600", MAY_CHANGE % "3600")
+    # An empty filter is known to be empty: the new role adds none.
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESTRICTIONS]))
+    assert lines[("lead", "srchFilter")] == same("host=analyst OR host=user")
+    # Once a value is typed on the new role, the line says it again.
+    page = imported_page(node, tmp_path, steps + [RESOURCES, type_setting("splktest_x", "srchJobsQuota", "90")])
+    assert imported_lines(page)[("lead", "srchJobsQuota")] == after_save("90", "8")
+
+
+def test_a_new_role_that_imports_a_new_role_says_the_value_is_not_known(node, tmp_path):
+    second = [{"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "splktest_y"},
+              {"click": ".ea-new-role-stage"}]
+    steps = NEW_ROLE_STEPS + second + imports("splktest_y", "splktest_x") + [RESOURCES]
+    lines = imported_lines(imported_page(node, tmp_path, steps))
+    assert of_role(lines, "splktest_y")["srchJobsQuota"] == ("imported: not known until you save", NOT_KNOWN)
+
+
+def test_a_role_the_account_cannot_see_makes_a_changed_value_unknown(node, tmp_path):
+    # cyc_a imports ghost, which is not listed.
+    model = imported_model()
+    steps = imports("power", "cyc_a")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESOURCES], model=model))
+    assert lines[("power", "srchJobsQuota")] == ("imported (may change on Save): 3", MAY_CHANGE % "3")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESTRICTIONS], model=model))
+    assert lines[("power", "srchFilter")] == ("imported (may change on Save): host=user", MAY_CHANGE % "host=user")
+    # With nothing staged the server's own values are shown for the same roles.
+    lines = imported_lines(imported_page(node, tmp_path, [RESOURCES], model=model))
+    assert lines == server_lines(model, "resources")
+
+
+def test_a_splunk_that_combines_a_setting_otherwise_is_not_guessed_for(node, tmp_path):
+    model = imported_model()
+    values = next(tab for tab in model["tabs"] if tab["id"] == "resources")["values"]
+    values["admin"]["srchJobsQuota"]["imported"] = "999"     # no rule here gives this
+    page = imported_page(node, tmp_path, imports("lead", "power") + [RESOURCES], model=model)
+    lead = of_role(imported_lines(page), "lead")
+    assert lead["srchJobsQuota"] == ("imported (may change on Save): 8", MAY_CHANGE % "8")
+    assert lead["rtSrchJobsQuota"] == after_save("20", "12"), "the other settings still follow"
+
+
+def test_a_setting_splunk_reports_no_imported_value_for_never_gets_a_line(node, tmp_path):
+    model = imported_model()
+    for fields in next(tab for tab in model["tabs"] if tab["id"] == "resources")["values"].values():
+        fields["srchDiskQuota"]["imported"] = None
+    steps = NEW_ROLE_STEPS + imports("splktest_x", "power") + imports("lead", "power") + [RESOURCES]
+    lines = imported_lines(imported_page(node, tmp_path, steps, model=model))
+    assert not [key for key in lines if key[1] == "srchDiskQuota"], lines
+    assert lines[("splktest_x", "srchJobsQuota")] == after_save("10")
+
+
+def test_a_value_reported_for_some_roles_only_is_not_taken_away_without_a_word(node, tmp_path):
+    # One role without the value is no reason to drop the saved line of another.
+    model = imported_model()
+    values = next(tab for tab in model["tabs"] if tab["id"] == "resources")["values"]
+    values["user"]["srchJobsQuota"]["imported"] = None
+    page = imported_page(node, tmp_path, imports("lead", "power") + [RESOURCES], model=model)
+    lead = of_role(imported_lines(page), "lead")
+    assert lead["srchJobsQuota"] == ("imported (may change on Save): 8", MAY_CHANGE % "8")
+    assert lead["rtSrchJobsQuota"] == after_save("20", "12"), "the other settings still follow"
+
+
+def test_typing_on_a_large_settings_tab_with_chained_imports_is_quick(node, tmp_path):
+    class Large(ImportedGateway):
+        SPEC = [("role%03d" % n, ["role%03d" % (n - 1)] if n else [], [], [], []) for n in range(200)]
+        VALUES = {}
+
+    steps = [RESOURCES] + [type_setting("role000", "srchJobsQuota", str(n)) for n in range(10, 20)]
+    began = time.time()
+    page = imported_page(node, tmp_path, steps, model=imported_model(Large))
+    assert time.time() - began < 60
+    assert imported_lines(page)[("role199", "srchJobsQuota")] == after_save("19", "3")
+
+
+def test_a_line_waits_for_the_click_that_left_the_field(node, tmp_path):
+    # The change fires as the mouse goes down on the next control; a line that appeared or went then
+    # would move that control from under the pointer.
+    model = imported_model()
+    steps = [RESOURCES, type_setting("user", "rtSrchJobsQuota", "9"),
+             {"mousedown": '.ea-discard-one[data-role="user"][data-field="rtSrchJobsQuota"]', "hold": True},
+             type_setting("user", "srchJobsQuota", "20")]
+    held = imported_lines(imported_page(node, tmp_path, steps, model=model))
+    assert held[("power", "srchJobsQuota")] == same("3"), "not drawn while the button is down"
+    lines = imported_lines(imported_page(node, tmp_path, steps + [{"release": True}], model=model))
+    assert lines[("power", "srchJobsQuota")] == after_save("20", "3")
+    assert lines[("power", "rtSrchJobsQuota")] == same("6"), "and the click on the x landed"
+
+
+def test_the_export_says_how_many_imported_values_differ_on_the_page(node, tmp_path):
+    export = {"click": ".ea-export"}
+    note = 'value(s) are different on the page because of unsaved changes: the file holds what Splunk has saved.'
+    page = imported_page(node, tmp_path, imports("lead", "power") + [RESOURCES, export])
+    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
+    assert rows["lead"][rows["role"].index("srchJobsQuota (imported)")] == "8", "the file holds what is saved"
+    assert '3 "(imported)" ' + note in page["root_text"], page["root_text"]
+    # A line that goes counts, and so does one that can no longer be worked out.
+    page = imported_page(node, tmp_path, imports("lead", "analyst", on=False) + [RESTRICTIONS, export])
+    assert '1 "(imported)" ' + note in page["root_text"], page["root_text"]
+    page = imported_page(node, tmp_path, imports("power", "cyc_a") + [RESTRICTIONS, export])
+    assert '2 "(imported)" ' + note in page["root_text"], "power, and admin who imports it"
+    # Nothing staged, or inheritance left out of the file: nothing to say. A new role has no row.
+    for steps in ([RESOURCES, export],
+                  imports("lead", "power") + [RESOURCES, {"uncheck": "#ea-export-inherit"}, export],
+                  NEW_ROLE_STEPS + imports("splktest_x", "power") + [RESOURCES, export]):
+        page = imported_page(node, tmp_path, steps)
+        assert note not in page["root_text"], (steps, page["root_text"])
+
+
+def test_the_legend_says_the_imported_values_follow_unsaved_changes(node, tmp_path):
+    page = imported_page(node, tmp_path, [RESOURCES, {"toggle": ".ea-legend details"}])
+    assert '"imported" shows what its imported roles provide. It follows unsaved changes: it shows ' \
+        'what Splunk will report after Save.' in page["root_text"]
+
+
+def test_hostile_names_a_cycle_and_markup_draw_as_text(node, tmp_path):
+    class Hostile(ImportedGateway):
+        SPEC = ImportedGateway.SPEC + [
+            ("__proto__", [], [], [], []),
+            ("constructor", ["__proto__"], [], [], []),
+        ]
+        VALUES = dict(ROLE_VALUES, **{"__proto__": {"srchFilter": '<b>"x"</b>', "srchJobsQuota": 40},
+                                      "constructor": {"srchFilter": "toString"}})
+
+    model = imported_model(Hostile)
+    steps = imports("lead", "constructor")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [RESTRICTIONS], model=model))
+    assert lines[("lead", "srchFilter")] == after_save(
+        '<b>"x"</b> OR host=analyst OR host=user OR toString', "host=analyst OR host=user")
+    lines = imported_lines(imported_page(
+        node, tmp_path, steps + [RESOURCES, type_setting("__proto__", "srchJobsQuota", "70")], model=model))
+    assert lines[("lead", "srchJobsQuota")] == after_save("70", "8")
+    assert lines[("constructor", "srchJobsQuota")] == after_save("70", "40")
+    # The fixture's cycle: a value typed inside it draws without looping.
+    imported_page(node, tmp_path, [RESOURCES, type_setting("cyc_b", "srchJobsQuota", "5")], model=model)
