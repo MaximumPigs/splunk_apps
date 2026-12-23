@@ -2404,7 +2404,7 @@ def test_off_grid_message_stays_under_256_with_hostile_numbers_and_keeps_the_adv
             for inferred in (True, False):
                 text = off_grid_message(pair, 10 ** 12, span, inferred)
                 assert len(text) < 256, (len(text), text)
-                assert text.endswith(("to the bin.", "match the span to it.")), text
+                assert text.endswith(("to the bin.", " here.")), text
 
 
 @pytest.mark.parametrize("span, has", [
@@ -2421,20 +2421,55 @@ def test_bin_has_span_only_for_the_widths_bin_bins(span, has):
     assert _bin_has_span(span) is has
 
 
-@pytest.mark.parametrize("span, written", [
-    (2156.123457, "2156123457us"), (0.0015, "1500us"), (1.5, "1500ms"), (0.003, "3ms"),
+@pytest.mark.parametrize("span, written, near", [
+    # Under a second: the next wider width that divides a second, in whole
+    # milliseconds from 1ms up and whole microseconds below it.
+    (0.0015, "1500us", "2ms"), (0.003, "3ms", "4ms"), (0.0010000001, "0.001s", "2ms"),
+    (0.6, "600ms", "1s"), (0.999999, "999999us", "1s"), (0.0003, "300us", "320us"),
+    (0.000003, "3us", "4us"), (0.000999, "999us", "1ms"), (0.0000004, "4e-07s", "1us"),
+    # Over a second: the nearest whole second, halves going up.
+    (2156.123457, "2156123457us", "2156s"), (1.5, "1500ms", "2s"), (2.5, "2500ms", "3s"),
+    (1.000001, "1000001us", "1s"), (3599.6, "3599600ms", "1h"),
 ])
-def test_off_grid_message_never_advises_a_bin_span_that_bin_does_not_run(span, written):
+def test_off_grid_message_names_the_nearest_span_bin_runs(span, written, near):
     # bin returns no rows and no message for these, so "Run bin _time span=1500us"
-    # would be advice that fails silently.
-    from fillcontinuous_core import off_grid_message
+    # would be advice that fails silently. The span in the search has no bin to
+    # match, so the advice names the new one for both places.
+    from fillcontinuous_core import _bin_has_span, off_grid_message, parse_span
     text = off_grid_message((1767225600.123456, 1767231000.654321), 2, span, True)
-    assert "span=%s (inferred)" % written in text, text
-    assert "bin _time span=" not in text, text
+    assert "span=%s" % written in text, text
+    assert "(inferred) apart" in text, text
     assert text.endswith(
-        "Bin _time before stats to whole seconds or a span dividing 1s; "
-        "match the span to it."), text
+        "Run bin _time span=%s before stats; use span=%s here." % (near, near)), text
+    assert _bin_has_span(parse_span(near))
     assert len(text) < 256, (len(text), text)
+
+
+def test_every_sub_second_span_is_advised_a_width_that_is_no_narrower_and_binned():
+    from fillcontinuous_core import _bin_has_span, _nearest_bin_span
+    for microseconds in list(range(1, 3000)) + list(range(3000, 1000000, 997)) + [999999]:
+        span = microseconds / 1e6
+        near = _nearest_bin_span(span)
+        assert _bin_has_span(near), (span, near)
+        assert near >= span * (1 - 1e-9), (span, near)
+
+
+@pytest.mark.parametrize("span", [0, -1.5, float("inf"), float("-inf"), float("nan")])
+def test_a_value_with_no_nearest_span_keeps_the_general_advice(span):
+    from fillcontinuous_core import _nearest_bin_span, _off_grid_advice
+    assert _nearest_bin_span(span) is None
+    assert _off_grid_advice(span, "x") == (
+        "Bin _time before stats to whole seconds or a span dividing 1s; match the span to it.")
+
+
+def test_the_longest_named_span_still_fits_under_256_characters():
+    # A hostile gap: both times and the span in the search are cut, and the span
+    # to run, which is copied and so never cut, is 17 characters.
+    from fillcontinuous_core import off_grid_message
+    text = off_grid_message((1e300, 2e300), 10 ** 12, 1e15 + 0.5, True)
+    assert len(text) < 256, (len(text), text)
+    assert text.endswith("Run bin _time span=1000000000000001s before stats; "
+                         "use span=1000000000000001s here."), text
 
 
 def test_off_grid_message_still_names_the_bin_span_when_bin_has_it():

@@ -307,8 +307,12 @@ want the field genuinely empty.
   be; `bin` returns no rows for a decimal such as `0.0001s`). `bin` takes a part
   of a second only when it divides a second evenly (`250ms`, `400us`; not
   `1500ms` or `3ms`), nor a fraction over a second, and returns no rows and no
-  message for the rest, so for such a span the advice is to bin to whole
-  seconds or a span dividing `1s` instead of naming one `bin` would not run.
+  message for the rest. From 1.1.23, for such a span the warning names one `bin`
+  does run, to use in both places: `Run bin _time span=2ms before stats; use span=2ms here.`
+  Under a second it is the next wider span that divides a second, in whole
+  milliseconds from `1ms` up (`2ms` for `1500us`, `4ms` for `3ms`, `1s` for
+  `600ms`) and whole microseconds below that. Over a second it is the nearest
+  whole second (`2156s` for an inferred `2156123457us`, `2s` for `1500ms`).
   With a
   span of a day or more, a gap of 23 or 25 hours (167 or 169 for a week) across a
   clock change is on the grid, so a London user's daily rows do not warn. When the

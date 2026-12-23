@@ -5,6 +5,7 @@ registered, runs under splunkd's Python, and returns what the README promises.
 Input is synthesised with makeresults, so no index or seed data is needed.
 """
 
+import re
 import urllib.parse
 
 import pytest
@@ -1345,17 +1346,67 @@ ODD_MICROSECOND_ROWS = (
 )
 
 
+def _follow(splunk, rows, warning):
+    """Run the advice in ``warning`` on ``rows`` with the span copied out of it."""
+    advised = re.search(r"Run bin _time span=(\w+) before stats; use span=(\w+) here\.$", warning)
+    assert advised, warning
+    binned, given = advised.groups()
+    return _run(splunk, rows + " | bin _time span=%s | stats count by _time host "
+                "| fillcontinuous span=%s by host" % (binned, given))
+
+
 def test_an_off_grid_warning_never_advises_a_bin_span_that_bin_does_not_run(splunk):
     text = _texts(_run(splunk, ODD_MICROSECOND_ROWS + " | fillcontinuous by host"))
     assert "not a whole number of span=1500us (inferred) apart" in text, text
-    assert "bin _time span=" not in text, text
-    assert text.endswith("Bin _time before stats to whole seconds or a span dividing 1s; "
-                         "match the span to it."), text
-    # Why: bin answers that span with no rows and no message.
+    assert text.endswith("Run bin _time span=2ms before stats; use span=2ms here."), text
+    # Why not 1500us: bin answers that span with no rows and no message.
     silent = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1500us | stats count by host")
     assert silent.get("results", []) == [], silent
-    binned = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1s | stats count by host")
-    assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
+    followed = _follow(splunk, ODD_MICROSECOND_ROWS, text)
+    assert sum(int(r["count"]) for r in followed.get("results", [])) == 5, followed
+    assert "not a whole number" not in _texts(followed), followed
+
+
+@pytest.mark.parametrize("step, near", [("2156.123457", "2156s"), ("1.5", "2s")])
+def test_an_off_grid_warning_over_a_second_names_whole_seconds_that_work(splunk, step, near):
+    # Four gaps of the step and a last one half as long again, so the step is
+    # the inferred span and the last gap is off its grid.
+    rows = (
+        "| makeresults count=6 | streamstats count as n "
+        "| eval _time=%d + if(n==6, 5.5, n-1) * %s, host=\"web01\" | table _time host" % (T0, step)
+    )
+    text = _texts(_run(splunk, rows + " | fillcontinuous by host"))
+    assert text.endswith("Run bin _time span=%s before stats; use span=%s here." % (near, near)), text
+    followed = _follow(splunk, rows, text)
+    assert sum(int(r["count"]) for r in followed.get("results", []) if r["count"] != "0") == 6, followed
+    assert "not a whole number" not in _texts(followed), followed
+
+
+@pytest.mark.parametrize("span, near", [
+    ("3ms", "4ms"), ("600ms", "1s"), ("1500ms", "2s"),
+])
+def test_a_given_span_bin_has_no_bin_for_is_answered_with_one_it_has(splunk, span, near):
+    # The README's examples: two rows 10 ms apart, off the grid of each span.
+    rows = (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 0.0100007, 0), host=\"web01\" | table _time host" % T0
+    )
+    text = _texts(_run(splunk, rows + " | fillcontinuous span=%s by host | stats count" % span))
+    assert text.endswith("Run bin _time span=%s before stats; use span=%s here." % (near, near)), text
+    followed = _follow(splunk, rows, text)
+    assert followed.get("results"), followed
+    assert "not a whole number" not in _texts(followed), followed
+
+
+def test_bin_returns_rows_for_every_sub_second_width_the_warning_can_name(splunk):
+    widths = (["%dms" % w for w in range(1, 1000) if 1000 % w == 0]
+              + ["%dus" % w for w in range(1, 1000) if 1000000 % w == 0])
+    probe = ("| makeresults | eval _time=%d | bin _time span=%s "
+             "| stats count | eval width=\"%s\"")
+    spl = probe % (T0, widths[0], widths[0]) + "".join(
+        " | append [ %s ]" % (probe % (T0, w, w)) for w in widths[1:])
+    rows = _run(splunk, spl).get("results", [])
+    assert {r["width"]: r["count"] for r in rows} == {w: "1" for w in widths}, rows
 
 
 def test_the_readme_example_rows_get_no_off_grid_warning(splunk):

@@ -267,9 +267,11 @@ where the search has no such window.
   or narrow the time range instead.
 - From 1.1.22, the span in the off-grid warning is written the way `bin` reads
   it, as `100us` for rows with microsecond timestamps, not as a decimal such as
-  `0.0001s`, and `span=` takes `us`. A span `bin` has no bin for (`1500ms`, a
-  part of a second that does not divide one) gets the advice to bin to whole
-  seconds or a span dividing `1s` instead.
+  `0.0001s`, and `span=` takes `us`.
+- From 1.1.23, when `bin` has no bin of that width (`1500ms`, or a part of a
+  second that does not divide one), the off-grid warning names a span it does
+  run, to use both in `bin` and in `span=`: `2ms` for `1500us`, `2s` for
+  `1500ms`.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,

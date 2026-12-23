@@ -1836,13 +1836,38 @@ def _bin_has_span(span):
             and 1000000 % whole == 0)
 
 
+def _nearest_bin_span(span):
+    """A span `bin` does take for one it does not, or None for no usable number.
+
+    Under a second it is the next wider width that divides a second, as a
+    narrower one would leave more buckets than the data has: in whole
+    milliseconds from 1 ms up (2ms for 1500us, not 1600us, which `bin` also
+    takes) and whole microseconds below that. From a second up it is the
+    nearest whole second, halves going up.
+    """
+    if not math.isfinite(span) or span <= 0:
+        return None
+    if span >= 1:
+        return float(math.floor(span + 0.5))
+    per_second = 1000 if span >= 0.001 else 1000000
+    # The tolerance keeps a float error from pushing an exact width to the next.
+    narrowest = max(1, math.ceil(span * per_second * (1 - 1e-12)))
+    return next(width for width in range(narrowest, per_second + 1)
+                if per_second % width == 0) / per_second
+
+
 def _off_grid_advice(span, written):
-    """The fix for off-grid rows: a `bin` span only when `bin` has that width."""
+    """The fix for off-grid rows, naming only a span that `bin` has."""
     if _bin_has_span(span):
         return "Run bin _time span=%s before stats, or match the span to the bin." % written
-    # Short enough that the warning stays under 256 characters with the longest
-    # times and span it can name; there is no bin of this width to suggest.
-    return "Bin _time before stats to whole seconds or a span dividing 1s; match the span to it."
+    near = _nearest_bin_span(span)
+    if near is None:
+        return "Bin _time before stats to whole seconds or a span dividing 1s; match the span to it."
+    # The span in the search has no bin to match, so both places take the new
+    # one. It is never cut, as it is there to be copied; at 17 characters at
+    # most the warning still fits under 256 with everything else cut.
+    near = span_text(near)
+    return "Run bin _time span=%s before stats; use span=%s here." % (near, near)
 
 
 def off_grid_message(pair, count, span, inferred):
@@ -1869,7 +1894,7 @@ def off_grid_message(pair, count, span, inferred):
     if len(text) >= 256:
         # Hostile numbers only (an eval'd _time of 1e300 is 301 digits): the
         # start of each is kept and marked as cut, so it never reads as another
-        # number, and "(inferred)" stays whole. 4 x 18 characters fit the budget.
+        # number, and "(inferred)" stays whole. 18 characters each fit the budget.
         earlier, later = _cut(earlier), _cut(later)
         cut_span = _cut(span_text(span))
         text_span = "span=%s%s" % (cut_span, " (inferred)" if inferred else "")
