@@ -10,7 +10,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A new push to a pull request replaces the run before it. A push to main
+  # never does: a run compares only its own push, so the apps a cancelled one
+  # had selected would go unvetted. The run id, not the commit: main can be
+  # pushed back to a commit it had, and that run compares another range.
+  group: ci-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:

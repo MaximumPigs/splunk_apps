@@ -183,6 +183,11 @@ earlier build of the same version stays as it was.
    the authoritative service behind Cloud vetting. Skips with a notice when the
    credentials are absent, so forks and outside contributors are unaffected.
 
+A new push to a pull request cancels that pull request's unfinished run. Each
+push to `main` has a concurrency group of its own, so merges made close together
+do not cancel each other's runs: a run for `main` compares only its own push, so
+the next one would not pick up what a cancelled one had selected.
+
 ### Which apps get vetted
 
 Steps 3 to 5 run only for apps with a changed file under `apps/<app>/`, so one
