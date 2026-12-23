@@ -938,8 +938,16 @@ the server, and read-only users can use it too.
   default), `last_successful_login` (the time of the last successful sign-in as ISO 8601
   UTC to the second, such as `2026-12-14T10:26:21Z`, or `never`, or `not reported`) and
   `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
-  on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user
-  gets in the end. **Next sign-in** is not exported: Splunk does not report it.
+  on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user's
+  saved roles give, also for a user who has set one of their own. So the app a user
+  gets is `defaultApp` where that is filled in, and this column otherwise. For a user
+  with an app of their own, Splunk reports that app as the default, so the page works
+  this column out from the roles, naming `launcher` when none of them sets one. It is
+  left blank when one of that user's roles is not in the role list the page was given,
+  because the roles' app cannot be worked out then. Before version 1.54.1 the column
+  held the user's own app for such users, so a script that reads it as the app a user
+  gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
+  does not report it.
 - The file holds the **saved** state. Unsaved changes are left out and the page
   says how many.
 - The export follows **Filter users** and **Not signed in for N days**: only the users

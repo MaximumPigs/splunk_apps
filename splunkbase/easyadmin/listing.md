@@ -210,9 +210,13 @@ users**, and is open to read-only users.
 
 - **Roles**: one column per role. `X` means the user holds the role directly,
   and with **Show inheritance in CSV** on, `I` means it is inherited.
-- **Settings**: `realname`, `email`, `tz`, `defaultApp` and `locked_out`. With
+- **Settings**: `realname`, `email`, `tz`, `defaultApp`, `last_successful_login`
+  (a UTC time, `never` or `not reported`) and `locked_out`. With
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
-  user gets in the end.
+  user's saved roles give, also for a user with an app of their own (blank if one
+  of that user's roles is not in the page's role list). Before 1.54.1 it held the
+  user's own app for such users: a script that wants the app a user gets should
+  read `defaultApp` first, and this column when `defaultApp` is blank.
 
 ### Exporting a tab to CSV
 

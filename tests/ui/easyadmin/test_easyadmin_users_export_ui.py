@@ -80,7 +80,7 @@ def test_without_inheritance_only_held_roles_are_marked(sandbox, open_view):
 
 
 def test_settings_csv_has_a_row_per_user_and_the_roles_default_app(sandbox, open_view, shot):
-    """The Settings tab exports the saved fields, and the option adds the effective app."""
+    """The Settings tab exports the saved fields, and the option adds the roles' default app."""
     name, _password = sandbox.create_user(roles=["user"], label="easyadmin_uex")
     page = open_view(APP, VIEW, ready=READY)
     _open_tab(page, "Settings")
@@ -97,6 +97,21 @@ def test_settings_csv_has_a_row_per_user_and_the_roles_default_app(sandbox, open
     _, rows = _export(page)
     assert rows[0] == ["user", "realname", "email", "tz", "defaultApp", "last_successful_login",
                        "locked_out"]
+
+
+def test_settings_csv_names_the_roles_app_for_a_user_with_an_app_of_their_own(sandbox, open_view):
+    """Item 329: Splunk reports a user's own app as their defaultApp, so the roles' column must not
+    repeat it. The role's app is not the system default (launcher), so a fall back to that would fail."""
+    role = sandbox.create_role(label="easyadmin_uex_d", imported_roles="user", defaultApp="search")
+    own, _ = sandbox.create_user(roles=[role], label="easyadmin_uex")
+    plain, _ = sandbox.create_user(roles=[role], label="easyadmin_uex")
+    sandbox.client.request("POST", "/services/authentication/users/%s" % own, {"defaultApp": "easyadmin"})
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _, rows = _export(page)
+    got = {name: (_cell_of(rows, name, "defaultApp"), _cell_of(rows, name, "defaultApp (from roles)"))
+           for name in (own, plain)}
+    assert got == {own: ("easyadmin", "search"), plain: ("", "search")}
 
 
 def test_export_follows_the_filter_and_says_so(sandbox, open_view):

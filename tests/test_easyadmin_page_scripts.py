@@ -5245,6 +5245,64 @@ def test_the_role_default_choice_ignores_an_unlisted_role_the_users_roles_import
     assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"
 
 
+# ------------------------- the Settings CSV's "defaultApp (from roles)" (item 329)
+
+EXPORT_SETTINGS = [{"click": ".ea-tab", "nth": 1}, {"click": "button.ea-export"}]
+
+
+def app_columns(node, tmp_path, model, steps=EXPORT_SETTINGS):
+    """{user: (defaultApp, defaultApp (from roles))} as the Settings tab's file holds them."""
+    page = run_page(node, tmp_path, "user_management", model=model, steps=steps)
+    assert page["errors"] == [], failures(page)
+    rows = csv_rows(page["downloads"][0])
+    own, from_roles = rows[0].index("defaultApp"), rows[0].index("defaultApp (from roles)")
+    return dict((row[0], (row[own], row[from_roles])) for row in rows[1:])
+
+
+def test_the_settings_csv_gives_the_roles_app_for_a_user_with_an_app_of_their_own(node, tmp_path):
+    # Splunk reports bob's and carol's own app as their defaultApp; bob's roles give "sales", carol's
+    # set none. alice has no app of their own, so Splunk's report stays.
+    model = role_default_model(
+        {"user": {}, "power": {"defaultApp": "sales"}},
+        [("alice", ["power"], "", "sales"), ("bob", ["power", "user"], "search", "search"),
+         ("carol", ["user"], "search", "search")])
+    assert app_columns(node, tmp_path, model) == {
+        "alice": ("", "sales"), "bob": ("search", "sales"), "carol": ("search", "launcher")}
+
+
+def test_the_settings_csv_leaves_the_roles_app_blank_when_it_cannot_be_worked_out(node, tmp_path):
+    # Both hold a role the list does not carry. Only bob has an app of their own, which Splunk's
+    # report would repeat; alice's report is the app their roles give, and is kept.
+    model = role_default_model(
+        {"user": {}},
+        [("alice", ["ghost", "user"], "", "sales"), ("bob", ["ghost", "user"], "search", "search")])
+    assert app_columns(node, tmp_path, model) == {"alice": ("", "sales"), "bob": ("search", "")}
+
+
+def test_the_settings_csv_gives_the_saved_roles_app_not_an_unsaved_change_s(node, tmp_path):
+    # "aaa" sorts before "power", so once saved it would decide bob's roles' app.
+    model = role_default_model(
+        {"aaa": {"defaultApp": "launcher"}, "power": {"defaultApp": "sales"}},
+        [("bob", ["power"], "search", "search")])
+    steps = [{"check": '.ea-cell input[data-user="bob"][data-item="aaa"]'}] + EXPORT_SETTINGS
+    assert app_columns(node, tmp_path, model, steps) == {"bob": ("search", "sales")}
+
+
+@pytest.mark.parametrize("path", [("apps", "easyadmin", "README.md"), ("splunkbase", "easyadmin", "listing.md")])
+def test_the_docs_name_every_column_of_the_settings_csv(node, tmp_path, path):
+    # The columns come from a real export, so a new one cannot be left out of the docs unseen.
+    model = role_default_model({"user": {}}, [("alice", ["user"], "", "launcher")])
+    page = run_page(node, tmp_path, "user_management", model=model, steps=EXPORT_SETTINGS)
+    columns = csv_rows(page["downloads"][0])[0][1:]
+    assert len(columns) == 7, columns
+    with io.open(os.path.join(REPO_ROOT, *path), encoding="utf-8") as handle:
+        text = handle.read()
+    # The export's own bullet; the README's bullet about the tab itself has no colon there.
+    bullets = [b for b in text.split("\n- ") if b.startswith("**Settings**: ")]
+    assert len(bullets) == 1, len(bullets)
+    assert [c for c in columns if "`%s`" % c not in bullets[0]] == []
+
+
 # ---------------------------------------------------------------- the theme on the app's own links
 
 APP_URL = "/en-US/app/easyadmin"
