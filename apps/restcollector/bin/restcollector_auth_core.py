@@ -89,9 +89,9 @@ ACCOUNT_SETTINGS = {
     "token": ("token_location", "auth_header", "authorize_expression"),
     "login": ("username", "login_url", "login_body", "token_from_header", "token_attribute",
               "auth_header", "authorize_expression", "auth_request_headers"),
-    "oauth": ("login_url", "auth_request_params", "client_secret_param", "token_attribute",
-              "auth_header", "authorize_expression", "auth_request_headers",
-              "refresh_token_field", "rotate_refresh_token", "refresh_url",
+    "oauth": ("login_url", "client_authentication", "client_id", "auth_request_params",
+              "client_secret_param", "token_attribute", "auth_header", "authorize_expression",
+              "auth_request_headers", "refresh_token_field", "rotate_refresh_token", "refresh_url",
               "refresh_grant_params"),
     "google_service_account": ("scopes", "subject"),
     "hmac": ("hmac_algorithm", "hmac_encoding", "hmac_string_to_sign", "hmac_signature_header",
@@ -214,12 +214,13 @@ ACCOUNT_FIELDS.update({
     "auth_request_params": {
         "label": "Token request parameters", "kind": "pairs", "max_length": core.MAX_BODY_LENGTH,
         "help": 'Form fields sent with the token request: a JSON array of {"name": "...", '
-                '"value": "..."} objects, up to 50. Put the client id here. ${secret:<name>} is '
-                'replaced in values. The client secret is added by the app. Blank sends '
-                'grant_type=client_credentials.'},
+                '"value": "..."} objects, up to 50. With form fields, put the client id here. '
+                '${secret:<name>} is replaced in values. The client secret is added by the app. '
+                'Blank sends grant_type=client_credentials.'},
     "client_secret_param": {
         "label": "Client secret field name", "kind": "text", "max_length": core.MAX_NAME_LENGTH,
         "default": DEFAULT_CLIENT_SECRET_PARAM,
+        "when": {"client_authentication": ["post"]},
         "help": "The name of the form field the client secret is sent as, in the token request "
                 "and in the refresh request. Blank uses client_secret."},
     "refresh_token_field": {
@@ -282,6 +283,25 @@ ACCOUNT_FIELDS.update({
                 "Needed when the string to sign uses ${nonce}, unless ${nonce} is in the "
                 "signature header value."},
 })
+# How an OAuth account sends its client id and client secret to the token server (RFC 6749,
+# section 2.3.1). The words are the last part of the registered method names.
+CLIENT_AUTHENTICATION = (("post", "Form fields (client_secret_post)"),
+                         ("basic", "HTTP Basic header (client_secret_basic)"))
+MAX_CLIENT_ID_LENGTH = 1024
+ACCOUNT_FIELDS.update({
+    "client_authentication": {
+        "label": "Client authentication", "kind": "choice", "max_length": 5, "default": "post",
+        "choices": [list(pair) for pair in CLIENT_AUTHENTICATION],
+        "help": "How the client id and client secret are sent to the token server, in the token "
+                "and refresh requests. Form fields: in the request body. HTTP Basic: in the "
+                "Authorization header. Use what the API's documentation says; when it says "
+                "nothing, start with form fields."},
+    "client_id": {
+        "label": "Client ID", "kind": "text", "max_length": MAX_CLIENT_ID_LENGTH,
+        "when": {"client_authentication": ["basic"]},
+        "help": "Required for HTTP Basic. The client id the API gave you. It is not secret. Type "
+                "it here only, not in the request parameters."},
+})
 # Where a token account puts its token.
 TOKEN_LOCATIONS = (("header", "Header"), ("body", "Body"))
 ACCOUNT_FIELDS["token_location"] = {
@@ -326,7 +346,8 @@ def field_for(kind, field):
 
 REQUIRED_SETTINGS = {"none": (), "basic": ("username",), "token": (),
                      "login": ("username", "login_url"),
-                     "oauth": ("login_url",), "google_service_account": ("scopes",),
+                     # client_id is shown, and needed, only for HTTP Basic (its ``when``).
+                     "oauth": ("login_url", "client_id"), "google_service_account": ("scopes",),
                      "hmac": ()}
 SECRET_FIELDS = {
     "service_account_key": {
@@ -374,7 +395,8 @@ OAUTH_REASONS = {
     "token": "uses ${token}, which the token and refresh requests cannot use: they are the "
              "requests that get the token",
     "username": "uses ${username}, which an OAuth account does not have; type the client id "
-                "into the token request parameters",
+                "into the token request parameters, or into client_id when client_authentication "
+                "is basic",
     "password": "uses ${password}, which an OAuth account does not have; the app adds the "
                 "client secret to the token and refresh requests itself",
 }
@@ -515,8 +537,9 @@ AuthSettings = namedtuple("AuthSettings", [
     "uses_password", "scopes", "subject", "client_secret_param", "token_params", "refresh_url",
     "refresh_params", "refresh_token_field", "rotate",
     "hmac_algorithm", "hmac_encoding", "sign_template", "signature_header", "signature_template",
-    "timestamp_header", "nonce_header", "token_location",
-], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", "", "header"))
+    "timestamp_header", "nonce_header", "token_location", "client_authentication", "client_id",
+], defaults=((), "", "", [], "", [], "", False, "", "", None, "", None, "", "", "header",
+             "post", ""))
 NO_AUTH = AuthSettings("none", "", "", None, [], "", "", DEFAULT_AUTH_HEADER, None, False)
 
 
@@ -801,10 +824,29 @@ def _dotted_path(raw, name, default):
     return path
 
 
+# Why a form field of this name is refused: the app sends the value itself, and a second copy would
+# go beside the real one (RFC 6749, section 2.3: one method of client authentication a request).
+ADDED_BY_APP = "is added by the app from the account's secret; remove it"
+ID_IN_HEADER = ("is sent in the Authorization header when client_authentication is basic; put the "
+                "client id in client_id and remove this entry")
+SECRET_IN_HEADER = ("is sent in the Authorization header when client_authentication is basic; the "
+                    "app adds it from the account's secret; remove this entry")
+
+
+def _added_names(client_authentication, secret_param):
+    """``{form field name: why it is refused}`` for the client credentials an account sends."""
+    if client_authentication != "basic":
+        return {secret_param: ADDED_BY_APP}
+    names = {"client_id": ID_IN_HEADER, "client_secret": SECRET_IN_HEADER}
+    if secret_param:
+        # Not over client_id: that entry is the id, whatever the left-over setting says.
+        names.setdefault(secret_param, SECRET_IN_HEADER)
+    return names
+
+
 def _form_pairs(raw, name, default, reserved):
     """The form fields of a token or refresh request: ``[(name, value)]``.
-    ``reserved`` are the names the app adds itself from the account's secrets, which
-    a pair must not replace (a second copy would be sent beside the real one)."""
+    ``reserved`` maps each name the app sends itself to why a pair must not use it."""
     text = _text(raw, name)
     pairs = core.parse_pairs(text or default, name, OAUTH_ROOTS, reasons=OAUTH_REASONS)
     seen = set()
@@ -817,8 +859,7 @@ def _form_pairs(raw, name, default, reserved):
                                                            "of %s; choose another name"
                                     % (key, name))
         if key in reserved:
-            raise core.SettingError(name, "entry %d: %s is added by the app from the account's "
-                                          "secret; remove it" % (number, key))
+            raise core.SettingError(name, "entry %d: %s %s" % (number, key, reserved[key]))
         if key in seen:
             raise core.SettingError(name, "entry %d: this name is listed twice" % number)
         seen.add(key)
@@ -853,12 +894,23 @@ def _https_setting(raw, name):
     return url
 
 
-def _parse_oauth(raw):
-    login_url = _https_setting(raw, "login_url")
-    if not login_url:
-        # Say what the setting must be, as the sign-in type does for an empty one.
-        core.check_https_url(login_url, "login_url")
-    refresh_url = _https_setting(raw, "refresh_url")
+def _client_id(raw):
+    """The client id of an account that uses HTTP Basic."""
+    value = _text(raw, "client_id")
+    if not value:
+        raise core.SettingError("client_id", "is required when client_authentication is basic")
+    if len(value) > MAX_CLIENT_ID_LENGTH:
+        raise core.SettingError("client_id", "must be at most %d characters" % MAX_CLIENT_ID_LENGTH)
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise core.SettingError("client_id", "must not contain control characters")
+    if "${" in value:
+        raise core.SettingError("client_id", "position %d: takes no placeholders; type the client "
+                                             "id out" % (value.index("${") + 1))
+    return value
+
+
+def _secret_param(raw):
+    """The form field the client secret is sent as."""
     secret_param = _text(raw, "client_secret_param") or DEFAULT_CLIENT_SECRET_PARAM
     if len(secret_param) > core.MAX_NAME_LENGTH:
         raise core.SettingError("client_secret_param", "must be at most %d characters"
@@ -871,22 +923,53 @@ def _parse_oauth(raw):
         raise core.SettingError("client_secret_param", "cannot be refresh_token: the refresh "
                                                        "request sends the refresh token under "
                                                        "that name")
-    token_params = _form_pairs(raw, "auth_request_params", DEFAULT_TOKEN_PARAMS, (secret_param,))
+    return secret_param
+
+
+def _leftover_secret_param(raw):
+    """The field name left over on an account that uses HTTP Basic, where the setting is not
+    used: only one more name a form field may not have, so nothing in it can block a save."""
+    value = raw.get("client_secret_param")
+    value = value.strip() if isinstance(value, str) else ""
+    # grant_type is what the default parameters send, and a token request may send a refresh_token
+    # of its own: neither is a client secret's name.
+    return "" if value in ("grant_type", REFRESH_FIELD) else value
+
+
+def _parse_oauth(raw):
+    method = _choice(raw, "client_authentication", CLIENT_AUTHENTICATION, "post")
+    login_url = _https_setting(raw, "login_url")
+    if not login_url:
+        # Say what the setting must be, as the sign-in type does for an empty one.
+        core.check_https_url(login_url, "login_url")
+    refresh_url = _https_setting(raw, "refresh_url")
+    if method == "basic":
+        client_id, secret_param = _client_id(raw), _leftover_secret_param(raw)
+    else:
+        client_id, secret_param = "", _secret_param(raw)
+    reserved = _added_names(method, secret_param)
+    token_params = _form_pairs(raw, "auth_request_params", DEFAULT_TOKEN_PARAMS, reserved)
     refresh_params = _form_pairs(raw, "refresh_grant_params", DEFAULT_REFRESH_PARAMS,
-                                 (secret_param, REFRESH_FIELD))
+                                 dict(reserved, **{REFRESH_FIELD: ADDED_BY_APP}))
     attribute = _dotted_path(raw, "token_attribute", DEFAULT_ACCESS_TOKEN_FIELD)
     refresh_field = _dotted_path(raw, "refresh_token_field", DEFAULT_REFRESH_TOKEN_FIELD)
     rotate = core.parse_flag(raw, "rotate_refresh_token", False)
     headers = core.parse_pairs(_text(raw, "auth_request_headers"), "auth_request_headers",
                                OAUTH_ROOTS, reasons=OAUTH_REASONS)
-    for _, value in headers:
+    for number, (header, value) in enumerate(headers, 1):
         _storable(value, "auth_request_headers")
+        if method == "basic" and header.lower() == "authorization":
+            raise core.SettingError(
+                "auth_request_headers", "entry %d: the Authorization header holds the client id "
+                                        "and client secret when client_authentication is basic; "
+                                        "remove this entry" % number)
     auth_header, authorize_template = _parse_authorize(raw)
     result = NO_AUTH._replace(
         type="oauth", login_url=login_url, login_headers=headers, token_attribute=attribute,
         auth_header=auth_header, authorize_template=authorize_template,
         client_secret_param=secret_param, token_params=token_params, refresh_url=refresh_url,
-        refresh_params=refresh_params, refresh_token_field=refresh_field, rotate=rotate)
+        refresh_params=refresh_params, refresh_token_field=refresh_field, rotate=rotate,
+        client_authentication=method, client_id=client_id)
     check_with_samples(result)
     return result
 
@@ -1175,6 +1258,18 @@ def build_login_request(auth, password, resolver):
 
 # ------------------------------------------------------------------ oauth
 
+def client_credential(client_id, secret):
+    """The credential of HTTP Basic client authentication (RFC 6749, section 2.3.1): the id and
+    the secret each form-urlencoded, joined with ':', then base64. It is as secret as the secret."""
+    try:
+        pair = "%s:%s" % (urllib.parse.quote_plus(client_id), urllib.parse.quote_plus(secret))
+    except UnicodeEncodeError:
+        # A secret read from the store can hold what JSON allowed and UTF-8 cannot.
+        raise core.SettingError("client_secret", "holds a character that cannot be sent (an "
+                                                 "unpaired surrogate)") from None
+    return base64.b64encode(pair.encode("ascii")).decode("ascii")
+
+
 def _render_fields(pairs, setting, resolver, reserved):
     """``[(name, value)]`` of a form with every placeholder replaced; a field
     whose name comes out empty is left out. A name that comes out as one of
@@ -1189,14 +1284,17 @@ def _render_fields(pairs, setting, resolver, reserved):
                                            no_state=core.SIGN_IN_NO_STATE)
             parts.append(core.render_template(parsed, context, setting, where))
         if parts[0] in reserved:
+            # The client credentials of HTTP Basic are added too, but not as form fields.
+            where = (" to the Authorization header"
+                     if reserved[parts[0]] in (ID_IN_HEADER, SECRET_IN_HEADER) else "")
             raise core.SettingError(setting, "entry %d: the name comes out as %s, which the app "
-                                             "adds itself; change it" % (number, parts[0]))
+                                             "adds itself%s; change it" % (number, parts[0], where))
         if parts[0]:
             fields.append((parts[0], parts[1]))
     return fields
 
 
-def _oauth_request(auth, url, fields, setting, resolver):
+def _oauth_request(auth, url, fields, setting, client_secret, resolver):
     context = {"secret": resolver}
     try:
         body = urllib.parse.urlencode(fields).encode("ascii")
@@ -1209,6 +1307,9 @@ def _oauth_request(auth, url, fields, setting, resolver):
                                 % core.MAX_BODY_LENGTH)
     headers = _render_headers(auth.login_headers, context, OAUTH_ROOTS)
     present = {name.lower() for name, _ in headers}
+    if auth.client_authentication == "basic":
+        headers.append(("Authorization", "Basic " + client_credential(auth.client_id,
+                                                                      client_secret)))
     if "content-type" not in present:
         headers.append(("Content-Type", "application/x-www-form-urlencoded"))
     if "user-agent" not in present:
@@ -1219,24 +1320,28 @@ def _oauth_request(auth, url, fields, setting, resolver):
 
 
 def build_token_request(auth, client_secret, resolver):
-    """The token POST: the account's parameters, then the client secret under
-    the account's field name, form-urlencoded."""
-    fields = _render_fields(auth.token_params, "auth_request_params", resolver,
-                            (auth.client_secret_param,))
-    fields.append((auth.client_secret_param, client_secret))
-    return _oauth_request(auth, auth.login_url, fields, "auth_request_params", resolver)
+    """The token POST: the account's parameters, form-urlencoded, and the client secret: under the
+    account's field name after them, or with the client id in the Authorization header."""
+    reserved = _added_names(auth.client_authentication, auth.client_secret_param)
+    fields = _render_fields(auth.token_params, "auth_request_params", resolver, reserved)
+    if auth.client_authentication == "post":
+        fields.append((auth.client_secret_param, client_secret))
+    return _oauth_request(auth, auth.login_url, fields, "auth_request_params", client_secret,
+                          resolver)
 
 
 def build_refresh_request(auth, client_secret, refresh_token, resolver):
     """The refresh POST: the account's refresh parameters, the refresh token and
     the client secret (RFC 6749, section 6: a confidential client signs in on a
     refresh as it does for a token)."""
-    fields = _render_fields(auth.refresh_params, "refresh_grant_params", resolver,
-                            (auth.client_secret_param, REFRESH_FIELD))
+    reserved = _added_names(auth.client_authentication, auth.client_secret_param)
+    reserved[REFRESH_FIELD] = ADDED_BY_APP
+    fields = _render_fields(auth.refresh_params, "refresh_grant_params", resolver, reserved)
     fields.append((REFRESH_FIELD, refresh_token))
-    fields.append((auth.client_secret_param, client_secret))
+    if auth.client_authentication == "post":
+        fields.append((auth.client_secret_param, client_secret))
     return _oauth_request(auth, auth.refresh_url or auth.login_url, fields,
-                          "refresh_grant_params", resolver)
+                          "refresh_grant_params", client_secret, resolver)
 
 
 def _oauth_value(value, setting):
@@ -1271,11 +1376,16 @@ def parse_oauth_answer(auth, response):
     return access, refresh
 
 
+INVALID_CLIENT_BASIC = ("check the client secret and the Client ID of the account %(a)s, and whether "
+                        "the server wants client_authentication = post")
 # What a refusal's OAuth error code says to check: the codes of RFC 6749 section 5.2 and
 # RFC 6750's invalid_token. Anything else the server sent is not repeated.
 OAUTH_REFUSALS = {
+    # The client credentials were refused: where they are kept differs with how they are sent, and
+    # a server that takes only the other way of sending them answers the same.
     "invalid_client": "check the client secret of the account %(a)s and the client id in its "
-                      "token request parameters",
+                      "token request parameters, and whether the server wants "
+                      "client_authentication = basic",
     "invalid_grant": "the grant was refused; check the token request parameters of the account "
                      "%(a)s",
     "unauthorized_client": "the client may not use this grant; check the token request "
@@ -1300,15 +1410,17 @@ def oauth_code(exc):
     return code if isinstance(code, str) and code in OAUTH_REFUSALS else ""
 
 
-def oauth_refusal(exc, account, refresh):
+def oauth_refusal(exc, account, refresh, client_authentication="post"):
     """The run's message for a token or refresh request that failed: the status
     and, for a refusal (400, 401, 403) with a code from the fixed list, what to check."""
     what = "refresh" if refresh else "token"
     code = oauth_code(exc) if exc.status in (400, 401, 403) else ""
     if code:
+        advice = OAUTH_REFUSALS[code]
+        if code == "invalid_client" and client_authentication == "basic":
+            advice = INVALID_CLIENT_BASIC
         return ("the %s request was refused (HTTP %d, %s); %s%s"
-                % (what, exc.status, code, OAUTH_REFUSALS[code] % {"a": account},
-                   core.retry_suffix(exc)))
+                % (what, exc.status, code, advice % {"a": account}, core.retry_suffix(exc)))
     return "the %s request failed: the server answered HTTP %d%s" % (what, exc.status,
                                                                      core.retry_suffix(exc))
 
@@ -1815,9 +1927,20 @@ class AuthSession(object):
                 raise SecretStoreError(exc.status, self.account) from None
             if not isinstance(value, str):
                 raise SecretMissing(self.account, name)
+            self._check_sendable(name, value)
             self._redactor.add(value)
             self._secrets[name] = value
         return self._secrets[name]
+
+    def _check_sendable(self, name, value):
+        """Refuse a stored secret UTF-8 cannot carry, naming it: the endpoint refuses one, but the
+        store can be edited by other means, and the redactor and every request would fail on it."""
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise AuthError("the secret %s of the account %s holds a character that cannot be sent "
+                            "(an unpaired surrogate); set it again on the account"
+                            % (name, self.account)) from None
 
     def _own_password(self):
         return self._named("password")
@@ -1892,6 +2015,7 @@ class AuthSession(object):
             raise SecretStoreError(exc.status, self.account) from None
         if not isinstance(value, str) or not value.strip():
             return None
+        self._check_sendable("refresh_token", value)
         self._redactor.add(value)
         return value
 
@@ -1918,6 +2042,10 @@ class AuthSession(object):
         how it was got. A timeout, a 5xx or an unusable answer ends the run: the
         token request would most likely fail the same way."""
         secret = self._named("client_secret")
+        if self.auth.client_authentication == "basic":
+            # Before a request is built: a server or a proxy may echo the header, and base64
+            # hides nothing. Without the word Basic, which is no secret.
+            self._redactor.add(client_credential(self.auth.client_id, secret))
         answer = None
         how = "with the refresh token"
         if refresh_token is not None:
@@ -1926,7 +2054,8 @@ class AuthSession(object):
                 answer = self._oauth_send(request, "refresh_url")
             except core.HTTPStatusError as exc:
                 if exc.status not in (400, 401, 403):
-                    raise AuthError(oauth_refusal(exc, self.account, True))
+                    raise AuthError(oauth_refusal(exc, self.account, True,
+                                                  self.auth.client_authentication))
                 code = oauth_code(exc)
                 # Not tried again this run: a token that was refused is not worth a second ask.
                 self._refresh_token = None
@@ -1941,7 +2070,8 @@ class AuthSession(object):
             try:
                 answer = self._oauth_send(request, "login_url")
             except core.HTTPStatusError as exc:
-                raise AuthError(oauth_refusal(exc, self.account, False))
+                raise AuthError(oauth_refusal(exc, self.account, False,
+                                              self.auth.client_authentication))
         access, refresh = parse_oauth_answer(self.auth, answer)
         # Before anything is logged or sent with them.
         self._redactor.add(access)

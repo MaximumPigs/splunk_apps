@@ -1103,7 +1103,8 @@ def test_choosing_oauth_draws_its_fields_with_a_checkbox_for_rotation(node, tmp_
         FORM_FIELDS, "#rc-f-rotate_refresh_token", 'label[for="rc-f-login_url"]', "#rc-f-client_secret"])
     assert page["errors"] == [], failures(page)
     assert fields(page) == [
-        "name", "authentication", "login_url", "auth_request_params", "client_secret_param", "token_attribute",
+        "name", "authentication", "login_url", "client_authentication", "client_id", "auth_request_params",
+        "client_secret_param", "token_attribute",
         "auth_header", "authorize_expression", "auth_request_headers", "refresh_token_field",
         "rotate_refresh_token", "refresh_url", "refresh_grant_params", "client_secret", "refresh_token",
         "newname", "newvalue"]
@@ -1285,8 +1286,8 @@ def token_account(held=True, **more):
     return accountscore.to_public("keyed", settings, {"api_token"} if held else set())
 
 
-def hidden(page):
-    return [probe(page, selector)[0]["hidden"] for selector in HEADER_FIELDS]
+def hidden(page, selectors=None):
+    return [probe(page, selector)[0]["hidden"] for selector in (selectors or HEADER_FIELDS)]
 
 
 def test_choosing_token_draws_where_it_goes_the_header_fields_and_the_masked_token(node, tmp_path):
@@ -1388,6 +1389,92 @@ def test_changing_where_the_token_goes_keeps_the_problem_of_another_field(node, 
         {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, TOKEN_SELECT, BODY_CHOICE],
         probe=["#rc-f-name-error"])
     assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+
+
+# --------------------------------------------- how an OAuth account sends its client credentials
+
+BASIC_CHOICE = {"fill": "#rc-f-client_authentication", "value": "basic", "change": True}
+POST_CHOICE = {"fill": "#rc-f-client_authentication", "value": "post", "change": True}
+CLIENT_FIELDS = ['[data-field="client_id"]', '[data-field="client_secret_param"]']
+CLIENT_PROBES = CLIENT_FIELDS + ["#rc-f-client_authentication", "#rc-f-client_id", "#rc-f-client_secret_param",
+                                 'label[for="rc-f-client_id"]', "#rc-f-client_id-error"]
+
+
+def test_basic_shows_the_client_id_and_hides_the_field_name_keeping_what_was_typed(node, tmp_path):
+    start = [{"click": ".rc-add"}, OAUTH_SELECT, {"fill": "#rc-f-client_secret_param", "value": "sec"}]
+    page = configuration(node, tmp_path, steps=start, probe=CLIENT_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert hidden(page, CLIENT_FIELDS) == [True, False]
+    assert probe(page, "#rc-f-client_authentication")[0]["value"] == "post"
+    basic = configuration(node, tmp_path, steps=start + [BASIC_CHOICE], probe=CLIENT_PROBES)
+    assert hidden(basic, CLIENT_FIELDS) == [False, True]
+    assert texts(basic, 'label[for="rc-f-client_id"]') == ["Client ID (required)"]
+    assert texts(basic, "#rc-f-client_id-error") == [""]
+    back = configuration(node, tmp_path, steps=start + [
+        BASIC_CHOICE, {"fill": "#rc-f-client_id", "value": "cid-7"}, POST_CHOICE, BASIC_CHOICE, POST_CHOICE],
+        probe=CLIENT_PROBES)
+    assert hidden(back, CLIENT_FIELDS) == [True, False]
+    assert probe(back, "#rc-f-client_secret_param")[0]["value"] == "sec"
+    assert probe(back, "#rc-f-client_id")[0]["value"] == "cid-7"
+
+
+def test_a_blank_client_id_is_asked_for_only_with_basic(node, tmp_path):
+    start = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT,
+             {"fill": "#rc-f-login_url", "value": "https://idp.example.test/token"},
+             {"fill": "#rc-f-client_secret", "value": "s3cret-value"}]
+    page = configuration(node, tmp_path, steps=start + [BASIC_CHOICE, {"click": ".rc-save"}], probe=CLIENT_PROBES)
+    assert posts(page) == [] and texts(page, "#rc-f-client_id-error") == ["Client ID is required."]
+    created = accountscore.to_public("idp", {"authentication": "oauth"}, {"client_secret"})
+    page = configuration(node, tmp_path, steps=start + [
+        BASIC_CHOICE, {"fill": "#rc-f-client_id", "value": "cid-7"}, {"click": ".rc-save"}],
+        post_answers={ACCOUNTS: {"status": 201, "json": {"account": created}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["client_authentication"] == "basic" and body["client_id"] == "cid-7"
+    assert body["client_secret_param"] == ""
+    page = configuration(node, tmp_path, steps=start + [{"click": ".rc-save"}],
+                         post_answers={ACCOUNTS: {"status": 201, "json": {"account": created}}})
+    body = json.loads(posts(page)[0]["data"])
+    assert body["client_authentication"] == "" and body["client_id"] == ""
+
+
+def test_an_account_saved_without_the_choice_opens_as_form_fields_and_is_not_dirty(node, tmp_path):
+    answer = accounts_answer()
+    answer["accounts"].append(oauth_account())
+    steps = [{"click": '[data-name="idp"] .rc-edit'}, {"click": ".rc-cancel"}]
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps[:1], probe=CLIENT_PROBES)
+    assert probe(page, "#rc-f-client_authentication")[0]["value"] == "post"
+    assert hidden(page, CLIENT_FIELDS) == [True, False]
+    closed = configuration(node, tmp_path, {ACCOUNTS: {"json": answer}}, steps=steps, probe=[".rc-form"])
+    assert probe(closed, ".rc-form") == []
+
+
+@pytest.mark.parametrize("field,text,choose", [
+    ("auth_request_params", "auth_request_params: entry 1: client_id is sent in the Authorization header", POST_CHOICE),
+    ("auth_request_headers", "auth_request_headers: entry 1: the Authorization header holds the client id", POST_CHOICE),
+    ("client_id", "client_id: must not contain control characters", POST_CHOICE),
+])
+def test_a_refusal_of_a_basic_setting_goes_when_the_method_changes(node, tmp_path, field, text, choose):
+    steps = [{"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "idp"}, OAUTH_SELECT, BASIC_CHOICE,
+             {"fill": "#rc-f-client_id", "value": "cid-7"},
+             {"fill": "#rc-f-login_url", "value": "https://idp.example.test/token"},
+             {"fill": "#rc-f-client_secret", "value": "s3cret-value"}, {"click": ".rc-save"}]
+    probes = [".rc-form-error", "#rc-f-%s-error" % field]
+    page = configuration(node, tmp_path, steps=steps, post_answers={ACCOUNTS: error(text, 400)}, probe=probes)
+    assert texts(page, "#rc-f-%s-error" % field) == [text]
+    changed = configuration(node, tmp_path, steps=steps + [choose], post_answers={ACCOUNTS: error(text, 400)},
+                            probe=probes)
+    assert texts(changed, ".rc-form-error") == [""] and texts(changed, "#rc-f-%s-error" % field) == [""]
+
+
+def test_changing_the_method_keeps_a_problem_the_page_itself_finds(node, tmp_path):
+    page = configuration(node, tmp_path, steps=[
+        {"click": ".rc-add"}, {"fill": "#rc-f-name", "value": "bad name!"}, OAUTH_SELECT,
+        {"fill": "#rc-f-auth_request_params", "value": "not json"}, BASIC_CHOICE],
+        probe=["#rc-f-name-error", "#rc-f-auth_request_params-error", "#rc-f-login_url-error"])
+    assert texts(page, "#rc-f-name-error")[0].startswith("Name must be 1 to 64")
+    assert "JSON array" in texts(page, "#rc-f-auth_request_params-error")[0]
+    # A field not reached yet is told nothing.
+    assert texts(page, "#rc-f-login_url-error") == [""]
 
 
 # --------------------------------------------- which service account and key are stored

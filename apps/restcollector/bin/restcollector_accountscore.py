@@ -188,6 +188,11 @@ def _account_settings(data):
     if auth.type == "oauth":
         # Stored as the words the conf spec names, whatever the caller typed (yes, 1, ON).
         raw["rotate_refresh_token"] = "true" if auth.rotate else "false"
+        raw["client_authentication"] = auth.client_authentication
+        # The setting of the method that is not chosen is not read, so not kept either.
+        raw["client_id"] = auth.client_id
+        if auth.client_authentication == "basic":
+            raw["client_secret_param"] = ""
     if auth.type == "hmac":
         # The words the conf spec names, whatever the caller typed (SHA512, Base64).
         raw["hmac_algorithm"] = auth.hmac_algorithm

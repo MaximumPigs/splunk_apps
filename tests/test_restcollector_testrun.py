@@ -516,3 +516,24 @@ def test_a_token_sent_in_the_body_is_masked_in_the_shown_request(env):
     assert "body-tok" not in json.dumps(result)
     # The sweep is not vacuous: the token was sent.
     assert json.loads(transport.requests[0][0].data.decode()) == {"api_token": token}
+
+
+def test_a_basic_oauth_test_shows_neither_the_secret_nor_the_credential_even_when_safe(env):
+    secret = "client-secret Q7x9:\u00e9"
+    pair = "cid-1:%s" % urllib.parse.quote_plus(secret)
+    header = base64.b64encode(pair.encode()).decode()
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "client_authentication": "basic", "client_id": "cid-1"}
+    echo = json.dumps({"access_token": "access-0001-zz", "expires_in": 300, "note": "Basic " + header}).encode()
+    transport = Transport(Reply(echo, headers={"X-Echo": header}),
+                          Reply(json.dumps([{"seen": "Basic " + header, "pair": pair}]).encode(),
+                                headers={"X-Echo": header}))
+    result = go(transport, {"safe_headers": "Authorization, X-Echo"}, secrets={"client_secret": secret},
+                account=account)
+    assert result["ok"] is True, result["message"]
+    for dump in (json.dumps(result), json.dumps(result, ensure_ascii=False)):
+        for value in (secret, header, urllib.parse.quote_plus(secret)):
+            assert value not in dump, value
+    sent_headers = [h for e in result["exchanges"] for h in e["request"]["headers"]
+                    if h["name"].lower() == "authorization"]
+    assert {h["value"] for h in sent_headers} >= {"Basic " + MASK}

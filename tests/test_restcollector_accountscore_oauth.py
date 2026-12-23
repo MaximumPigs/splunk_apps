@@ -318,3 +318,50 @@ def test_an_asked_for_deletion_happens_before_the_secrets_are_written():
     g.fail_on["write_secret"] = 500
     status, _ = save(g, audit, secrets=DELETE, login_url="https://other.example.test/token")
     assert status == 503 and ("idp", "refresh_token") not in g.secrets
+
+
+# ------------------------------------------------- HTTP Basic client authentication
+
+def basic_settings(**more):
+    return settings(client_authentication="Basic", client_id=" cid-9 ", auth_request_params="", **more)
+
+
+def test_a_basic_account_stores_the_word_and_the_id_and_answers_without_the_secret():
+    g = Gateway()
+    status, payload = create(g, name="idp", **basic_settings(client_secret_param="left-over"))
+    assert status == 201, payload
+    assert g.accounts["idp"]["client_authentication"] == "basic"
+    assert g.accounts["idp"]["client_id"] == "cid-9"
+    assert not g.accounts["idp"].get("client_secret_param")
+    assert payload["account"]["client_id"] == "cid-9"
+    assert CLIENT_SECRET not in json.dumps(payload) and CLIENT_SECRET not in json.dumps(g.accounts)
+
+
+def test_switching_between_the_methods_blanks_the_other_ones_setting_and_keeps_the_secrets():
+    g = Gateway()
+    create(g, **dict(OAUTH, client_secret_param="sec", refresh_token=REFRESH))
+    assert g.accounts["idp"]["client_authentication"] == "post"
+    status, payload = update(g, **{k: v for k, v in basic_settings(client_secret_param="sec").items()
+                                   if k != "client_secret"})
+    assert status == 200, payload
+    assert g.accounts["idp"]["client_authentication"] == "basic"
+    assert g.accounts["idp"]["client_secret_param"] == ""
+    status, payload = update(g, **{k: v for k, v in settings(client_id="cid-9").items()
+                                   if k != "client_secret"})
+    assert status == 200, payload
+    assert g.accounts["idp"]["client_authentication"] == "post" and g.accounts["idp"]["client_id"] == ""
+    assert g.secrets == {("idp", "client_secret"): CLIENT_SECRET, ("idp", "refresh_token"): REFRESH}
+
+
+@pytest.mark.parametrize("change,words", [
+    ({"client_id": ""}, "client_id: is required"),
+    ({"client_authentication": "jwt"}, "client_authentication: must be one of post, basic"),
+    ({"auth_request_params": '[{"name":"client_id","value":"x"}]'}, "client_id is sent in the Authorization header"),
+])
+def test_a_basic_account_the_endpoint_refuses_writes_nothing(change, words):
+    g = Gateway()
+    body = dict(basic_settings(), name="idp")
+    body.update(change)
+    status, payload = create(g, **body)
+    assert status == 400 and words in message(payload)
+    assert g.accounts == {} and g.secrets == {}

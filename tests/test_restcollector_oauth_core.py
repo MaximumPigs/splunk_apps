@@ -1,7 +1,10 @@
 """Unit tests of the OAuth account type (pure: no Splunk, no network): its settings, the token
 and refresh requests, what is read from the answer, and what a refusal says."""
+import base64
 import json
 import urllib.parse
+import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -185,7 +188,8 @@ def test_values_with_special_characters_are_accepted_and_sent_encoded():
 
 def test_only_the_oauth_settings_are_read_by_an_oauth_account():
     assert set(auth.ACCOUNT_SETTINGS["oauth"]) == {
-        "login_url", "auth_request_params", "client_secret_param", "token_attribute", "auth_header",
+        "login_url", "client_authentication", "client_id", "auth_request_params",
+        "client_secret_param", "token_attribute", "auth_header",
         "authorize_expression", "auth_request_headers", "refresh_token_field",
         "rotate_refresh_token", "refresh_url", "refresh_grant_params"}
     assert auth.TYPE_SECRETS["oauth"] == ("client_secret", "refresh_token")
@@ -351,3 +355,210 @@ def test_the_schema_offers_oauth_with_its_fields_secrets_and_a_flag():
     secrets = {s["name"]: s for s in oauth["secrets"]}
     assert secrets["client_secret"]["required"] and not secrets["refresh_token"]["required"]
     assert "${username}" not in fields["auth_request_headers"]["help"]
+
+
+# ------------------------------------------------- HTTP Basic client authentication
+
+BASIC = {"client_authentication": "basic", "client_id": "cid-1"}
+
+
+def basic_parsed(**more):
+    return parsed(**dict(BASIC, **more))
+
+
+def authorization(prepared):
+    values = [value for name, value in prepared.headers if name.lower() == "authorization"]
+    assert len(values) == 1, prepared.headers
+    return values[0]
+
+
+def decoded(header):
+    """``(id, secret)`` as a token server reads them (RFC 6749, section 2.3.1)."""
+    scheme, _, credential = header.partition(" ")
+    assert scheme == "Basic"
+    left, _, right = base64.b64decode(credential, validate=True).decode("ascii").partition(":")
+    return urllib.parse.unquote_plus(left), urllib.parse.unquote_plus(right)
+
+
+def both_requests(account, secret="the-client-secret", resolver=secret_of):
+    return (auth.build_token_request(account, secret, resolver),
+            auth.build_refresh_request(account, secret, "rt-0001", resolver))
+
+
+def test_the_default_client_authentication_is_form_fields():
+    assert parsed().client_authentication == "post" and parsed().client_id == ""
+    assert parsed(client_authentication=None, client_id=None).client_authentication == "post"
+    assert parsed(client_authentication=" POST ").client_authentication == "post"
+    # The id is not read for form fields: what is left over in it can block nothing.
+    account = parsed(client_id="${secret:x}" + "a" * 2000)
+    assert account.client_id == ""
+
+
+def test_basic_sends_the_header_on_both_requests_and_neither_id_nor_secret_in_the_form():
+    account = basic_parsed(client_authentication=" BASIC ", client_id=" cid-1 ")
+    assert (account.client_authentication, account.client_id) == ("basic", "cid-1")
+    token, refresh = both_requests(account)
+    assert form(token) == [("grant_type", "client_credentials")]
+    assert form(refresh) == [("grant_type", "refresh_token"), ("refresh_token", "rt-0001")]
+    for request in (token, refresh):
+        assert authorization(request) == "Basic " + base64.b64encode(
+            b"cid-1:the-client-secret").decode()
+
+
+def test_the_id_and_secret_are_each_form_encoded_before_they_are_joined():
+    client_id, secret = "a:b c+d%e&f\u00e9", "p:q r+s%t&u\u00fc"
+    account = basic_parsed(client_id=client_id)
+    for request in both_requests(account, secret):
+        assert decoded(authorization(request)) == (client_id, secret)
+
+
+def test_the_other_token_request_headers_go_beside_the_basic_one():
+    account = basic_parsed(auth_request_headers='[{"name":"X-Tenant","value":"t1"}]')
+    for request in both_requests(account):
+        headers = dict(request.headers)
+        assert headers["X-Tenant"] == "t1" and headers["Authorization"].startswith("Basic ")
+
+
+@pytest.mark.parametrize("more,setting,words", [
+    ({"client_id": ""}, "client_id", "is required when client_authentication is basic"),
+    ({"client_id": None}, "client_id", "is required when client_authentication is basic"),
+    ({"client_id": "   "}, "client_id", "is required"),
+    ({"client_id": "a" * 1025}, "client_id", "at most 1024"),
+    ({"client_id": "a\nb"}, "client_id", "control"),
+    ({"client_id": "a\x7fb"}, "client_id", "control"),
+    ({"client_id": "a\x00b"}, "client_id", "NUL"),
+    ({"client_id": "a\ud800"}, "client_id", "surrogate"),
+    ({"client_id": "${secret:id}"}, "client_id", "no placeholders"),
+    ({"client_id": 7}, "client_id", "must be text"),
+    ({"auth_request_params": '[{"name":"grant_type","value":"x"},{"name":"client_id","value":"v"}]'},
+     "auth_request_params", "entry 2: client_id is sent in the Authorization header"),
+    ({"auth_request_params": '[{"name":"client_secret","value":"v"}]'}, "auth_request_params",
+     "entry 1: client_secret is sent in the Authorization header"),
+    ({"refresh_grant_params": '[{"name":"client_id","value":"v"}]'}, "refresh_grant_params",
+     "client_id is sent in the Authorization header"),
+    ({"refresh_grant_params": '[{"name":"client_secret","value":"v"}]'}, "refresh_grant_params",
+     "client_secret is sent in the Authorization header"),
+    ({"client_secret_param": "sec", "auth_request_params": '[{"name":"sec","value":"v"}]'},
+     "auth_request_params", "sec is sent in the Authorization header"),
+    ({"client_secret_param": "sec", "refresh_grant_params": '[{"name":"sec","value":"v"}]'},
+     "refresh_grant_params", "sec is sent in the Authorization header"),
+    ({"client_secret_param": "client_id", "auth_request_params": '[{"name":"client_id","value":"v"}]'},
+     "auth_request_params", "put the client id in client_id"),
+    ({"refresh_grant_params": '[{"name":"refresh_token","value":"v"}]'}, "refresh_grant_params",
+     "added by the app"),
+    ({"auth_request_headers": '[{"name":"X","value":"1"},{"name":"authorization","value":"${secret:a}"}]'},
+     "auth_request_headers", "entry 2: the Authorization header"),
+    ({"auth_request_headers": '[{"name":"Authorization","value":"${secret:a}"}]'},
+     "auth_request_headers", "entry 1: the Authorization header"),
+])
+def test_a_setting_that_basic_cannot_use_is_refused_on_save(more, setting, words):
+    error = refused(**dict(BASIC, **more))
+    assert error.setting == setting and words in error.message
+
+
+@pytest.mark.parametrize("word", ["jwt", "none", "client_secret_basic", "\ud800"])
+def test_an_unknown_client_authentication_is_refused_whatever_else_is_set(word):
+    for more in ({}, {"login_url": "", "auth_request_params": "nope"}):
+        error = refused(client_authentication=word, **more)
+        assert error.setting == "client_authentication"
+
+
+@pytest.mark.parametrize("leftover", ["grant_type", "refresh_token", "a\nb", "\ud800", "x" * 999, 5])
+def test_a_field_name_left_over_from_form_fields_does_not_block_basic(leftover):
+    account = basic_parsed(client_secret_param=leftover)
+    for request in both_requests(account):
+        assert "client_secret" not in dict(form(request))
+
+
+def test_a_left_over_refresh_token_name_does_not_refuse_a_refresh_token_grant():
+    params = '[{"name":"grant_type","value":"refresh_token"},{"name":"refresh_token","value":"${secret:r}"}]'
+    account = basic_parsed(client_secret_param="refresh_token", auth_request_params=params)
+    request = auth.build_token_request(account, "the-client-secret", secret_of)
+    assert ("refresh_token", "S-r") in form(request)
+
+
+def test_form_fields_may_still_hold_a_client_id_in_the_parameters():
+    account = parsed(client_id="ignored", auth_request_params='[{"name":"client_id","value":"abc"}]',
+                     auth_request_headers='[{"name":"Authorization","value":"${secret:a}"}]')
+    request = auth.build_token_request(account, "the-client-secret", secret_of)
+    assert form(request) == [("client_id", "abc"), ("client_secret", "the-client-secret")]
+    assert authorization(request) == "S-a"
+
+
+@pytest.mark.parametrize("setting", ["auth_request_params", "refresh_grant_params"])
+@pytest.mark.parametrize("name", ["client_id", "client_secret"])
+def test_a_name_from_a_secret_that_basic_sends_in_the_header_is_refused_at_run_time(setting, name):
+    account = basic_parsed(**{setting: '[{"name":"${secret:n}","value":"v"}]'})
+    with pytest.raises(core.SettingError) as info:
+        if setting == "auth_request_params":
+            auth.build_token_request(account, "the-client-secret", lambda _: name)
+        else:
+            auth.build_refresh_request(account, "the-client-secret", "rt", lambda _: name)
+    assert info.value.setting == setting and "Authorization header" in info.value.message
+    assert "the-client-secret" not in str(info.value)
+
+
+def test_a_secret_that_cannot_be_encoded_is_refused_not_a_crash():
+    account = basic_parsed()
+    for build in (lambda: auth.build_token_request(account, "bad\ud800secret", secret_of),
+                  lambda: auth.build_refresh_request(account, "bad\ud800secret", "rt", secret_of)):
+        with pytest.raises(core.SettingError) as info:
+            build()
+        assert info.value.setting == "client_secret" and "surrogate" in info.value.message
+        assert "bad" not in info.value.message
+
+
+def test_invalid_client_says_where_to_look_and_that_the_other_method_exists():
+    exc = core.HTTPStatusError(401, [], b'{"error":"invalid_client"}')
+    post = auth.oauth_refusal(exc, "idp", False, "post")
+    assert post == ("the token request was refused (HTTP 401, invalid_client); check the client "
+                    "secret of the account idp and the client id in its token request parameters, "
+                    "and whether the server wants client_authentication = basic")
+    basic = auth.oauth_refusal(exc, "idp", True, "basic")
+    assert basic == ("the refresh request was refused (HTTP 401, invalid_client); check the client "
+                     "secret and the Client ID of the account idp, and whether the server wants "
+                     "client_authentication = post")
+
+
+def test_the_username_placeholder_advice_covers_basic():
+    error = refused(auth_request_params='[{"name":"a","value":"${username}"}]', **BASIC)
+    assert "client_id when client_authentication is basic" in error.message
+
+
+def test_the_schema_shows_the_id_for_basic_and_the_field_name_for_form_fields():
+    types = {t["id"]: t for t in accountscore.account_schema()["types"]}
+    settings = {s["name"]: s for s in types["oauth"]["settings"]}
+    choice = settings["client_authentication"]
+    assert choice["kind"] == "choice" and choice["default"] == "post" and not choice["required"]
+    assert [pair[0] for pair in choice["choices"]] == ["post", "basic"]
+    assert choice["label"] == "Client authentication"
+    assert settings["client_id"]["when"] == {"client_authentication": ["basic"]}
+    assert settings["client_id"]["required"] and settings["client_id"]["max_length"] == 1024
+    assert settings["client_secret_param"]["when"] == {"client_authentication": ["post"]}
+
+
+@pytest.mark.parametrize("new_url,carried", [
+    ("https://idp.example.test/elsewhere", True),
+    ("https://other.example.test/oauth/token", False),
+    ("https://idp.example.test:8443/oauth/token", False),
+])
+def test_the_credential_does_not_follow_a_redirect_to_another_host_or_port(new_url, carried):
+    prepared = auth.build_token_request(basic_parsed(), "the-client-secret", secret_of)
+    request = urllib.request.Request(prepared.url, data=prepared.body, method=prepared.method)
+    for name, value in prepared.headers:
+        request.add_header(name, value)
+    followed = http.SafeRedirectHandler().redirect_request(request, None, 303, "See Other", {}, new_url)
+    assert ("Authorization" in dict(followed.header_items())) is carried and followed.data is None
+
+
+def test_the_readme_and_the_conf_spec_describe_both_methods():
+    app = Path(__file__).resolve().parents[1] / "apps" / "restcollector"
+    readme = (app / "README.md").read_text(encoding="utf-8")
+    spec = (app / "README" / "restcollector_accounts.conf.spec").read_text(encoding="utf-8")
+    assert "\nclient_authentication = post | basic\n" in spec and "\nclient_id = <string>\n" in spec
+    assert "`client_authentication`" in readme and "`client_id`" in readme
+    assert "HTTP Basic client authentication is not built" not in readme
+    # The messages the README quotes are the ones the code builds.
+    exc = core.HTTPStatusError(401, [], b'{"error":"invalid_client"}')
+    for method in ("post", "basic"):
+        assert auth.oauth_refusal(exc, "idp", False, method) in readme

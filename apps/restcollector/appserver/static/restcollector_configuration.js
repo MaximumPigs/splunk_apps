@@ -644,10 +644,16 @@ require([
             form.values[setting.name] = $select.val();
             if (decidesWhatShows(typeOf(form.auth), setting.name)) {
                 // A refusal of the last save spoke of the fields as they were: its banner and
-                // what it said of the secret go; a problem of another field stays.
+                // what it said of the secret go. What it said beside a setting is checked again,
+                // so it goes too unless the page finds the same fault itself. A field with no
+                // message is not told anything new.
                 form.$error.text('');
                 $.each(typeOf(form.auth).secrets || [], function (i, secret) { showProblem(form, secret.name, ''); });
                 applyVisibility(form);
+                $.each(typeOf(form.auth).settings || [], function (i, item) {
+                    var entry = form.fields[item.name];
+                    if (entry && entry.$error.text()) { recheck(form, item.name); }
+                });
             }
             recheck(form, setting.name);
         });

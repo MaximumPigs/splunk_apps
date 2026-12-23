@@ -379,6 +379,61 @@ def test_an_oauth_account_is_made_with_the_rotation_box_and_no_secret_is_shown(
     assert page_log(page).page_errors == []
 
 
+def test_an_oauth_account_that_uses_http_basic_is_made_and_moved_back_to_form_fields(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("oauth")
+    choice = page.locator("#rc-f-client_authentication")
+    expect(choice).to_have_value("post")
+    expect(page.locator("#rc-f-client_id")).to_be_hidden()
+    expect(page.locator("#rc-f-client_secret_param")).to_be_visible()
+    choice.select_option("basic")
+    expect(page.locator("#rc-f-client_id")).to_be_visible()
+    expect(page.locator("#rc-f-client_secret_param")).to_be_hidden()
+    expect(page.locator('label[for="rc-f-client_id"]')).to_have_text("Client ID (required)")
+    page.locator("#rc-f-login_url").fill("https://idp.example.test/oauth/token")
+    page.locator("#rc-f-client_secret").fill(CLIENT_SECRET)
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator("#rc-f-client_id-error")).to_have_text("Client ID is required.")
+    assert accounts.stanza(name) is None
+    page.locator("#rc-f-client_id").fill("splktest-client")
+    # The id typed where it went before: the server refuses it, beside the field.
+    params = page.locator("#rc-f-auth_request_params")
+    params.fill('[{"name": "client_id", "value": "splktest-client"}]')
+    page.locator(ROOT + " .rc-save").click()
+    refusal = page.locator("#rc-f-auth_request_params-error")
+    expect(refusal).to_contain_text("client_id is sent in the Authorization header")
+    shot(page, "configuration-account-form-oauth-basic-refused")
+    # With form fields the parameter is fine, and what was said of it goes.
+    choice.select_option("post")
+    expect(refusal).to_have_text("")
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    choice.select_option("basic")
+    params.fill("")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Created the account "%s".' % name)
+    stored = accounts.stanza(name)
+    assert stored["client_authentication"] == "basic" and stored["client_id"] == "splktest-client"
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    _row(page, name).locator(".rc-edit").click()
+    expect(choice).to_have_value("basic")
+    expect(page.locator("#rc-f-client_id")).to_have_value("splktest-client")
+    expect(page.locator("#rc-f-client_secret")).to_have_value("")
+    choice.select_option("post")
+    page.locator(ROOT + " .rc-save").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Saved the account "%s".' % name)
+    stored = accounts.stanza(name)
+    assert stored["client_authentication"] == "post" and not stored.get("client_id")
+    assert accounts.secret_names(name) == ["client_secret"]
+    assert CLIENT_SECRET not in page.content()
+    assert page_log(page).page_errors == []
+
+
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_a_stored_refresh_token_is_deleted_from_the_keyboard_when_the_account_is_saved(
         sandbox, web, accounts, shot, theme):

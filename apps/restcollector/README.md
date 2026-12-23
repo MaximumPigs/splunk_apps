@@ -1260,10 +1260,42 @@ login_url = https://idp.example.com/oauth/token
 auth_request_params = [{"name":"grant_type","value":"client_credentials"},{"name":"client_id","value":"my-client"}]
 ```
 
+**Client authentication.** `client_authentication` ("Client authentication" on the page) says how the
+client id and client secret reach the token server, in the token request and in the refresh request:
+
+* `post`, the default ("Form fields (client_secret_post)"): as form fields. You put the client id in
+  `auth_request_params` (and in `refresh_grant_params` if the server wants it on a refresh), and the
+  app adds the client secret.
+* `basic` ("HTTP Basic header (client_secret_basic)"): in the header `Authorization: Basic
+  <credential>`. Set `client_id` ("Client ID" on the page, shown for this choice only; required, up
+  to 1024 characters, no `${...}`). Neither is sent as a form field, and `client_secret_param` is not
+  used.
+
+Use what the API's documentation says; when it says nothing, start with `post`.
+
+```
+[idp_basic]
+authentication = oauth
+login_url = https://idp.example.com/oauth/token
+client_authentication = basic
+client_id = my-client
+```
+
+The credential is the client id and the client secret, each form-urlencoded (a space as `+`), joined
+with `:` and then base64-encoded, as RFC 6749 section 2.3.1 says. A server that does not decode the
+two parts again refuses an id or secret holding anything but letters, digits and `_ . - ~`.
+
+A request uses one method only (RFC 6749, section 2.3), so with `basic` these are refused when the
+account is saved: a `client_id` or `client_secret` field, or one named as the `client_secret_param`
+sent with that save, in `auth_request_params` or `refresh_grant_params`; and an `Authorization`
+header in `auth_request_headers`. To move an account from `post` to `basic`, take the client id out
+of the request parameters (both lists), type it into Client ID, choose HTTP Basic and save. The
+client secret and the refresh token are kept.
+
 The client secret is stored with the endpoint (`"client_secret": "..."`; see "Accounts") and is never
 returned. **The token request** is a POST to `login_url`, form-encoded, whose fields are
 `auth_request_params` (a JSON array of name and value objects, up to 50; blank sends
-`grant_type=client_credentials`; the client id goes here) and then the client secret, which the app
+`grant_type=client_credentials`; with `post` the client id goes here) and then, with `post`, the client secret, which the app
 adds itself under the name `client_secret_param` (default `client_secret`; it cannot be `refresh_token`). A parameter with that name is
 refused when the account is saved, as is one that repeats a name, and so is a run whose `${secret:...}` in a parameter name comes out as that name. `auth_request_headers` are sent with
 the token and refresh requests only.
@@ -1271,7 +1303,8 @@ the token and refresh requests only.
 **Refresh.** When the account holds a `refresh_token` secret (an administrator may set one on the
 account), a run asks for its token with a **refresh request**: a POST to `refresh_url` (default
 `login_url`) with `refresh_grant_params` (blank sends `grant_type=refresh_token`), then the stored
-`refresh_token=` and the client secret, as RFC 6749 section 6 asks of a confidential client. If the
+`refresh_token=`. The client authenticates as in the token request (with `post` the client secret
+follows as a form field; with `basic` the header is sent), as RFC 6749 section 6 asks of a confidential client. If the
 server refuses the refresh token (HTTP 400, 401 or 403) the run logs one WARNING (`the stored refresh
 token of the account idp was refused (HTTP 401, invalid_token); getting a token with auth_request_params
 instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
@@ -1477,9 +1510,9 @@ has no password or no secret that the run uses (`the account orders_api has no p
 it on the account`), the secrets could not be read (with the HTTP status), the sign-in was
 refused (the line names the account whose user name and password to check), the token was not found where `token_attribute` or `token_from_header`
 says (or is empty, over 8192 characters or holds a character a header cannot carry),
-or the sign-in response is over 1 MiB. For `token`: a missing token names the account (`the account keyed has no secret api_token; set it on the account (see the README's Accounts)`), and a stored token that cannot be sent says why (`the API token of the account keyed cannot be used: it is blank; paste the token; set it again on the account`); both end the run before any request. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
+or the sign-in response is over 1 MiB. For `token`: a missing token names the account (`the account keyed has no secret api_token; set it on the account (see the README's Accounts)`), and a stored token that cannot be sent says why (`the API token of the account keyed cannot be used: it is blank; paste the token; set it again on the account`); both end the run before any request. For `hmac`: a missing key names the account (`the account signer has no secret hmac_key; set it on the account (see the README's Accounts)`) and ends the run before any request. For `oauth`: a missing client secret names the account; a refused token request says `the token request was refused (HTTP 401, invalid_client); check the client secret of the account idp and the client id in its token request parameters, and whether the server wants client_authentication = basic`, or for an account with `client_authentication = basic` `the token request was refused (HTTP 401, invalid_client); check the client secret and the Client ID of the account idp, and whether the server wants client_authentication = post` (the error code is repeated only when it is one of `invalid_client`, `invalid_grant`, `unauthorized_client`, `invalid_scope`, `invalid_request`, `unsupported_grant_type`, `access_denied` or `invalid_token`; `error_description` is never read, and any other answer gives the status only); a token or refresh token that is empty, over 8192 characters or holds a character a header cannot carry names `token_attribute` or `refresh_token_field`; an answer over 64 KiB or one that is not a JSON object is refused.
 
-Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client secret is always sent as a form field (HTTP Basic client authentication is not built), and the token is not refreshed early from `expires_in` (only on a 401).
+Out of scope for now: a signing scheme that needs more than one HMAC over a string (for example AWS Signature Version 4, which derives a key and signs headers). For `oauth`, the client authenticates with its secret only (not with a signed JWT or a client certificate), and the token is not refreshed early from `expires_in` (only on a 401).
 
 ## What a role needs
 
@@ -1634,6 +1667,10 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
 * **The password is sent only to `login_url`** (`https://`, certificate verified,
   never redirected with its body), and the token only to the collect URL's host: the
   authentication header is dropped when a redirect leaves the host or port.
+* **An OAuth client secret** is sent only with the token and refresh requests (to `login_url` and
+  `refresh_url`): as a form field or, with `client_authentication = basic`, in their `Authorization`
+  header. Base64 hides nothing, so that credential is masked like the secret. A redirect that leaves
+  the host or port drops the header; one on the same host and port carries it.
 * **An API token** (`token` account) is sent only with the collect and discover requests (and
   wherever you write `${token}` in them): in its header, which is dropped when a redirect leaves the
   host or port, or in the body, which is never sent on with a redirect. It is stored in
