@@ -3,6 +3,8 @@
 These exercise the pure core only, so they run without Splunk or splunklib.
 """
 
+import collections
+import itertools
 import re
 
 import pytest
@@ -1098,13 +1100,22 @@ def test_a_zone_that_changes_at_midnight_gets_one_bucket_per_local_day():
     assert len(ext) == 6
 
 
-def test_a_zone_that_falls_back_at_midnight_uses_the_first_midnight():
+def test_a_zone_that_falls_back_at_midnight_uses_the_second_midnight():
     def havana(moment):
         return 3600 if moment < 3 * DAY else 0
-    # Local 00:00 of day 3 happens twice (at 2 * DAY + 82800 ... and 3 * DAY); first one wins.
-    grid = build_grid([0], DAY, range_end=5 * DAY, utc_offset=havana)
-    assert grid == sorted(set(grid))
-    assert len(grid) == len(set(grid))
+    # Local 00:00 of day 3 happens twice, at 3 * DAY - 3600 and at 3 * DAY; bin
+    # labels the day with the second (seen for the Azores, October 2026).
+    grid = build_grid([-3600], DAY, range_end=5 * DAY, utc_offset=havana)
+    assert grid == [-3600, DAY - 3600, 2 * DAY - 3600, 3 * DAY, 4 * DAY]
+
+
+def test_a_repeated_wall_time_other_than_midnight_keeps_its_first_occurrence():
+    london = _zone_offset("Europe/London")
+    # Rows at 01:00 local. 01:00 of 25 October happens twice; only a midnight
+    # takes the second.
+    real = [LONDON[("oct", 24)] + HOUR, LONDON[("oct", 26)] + HOUR]
+    grid = build_grid(real, DAY, utc_offset=london)
+    assert grid == [real[0], LONDON[("oct", 25)] + HOUR, real[1]]
 
 
 def test_a_far_start_with_a_zone_still_trips_the_bucket_limit_lazily():
@@ -1319,6 +1330,188 @@ def test_rows_on_london_midnight_on_both_sides_of_the_change_are_still_stepped_l
     real = [LONDON[("oct", 23)], LONDON[("oct", 26)]]
     grid = build_grid(real, DAY, range_end=LONDON[("oct", 28)], utc_offset=london)
     assert grid == [LONDON[("oct", d)] for d in range(23, 28)]
+
+
+# ---------------------------------------------------------------------------
+# A span left out is worked out in days across a clock change (item 377)
+# ---------------------------------------------------------------------------
+
+# More London local midnights, around the clocks going forward on 29 Mar 2026.
+LONDON_SPRING = {
+    ("mar", 16): 1773619200, ("mar", 23): 1774224000, ("apr", 6): 1775430000,
+    ("apr", 13): 1776034800, ("apr", 20): 1776639600,
+}
+# 29 Oct 2026, 00:00 in London.
+LONDON_OCT_29 = 1793232000
+
+
+def _day_rows(times):
+    return [{"_time": str(moment), "host": "a", "count": "1"} for moment in times]
+
+
+def _filled(result):
+    return [int(r["_time"]) for r in result.records if r["count"] == "0"]
+
+
+@pytest.mark.parametrize("times,span,filled", [
+    # The 23-hour day: no 28 March 23:00.
+    ([LONDON[("mar", 28)], LONDON[("mar", 29)], LONDON[("mar", 30)]], DAY, []),
+    # The 25-hour day is the only one-day gap beside a three-day one.
+    ([LONDON[("oct", 25)], LONDON[("oct", 26)], LONDON_OCT_29], DAY,
+     [LONDON[("oct", 27)], LONDON[("oct", 28)]]),
+    # Weekly rows: the week of the change is an hour short.
+    ([LONDON_SPRING[("mar", 16)], LONDON_SPRING[("mar", 23)], LONDON[("mar", 30)],
+      LONDON_SPRING[("apr", 20)]], WEEK,
+     [LONDON_SPRING[("apr", 6)], LONDON_SPRING[("apr", 13)]]),
+], ids=["spring-days", "autumn-days", "weeks"])
+def test_a_left_out_span_is_counted_in_local_days_across_a_clock_change(times, span, filled):
+    london = parse_splunk_tz(_captured_tz("london"))
+    result = fill(_day_rows(times), ["host"], utc_offset=london)
+    assert result.span == span
+    assert _filled(result) == filled
+    assert result.off_grid_count == 0
+    assert result == fill(_day_rows(times), ["host"], span=span, utc_offset=london)
+
+
+@pytest.mark.parametrize("days", [(23, 24, 25), (24, 25)])
+def test_a_midnight_the_clocks_skip_is_still_one_day(days):
+    """Cairo goes forward at midnight, so bin labels 24 April at 01:00.
+
+    24 to 25 April is then 23 hours, in seconds and on the wall clock alike.
+    """
+    cairo = _zone_offset("Africa/Cairo")
+    midnights = {23: 1776895200, 24: 1776981600, 25: 1777064400}
+    result = fill(_day_rows(midnights[d] for d in days), ["host"], utc_offset=cairo)
+    assert result.span == DAY
+    assert _filled(result) == []
+    assert result.off_grid_count == 0
+
+
+def test_a_given_day_span_gets_no_off_grid_count_after_a_skipped_midnight():
+    cairo = _zone_offset("Africa/Cairo")
+    assert _offgrid([1776981600, 1777064400], DAY, cairo) == (0, None)
+
+
+def _raising_offset(moment):
+    raise OverflowError("no such date")
+
+
+@pytest.mark.parametrize("utc_offset", [None, _raising_offset, lambda moment: None],
+                         ids=["no-zone", "raises", "no-answer"])
+def test_without_a_usable_zone_one_short_gap_is_still_a_day_or_a_week(utc_offset):
+    days = [LONDON[("mar", 28)], LONDON[("mar", 29)], LONDON[("mar", 30)]]
+    assert fill(_day_rows(days), ["host"], utc_offset=utc_offset).span == DAY
+    weeks = [LONDON_SPRING[("mar", 16)], LONDON_SPRING[("mar", 23)], LONDON[("mar", 30)],
+             LONDON_SPRING[("apr", 20)]]
+    assert fill(_day_rows(weeks), ["host"], utc_offset=utc_offset).span == WEEK
+    autumn = [LONDON[("oct", 25)], LONDON[("oct", 26)], LONDON_OCT_29]
+    assert fill(_day_rows(autumn), ["host"], utc_offset=utc_offset).span == DAY
+
+
+@pytest.mark.parametrize("first,last", [(27, 30), (23, 27)], ids=["spring", "autumn"])
+def test_rows_binned_in_utc_days_still_infer_a_day_for_a_london_user(first, last):
+    london = parse_splunk_tz(_captured_tz("london"))
+    # UTC midnights: 1 March 2026 is 1772323200, 1 October 1790812800.
+    base = 1772323200 if first == 27 else 1790812800
+    days = [base + (d - 1) * DAY for d in (first, first + 1, last)]
+    for times in (days, [days[0], days[-1]]):
+        result = fill(_day_rows(times), ["host"], utc_offset=london)
+        assert result.span == (DAY if len(times) == 3 else (last - first) * DAY)
+        assert all(moment % DAY == 0 for moment in _filled(result))
+
+
+def test_utc_days_two_apart_across_the_change_keep_utc_midnight():
+    london = parse_splunk_tz(_captured_tz("london"))
+    times = [UTC_OCT[20], UTC_OCT[21], UTC_OCT[23], UTC_OCT[24], UTC_OCT[26], UTC_OCT[27]]
+    result = fill(_day_rows(times), ["host"], utc_offset=london)
+    assert result.span == DAY
+    assert _filled(result) == [UTC_OCT[22], UTC_OCT[25]]
+
+
+# The clocks went forward in London at 01:00 UTC on 29 Mar 2026; a row an hour before.
+BEFORE_SPRING = 1774746000 - 3600
+H23 = 23 * 3600
+
+
+@pytest.mark.parametrize("hours,zone", [
+    ((0, 23), "utc"),
+    ((-46, -23, 0, 46, 69), "london"),
+    # The one 23-hour gap spans the change, but 46 hours beside it is no number of days.
+    ((0, 23, 69), "london"),
+    ((0, 23, 115), "london"),
+    ((0, 23, 69), None),
+    ((0, 23, 115), None),
+    # Two short gaps cannot both be the one time a year the clocks go forward.
+    ((0, 23, 70), None),
+])
+def test_rows_really_binned_at_23_hours_still_infer_23_hours(hours, zone):
+    offset = parse_splunk_tz(_captured_tz(zone)) if zone else None
+    times = [BEFORE_SPRING + h * 3600 for h in hours]
+    assert infer_span(times, offset) == H23
+
+
+def test_fill_infers_the_span_with_the_searchs_timezone():
+    """Two rows 23 hours apart are a day only where the clocks changed between them.
+
+    Without the zone they are one day anywhere, so this fails if fill drops it.
+    """
+    rows = _day_rows([LONDON[("mar", 29)], LONDON[("mar", 30)]])
+    assert fill(rows, ["host"], utc_offset=parse_splunk_tz(_captured_tz("utc"))).span == H23
+    assert fill(rows, ["host"], utc_offset=parse_splunk_tz(_captured_tz("london"))).span == DAY
+
+
+def test_a_short_day_beside_a_gap_of_whole_days_is_still_a_day():
+    # 23 days are also 24 times 23 hours, which must not pass for a 23-hour bin.
+    london = parse_splunk_tz(_captured_tz("london"))
+    times = [LONDON[("mar", 29)], LONDON[("mar", 30)], LONDON[("mar", 30)] + 23 * DAY]
+    assert infer_span(times, london) == DAY
+
+
+def test_two_equal_gaps_are_the_rows_own_width_even_across_a_change():
+    # 73 hours is three London days over the clocks going back, but not twice running.
+    london = parse_splunk_tz(_captured_tz("london"))
+    october = LONDON[("oct", 25)]
+    assert infer_span([october + n * 73 * 3600 for n in range(3)], london) == 73 * 3600
+
+
+def test_without_a_zone_a_gap_no_clock_shift_explains_is_left_as_it_is():
+    assert infer_span([0, DAY - 1000]) == DAY - 1000
+
+
+def test_other_widths_are_inferred_as_before_across_a_change():
+    london = parse_splunk_tz(_captured_tz("london"))
+    october = 1792882800                     # 25 Oct 00:00 in London
+    assert infer_span([october + n * 25 * 3600 for n in range(3)], london) == 25 * 3600
+    assert infer_span([BEFORE_SPRING + n * 36 * 3600 for n in range(3)], london) == 36 * 3600
+    assert infer_span([BEFORE_SPRING + n * 3600 for n in range(5)], london) == 3600
+    assert infer_span([BEFORE_SPRING + n * 0.5 for n in range(3)], london) == 0.5
+
+
+@pytest.mark.parametrize("zone", [None, "captured", "fixed"])
+def test_inferring_from_extreme_times_raises_nothing(zone):
+    offset = {None: None, "captured": parse_splunk_tz(_captured_tz("london")),
+              "fixed": lambda moment: 0}[zone]
+    assert infer_span([-1.7e308, 1.7e308], offset) is None
+    assert infer_span([5.0, 5.0], offset) is None
+    assert infer_span([0, 1.7976931348623157e308], offset) > 0
+    assert infer_span([-1e300, 0, 1e300], offset) == 1e300
+
+
+@pytest.mark.parametrize("first_utc_midnight", [1774137600, 1792281600],
+                         ids=["spring-fortnight", "autumn-fortnight"])
+def test_any_two_or_three_london_days_of_a_fortnight_infer_the_calendars_gap(first_utc_midnight):
+    london = parse_splunk_tz(_captured_tz("london"))
+    midnights = []
+    for day in range(14):
+        utc_midnight = first_utc_midnight + day * DAY
+        midnights.append(int(utc_midnight - london(utc_midnight - 3600)))
+    for size in (2, 3):
+        for picked in itertools.combinations(range(14), size):
+            gaps = collections.Counter(b - a for a, b in zip(picked, picked[1:]))
+            days = max(gaps.items(), key=lambda item: (item[1], -item[0]))[0]
+            rows = _day_rows(midnights[i] for i in picked)
+            left_out = fill(rows, ["host"], utc_offset=london)
+            assert left_out == fill(rows, ["host"], span=days * DAY, utc_offset=london), picked
 
 
 # ---------------------------------------------------------------------------
@@ -2487,3 +2680,186 @@ def test_a_hostile_number_cut_to_fit_is_marked_as_cut_and_the_inferred_note_stay
     assert "(inferred) apart," in text, text
     assert all(part.endswith("...") for part in
                (text.split("span=")[1].split(" ")[0], text.split("span=")[2].split(" ")[0])), text
+
+
+# ---------------------------------------------------------------------------
+# Real rows on a day whose midnight was skipped, and a midnight that happens
+# twice (item 378)
+# ---------------------------------------------------------------------------
+
+# The labels `bin _time span=1d` gave on the dev Splunk. Cairo's clocks go
+# forward at midnight on 24 April 2026 and Santiago's on 6 September, so those
+# days start at 01:00; the Azores have two midnights on 25 October.
+CAIRO = {23: 1776895200, 24: 1776981600, 25: 1777064400, 26: 1777150800,
+         27: 1777237200, 28: 1777323600}
+SANTIAGO = {5: 1788580800, 6: 1788667200, 7: 1788750000, 8: 1788836400,
+            9: 1788922800}
+AZORES_OCT = {24: 1792800000, 25: 1792890000, 26: 1792976400}
+
+
+@pytest.mark.parametrize("zone,days,real", [
+    ("Africa/Cairo", CAIRO, (24, 27)),
+    ("Africa/Cairo", CAIRO, (23, 24, 27)),
+    ("America/Santiago", SANTIAGO, (5, 6, 9)),
+    ("Atlantic/Azores", AZORES_OCT, (24, 26)),
+])
+def test_filled_days_between_real_rows_sit_where_bin_puts_them(zone, days, real):
+    offset = _zone_offset(zone)
+    rows = [days[d] for d in real]
+    grid = build_grid(rows, DAY, utc_offset=offset)
+    assert grid == [days[d] for d in range(real[0], real[-1] + 1)]
+    assert _offgrid(rows, DAY, offset) == (0, None)
+
+
+def test_end_from_a_row_on_the_short_day_adds_midnights():
+    cairo = _zone_offset("Africa/Cairo")
+    grid = build_grid([CAIRO[23], CAIRO[24]], DAY, range_end=CAIRO[28], utc_offset=cairo)
+    assert grid == [CAIRO[d] for d in (23, 24, 25, 26, 27)]
+
+
+def test_start_from_a_first_row_on_the_short_day_adds_midnights():
+    cairo = _zone_offset("Africa/Cairo")
+    grid = build_grid([CAIRO[24]], DAY, range_start=CAIRO[23] - DAY, utc_offset=cairo)
+    assert grid == [CAIRO[23] - DAY, CAIRO[23], CAIRO[24]]
+
+
+def test_a_missing_short_day_is_filled_at_the_moment_of_the_change():
+    cairo = _zone_offset("Africa/Cairo")
+    grid = build_grid([CAIRO[23], CAIRO[25]], DAY, utc_offset=cairo)
+    assert grid == [CAIRO[23], CAIRO[24], CAIRO[25]]
+
+
+def test_a_start_inside_the_repeated_hour_adds_no_day_before_it():
+    # 00:00 of 25 October happens at 1792886400 and again at 1792890000, which
+    # is where the day is labelled. A start between them is before that label,
+    # so the day is added, but not 24 October: timechart starts at the 25th.
+    azores = _zone_offset("Atlantic/Azores")
+    grid = build_grid([AZORES_OCT[26]], DAY, range_start=1792888200, utc_offset=azores)
+    assert grid == [AZORES_OCT[25], AZORES_OCT[26]]
+
+
+def test_a_span_left_out_around_a_skipped_midnight_fills_the_same_days():
+    cairo = _zone_offset("Africa/Cairo")
+    rows = _day_rows(CAIRO[d] for d in (23, 24, 27))
+    left_out = fill(rows, ["host"], utc_offset=cairo)
+    given = fill(rows, ["host"], span=DAY, utc_offset=cairo)
+    assert left_out.span == DAY
+    assert _filled(left_out) == _filled(given)
+    assert [int(float(r["_time"])) for r in left_out.records] == [
+        CAIRO[d] for d in (23, 24, 25, 26, 27)]
+    assert left_out.off_grid_count == 0
+
+
+def test_weekly_rows_from_the_short_day_are_filled_on_midnight():
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    cairo = _zone_offset("Africa/Cairo")
+    zone = zoneinfo.ZoneInfo("Africa/Cairo")
+    later = [int(datetime(2026, 5, d, tzinfo=zone).timestamp()) for d in (1, 8, 15, 22)]
+    grid = build_grid([CAIRO[24], later[-1]], WEEK, utc_offset=cairo)
+    assert grid == [CAIRO[24]] + later
+
+
+def test_new_york_days_read_in_santiago_keep_fixed_steps():
+    # The 6 September row is the very moment of Santiago's change, so alone it
+    # reads as a Santiago day; the 9 September one shows the rows are not.
+    santiago = _zone_offset("America/Santiago")
+    new_york = [SANTIAGO[5] + i * DAY for i in range(5)]
+    grid = build_grid([new_york[0], new_york[1], new_york[4]], DAY, utc_offset=santiago)
+    assert grid == new_york
+
+
+def _daily_at_one(zone_name, month, days):
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    zone = zoneinfo.ZoneInfo(zone_name)
+    return [int(datetime(2026, month, d, 1, tzinfo=zone).timestamp()) for d in days]
+
+
+@pytest.mark.parametrize("zone,month,short", [
+    ("Africa/Cairo", 4, 24), ("America/Santiago", 9, 6),
+])
+def test_rows_kept_at_one_in_the_morning_stay_there_around_a_skipped_midnight(
+        zone, month, short):
+    # A report that runs at 01:00 has a row on the very moment of the change.
+    # It is no midnight: the other rows are at 01:00 too.
+    offset = _zone_offset(zone)
+    days = _daily_at_one(zone, month, range(short - 4, short + 6))
+    wrong = []
+    for count in (2, 3, 4):
+        for pick in itertools.combinations(range(1, 9), count):
+            rows = [days[i] for i in pick]
+            for start, end, low, high in ((None, None, pick[0], pick[-1]),
+                                          (days[0], days[-1], 0, len(days) - 2)):
+                grid = build_grid(rows, DAY, range_start=start, range_end=end,
+                                  utc_offset=offset)
+                if grid != days[low:high + 1]:
+                    wrong.append((pick, start, end, grid))
+            if _offgrid(rows, DAY, offset) != (0, None):
+                wrong.append((pick, "off grid"))
+    assert not wrong, "%d wrong, first: %r" % (len(wrong), wrong[0])
+    # 23 hours apart in seconds, a day on the clock.
+    assert infer_span(days[3:5], offset) == DAY
+
+
+def test_one_row_at_another_hour_does_not_stop_the_short_day_reading_as_midnight():
+    cairo = _zone_offset("Africa/Cairo")
+    stray = _daily_at_one("Africa/Cairo", 4, [20])
+    rows = stray + [CAIRO[23], CAIRO[24], CAIRO[27]]
+    grid = build_grid(rows, DAY, utc_offset=cairo)
+    assert grid[-5:] == [CAIRO[d] for d in (23, 24, 25, 26, 27)]
+
+
+def _bin_day_labels(zone_name):
+    """date -> the label `bin span=1d` gives that day, without the core.
+
+    The second midnight where there are two; where there is none, the moment
+    of the change, which is what zoneinfo's fold=0 gives for a skipped time.
+    """
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime
+    zone = zoneinfo.ZoneInfo(zone_name)
+
+    def label(day):
+        midnight = datetime(day.year, day.month, day.day)
+        moments = [int(midnight.replace(tzinfo=zone, fold=fold).timestamp())
+                   for fold in (0, 1)]
+        real = [m for m in moments
+                if datetime.fromtimestamp(m, zone).replace(tzinfo=None) == midnight]
+        return max(real) if real else moments[0]
+    return label
+
+
+@pytest.mark.parametrize("zone", [
+    "Africa/Cairo", "America/Santiago", "Atlantic/Azores", "Asia/Beirut",
+    "Europe/London", "America/Nuuk",
+])
+def test_every_pick_of_days_around_a_change_fills_to_the_days_bin_labels(zone):
+    from datetime import date, timedelta
+    offset = _zone_offset(zone)
+    label = _bin_day_labels(zone)
+    year = [date(2026, 1, 1) + timedelta(days=i) for i in range(365)]
+    changes = [d for d in year if label(d + timedelta(days=1)) - label(d) != DAY]
+    assert changes, "no clock change found: the sweep would test nothing"
+
+    wrong = []
+    for change in changes:
+        days = [label(change + timedelta(days=i)) for i in range(-4, 6)]
+        for count in (1, 2, 3):
+            # Positions in `days`, keeping two clear at each end for start/end.
+            for pick in itertools.combinations(range(2, 8), count):
+                rows = [days[i] for i in pick]
+                cases = (
+                    (None, None, pick[0], pick[-1]),
+                    (days[0], None, 0, pick[-1]),
+                    (None, days[-1], pick[0], len(days) - 2),
+                    (days[1] + 7200, days[-2] + 1, 1, len(days) - 2),
+                )
+                for start, end, low, high in cases:
+                    grid = build_grid(rows, DAY, range_start=start, range_end=end,
+                                      utc_offset=offset)
+                    if grid != days[low:high + 1]:
+                        wrong.append((rows, start, end, grid))
+                if _offgrid(rows, DAY, offset) != (0, None):
+                    wrong.append((rows, "off grid"))
+    assert not wrong, "%d wrong, first: %r" % (len(wrong), wrong[0])

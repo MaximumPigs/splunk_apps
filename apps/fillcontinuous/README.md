@@ -89,7 +89,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width. Fixed-width units only: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used. |
+| `span` | inferred | Bucket width. Fixed-width units only: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`. When omitted, the most common gap between buckets is used, counted in whole days across a clock change (see below). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -186,8 +186,41 @@ another timezone, such as a summary index written by a search in UTC and read by
 a London user, show it: two of them a whole number of 24-hour days apart across
 the change. Then the filled rows are stepped in fixed seconds, so they stay on
 the same UTC midnight as the real ones. When every real row is on one side of the
-change, the results cannot show this, and buckets added past it by `start=` or
-`end=` follow the search's timezone.
+change, or, where the change skips midnight, the last one is exactly on the
+moment of the change, the results cannot show this, and buckets added past it by
+`start=` or `end=` follow the search's timezone.
+
+Where the clocks change at midnight itself, filled rows still go where `bin` puts
+each day's row (seen on Splunk for 2026):
+
+- Going forward (Cairo on 24 April, Santiago on 6 September), that local midnight
+  does not exist. The day's row, real or filled, is on the first moment after the
+  change, `01:00`, and the days around it are on `00:00`.
+- Going back over midnight (the Azores on 25 October), midnight happens twice and
+  the day is on the second one.
+
+Rows you keep at `01:00` every day, such as a report that runs at that hour, are
+filled at `01:00` around a skipped midnight too. The other rows show it: when more
+of them are at `01:00` than at `00:00`, the short day's row is not read as midnight.
+A row on the short day alone cannot show it, and is read as midnight.
+
+That holds from 1.1.25. Earlier versions could put the days filled next to a real
+row on the skipped midnight's day at `01:00` too, and filled a day with two
+midnights at the first one, an hour early.
+
+From 1.1.24 a `span` you leave out allows for the clock change too. A gap that is
+23 or 25 hours in seconds and a day on the search's local clock counts as one
+day (167 or 169 hours as one week), so daily rows around a change give `1d` and
+weekly rows `1w`. Earlier versions could take the odd length as the span and add
+rows for days that do not exist. The most common gap still decides, so rows that
+are mostly two days apart give `2d`. Rows binned with `bin _time span=23h` are
+still read as `23h` in the usual case, but two rows alone, 23 hours apart across
+a change, are read as one day: give `span=23h` if that is the bin. Without a
+timezone from Splunk, a gap off whole days by a clock change's length is counted
+in days only when it is the one such gap in its direction (short or long), so
+two rows 23 hours apart are then read as one day wherever they fall. Rows binned
+in another timezone with its own clock changes, such as New York days read by a
+London user, are not corrected: give `span=` for those.
 
 When Splunk gives no timezone for the search, or a bucket falls outside the years
 its list of clock changes covers, the older rule applies instead: a gap is
@@ -197,10 +230,7 @@ day the clocks changed. Each filled row is then placed from the nearer real row
 (the middle one from the later), so some may be an hour from local midnight, and
 buckets added by `start=` and `end=` step a fixed 86400 seconds. A search with
 no daylight saving is unaffected either way. A note is written to the command's
-`search.log`; nothing is shown in Splunk Web. In a timezone whose clocks change at
-midnight itself, where that local midnight does not exist, the filled bucket goes
-on the first moment after the change; how Splunk bins that day has not been
-checked.
+`search.log`; nothing is shown in Splunk Web.
 
 ## Examples
 
