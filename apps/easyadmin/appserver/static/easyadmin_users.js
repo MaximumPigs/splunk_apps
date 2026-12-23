@@ -65,6 +65,7 @@ require([
     var fitColumnHeads = common.fitColumnHeads;
     var rowCells = common.rowCells;
     var columnCells = common.columnCells;
+    var explainCell = common.explainCell;
     var csvText = common.csvText;
     var pad = common.pad;
 
@@ -1279,9 +1280,10 @@ require([
                     'data-item': role.name,
                     'aria-label': user.name + ' / ' + role.name
                 }).prop('checked', roleChecked(user.name, role.name));
-                if (reason) { $td.addClass('ea-effective').attr('title', reason); }
+                if (reason) { $td.addClass('ea-effective'); }
                 if (cellKey in state.rolePending) { $td.addClass('ea-changed'); }
                 $tr.append($td.append($box));
+                if (reason) { explainCell($td[0], $box[0], reason); }
             });
             guardRow($tr, user);
             $body.append($tr);

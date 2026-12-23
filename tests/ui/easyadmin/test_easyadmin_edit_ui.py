@@ -1957,6 +1957,34 @@ def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(open
     assert not cell.get_attribute("title")
 
 
+def test_a_shaded_or_locked_box_is_described_with_the_cells_reason(open_view, sandbox):
+    """The browser's accessible description of a box is what its cell's hover text says (item 311)."""
+    parent = sandbox.create_role(label="easyadmin_ui_dp", srchIndexesAllowed="main")
+    child = sandbox.create_role(label="easyadmin_ui_dk", imported_roles=parent)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+    box = _box(page, child, "main")
+    inherited = "Inherited from an imported role"
+    expect(box).to_have_accessible_description(inherited)
+    # The words are for a screen reader only: they take no room, and they sit inside the grid's own
+    # scroll box, so those of the far rows and columns cannot stretch the page.
+    hidden = _cell(box).locator(".ea-cell-why")
+    assert hidden.bounding_box()["width"] <= 1
+    assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
+    box.check()
+    expect(box).to_have_accessible_description("")
+    box.uncheck()
+    expect(box).to_have_accessible_description(inherited)
+    page.locator('%s .ea-delete[data-role="%s"]' % (ROOT, parent)).click()
+    page.locator(ROOT + " .ea-delete-panel .ea-delete-none").wait_for()
+    page.locator(ROOT + " .ea-delete-stage").click()
+    own = _box(page, parent, "main")
+    expect(own).to_have_accessible_description("%s is staged for deletion." % parent)
+    expect(_box(page, child, "main")).to_have_accessible_description("")
+    page.locator(ROOT + " .ea-discard-delete").click()
+    expect(_box(page, parent, "main")).to_have_accessible_description("")
+    expect(_box(page, child, "main")).to_have_accessible_description(inherited)
+
+
 def test_ticking_an_import_shades_what_it_gives_without_a_save(open_view, sandbox):
     """Staging an import shades its capabilities on the Capabilities tab and its imports on Inheritance."""
     plain = sandbox.create_role(label="easyadmin_ui_plain", srchIndexesAllowed="main")

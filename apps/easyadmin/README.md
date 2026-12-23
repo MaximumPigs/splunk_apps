@@ -242,7 +242,9 @@ closes again on the next visit. The text below says the same in full.
 - **Shaded** means the role already has the item without listing it. It may
   come from an imported role (including roles further up the inheritance
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. Unticking cannot remove inherited
+  Hover over the cell for the reason. A shaded box, and one that a staged
+  deletion locks, also has the cell's hover text as its accessible
+  description, for screen readers. Unticking cannot remove inherited
   access: change the role it comes from.
 - **Shading follows unsaved changes.** It shows what the role will have after
   Save, not what is saved. Untick an entry a role lists itself and also gets
@@ -674,7 +676,8 @@ your Splunk theme). **Export CSV** saves the open tab as a file: see
   that is disabled (a user's last role).
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
-  (hover for the reason). A user's last ticked role cannot be unticked, because
+  (hover for the reason, which is also the box's accessible description, for
+  screen readers). A user's last ticked role cannot be unticked, because
   Splunk refuses a user with no role. The key above the grid shows a sample of
   ticked, shaded and outlined cells, and a `read-only` sample when at least one
   listed user is read-only; "Click a user's name to see what they can search and

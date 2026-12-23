@@ -59,6 +59,7 @@ require([
     var fitColumnHeads = common.fitColumnHeads;
     var rowCells = common.rowCells;
     var columnCells = common.columnCells;
+    var explainCell = common.explainCell;
     var csvText = common.csvText;
     var pad = common.pad;
     var parseList = common.parseList;
@@ -1401,10 +1402,7 @@ require([
                     'data-item': column.name,
                     'aria-label': role.name + ' / ' + column.name
                 }).prop('checked', checked).prop('disabled', !canEdit || !!locked);
-                if (reason) {
-                    $td.addClass('ea-effective').attr('title', reason);
-                }
-                if (locked) { $td.attr('title', locked); }
+                if (reason) { $td.addClass('ea-effective'); }
                 if (column.kind === 'added') {
                     $td.addClass('ea-added');
                 }
@@ -1412,6 +1410,7 @@ require([
                     $td.addClass('ea-changed');
                 }
                 $tr.append($td.append($box));
+                if (locked || reason) { explainCell($td[0], $box[0], locked || reason); }
             });
             $body.append($tr);
         });
@@ -1598,11 +1597,7 @@ require([
                 var reason = input.checked ? '' : model.reason(role, input.getAttribute('data-item'));
                 var locked = deletionLock(role, input.getAttribute('data-field'), input.getAttribute('data-item'));
                 if (reason) { td.classList.add('ea-effective'); } else { td.classList.remove('ea-effective'); }
-                if (locked || reason) {
-                    td.setAttribute('title', locked || reason);
-                } else {
-                    td.removeAttribute('title');
-                }
+                explainCell(td, input, locked || reason);
             }
         });
     }

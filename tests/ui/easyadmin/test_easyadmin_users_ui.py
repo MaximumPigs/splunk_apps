@@ -189,7 +189,13 @@ def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, ope
     cell = _cell(_box(page, name, "user"))
     assert "ea-effective" in _classes(cell)
     assert cell.get_attribute("title") == "Inherited through %s" % outer
-    assert not _box(page, name, "user").is_checked()
+    box = _box(page, name, "user")
+    assert not box.is_checked()
+    # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
+    expect(box).to_have_accessible_description("Inherited through %s" % outer)
+    hidden = cell.locator(".ea-cell-why")
+    assert hidden.bounding_box()["width"] <= 1
+    assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
 
 
 # ----------------------------------------------------------------- staging

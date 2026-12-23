@@ -191,6 +191,9 @@
     padding: 0 16px 16px 0;
     border: 1px solid var(--ea-border);
     background: var(--ea-bg);
+    /* The containing block for the hidden reasons (.ea-sr-only, absolute): without it those of
+       rows and columns scrolled out of this box would stretch the whole page. */
+    position: relative;
 }
 
 #easyadmin-users .ea-table {

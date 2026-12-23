@@ -307,6 +307,32 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return inputs;
     }
 
+    var cellReasons = 0;    // numbers the ids of the hidden reasons
+
+    // Says why a grid cell is shaded or locked, or takes that back when `why` is ''. The title is
+    // the hover text. The keyboard is on the box, and a screen reader does not read the cell's title
+    // from there, so the same words are the box's description, from a hidden span. The span goes
+    // after the box: rowCells and columnCells take the box to be the cell's first child.
+    function explainCell(td, input, why) {
+        var note = input.nextSibling;
+        if (!why) {
+            td.removeAttribute('title');
+            if (note) {
+                td.removeChild(note);
+                input.removeAttribute('aria-describedby');
+            }
+            return;
+        }
+        td.setAttribute('title', why);
+        if (!note) {
+            cellReasons += 1;
+            note = el('span', 'ea-sr-only ea-cell-why').attr('id', 'ea-cell-why-' + cellReasons)[0];
+            td.appendChild(note);
+            input.setAttribute('aria-describedby', note.getAttribute('id'));
+        }
+        note.textContent = why;
+    }
+
     function updateLineBox(box, inputs, cellEligible) {
         var ticked = 0;
         var eligible = 0;
@@ -1798,6 +1824,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         setSelectBox: setSelectBox,
         rowCells: rowCells,
         columnCells: columnCells,
+        explainCell: explainCell,
         updateLineBox: updateLineBox,
         refreshSelectBoxes: refreshSelectBoxes,
         lineChanged: lineChanged,

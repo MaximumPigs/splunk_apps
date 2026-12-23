@@ -594,6 +594,16 @@ def test_the_column_under_the_pointer_is_tinted_like_the_row(css, page):
     assert _background(css, "#easyadmin-%s .ea-table-wrap" % page) == ["var(--ea-bg)"]
 
 
+@pytest.mark.parametrize("page", ["roles", "users"])
+def test_the_hidden_reasons_of_a_grid_stay_inside_its_scroll_box(page):
+    """Item 311: every shaded cell holds an absolutely positioned reason. Without a containing block on
+    the scroll box, those of far rows and columns stretch the whole page."""
+    css = "easyadmin_%s.css" % page
+    root = "#easyadmin-%s" % page
+    assert _declared(css, root + " .ea-sr-only", "position") == ["absolute"]
+    assert _declared(css, root + " .ea-table-wrap", "position") == ["relative"]
+
+
 @pytest.mark.parametrize("page", ["roles", "users", "indexes", "apps", "changes"])
 def test_column_highlight_styles_exist_only_where_the_page_script_calls_it(page):
     """Item 259: Index management carried a `col.ea-col-hover` rule and a comment naming

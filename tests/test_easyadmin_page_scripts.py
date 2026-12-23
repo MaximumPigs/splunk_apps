@@ -4119,6 +4119,122 @@ def test_the_grid_as_loaded_is_shaded_as_the_server_says_on_every_tab_and_field(
             assert tab["id"] != "indexes" or expected, "premise: the fixture shades something"
 
 
+# ---------------------------------------- the reason in a box's accessible description (item 311)
+
+CELL_NOTES = "table.ea-table tbody td .ea-cell-why"
+DESCRIBED_PROBES = SHADE_PROBES + [CELL_NOTES]
+
+
+def described(page, owner="data-role"):
+    """{(role, item): what a screen reader reads as the box's description}, having checked that it is
+    the cell's hover text on every drawn cell and that no hidden reason is left without a box."""
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    assert len(cells) == len(boxes) > 0
+    notes = page["probes"][CELL_NOTES]
+    by_id = dict((note["attrs"]["id"], note) for note in notes)
+    assert len(by_id) == len(notes), "every hidden reason has an id of its own"
+    found, used = {}, []
+    for cell, box in zip(cells, boxes):
+        key = (box["attrs"][owner], box["attrs"]["data-item"])
+        link = box["attrs"].get("aria-describedby")
+        title = cell["attrs"].get("title")
+        if link is None:
+            assert not title, (key, title)
+            continue
+        note = by_id[link]
+        assert note["text"] == title, (key, note["text"], title)
+        assert "ea-sr-only" in note["attrs"]["class"].split(), note
+        used.append(link)
+        found[key] = note["text"]
+    assert sorted(used) == sorted(by_id), "a hidden reason nothing points at"
+    return found
+
+
+def described_page(node, tmp_path, steps=(), runner=None, **overrides):
+    if runner is None:
+        overrides.setdefault("model", inherit_model())
+        page = run_page(node, tmp_path, "role_management", steps=list(steps), probe=DESCRIBED_PROBES, **overrides)
+    else:
+        page = runner(node, tmp_path, steps=list(steps), probe=DESCRIBED_PROBES, **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_a_shaded_box_is_described_by_the_cells_hover_text(node, tmp_path):
+    page = described_page(node, tmp_path, [TAB_INDEXES])
+    said = described(page)
+    assert said == shading(page)
+    assert said[("power", "webapp")] == "Matched by wildcard * on this role", "premise: a wildcard reason"
+    page = described_page(node, tmp_path, [TAB_ROLES])
+    assert described(page)[("admin", "user")] == "Inherited through power"
+
+
+def test_the_description_follows_the_boxs_own_tick(node, tmp_path):
+    # power lists main and also gets it through user: unticked it is shaded, ticked it is not.
+    steps = [TAB_INDEXES, {"uncheck": cellbox("power", "main")}]
+    page = described_page(node, tmp_path, steps)
+    assert described(page)[("power", "main")] == "Inherited from an imported role"
+    page = described_page(node, tmp_path, steps + [{"check": cellbox("power", "main")}])
+    assert ("power", "main") not in described(page)
+
+
+def test_the_description_follows_an_import_ticked_in_the_same_row(node, tmp_path):
+    # No redraw: ticking power re-shades site's row, where user now comes through it.
+    steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
+    page = described_page(node, tmp_path, steps)
+    assert described(page)[("site", "user")] == "Inherited through power"
+    page = described_page(node, tmp_path, steps + [{"uncheck": cellbox("site", "power")}])
+    assert ("site", "user") not in described(page)
+
+
+def test_the_description_follows_a_row_header_box(node, tmp_path):
+    steps = [TAB_CAPS, {"check": 'tr[data-row="user"] .ea-select-row'}]
+    ticked = described(described_page(node, tmp_path, steps))
+    assert not [key for key in ticked if key[0] == "user"]
+    # admin's row is re-shaded by the change to the role it imports through power.
+    assert ticked[("admin", "spare_cap")] == "Inherited from an imported role"
+    page = described_page(node, tmp_path, steps + [{"uncheck": 'tr[data-row="user"] .ea-select-row'}])
+    assert ("admin", "spare_cap") not in described(page)
+
+
+def test_a_staged_deletion_describes_its_locked_boxes_with_the_lock_reason(node, tmp_path):
+    stage = [open_delete("analyst"), STAGE_DELETE]
+    before = described(described_page(node, tmp_path, [TAB_ROLES], runner=delete_page))
+    locked = "analyst is staged for deletion, so no role can import it."
+    row = "analyst is staged for deletion."
+    page = described_page(node, tmp_path, stage + [TAB_ROLES], runner=delete_page)
+    said = described(page)
+    assert said[("lead", "analyst")] == locked, "a ticked box that is locked says why too"
+    assert said[("analyst", "user")] == row
+    # A tick elsewhere in the row re-shades it in place: the lock reason stays.
+    page = described_page(node, tmp_path, stage + [TAB_ROLES, {"check": cellbox("lead", "power")}],
+                          runner=delete_page)
+    assert described(page)[("lead", "analyst")] == locked
+    page = described_page(node, tmp_path, stage + [{"click": ".ea-discard-delete"}, TAB_ROLES],
+                          runner=delete_page)
+    assert described(page) == before
+
+
+def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(node, tmp_path):
+    """The same gap on the sibling grid: which roles a user has through another role."""
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["roles"] = ["power"]
+    roles = [{"name": "user", "content": {}}, {"name": "power", "content": {"imported_roles": ["user"]}}]
+    model = users_core.build_model(entries, roles, ["search"],
+                                   {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]},
+                                   now=LOGIN_NOW)
+    name = entries[0]["name"]
+    box = '.ea-cell input[data-user="%s"][data-item="user"]' % name
+    # Drawn, and after a tick, a row box and a column box: the shading stays, and so do the words.
+    for steps in ([], [{"check": box}], [{"check": 'tr[data-row="%s"] .ea-select-row' % name}],
+                  [{"check": ".ea-select-column", "nth": 0}]):
+        page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=DESCRIBED_PROBES)
+        assert page["errors"] == [], failures(page)
+        assert described(page, "data-user") == dict(
+            ((entry["name"], "user"), "Inherited through power") for entry in entries), steps
+
+
 def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(node, tmp_path):
     # power lists main and imports user, which lists it too: unticking it changes nothing.
     page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("power", "main")}])
