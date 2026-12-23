@@ -1795,9 +1795,11 @@ require([
         return document.createTextNode(' ');
     }
 
+    // A label that names a role as a source quotes it, so "user" reads as a name. A list's own
+    // entries (role, index, capability) stay bare.
     function sourceText(sources) {
         return 'from ' + $.map(sources, function (s) {
-            return s.via ? s.role + ' (through ' + s.via + ')' : s.role;
+            return s.via ? quoted(s.role) + ' (through ' + quoted(s.via) + ')' : quoted(s.role);
         }).join(', ');
     }
 
@@ -1835,7 +1837,7 @@ require([
 
     // The limit as one line: the combined value and where it comes from.
     function limitText(limit) {
-        if (limit.no_limit) { return 'No limit (0 on ' + limit.source.role + ')'; }
+        if (limit.no_limit) { return 'No limit (0 on ' + quoted(limit.source.role) + ')'; }
         if (limit.value === null) { return 'Unset'; }
         return limit.value + ', ' + oneSource(limit.source.role, limit.source.via);
     }
@@ -1852,7 +1854,7 @@ require([
 
     function defaultAppText(info) {
         if (info.kind === 'user') { return info.value + ', set on the user (overrides the roles)'; }
-        if (info.kind === 'role') { return info.value + ', from ' + info.source; }
+        if (info.kind === 'role') { return info.value + ', from ' + quoted(info.source); }
         return 'Splunk\'s default (' + info.value + ')';
     }
 
@@ -1893,7 +1895,7 @@ require([
             if (blockedBy[entry.name]) {
                 parts.push(gap());
                 parts.push(el('span', 'ea-blocked-note', 'not searchable: disallowed by ' +
-                    blockedBy[entry.name].join(', ')));
+                    quotedList(blockedBy[entry.name])));
             }
             return parts;
         }));
@@ -1983,7 +1985,7 @@ require([
                     el('span', 'ea-source', '(not visible to your account: its access is not included)')];
             }
             return [el('span', 'ea-access-name', role.name), gap(),
-                el('span', 'ea-source', role.via ? 'through ' + role.via : 'held directly')];
+                el('span', 'ea-source', role.via ? 'through ' + quoted(role.via) : 'held directly')];
         }));
 
         var blockedNow = newMap();

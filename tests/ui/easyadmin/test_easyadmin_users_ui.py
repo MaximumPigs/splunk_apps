@@ -1425,13 +1425,38 @@ def test_a_name_opens_the_panel_with_each_value_and_the_role_it_comes_from(
     assert any(h.startswith("Capabilities (") for h in headings)
     assert _focused_id(page) == "ea-panel-title"
     assert first in _panel_item(page, first).inner_text()
-    assert "from " + first in _panel_item(page, "_internal").inner_text()
-    assert "from " + first in _panel_item(page, "search").inner_text()
+    assert 'from "%s"' % first in _panel_item(page, "_internal").inner_text()
+    assert 'from "%s"' % first in _panel_item(page, "search").inner_text()
     assert page.locator(PANEL + " .ea-filter-text").all_inner_texts() == ["sourcetype=splunkd"]
     text = _panel_text(page)
     assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
-    assert "2, from " + first in text                          # the user job limit, from its role
-    assert "search, from " + first in text                     # the default app
+    assert '2, from "%s"' % first in text                          # the user job limit, from its role
+    assert 'search, from "%s"' % first in text                     # the default app
+    assert page_log(page).page_errors == []
+
+
+def test_the_panel_quotes_each_role_it_names_as_a_source(open_view, sandbox, shot, page_log):
+    # One role imports another; both disallow _audit, which a third role allows (splunkd kept no
+    # allowed entry on a role that also disallows it). The imported role has no job limit.
+    base = sandbox.create_role(label="easyadmin_uiq", srchIndexesDisallowed="_audit", srchJobsQuota=0)
+    top = sandbox.create_role(label="easyadmin_uiq", imported_roles=base,
+                              srchIndexesDisallowed="_audit", defaultApp="search")
+    allow = sandbox.create_role(label="easyadmin_uiq", srchIndexesAllowed="_audit")
+    user, _password = sandbox.create_user(roles=[top, allow], label="easyadmin_uiq")
+    page = open_view(APP, VIEW, ready=READY)
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    shot(page, "user_management-access-sources")
+    expect(_panel_item(page, base).first).to_contain_text('through "%s"' % top)
+    audit = _panel_item(page, "_audit").first              # Searchable indexes
+    expect(audit).to_contain_text('from "%s"' % allow)
+    expect(audit).to_contain_text("not searchable: disallowed by " +
+                                  ", ".join('"%s"' % name for name in sorted([base, top])))
+    denied = _panel_item(page, "_audit").last             # Not searchable: each disallowing role
+    expect(denied).to_contain_text('"%s" (through "%s")' % (base, top))
+    panel = page.locator(PANEL)
+    expect(panel).to_contain_text('No limit (0 on "%s")' % base)
+    expect(panel).to_contain_text('search, from "%s"' % top)
     assert page_log(page).page_errors == []
 
 
@@ -1469,7 +1494,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
     assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
     # The higher job limit now comes from the added role, and the panel says what it was.
     text = _panel_text(page)
-    assert "5, from %s" % second in text and "was 2, from %s" % first in text
+    assert '5, from "%s"' % second in text and 'was 2, from "%s"' % first in text
     # Markup in a filter is text.
     assert MARKUP_FILTER in page.locator(PANEL + " .ea-filter-text").all_inner_texts()
     assert page.locator(PANEL + " b").count() == 0
@@ -1554,7 +1579,7 @@ def test_a_staged_default_app_shows_in_the_panel_before_it_is_saved(
     user, first = access_roles["user"], access_roles["first"]
     _name_button(page, user).click()
     page.locator(PANEL).wait_for()
-    saved = "search, from %s" % first
+    saved = 'search, from "%s"' % first
     assert _panel_app_line(page).inner_text() == saved
     before = _content(splunk, user).get("defaultAppIsUserOverride")
 

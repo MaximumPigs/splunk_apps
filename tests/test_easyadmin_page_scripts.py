@@ -1437,9 +1437,9 @@ def test_a_users_name_opens_their_effective_access(node, tmp_path):
     page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=access_model())
     assert page["errors"] == [], failures(page)
     text = panel_text(page)
-    assert "search from user" in text and "main from user" in text
+    assert 'search from "user"' in text and 'main from "user"' in text
     assert "<b>x</b>" in text                      # the filter's markup is text (the stub parses none)
-    assert "3, from user" in text and "Includes unsaved role changes" not in text
+    assert '3, from "user"' in text and "Includes unsaved role changes" not in text
 
 
 def test_the_unsaved_role_note_quotes_each_role_name(node, tmp_path):
@@ -1458,8 +1458,8 @@ def test_a_staged_tick_shows_in_the_open_panel(node, tmp_path):
     assert page["errors"] == [], failures(page)
     text = panel_text(page)
     assert 'Includes unsaved role changes: adds "power".' in text
-    assert "schedule_search from power (unsaved)" in text
-    assert "10, from power(unsaved; was 3, from user)" in text
+    assert 'schedule_search from "power" (unsaved)' in text
+    assert '10, from "power"(unsaved; was 3, from "user")' in text
 
 
 def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_path):
@@ -1476,6 +1476,50 @@ def test_the_panel_says_so_when_the_endpoint_is_the_previous_version(node, tmp_p
         "effective access cannot be shown. Restart Splunk (needed once after the app is " \
         "upgraded), then click Reload." in text
     assert "No capabilities." not in text and "Searchable indexes" not in text
+
+
+# ------------------------- every label that names a role as a source quotes it (item 334)
+
+class AccessSourcesGateway(UsersGateway):
+    """Two roles named after ordinary words: alice holds power, which imports user. Both disallow
+    _audit; user has no job limit, a filter and a disk limit; power sets a default app."""
+    def list_users(self):
+        users = UsersGateway.list_users(self)
+        users[0]["content"]["roles"] = ["power"]
+        users[0]["content"]["defaultAppSourceRole"] = "power"
+        return users
+
+    def list_roles(self):
+        return [
+            {"name": "user", "content": {"capabilities": ["search"], "srchIndexesAllowed": ["main", "_audit"],
+                                         "srchIndexesDisallowed": ["_audit"], "srchJobsQuota": 0,
+                                         "srchFilter": "index=main", "srchDiskQuota": 100}},
+            {"name": "power", "content": {"capabilities": ["search"], "srchIndexesDisallowed": ["_audit"],
+                                          "imported_roles": ["user"], "defaultApp": "launcher"}},
+            {"name": "admin", "content": {}},
+        ]
+
+
+def test_each_label_in_the_panel_quotes_the_role_it_names(node, tmp_path):
+    model = _ok(users_core.handle_request("GET", None, AccessSourcesGateway()))
+    page = run_page(node, tmp_path, "user_management", steps=OPEN_ALICE, model=model,
+                    probe=[".ea-panel .ea-access-item", ".ea-panel .ea-access-name"])
+    assert page["errors"] == [], failures(page)
+    items = [p["text"] for p in page["probes"][".ea-panel .ea-access-item"]]
+    # The Roles list: the listed role stays bare, the one it is reached through is quoted.
+    assert "power held directly" in items and 'user through "power"' in items
+    # Several roles are quoted one by one, never as one name.
+    assert 'search from "power", "user" (through "power")' in items
+    assert '_audit from "user" (through "power") not searchable: disallowed by "power", "user"' in items
+    # The search filter and the limits listed one line per role name theirs the same way.
+    assert 'index=main from "user" (through "power")' in items
+    assert '100 from "user" (through "power")' in items
+    text = panel_of(page, "alice")
+    assert 'No limit (0 on "user")' in text
+    assert 'launcher, from "power"' in text
+    # The entries of the lists are not quoted.
+    listed = [p["text"] for p in page["probes"][".ea-panel .ea-access-name"]]
+    assert "main" in listed and "_audit" in listed and not [n for n in listed if '"' in n]
 
 
 # ------------------------- the panel follows a Default app staged on the Settings tab (item 196)
@@ -1524,7 +1568,7 @@ def test_clearing_a_users_own_default_app_shows_what_the_roles_give(node, tmp_pa
                     steps=OPEN_BOB + [SETTINGS, pick_app("bob", "")])
     assert page["errors"] == [], failures(page)
     text = panel_of(page, "bob")
-    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+    assert 'launcher, from "power" (unsaved; was search, set on the user (overrides the roles))' in text
     assert "Includes an unsaved default app change: clears the user's own, so their roles decide." in text
 
 
@@ -1559,7 +1603,7 @@ def test_a_role_tick_and_a_default_app_change_share_the_note(node, tmp_path):
     text = panel_of(page, "bob")
     assert 'Includes unsaved role changes: adds "admin". Includes an unsaved default app change: ' \
         "clears the user's own, so their roles decide." in text
-    assert "launcher, from power (unsaved; was search, set on the user (overrides the roles))" in text
+    assert 'launcher, from "power" (unsaved; was search, set on the user (overrides the roles))' in text
 
 
 def test_a_default_app_staged_for_another_user_leaves_the_open_panel_alone(node, tmp_path):

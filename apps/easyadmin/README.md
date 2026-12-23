@@ -865,25 +865,27 @@ the review lists it. Nothing is sent until you press **Apply**.
 
 Click a user's name, on either tab, to open a read-only panel, **Effective access of
 <user>**, with what the user ends up with through all their roles and the role each value comes
-from (`from analyst`, or `from user (through analyst)` for a role reached through an import). It is
-the question behind most role edits, "what can this user actually search?", answered for the user
-instead of one role at a time. **Close** or Escape closes it and puts the focus back on the name;
-the name is a button, so Enter or Space opens it from the keyboard. The toolbar makes room for the
-panel (seen in a window 1280 pixels wide).
+from (`from "analyst"`, or `from "user" (through "analyst")` for a role reached through an import).
+These labels put role names in quotes; the entries of the lists themselves (roles, indexes,
+capabilities) have none. It is the question behind most role edits, "what can this user actually
+search?", answered for the user instead of one role at a time. **Close** or Escape closes it and
+puts the focus back on the name; the name is a button, so Enter or Space opens it from the
+keyboard. The toolbar makes room for the panel (seen in a window 1280 pixels wide).
 
 The sections are:
 
-- **Roles**: the roles the user holds, then the ones reached through imports.
+- **Roles**: the roles the user holds (`held directly`), then the ones reached through imports
+  (`through "<role>"`).
 - **Searchable indexes** and **Default indexes**: the entries as the roles write them (`*`, `_*`,
   `main`), not expanded into every index that exists. `*` does not cover indexes that start with an
   underscore; `_*` does. **Not searchable** lists the disallowed entries, and an allowed or
-  default entry a disallowed one covers is marked `not searchable: disallowed by <role>`.
+  default entry a disallowed one covers is marked `not searchable: disallowed by "<role>"`.
 - **Capabilities**, with a count in the heading.
 - **Search filter**: with none on any role, the user's searches are not restricted by one.
   Otherwise the filters are listed with their role.
 - **Limits**: **Standard user search limit**, **Real-time user search limit**, **Role search time
   window limit (seconds)** and **Earliest searchable event time (seconds)**, each as one value
-  with the role it comes from, `No limit (0 on <role>)` or `Unset`. Under **Per role**, **Disk
+  with the role it comes from, `No limit (0 on "<role>")` or `Unset`. Under **Per role**, **Disk
   space limit (MB)**, **Standard role search limit** and **Real-time role search limit** are
   listed one line per role, because how Splunk combines them across roles was not checked.
 - **Default app**.
