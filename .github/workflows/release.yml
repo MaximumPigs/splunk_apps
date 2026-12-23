@@ -29,8 +29,8 @@ jobs:
           # The job holds `contents: write`. Left in .git/config, that token
           # would be readable by the AppInspect Docker actions, which get this
           # workspace mounted and name their image by a mutable tag. Nothing
-          # below authenticates through git: `git describe` and `git log` read
-          # local history, and the release action takes its own token input.
+          # below authenticates through git: the notes step only reads local
+          # history, and the release action takes its own token input.
           persist-credentials: false
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
@@ -137,9 +137,12 @@ jobs:
         if: always()
         with:
           name: ${{ steps.app.outputs.name }}-appinspect-reports
+          # The API action saves its report as this HTML file; there is none
+          # when the API step was skipped.
           path: |
             appinspect_cli.json
             *.json
+            AppInspect_response.html
           if-no-files-found: warn
 
       - name: Build release notes
@@ -153,14 +156,49 @@ jobs:
           API_VETTED: ${{ steps.creds.outputs.available }}
         run: |
           set -euo pipefail
+          # So that a git failure inside $(...) stops the step instead of
+          # reading as "no changes".
+          shopt -s inherit_errexit
+          # One "- " line per change. A batch is squash-merged under a subject
+          # ("<app>: N items: ...") cut to fit a title; its body lists each item
+          # in full as "* <app>...". Any other commit is its subject: older
+          # bodies hold work-in-progress lines.
+          list_changes() {
+            local shas sha subject items
+            local batch='^([A-Za-z0-9_-]+: )?[0-9]+ items: '
+            shas="$(git log --no-merges --format=%H "$1" -- "apps/${APP}/")"
+            for sha in ${shas}; do
+              subject="$(git show -s --format=%s "${sha}")"
+              items=""
+              if [[ "${subject}" =~ ${batch} ]]; then
+                # Only this app's lines (a batch can mix apps): its id, then a
+                # character no id contains, so "demo" does not take "demo2".
+                items="$(git show -s --format=%b "${sha}" | awk '
+                  { sub(/\r$/, "") }
+                  index($0, "* " ENVIRON["APP"]) == 1 &&
+                    substr($0, length(ENVIRON["APP"]) + 3, 1) !~ /[A-Za-z0-9_-]/ {
+                      print "- " substr($0, 3)
+                    }
+                ')"
+              fi
+              # No line for this app: the subject, so no commit disappears.
+              printf '%s\n' "${items:-- ${subject}}"
+            done
+          }
           tag="${GITHUB_REF_NAME}"
           # The previous release OF THIS APP, not whichever tag happened to be
           # cut last. GitHub's generate_release_notes uses the latter, so in a
           # monorepo it lists another app's commits.
-          prev="$(git describe --tags --abbrev=0 --match "${APP}-v*" "${tag}^" 2>/dev/null || true)"
+          # Tags are listed first because describe fails alike when there is no
+          # earlier release and when git breaks; only the former is a first release.
+          prev=""
+          earlier="$(git tag --list "${APP}-v*" --merged "${tag}^")"
+          if [ -n "${earlier}" ]; then
+            prev="$(git describe --tags --abbrev=0 --match "${APP}-v*" "${tag}^")"
+          fi
           {
             if [ -n "${prev}" ]; then
-              changes="$(git log --no-merges --pretty='- %s' "${prev}..${tag}" -- "apps/${APP}/")"
+              changes="$(list_changes "${prev}..${tag}")"
               echo "Changes to \`${APP}\` since ${prev}:"
               echo
               if [ -n "${changes}" ]; then

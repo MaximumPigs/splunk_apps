@@ -304,13 +304,19 @@ Two details exist because a monorepo breaks the usual assumptions:
 - **Release notes are scoped to the app.** GitHub's `generate_release_notes`
   diffs against the previous release of *any* app, so releasing app B after app
   A would list app A's commits. The workflow instead resolves the previous
-  `<app>-v*` tag and logs only commits touching `apps/<app>/`.
+  `<app>-v*` tag and logs only commits touching `apps/<app>/`. A batch is
+  squash-merged under a title too short for its items, so a commit titled
+  `N items: ...` or `<app>: N items: ...` is listed item by item from the `* `
+  lines of its message: only those that start with this app's id, or the title
+  when none does.
 
 It also runs the **AppInspect API** vetting, using the repository secrets
 `SPLUNK_COM_USERNAME` and `SPLUNK_COM_PASSWORD`. Without them the step is
 skipped with a warning rather than failing the release. The release notes end
 with what actually ran: the complete local AppInspect check set, and either the
-API vetting or a line saying it was skipped for want of credentials.
+API vetting or a line saying it was skipped for want of credentials. The run's
+`<app>-appinspect-reports` artifact is set up to hold the CLI's JSON report and,
+when the API step ran, its `AppInspect_response.html`, even if a vetting failed.
 
 Since the API vetting also runs on every pull request, a release should hold no
 surprises. If the API's rate limits or runtime become a nuisance as the repo

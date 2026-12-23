@@ -72,12 +72,14 @@ def test_notes_footer_does_not_claim_vetting_that_may_have_been_skipped():
 
 
 
-def _run_notes_step(tmp_path, monkeypatch, api_vetted, previous_release=True):
-    """Run the notes step's own script in a scratch repo and return the notes.
+def _run_notes_script(tmp_path, monkeypatch, api_vetted="true", previous_release=True,
+                      commits=(), failing_git=None):
+    """Run the notes step's own script in a scratch repo and return the result.
 
-    Only the footer's wording is under test, but it is driven by shell, so the
-    script itself runs: a check of the text alone would pass with the branches
-    swapped.
+    It is shell, so the script itself runs: a check of the text alone would
+    pass with the branches swapped. ``commits`` are (subject, body) pairs, each
+    touching the app, made between the two releases. ``failing_git`` is a git
+    subcommand that exits 128 while the script runs.
     """
     # The loop's session exports GIT_CONFIG_COUNT with blank keys, which makes
     # git exit 128 (lesson tests-git-subprocess-inherits-git-config-env).
@@ -101,14 +103,40 @@ def _run_notes_step(tmp_path, monkeypatch, api_vetted, previous_release=True):
         git("tag", "demo-v1.0.0")
     (app_dir / "app.conf").write_text("2\n", encoding="utf-8")
     git("commit", "-qam", "Second version")
+    for number, (subject, body) in enumerate(commits):
+        (app_dir / f"change{number}").write_text("x\n", encoding="utf-8")
+        git("add", ".")
+        # Verbatim, so a CRLF body reaches the script as it was written.
+        git("commit", "-q", "--cleanup=verbatim", "-m", subject, "-m", body)
     git("tag", "demo-v1.0.1")
 
     script = textwrap.dedent(_step("Build release notes").split("run: |\n", 1)[1])
     env.update(APP="demo", API_VETTED=api_vetted, GITHUB_REF_NAME="demo-v1.0.1",
                GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="owner/repo")
-    r = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+    if failing_git:
+        wrapper = tmp_path / "bin" / "git"
+        wrapper.parent.mkdir()
+        wrapper.write_text(
+            f'#!/bin/sh\n[ "$1" = {failing_git} ] && exit 128\n'
+            f'exec "{shutil.which("git")}" "$@"\n',
+            encoding="utf-8")
+        wrapper.chmod(0o755)
+        env["PATH"] = f"{wrapper.parent}{os.pathsep}{env['PATH']}"
+    return subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+
+def _run_notes_step(tmp_path, monkeypatch, api_vetted="true", **kwargs):
+    """The notes the step writes, when it succeeds."""
+    r = _run_notes_script(tmp_path, monkeypatch, api_vetted, **kwargs)
     assert r.returncode == 0, r.stderr
     return (tmp_path / "release_notes.md").read_text(encoding="utf-8")
+
+
+def _changes(notes):
+    """The listed changes, without the version bump every scratch repo has."""
+    listed = notes.split(":\n\n", 1)[1].split("\n\n[Full diff]", 1)[0].split("\n")
+    assert listed[-1] == "- Second version", listed
+    return listed[:-1]
 
 
 _needs_shell = pytest.mark.skipif(
@@ -139,6 +167,92 @@ def test_notes_say_the_api_vetting_was_skipped_without_credentials(tmp_path, mon
         "AppInspect API (Splunk Cloud) vetting was skipped: no Splunk.com credentials were available."
     )
     assert "Passed the AppInspect API" not in notes
+
+
+# A batch is squash-merged: a subject cut to fit a title, each item in full in
+# the body.
+_BATCH_SUBJECT = "demo: 2 items: demo: warn when the rows are off the grid instead of silently fil (#31)"
+
+
+@_needs_shell
+def test_notes_list_every_item_of_a_batch_in_full(tmp_path, monkeypatch):
+    body = "\r\n".join([
+        "* demo: warn when the rows are off the grid instead of silently filling them (#29)",
+        "",
+        "* demo: the second item, which the cut subject never names (#30)",
+        "",
+        "* Address ci on batch 3",
+        "",
+        "---------",
+        "",
+        "Co-authored-by: someone <someone@example.invalid>",
+    ])
+    notes = _run_notes_step(tmp_path, monkeypatch, commits=[(_BATCH_SUBJECT, body)])
+    assert _changes(notes) == [
+        "- demo: warn when the rows are off the grid instead of silently filling them (#29)",
+        "- demo: the second item, which the cut subject never names (#30)",
+    ]
+    assert b"\r" not in (tmp_path / "release_notes.md").read_bytes()
+
+
+@_needs_shell
+def test_notes_leave_out_other_apps_items_of_a_mixed_batch(tmp_path, monkeypatch):
+    body = "\n\n".join([
+        "* demo: kept (#1)",
+        "* other: another app's (#2)",
+        "* demo role page: kept, the id followed by a space (#3)",
+        "* demo2: an app whose id this one begins (#4)",
+        "* demo-tools: another such id (#5)",
+    ])
+    notes = _run_notes_step(tmp_path, monkeypatch,
+                            commits=[("5 items: demo: kept (#1); other: another app's (#2) (#6)", body)])
+    assert _changes(notes) == [
+        "- demo: kept (#1)",
+        "- demo role page: kept, the id followed by a space (#3)",
+    ]
+
+
+@_needs_shell
+def test_notes_keep_the_title_of_a_batch_with_no_line_for_the_app(tmp_path, monkeypatch):
+    subject = "3 items: Plain pytest fails to collect (#265)"
+    notes = _run_notes_step(tmp_path, monkeypatch, commits=[(subject, "* other: x\n\n* Plain y")])
+    assert _changes(notes) == [f"- {subject}"]
+
+
+@_needs_shell
+def test_notes_take_no_lines_from_an_ordinary_commits_body(tmp_path, monkeypatch):
+    notes = _run_notes_step(tmp_path, monkeypatch,
+                            commits=[("demo: one change (#7)", "* demo: wip\n\n* demo: fix the fix")])
+    assert _changes(notes) == ["- demo: one change (#7)"]
+
+
+@_needs_shell
+def test_notes_print_commit_text_as_data(tmp_path, monkeypatch):
+    # Titles are outside text in a job that may write to the repository.
+    item = r"demo: $(touch pwned) `touch pwned` ${APP} %s %n * \n \c ']; system(\"x\") (#8)"
+    notes = _run_notes_step(tmp_path, monkeypatch, commits=[("1 items: cut", f"* {item}")])
+    assert _changes(notes) == [f"- {item}"]
+    assert not (tmp_path / "pwned").exists()
+
+
+@_needs_shell
+@pytest.mark.parametrize("subcommand", ["tag", "describe", "log", "show"])
+def test_notes_step_fails_when_git_cannot_list_the_changes(tmp_path, monkeypatch, subcommand):
+    # Carrying on would publish notes saying nothing had changed, or that this
+    # is the first release.
+    r = _run_notes_script(tmp_path, monkeypatch, failing_git=subcommand)
+    assert r.returncode != 0, (tmp_path / "release_notes.md").read_text(encoding="utf-8")
+
+
+def test_the_release_run_keeps_the_api_vetting_report():
+    # The API action saves only this HTML file, and ci.yml keeps it by name.
+    name = "AppInspect_response.html"
+    assert f"path: {name}\n" in (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    step = _step("actions/upload-artifact@")
+    paths = step.split("path: |\n", 1)[1].split("if-no-files-found", 1)[0]
+    assert name in [line.strip() for line in paths.split("\n")]
+    # A failed vetting is when the report is wanted.
+    assert re.search(r"(?m)^\s+if: always\(\)\s*$", step), step
 
 
 @pytest.mark.parametrize("name", ["release.yml", "ci.yml"])
