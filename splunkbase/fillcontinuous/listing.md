@@ -272,6 +272,11 @@ where the search has no such window.
   second that does not divide one), the off-grid warning names a span it does
   run, to use both in `bin` and in `span=`: `2ms` for `1500us`, `2s` for
   `1500ms`.
+- From 1.1.24, when no span is given, a day or week that a daylight-saving
+  change in your timezone made shorter or longer counts as a whole one, so
+  daily and weekly rows are no longer read as 23 or 25 hour buckets there. Two
+  rows alone, 23 hours apart across a change, are read as one day: give
+  `span=23h` if that is your bin.
 - Duplicate rows are preserved. Real data is never deduplicated; rows are only
   added where a series has no row in a bucket.
 - From 1.1.17 a group-by field that no row has (a misspelling such as `by hots`,

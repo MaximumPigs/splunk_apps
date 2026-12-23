@@ -746,30 +746,108 @@ def parse_span(text):
     return seconds
 
 
-def infer_span(times):
+def infer_span(times, utc_offset=None):
     """Guess the bucket width from the gaps between distinct timestamps.
 
-    Returns the most common positive difference, or None when there are fewer
-    than two distinct timestamps to compare.
+    Returns the most common difference, or None when there are fewer than two
+    distinct timestamps to compare. A day or week across a clock change is not a
+    whole number of 24 hours, so such a gap is first counted in days: in local
+    wall-clock time with ``utc_offset`` (a function from an epoch to the search
+    user's UTC offset), else by the size of a clock shift.
     """
     ordered = sorted(set(times))
-    if len(ordered) < 2:
-        return None
-
-    counts = {}
+    gaps = []
     for earlier, later in zip(ordered, ordered[1:]):
         delta = round(later - earlier, 6)
         # Two finite times far enough apart (-1.7e308 and 1.7e308) differ by
         # inf, and an infinite span made build_grid crash on inf / inf.
         if delta > 0 and math.isfinite(delta):
-            counts[delta] = counts.get(delta, 0) + 1
+            gaps.append((earlier, later, delta))
 
-    if not counts:
+    if not gaps:
         return None
+
+    lengths = [delta for _, _, delta in gaps]
+    # Two or more gaps of one length are the width the rows were binned at
+    # (bin span=23h), not clock changes: those do not repeat back to back.
+    if len(lengths) == 1 or len(set(lengths)) > 1:
+        lengths = _day_lengths(gaps, utc_offset)
 
     # Most frequent difference wins. Ties break toward the smaller span so that
     # data with many long gaps is still filled at the finer resolution.
+    counts = collections.Counter(lengths)
     return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+
+def _on_whole_days(seconds):
+    """True when ``seconds`` is one or more whole 24-hour days."""
+    return seconds > _DAY_SECONDS / 2 and abs(math.remainder(seconds, _DAY_SECONDS)) <= 1e-6
+
+
+def _wall_gap(offset, earlier, later):
+    """Seconds on the local clock from ``earlier`` to ``later``.
+
+    ``offset`` is a _checked one.
+    """
+    gap = (later - earlier) + offset(later) - offset(earlier)
+    if not _on_whole_days(gap):
+        # Where midnight itself was skipped (Cairo, Santiago), bin labels that
+        # day with the moment of the change, so its row reads an hour late.
+        # Measured from the offset just before it, the days come out whole.
+        skipped = (later - earlier) + offset(later) - offset(earlier - 1)
+        if _on_whole_days(skipped):
+            return skipped
+    return gap
+
+
+def _day_lengths(gaps, utc_offset):
+    """The length of each gap, those a clock change made uneven counted in days.
+
+    ``gaps`` are (earlier, later, seconds). A gap that is already whole 24-hour
+    days stays as it is: rows binned in UTC, read in a zone with clock changes.
+    """
+    plain = [delta for _, _, delta in gaps]
+    lengths = None
+    if utc_offset is not None:
+        offset = _checked(utc_offset)
+        try:
+            lengths = []
+            for earlier, later, delta in gaps:
+                if delta >= _DAY_SECONDS - _MAX_CLOCK_SHIFT and not _on_whole_days(delta):
+                    wall = _wall_gap(offset, earlier, later)
+                    if _on_whole_days(wall):
+                        delta = float(round(wall))
+                lengths.append(delta)
+        except _NoOffset:
+            lengths = None
+
+    if lengths is None:
+        # No zone: the clocks go forward once and back once a year, so at most
+        # one short and one long gap can be a clock change. More than that are
+        # the data's own width (23h).
+        lengths = list(plain)
+        for sign in (1, -1):
+            odd = [i for i, delta in enumerate(plain)
+                   if delta >= _DAY_SECONDS - _MAX_CLOCK_SHIFT
+                   and 1e-6 < sign * math.remainder(delta, _DAY_SECONDS) <= _MAX_CLOCK_SHIFT
+                   # Clock shifts are 30 minutes, one hour or two.
+                   and abs(math.remainder(delta, 1800)) <= 1e-6]
+            if len(odd) == 1:
+                # remainder, not round(x / day) * day: that makes an int too
+                # large for a float near 1.79e308.
+                lengths[odd[0]] -= math.remainder(plain[odd[0]], _DAY_SECONDS)
+
+    # A gap that is no number of days but is a multiple of a corrected one (46
+    # hours beside 23) shows the rows were binned at that width after all. Only
+    # widths under two days are asked about: there are a handful, so unbinned
+    # results spanning many clock changes are still handled in linear time.
+    others = [old for old, new in zip(plain, lengths)
+              if old == new and not _on_whole_days(old)]
+    widths = {old for old, new in zip(plain, lengths)
+              if old != new and old < 2 * _DAY_SECONDS}
+    binned = {width for width in widths
+              if any(abs(math.remainder(other, width)) <= 1e-6 for other in others)}
+    return [old if old in binned else new for old, new in zip(plain, lengths)]
 
 
 def _interior_buckets(earlier, later, span, tolerance):
@@ -1102,7 +1180,7 @@ def off_grid_gaps(times, span, utc_offset=None):
         wall_gap = None
         if offset is not None:
             try:
-                wall_gap = _local(offset, later) - _local(offset, earlier)
+                wall_gap = _wall_gap(offset, earlier, later)
             except _NoOffset:
                 wall_gap = None
         if wall_gap is not None:
@@ -1614,7 +1692,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     inferred = span is None
     if inferred:
-        span = infer_span(observed_times)
+        span = infer_span(observed_times, utc_offset)
         # Times less than a microsecond apart are one bucket to infer_span, so
         # only a difference that overflows gets its own words.
         if span is None and not math.isfinite(

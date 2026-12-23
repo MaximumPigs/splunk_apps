@@ -416,6 +416,95 @@ def test_the_searchs_timezone_string_reads_like_the_offsets_splunk_uses(splunk, 
 
 
 # ---------------------------------------------------------------------------
+# A span left out across a clock change (item 377)
+# ---------------------------------------------------------------------------
+
+# More London midnights: Mondays around the clocks going forward on 29 Mar 2026, and
+# 29 Oct 2026.
+LONDON_MONDAY = {("mar", 16): 1773619200, ("mar", 23): 1774224000,
+                 ("apr", 6): 1775430000, ("apr", 13): 1776034800,
+                 ("apr", 20): 1776639600}
+LONDON_OCT_29 = 1793232000
+
+
+def _left_out_and_given(splunk, rows_spl, tz, span):
+    """The rows of ``| fillcontinuous`` with no span, which must be those of span=.
+
+    Returns ``(rows, message text)`` of the search that left the span out.
+    """
+    found = []
+    for options in ("", "span=" + span):
+        body = _run(splunk, rows_spl + " | fillcontinuous %s marker=was_filled by host"
+                    " | eval epoch=_time | table epoch host count was_filled" % options,
+                    tz=tz)
+        rows = [(int(float(r["epoch"])), r.get("count"), r["was_filled"])
+                for r in body.get("results", [])]
+        found.append((rows, _texts(body)))
+    assert found[0][0] == found[1][0], found
+    return found[0]
+
+
+def _rows_at(times):
+    """SPL: one `web01` row at each epoch."""
+    cases = ", ".join("n==%d, %d" % (i + 1, moment) for i, moment in enumerate(times))
+    return ("| makeresults count=%d | streamstats count as n "
+            "| eval _time=case(%s), host=\"web01\", count=1 | table _time host count"
+            % (len(times), cases))
+
+
+def test_daily_rows_around_the_23_hour_day_get_no_extra_row_without_a_span(splunk):
+    """Hourly events over 28, 29 and 30 March, binned by day: a row of 28 March
+    23:00 was added, with advice to bin at span=23h."""
+    spl = ("| makeresults count=71 | streamstats count as n "
+           "| eval _time=%d + 3600*(n-1), host=\"web01\" "
+           "| bin _time span=1d | stats count by _time, host" % LONDON_MIDNIGHT[("mar", 28)])
+    rows, text = _left_out_and_given(splunk, spl, "Europe/London", "1d")
+    assert rows == [(LONDON_MIDNIGHT[("mar", 28)], "24", "0"),
+                    (LONDON_MIDNIGHT[("mar", 29)], "23", "0"),
+                    (LONDON_MIDNIGHT[("mar", 30)], "24", "0")], rows
+    assert "not a whole number" not in text, text
+
+
+def test_weekly_rows_over_the_short_week_are_filled_on_midnight_without_a_span(splunk):
+    spl = _rows_at([LONDON_MONDAY[("mar", 16)], LONDON_MONDAY[("mar", 23)],
+                    LONDON_MIDNIGHT[("mar", 30)], LONDON_MONDAY[("apr", 20)]])
+    rows, text = _left_out_and_given(splunk, spl, "Europe/London", "1w")
+    assert [epoch for epoch, _, filled in rows if filled == "1"] == [
+        LONDON_MONDAY[("apr", 6)], LONDON_MONDAY[("apr", 13)]], rows
+    assert "not a whole number" not in text, text
+
+
+def test_daily_rows_around_the_25_hour_day_are_filled_on_midnight_without_a_span(splunk):
+    spl = _rows_at([LONDON_MIDNIGHT[("oct", 25)], LONDON_MIDNIGHT[("oct", 26)], LONDON_OCT_29])
+    rows, text = _left_out_and_given(splunk, spl, "Europe/London", "1d")
+    assert [epoch for epoch, _, filled in rows if filled == "1"] == [
+        LONDON_MIDNIGHT[("oct", 27)], LONDON_MIDNIGHT[("oct", 28)]], rows
+    assert "not a whole number" not in text, text
+
+
+def test_utc_days_read_in_london_stay_utc_days_without_a_span(splunk):
+    # UTC midnights of 20, 21, 23, 24, 26 and 27 October; the clocks go back on the 25th.
+    days = {d: 1792454400 + (d - 20) * 86400 for d in range(20, 28)}
+    spl = _rows_at([days[d] for d in (20, 21, 23, 24, 26, 27)])
+    rows, _ = _left_out_and_given(splunk, spl, "Europe/London", "1d")
+    assert [epoch for epoch, _, filled in rows if filled == "1"] == [days[22], days[25]], rows
+
+
+def test_days_around_a_skipped_midnight_get_no_extra_row_without_a_span(splunk):
+    """Cairo's clocks go forward at midnight on 24 April 2026, so bin labels that
+    day 01:00 and the next row is 23 hours later, on the wall clock too."""
+    # Noon in UTC of 23, 24 and 25 April, so bin has work to do.
+    spl = ("| makeresults count=3 | streamstats count as n "
+           "| eval _time=1776945600 + 86400*(n-1), host=\"web01\" "
+           "| bin _time span=1d | stats count by _time, host")
+    body = _run(splunk, spl + " | fillcontinuous by host | eval epoch=_time"
+                " | table epoch host count", tz="Africa/Cairo")
+    assert [(int(r["epoch"]), r["count"]) for r in body.get("results", [])] == [
+        (1776895200, "1"), (1776981600, "1"), (1777064400, "1")], body
+    assert "not a whole number" not in _texts(body), body
+
+
+# ---------------------------------------------------------------------------
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 
@@ -876,13 +965,15 @@ def test_two_unknown_options_are_reported_in_one_message(splunk):
 # start=earliest and end=latest read the search's own time range (item 270)
 # ---------------------------------------------------------------------------
 
-def _run(splunk, spl, earliest=None, latest=None):
+def _run(splunk, spl, earliest=None, latest=None, tz=None):
     """The whole oneshot response: ``results`` and the ``messages`` a user sees."""
     params = {"search": spl, "exec_mode": "oneshot", "count": 0}
     if earliest is not None:
         params["earliest_time"] = earliest
     if latest is not None:
         params["latest_time"] = latest
+    if tz is not None:
+        params["tz"] = tz
     return splunk.request("POST", "/services/search/jobs", params)
 
 
