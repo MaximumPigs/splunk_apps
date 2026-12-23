@@ -459,6 +459,22 @@ def test_the_harness_names_a_jquery_method_it_lacks(node, tmp_path):
     assert any("jQuery stub has no .noSuchMethod()" in e for e in page["errors"]), page["errors"]
 
 
+@pytest.mark.parametrize("selector", ['a[href*="x"]', ".ea-message > div"], ids=["attribute", "child"])
+def test_the_harness_names_a_probe_selector_it_cannot_parse(node, tmp_path, selector):
+    # Probes are read on beforeExit, where an exception made Node fire it again for ever, so the
+    # run hung until the timeout instead of naming the gap (#341).
+    with pytest.raises(AssertionError, match="stub selector engine cannot parse") as failure:
+        run_page(node, tmp_path, "role_management", probe=[selector])
+    assert selector in str(failure.value)
+
+
+@pytest.mark.parametrize("key", ["steps", "nav_links"])
+def test_the_harness_names_a_config_it_cannot_use(node, tmp_path, key):
+    # It exited 0 with no result and no message, so the test failed on a missing file instead.
+    with pytest.raises(AssertionError, match=r"(?s)the harness itself failed.*forEach is not a function"):
+        run_page(node, tmp_path, "role_management", **{key: "not a list"})
+
+
 @pytest.mark.parametrize("body", [
     "Promise.resolve().then(function () { notDefinedAnywhere(); });",
     "Promise.resolve().then(function () { setTimeout(function () { notDefinedAnywhere(); }, 10); });",

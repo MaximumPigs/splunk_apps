@@ -39,6 +39,8 @@
  * Extending it: a page that starts using a jQuery method, selector form or DOM method the stub
  * lacks fails loudly ("the test's jQuery stub has no .x()"; "stub selector engine cannot parse")
  * instead of passing by accident. A DOM property it lacks does not: it reads as undefined.
+ * A step's gap is listed in the result's errors; a probe's, or a config the harness cannot use,
+ * ends the run with exit status 1 and the error on stderr.
  * Add the missing piece here, keeping jQuery 3's meaning.
  *
  * Plain ES2015 and built-in modules only, so it runs on Node 18 or later.
@@ -956,7 +958,18 @@ var context = vm.createContext(windowObject);
 
 // A promise callback runs as a microtask, after this script's synchronous part, and a rejection
 // nobody handles reaches here as an uncaught exception. Both are noted, never lost.
-process.on('uncaughtException', function (err) { note(err); });
+// Before the harness is ready no callback has run, so the error is the harness's own (a config it
+// cannot use): noting it would end the run with exit status 0, no result and no message.
+var ready = false;
+process.on('uncaughtException', function (err) {
+    if (!ready) { giveUp(err); }
+    note(err);
+});
+// Say what failed and stop. writeSync, so exit() cannot cut the message off.
+function giveUp(err) {
+    fs.writeSync(2, String(err && err.stack ? err.stack : err) + '\n');
+    process.exit(1);
+}
 
 var root = document.createElement('div');
 root.setAttribute('id', config.root_id);
@@ -1144,5 +1157,13 @@ process.on('beforeExit', function () {
         setImmediate(function () {});
         return;
     }
-    writeResult();
+    // An exception that leaves this handler reaches uncaughtException, which keeps Node alive, so
+    // beforeExit fires and throws again for ever (#341): a probe selector the stub cannot parse
+    // is one.
+    try {
+        writeResult();
+    } catch (err) {
+        giveUp(err);
+    }
 });
+ready = true;
