@@ -147,11 +147,19 @@ option is named in the one message, as many as fit with the list (splunkd shows
 value is shown as typed.
 
 The options every Splunk Python SDK command takes are checked too, and say what
-they take: `record=` and `show_configuration=` take true or false, and
-`logging_level=` a level such as `DEBUG`. `logging_configuration=` takes only
-the name of a file in the app's `local` or `default` folder: a path, absolute
-or with `..`, is refused before anything is read, so a search cannot have the
-command read other files on the search head.
+they take: `show_configuration=` takes true or false, and `logging_level=` a
+level such as `DEBUG`. `logging_configuration=` takes only the name of a file in
+the app's `local` or `default` folder: a path, absolute or with `..`, is refused
+before anything is read, so a search cannot have the command read other files on
+the search head.
+
+The SDK's `record=` option is not supported: it takes only false, and from
+1.1.27 `record=true` is refused. Earlier versions accepted it, and the SDK then
+saved a recording on the search head, with an archive of the search's job folder
+that can hold the search's session token. The add-on does not delete those
+files. Someone with access to the search head's files can: their names start
+with `FillContinuousCommand-`, in
+`$SPLUNK_HOME/var/run/splunklib.searchcommands/recordings/`.
 
 ### Calendar spans are rejected, not approximated
 

@@ -2016,6 +2016,8 @@ LONGEST = "x" * 300
     + [("unknown", "maxbucket", LONGEST)] * 30,
     [("illegal", "logging_level", LONGEST)] * 10,
     [("illegal", "logging_configuration", LONGEST), ("illegal", "record", LONGEST)],
+    [("illegal", "record", LONGEST)],
+    [("illegal", "record", LONGEST)] * 10,
 ])
 def test_a_refusal_of_options_fits_what_splunkd_shows_with_its_advice_last(refused):
     text = refused_options_message(refused, VALID_OPTIONS, ["record", "logging_level",
@@ -2036,7 +2038,10 @@ def test_a_refusal_of_options_fits_what_splunkd_shows_with_its_advice_last(refus
 
 def test_an_illegal_value_is_named_with_what_the_option_takes():
     assert refused_options_message([("illegal", "record", "maybe")], VALID_OPTIONS) == (
-        "Illegal value: record=maybe (use true or false).")
+        "Illegal value: record=maybe (use false, or leave it out: recording is not supported).")
+    assert refused_options_message(
+        [("illegal", "show_configuration", "maybe")], VALID_OPTIONS) == (
+        "Illegal value: show_configuration=maybe (use true or false).")
     assert refused_options_message([("illegal", "logging_level", "x}")], VALID_OPTIONS) == (
         "Illegal value: logging_level=x} "
         "(use DEBUG, INFO, WARNING, ERROR, CRITICAL or NOTSET).")
@@ -2048,8 +2053,8 @@ def test_several_illegal_values_are_said_together():
     text = refused_options_message(
         [("illegal", "record", "maybe"), ("illegal", "show_configuration", "no{")],
         VALID_OPTIONS)
-    assert text == ("Illegal values: record=maybe (use true or false), "
-                    "show_configuration=no{ (use true or false).")
+    assert text == ("Illegal values: record=maybe (use false, or leave it out: recording is not "
+                    "supported), show_configuration=no{ (use true or false).")
 
 
 def test_an_unknown_option_is_reported_before_an_illegal_value():

@@ -1034,7 +1034,10 @@ LISTED = "span, fillvalue, marker, start, end, maxbuckets, maxrows, by"
     ("max{x}=10", ["Unrecognized option: max{x}=10"]),
     ("bogus={0}", ["Unrecognized option: bogus={0}"]),
     ('bogus="}{"', ["bogus=}{"]),
-    ("record=a{b", ["Illegal value: record=a{b (use true or false)."]),
+    ("record=a{b", ["Illegal value: record=a{b (use false, or leave it out: recording is not "
+                    "supported)."]),
+    ("record=true", ["Illegal value: record=true (use false, or leave it out: recording is not "
+                     "supported)."]),
     ("logging_configuration=/etc/passwd",
      ["Illegal value: logging_configuration=/etc/passwd (use a file name in the app's "
       "local or default folder)."]),
@@ -1051,6 +1054,18 @@ def test_a_wrong_option_says_what_the_command_takes(splunk, option, expected):
         assert part in text, text
     if "Illegal" not in text:
         assert LISTED in text, text
+
+
+def test_the_fillgaps_alias_refuses_to_record(splunk):
+    text = _error_text(splunk, SPARSE + " | fillgaps span=1h record=t by host")
+    assert "Illegal value: record=t (use false, or leave it out" in text, text
+
+
+def test_a_false_record_changes_nothing(search):
+    spl = SPARSE + " | fillcontinuous span=1h %s by host | eval epoch=_time | table epoch host count"
+    rows = search(spl % "record=false")
+    assert len(rows) == 6, rows
+    assert _grid(rows) == _grid(search(spl % ""))
 
 
 def test_two_unknown_options_are_reported_in_one_message(splunk):

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.26.
+Last reviewed against app version 1.1.27.
 
 
 ===============================================================================
@@ -333,11 +333,13 @@ shared search head.
   configuration file from the add-on's own `local` or `default` folder, if one
   is there (none is shipped). `logging_configuration=` can name a file in those
   two folders and nowhere else.
-- Writes no files of its own. Two things can make it write: such a logging
-  configuration that sends the log to a file, and `record=true`, a debugging
-  option of Splunk's Python SDK. That saves a recording, with a copy of the
-  search's job folder, under `$SPLUNK_HOME/var/run/splunklib.searchcommands/`
-  on the search head, and the search then fails.
+- Writes no files of its own. One thing can make it write: such a logging
+  configuration that sends the log to a file.
+- From 1.1.27 `record=true` is refused. It is a debugging option of Splunk's
+  Python SDK, and earlier versions saved a recording for it, with a copy of the
+  search's job folder, on the search head. Someone with access to the search
+  head's files can delete them: their names start with `FillContinuousCommand-`, in
+  `$SPLUNK_HOME/var/run/splunklib.searchcommands/recordings/`.
 
 
 ===============================================================================

@@ -313,11 +313,12 @@ def bare_field_tokens(args, raw_args, fieldnames):
 # options is built to fit, so the list of options, which comes last, is seen.
 _MESSAGE_CHARS = 255
 
-# What splunklib's own options take. Theirs are the only setters that refuse a
-# value (the command's own options are checked in prepare()), so these are the
-# only names an "Illegal value" can carry.
+# What splunklib's own options take. They are the only ones refused while the
+# arguments are read (the command's own options are checked in prepare()), so
+# these are the only names an "Illegal value" can carry. record= takes less than
+# splunklib would: the command refuses a true value.
 _SDK_OPTION_FORMS = {
-    "record": "true or false",
+    "record": "false, or leave it out: recording is not supported",
     "show_configuration": "true or false",
     "logging_level": "DEBUG, INFO, WARNING, ERROR, CRITICAL or NOTSET",
     "logging_configuration": "a file name in the app's local or default folder",
@@ -329,9 +330,9 @@ def refused_options_message(refused, valid, also=()):
 
     ``refused`` is a list of ``(kind, name, value)``: kind ``"unknown"`` for a
     name the command has no option for, ``"illegal"`` for a name it has with a
-    value its setter refused. ``valid`` is the option names to offer, in the
+    value that is not accepted. ``valid`` is the option names to offer, in the
     order they are documented; ``also`` are names it takes but does not list
-    (splunklib's own ``record`` and ``logging_level``), which may still be
+    (such as splunklib's own ``logging_level``), which may still be
     suggested. splunklib's own text is only "Unrecognized
     option: name=value", which neither says what the command does take nor
     notices a slip of one letter.

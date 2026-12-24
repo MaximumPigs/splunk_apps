@@ -167,3 +167,22 @@ def test_the_listing_does_not_deny_the_file_the_command_reads():
     assert '"info.csv"' in read("apps", "fillcontinuous", "bin", "fillcontinuous.py")
     assert "reads and writes no files" not in text
     assert "`info.csv`" in text
+
+
+@pytest.mark.parametrize("path", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+])
+def test_the_published_texts_say_record_is_refused_and_what_earlier_versions_left(path):
+    # record=true once saved the search's job folder on the search head. The
+    # command does not remove what is there, so the admin is told what to look for.
+    text = " ".join(read(*path).split())
+    assert "`record=true` is refused" in text
+    assert "`record=` and `show_configuration=` take true or false" not in text
+    assert "Two things can make it write" not in text
+    assert "`FillContinuousCommand-`" in text
+    # Not "an administrator": the admin role on Splunk Cloud has no access to
+    # the search head's files, so that advice could not be followed there.
+    assert "Someone with access to the search head's files can" in text
+    assert "An administrator can" not in text
+    assert "`$SPLUNK_HOME/var/run/splunklib.searchcommands/recordings/`" in text
