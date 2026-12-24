@@ -153,9 +153,16 @@ not change collectors has neither tab: the read-only view shows the same few val
 
 * The document is the whole collector: `name` and `settings`, with every setting the chosen types
   use (as the form shows them), in the form's order. A blank setting is `""`; a setting you leave
-  out is blank, as an empty field on the form is. A setting a chosen type does not use is not
-  listed. Choosing another type in the JSON (`"pagination_type": "offset_limit"`) and listing its
-  settings is how you use them.
+  out is blank, as an empty field on the form is, and a blank one uses its default where it has one
+  (see "Settings"). A setting a chosen type does not use is not listed. Choosing another type in the
+  JSON (`"pagination_type": "offset_limit"`) and listing its settings is how you use them.
+* Above the text area, under "What a blank means for these settings:", the page lists the defaults of
+  the settings the form offers as a list of words, taken from the same settings file:
+  `discover_type` `none`, `discover_method` `get`, `discover_response_format` `json`,
+  `discover_pagination_type` `none`, `collect_method` `get`, `pagination_type` `none` and
+  `retry_type` `backoff`. All seven are listed whichever types you have chosen. The form's other two
+  lists, `collect_verb` and `discover_verb`, have no default and are not listed: a blank verb is
+  refused when its method is `other`. The list changes nothing in the JSON or in what Save sends.
 * Every value is text, as on the server, so a number goes in quotes (`"interval": "300"`). The one
   exception is a setting that holds JSON: the parameters and headers (of the collect and of the
   discover request), the discover items list and the discover result are shown, and accepted, as a

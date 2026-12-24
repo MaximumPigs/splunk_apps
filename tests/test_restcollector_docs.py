@@ -388,3 +388,17 @@ def test_the_readme_and_the_spec_name_exactly_the_hmac_key_encodings():
     rows = [line for line in README.splitlines() if line.startswith("| `hmac_key_encoding` |")]
     assert len(rows) == 1
     assert re.findall(r"`([a-z0-9]+)`", rows[0].split("|")[2]) == words
+
+
+# ------------------------------------------------------------- Configure as JSON
+
+def test_the_readme_names_the_defaults_the_json_view_lists():
+    """The page builds its list from the settings file; the README types it out."""
+    part = README.split("#### Configure as JSON\n", 1)[1].split("\n**Configuration**", 1)[0]
+    bullet = [b for b in part.split("\n* ") if b.startswith("Above the text area")]
+    assert len(bullet) == 1
+    listed = bullet[0].split("The form's other two lists")[0]
+    choices = [name for name in schema.names() if schema.setting(name)["kind"] == "choice"]
+    named = re.findall(r"`([a-z_]+)`\s+`([a-z0-9_]+)`", listed)
+    assert named == [(name, schema.default(name)) for name in choices if schema.default(name)]
+    assert [name for name in choices if not schema.default(name)] == ["discover_verb", "collect_verb"]

@@ -771,6 +771,30 @@
     font-family: monospace;
 }
 
+/* What a blank choice means, beside the JSON: a few short items that flow along the line. */
+#restcollector-inputs .rc-json-defaults {
+    margin: 0 0 12px;
+    color: var(--rc-muted);
+    font-size: 12px;
+}
+
+#restcollector-inputs .rc-json-defaults p {
+    margin: 0 0 4px;
+}
+
+#restcollector-inputs .rc-json-default-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+#restcollector-inputs .rc-json-default-list .rc-setting-name {
+    margin-left: 0;
+}
+
 /* The JSON view: the text area is code, so it is wide, never wraps, and (as every control Splunk styles by tag)
    takes its colours from the palette. */
 #restcollector-inputs .rc-json {
