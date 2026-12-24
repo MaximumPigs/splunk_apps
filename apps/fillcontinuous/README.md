@@ -8,8 +8,9 @@ across any number of group-by fields.
 
 ## The problem
 
-`timechart` zero-fills gaps for free, but only for a single split-by field,
-because it pivots that field into one column per value:
+`timechart` adds the missing time buckets for you (a count shows 0 there, an
+average is left empty), but only for a single split-by field, because it pivots
+that field into one column per value:
 
 ```
 index=web | timechart span=1h count by host
@@ -172,8 +173,9 @@ fill at a fixed span, or aggregate after filling.
 ## How the bucket grid is built
 
 The grid is **anchored on the timestamps actually present in the results**.
-Synthetic buckets are only inserted between consecutive observed times, never
-computed from a fabricated origin. The grid assumes the real rows are a whole
+Synthetic buckets go between consecutive observed times and, with `start=` or
+`end=`, before the first or after the last. They are counted from a real row,
+never from a fabricated origin. The grid assumes the real rows are a whole
 number of spans apart, as they are after `bin _time span=<span>` and `stats`.
 When two of them are not, a filled row cannot line up with both, and the
 command says so in a warning (see **Behaviour worth knowing**); no row is moved.
@@ -403,8 +405,8 @@ want the field genuinely empty.
 - **A group-by field that is absent on some real rows stays absent** on the
   synthesised ones for that series, rather than being invented as an empty string.
 - **Aggregate fields are collected across all rows**, so a field that only
-  appears on some rows still gets a fill value everywhere and the result set has
-  consistent columns.
+  appears on some rows is still given the fill value on every added row and the
+  columns stay consistent. A real row that lacks it is not given one.
 - **`_span` is carried through** with the span in seconds when the input had it.
   Other internal (`_`-prefixed) fields are omitted from synthesised rows, since
   there is no meaningful zero for them. Real rows always keep every field they

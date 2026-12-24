@@ -24,8 +24,9 @@ series. This module does the same job keyed on the whole tuple of group-by
 fields, so every series gets its own row in every bucket.
 
 The bucket grid is anchored on the timestamps actually present in the data:
-synthetic buckets are only inserted *between* consecutive observed times, never
-computed from a fabricated origin. That keeps generated rows aligned with
+synthetic buckets go *between* consecutive observed times and, with
+``range_start`` or ``range_end``, before the first or after the last. They are
+counted from a real row, never from a fabricated origin. That keeps generated rows aligned with
 whatever binning produced the input. Day and week boundaries are not a constant
 number of seconds apart across a daylight-saving transition. Given the search
 user's UTC offsets (``utc_offset``), buckets of a whole number of days are

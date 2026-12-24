@@ -82,7 +82,8 @@ class FillContinuousCommand(EventingCommand):
 
     ##Description
 
-    `timechart` zero-fills gaps only for a single split-by field.
+    `timechart` adds the missing time buckets (a count shows 0 there, an
+    average is left empty) only for a single split-by field.
     `makecontinuous` fills along one dimension and knows nothing of group-by
     fields, so on the output of `stats by _time, a, b` it silently inserts a
     single valueless row per missing bucket instead of one row per series. This

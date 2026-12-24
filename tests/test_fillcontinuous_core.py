@@ -724,6 +724,19 @@ def test_fill_collects_value_fields_from_every_row():
     assert gap["bytes"] == "0"
 
 
+def test_fill_does_not_give_a_real_row_a_field_it_lacks():
+    # The README and listing say only added rows get the fill value for a field
+    # that some rows lack: a real row is passed on as it came.
+    records = [
+        {"_time": "100", "host": "A", "count": "1"},
+        {"_time": "300", "host": "A", "count": "3", "bytes": "512"},
+    ]
+    result = fill(records, ["host"], span=100)
+
+    first = [r for r in result.records if r["_time"] == "100"][0]
+    assert first == {"_time": "100", "host": "A", "count": "1"}
+
+
 def test_fill_extends_to_an_explicit_range():
     records = [_record(200, "A", "x", 1)]
     result = fill(records, ["host"], span=100, range_start=0, range_end=400)
