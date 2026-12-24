@@ -6,6 +6,7 @@ test_restcollector_testrun.py was run against a redactor that does nothing to se
 import base64
 import json
 import time
+import tracemalloc
 import urllib.parse
 
 import pytest
@@ -174,6 +175,370 @@ def test_nesting_too_deep_to_walk_is_hidden_not_shown():
 def test_a_megabyte_body_is_handled():
     body = json.dumps({"items": ["x" * 100] * 10000, "secret": "s"})
     assert json.loads(tc.mask_text(body, NONE))["secret"] == MASK
+
+
+# ----------------------------------------------- links held in values and bodies
+
+@pytest.mark.parametrize("value, shown", [
+    ("https://h/x?access_token=abc", "https://h/x?access_token=%s"),
+    ("https://h/x?page=2&access_token=abc&sort=name", "https://h/x?page=2&access_token=%s&sort=name"),
+    ("/items?page=2&access_token=abc", "/items?page=2&access_token=%s"),
+    ("items?token=abc#top", "items?token=%s#top"),
+    ("https://h/cb#access_token=abc&state=1", "https://h/cb#access_token=%s&state=1"),
+    ("access_token=abc&page=2", "access_token=%s&page=2"),
+    ("a.b[token]=abc", "a.b[token]=%s"),
+    ("/p;jsessionid=1;token=abc", "/p;jsessionid=1;token=%s"),
+    ("?Access-Token=abc", "?Access-Token=%s"),
+    ("?access%5Ftoken=abc", "?access%5Ftoken=%s"),
+    ("?access%255Ftoken=abc", "?access%255Ftoken=%s"),
+    ("?api%255Fkey=abc", "?api%255Fkey=%s"),
+    # A value is hidden whole, however it is made up; what follows it stays readable.
+    ("?token=ab%26cd&page=2", "?token=%s&page=2"),
+    ("?token=ab?cd&page=2", "?token=%s&page=2"),
+    ("?token=ab/cd&page=2", "?token=%s&page=2"),
+    ("?token=ab=cd&page=2", "?token=%s&page=2"),
+    ("?token=ab,cd&page=2", "?token=%s&page=2"),
+    ("?token=ab'cd&page=2", "?token=%s&page=2"),
+    # An apostrophe ends a value only where it closes a quoted string.
+    ("'/x?token=abc'", "'/x?token=%s'"),
+    ("{'u': '/x?token=abc'}", "{'u': '/x?token=%s'}"),
+    ("['/x?token=abc']", "['/x?token=%s']"),
+    # A literal = after an encoded one (base64 padding) is part of the value, not the end of a name.
+    ("?next=%3Ftoken%3DYWJj==", "?next=%3Ftoken%3D%s"),
+    ("/x\\u003ftoken\\u003dYWJj==", "/x\\u003ftoken\\u003d%s"),
+    # A harmless parameter whose value is itself a link does not swallow the one inside it.
+    ("?url=https://h/y?token=abc", "?url=https://h/y?token=%s"),
+    # Percent-encoded inside another parameter, once or twice.
+    ("?next=https%3A%2F%2Fh%2Fx%3Faccess_token%3Dabc%26page%3D2",
+     "?next=https%3A%2F%2Fh%2Fx%3Faccess_token%3D********%26page%3D2"),
+    ("https%3a%2f%2fh%2fx%3ftoken%3dabc%23top", "https%3a%2f%2fh%2fx%3ftoken%3d********%23top"),
+    ("?next=%253Ftoken%253Dab%252526cd%2526page%253D2", "?next=%253Ftoken%253D********%2526page%253D2"),
+    ("?next=%3Ftoken%3Dab%2526cd%26page%3D2", "?next=%3Ftoken%3D********%26page%3D2"),
+    ("?a=1%3Btoken%3Dabc%3Bb%3D2", "?a=1%3Btoken%3D********%3Bb%3D2"),
+    # A link in a link in a parameter: a parameter of the one around it ends the value too.
+    ("?next=%3Fu%3D%253Ftoken%253Dabc%26page%3D2", "?next=%3Fu%3D%253Ftoken%253D********%26page%3D2"),
+    # A bracket that closes what the link stands in stays; one inside the value does not end it.
+    ("[next](/x?token=abc) and (/x?token=a)b)", "[next](/x?token=%s) and (/x?token=%s)"),
+])
+def test_a_link_in_a_json_value_hides_the_value_of_a_sensitive_parameter(value, shown):
+    shown = shown.replace("%s", MASK)
+    body = json.dumps({"a": [{"next": value}], "n": 1, "none": None})
+    assert json.loads(tc.mask_text(body, NONE)) == {"a": [{"next": shown}], "n": 1, "none": None}
+    assert json.loads(tc.mask_text(json.dumps([[value]]), NONE)) == [[shown]]
+
+
+@pytest.mark.parametrize("text, shown", [
+    # XML and HTML: attributes in both quotes, &amp; between parameters, numeric references.
+    ('<a href="https://h/x?page=1&amp;token=abc">n</a>', '<a href="https://h/x?page=1&amp;token=%s">n</a>'),
+    ("<a href='/x?token=abc'>n</a>", "<a href='/x?token=%s'>n</a>"),
+    ("<a href='/x?token=abc' rel='next'/>", "<a href='/x?token=%s' rel='next'/>"),
+    ("<a href='/x?token=abc'/>", "<a href='/x?token=%s'/>"),
+    ('<a href="/x?p=1&#38;token=abc">n</a>', '<a href="/x?p=1&#38;token=%s">n</a>'),
+    ('<a href="/x?token=abc&amp;p=1">n</a>', '<a href="/x?token=%s&amp;p=1">n</a>'),
+    ("<r>\n<next>https://h/x?token=abc,def</next>\n</r>", "<r>\n<next>https://h/x?token=%s</next>\n</r>"),
+    # An escaper that writes = and / as character references: the value is still hidden whole.
+    ('<a href="/x?token&#x3D;abc&amp;p&#x3D;1">n</a>', '<a href="/x?token&#x3D;%s&amp;p&#x3D;1">n</a>'),
+    ('<a href="/x?token=ab&#x2F;cd&#43;e&#61;&amp;p=1">n</a>', '<a href="/x?token=%s&amp;p=1">n</a>'),
+    ("<next><![CDATA[/x?p=1&token=abc]]></next> <id>5</id>",
+     "<next><![CDATA[/x?p=1&token=%s]]></next> <id>5</id>"),
+    # XML without a space has the look of a form: what follows the link is still shown.
+    ("<r><next>/x?token=abc&amp;p=1</next><id>5</id></r>", "<r><next>/x?token=%s&amp;p=1</next><id>5</id></r>"),
+    # Plain text: a harmless name in front of the link does not protect it.
+    ("next_url: https://h/x?access_token=abc", "next_url: https://h/x?access_token=%s"),
+    ("see /items?token=abc&page=2 now", "see /items?token=%s&page=2 now"),
+    # JSON that is not quite JSON, and one object a line, with their escapes.
+    ('{"next": "https:\\/\\/h\\/x?token=abc",}', '{"next": "https:\\/\\/h\\/x?token=%s",}'),
+    ('{"next": "/x?p=1\\u0026token=abc\\u0026q=2",}', '{"next": "/x?p=1\\u0026token=%s\\u0026q=2",}'),
+    ('{"next": "/x\\u003ftoken\\u003Dabc"}\n{"a": 1}', '{"next": "/x\\u003ftoken\\u003D%s"}\n{"a": 1}'),
+    ('{\\"next\\": \\"https://h/x?token=abc\\"}', '{\\"next\\": \\"https://h/x?token=%s\\"}'),
+    # A quoted value in a link keeps its opening quote.
+    ("href: /x?token='abc' end", "href: /x?token='%s' end"),
+])
+def test_a_link_in_xml_or_plain_text_hides_the_value_of_a_sensitive_parameter(text, shown):
+    assert tc.mask_text(text, NONE, "text/plain") == shown.replace("%s", MASK)
+
+
+@pytest.mark.parametrize("text, shown", [
+    # The = of the link gave this the look of a form, and the element that of a part of a name.
+    ("<r><password>abc</password><next>/x?page=1</next></r>",
+     "<r><password>%s</password><next>/x?page=1</next></r>"),
+    ("token:YWJjZA==", "token:%s"),
+    ("<r><token><![CDATA[abc]]></token></r>", "<r><token>%s</token></r>"),
+    ("<token><![CDATA[a=b]]></token>", "<token>%s</token>"),
+    # A name in angle brackets that nothing closes is no XML, and its value was hidden before.
+    ("<token>=abc", "<token>=%s"),
+    ("<api_token>=#abc&page=2", "<api_token>=%s&page=2"),
+    # A link in angle brackets keeps the one that closes it.
+    ('</x?token=abc>;rel="next"', '</x?token=%s>;rel="next"'),
+    ('<https://h/x?page=2&token=abc>;rel="next"', '<https://h/x?page=2&token=%s>;rel="next"'),
+])
+def test_a_text_that_only_looks_like_a_form_hides_its_sensitive_fields(text, shown):
+    assert tc.mask_text(text, NONE) == shown.replace("%s", MASK)
+
+
+@pytest.mark.parametrize("text, shown", [
+    # Cut at its & as a form is, the end of the secret would show.
+    ('password="SEC1&y=SEC2"', "password=%s"),
+    ('password="SEC1&SEC2"', "password=%s"),
+    ("<a>token='SEC1&y=SEC2'", "<a>token=%s"),
+    ("p=1&password='SEC1;y=SEC2'&z=9", "p=1&password=%s&z=9"),
+    ('password="SEC1\\"&y=SEC2"&z=9', "password=%s&z=9"),
+    # Names that no key of loose text can have, also when nothing after the & looks like a field.
+    ('p=1&a[token]="SEC1&y=SEC2"&z=9', "p=1&a[token]=%s&z=9"),
+    ("p=1&pass%77ord='&SEC1&SEC2'&z=9", "p=1&pass%77ord=%s&z=9"),
+    ('https://h/x?token="SEC1&y=SEC2"&z=9', "https://h/x?token=%s&z=9"),
+    # After a colon, holding a field whose own value would take the closing quote.
+    ('password:"a=1&y=SEC2&token=b"', "password:%s"),
+    # The quoted value holds the only =, and what follows its closing quote is still hidden.
+    ('token:"="SEC1', "token:%s"),
+    ('token:"=">SEC1&z=9', "token:%s&z=9"),
+    # A harmless quoted value does not take the sensitive field after it, nor a hidden one the next.
+    ('note="a&token="SEC1&y=SEC2"&z=9', 'note="a&token=%s&z=9'),
+    ('password="SEC1&token="SEC2"&z="9"', 'password=%s&z="9"'),
+    # A field that starts inside a hidden value does not hide the harmless one after it.
+    ("password=\"SEC1&token='SEC2\"&y='3'&z=9", "password=%s&y='3'&z=9"),
+    # With a space it is no form: what follows the closing quote is still shown.
+    ('password="SEC1 &SEC2",id=5', 'password="%s",id=5'),
+    # A quote that nothing closes ends nothing: the fields are those of a form.
+    ('token="SEC1&page=2', "token=%s&page=2"),
+])
+def test_a_quoted_secret_that_holds_separators_is_hidden_whole(text, shown):
+    assert tc.mask_text(text, NONE) == shown.replace("%s", MASK)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('next_url: /x?token="SEC1&y=SEC2 c" end', 'next_url: /x?token="%s" end'),
+    ('next_url: /x?token="/SEC1"&p=1', 'next_url: /x?token="%s"&p=1'),
+    ('{"u": "/x?token=\\"SEC1\\"&p=1",}', '{"u": "/x?token=\\"%s\\"&p=1",}'),
+    # The quote after an empty value closes the string the link stands in.
+    ('<a href="/x?token=" id="a">n</a>', '<a href="/x?token=" id="a">n</a>'),
+    ('<a href="/x?token="/><b id="a"/>', '<a href="/x?token="/><b id="a"/>'),
+    ('{"u": "/x?token=", "v": "a",}', '{"u": "/x?token=", "v": "a",}'),
+])
+def test_a_link_whose_sensitive_value_is_in_double_quotes_hides_it(text, shown):
+    shown = shown.replace("%s", MASK)
+    assert tc.mask_text(text, NONE, "text/plain") == shown
+    assert json.loads(tc.mask_text(json.dumps({"v": text}), NONE)) == {"v": shown}
+
+
+@pytest.mark.parametrize("text, shown", [
+    # A "<" is the usual reason to write a CDATA section at all.
+    ("<r><password><![CDATA[p<w1]]></password></r>", "<r><password>%s</password></r>"),
+    ("<password><![CDATA[p</password>w1]]></password><id>5</id>", "<password>%s</password><id>5</id>"),
+    # On its own line, as many writers put it.
+    ("<r>\n <password>\n <![CDATA[pw1]]>\n </password>\n <id>5</id>\n</r>",
+     "<r>\n <password>%s</password>\n <id>5</id>\n</r>"),
+    # Several sections (how a "]]>" is written), with text before, between and after them.
+    ("<password><![CDATA[pw]]]]><![CDATA[>w1]]></password>", "<password>%s</password>"),
+    ("<password>pw<![CDATA[<w1]]>pw<![CDATA[w1]]>pw</password>", "<password>%s</password>"),
+    ('<s:password a="1"><![CDATA[p<w1]]></s:password >', '<s:password a="1">%s</s:password >'),
+    # One sensitive element after another, and one inside a section of an element that never closes.
+    ("<token><![CDATA[p<w1]]></token><token><![CDATA[<pw1]]></token>", "<token>%s</token><token>%s</token>"),
+    ("<token><![CDATA[<token>pw1</token> x]]><y>", "<token><![CDATA[<token>%s</token> x]]><y>"),
+    ("<token><![CDATA[<x/><token><![CDATA[p<w1]]></token>", "<token>%s</token>"),
+    # The value of a harmless element, and an empty one, stay as they are.
+    ("<name><![CDATA[a<b]]></name><token></token>", "<name><![CDATA[a<b]]></name><token></token>"),
+    # Only the element's own closing tag ends its value: this one holds another element.
+    ("<token>5<b/></token><token><![CDATA[6]]></b>", "<token>5<b/></token><token><![CDATA[6]]></b>"),
+    # A section that is never closed, or not properly, ends at the element's own closing tag, also
+    # when it holds a "<" or another section's "]]>" follows.
+    ("<password><![CDATA[pw1</password><id>5</id>", "<password>%s</password><id>5</id>"),
+    ("<password><![CDATA[pw1]]</password><name><![CDATA[x]]></name>",
+     "<password>%s</password><name><![CDATA[x]]></name>"),
+    ("<password><![CDATA[p<w1</b></password><id>5</id>", "<password>%s</password><id>5</id>"),
+    ("<password><![CDATA[p<w1]]</password><name><![CDATA[x]]></name>",
+     "<password>%s</password><name><![CDATA[x]]></name>"),
+    ("<password><![CDATA[pw]]]]><![CDATA[>w1</password><id>5</id>", "<password>%s</password><id>5</id>"),
+    # A closing tag too many hides nothing twice, and closed sections beside an element are no fault.
+    ("<token><![CDATA[p<w1</token><id>5</id></token>", "<token>%s</token><id>5</id></token>"),
+    ("<token><![CDATA[6]]><b/>7</token>", "<token><![CDATA[6]]><b/>7</token>"),
+])
+def test_a_sensitive_element_is_hidden_whole_however_its_cdata_is_written(text, shown):
+    shown = shown.replace("%s", MASK)
+    result = tc.public_result([], [text], 1, [], [], True, "ok", 1, 2, NONE, frozenset())
+    assert result["records"][0]["text"] == shown
+    exchange = tc.Exchange("collect_url", None, 1, 0, "POST", "https://h.example/x",
+                           [("Content-Type", "text/xml")], text.encode())
+    assert tc.public_exchange(exchange, frozenset(), NONE)["request"]["body"] == shown
+
+
+def test_a_discovered_item_that_is_a_link_is_hidden_in_labels_and_messages():
+    label = "item 1 of 2 (id /x?page=2&access_token=abc)"
+    exchange = tc.Exchange("collect_url", label, 1, 0, "GET", "https://h.example/x", [], None)
+    exchange.error = label + ": failed"
+    answer = tc.public_result([exchange], [], 0, [label], [label + ": failed: HTTP 500"], False, label,
+                              1, 2, NONE, frozenset(), cut_short=[label])
+    hidden = "item 1 of 2 (id /x?page=2&access_token=%s)" % MASK
+    assert (answer["exchanges"][0]["item"], answer["exchanges"][0]["error"]) == (hidden, hidden + ": failed")
+    assert (answer["notes"], answer["cut_short"], answer["message"]) == ([hidden], [hidden], hidden)
+    assert answer["messages"] == [hidden + ": failed: HTTP 500"]
+
+
+def test_a_link_in_a_form_value_is_hidden_raw_and_percent_encoded():
+    form = "application/x-www-form-urlencoded"
+    assert tc.mask_text("next=https://h/x?access_token=abc&page=2", NONE, form) == \
+        "next=https://h/x?access_token=%s&page=2" % MASK
+    assert tc.mask_text("next=https%3A%2F%2Fh%2Fx%3Faccess_token%3Dabc%26p%3D1&q=2", NONE, form) == \
+        "next=https%%3A%%2F%%2Fh%%2Fx%%3Faccess_token%%3D%s%%26p%%3D1&q=2" % MASK
+
+
+def test_a_link_inside_a_url_is_hidden_in_a_parameter_and_a_fragment():
+    assert tc.mask_url("https://h.example/p?next=https%3A%2F%2Fh%2Fx%3Ftoken%3Dabc&page=2", NONE) == \
+        "https://h.example/p?next=https%%3A%%2F%%2Fh%%2Fx%%3Ftoken%%3D%s&page=2" % MASK
+    assert tc.mask_url("https://h.example/p?page=2#access_token=abc", NONE) == \
+        "https://h.example/p?page=2#access_token=%s" % MASK
+    assert tc.mask_url("https://h.example/p#access_token=abc", NONE) == \
+        "https://h.example/p#access_token=%s" % MASK
+
+
+def test_an_account_secret_in_a_link_is_hidden_whole_although_it_holds_separators():
+    for secret in ("p@ss w/ord&1", "one two", "a;b", "a#b", 'a"b', "a<b"):
+        body = json.dumps({"next": "/x?token=" + secret + "&p=1"})
+        shown = json.loads(tc.mask_text(body, redactor(secret)))["next"]
+        assert shown == "/x?token=%s&p=1" % MASK, (secret, shown)
+        keys = json.loads(tc.mask_text(json.dumps({"/x?token=" + secret: 1}), redactor(secret)))
+        assert list(keys) == ["/x?token=" + MASK], (secret, keys)
+
+
+def test_a_link_used_as_a_field_name_is_hidden_and_two_that_become_equal_both_show():
+    body = json.dumps({"/x?token=abc": 1, "/x?token=def": 2, "/x?token=jkl": 3,
+                       "/y": {"/y?token=ghi": 4}, "plain": 5})
+    shown = json.loads(tc.mask_text(body, NONE))
+    # Each name holds "token", so its value is hidden as before; the three fields are all there.
+    assert shown == {"/x?token=" + MASK: MASK, "/x?token=%s (2)" % MASK: MASK,
+                     "/x?token=%s (3)" % MASK: MASK, "/y": {"/y?token=" + MASK: MASK}, "plain": 5}
+    # A name already there is not overwritten either.
+    body = json.dumps({"/x?token=%s (2)" % MASK: 0, "/x?token=a": 1, "/x?token=b": 2})
+    assert len(json.loads(tc.mask_text(body, NONE))) == 3
+
+
+def test_a_field_with_a_sensitive_name_holding_a_link_is_still_hidden_whole():
+    assert json.loads(tc.mask_text('{"token_url": "/x?page=1"}', NONE)) == {"token_url": MASK}
+
+
+@pytest.mark.parametrize("text", [
+    "see https://h/token/x?page=2&sort=name",
+    "AT&T; a?b=c",
+    "see https://h/x?token=&page=2",
+    "empty: ?token=",
+    "<a href='/x?token='>n</a>",
+    "{'u': '/x?token=', 'a': 1}",
+    "a;token='********' c",
+    "tokens of the day: 12",
+])
+def test_a_text_with_no_sensitive_link_value_is_shown_as_before(text):
+    assert tc.mask_text(text, NONE, "text/plain") == text
+    body = json.dumps({"v": text, "n": 5, "z": None})
+    assert json.loads(tc.mask_text(body, NONE)) == {"v": text, "n": 5, "z": None}
+
+
+def test_a_value_that_is_no_bare_query_is_not_read_as_one():
+    body = json.dumps({"v": "https://h/token/a=b"})
+    assert json.loads(tc.mask_text(body, NONE)) == {"v": "https://h/token/a=b"}
+
+
+def test_the_links_of_loose_text_are_read_after_its_pairs():
+    # Masked first, the link would take the backslash of \' and leave a quote that ends the pair.
+    assert tc.mask_text("password='p ?token=abc\\' tail'", NONE, "text/plain") == "password='%s'" % MASK
+
+
+def test_a_quoted_value_after_a_separator_keeps_both_quotes():
+    assert tc.mask_text("a;token='a b' c", NONE, "text/plain") == "a;token='%s' c" % MASK
+
+
+def test_half_a_surrogate_pair_in_a_link_does_not_break_the_answer():
+    for body in ('{"next": "/x?token=\\ud800a", "p": "/x?to\\ud800ken=b&token\\ud800=c"}',
+                 '{"/x?token=\\ud800": 1, "/x?token\\ud800=a": 2}'):
+        shown = tc.mask_text(body, NONE)
+        shown.encode("utf-8")
+        assert "\\ud800" not in shown and MASK in shown
+    tc.mask_url("https://h.example/?token=\ud800&\udfff=1", NONE).encode("utf-8")
+
+
+@pytest.mark.parametrize("text", [
+    "?" * 1000000,
+    "?" + "a" * 1000000,
+    "?token%3D" * 200000,
+    "?token%3Dx%26" * 100000,
+    "&token=a " * 200000,
+    "%" + "25" * 500000,
+    "?token%" + "25" * 250000 + "3D" + "%26" * 250000,
+    "?token=" + "'" * 1000000,
+    "?token='" * 200000,
+    "?" + "%5F" * 300000 + "=1",
+    "?token=" + "%2526" * 200000,
+    "?token=" + "&#47;" * 200000,
+    "?token=" + ")" * 1000000,
+    "<token><![CDATA[" * 60000,
+    # Closed sections and no closing tag: after one tag, one tag each, one tag inside each section,
+    # and many tags inside the first; then a closing tag that never ends, for many tags.
+    "<token>" + "<![CDATA[x]]>" * 80000,
+    "<token><![CDATA[x]]>" * 50000,
+    "<![CDATA[<token><![CDATA[x]]>" * 40000,
+    "<token><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000,
+    "<token><![CDATA[" * 30000 + "]]></token" + " " * 500000,
+    # Sections that are never closed: each at a closing tag of its own, and of many names at once.
+    "<token><![CDATA[a<b</token>" * 40000,
+    "".join("<token%d><![CDATA[" % n for n in range(40000)) + "</token0>" * 40000,
+    # Quoted values: closed, closed for harmless names, never closed, escaped, and in links.
+    'token="a&b"&' * 100000,
+    '&a="b' * 200000,
+    "&token='" + 'a="b&c=' * 100000,
+    'token="' + '\\"&' * 300000,
+    'a:"' + "&token:'" * 100000,
+    '?token="a' * 100000 + '\\"',
+    '?token=\\"a' * 100000,
+], ids=range(28))
+def test_masking_links_in_hostile_text_takes_linear_time(text):
+    for body, content_type in ((text, "text/plain"), (json.dumps({"v": text}), ""),
+                               (json.dumps({text: 1}), ""), (text, "application/x-www-form-urlencoded")):
+        started = time.monotonic()
+        tc.mask_text(body, NONE, content_type)
+        assert time.monotonic() - started < 10
+    started = time.monotonic()
+    tc.mask_url("https://h.example/p" + text, NONE)
+    assert time.monotonic() - started < 10
+
+
+def test_a_long_run_with_no_equals_sign_takes_little_memory():
+    # A response may be 16 MiB and is masked before it is cut: state kept for every character of
+    # a would-be parameter name was 65 bytes each.
+    deep = "25" * 500000
+    for text in ("?" + "a" * 1000000, "%" + deep, "?a%" + deep, "?token%" + deep + "3Dabc",
+                 "?token=%" + deep):
+        tracemalloc.start()
+        try:
+            tc.mask_url(text, NONE)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 20 * 1000000, (text[:12], peak)
+    name = "a" * 195 + "token"
+    assert tc.mask_url("https://h.example/p#%s=abc" % name, NONE) == "https://h.example/p#%s=%s" % (name, MASK)
+
+
+def test_very_many_field_names_that_become_equal_take_linear_time():
+    body = json.dumps({"?token=%d" % n: n for n in range(60000)})
+    started = time.monotonic()
+    shown = json.loads(tc.mask_text(body, NONE))
+    assert time.monotonic() - started < 10
+    assert len(shown) == 60000 and "?token=%s (60000)" % MASK in shown
+
+
+def test_a_link_cut_by_the_length_limit_shows_no_part_of_its_token():
+    token = "Zq9xW7vK5mJ3hN1b"
+    for offset in range(tc.MAX_TEXT - len(token) - 30, tc.MAX_TEXT + 2):
+        record = json.dumps({"p": "a" * offset, "next": "/x?access_token=" + token})
+        shown = tc.public_result([], [record], 1, [], [], True, "ok", 1, 2, NONE, frozenset())
+        text = shown["records"][0]["text"]
+        assert token[:3] not in text, (offset, text[-60:])
+
+
+def test_a_shown_response_header_keeps_the_rule_for_headers():
+    # The owner's decision: the rule for headers is shared with what a real run indexes.
+    link = '<https://h/x?page=2&access_token=abc>; rel="next"'
+    shown, _ = tc.mask_headers([("Link", link)], core.parse_safe_headers("Link"), NONE)
+    assert shown == [{"name": "Link", "value": link}]
 
 
 # --------------------------------------------------------- secret values

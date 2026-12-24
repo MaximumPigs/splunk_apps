@@ -554,6 +554,34 @@ def test_a_test_sends_the_requests_a_real_run_sends(env):
     assert [json.loads(r["text"]) for r in result["records"]] == [json.loads(e.data) for e in writer.events][:4]
 
 
+def test_a_token_in_a_link_of_a_record_or_a_request_body_is_nowhere_in_the_answer(env):
+    link = "https://other.example.test/x?page=2&access_token=third-party-Q7"
+    params = {"collect_method": "post_with_body",
+              "collect_body": '{"callback": "/done?token=template-Zx9&ok=1"}'}
+    transport = Transport(Reply(json.dumps([{"next": link, "/seen?token=key-Lm4": 1}]).encode()))
+    result = go(transport, params)
+    assert result["ok"] is True, result["message"]
+    dump = json.dumps(result)
+    for token in ("third-party-Q7", "template-Zx9", "key-Lm4"):
+        assert token not in dump
+    assert json.loads(result["records"][0]["text"]) == {
+        "next": "https://other.example.test/x?page=2&access_token=" + MASK, "/seen?token=" + MASK: MASK}
+    assert result["exchanges"][0]["request"]["body"] == '{"callback": "/done?token=%s&ok=1"}' % MASK
+    # The sweep is not vacuous: the tokens were sent and received.
+    assert "template-Zx9" in transport.requests[0][0].data.decode()
+
+
+def test_a_captured_link_header_is_hidden_in_the_record_and_shown_in_the_response_headers(env):
+    link = '<https://api.example.test/x?page=2&access_token=third-party-Q7>; rel="next"'
+    params = {"capture_response_headers": "true", "safe_headers": "Link"}
+    result = go(Transport(Reply(b'[{"id": 1}]', headers={"Link": link})), params)
+    assert json.loads(result["records"][0]["text"])["response_headers"]["link"] == \
+        link.replace("third-party-Q7", MASK)
+    # The response's own list keeps the rule for headers, which a real run's events share.
+    shown = result["exchanges"][0]["response"]["headers"]
+    assert {h["name"]: h["value"] for h in shown}["Link"] == link
+
+
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
     error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
     result = go(Transport(error), {"retry_type": "disabled"})

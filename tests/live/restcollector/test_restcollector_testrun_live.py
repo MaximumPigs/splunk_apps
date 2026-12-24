@@ -152,6 +152,23 @@ def test_unsaved_settings_are_tested_hiding_secrets_and_showing_safe_headers_and
     assert count_events(search, 'index=_internal source=*restcollector.log "%s"' % marker) == 0
 
 
+def test_a_token_in_a_link_of_a_record_is_hidden_and_the_rest_of_the_link_shown(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rclink")
+    # The mock echoes the request headers into the record, so the record holds a link whose token
+    # is no account secret: only the rule for a parameter's name can hide it. The header itself is
+    # not one of the shown ones, so the marker is nowhere else in the answer.
+    link = "https://api.example.invalid/x?page=2&access_token=%s&sort=name" % marker
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Next", "value": link}])})
+    assert answer["ok"] is True, answer
+    record = json.loads(answer["records"][0]["text"])
+    assert {k.lower(): v for k, v in record.items()}["x-next"] == \
+        "https://api.example.invalid/x?page=2&access_token=%s&sort=name" % MASK, record
+    assert marker not in json.dumps(answer)
+
+
 def test_a_range_is_taken_as_given(splunk, mock_url):
     answer = post_test(splunk, settings={"collect_url": "%s/records?total=2" % mock_url, "data_field": "items"},
                       earliest=1700000000, latest="1700003600")

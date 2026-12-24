@@ -618,7 +618,8 @@ an object under the reserved key `response_headers`, named in lower case:
 * A bad template is refused when the collector is saved, naming `event_fields`, the entry and its
   field name, for example `event_fields: entry 1 (region): the value: position 3: ...`.
 
-The **Test** button's sample shows both as they would be indexed.
+The **Test** button's sample shows both as they would be indexed, apart from what a test run hides
+(see "Test run", "What is hidden").
 
 ## Saved state
 
@@ -1032,10 +1033,24 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
-   `<name>value</name>`; a query string's `;` separates fields as `&` does. A real run indexes the records
-   as the API sent them (plus `response_headers` and `event_fields` when set); a test shows these
-   fields hidden, so a sample is not what the index would hold. A body that is not text shows only its size, and one nested too deeply to be checked is
-   not shown.
+   `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+
+   The same names are looked for in the parameters of a link held in a URL, a request body, a
+   sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
+   link or what follows its `#`, also percent-encoded inside another parameter
+   (`next=https%3A%2F%2F...`). Only the parameter's value is `********`, so
+   `/items?page=2&access_token=********` can still be read. The value ends at the next `&`, `;` or
+   `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
+   that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
+   with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing
+   quote instead. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
+   a `Link` header shows among the response's headers; the same header captured into a record
+   (`capture_response_headers`) is hidden in the sample.
+
+   A real run requests links and indexes the records as the API sent them (plus `response_headers`
+   and `event_fields` when set); a test shows the above hidden, so a sample is not what the index
+   would hold. A body that is not text shows only its size, and one nested too deeply to be checked
+   is not shown.
 
 **Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
 refuses a caller without `admin`, `sc_admin` or the `admin_all_objects` capability (the same check as
@@ -1773,8 +1788,9 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   `sc_admin` and `admin_all_objects` before reading a secret or sending a request, calls splunkd
   with the caller's own session (which never goes to the API), and sends only the requests a real
   run of the same settings would send, under the same HTTPS-only rules. Its answer is redacted on
-  the server (see "Test run"): no stored secret, token or sensitive-named field, and no header value
-  but the allowed ones. It holds at most 40 exchanges of 50 headers and 1,024 characters a text.
+  the server (see "Test run"): no stored secret, token or sensitive-named field or link parameter
+  (except in a header that `safe_headers` shows), and no header value but the allowed ones. It holds
+  at most 40 exchanges of 50 headers and 1,024 characters a text.
 * **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
   changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
   and four values.

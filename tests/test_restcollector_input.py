@@ -187,6 +187,12 @@ def test_the_second_run_starts_where_the_first_ended(env):
     assert core.decode_state(open(state_file(env)).read()) == NOW + 75
 
 
+def test_a_record_holding_a_link_is_indexed_exactly_as_the_api_sent_it(env):
+    record = {"next": "https://h.example/x?page=2&access_token=third-party-Q7", "/a?token=b": 1}
+    ok, writer = run(env, Transport(Reply(json.dumps([record]).encode())))
+    assert ok and [json.loads(e.data) for e in writer.events] == [record]
+
+
 def test_a_failed_run_writes_nothing_and_does_not_move_the_range(env):
     run(env, Transport(Reply()), now=NOW)
     ok, writer = run(env, Transport(Reply(b"nope", status=500)), now=NOW + 60)

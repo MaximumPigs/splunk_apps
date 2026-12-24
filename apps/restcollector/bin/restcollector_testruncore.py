@@ -25,7 +25,9 @@ itself is in restcollector_testrun and the endpoint's script in restcollector_te
 The rule for every text shown (a URL, a header value, a request body, a sample record, a message):
 the values of the account's secrets are replaced first, then the fields whose *names* say they hold
 a secret, then the text is cut to ``MAX_TEXT`` characters. In that order, so a secret that straddles
-the cut can never be shown in part.
+the cut can never be shown in part. In all but a header value the names include those of the
+parameters of a link held in the text: a third party's token in a next-page URL is a secret the
+account does not store.
 
 Must remain valid on Python 3.9 as well as 3.13.
 """
@@ -64,8 +66,9 @@ MAX_MESSAGES = 20
 MAX_EPOCH = 4102444800  # 2100-01-01: far enough, and small enough for every converter
 ENDPOINT_KEYS = ("name", "settings", "earliest", "latest")
 
-# A field (of a body, a query string or a sample record) whose name holds one of these, ignoring
-# case and treating - as _, is hidden: a secret the account does not store is still a secret.
+# A field (of a body, a query string, a link held in a value, or a sample record) whose name holds
+# one of these, ignoring case and treating - as _, is hidden: a secret the account does not store is
+# still a secret.
 SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
 
 HIDDEN_DEPTH = "(hidden: too deeply nested to be checked for secrets)"
@@ -162,10 +165,49 @@ _PAIR = re.compile(r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
                    r'\s*(?:(?P<colon>:)|=)[ \t]*)'
                    r'(?P<value>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''
                    r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+))')
-# ``<password>value</password>`` (any namespace prefix, any attributes) of an XML or HTML text.
-_ELEMENT = re.compile(r'(?P<open><(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?>)'
-                      r'(?P<value>[^<]*)(?P<close></(?P=tag)\s*>)')
+# ``<password>value</password>`` (any namespace prefix, any attributes) of an XML or HTML text; what
+# may stand between the two tags is in ``_mask_elements``.
+_ELEMENT_CLOSE = re.compile(r"</(?P<closes>[A-Za-z_][\w.:-]{0,199})\s*>")
+_ELEMENT_TAG = re.compile(r"<(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?>|" + _ELEMENT_CLOSE.pattern)
+_CDATA = "<![CDATA["
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
+# The start of a field of such a text whose value is in quotes, whatever its name is made of
+# (``a[token]``, ``pass%77ord``: no key of ``_PAIR``). The value is only looked at, so that a
+# harmless one does not take the next field with it.
+_FORM_QUOTED = re.compile(r"(?<![^&;])(?P<key>[^=&;]*=|[^=:&;]*:)"
+                          r"""(?=(?P<value>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))""")
+_FORM_END = re.compile(r"[&;]|\Z")
+
+# The parameters of a link inside any text: a URL in a JSON value, an XML attribute, plain text, or
+# encoded inside another parameter. The link itself is not parsed: it may be relative, a fragment,
+# or part of a text that is no URL at all. A parameter starts at ``?``, ``&``, ``;`` or ``#``, as
+# the character itself, percent-encoded (``%3F``, ``%253F``: up to nine times over, a bound that
+# keeps the regex engine's memory small), or written as a JSON ``\u00xx`` escape.
+_SEPARATOR = r"(?:[?&;#]|%(?:25){0,8}(?:3[Ff]|26|23|3[Bb])|\\u00(?:3[Ff]|26|23|3[Bb]))"
+# ``name=``. A name cannot hold a separator, so each one is read once and the scan stays linear. It
+# is at most 200 characters, as a key of ``_PAIR`` is: the regex engine keeps state for each one,
+# hundreds of megabytes for a response that is one long run with no ``=``.
+# ``level`` says how often the ``=`` was percent-encoded (None: not at all). Some HTML escapers write
+# ``=`` as a character reference.
+_LINK_HEAD = re.compile(
+    # A value can also be a bare query string, "access_token=abc&page=2".
+    r"(?:" + _SEPARATOR + r"|\A(?=[\w.\[\]%+-]+=))"
+    r"(?P<name>(?:(?!" + _SEPARATOR + r"|%(?:25){0,8}3[Dd]|\\u003[Dd])[^\s\"<>=]){1,200})"
+    r"(?:=|%(?P<level>(?:25){0,8})3[Dd]|\\u003[Dd]|&#(?:61|[xX]3[dD]);)")
+# Where a parameter's value stops. ``?``, ``/``, ``=`` and ``,`` do not end one (all are legal in a
+# query), and an apostrophe only where it closes a quoted attribute or string, a ``)`` only as the
+# last of a word, ``]]>`` as the end of a CDATA section. An encoded ``&``, ``#`` or ``;`` (``level``
+# is its depth) ends only a value whose ``=`` was encoded as often or more: in ``token=ab%26cd`` it
+# is part of the token. ``part`` is no end: a ``/``, ``=`` or ``+`` of the value that an HTML escaper
+# wrote as a character reference.
+_LINK_END = re.compile(
+    r"(?P<part>&#(?:4[37]|61|[xX](?:2[bBfF]|3[dD]));)"
+    r"""|[\s&;#"<>]|\\"|\\u00(?:26|23|3[Bb])|'(?=[\s>}\]]|,\s|/>|\Z)|\)(?=:?(?:\s|\Z))|\]\]>"""
+    r"|%(?P<level>(?:25){0,8})(?:26|23|3[Bb])")
+
+# A parameter's value in double quotes, which no URL holds as they are: ``/x?token="abc"``. A quote
+# before one of these characters closes the string the link stands in: ``href="/x?token=" id="a"``.
+_LINK_QUOTED = re.compile(r"""(?P<open>\\?")(?![\s"',:;&)}\]\\])[^"\r\n<>]*?(?P=open)""")
 
 
 def sensitive(name):
@@ -188,29 +230,174 @@ def _mask_pairs(text):
     return "".join(parts)
 
 
+def _mask_quoted(text):
+    """A text that may be a form, with every field of a sensitive name and a quoted value replaced: a
+    secret in quotes may hold a ``&``, where ``_mask_pairs`` would cut it and show its end."""
+    parts = []
+    done = 0
+    for field in _FORM_QUOTED.finditer(text):
+        if field.start() >= done and sensitive(urllib.parse.unquote_plus(field.group("key"))):
+            parts.extend((text[done:field.end()], MASK))
+            # What follows the closing quote is part of the field, as it is to ``_mask_pairs``.
+            done = _FORM_END.search(text, field.end("value")).start()
+    parts.append(text[done:])
+    return "".join(parts)
+
+
+def _decoded(name):
+    """A parameter's name as a server would read it, however often it was percent-encoded."""
+    for _round in range(5):
+        plain = urllib.parse.unquote_plus(name)
+        if plain == name:
+            break
+        name = plain
+    return name
+
+
+def _value_end(text, start, level):
+    """Where the parameter value that begins at ``start`` stops; ``level`` as in ``_LINK_HEAD``."""
+    # finditer, not a pattern for the value: it stops at the first end, however long the text is.
+    for stop in _LINK_END.finditer(text, start):
+        depth = stop.group("level")
+        if stop.group("part"):
+            continue
+        # Encoded less often, it belongs to a link around this one, and ends this one too.
+        if depth is None or (level is not None and len(depth) <= len(level)):
+            return stop.start()
+    return len(text)
+
+
+def _mask_links(text):
+    """``text`` with the value of every parameter of a sensitive name replaced, wherever in the
+    text a link holds one; the rest of each link stays readable."""
+    parts = []
+    done = at = 0
+    while True:
+        head = _LINK_HEAD.search(text, at)
+        if head is None:
+            break
+        # A harmless name keeps its value unread: that may be a link with a token of its own.
+        at = head.end()
+        if not sensitive(_decoded(head.group("name"))):
+            continue
+        start = at
+        level = head.group("level")
+        end = _value_end(text, start, level)
+        if end > start and text[start] == "'":
+            # token='abc': the opening quote stays, as the closing one does.
+            start += 1
+            end = _value_end(text, start, level)
+        elif end == start:
+            quoted = _LINK_QUOTED.match(text, start)
+            if quoted:
+                start, end = quoted.end("open"), quoted.end() - len(quoted.group("open"))
+        # An empty value hides nothing, and ``token="a b"`` must not gain a mask before its quote.
+        if end > start:
+            parts.extend((text[done:start], MASK))
+            done = at = end
+    parts.append(text[done:])
+    return "".join(parts)
+
+
+def _sections_end(text, at):
+    """Where the run of CDATA sections, and plain text between and after them, that begins at
+    ``at`` stops: at the next tag. A section that is never closed runs to the end of the text."""
+    while text.startswith(_CDATA, at):
+        closed = text.find("]]>", at + len(_CDATA))
+        at = text.find("<", closed + 3) if closed >= 0 else -1
+        if at < 0:
+            return len(text)
+    return at
+
+
+def _mask_elements(text):
+    """``text`` with the value of every XML element of a sensitive name replaced: plain text, CDATA
+    sections (which may hold a ``<``) or any mix of them. The text need not be well formed: a section
+    that is still open at the element's own closing tag ends there."""
+    parts = []
+    done = 0
+    # Where the last run of sections stopped, and the closing tag there. An element that begins
+    # inside a run ends with it, so no run is read twice, however many elements hostile text opens.
+    run, run_close = 0, None
+    # The last element whose sections did not lead to its own closing tag, as a missing or mistyped
+    # ``]]>`` does. Only one is kept, and it is looked at once, so the scan stays linear.
+    broken = None
+    for opened in _ELEMENT_TAG.finditer(text):
+        tag = opened.group("tag")
+        if opened.start() < done:
+            continue
+        if tag is None:
+            if broken is not None and opened.group("closes") == broken.group("tag"):
+                start, end = broken.end(), opened.start()
+                # Sections that are all closed are no fault: the element holds other elements.
+                if text.rfind(_CDATA, start, end) > text.rfind("]]>", start, end):
+                    parts.extend((text[done:start], MASK))
+                    done = end
+                broken = None
+            continue
+        if not sensitive(tag.rpartition(":")[2]):
+            continue
+        end = text.find("<", opened.end())
+        if end < 0:
+            break
+        sections = text.startswith(_CDATA, end)
+        if sections:
+            if end >= run:
+                run = _sections_end(text, end)
+                run_close = _ELEMENT_CLOSE.match(text, run)
+            end, close = run, run_close
+        else:
+            close = _ELEMENT_CLOSE.match(text, end)
+        if close is not None and close.group("closes") == tag and end > opened.end():
+            parts.extend((text[done:opened.end()], MASK))
+            done = end
+            broken = None
+        elif sections:
+            broken = opened
+    parts.append(text[done:])
+    return "".join(parts)
+
+
 def _mask_loose(text):
     """Text that is neither JSON nor a form: the value of every ``key: value`` / ``key=value`` pair
-    and of every XML element whose name is sensitive replaced."""
-    def element(match):
-        local = match.group("tag").rpartition(":")[2]
-        if not sensitive(local) or not match.group("value"):
-            return match.group(0)
-        return match.group("open") + MASK + match.group("close")
-
+    and of every XML element whose name is sensitive replaced, and of every such parameter of a
+    link."""
     def pair(match):
         key = match.group("dkey") or match.group("skey") or match.group("bkey")
         if not sensitive(key):
             return match.group(0)
         quote = match.group("value")[:1]
         return match.group("head") + (quote + MASK + quote if quote in ("\"", "'") else MASK)
-    return _PAIR.sub(pair, _ELEMENT.sub(element, text))
+    # Links last: before the pairs, ``token='a b'`` would lose its opening quote and show ``b'``.
+    return _mask_links(_PAIR.sub(pair, _mask_elements(text)))
 
 
-def _mask_json(value):
+def _mask_string(text, redactor):
+    """A string of a JSON document with the sensitive parameters of its links hidden."""
+    # The secrets first: a link's value is cut at a space or a ``&``, and a secret that holds one
+    # would no longer be found whole, so the rest of it would show.
+    return _mask_links(redact_text(text, redactor))
+
+
+def _mask_json(value, redactor):
+    """A parsed JSON value with the value of every sensitive field replaced, and the parameters of
+    every link in a string or a field's name."""
     if isinstance(value, dict):
-        return {key: MASK if sensitive(key) else _mask_json(item) for key, item in value.items()}
+        shown = {}
+        numbers = {}  # the next number for a name, so many equal names stay linear
+        for key, item in value.items():
+            name = base = _mask_string(key, redactor)
+            # Two links can differ in the token alone; both fields are still shown.
+            while name in shown:
+                number = numbers.get(base, 2)
+                numbers[base] = number + 1
+                name = "%s (%d)" % (base, number)
+            shown[name] = MASK if sensitive(key) else _mask_json(item, redactor)
+        return shown
     if isinstance(value, list):
-        return [_mask_json(item) for item in value]
+        return [_mask_json(item, redactor) for item in value]
+    if isinstance(value, str):
+        return _mask_string(value, redactor)
     return value
 
 
@@ -223,22 +410,34 @@ def _mask_structured(text, redactor, content_type):
             parsed = None
         if isinstance(parsed, (dict, list)):
             try:
-                shown = json.dumps(_mask_json(parsed), ensure_ascii=False)
+                shown = json.dumps(_mask_json(parsed, redactor), ensure_ascii=False)
             except (ValueError, TypeError):
                 shown = None
             if shown is not None:
                 return redact_text(shown, redactor)
         # Not valid JSON (a template can build a near miss): the same rule on its text.
         return redact_text(_mask_loose(redact_text(text, redactor)), redactor)
-    if "x-www-form-urlencoded" in (content_type or "").lower() or _FORM.fullmatch(text.strip()):
-        return redact_text(_mask_pairs(redact_text(text, redactor)), redactor)
-    return redact_text(_mask_loose(redact_text(text, redactor)), redactor)
+    text = redact_text(text, redactor)
+    if "x-www-form-urlencoded" in (content_type or "").lower():
+        return redact_text(_mask_links(_mask_pairs(text)), redactor)
+    # Only a guess, so the rules for loose text apply as well: ``token:YWJj==`` looks like a form too.
+    # XML without a space does once it holds a ``=``, and is never one: its elements would be read as
+    # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. Nor is
+    # a link in brackets (``<https://h/x?token=abc>;rel="next"``) a form: it would lose its ``>``.
+    stripped = text.strip()
+    pairs = first != "<" or ("</" not in text and _ELEMENT_TAG.match(stripped))
+    if pairs and not re.search(r"\s", stripped):
+        # Either way round: a quoted value may hold the text's only ``=``, or a ``&`` with none after it.
+        quoted = _mask_quoted(text)
+        if _FORM.fullmatch(stripped) or _FORM.fullmatch(quoted.strip()):
+            text = _mask_pairs(quoted)
+    return redact_text(_mask_loose(text), redactor)
 
 
 def mask_text(text, redactor, content_type=""):
     """A request body or a sample record, ready to show (not yet cut): secrets replaced; the value
-    of every JSON or form field with a sensitive name replaced. Text nested too deeply to be
-    walked is not shown at all."""
+    of every JSON or form field, and of every parameter of a link held in one, with a sensitive
+    name replaced. Text nested too deeply to be walked is not shown at all."""
     try:
         return _mask_structured(_clean(text), redactor, content_type)
     except RecursionError:
@@ -258,14 +457,14 @@ def mask_body(body, content_type, redactor):
 
 
 def mask_url(url, redactor):
-    """The URL as sent, with the secrets replaced and the value of every sensitive query
-    parameter replaced."""
+    """The URL as sent, with the secrets replaced and the value of every sensitive parameter
+    replaced: of the query, the fragment, and a link held in another parameter."""
     text = redact_text(url, redactor)
     base, mark, query = text.partition("?")
     if mark:
         query, hash_mark, fragment = query.partition("#")
         text = base + "?" + _mask_pairs(query) + hash_mark + fragment
-    return redact_text(text, redactor)
+    return redact_text(_mask_links(text), redactor)
 
 
 # --------------------------------------------------------------- the answer
@@ -312,11 +511,11 @@ def public_exchange(exchange, allowed, redactor):
         shown, response_cut = mask_headers(exchange.response_headers, allowed, redactor)
         response = {"status": exchange.status, "elapsed_ms": exchange.elapsed_ms, "headers": shown,
                     "truncated": ["headers"] if response_cut else []}
-    error = redact_text(exchange.error, redactor)[:MAX_TEXT] if exchange.error else None
+    error = _line(exchange.error, redactor) if exchange.error else None
     return {
         "stage": stage_of(exchange.setting),
         "setting": exchange.setting,
-        "item": redact_text(exchange.item, redactor)[:MAX_TEXT] if exchange.item else None,
+        "item": _line(exchange.item, redactor) if exchange.item else None,
         "page": exchange.page,
         "retry": exchange.retry,
         "request": {"method": _printable(exchange.method, 16), "url": url, "headers": headers,
@@ -327,7 +526,8 @@ def public_exchange(exchange, allowed, redactor):
 
 
 def _line(text, redactor):
-    return truncate(redact_text(text, redactor))[0]
+    """A sentence of the answer. It can name a discovered item, and that can be a link."""
+    return truncate(_mask_links(redact_text(text, redactor)))[0]
 
 
 def public_result(exchanges, records, total, notes, messages, ok, message, earliest, latest,
