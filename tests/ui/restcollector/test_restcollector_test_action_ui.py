@@ -114,6 +114,32 @@ def test_a_failing_collector_shows_each_retry_what_failed_and_how_to_fix_it(coll
     expect(page.locator(SECTION + " .rc-test-heading").nth(1)).to_have_text("No records.")
 
 
+def test_an_api_slower_than_the_test_is_cut_at_25_seconds_and_splunk_web_passes_on_why(open_view, mock, shot,
+                                                                                       page_log):
+    """The mock answers after 25 s and ``request_timeout`` allows 300. The page must show the test's own
+    answer, not an error of Splunk Web, which gives up on a call to splunkd after about 30 s."""
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-collect_url").fill("%s/delay/25?total=2" % mock)
+    page.locator("#rc-f-request_timeout").fill("300")
+    page.locator(SECTION + " .rc-test").click()
+    expect(page.locator(SECTION + " .rc-test-banner")).to_have_text(BANNER, timeout=40000)
+    shot(page, "test-run-time-limit")
+    expect(page.locator(SECTION + " .rc-test-cut-title")).to_have_text("The test was cut short:")
+    expect(page.locator(SECTION + " .rc-test-cuts li")).to_have_text(["The test stopped at its 25-second limit."])
+    failure = "The test failed: the server did not answer before the test's 25-second limit"
+    expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text(failure)
+    expect(page.locator(SECTION + " .rc-test-fix")).to_have_text(
+        "How to fix: The API did not finish within the test's 25 seconds. Test a shorter range with Earliest "
+        "and Latest, or check that the API answers quickly.")
+    expect(page.locator(ROOT + " .rc-alert.rc-on .rc-alert-text")).to_have_text(failure)
+    expect(page.locator(SECTION + " .rc-test-error")).to_have_text("")
+    expect(page.locator(SECTION + " .rc-test")).to_be_enabled()
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator(ROOT + " .rc-cancel").click()
+    assert page_log(page).page_errors == []
+
+
 def test_a_form_with_a_problem_is_not_tested_and_says_where_the_problem_is(open_view, shot):
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()

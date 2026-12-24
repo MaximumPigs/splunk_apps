@@ -992,7 +992,9 @@ endpoint rules. It differs in what it limits and what it does not do:
 * **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
   a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
   that would end past the limit is not made, and a test that runs out says "The test stopped at its
-  25-second limit." with the requests made so far.
+  25-second limit." with the requests made so far. A request the limit ended says "the server did not
+  answer before the test's 25-second limit"; one that reached its own `request_timeout` first says
+  "the server did not answer in time (see request_timeout)", as a run does.
 * **Nothing is written.** No event is indexed, no checkpoint or last-run record is written (the
   Inputs page's "last run" does not change), saved state is read and never saved, and the run's
   log lines are not written to `restcollector.log`: its warnings and errors are returned as
@@ -1008,7 +1010,8 @@ The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or wh
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
 `response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
-same fixed words as the log. A 4xx or 5xx answer has both its response and an error.
+same fixed words as the log, except for a request the test's limit ended (see Time). A 4xx or 5xx
+answer has both its response and an error.
 
 **What is hidden.** It is done on the server, in this order, and then each URL, header value, body
 and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part):

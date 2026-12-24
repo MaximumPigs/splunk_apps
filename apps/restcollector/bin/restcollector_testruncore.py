@@ -73,6 +73,8 @@ FORBIDDEN = ("You can see the collectors but not test them: only the admin and s
              "a role with the admin_all_objects capability, can test collectors.")
 NO_SESSION = "Sign in to Splunk to test a collector."
 LIMIT_NOTE = "The test stopped at its %d-second limit." % TIME_LIMIT
+# The failure of a request the test's limit ended: request_timeout did not, so it is not named.
+LIMIT_ERROR = "the server did not answer before the test's %d-second limit" % TIME_LIMIT
 
 STAGES = {"login_url": "authentication", "token_uri": "authentication",
           "refresh_url": "authentication", "discover_url": "discover"}
