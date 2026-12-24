@@ -5,7 +5,10 @@
  * against its Python twin in milliseconds.
  *
  * Usage: node easyadmin_helpers_runner.js <common.js> <config.json> <result.json>
- *   config:  cases, a list of {fn, args, search}. ``search`` is the page's query string.
+ *   config:  cases, a list of {fn, args, search, media}. ``search`` is the page's query string.
+ *            ``media`` (optional) defines window.matchMedia: "throws" makes it throw, any other value is
+ *            the ``matches`` it answers for (prefers-color-scheme: dark), and it throws on every other
+ *            query. Absent, there is no window.matchMedia.
  *   result:  results, one per case, each {value} or {error}. It goes to a file, not stdout.
  *
  * Strings cross as JSON, so a lone surrogate arrives as the JavaScript string the page would
@@ -47,6 +50,15 @@ var api = factory.body(stubs.jquery, stubs['splunk.util']);
 
 var results = config.cases.map(function (one) {
     location.search = one.search || '';
+    delete sandbox.window.matchMedia;
+    if (one.media !== undefined) {
+        sandbox.window.matchMedia = function (query) {
+            if (one.media === 'throws' || query !== '(prefers-color-scheme: dark)') {
+                throw new Error('matchMedia refused ' + query);
+            }
+            return { matches: one.media };
+        };
+    }
     try {
         var target = api[one.fn];
         return { value: typeof target === 'function' ? target.apply(null, one.args || []) : target };

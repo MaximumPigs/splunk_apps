@@ -30,11 +30,11 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     //
     // The page follows the user's theme preference. Classic dashboards do
     // not pick it up on their own, so the page reads the preference first
-    // (start) and reloads with ?theme= when Splunk drew the other theme
-    // (matchSplunkTheme), before any data is fetched. The panel's palette
-    // then matches whatever Splunk drew, by measuring the background behind
-    // it rather than depending on how a given Splunk version marks its dark
-    // theme in the DOM.
+    // (start; preferredTheme says what it asks for) and reloads with ?theme=
+    // when Splunk drew the other theme (matchSplunkTheme), before any data is
+    // fetched. The panel's palette then matches whatever Splunk drew, by
+    // measuring the background behind it rather than depending on how a given
+    // Splunk version marks its dark theme in the DOM.
     // Links between the app's own pages then carry ?theme=, so moving between them needs no reload.
 
     // Relative luminance of an "rgb(...)"/"rgba(...)" colour, or null when it
@@ -72,6 +72,24 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             // rather than let a URIError stop the page from starting.
             return null;
         }
+    }
+
+    // The theme the saved preference asks for: 'light', 'dark' or null (none).
+    // 'default_system_theme' is what a user who never chose one has, and Splunk's own pages
+    // follow the operating system or browser setting for it, so this app's pages ask the
+    // browser too. It is asked once per page load: a setting changed while a page is open
+    // applies at the next load, because reloading then could lose unsaved changes.
+    function preferredTheme(saved) {
+        if (saved === 'light' || saved === 'dark') { return saved; }
+        if (saved !== 'default_system_theme') { return null; }
+        var dark;
+        try {
+            dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        } catch (error) {
+            return null;  // no matchMedia, or one that cannot answer
+        }
+        if (typeof dark !== 'boolean') { return null; }
+        return dark ? 'dark' : 'light';
     }
 
     // Classic dashboards take their theme from the dashboard itself or the
@@ -226,10 +244,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Reads the theme preference from the user's own user-prefs through Splunk
     // Web's proxy (the model endpoint does not report it), and reloads in that
     // theme *before* the model is fetched, so the data is loaded once, not once
-    // per theme. A preference
-    // that cannot be read is not an error: the page stays in the theme Splunk
-    // drew and loads its data. begin() is what the page does first (mark itself busy and draw),
-    // load() fetches the page's data.
+    // per theme. A preference that cannot be read is not an error: the page
+    // stays in the theme Splunk drew and loads its data. begin() is what the
+    // page does first (mark itself busy and draw), load() fetches the page's data.
     function start($root, begin, load) {
         begin();
         $.ajax({
@@ -241,10 +258,11 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             timeout: 5000
         }).done(function (prefs) {
             var entry = prefs && prefs.entry && prefs.entry[0];
-            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null, $root)) {
+            var theme = preferredTheme(entry && entry.content ? entry.content.theme : null);
+            if (matchSplunkTheme(theme, $root)) {
                 return;  // reloading in the right theme; no data is loaded yet
             }
-            carryTheme(entry && entry.content ? entry.content.theme : null);
+            carryTheme(theme);
             load();
         }).fail(function () {
             load();
@@ -1889,6 +1907,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         luminance: luminance,
         splunkIsDark: splunkIsDark,
         urlParam: urlParam,
+        preferredTheme: preferredTheme,
         matchSplunkTheme: matchSplunkTheme,
         DEFAULT_VIEW: DEFAULT_VIEW,
         themedHref: themedHref,

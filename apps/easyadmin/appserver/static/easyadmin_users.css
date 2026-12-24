@@ -510,8 +510,11 @@
 /* User rows: the name, and on a line under it a mark on the signed-in account
  * and, for an account that cannot be edited here, a "read-only" mark and a tag
  * with how it signs in (the reason is their hover text). The marks have their
- * own line so a long name never pushes them past the column's grid line. */
+ * own line so a long name never pushes them past the column's grid line. Without a
+ * minimum width, a table wider than its box squeezes this column to a few letters a
+ * line; the box scrolls sideways instead. */
 #easyadmin-users .ea-table th.ea-user {
+    min-width: 180px;
     max-width: 280px;
     white-space: normal;
 }

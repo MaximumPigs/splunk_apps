@@ -131,11 +131,12 @@ def users_page(open_view, user, role):
 
 
 def _theme_preference(web, page):
-    """The signed-in user's saved theme ("light", "dark" or None).
+    """The theme the page should be in for the signed-in user ("light", "dark" or None).
 
     Read inside the page, as the browser's own session, the way the page's
     script does it: current-context for the name, then that user's user-prefs.
-    The rule is the page's: only an explicit light or dark counts.
+    The rule is the page's: a saved light or dark, the browser's setting for
+    "system default", and otherwise none.
     """
     stored = page.evaluate(
         """async () => {
@@ -151,8 +152,10 @@ def _theme_preference(web, page):
                               + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
         }"""
     )
-    text = str(stored or "").strip().lower()
-    return text if text in ("light", "dark") else None
+    if stored == "default_system_theme":
+        dark = page.evaluate("() => window.matchMedia('(prefers-color-scheme: dark)').matches")
+        return "dark" if dark else "light"
+    return stored if stored in ("light", "dark") else None
 
 
 # ---------------------------------------------------------------- rendering
@@ -625,6 +628,54 @@ def test_user_badges_sit_under_the_name_inside_the_cell(page, web, user, shot):
     _open_tab(page, "Settings")
     check("Settings")
     shot(page, "user_management-badges-settings")
+
+
+def test_the_settings_columns_do_not_squeeze_user_names(page, web, user, shot):
+    """A short name stays on one line and a long one wraps inside a column that keeps its width.
+
+    The model is stubbed (render-only, nothing is saved): copies of the sandbox user give a short
+    and a long name, and copies of a role make the Roles grid wide enough to squeeze it too.
+    """
+    long_name = "splktest_" + "a_really_quite_long_username_" * 2
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        row = next(r for r in document["users"] if r["name"] == user)
+        names = {r["name"] for r in document["users"]}
+        document["users"] += [dict(row, name=n) for n in ("admin", long_name) if n not in names]
+        role = document["roles"][0]
+        document["roles"] += [dict(role, name="splktest_filler_%02d" % i, imported_roles=[])
+                              for i in range(60)]
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+
+    def lines(name):
+        # One client rectangle for each line the name's text is drawn on.
+        return _name_cell(page, name).evaluate(
+            "el => { const r = document.createRange(); r.selectNodeContents(el); return r.getClientRects().length; }")
+
+    def check(tab):
+        for name in ("admin", long_name):
+            cell = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % name)
+            expect(cell).to_have_count(1)
+            width = cell.bounding_box()["width"]
+            assert 180 <= width <= 310, "%s: the cell of %s is %dpx wide" % (tab, name, width)
+            assert cell.evaluate("el => el.scrollWidth <= el.clientWidth"), "%s: %s overflows" % (tab, name)
+        assert lines("admin") == 1, "%s: a short name is broken" % tab
+        assert lines(long_name) > 1, "%s: the long name does not wrap" % tab
+        expect(_name_cell(page, long_name)).to_have_attribute("title", "Show the effective access of " + long_name)
+
+    check("Roles")
+    _open_tab(page, "Settings")
+    shot(page, "user_management-settings-long-names")
+    check("Settings")
 
 
 def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
@@ -1425,13 +1476,38 @@ def test_a_name_opens_the_panel_with_each_value_and_the_role_it_comes_from(
     assert any(h.startswith("Capabilities (") for h in headings)
     assert _focused_id(page) == "ea-panel-title"
     assert first in _panel_item(page, first).inner_text()
-    assert "from " + first in _panel_item(page, "_internal").inner_text()
-    assert "from " + first in _panel_item(page, "search").inner_text()
+    assert 'from "%s"' % first in _panel_item(page, "_internal").inner_text()
+    assert 'from "%s"' % first in _panel_item(page, "search").inner_text()
     assert page.locator(PANEL + " .ea-filter-text").all_inner_texts() == ["sourcetype=splunkd"]
     text = _panel_text(page)
     assert "Includes unsaved role changes" not in text and "(unsaved)" not in text
-    assert "2, from " + first in text                          # the user job limit, from its role
-    assert "search, from " + first in text                     # the default app
+    assert '2, from "%s"' % first in text                          # the user job limit, from its role
+    assert 'search, from "%s"' % first in text                     # the default app
+    assert page_log(page).page_errors == []
+
+
+def test_the_panel_quotes_each_role_it_names_as_a_source(open_view, sandbox, shot, page_log):
+    # One role imports another; both disallow _audit, which a third role allows (splunkd kept no
+    # allowed entry on a role that also disallows it). The imported role has no job limit.
+    base = sandbox.create_role(label="easyadmin_uiq", srchIndexesDisallowed="_audit", srchJobsQuota=0)
+    top = sandbox.create_role(label="easyadmin_uiq", imported_roles=base,
+                              srchIndexesDisallowed="_audit", defaultApp="search")
+    allow = sandbox.create_role(label="easyadmin_uiq", srchIndexesAllowed="_audit")
+    user, _password = sandbox.create_user(roles=[top, allow], label="easyadmin_uiq")
+    page = open_view(APP, VIEW, ready=READY)
+    _name_button(page, user).click()
+    page.locator(PANEL).wait_for()
+    shot(page, "user_management-access-sources")
+    expect(_panel_item(page, base).first).to_contain_text('through "%s"' % top)
+    audit = _panel_item(page, "_audit").first              # Searchable indexes
+    expect(audit).to_contain_text('from "%s"' % allow)
+    expect(audit).to_contain_text("not searchable: disallowed by " +
+                                  ", ".join('"%s"' % name for name in sorted([base, top])))
+    denied = _panel_item(page, "_audit").last             # Not searchable: each disallowing role
+    expect(denied).to_contain_text('"%s" (through "%s")' % (base, top))
+    panel = page.locator(PANEL)
+    expect(panel).to_contain_text('No limit (0 on "%s")' % base)
+    expect(panel).to_contain_text('search, from "%s"' % top)
     assert page_log(page).page_errors == []
 
 
@@ -1469,7 +1545,7 @@ def test_a_staged_tick_shows_in_the_panel_before_it_is_saved(
     assert "(unsaved)" in _panel_item(page, "list_inputs").inner_text()
     # The higher job limit now comes from the added role, and the panel says what it was.
     text = _panel_text(page)
-    assert "5, from %s" % second in text and "was 2, from %s" % first in text
+    assert '5, from "%s"' % second in text and 'was 2, from "%s"' % first in text
     # Markup in a filter is text.
     assert MARKUP_FILTER in page.locator(PANEL + " .ea-filter-text").all_inner_texts()
     assert page.locator(PANEL + " b").count() == 0
@@ -1554,7 +1630,7 @@ def test_a_staged_default_app_shows_in_the_panel_before_it_is_saved(
     user, first = access_roles["user"], access_roles["first"]
     _name_button(page, user).click()
     page.locator(PANEL).wait_for()
-    saved = "search, from %s" % first
+    saved = 'search, from "%s"' % first
     assert _panel_app_line(page).inner_text() == saved
     before = _content(splunk, user).get("defaultAppIsUserOverride")
 

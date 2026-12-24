@@ -98,22 +98,28 @@ Open **Easy Admin > Role management**.
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
 | **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
 
-The app follows the light or dark theme chosen in your Splunk account
-preferences. Classic dashboards do not pick that preference up on their own,
-so when Splunk draws the page in the other theme, the page reloads itself
-once with `?theme=light` or `?theme=dark` in the address. It checks your
-preference first and reloads *before* it loads any data, so the roles are
-fetched once, in the theme you chose.
+The app follows the theme set in your Splunk account preferences: **Light**,
+**Dark** or **Default System Theme**. With **Default System Theme**, which is
+also what an account that has never chosen a theme has, the app takes the light
+or dark setting of your operating system or browser, as Splunk's own pages do
+(observed on Splunk 10.6.1.1). Classic dashboards do not pick any of this up on
+their own, so when Splunk draws the page in the other theme, the page reloads
+itself once with `?theme=light` or `?theme=dark` in the address. It checks your
+preference first and reloads *before* it loads any data, so the data is fetched
+once, in that theme. If the operating system's setting changes while a page is
+open, the page keeps its theme, so that nothing you have not saved is lost, and
+takes the new one when it is next loaded.
 
-Once your preference is known (a light or dark choice, not "system default"),
-the links between the app's own pages carry the same `?theme=` as well: the
+The links between the app's own pages carry the same `?theme=` as well: the
 five pages in Splunk's app bar, the app title and, on Role management, a
 role's "N users" link to User management. Moving between pages therefore opens
-each one in your theme straight away, with no reload. A link is updated as the
-page loads and again when you point at it, focus it or click it, because Splunk
-redraws its app bar. Links to other apps and to Splunk's own pages are left
-alone, and so are all links when you have not chosen a theme or your preference
-cannot be read.
+each one in your theme straight away, with no reload (the first page you move to
+after the operating system's setting has changed reloads once). A link is
+updated as the page loads and again when you point at it, focus it or click it,
+because Splunk redraws its app bar. Links to other apps and to Splunk's own
+pages are left alone, and so are all links when the app cannot tell which theme
+you want: your preference cannot be read or holds some other value, or the
+browser does not say which setting to follow.
 
 The first page you open from outside the app (the Apps menu, the launcher or a
 bookmark without `?theme=`) can still show Splunk's own loading screen in the
@@ -123,11 +129,11 @@ it (observed on Splunk 10.6.1.1). A bookmark whose address has `?theme=` naming
 your theme opens straight in it.
 
 If a script the page needs does not load (an interrupted download, say), the
-page does not stay on "Loading...". Role, User and App management each show a
-red alert, "... management could not start", naming the script and asking you
-to reload. The alert is drawn in the dark colours under the dark theme and the
-light ones under the light theme, even though the script that normally decides
-that is the one that failed.
+page does not stay on "Loading...". Role, User, Index and App management each
+show a red alert, "... management could not start", naming the script and asking
+you to reload. The alert is dark on a dark page and light on a light one, as Splunk
+drew it, even though the script that would switch the page to your theme is the
+one that failed.
 
 The review warns you when the save changes a role you hold yourself,
 since removing capabilities from your own roles can lock you out of the page.
@@ -699,6 +705,10 @@ filters, **Reload**, **Discard changes**, the Save count, and the page follows
 your Splunk theme). **Export CSV** saves the open tab as a file: see
 [Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
+On both tabs the **User** column has a minimum width: a table too wide for the
+page scrolls sideways inside its box instead of squeezing the names. A name too
+long for the column wraps inside it, and hovering over the name shows it in full.
+
 - **Roles** has the users down the side and every role across the top, one
   checkbox per cell. The role names are drawn at an angle, rising to the right,
   between grid lines that lean at the same angle. Pointing at a box, or moving to
@@ -865,25 +875,27 @@ the review lists it. Nothing is sent until you press **Apply**.
 
 Click a user's name, on either tab, to open a read-only panel, **Effective access of
 <user>**, with what the user ends up with through all their roles and the role each value comes
-from (`from analyst`, or `from user (through analyst)` for a role reached through an import). It is
-the question behind most role edits, "what can this user actually search?", answered for the user
-instead of one role at a time. **Close** or Escape closes it and puts the focus back on the name;
-the name is a button, so Enter or Space opens it from the keyboard. The toolbar makes room for the
-panel (seen in a window 1280 pixels wide).
+from (`from "analyst"`, or `from "user" (through "analyst")` for a role reached through an import).
+These labels put role names in quotes; the entries of the lists themselves (roles, indexes,
+capabilities) have none. It is the question behind most role edits, "what can this user actually
+search?", answered for the user instead of one role at a time. **Close** or Escape closes it and
+puts the focus back on the name; the name is a button, so Enter or Space opens it from the
+keyboard. The toolbar makes room for the panel (seen in a window 1280 pixels wide).
 
 The sections are:
 
-- **Roles**: the roles the user holds, then the ones reached through imports.
+- **Roles**: the roles the user holds (`held directly`), then the ones reached through imports
+  (`through "<role>"`).
 - **Searchable indexes** and **Default indexes**: the entries as the roles write them (`*`, `_*`,
   `main`), not expanded into every index that exists. `*` does not cover indexes that start with an
   underscore; `_*` does. **Not searchable** lists the disallowed entries, and an allowed or
-  default entry a disallowed one covers is marked `not searchable: disallowed by <role>`.
+  default entry a disallowed one covers is marked `not searchable: disallowed by "<role>"`.
 - **Capabilities**, with a count in the heading.
 - **Search filter**: with none on any role, the user's searches are not restricted by one.
   Otherwise the filters are listed with their role.
 - **Limits**: **Standard user search limit**, **Real-time user search limit**, **Role search time
   window limit (seconds)** and **Earliest searchable event time (seconds)**, each as one value
-  with the role it comes from, `No limit (0 on <role>)` or `Unset`. Under **Per role**, **Disk
+  with the role it comes from, `No limit (0 on "<role>")` or `Unset`. Under **Per role**, **Disk
   space limit (MB)**, **Standard role search limit** and **Real-time role search limit** are
   listed one line per role, because how Splunk combines them across roles was not checked.
 - **Default app**.
