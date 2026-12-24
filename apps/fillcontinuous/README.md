@@ -111,15 +111,25 @@ search head a limit one search can switch off is not a limit.
 
 With `span=` given, a row whose `_time` cannot be right, such as `1e300` from
 a broken event or `eval`, is more than `maxbuckets` spans from the other rows,
-so the search stops at once with the bucket limit's message (from 1.1.26). If
-neither your span nor your time range explains that message, look for such rows.
+so the search stops at once with the bucket limit's message (from 1.1.26). From
+1.1.29 that message names the earliest and latest time of the range it measured,
+so the row to look for is in the message:
+`Filling this range at span=86400 would need more than 100000 time buckets from 0 (1970-01-01 00:00:00 UTC) to 1e300. Widen the span or narrow the time range.`
+A time is written as Splunk writes `_time`, followed by its UTC date. One before
+year 1 or after year 9999 has no date and is rounded to six significant digits
+in scientific form (`1e300`), so look for a row close to it, not for that
+exact value: the row may be a little above or below it. When `start=` or `end=` is what pushes an edge past the rows, the edge is
+written `start=<time>` or `end=<time>`. When the message would pass the 256
+characters splunkd shows, the dates are left out first; the times go only for an
+inferred span under an hour, a lowered `maxbuckets` and long fractional times.
 
 When you leave `span` out and the rows are not binned, the span is the most
 common gap between rows, which for events that each keep their own second (or
 millisecond) can be tiny. If that span needs more than the bucket limit, or its
 product with the series count passes the row limit, the error says the span was
 inferred and where the fix goes. From 1.1.22, for rows 0.5 seconds apart:
-`fillcontinuous inferred span=500ms from the gaps between rows, which needs more than 100000 time buckets. Bin the rows first, for example bin _time span=1h, or give span=.`
+`fillcontinuous inferred span=500ms from the gaps between rows, which needs more than 100000 time buckets from 1767225600.5 (2026-01-01 00:00:00 UTC) to 1767312000 (2026-01-02 00:00:00 UTC). Bin the rows first, for example bin _time span=1h, or give span=.`
+(The times, from 1.1.29, are the first and last row here.)
 Run `bin _time span=<span>` before `stats`, or give `span=`. When `maxbuckets` has
 been lowered, raising it is offered as a third fix. An inferred span of an hour or
 more means the rows were binned already, so binning is not offered: the error

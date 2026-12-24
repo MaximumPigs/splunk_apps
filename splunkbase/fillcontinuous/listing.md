@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.28.
+Last reviewed against app version 1.1.29.
 
 
 ===============================================================================
@@ -310,6 +310,12 @@ where the search has no such window.
 - From 1.1.26, with `span=` given, a `_time` far beyond any real date (such as
   `1e300`) among other rows stops the search at once with the bucket limit's
   message.
+- From 1.1.29, the bucket limit's message names the earliest and latest time of
+  the range it measured, each with its UTC date (one before year 1 or after
+  year 9999 has no date and is rounded to six digits, as `1e300`), and writes
+  `start=` or `end=` before an edge that option set. It leaves the dates out
+  first, then the times, when the message would pass the 256 characters
+  splunkd shows.
 
 ### Resource limits
 
@@ -426,6 +432,14 @@ like an IP address at a fine span is the usual cause.
 
 The time range divided by the span is too large. This almost always means the
 span is smaller than intended.
+
+From 1.1.29 the message goes on "... time buckets from <earliest> to <latest>":
+the earliest and latest time of the range it measured. Two ordinary dates mean the
+range really is that long for the span. A time written as a bare number such as `1e300`,
+or far from the dates you searched, is a broken row (a bad timestamp or an `eval`)
+and is the one to look for; the number is rounded to six digits, so do not search
+for it by equality. `start=` or `end=` before a time means that option set the
+edge: check its value.
 
 **"fillcontinuous passed through N row(s) with no numeric _time"**
 

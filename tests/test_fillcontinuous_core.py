@@ -304,7 +304,8 @@ def test_an_inferred_span_at_the_default_limit_does_not_suggest_raising_maxbucke
         fill(rows, ["host"])
     text = str(excinfo.value)
     assert text == ("fillcontinuous inferred span=1s from the gaps between rows, which "
-                    "needs more than %d time buckets. %s." % (DEFAULT_MAX_BUCKETS, _BIN_ADVICE)), text
+                    "needs more than %d time buckets from 0 (1970-01-01 00:00:00 UTC) to "
+                    "1000000 (1970-01-12 13:46:40 UTC). %s." % (DEFAULT_MAX_BUCKETS, _BIN_ADVICE)), text
 
 
 def test_a_span_that_was_given_keeps_its_bucket_limit_wording():
@@ -372,7 +373,8 @@ def test_an_inferred_span_of_an_hour_or_more_over_the_bucket_limit_advises_a_wid
         fill(rows, ["host"], max_buckets=5)
     assert str(excinfo.value) == (
         "fillcontinuous inferred span=2h from the gaps between rows, which needs more "
-        "than 5 time buckets. Give a wider span=, narrow the time range, or raise "
+        "than 5 time buckets from 0 (1970-01-01 00:00:00 UTC) to 79200 (1970-01-01 "
+        "22:00:00 UTC). Give a wider span=, narrow the time range, or raise "
         "maxbuckets (up to 100000)."), str(excinfo.value)
 
 
@@ -381,7 +383,8 @@ def test_an_inferred_hourly_span_with_a_far_range_start_advises_narrowing_not_bi
         fill([{"_time": str(h * 3600), "host": "a"} for h in range(3)], ["host"],
              range_start=-1e12)
     assert str(excinfo.value).endswith(
-        "span=1h from the gaps between rows, which needs more than %d time buckets. "
+        "span=1h from the gaps between rows, which needs more than %d time buckets from "
+        "start=-1e12 to 7200 (1970-01-01 02:00:00 UTC). "
         "Give a wider span= or narrow the time range." % DEFAULT_MAX_BUCKETS), str(excinfo.value)
 
 
@@ -2913,29 +2916,33 @@ def _search_zone(name):
     return None if name is None else parse_splunk_tz(_captured_tz(name))
 
 
+# Each case's rows and bounds, and the times its refusal names (an edge an option
+# set carries the option's name; one outside years 1 to 9999 has no date).
 _ABSURD = {
-    "rows-far-below": ([-1e300, 0], {}),
-    "rows-far-above": ([0, 1e300], {}),
-    "rows-inf-apart": ([-1.7e308, 1.7e308], {}),
-    "end-far-past-a-huge-row": ([1.7e308], {"range_end": 1.75e308}),
-    "end-past-a-huge-row": ([1e300], {"range_end": 1.1e300}),
-    "end-inf-past-the-last-row": ([-1.7e308], {"range_end": 1.7e308}),
-    "end-far-past-an-ordinary-row": ([0], {"range_end": 1e300}),
-    "start-inf-before-the-first-row": ([1.7e308], {"range_start": -1.7e308}),
+    "rows-far-below": ([-1e300, 0], {}, "-1e300 to 0 (1970-01-01 00:00:00 UTC)"),
+    "rows-far-above": ([0, 1e300], {}, "0 (1970-01-01 00:00:00 UTC) to 1e300"),
+    "rows-inf-apart": ([-1.7e308, 1.7e308], {}, "-1.7e308 to 1.7e308"),
+    "end-far-past-a-huge-row": ([1.7e308], {"range_end": 1.75e308}, "1.7e308 to end=1.75e308"),
+    "end-past-a-huge-row": ([1e300], {"range_end": 1.1e300}, "1e300 to end=1.1e300"),
+    "end-inf-past-the-last-row": ([-1.7e308], {"range_end": 1.7e308}, "-1.7e308 to end=1.7e308"),
+    "end-far-past-an-ordinary-row": ([0], {"range_end": 1e300},
+                                     "0 (1970-01-01 00:00:00 UTC) to end=1e300"),
+    "start-inf-before-the-first-row": ([1.7e308], {"range_start": -1.7e308},
+                                       "start=-1.7e308 to 1.7e308"),
 }
 
 
 @pytest.mark.parametrize("zone", [None, "utc", "london"])
 @pytest.mark.parametrize("case", sorted(_ABSURD))
 def test_an_absurd_time_is_refused_as_too_many_buckets(case, zone):
-    times, bounds = _ABSURD[case]
+    times, bounds, named = _ABSURD[case]
     rows = [{"_time": repr(float(t)), "host": "a"} for t in times]
     with _time_limit():
         text = _refusal(lambda: fill(rows, ["host"], span=DAY,
                                      utc_offset=_search_zone(zone), **bounds))
-    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS)
+    assert text == ("Filling this range at span=86400 would need more than 100000 time buckets "
+                    "from %s. Widen the span or narrow the time range." % named)
     assert len(text) < _SPLUNKD_MESSAGE_LIMIT
-    assert text.endswith("Widen the span or narrow the time range.")
 
 
 @pytest.mark.parametrize("span", ["1us", "1" + "0" * 302 + "w"],
@@ -2951,7 +2958,10 @@ def test_an_absurd_time_beside_daily_rows_is_refused_with_the_inferred_wording()
     rows = [{"_time": t} for t in (-1.7e308, 0, DAY, 2 * DAY)]
     with _time_limit():
         text = _refusal(lambda: fill(rows, [], utc_offset=_search_zone("utc")))
-    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS, inferred=True)
+    assert text == (
+        "fillcontinuous inferred span=1d from the gaps between rows, which needs more than "
+        "100000 time buckets from -1.7e308 to 172800 (1970-01-03 00:00:00 UTC). "
+        "Give a wider span= or narrow the time range.")
 
 
 @pytest.mark.parametrize("zone", [None, "utc", "london"])
@@ -2972,7 +2982,9 @@ def test_many_huge_times_each_under_the_limit_apart_are_refused_at_once(zone):
     with _time_limit():
         text = _refusal(build_grid, times, DAY, None, None, DEFAULT_MAX_BUCKETS,
                         _search_zone(zone))
-    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS)
+    # The two edges are 5000 * 2**33 apart, below the six digits shown.
+    assert text == ("Filling this range at span=86400 would need more than 100000 time buckets "
+                    "from 3.86856e25 to 3.86856e25. Widen the span or narrow the time range."), text
 
 
 def test_rows_26_hours_apart_still_count_as_one_day_bucket_each():
@@ -3004,3 +3016,182 @@ def test_exactly_maxbuckets_across_the_clocks_going_back_still_fills():
                           max_buckets=4, utc_offset=london) == days
         assert build_grid([days[0], days[-1]], DAY, max_buckets=4,
                           utc_offset=london) == days
+
+
+# The bucket-limit refusal names the earliest and latest time it measured (item
+# 402), so a row with an absurd _time is found from the message alone.
+
+_ADVICE_GIVEN = "Widen the span or narrow the time range."
+_ADVICE_GIVEN_LOWERED = ("Widen the span, narrow the time range, or raise maxbuckets "
+                         "(up to 100000).")
+
+
+def test_the_refusal_names_the_earliest_and_latest_time_of_the_rows():
+    text = _refusal(build_grid, [0, 1e300], DAY)
+    assert text == (
+        "Filling this range at span=86400 would need more than 100000 time buckets "
+        "from 0 (1970-01-01 00:00:00 UTC) to 1e300. Widen the span or narrow the time range."), text
+
+
+def test_the_refusal_names_the_time_through_fill_too():
+    rows = [{"_time": "0", "host": "a"}, {"_time": "1e300", "host": "a"}]
+    text = _refusal(lambda: fill(rows, ["host"], span=DAY))
+    assert "from 0 (1970-01-01 00:00:00 UTC) to 1e300. " in text, text
+
+
+def test_a_start_before_the_first_row_is_named_as_start():
+    text = _refusal(build_grid, [0, 10], DAY, -1e12)
+    assert " time buckets from start=-1e12 to 10 (1970-01-01 00:00:10 UTC). " in text, text
+    text = _refusal(build_grid, [0, 10], 1, -1e11)
+    assert "from start=-1e11 to 10 (" in text, text
+
+
+def test_an_end_after_the_last_row_is_named_as_end():
+    text = _refusal(build_grid, [0, 10], DAY, None, 1e300)
+    assert " time buckets from 0 (1970-01-01 00:00:00 UTC) to end=1e300. " in text, text
+
+
+def test_a_start_or_end_the_rows_already_pass_is_not_named():
+    # Both options are given, but the rows reach further out, so the rows set the edges.
+    text = _refusal(build_grid, [0, 1e300], DAY, 5, 7)
+    assert "from 0 (1970-01-01 00:00:00 UTC) to 1e300. " in text, text
+    assert "start=" not in text and "end=" not in text, text
+
+
+def test_start_and_end_both_named_when_both_set_the_edges():
+    text = _refusal(build_grid, [0, 10], DAY, -1e300, 1e300)
+    assert " time buckets from start=-1e300 to end=1e300. " in text, text
+
+
+def test_the_inferred_refusal_names_the_times_too():
+    rows = [{"_time": str(t), "host": "a"} for t in (0, 1, 2, 10 ** 6)]
+    text = _refusal(lambda: fill(rows, ["host"]))
+    assert text == (
+        "fillcontinuous inferred span=1s from the gaps between rows, which needs more than "
+        "100000 time buckets from 0 (1970-01-01 00:00:00 UTC) to 1000000 (1970-01-12 "
+        "13:46:40 UTC). Bin the rows first, for example bin _time span=1h, or give span=."), text
+
+
+@pytest.mark.parametrize("moment, expected", [
+    (-62135596800, "-62135596800 (0001-01-01 00:00:00 UTC)"),
+    (-62135596801, "-6.21356e10"),
+    (253402300799, "253402300799 (9999-12-31 23:59:59 UTC)"),
+    (253402300800, "2.53402e11"),
+    (0, "0 (1970-01-01 00:00:00 UTC)"),
+    (-0.5, "-0.5 (1969-12-31 23:59:59 UTC)"),
+    (1700000000.123456, "1700000000.123456 (2023-11-14 22:13:20 UTC)"),
+    (1e300, "1e300"),
+    (-1.7e308, "-1.7e308"),
+    (1.7976931348623157e308, "1.79769e308"),
+    (-1e12, "-1e12"),
+    # The date is of the epoch as printed: rounded to six decimals first.
+    (99999.9999996, "100000 (1970-01-02 03:46:40 UTC)"),
+    (-0.0000004, "0 (1970-01-01 00:00:00 UTC)"),
+    (1e-300, "0 (1970-01-01 00:00:00 UTC)"),
+    (253402300799.9999996, "2.53402e11"),
+])
+def test_an_edge_time_has_its_utc_date_only_inside_years_1_to_9999(moment, expected):
+    from fillcontinuous_core import edge_time_text
+    assert edge_time_text(moment) == expected
+
+
+def _expected_advice(span, limit, inferred):
+    lowered = limit < DEFAULT_MAX_BUCKETS
+    if inferred and span < 3600:
+        return ("or give span=." if not lowered else
+                "give span=, or raise maxbuckets (up to 100000).")
+    if inferred:
+        return ("Give a wider span= or narrow the time range." if not lowered else
+                "Give a wider span=, narrow the time range, or raise maxbuckets (up to 100000).")
+    return _ADVICE_GIVEN_LOWERED if lowered else _ADVICE_GIVEN
+
+
+_SWEEP_EDGES = [0, 1e300, -1e300, 1.7976931348623157e308, -1.7976931348623157e308, 1e15,
+                -62135596800.123456, 253402300799.999999, 1700000000.123456]
+
+
+@pytest.mark.parametrize("span", [1e-300, 1e-6, 0.000123456789, 0.5, 3599.999, 3600.0, DAY,
+                                  6.048e307, 1.7e308])
+@pytest.mark.parametrize("limit", [1, 99999, DEFAULT_MAX_BUCKETS])
+@pytest.mark.parametrize("inferred", [False, True])
+def test_every_refusal_with_times_is_under_256_with_the_advice_last(span, limit, inferred):
+    from fillcontinuous_core import too_many_buckets_message
+    for earliest, latest in itertools.product(_SWEEP_EDGES, repeat=2):
+        for options in ((None, None), ("start", None), (None, "end"), ("start", "end")):
+            text = too_many_buckets_message(
+                span, limit, inferred, earliest, latest, *options)
+            where = (span, limit, inferred, earliest, latest, options, text)
+            assert len(text) < _SPLUNKD_MESSAGE_LIMIT, where
+            assert text.endswith(_expected_advice(span, limit, inferred)), where
+            assert "{" not in text and "%" not in text, where
+            if not inferred:
+                # A given span always keeps both times.
+                assert " time buckets from " in text and " to " in text, where
+
+
+def test_the_dates_go_first_when_the_text_would_be_too_long():
+    from fillcontinuous_core import too_many_buckets_message
+    # An inferred span, a lowered limit, and options on both edges: with the dates
+    # the text is 273 characters, so they go and the epochs stay.
+    text = too_many_buckets_message(0.5, 1, True, 0, 0, "start", "end")
+    assert text == (
+        "fillcontinuous inferred span=500ms from the gaps between rows, which needs more "
+        "than 1 time buckets from start=0 to end=0. Bin the rows first, for example bin "
+        "_time span=1h, give span=, or raise maxbuckets (up to 100000)."), text
+    # The same times fit with their dates when there is room.
+    text = too_many_buckets_message(7200, DEFAULT_MAX_BUCKETS, True, 0, 0)
+    assert " time buckets from 0 (1970-01-01 00:00:00 UTC) to 0 (1970-01-01 00:00:00 UTC). " in text, text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_the_times_are_left_out_only_when_even_the_epochs_do_not_fit():
+    from fillcontinuous_core import too_many_buckets_message
+    # Two six-decimal epochs with both options on the longest inferred wording
+    # (203 characters without them) do not fit; a cut epoch would read as another time.
+    text = too_many_buckets_message(
+        0.5, 99999, True, 1700000000.123456, 1700000000.123456, "start", "end")
+    assert text == too_many_buckets_message(0.5, 99999, True), text
+    assert " time buckets. Bin the rows first" in text, text
+    # One fewer option and it fits again.
+    text = too_many_buckets_message(
+        0.5, 99999, True, 1700000000.123456, 1700000000.123456, None, "end")
+    assert " time buckets from 1700000000.123456 to end=1700000000.123456. " in text, text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_the_five_places_that_refuse_all_name_the_times():
+    cases = {
+        # the whole-range check before any stepping
+        "early": lambda: build_grid([0, 1e300], DAY),
+        # guard(): the grid grows past the limit
+        "guard": lambda: build_grid([0, 10000], 1, max_buckets=100),
+        # leading buckets in fixed seconds
+        "leading-fixed": lambda: build_grid([0, 1], 1, range_start=-1e12),
+        # leading buckets in whole local days
+        "leading-wall-clock": lambda: build_grid([0, DAY], DAY, range_start=-1e12,
+                                                 utc_offset=_search_zone("utc")),
+        # interior gaps in whole local days
+        "interior-wall-clock": lambda: build_grid([0, 400 * DAY], DAY, max_buckets=100,
+                                                  utc_offset=_search_zone("utc")),
+    }
+    expected = {
+        "early": "from 0 (1970-01-01 00:00:00 UTC) to 1e300. ",
+        "guard": "from 0 (1970-01-01 00:00:00 UTC) to 10000 (1970-01-01 02:46:40 UTC). ",
+        "leading-fixed": "from start=-1e12 to 1 (1970-01-01 00:00:01 UTC). ",
+        "leading-wall-clock": "from start=-1e12 to 86400 (1970-01-02 00:00:00 UTC). ",
+        "interior-wall-clock": "from 0 (1970-01-01 00:00:00 UTC) to 34560000 (1971-02-05 00:00:00 UTC). ",
+    }
+    for name, call in cases.items():
+        with _time_limit():
+            text = _refusal(call)
+        assert expected[name] in text, (name, text)
+
+
+def test_a_hostile_given_span_is_cut_at_18_characters_so_both_times_still_fit():
+    from fillcontinuous_core import too_many_buckets_message
+    text = too_many_buckets_message(parse_span("1" + "0" * 302 + "w"), 1, False,
+                                    -1.7976931348623157e308, 1e300, "start", "end")
+    assert text == (
+        "Filling this range at span=604800000000000... would need more than 1 time buckets "
+        "from start=-1.79769e308 to end=1e300. " + _ADVICE_GIVEN_LOWERED), text
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
