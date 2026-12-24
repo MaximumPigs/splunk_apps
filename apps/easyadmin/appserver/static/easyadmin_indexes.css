@@ -25,11 +25,7 @@
     --ea-grid: #e1e6eb;
     --ea-badge-bg: #dfe4ea;
     --ea-badge-fg: #3c444d;
-    --ea-effective: #dcebf9;
-    --ea-effective-hover: #cfe2f5;
     --ea-changed: #b86e00;
-    --ea-count-bg: #f0a030;
-    --ea-count-fg: #1a1c20;
     --ea-input-bg: #ffffff;
     --ea-input-fg: #1a1c20;
     --ea-input-border: #a9b3be;
@@ -57,11 +53,7 @@
     --ea-grid: #333944;
     --ea-badge-bg: #3a414c;
     --ea-badge-fg: #dfe4ea;
-    --ea-effective: #1f3a57;
-    --ea-effective-hover: #26476a;
     --ea-changed: #f0a030;
-    --ea-count-bg: #f0a030;
-    --ea-count-fg: #1a1c20;
     --ea-input-bg: #15181d;
     --ea-input-fg: #e6e9ed;
     --ea-input-border: #4b5360;
@@ -228,11 +220,6 @@
 #easyadmin-indexes .ea-table thead th {
     background: var(--ea-head);
     vertical-align: bottom;
-    font-weight: 600;
-}
-
-#easyadmin-indexes .ea-table th.ea-corner {
-    z-index: 3;
     font-weight: 600;
 }
 

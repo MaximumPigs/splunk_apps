@@ -100,12 +100,48 @@ APPS_CONTRAST_PAIRS = [
     ("--ea-count-fg", "--ea-count-bg", 4.5),
 ]
 
+# Index management's own list: the pairs its rules draw. It has no shaded "held through an
+# import" cell and no count badge, so it is not built on the User management list.
+INDEXES_CONTRAST_PAIRS = [
+    ("--ea-fg", "--ea-bg", 4.5),
+    ("--ea-fg", "--ea-head", 4.5),
+    ("--ea-fg", "--ea-hover", 4.5),
+    ("--ea-fg", "--ea-info-bg", 4.5),
+    ("--ea-fg", "--ea-error-bg", 4.5),
+    ("--ea-fg", "--ea-success-bg", 4.5),
+    # An unsaved cell or mark.
+    ("--ea-fg", "--ea-changed-bg", 4.5),
+    ("--ea-muted", "--ea-bg", 4.5),
+    ("--ea-muted", "--ea-head", 4.5),
+    # A setting's help text in a hovered row and in an unsaved cell, and the New index form's.
+    ("--ea-muted", "--ea-hover", 4.5),
+    ("--ea-muted", "--ea-changed-bg", 4.5),
+    ("--ea-muted", "--ea-info-bg", 4.5),
+    # A field's placeholder.
+    ("--ea-muted", "--ea-input-bg", 4.5),
+    ("--ea-badge-fg", "--ea-badge-bg", 4.5),
+    ("--ea-input-fg", "--ea-input-bg", 4.5),
+    # The outline of a changed cell, a staged index's name cell and the New index form.
+    ("--ea-changed", "--ea-bg", 3.0),
+    ("--ea-changed", "--ea-hover", 3.0),
+    ("--ea-changed", "--ea-changed-bg", 3.0),
+    ("--ea-changed", "--ea-head", 3.0),
+    ("--ea-changed", "--ea-info-bg", 3.0),
+    # What is wrong with a value or a name, in words, and the field's border.
+    ("--ea-danger", "--ea-bg", 4.5),
+    ("--ea-danger", "--ea-hover", 4.5),
+    ("--ea-danger", "--ea-changed-bg", 4.5),
+    ("--ea-danger", "--ea-head", 4.5),
+    ("--ea-danger", "--ea-info-bg", 4.5),
+    ("--ea-danger", "--ea-input-bg", 3.0),
+]
+
 # (stylesheet, light palette selector, contrast pairs) for each page.
 SHEETS = [
     ("easyadmin_roles.css", "#easyadmin-roles", CONTRAST_PAIRS + ROLES_ONLY_CONTRAST_PAIRS),
     ("easyadmin_apps.css", "#easyadmin-apps", APPS_CONTRAST_PAIRS),
     ("easyadmin_users.css", "#easyadmin-users", USERS_CONTRAST_PAIRS),
-    ("easyadmin_indexes.css", "#easyadmin-indexes", USERS_CONTRAST_PAIRS),
+    ("easyadmin_indexes.css", "#easyadmin-indexes", INDEXES_CONTRAST_PAIRS),
 ]
 SHEET_IDS = [sheet[0] for sheet in SHEETS]
 
@@ -190,6 +226,30 @@ def test_rules_use_only_palette_colours(css, light_selector, pairs):
 def test_every_variable_used_is_defined(css, light_selector, pairs):
     used = set(re.findall(r"var\((--ea-[\w-]+)\)", _text(css)))
     assert used <= set(_palette(css, light_selector))
+
+
+@pytest.mark.parametrize("css, light_selector, pairs", SHEETS, ids=SHEET_IDS)
+def test_every_palette_colour_is_used(css, light_selector, pairs):
+    """Item 344: a colour no rule draws, still contrast-checked, suggests the page has a state
+    it does not have. A sheet copied from another page brings such colours with it."""
+    used = set(re.findall(r"var\((--ea-[\w-]+)\)", _text(css)))
+    for selector in (light_selector, light_selector + ".ea-dark"):
+        assert not set(_palette(css, selector)) - used
+
+
+@pytest.mark.parametrize("css, light_selector, pairs", SHEETS, ids=SHEET_IDS)
+def test_contrast_is_checked_only_for_colours_the_sheet_uses(css, light_selector, pairs):
+    """Item 344: each page's list holds its own colours, not another page's."""
+    used = set(re.findall(r"var\((--ea-[\w-]+)\)", _text(css)))
+    assert not {name for text, background, _minimum in pairs for name in (text, background)} - used
+
+
+@pytest.mark.parametrize("css, light_selector, pairs", SHEETS, ids=SHEET_IDS)
+def test_no_rule_is_written_twice(css, light_selector, pairs):
+    """Item 344: Index management held the table corner's rule twice, word for word."""
+    rules = [(media, " ".join(selector.split()), " ".join(body.split()))
+             for media, selector, body in _media_of_rules(css)]
+    assert sorted({rule for rule in rules if rules.count(rule) > 1}, key=str) == []
 
 
 @pytest.mark.parametrize("css, light_selector, text, background, minimum", [
