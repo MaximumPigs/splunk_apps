@@ -158,3 +158,12 @@ def test_the_readmes_warning_count_matches_the_warnings_it_explains():
     stated = _stated_warnings(section)
     assert stated is not None, section
     assert stated == len(re.findall(r"^- `check_", section, re.M)), section
+
+
+def test_the_listing_does_not_deny_the_file_the_command_reads():
+    # It once said the add-on "reads and writes no files" long after the command
+    # had begun reading the search's own info file for its zone and time range.
+    text = " ".join(read("splunkbase", "fillcontinuous", "listing.md").split())
+    assert '"info.csv"' in read("apps", "fillcontinuous", "bin", "fillcontinuous.py")
+    assert "reads and writes no files" not in text
+    assert "`info.csv`" in text
