@@ -729,7 +729,7 @@ def test_grid_headers_have_scope_and_filters_have_hover_text(roles_page):
     assert page.locator(ROOT + " button.ea-export").get_attribute("type") == "button"
 
     _open_tab(page, "Resources")
-    assert scopes("th.ea-corner") == ["col"]
+    assert scopes("th.ea-corner") == ["col", "col"]     # the tick column's header and Role
     assert scopes("th.ea-setting") and set(scopes("th.ea-setting")) == {"col"}
     assert scopes("th.ea-role") and set(scopes("th.ea-role")) == {"row"}
     assert page.locator(ROOT + " input.ea-role-filter").get_attribute("title")

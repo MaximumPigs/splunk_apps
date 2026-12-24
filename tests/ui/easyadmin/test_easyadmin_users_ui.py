@@ -2035,3 +2035,8 @@ def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
     expect(_tick(page, "zz_b")).to_be_checked()
     expect(_copy_button(page, "zz_a", "tz")).to_have_text("Copy to 2 selected")
     assert _tick(page, "zz_a").locator("xpath=ancestor::tr[1]").bounding_box()["height"] > height, "the premise"
+    # A tab pressed straight after typing opens too, though its strip is drawn anew with the new count.
+    _input(page, "zz_a", "email").fill("a@example.com")
+    page.locator(ROOT + ' .ea-tab').first.click()
+    expect(page.locator(ROOT + " .ea-tab").first).to_have_attribute("aria-selected", "true")
+    expect(page.locator(ROOT + " .ea-save")).to_have_text("Save 2 change(s)")

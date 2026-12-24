@@ -7040,6 +7040,577 @@ def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
     assert save_label(page) == ["Save 1003 change(s)"]
 
 
+# ------------------------------------------- copy a staged setting to selected roles (item 353)
+
+class CopyRolesGateway(LockedAppGateway):
+    """admin, power (default app locked for this account) and user, plus two roles that can be deleted:
+    analyst, which imports user, and holder, which already holds a value of each kind."""
+
+    def list_roles(self):
+        roles = super(CopyRolesGateway, self).list_roles()
+        roles.append({"name": "analyst", "content": {"imported_roles": ["user"]}})
+        roles.append({"name": "holder", "content": {
+            "srchJobsQuota": 7, "srchFilter": "host=a", "defaultApp": "search",
+            "srchFederatedProvidersAllowed": ["b", "a"]}})
+        return roles
+
+
+ON_PROVIDERS, ON_RESTRICTIONS, ON_RESOURCES = ({"click": ".ea-tab", "nth": n} for n in (3, 4, 5))
+ROLE_BOXES = "input.ea-select-role"
+EVERY_ROLE = ["admin", "analyst", "holder", "power", "user"]
+
+
+def copy_roles_model(gateway=CopyRolesGateway):
+    model = _ok(core.handle_request("GET", None, gateway()))
+    assert [t["id"] for t in model["tabs"]][3:] == ["providers", "restrictions", "resources"]
+    return model
+
+
+def copy_roles_page(node, tmp_path, steps=(), gateway=CopyRolesGateway, tab=ON_RESOURCES, **extra):
+    extra.setdefault("model", copy_roles_model(gateway))
+    extra.setdefault("get_answers", {APPS_URL: apps_answer()})
+    page = run_page(node, tmp_path, "role_management", steps=([tab] if tab else []) + list(steps), **extra)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def tick_role(name):
+    return {"tick": 'input.ea-select-role[data-role="%s"]' % name}
+
+
+def role_field(name, field="srchJobsQuota"):
+    return '.ea-setting-input[data-role="%s"][data-field="%s"]' % (name, field)
+
+
+def role_copy(name, field="srchJobsQuota"):
+    return 'button.ea-copy-selected[data-role="%s"][data-field="%s"]' % (name, field)
+
+
+def type_role(name, value, field="srchJobsQuota"):
+    return type_value(role_field(name, field), value)
+
+
+ANALYST_NINE = type_role("analyst", "9")
+ANALYST_COPY = {"click": role_copy("analyst")}
+TWO_ROLES = [ANALYST_NINE, tick_role("holder"), tick_role("user")]
+ROLE_COPIED = "Copied Standard user search limit 9"
+
+
+def sent_values(page, body=0):
+    return sorted((c["role"], c["field"], c["value"], c["previous"]) for c in posted(page)[body]["changes"])
+
+
+def ticked_roles(page):
+    return sorted(e["attrs"]["data-role"] for e in page["probes"][ROLE_BOXES] if e["checked"])
+
+
+def texts(page, selector):
+    return [e["text"] for e in page["probes"][selector]]
+
+
+@pytest.mark.parametrize("tab", [ON_PROVIDERS, ON_RESTRICTIONS, ON_RESOURCES],
+                         ids=["providers", "restrictions", "resources"])
+def test_every_role_has_a_tick_box_on_each_settings_tab(node, tmp_path, tab):
+    page = copy_roles_page(node, tmp_path, tab=tab, probe=[ROLE_BOXES, "input.ea-select-all", "thead th"])
+    boxes = {e["attrs"]["data-role"]: e for e in page["probes"][ROLE_BOXES]}
+    assert sorted(boxes) == EVERY_ROLE and not any(e["disabled"] for e in boxes.values())
+    assert boxes["holder"]["attrs"]["aria-label"] == "Select role holder"
+    head = page["probes"]["input.ea-select-all"]
+    assert len(head) == 1 and head[0]["attrs"]["aria-label"] == "Select all 5 roles shown that you can change"
+    assert head[0]["attrs"]["title"] == "Select every role shown that you can change"
+    assert texts(page, "thead th")[:2] == ["", "Role"]
+
+
+@pytest.mark.parametrize("nth", [0, 1, 2], ids=["indexes", "capabilities", "inheritance"])
+def test_the_checkbox_tabs_have_no_selection_and_keep_their_tick_all_boxes(node, tmp_path, nth):
+    watched = [ROLE_BOXES, "input.ea-select-all", ".ea-select-cell", ".ea-copy-selected", ".ea-has-select"]
+    steps = TWO_ROLES + [{"click": ".ea-tab", "nth": nth}]
+    page = copy_roles_page(node, tmp_path, steps, probe=watched + ["input.ea-select-row", ".ea-save"])
+    for selector in watched:
+        assert page["probes"][selector] == [], selector
+    assert page["probes"]["input.ea-select-row"]
+    ticked = copy_roles_page(node, tmp_path, steps + [{"tick": "input.ea-select-row"}], probe=[".ea-save"])
+    assert save_label(ticked) != ["Save 1 change(s)"], "the row's tick-all box still stages its cells"
+
+
+def test_the_role_header_box_is_half_ticked_for_some_and_ticks_or_clears_every_role_shown(node, tmp_path):
+    watched = ["input.ea-select-all", ROLE_BOXES, ".ea-table-wrap"]
+    some = copy_roles_page(node, tmp_path, [tick_role("holder")], probe=watched)
+    head = some["probes"]["input.ea-select-all"][0]
+    assert head["indeterminate"] and not head["checked"]
+    assert some["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "1"
+    assert some["active"]["attrs"]["data-role"] == "holder" and "ea-select-role" in some["active"]["classes"]
+    every = copy_roles_page(node, tmp_path, [tick_role("holder"), SELECT_ALL], probe=watched)
+    assert every["probes"]["input.ea-select-all"][0]["checked"] and ticked_roles(every) == EVERY_ROLE
+    none = copy_roles_page(node, tmp_path, [SELECT_ALL, SELECT_ALL], probe=watched)
+    assert ticked_roles(none) == [] and none["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "0"
+
+
+def test_the_role_selection_is_one_across_the_settings_tabs_and_survives_the_checkbox_tabs(node, tmp_path):
+    steps = [tick_role("holder"), tick_role("user")]
+    for then in ([ON_PROVIDERS], [ON_RESTRICTIONS], [{"click": ".ea-tab", "nth": 0}, ON_RESOURCES]):
+        page = copy_roles_page(node, tmp_path, steps + then, probe=[ROLE_BOXES, ".ea-table-wrap"])
+        assert ticked_roles(page) == ["holder", "user"], then
+        assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "2", then
+    matrix = copy_roles_page(node, tmp_path, steps + [{"click": ".ea-tab", "nth": 0}], probe=[".ea-table-wrap"])
+    assert matrix["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "0"
+
+
+def test_the_role_copy_button_counts_the_other_selected_roles(node, tmp_path):
+    two = copy_roles_page(node, tmp_path, TWO_ROLES + [tick_role("analyst")], probe=[role_copy("analyst")])
+    button = visible(two, role_copy("analyst"))
+    assert [e["text"] for e in button] == ["Copy to 2 selected"], "analyst is the source"
+    assert button[0]["attrs"]["aria-label"] == \
+        "Copy to 2 selected: Standard user search limit 9 to 2 selected roles"
+    one = copy_roles_page(node, tmp_path, [ANALYST_NINE, tick_role("holder")], probe=[role_copy("analyst")])
+    assert visible(one, role_copy("analyst"))[0]["attrs"]["aria-label"].endswith("to 1 selected role")
+    gone = copy_roles_page(node, tmp_path, [ANALYST_NINE, tick_role("holder"), tick_role("holder")],
+                           probe=[role_copy("analyst")])
+    assert visible(gone, role_copy("analyst")) == []
+
+
+def test_copying_a_role_setting_stages_it_on_every_selected_role_and_each_is_saved(node, tmp_path):
+    steps = TWO_ROLES + [ANALYST_COPY]
+    staged = copy_roles_page(node, tmp_path, steps, probe=[".ea-save", ".ea-discard-one",
+                                                           role_field("user"), ".ea-tab-count"])
+    assert save_label(staged) == ["Save 3 change(s)"]
+    assert ROLE_COPIED + " to 2 selected roles." in staged["root_text"]
+    assert staged["probes"][role_field("user")][0]["value"] == "9"
+    assert len(staged["probes"][".ea-discard-one"]) == 3, "each copied cell has its own x"
+    assert texts(staged, ".ea-tab-count") == ["3"]
+    assert posted(staged) == [], "nothing is sent before Apply"
+    assert staged["active"]["attrs"]["data-role"] == "analyst" and "ea-copy-selected" in staged["active"]["classes"]
+    review = copy_roles_page(node, tmp_path, steps + SAVE_ONLY, probe=[".ea-review-change"])
+    assert len(review["probes"][".ea-review-change"]) == 3
+    done = copy_roles_page(node, tmp_path, steps + SAVE)
+    assert sent_values(done) == [("analyst", "srchJobsQuota", "9", ""), ("holder", "srchJobsQuota", "9", "7"),
+                                 ("user", "srchJobsQuota", "9", "")]
+
+
+@pytest.mark.parametrize("tab,field,typed,value,previous,words", [
+    (ON_PROVIDERS, "srchFederatedProvidersAllowed", "c, d", ["c", "d"], ["b", "a"],
+     "Included federated providers c, d"),
+    (ON_RESTRICTIONS, "srchFilter", "sourcetype=x", "sourcetype=x", "host=a", "Search filter sourcetype=x"),
+    (ON_RESOURCES, "defaultApp", "launcher", "launcher", "search", "Default app launcher"),
+    (ON_RESOURCES, "srchDiskQuota", "250", "250", "", "Disk space limit (MB) 250"),
+], ids=["list", "filter", "app", "number"])
+def test_each_kind_of_role_setting_can_be_copied(node, tmp_path, tab, field, typed, value, previous, words):
+    steps = [type_role("analyst", typed, field), tick_role("holder"), {"click": role_copy("analyst", field)}]
+    page = copy_roles_page(node, tmp_path, steps + SAVE, tab=tab)
+    sent = {c["role"]: c for c in posted(page)[0]["changes"]}
+    assert sorted(sent) == ["analyst", "holder"]
+    assert (sent["holder"]["field"], sent["holder"]["value"], sent["holder"]["previous"]) == (field, value, previous)
+    staged = copy_roles_page(node, tmp_path, steps, tab=tab)
+    assert "Copied %s to 1 selected role." % words in staged["root_text"]
+
+
+def test_a_role_that_already_holds_the_value_is_said_and_not_staged(node, tmp_path):
+    field = "srchFederatedProvidersAllowed"
+    # holder's list is b, a: the same providers in another order.
+    steps = [type_role("analyst", "a, b", field), tick_role("holder"), {"click": role_copy("analyst", field)}]
+    page = copy_roles_page(node, tmp_path, steps, tab=ON_PROVIDERS, probe=[".ea-messages", ".ea-save"])
+    assert texts(page, ".ea-messages") == [
+        "Nothing was staged: 1 selected role already holds Included federated providers a, b."]
+    assert save_label(page) == ["Save 1 change(s)"]
+    some = copy_roles_page(node, tmp_path, [type_role("analyst", "7"), tick_role("holder"), tick_role("user"),
+                                            ANALYST_COPY], probe=[".ea-save"])
+    assert save_label(some) == ["Save 2 change(s)"]
+    assert "1 already holds it, so nothing was staged for it." in some["root_text"]
+
+
+class SetOnAnalyst(CopyRolesGateway):
+    """analyst has a saved filter and default app, and an inherited filter from user."""
+
+    def list_roles(self):
+        roles = super(SetOnAnalyst, self).list_roles()
+        content = next(r for r in roles if r["name"] == "analyst")["content"]
+        content.update({"srchFilter": "host=b", "defaultApp": "launcher", "imported_srchFilter": "host=user"})
+        return roles
+
+
+@pytest.mark.parametrize("tab,field,words", [
+    (ON_RESTRICTIONS, "srchFilter", "Search filter (empty)"),
+    (ON_RESOURCES, "defaultApp", "Default app (not set)"),
+], ids=["filter", "app"])
+def test_an_empty_search_filter_and_a_cleared_default_app_are_copied_like_any_value(node, tmp_path, tab, field,
+                                                                                    words):
+    steps = [type_role("holder", "", field), tick_role("analyst"), {"click": role_copy("holder", field)}]
+    page = copy_roles_page(node, tmp_path, steps + SAVE, tab=tab, gateway=SetOnAnalyst)
+    assert [(c[0], c[2]) for c in sent_values(page)] == [("analyst", ""), ("holder", "")]
+    said = copy_roles_page(node, tmp_path, steps, tab=tab, gateway=SetOnAnalyst)
+    assert "Copied %s to 1 selected role." % words in said["root_text"]
+
+
+def test_a_copy_takes_the_sources_own_value_and_never_the_imported_one(node, tmp_path):
+    steps = [type_role("analyst", "host=own", "srchFilter"), tick_role("holder"),
+             {"click": role_copy("analyst", "srchFilter")}]
+    seen = copy_roles_page(node, tmp_path, steps, tab=ON_RESTRICTIONS, gateway=SetOnAnalyst, probe=[".ea-imported"])
+    assert "imported: host=user" in texts(seen, ".ea-imported"), "the premise: analyst shows an inherited value"
+    page = copy_roles_page(node, tmp_path, steps + SAVE, tab=ON_RESTRICTIONS, gateway=SetOnAnalyst)
+    assert {c["role"]: c["value"] for c in posted(page)[0]["changes"]} == {"analyst": "host=own",
+                                                                          "holder": "host=own"}
+
+
+def test_a_copy_replaces_a_different_staged_value_and_a_refused_text_on_a_selected_role(node, tmp_path):
+    steps = [type_role("holder", "3"), type_role("user", "abc"), ANALYST_NINE,
+             tick_role("holder"), tick_role("user"), ANALYST_COPY]
+    page = copy_roles_page(node, tmp_path, steps, probe=[role_field("holder"), role_field("user"), ".ea-save",
+                                                         ".ea-setting-problem"])
+    assert [page["probes"][role_field(n)][0]["value"] for n in ("holder", "user")] == ["9", "9"]
+    assert page["probes"][".ea-setting-problem"] == [] and save_label(page) == ["Save 3 change(s)"]
+    # The saved value copied over a staged one drops it, as typing it back would.
+    back = [type_role("holder", "3"), type_role("analyst", "7"), tick_role("holder"), ANALYST_COPY]
+    dropped = copy_roles_page(node, tmp_path, back, probe=[role_field("holder"), ".ea-save", ".ea-discard-one"])
+    assert dropped["probes"][role_field("holder")][0]["value"] == "7"
+    assert save_label(dropped) == ["Save 1 change(s)"] and len(dropped["probes"][".ea-discard-one"]) == 1
+
+
+def test_no_role_copy_button_for_refused_text_an_unstaged_cell_or_no_other_role_it_reaches(node, tmp_path):
+    for steps, why in (([tick_role("holder"), type_role("analyst", "abc")], "refused"),
+                       ([tick_role("holder")], "nothing is staged"),
+                       ([ANALYST_NINE, tick_role("analyst")], "only the source is ticked"),
+                       ([tick_role("holder"), ANALYST_NINE, type_role("analyst", "")], "typed back"),
+                       ([type_role("analyst", "launcher", "defaultApp"), tick_role("power")], "only a locked role")):
+        page = copy_roles_page(node, tmp_path, steps, probe=[".ea-copy-selected"])
+        assert visible(page, ".ea-copy-selected") == [], why
+    turned = copy_roles_page(node, tmp_path, [tick_role("holder"), ANALYST_NINE, type_role("analyst", "abc")],
+                             probe=[".ea-copy-selected", ".ea-discard-one"])
+    assert turned["probes"][".ea-copy-selected"] == [] and len(turned["probes"][".ea-discard-one"]) == 1
+    crossed = copy_roles_page(node, tmp_path, [tick_role("holder"), ANALYST_NINE, {"click": ".ea-discard-one"}],
+                              probe=[".ea-copy-selected"])
+    assert crossed["probes"][".ea-copy-selected"] == []
+
+
+def test_no_role_copy_button_for_an_app_that_is_gone_after_a_reload(node, tmp_path):
+    later = copy_roles_model()
+    later["apps"] = [a for a in later["apps"] if a != "launcher"]
+    reload = {"click": ".ea-actions .btn", "nth": 1}
+    pick = type_role("analyst", "launcher", "defaultApp")
+    button = role_copy("analyst", "defaultApp")
+    kept = copy_roles_page(node, tmp_path, [pick, reload, tick_role("holder")], probe=[button])
+    assert len(visible(kept, button)) == 1, "the premise: the staged app survives a reload"
+    gone = copy_roles_page(node, tmp_path, [pick, reload, tick_role("holder")], probe=[button],
+                           later_models=[later])
+    assert visible(gone, button) == []
+
+
+STAGE_ANALYST_DELETION = [open_delete("analyst"), STAGE_DELETE]
+
+
+def test_a_role_staged_for_deletion_loses_its_tick_and_no_copy_reaches_it(node, tmp_path):
+    staged = [tick_role("analyst"), tick_role("holder")] + STAGE_ANALYST_DELETION
+    page = copy_roles_page(node, tmp_path, staged, probe=[ROLE_BOXES, ".ea-table-wrap", "td.ea-select-cell"])
+    box = [e for e in page["probes"][ROLE_BOXES] if e["attrs"]["data-role"] == "analyst"][0]
+    assert box["disabled"] and not box["checked"] and box["attrs"]["title"] == "analyst is staged for deletion."
+    assert "analyst is staged for deletion." in [e["attrs"].get("title") for e in page["probes"]["td.ea-select-cell"]]
+    assert page["probes"][".ea-table-wrap"][0]["attrs"]["data-selected"] == "1"
+    copied = copy_roles_page(node, tmp_path, staged + [type_role("user", "9"), {"click": role_copy("user")}] + SAVE)
+    assert sorted(c["role"] for c in posted(copied)[0]["changes"]) == ["holder", "user"]
+    undone = copy_roles_page(node, tmp_path, staged + SAVE_ONLY + [{"click": ".ea-review-discard"}],
+                             probe=[ROLE_BOXES])
+    assert ticked_roles(undone) == ["holder"], "undoing the deletion does not bring the tick back"
+    assert not any(e["disabled"] for e in undone["probes"][ROLE_BOXES])
+    every = copy_roles_page(node, tmp_path, STAGE_ANALYST_DELETION + [SELECT_ALL], probe=[ROLE_BOXES])
+    assert ticked_roles(every) == ["admin", "holder", "power", "user"]
+
+
+def test_the_role_header_box_says_why_when_every_role_shown_is_staged_for_deletion(node, tmp_path):
+    steps = STAGE_ANALYST_DELETION + [{"fill": ".ea-role-filter", "value": '"analyst"'}]
+    page = copy_roles_page(node, tmp_path, steps, probe=["input.ea-select-all"])
+    box = page["probes"]["input.ea-select-all"][0]
+    assert box["disabled"] and box["attrs"]["title"] == box["attrs"]["aria-label"] == \
+        "Every role shown is staged for deletion"
+
+
+NEW_X = "splktest_x"
+
+
+def test_a_staged_new_role_can_be_ticked_and_receive_a_copy_and_be_copied_from(node, tmp_path):
+    as_target = NEW_ROLE_STEPS + TWO_ROLES + [tick_role(NEW_X), ANALYST_COPY]
+    page = copy_roles_page(node, tmp_path, as_target + SAVE)
+    assert (NEW_X, "srchJobsQuota", "9", "") in sent_values(page)
+    staged = copy_roles_page(node, tmp_path, as_target,
+                             probe=['.ea-discard-one[data-role="%s"][data-field="srchJobsQuota"]' % NEW_X])
+    assert len(list(staged["probes"].values())[0]) == 1, "a new role's copied cell has its own x too"
+    as_source = NEW_ROLE_STEPS + [type_role(NEW_X, "11"), tick_role("holder"), {"click": role_copy(NEW_X)}]
+    page = copy_roles_page(node, tmp_path, as_source + SAVE)
+    assert ("holder", "srchJobsQuota", "11", "7") in sent_values(page)
+
+
+def test_a_clone_receives_a_copy_and_only_a_value_typed_on_it_has_a_button(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-role="holder"]'}, {"click": ".ea-new-role-stage"}]
+    page = copy_roles_page(node, tmp_path, clone + [tick_role("user"), tick_role("holder")],
+                           probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == [], "a clone's starting values have no button"
+    typed = clone + [type_role("holder_copy", "4"), tick_role("user"), {"click": role_copy("holder_copy")}]
+    page = copy_roles_page(node, tmp_path, typed + SAVE)
+    assert ("user", "srchJobsQuota", "4", "") in sent_values(page)
+    to_clone = clone + [ANALYST_NINE, tick_role("holder_copy"), ANALYST_COPY]
+    page = copy_roles_page(node, tmp_path, to_clone + SAVE)
+    assert ("holder_copy", "srchJobsQuota", "9", "7") in sent_values(page)
+
+
+def test_an_empty_provider_list_is_not_copied_to_a_new_role_and_the_message_says_so(node, tmp_path):
+    field = "srchFederatedProvidersAllowed"
+    steps = NEW_ROLE_STEPS + [type_role("holder", "", field), tick_role(NEW_X), tick_role("analyst"),
+                              {"click": role_copy("holder", field)}]
+    button = copy_roles_page(node, tmp_path, steps[:-1], tab=ON_PROVIDERS, probe=[role_copy("holder", field)])
+    assert texts(button, role_copy("holder", field)) == ["Copy to 1 selected"]
+    page = copy_roles_page(node, tmp_path, steps, tab=ON_PROVIDERS, probe=[".ea-messages .ea-message div"])
+    assert texts(page, ".ea-messages .ea-message div") == [
+        "Nothing was staged: 1 selected role already holds Included federated providers (empty).",
+        "1 selected role was not changed: a new role starts with Splunk's default, and an empty list "
+        "cannot be set before it is created."]
+    done = copy_roles_page(node, tmp_path, steps + SAVE, tab=ON_PROVIDERS)
+    assert [c["role"] for c in posted(done)[0]["changes"]] == ["holder"]
+    # A new role that is the only tick has no button to press.
+    only = NEW_ROLE_STEPS + [type_role("holder", "", field), tick_role(NEW_X)]
+    page = copy_roles_page(node, tmp_path, only, tab=ON_PROVIDERS, probe=[".ea-copy-selected"])
+    assert visible(page, ".ea-copy-selected") == []
+
+
+def test_an_empty_provider_list_is_copied_to_a_clone(node, tmp_path):
+    field = "srchFederatedProvidersAllowed"
+    clone = [{"click": '.ea-clone[data-role="holder"]'}, {"click": ".ea-new-role-stage"}]
+    steps = clone + [type_role("holder", "", field), tick_role("holder_copy"), {"click": role_copy("holder", field)}]
+    page = copy_roles_page(node, tmp_path, steps + SAVE, tab=ON_PROVIDERS)
+    assert [(c["role"], c["value"]) for c in posted(page)[0]["changes"] if c["field"] == field] == [
+        ("holder", []), ("holder_copy", [])]
+
+
+def test_discarding_a_ticked_new_role_drops_its_tick_and_a_created_role_keeps_it(node, tmp_path):
+    for drop in (".ea-discard-role", ".ea-discard"):    # the x on its row, and Discard changes
+        again = NEW_ROLE_STEPS + [tick_role(NEW_X), {"click": drop}] + NEW_ROLE_STEPS
+        page = copy_roles_page(node, tmp_path, again, probe=[ROLE_BOXES])
+        assert ticked_roles(page) == [], drop
+    later = copy_roles_model()
+
+    class Created(CopyRolesGateway):
+        def list_roles(self):
+            return super(Created, self).list_roles() + [{"name": NEW_X, "content": {}}]
+
+    created = {"results": [{"role": NEW_X, "status": "created", "message": ""}], "created": 1, "updated": 0,
+               "unchanged": 0, "failed": 0}
+    page = copy_roles_page(node, tmp_path, NEW_ROLE_STEPS + [tick_role(NEW_X)] + SAVE, probe=[ROLE_BOXES],
+                           post_answer=created, later_models=[copy_roles_model(Created)])
+    assert ticked_roles(page) == [NEW_X]
+
+
+def test_a_ticked_role_gone_after_a_save_is_dropped_from_the_selection(node, tmp_path):
+    class Gone(CopyRolesGateway):
+        def list_roles(self):
+            return [r for r in super(Gone, self).list_roles() if r["name"] != "holder"]
+
+    steps = [ANALYST_NINE, tick_role("holder"), tick_role("user")] + SAVE + [type_role("user", "3")] + SAVE
+    page = copy_roles_page(node, tmp_path, steps, post_answer=SAVED, probe=[ROLE_BOXES],
+                           later_models=[copy_roles_model(Gone), copy_roles_model()])
+    assert ticked_roles(page) == ["user"], "a new role of the same name starts unticked"
+
+
+def test_a_locked_default_app_is_left_out_of_the_count_and_the_copy_and_said(node, tmp_path):
+    steps = [type_role("analyst", "launcher", "defaultApp"), tick_role("power"), tick_role("holder")]
+    button = role_copy("analyst", "defaultApp")
+    page = copy_roles_page(node, tmp_path, steps, probe=[button])
+    assert texts(page, button) == ["Copy to 1 selected"]
+    done = copy_roles_page(node, tmp_path, steps + [{"click": button}],
+                           probe=[".ea-messages .ea-message div", POWER_APP])
+    assert texts(done, ".ea-messages .ea-message div") == [
+        "Copied Default app launcher to 1 selected role.",
+        "1 selected role was not changed: only roles that can write user preferences (admin) can change "
+        "a role's default app."]
+    assert done["probes"][POWER_APP][0]["value"] == "search"
+    saved = copy_roles_page(node, tmp_path, steps + [{"click": button}] + SAVE)
+    assert sorted(c["role"] for c in posted(saved)[0]["changes"]) == ["analyst", "holder"]
+    # The same ticks reach power with any other setting.
+    other = copy_roles_page(node, tmp_path, [ANALYST_NINE, tick_role("power"), tick_role("holder")],
+                            probe=[role_copy("analyst")])
+    assert texts(other, role_copy("analyst")) == ["Copy to 2 selected"]
+
+
+def test_a_selected_role_the_filter_hides_is_not_counted_or_changed(node, tmp_path):
+    hide = {"fill": ".ea-role-filter", "value": "a"}   # admin and analyst
+    steps = [ANALYST_NINE, tick_role("admin"), tick_role("user"), hide]
+    page = copy_roles_page(node, tmp_path, steps, probe=[role_copy("analyst")])
+    assert texts(page, role_copy("analyst")) == ["Copy to 1 selected"]
+    done = copy_roles_page(node, tmp_path, steps + [ANALYST_COPY] + SAVE)
+    assert sorted(c["role"] for c in posted(done)[0]["changes"]) == ["admin", "analyst"]
+    copied = copy_roles_page(node, tmp_path, steps + [ANALYST_COPY])
+    assert "1 selected role is hidden by the filters and was not changed." in copied["root_text"]
+    back = copy_roles_page(node, tmp_path, steps + [dict(hide, value="")], probe=[ROLE_BOXES])
+    assert ticked_roles(back) == ["admin", "user"]
+
+
+def test_a_role_copy_pressed_before_a_typed_filter_has_redrawn_reaches_the_roles_on_screen(node, tmp_path):
+    steps = [ANALYST_NINE, tick_role("holder"), {"fill": ".ea-role-filter", "value": "analyst", "drain": False},
+             dict(ANALYST_COPY, drain=False)]
+    page = copy_roles_page(node, tmp_path, steps)
+    assert ROLE_COPIED + " to 1 selected role." in page["root_text"]
+    assert "hidden by the filters" not in page["root_text"]
+
+
+@pytest.mark.parametrize("then", [
+    [type_role("admin", "3")],
+    [{"click": '.ea-discard-one[data-role="holder"]'}],
+    [{"click": ".ea-save"}, {"click": ".ea-review-discard"}],
+    [{"click": ".ea-tab", "nth": 0}, {"check": '.ea-cell input[data-role="user"][data-item="web"]'}],
+    [{"click": ".ea-tab", "nth": 0}, {"tick": "input.ea-select-column"}],
+    [{"click": ".ea-new-role-open"}, {"fill": ".ea-new-role-name", "value": "splktest_x"},
+     {"click": ".ea-new-role-stage"}],
+    STAGE_ANALYST_DELETION,
+    [{"click": ".ea-discard"}],
+    [{"click": ".ea-actions .btn", "nth": 1}],
+    SAVE,
+], ids=["field", "cell-x", "review-x", "cell-tick", "column-tick", "new-role", "deletion", "discard", "reload",
+        "save"])
+def test_the_role_copy_message_goes_with_any_later_change_to_what_is_staged(node, tmp_path, then):
+    steps = TWO_ROLES + [ANALYST_COPY]
+    assert ROLE_COPIED in copy_roles_page(node, tmp_path, steps)["root_text"], "the premise"
+    assert ROLE_COPIED not in copy_roles_page(node, tmp_path, steps + then, post_answer=SAVED)["root_text"]
+
+
+def test_ticking_and_changing_tab_keep_the_role_copy_message(node, tmp_path):
+    steps = TWO_ROLES + [ANALYST_COPY, tick_role("admin"), SELECT_ALL, ON_RESTRICTIONS]
+    assert ROLE_COPIED in copy_roles_page(node, tmp_path, steps)["root_text"]
+
+
+def test_role_ticks_survive_discard_and_save_and_reload_clears_them(node, tmp_path):
+    for then in ([{"click": ".ea-discard"}], SAVE):
+        page = copy_roles_page(node, tmp_path, TWO_ROLES + then, probe=[ROLE_BOXES], post_answer=SAVED)
+        assert ticked_roles(page) == ["holder", "user"], then
+    page = copy_roles_page(node, tmp_path, TWO_ROLES + [{"click": ".ea-actions .btn", "nth": 1}],
+                           probe=[ROLE_BOXES])
+    assert ticked_roles(page) == []
+
+
+def test_a_failed_reload_after_a_save_leaves_the_role_page_usable_with_its_ticks(node, tmp_path):
+    steps = TWO_ROLES + SAVE + [type_role("admin", "5"), {"click": role_copy("admin")}]
+    page = copy_roles_page(node, tmp_path, steps, post_answer=SAVED, later_status=503, probe=[ROLE_BOXES])
+    assert ticked_roles(page) == ["holder", "user"]
+    assert "Copied Standard user search limit 5 to 2 selected roles." in page["root_text"]
+
+
+def test_pressing_copy_right_after_editing_a_role_setting_copies_the_new_value(node, tmp_path):
+    steps = TWO_ROLES + [{"fill": role_field("analyst"), "value": "12"},
+                         {"mousedown": role_copy("analyst"), "hold": True},
+                         type_role("analyst", "12"), {"release": True}] + SAVE
+    page = copy_roles_page(node, tmp_path, steps)
+    assert sorted((c["role"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("analyst", "12"), ("holder", "12"), ("user", "12")]
+
+
+def test_a_role_copy_button_and_message_wait_for_a_pressed_mouse_button(node, tmp_path):
+    box = 'input.ea-select-role[data-role="user"]'
+    grow = [tick_role("holder"), {"mousedown": box, "hold": True}, ANALYST_NINE]
+    assert copy_roles_page(node, tmp_path, grow, probe=[role_copy("analyst")])["probes"][role_copy("analyst")] == []
+    after = copy_roles_page(node, tmp_path, grow + [{"release": True}], probe=[role_copy("analyst")])
+    assert texts(after, role_copy("analyst")) == ["Copy to 1 selected"]
+    shrink = [tick_role("holder"), ANALYST_NINE, {"mousedown": box, "hold": True}, type_role("analyst", "")]
+    held = copy_roles_page(node, tmp_path, shrink, probe=[role_copy("analyst")])
+    assert len(visible(held, role_copy("analyst"))) == 1
+    gone = copy_roles_page(node, tmp_path, shrink + [{"release": True}], probe=[role_copy("analyst")])
+    assert gone["probes"][role_copy("analyst")] == []
+    pressed = TWO_ROLES + [ANALYST_COPY, {"mousedown": role_copy("analyst"), "hold": True},
+                           type_role("analyst", "12")]
+    held = copy_roles_page(node, tmp_path, pressed, probe=[".ea-messages"])
+    assert ROLE_COPIED in texts(held, ".ea-messages")[0]
+    released = copy_roles_page(node, tmp_path, pressed + [{"release": True}], probe=[".ea-messages"])
+    assert texts(released, ".ea-messages") == ["Copied Standard user search limit 12 to 2 selected roles."]
+    twice = [tick_role("holder"), {"mousedown": ".ea-save", "hold": True}, ANALYST_NINE, {"release": True},
+             {"click": ".ea-review-keep"}]
+    page = copy_roles_page(node, tmp_path, twice, probe=[role_copy("analyst")])
+    assert len(page["probes"][role_copy("analyst")]) == 1
+
+
+def test_a_role_copy_button_that_loses_its_last_target_waits_for_the_mouse_button(node, tmp_path):
+    # Emptying a provider list takes the only ticked role, a new one, out of reach: the button goes,
+    # and the row must not shrink under the pointer while that happens.
+    field = "srchFederatedProvidersAllowed"
+    button = role_copy("holder", field)
+    steps = NEW_ROLE_STEPS + [tick_role(NEW_X), type_role("holder", "c", field),
+                              {"mousedown": ".ea-role-filter", "hold": True}, type_role("holder", "", field)]
+    held = copy_roles_page(node, tmp_path, steps, tab=ON_PROVIDERS, probe=[button])
+    assert texts(held, button) == ["Copy to 1 selected"] and len(visible(held, button)) == 1
+    after = copy_roles_page(node, tmp_path, steps + [{"release": True}], tab=ON_PROVIDERS, probe=[button])
+    assert visible(after, button) == []
+
+
+def test_a_tab_pressed_straight_after_typing_a_setting_opens(node, tmp_path):
+    # change fires as the mouse goes down: a tab strip drawn anew then would take the pressed tab off
+    # the page, and a browser gives no click for it. The counts follow once the button is up.
+    typed = [tick_role("holder"), {"mousedown": ".ea-tab", "nth": 4, "hold": True}, ANALYST_NINE]
+    held = copy_roles_page(node, tmp_path, typed, probe=[".ea-tab-count", ".ea-save"])
+    assert held["probes"][".ea-tab-count"] == [] and save_label(held) == ["Save 1 change(s)"]
+    page = copy_roles_page(node, tmp_path, typed + [{"release": True}],
+                           probe=[".ea-tab-active", ".ea-tab-count", role_field("analyst", "srchFilter")])
+    assert texts(page, ".ea-tab-active") == ["Restrictions"] and texts(page, ".ea-tab-count") == ["1"]
+    assert len(page["probes"][role_field("analyst", "srchFilter")]) == 1
+    users = settings_page(node, tmp_path, [{"mousedown": ".ea-tab", "nth": 0, "hold": True}, ALICE_LONDON,
+                                           {"release": True}], probe=[".ea-tab-active", ".ea-tab-count", ".ea-save"])
+    assert texts(users, ".ea-tab-active") == ["Roles"], "User management's tabs too"
+    assert texts(users, ".ea-tab-count") == ["1"] and save_label(users) == ["Save 1 change(s)"]
+
+
+@pytest.mark.parametrize("unfinished", ["", "-"])
+def test_the_note_on_an_unfinished_number_waits_for_the_mouse_button(node, tmp_path, unfinished):
+    # An empty or lone "-" number is only judged when the field is left, which is as the mouse goes down
+    # on a row below: the note makes the row taller, so it waits for that click.
+    box = 'input.ea-select-role[data-role="user"]'
+    field = role_field("holder")
+    steps = [{"mousedown": box, "hold": True}, type_role("holder", unfinished)]
+    held = copy_roles_page(node, tmp_path, steps, probe=[".ea-setting-problem"])
+    assert held["probes"][".ea-setting-problem"] == []
+    after = copy_roles_page(node, tmp_path, steps + [{"release": True}], probe=[".ea-setting-problem", field])
+    assert len(after["probes"][".ea-setting-problem"]) == 1
+    assert after["probes"][field][0]["attrs"]["aria-invalid"] == "true"
+    # A click that redraws the table has already marked the field: one note, not two.
+    again = copy_roles_page(node, tmp_path, [{"mousedown": ".ea-tab", "nth": 5, "hold": True},
+                                             type_role("holder", unfinished), {"release": True}],
+                            probe=[".ea-setting-problem"])
+    assert len(again["probes"][".ea-setting-problem"]) == 1
+
+
+def test_a_copied_role_setting_updates_the_imported_line_of_roles_that_import_a_target(node, tmp_path):
+    # power imports user: a value copied to user has to show on power's line, as a typed one would.
+    steps = [RESOURCES, type_setting("rb", "srchJobsQuota", "20"), tick_role("user")]
+    before = imported_lines(imported_page(node, tmp_path, steps))
+    assert before[("power", "srchJobsQuota")] == same("3")
+    lines = imported_lines(imported_page(node, tmp_path, steps + [{"click": role_copy("rb")}]))
+    assert lines[("power", "srchJobsQuota")] == after_save("20", "3")
+
+
+def test_without_edit_rights_the_role_settings_tabs_have_no_tick_column(node, tmp_path):
+    class NoEdit(CopyRolesGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+    page = copy_roles_page(node, tmp_path, gateway=NoEdit,
+                           probe=[ROLE_BOXES, "input.ea-select-all", "thead th", ".ea-has-select"])
+    assert page["probes"][ROLE_BOXES] == [] and page["probes"]["input.ea-select-all"] == []
+    assert page["probes"][".ea-has-select"] == []
+    assert texts(page, "thead th")[0] == "Role"
+    helped = copy_roles_page(node, tmp_path, [{"toggle": ".ea-legend details"}], gateway=NoEdit)
+    assert "An outlined cell" in helped["root_text"] and "Copy to N selected" not in helped["root_text"]
+
+
+def test_the_role_settings_help_says_what_the_tick_boxes_do(node, tmp_path):
+    page = copy_roles_page(node, tmp_path, [{"toggle": ".ea-legend details"}])
+    assert "Tick the box beside a role to select it" in page["root_text"]
+    assert "Copy to N selected" in page["root_text"]
+
+
+def test_select_all_on_a_thousand_roles_then_copy_draws_once(node, tmp_path):
+    class Many(CopyRolesGateway):
+        def list_roles(self):
+            listed = super(Many, self).list_roles()
+            listed.extend({"name": "bulk%04d" % n, "content": {}} for n in range(1000))
+            return listed
+    began = time.time()
+    page = copy_roles_page(node, tmp_path, [ANALYST_NINE, SELECT_ALL, ANALYST_COPY], gateway=Many,
+                           probe=[".ea-save"])
+    assert time.time() - began < 60
+    assert ROLE_COPIED + " to 1004 selected roles." in page["root_text"]
+    assert save_label(page) == ["Save 1005 change(s)"]
+
+
 # ------------------------------------------ the deleted role's default app (item 294)
 
 def deleted(role, default_app=None, message=""):

@@ -62,6 +62,17 @@ name = "hide-disabled"
 click = ['#easyadmin-roles input.ea-hide-disabled']
 ready = '#easyadmin-roles .ea-table-wrap[data-hide*="disabled"]'
 
+# Every role ticked on the Resources tab with the header box (item 353): the tick column and the header
+# box. The copy button needs a staged value, so tests/ui/easyadmin/test_easyadmin_roles_copy_ui.py
+# draws and scans it. Nothing is staged.
+[[views.role_management.states]]
+name = "settings-rows-selected"
+click = [
+    '#easyadmin-roles .ea-tab:text-is("Resources")',
+    '#easyadmin-roles input.ea-select-all',
+]
+ready = '#easyadmin-roles .ea-table-wrap:not([data-selected="0"])'
+
 # "How this page works" opened: the wording the key above the grid leaves out.
 [[views.role_management.states]]
 name = "help-open"

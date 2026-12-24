@@ -7,7 +7,8 @@ It has five pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
-  you like, on as many tabs as you like, then save them all at once. Roles
+  you like, on as many tabs as you like (or type a setting once and copy it to
+  the roles you tick), then save them all at once. Roles
   can be created, cloned and deleted in the same way.
 - **User management** shows every user against every role as checkboxes, and a
   table of their other settings (full name, email, time zone, default app),
@@ -83,6 +84,7 @@ Open **Easy Admin > Role management**.
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
 | **Hide disabled indexes** | Unticked at first; not remembered between visits. Drawn only on a tab that has a disabled index (the Indexes tab). Hides the index columns tagged **disabled** (Splunk is not indexing into them), ticked or not. A column with an unsaved change stays on show, and one that is also internal is counted under **Hide internal indexes**. The line beside the boxes says how many (`Hidden: 1 disabled index column(s).`); when the boxes leave no column, the grid names the boxes to untick. |
 | **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the hide boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
+| **The tick box beside a role** (Providers, Restrictions, Resources) | Selects the role for **Copy to N selected** (see [below](#copying-a-value-to-selected-roles)). The box in the header selects every role shown, except those staged for deletion. Not shown on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
 | **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
@@ -96,7 +98,7 @@ Open **Easy Admin > Role management**.
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
-| **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
+| **Reload** | Fetches the current state again. Pending changes are kept; the ticks beside roles on the settings tabs are cleared. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
 
 The app follows the theme set in your Splunk account preferences: **Light**,
 **Dark** or **Default System Theme**. With **Default System Theme**, which is
@@ -457,6 +459,42 @@ srchJobsQuota must be 0 or more.`, `... must be at most 9007199254740991.`,
 the other changes in the request. Before this, a negative limit reached
 splunkd, which refused that role's whole update after other roles were already
 written.
+
+### Copying a value to selected roles
+
+To give several roles the same setting on **Providers**, **Restrictions** or **Resources**, set it once
+and copy it. Tick the box at the left of each role that should get it (the box in the header ticks every
+role shown; it is half-ticked when only some are ticked, and ticking it when every one is ticked clears
+them). The three tabs share one selection, because their rows are the same roles. **Indexes**,
+**Capabilities** and **Inheritance** have no such boxes. Then set the value on one role and leave the
+field: under it a button reads **Copy to N selected**, where N is the number of ticked roles shown that
+the copy can reach, not counting the role you set it on. Press it and the same value is staged for each
+of them. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
+the review lists it. Nothing is sent until you press **Apply**.
+
+- The button appears only under a value that you have staged and the page accepts. A field showing
+  refused text, a field you have not changed (the values a clone starts with included) and a
+  **Default app** that is not an app your account can see have none, and there is none when no other
+  ticked role can get the value.
+- Only the value set on the role itself is copied, never what its `imported` line shows.
+- A role staged for deletion has a disabled box (hover it for why) and loses its tick; undoing the
+  deletion does not bring the tick back. A role staged with **New role** or **Clone** can be ticked and
+  can receive a copy, and a value you type on it can be copied.
+- Two kinds of ticked role are left out of N, and the message after the copy says so: for
+  **Default app**, a role whose default app your account cannot change; and for an empty list of
+  providers, a new role that is not a clone, because Splunk gives a new role every provider (`*`) and
+  an empty field on it is not sent.
+- An empty **Search filter** and the **(not set)** choice of **Default app** are values like any other:
+  copying one clears that setting for each ticked role.
+- The message says what was done, for example "Copied Standard user search limit 5 to 2 selected roles."
+  A role that already holds that value gets nothing staged, and the line says so ("1 already holds it, so
+  nothing was staged for it."). A ticked role that **Filter roles** hides is not counted and not changed;
+  the line says how many. The line goes as soon as you change what is staged. A value longer than 60
+  characters is cut with an ellipsis in it.
+- If a ticked role already had a different staged value or refused text in that field, the copied value
+  replaces it.
+- The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**,
+  a save and a change of tab keep them for the roles still listed.
 
 ### Creating and cloning roles
 
@@ -1176,7 +1214,8 @@ page then shows Splunk's reason.
 
 The two pages share their controls and behave alike: the filters (**Filter roles** on both,
 **Filter users** and **Filter columns**), each applying after a short pause in typing; the hide
-boxes; the tick boxes in the headers; the x beside a staged change; **Export CSV**; **Reload**;
+boxes; the tick boxes in the headers; the tick boxes beside rows and **Copy to N selected** on the
+settings tabs; the x beside a staged change; **Export CSV**; **Reload**;
 **Discard changes**; the **Save** count; and your Splunk theme. If either page cannot load, it shows
 Splunk's reason and a **Try again** button, and its messages are announced to a screen reader. The
 filters carry a hover text saying what they match.
@@ -1189,8 +1228,9 @@ What differs, on purpose:
   tab has them.
 - The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
   User management, because roles have no such things.
-- The tick box per row and **Copy to N selected** are on User management's **Settings** tab (see
-  [Copying a setting to selected users](#copying-a-setting-to-selected-users)), not on Role management.
+- **Copy to N selected** on Role management serves three settings tabs with one selection (see
+  [Copying a value to selected roles](#copying-a-value-to-selected-roles)); User management has one
+  **Settings** tab (see [Copying a setting to selected users](#copying-a-setting-to-selected-users)).
 - The per-user view is on User management: click a user's name for what they get through all their
   roles (see [A user's effective access](#a-users-effective-access)). Role management shows the
   same question one role at a time, with the shaded cells and their reasons.

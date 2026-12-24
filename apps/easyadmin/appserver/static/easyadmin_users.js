@@ -2218,7 +2218,9 @@ require([
                 $root.find('.ea-messages').replaceWith(renderMessage());
             });
         }
-        $root.find('.ea-tabs').replaceWith(renderTabs());
+        // Nor the tab strip: the tab clicked straight after typing would be taken off the page before
+        // the button comes up, and would not open.
+        redrawAfterPress(function () { $root.find('.ea-tabs').replaceWith(renderTabs()); });
         updateSaveButtons();
     }
 

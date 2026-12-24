@@ -67,8 +67,9 @@ Role management shows every role in one place, split into tabs that follow
 Splunk's own role editor and change only what it can. Indexes, capabilities and
 inherited roles are grids of checkboxes, with a shaded box for what a role gets
 through another role or an index wildcard. The other settings are editable
-fields. Change as much as you need and save it all at once. Roles can also be
-created, cloned and deleted.
+fields, and a value typed for one role can be copied to the roles you tick.
+Change as much as you need and save it all at once. Roles can also be created,
+cloned and deleted.
 
 User management does the same for users: a grid of users against roles, and a
 table of each user's full name, email, time zone, default app and last sign-in,
@@ -151,6 +152,7 @@ with unsaved changes shows how many on its label.
 | **Filter columns** | On a checkbox tab, narrows the columns to names containing the text. Each tab keeps its own. |
 | Hide boxes | Hide rows or columns with no ticks, internal indexes (ticked at first) and disabled indexes. A row or column with an unsaved change stays on show. |
 | Tick box in a column or row header | Ticks or unticks the whole column or row shown, as a staged change. |
+| Tick box beside a role, and **Copy to N selected** | On **Providers**, **Restrictions** and **Resources**, tick roles (one selection for the three tabs), set a value on one and press the button under it: the value is staged for each of the others. Only the value set on that role is copied, never an imported one. A role staged for deletion cannot be ticked. A role that **Filter roles** hides is not changed, nor is a default app your account cannot change, nor an empty provider list on a new role that is not a clone; the page says so. |
 | **Add a column by name** | Adds a column for a name no role holds yet, such as an index wildcard or an index that exists only on your indexers. |
 | User count after a role's name | How many users hold the role directly; hover to see who. A count above 0 opens **User management** on those users. Needs `edit_user`. |
 | **New role...**, **Clone...**, **Delete...** | Create, clone or delete a role: see below. |
@@ -159,7 +161,7 @@ with unsaved changes shows how many on its label.
 | **Export CSV** | Downloads the open tab as a CSV file with one row per role. Reads **Export filtered CSV** while a filter is in use or a hide box has hidden something. See "Exporting a tab to CSV". |
 | **Discard changes** | Drops all pending changes. |
 | **x** beside a changed settings field | Discards that one change and keeps the others. |
-| **Reload** | Fetches the current state again. Pending changes are kept. |
+| **Reload** | Fetches the current state again. Pending changes are kept; ticks beside roles are cleared. |
 
 The app follows the light or dark theme chosen in your Splunk account
 preferences. With Default System Theme, the choice an account that never picked

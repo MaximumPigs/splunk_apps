@@ -11,6 +11,10 @@
  * them in one request. Save first opens a "Review changes" panel listing every staged change,
  * each with its own x; its Apply button sends the request. Nothing is sent before that.
  *
+ * On the settings tabs a tick box beside each role selects it; a staged value then offers "Copy to N
+ * selected", which stages the same value for those roles. The one selection serves all three tabs,
+ * whose rows are the same roles.
+ *
  * Rendering only: what a cell means, validation and the writes themselves all
  * live server-side in bin/easyadmin_core.py, where they are unit tested.
  *
@@ -112,6 +116,8 @@ require([
         deleteRoles: newMap(),   // name -> {users, importers, objects}: roles staged for deletion (the counts are what the panel said)
         deleteForm: null,    // the open Delete panel: {name, loading, error, refs, token}
         exportInheritance: true,   // CSV: mark inherited cells and add (imported) columns
+        selected: newMap(),  // role name -> true: ticked on a settings tab (one selection for all three; kept for the visit, never stored)
+        drawn: [],           // the roles the settings tab on show has a row for (what a copy can reach)
         busy: false,
         review: false,       // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
@@ -349,12 +355,203 @@ require([
                     { kind: state.message.kind, lines: state.message.lines.concat(locked) } :
                     { kind: 'info', lines: locked };
             }
+            pruneSelection();
         }).fail(function (xhr) {
             state.message = common.readFailed(state.message, 'roles', 'table', errorText(xhr));
         }).always(function () {
             state.busy = false;
             render();
         });
+    }
+
+    // ------------------------------------------- selection (Providers, Restrictions, Resources)
+
+    // The tick boxes only choose which roles a copy reaches. A role staged for deletion has a
+    // disabled box and can never be in the selection; a staged new role is like any other.
+    function tickable(role) {
+        return !!(state.data.can_edit && !state.deleteRoles[role.name]);
+    }
+
+    // Computed once per pass so a table of thousands is not walked once per button.
+    function selectionStats(roles) {
+        var stats = common.selectionStats(roles, state.selected, tickable);
+        stats.kept = newMap();   // per field, the ticked roles a copy must leave out (keptNames)
+        return stats;
+    }
+
+    function listedRoles() {
+        var listed = newMap();
+        $.each(allRoles(), function (i, role) { listed[role.name] = role; });
+        return listed;
+    }
+
+    // A role that has gone, or is staged for deletion, leaves the selection: a role of the same
+    // name made later starts unticked.
+    function pruneSelection() {
+        var listed = listedRoles();
+        var name;
+        for (name in state.selected) {
+            if (!(listed[name] && tickable(listed[name]))) { delete state.selected[name]; }
+        }
+    }
+
+    function fieldNamed(name) {
+        var found = null;
+        $.each(state.data.tabs, function (i, tab) {
+            if (tab.type !== 'settings') { return; }
+            $.each(tab.fields, function (j, field) { if (field.name === name) { found = field; } });
+        });
+        return found;
+    }
+
+    // A value in a message and a button name: as the review says it.
+    function settingText(field, value) {
+        return common.reviewValueText(value, field.kind === 'app' ? '(not set)' : undefined);
+    }
+
+    // What "Copy to N selected" on this cell would copy, or null when there is no such button: only
+    // a staged value the server would accept, on the role itself (never the "imported:" one, and not a
+    // clone's untouched starting values), and for a default app one the account can still see (the
+    // server refuses any other, and with it the whole save).
+    function copySource(name, field) {
+        var cellKey = key(name, field.name);
+        if (cellKey in state.settingsRefused || !(cellKey in state.settingsPending)) { return null; }
+        var value = state.settingsPending[cellKey].value;
+        return field.kind === 'app' && value !== '' && !appKnown(value) ? null : value;
+    }
+
+    // Why a copy of this field must leave a ticked role out, as the end of a sentence, or ''. A
+    // default app the account cannot change would be refused at Save. An empty list is not put on a
+    // brand-new role: the page holds it as "Splunk default" (Splunk gives a new role every
+    // provider), so "already holds it" would be untrue and staging it would send nothing.
+    function keptReason(name, field, value) {
+        var fresh = state.newRoles[name];
+        if (!fresh) {
+            var locked = settingLocked(name, field.name);
+            return locked ? lowerFirst(locked) : '';
+        }
+        return field.kind === 'list' && !value.length && !fresh.cloneOf
+            ? 'a new role starts with Splunk\'s default, and an empty list cannot be set before it is created.' : '';
+    }
+
+    // Once per field and pass: the answer does not depend on the source.
+    function keptNames(stats, field, value) {
+        var id = field.name + (field.kind === 'list' && !value.length ? SEP : '');
+        if (!stats.kept[id]) {
+            var kept = stats.kept[id] = newMap();
+            var name;
+            for (name in stats.names) {
+                var reason = keptReason(name, field, value);
+                if (reason) { kept[name] = reason; }
+            }
+        }
+        return stats.kept[id];
+    }
+
+    function cellControl(selector, name, field) {
+        return $root.find(selector).filter(function () {
+            return this.getAttribute('data-role') === name && this.getAttribute('data-field') === field;
+        });
+    }
+
+    // N counts the other selected roles shown that the copy can reach: the source holds the value.
+    function updateCopyButton($button, stats) {
+        var name = $button.attr('data-role');
+        var field = fieldNamed($button.attr('data-field'));
+        var value = copySource(name, field);
+        var count = 0;
+        if (value !== null) {
+            var kept = keptNames(stats, field, value);
+            count = common.targetCount(stats, name) - size(kept) + (kept[name] ? 1 : 0);
+        }
+        if (!count) {
+            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
+            return;
+        }
+        var label = common.copyLabel(count, field.label, settingText(field, value), 'selected role', 'selected roles');
+        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+    }
+
+    function copyButton(name, field) {
+        return el('button', 'btn-link ea-copy-selected').attr({
+            type: 'button', hidden: 'hidden', 'data-role': name, 'data-field': field
+        }).prop('disabled', state.busy);
+    }
+
+    function setSelectAllBox($box, stats) {
+        common.setSelectAllBox($box, stats, 'role', 'roles', 'Every role shown is staged for deletion');
+    }
+
+    // Ticking changes only what depends on the selection, in place: redrawing the table would take
+    // the focus off the box just ticked.
+    function selectionChanged() {
+        var stats = selectionStats(state.drawn);
+        setSelectAllBox($root.find('.ea-select-all'), stats);
+        $root.find('.ea-copy-selected').each(function () { updateCopyButton($(this), stats); });
+        $root.find('.ea-table-wrap').attr('data-selected', String(stats.ticked));
+    }
+
+    // Stages the source's value on every other selected role shown, as if typed there: each gets an
+    // ordinary pending change (the same review, save and server checks). Roles a filter hides are
+    // left alone, and said. state.drawn, not the filter again: a typed filter waits for a pause,
+    // and the roles on screen are what the button counted.
+    function copyToSelected(name, fieldName) {
+        if (state.busy) { return; }
+        var field = fieldNamed(fieldName);
+        var value = copySource(name, field);
+        if (value === null) { return; }
+        var stats = selectionStats(state.drawn);
+        var kept = keptNames(stats, field, value);
+        var copied = 0;
+        var already = 0;
+        var keptCounts = newMap();
+        var target;
+        for (target in stats.names) {
+            if (target === name) { continue; }
+            if (kept[target]) {
+                keptCounts[kept[target]] = (keptCounts[kept[target]] || 0) + 1;
+                continue;
+            }
+            var cellKey = key(target, fieldName);
+            var base = settingBase(target, fieldName, field.kind);
+            delete state.settingsRefused[cellKey];
+            if (field.kind === 'list' ? sameList(value, base) : value === base) {
+                already += 1;
+                delete state.settingsPending[cellKey];
+                continue;
+            }
+            state.settingsPending[cellKey] = { value: field.kind === 'list' ? value.slice() : value, previous: base };
+            copied += 1;
+        }
+        var hidden = 0;
+        var listed = listedRoles();
+        for (target in state.selected) {
+            if (target !== name && !stats.names[target] && listed[target]) { hidden += 1; }
+        }
+        redrawKeepingScroll();
+        refreshTabCounts();
+        if (state.review) { drawReview(); }
+        var lines = common.copyOutcome({ copied: copied, already: already, hidden: hidden, label: field.label,
+            value: settingText(field, value), one: 'selected role', many: 'selected roles' });
+        var reason;
+        for (reason in keptCounts) {
+            lines.push(plural(keptCounts[reason], 'selected role was', 'selected roles were') + ' not changed: ' + reason);
+        }
+        state.message = { kind: 'info', copy: true, lines: lines };
+        $root.find('.ea-messages').replaceWith(renderMessage());
+        // The table was drawn anew: focus goes back where it was.
+        var $again = cellControl('.ea-copy-selected', name, fieldName)
+            .filter(function () { return !this.hasAttribute('hidden'); });
+        ($again.length ? $again : cellControl('.ea-setting-input', name, fieldName)).first().trigger('focus');
+    }
+
+    function redrawKeepingScroll() {
+        var wrap = $root.find('.ea-table-wrap')[0];
+        var top = wrap ? wrap.scrollTop : 0;
+        var left = wrap ? wrap.scrollLeft : 0;
+        renderBody(currentTab());
+        wrap = $root.find('.ea-table-wrap')[0];
+        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
     }
 
     function collectChanges() {
@@ -678,13 +875,7 @@ require([
         } else if (dropNewRoleConfirmed(line.owner) < 0) {
             return;   // the person kept it
         }
-        var tab = currentTab();
-        var wrap = $root.find('.ea-table-wrap')[0];
-        var top = wrap ? wrap.scrollTop : 0;
-        var left = wrap ? wrap.scrollLeft : 0;
-        renderBody(tab);
-        wrap = $root.find('.ea-table-wrap')[0];
-        if (wrap) { wrap.scrollTop = top; wrap.scrollLeft = left; }
+        redrawKeepingScroll();
         refreshTabCounts();
         if (pendingCount()) {
             drawReview(index);
@@ -911,6 +1102,7 @@ require([
             .on('click', function () { exportCsv(currentTab()); }));
         $actions.append(el('button', 'btn', 'Reload').prop('disabled', state.busy).on('click', function () {
             state.message = null;
+            state.selected = newMap();
             load();
         }));
         if (canEdit) {
@@ -928,6 +1120,7 @@ require([
                 state.form = null;
                 state.deleteForm = null;
                 state.message = null;
+                pruneSelection();
                 render();
             }));
             $actions.append(el('button', 'btn btn-primary ea-save', 'Save changes').on('click', save));
@@ -1914,6 +2107,23 @@ require([
         return $select.val(shown);
     }
 
+    // The tick box beside a role. One staged for deletion has a disabled box, with the reason as its
+    // hover text and on the cell (a disabled control shows no tooltip in every browser).
+    function selectCell(role) {
+        var $td = el('td', 'ea-select-cell');
+        var $box = el('input', 'ea-select-role').attr({
+            type: 'checkbox', 'data-role': role.name, 'aria-label': 'Select role ' + role.name
+        });
+        if (tickable(role)) {
+            $box.prop('checked', !!state.selected[role.name]);
+        } else {
+            var reason = deletionLock(role.name);
+            $box.prop('disabled', true).attr('title', reason);
+            $td.attr('title', reason);
+        }
+        return $td.append($box);
+    }
+
     function renderSettings(tab, $wrap) {
         var canEdit = state.data.can_edit;
         var roles = visibleRoles();
@@ -1924,7 +2134,15 @@ require([
 
         var $table = el('table', 'ea-table ea-settings');
         var $head = el('tr');
-        $head.append(el('th', 'ea-corner', 'Role').attr('scope', 'col'));
+        var stats = selectionStats(roles);
+        state.drawn = roles;
+        if (canEdit) {
+            var $all = el('input', 'ea-select-all').attr('type', 'checkbox');
+            setSelectAllBox($all, stats);
+            $table.addClass('ea-has-select');
+            $head.append(el('th', 'ea-corner ea-select-head').attr('scope', 'col').append($all));
+        }
+        $head.append(el('th', 'ea-corner' + (canEdit ? ' ea-name-head' : ''), 'Role').attr('scope', 'col'));
         $.each(tab.fields, function (i, field) {
             var $th = el('th', 'ea-setting').attr('scope', 'col');
             $th.append(el('div', null, field.label));
@@ -1936,7 +2154,9 @@ require([
         var $body = el('tbody');
         var imported = importedModel(tab);
         $.each(roles, function (j, role) {
-            var $tr = el('tr').append(roleHeader(role, false));
+            var $tr = el('tr');
+            if (canEdit) { $tr.append(selectCell(role)); }
+            $tr.append(roleHeader(role, false));
             $.each(tab.fields, function (i, field) {
                 var loaded = role.isNew
                     ? { value: settingBase(role.name, field.name, field.kind) }
@@ -1974,6 +2194,11 @@ require([
                 var $row = el('div', 'ea-setting-row').append($input);
                 if (pending || refused) { $row.append(discardButton(role.name, field)); }
                 $td.append($row);
+                if (copySource(role.name, field) !== null) {
+                    var $copy = copyButton(role.name, field.name);
+                    updateCopyButton($copy, stats);
+                    $td.append($copy);
+                }
                 if (refused) { markProblem($input); }
                 var describedBy = [];
                 if (lockedText && canEdit) {
@@ -2005,6 +2230,7 @@ require([
             $body.append($tr);
         });
         $wrap.append($table.append($body));
+        $wrap.attr('data-selected', String(stats.ticked));
     }
 
     function renderBody(tab) {
@@ -2013,9 +2239,11 @@ require([
         var $wrap = $root.find('.ea-table-wrap').empty().attr({
             'data-role-filter': state.roleFilter,
             'data-column-filter': columnFilterText(tab),
-            'data-hide': tab.type === 'matrix' ? hideStamp(tab) : ''
+            'data-hide': tab.type === 'matrix' ? hideStamp(tab) : '',
+            'data-selected': '0'
         });
         state.grid = null;
+        state.drawn = [];
         if (!state.data.roles.length) {
             updateExportButton(tab);
             $wrap.append(el('p', 'ea-empty', 'No roles are visible to your account.'));
@@ -2286,7 +2514,13 @@ require([
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. It follows unsaved changes: it shows what Splunk will report ' +
-            'after Save. An outlined cell is an unsaved change. ' +
+            'after Save. ' +
+            (state.data.can_edit ? 'Tick the box beside a role to select it (the box in the header ' +
+                'selects every role shown, except those staged for deletion); the selection is the same ' +
+                'on Providers, Restrictions and Resources. A value you have staged then shows Copy to N ' +
+                'selected: it stages the same value for each selected role shown that can take it, and ' +
+                'each is an ordinary unsaved change you can review or discard. ' : '') +
+            'An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
             'A value that cannot be saved is marked, with the reason, and not saved.' +
             USERS_LEGEND + newRoleLegend();
@@ -2414,12 +2648,17 @@ require([
     }
 
     function refreshTabCounts() {
-        // A size refusal described the staged set as it was: any change to it ends it.
-        if (state.message && state.message.cap) {
+        // A size refusal and a copy's outcome described the staged set as it was: any change to it
+        // ends them.
+        if (state.message && (state.message.cap || state.message.copy)) {
             state.message = null;
-            $root.find('.ea-messages').replaceWith(renderMessage());
+            redrawAfterPress(function () {
+                $root.find('.ea-messages').replaceWith(renderMessage());
+            });
         }
-        $root.find('.ea-tabs').replaceWith(renderTabs());
+        // Not under a pressed button: the tab clicked straight after typing would be taken off the
+        // page before the button comes up, and would not open.
+        redrawAfterPress(function () { $root.find('.ea-tabs').replaceWith(renderTabs()); });
         updateSaveButtons();
     }
 
@@ -2505,7 +2744,10 @@ require([
         }
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', !same);
-        markProblem(this);
+        // An unfinished number (empty, or a lone minus sign) gets its note only now, and the note makes
+        // the row taller: not under a pressed button, or a click on a row below would miss.
+        var input = this;
+        redrawAfterPress(function () { if (document.contains(input)) { markProblem(input); } });
         // Add the x only if there is none: a recreated button would swallow the
         // click that caused this blur (change fires on mousedown, click on mouseup).
         var $row = $cell.find('.ea-setting-row');
@@ -2515,10 +2757,50 @@ require([
         } else if (!$button.length) {
             $row.append(discardButton(role, { name: fieldName, label: this.getAttribute('data-label') }));
         }
+        syncCopyButton($row, role, fieldName);
         refreshTabCounts();
         // The roles that import this one show the value too. "change" fires as the mouse goes down
         // on the next control, and a line that comes or goes would move it from under the pointer.
         redrawAfterPress(refreshImported);
+    });
+
+    // The button under a field follows what is now staged there. "change" fires as the mouse goes
+    // down on the next control, and a button that comes, goes or hides (a new value can leave no
+    // role it reaches) moves the rows below: all of it waits for that click.
+    function syncCopyButton($row, name, fieldName) {
+        var $cell = $row.closest('td');
+        var field = fieldNamed(fieldName);
+        redrawAfterPress(function () {
+            if (!document.contains($cell[0])) { return; }
+            var $button = $cell.find('.ea-copy-selected');
+            if (copySource(name, field) === null) { $button.remove(); return; }
+            if (!$button.length) {
+                $button = copyButton(name, fieldName);
+                $row.after($button);
+            }
+            updateCopyButton($button, selectionStats(state.drawn));
+        });
+    }
+
+    $root.on('change', '.ea-select-role', function () {
+        var name = this.getAttribute('data-role');
+        if (this.checked) { state.selected[name] = true; } else { delete state.selected[name]; }
+        selectionChanged();
+    });
+
+    $root.on('change', '.ea-select-all', function () {
+        var on = this.checked;
+        $root.find('.ea-select-role').each(function () {
+            if (this.disabled) { return; }
+            this.checked = on;
+            if (on) { state.selected[this.getAttribute('data-role')] = true; }
+            else { delete state.selected[this.getAttribute('data-role')]; }
+        });
+        selectionChanged();
+    });
+
+    $root.on('click', '.ea-copy-selected', function () {
+        copyToSelected(this.getAttribute('data-role'), this.getAttribute('data-field'));
     });
 
     // While typing: only the mark and the note, so a long paste is told at once. Nothing is
@@ -2541,6 +2823,7 @@ require([
         $input.val($input.attr('data-kind') === 'list' ? loaded.join(', ') : loaded);
         markProblem($input);
         $cell.removeClass('ea-changed');
+        $cell.find('.ea-copy-selected').remove();
         $(this).remove();
         refreshTabCounts();
         redrawAfterPress(refreshImported);
@@ -2716,6 +2999,7 @@ require([
     function dropNewRole(name) {
         var dropped = 0;
         delete state.newRoles[name];
+        delete state.selected[name];
         var pendingName;
         for (pendingName in state.matrixPending) {
             var parts = pendingName.split(SEP);
