@@ -700,15 +700,28 @@ each discovered item, 100 items at a time with **Show more**), when it was last 
 the collector keeps (the keys of `state_update_expression`). **Save** replaces the record with the
 JSON in the box: it must be a JSON object of at most 64 KB, with keys the collector keeps, and the
 page says what is wrong before anything is sent, and shows the server's reason when the server
-refuses. **Delete saved state** (with discover, **Delete** for one item and **Delete all saved
-state**) asks first and says what it does: the next run starts as a first run, so every
-`${state.<key>}` is empty (or its `|default`) and it may collect again data it already indexed. It
-cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
+refuses. **Delete saved state** (with discover, or when records are left over from another `discover_type`
+setting, **Delete** for one record and **Delete all saved state**) asks first and says what it does: the
+next run starts as a first run, so every `${state.<key>}` is empty (or its `|default`) and it may
+collect again data it already indexed (for a record no run reads, see below: it says that deleting it
+does not affect the next run). It cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
 state again; **Back to collectors** returns to the list. Typed changes that were not saved are asked
 about before Back, Refresh or closing the page.
 
-* A collector with no state yet shows an empty `{}` to type a first value into; one with discover and
-  no state says so and has no box, since an item's record needs the item.
+* A collector with no state yet shows an empty `{}` to type a first value into, and so does one that
+  has only item records left over (see the next point); one with discover and no state says so and has
+  no box, since an item's record needs the item.
+* A run reads only the collector's own record when `discover_type` is `none`, and only each discovered
+  item's record otherwise. A record the other setting left behind (an item's on a collector whose
+  `discover_type` is now `none`, the collector's own on one that now has a discover type) is shown with
+  "Not used by a run" and why. It can still be changed and saved (it counts again if the setting is
+  changed back, for an item only if that item is discovered again), and each record then has its own
+  **Delete**. For a record no run reads it asks first and says that runs do not use it, so deleting it
+  does not affect the next run (also while state tracking is off or the settings do not parse); for the
+  record a run does read it gives the usual first-run warning. With several records **Delete all saved
+  state** appears, with its usual warning. A record is marked only while state tracking is on and its
+  settings are valid, and only when the setting proves it unused: an item the API no longer returns is
+  not marked. A reader without write access sees the note without the sentence about **Delete**.
 * With `state_tracking` off, or state settings that do not parse, the panel says so, lists any state
   left over read-only, and lets you delete it; nothing can be saved, as a run would not use it.
 * Saving or deleting is refused while a run of the collector is going (see below), because the run

@@ -18,6 +18,17 @@ from test_restcollector_page_scripts import (  # noqa: F401
 from test_restcollector_statecore import Gateway, Runs, collector_info, put
 
 STATE = PROXY + "state"
+UNUSED_ITEM = ("Not used by a run: this item's record was kept from when discover_type was set, and without "
+               "discover_type a run reads only the collector's own state.")
+UNUSED_OWN = ("Not used by a run: this record was kept from before discover_type was set, and with discover_type a "
+              "run reads only each discovered item's state.")
+UNUSED_DELETE = " Delete it to remove it; the next run is not affected."
+OWN_KEY = sc.record_key(sc.stanza_of("orders"))
+OLD_KEY = sc.record_key(sc.stanza_of("orders"), '"old"')
+OLD2_KEY = sc.record_key(sc.stanza_of("orders"), '"old2"')
+UNUSED_ASK = ('Delete the saved state of this item of "orders"? This cannot be undone. Runs do not use it, so deleting '
+              'it does not affect the next run.')
+OWN_ASK = 'Delete the collector\'s own saved state of "%s"? This cannot be undone. ' % "orders"
 NOW = 1_700_000_000
 KEEPS = "newest=data.n,cursor=data.c"
 
@@ -72,7 +83,7 @@ def fill(value, selector=".rc-state-text"):
 SAVE = {"click": ".rc-state-record .rc-save"}
 PROBES = [".rc-form-title", ".rc-state-text", ".rc-state-refusal", ".rc-state-record .rc-save", ".rc-state-record .rc-delete", ".rc-state-panel .rc-note", ".rc-state-panel .rc-empty",
           ".rc-state-keys", ".rc-state-written", ".rc-status", ".rc-alert-text", ".rc-list", ".rc-loading",
-          ".rc-state-panel .rc-delete-all", ".rc-state-panel .rc-show-more", ".rc-state-item"]
+          ".rc-state-panel .rc-delete-all", ".rc-state-panel .rc-show-more", ".rc-state-item", ".rc-state-unused"]
 
 
 def is_hidden(entry):
@@ -179,6 +190,7 @@ def test_the_first_value_can_be_seeded_and_saved_with_no_key_and_a_null_updated(
     assert texts(page, ".rc-status") == ['Saved the state of "orders".']
     assert json.loads(probe(page, ".rc-state-text")[0]["value"]) == {"newest": 7}
     assert texts(page, ".rc-state-record .rc-delete") == ["Delete saved state"]
+    assert texts(page, ".rc-state-panel .rc-empty") == []   # the "no saved state yet" sentence went with the seed
 
 
 def test_a_discovered_collector_without_state_has_no_editor(node, tmp_path):
@@ -454,8 +466,9 @@ def test_an_item_record_left_from_discover_is_named_and_saved_by_its_own_key(nod
                  steps=[{"fill": ".rc-state-text", "value": '{"newest": 3}', "nth": 1},
                         {"click": ".rc-state-record .rc-save", "nth": 1}],
                  post_answers={STATE: [answer]}, probe=PROBES + ["label.rc-label"])
-    assert texts(page, ".rc-state-item") == ['Item "old"']
-    assert texts(page, "label.rc-label") == ["State as JSON", 'State of item "old" as JSON']
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old"']
+    assert texts(page, "label.rc-label") == ["State of the collector as JSON", 'State of item "old" as JSON']
+    assert texts(page, ".rc-state-unused") == [UNUSED_ITEM + UNUSED_DELETE]
     assert sent(page) == [body]
     assert texts(page, ".rc-state-refusal") == ["", ""] and texts(page, ".rc-status") == ['Saved the state of "orders".']
 
@@ -522,3 +535,194 @@ def test_refresh_reads_again_and_asks_first_when_there_are_unsaved_edits(node, t
                  probe=PROBES)
     assert page["confirms"] == ["Discard your changes to the saved state? They have not been saved."]
     assert probe(page, ".rc-state-text")[0]["value"] == '{"newest": 2}'
+
+
+# -------------------------------------------- records no run reads (item 342)
+
+def leftovers(own=True, **info):
+    """`orders` (no discover) holding item records from when discover_type was set, and maybe its own record."""
+    gateway = gateway_with({"newest": 1} if own else None, **info)
+    put(gateway, "orders", '"old"', {"newest": 2})
+    put(gateway, "orders", '"old2"', {"newest": 3})
+    return gateway
+
+
+def own_left_on_discover():
+    gateway = gateway_with()
+    put(gateway, "multi", "", {"newest": 1})
+    put(gateway, "multi", '"a"', {"newest": 2})
+    return gateway, {get_url("multi"): served(gateway, "multi")}
+
+
+def test_item_records_left_on_a_collector_without_discover_say_a_run_ignores_them(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers()).answers(), probe=PROBES + ["label.rc-label"])
+    assert texts(page, ".rc-state-unused") == [UNUSED_ITEM + UNUSED_DELETE] * 2
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old"', 'Item "old2"']
+    assert texts(page, "label.rc-label") == ["State of the collector as JSON", 'State of item "old" as JSON',
+                                             'State of item "old2" as JSON']
+    assert texts(page, ".rc-state-record .rc-delete") == ["Delete"] * 3
+    assert texts(page, ".rc-state-panel .rc-delete-all") == ["Delete all saved state"]
+    # the own record is not marked, and the hint is tied to its textarea
+    ids = [p["attrs"]["id"] for p in probe(page, ".rc-state-unused")]
+    assert len(set(ids)) == 2 and all(ids)
+    described = [p["attrs"].get("aria-describedby") for p in probe(page, ".rc-state-text")]
+    assert described[0] is None and described[1:] == ids
+
+
+def test_a_reader_sees_the_hint_without_the_delete_sentence_and_no_buttons(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers(can_write=False)).answers(), probe=PROBES)
+    assert texts(page, ".rc-state-unused") == [UNUSED_ITEM] * 2
+    assert probe(page, ".rc-state-record .rc-delete") == [] and probe(page, ".rc-state-panel .rc-delete-all") == []
+
+
+def test_deleting_one_unused_record_asks_the_unused_wording_sends_its_key_and_keeps_the_rest(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers()).answers(),
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 1}],
+                 post_answers={STATE: [{"json": {"deleted": 1}}]}, probe=PROBES)
+    assert page["confirms"] == [UNUSED_ASK]
+    assert sent(page) == [{"action": "delete", "collector": "orders", "key": OLD_KEY}]
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old2"']
+    assert texts(page, ".rc-state-unused") == [UNUSED_ITEM + UNUSED_DELETE]
+
+
+def test_cancelling_the_delete_of_an_unused_record_sends_nothing(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers()).answers(),
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 2}], confirm_result=False, probe=PROBES)
+    assert posts(page) == [] and len(page["confirms"]) == 1
+    assert len(texts(page, ".rc-state-item")) == 3
+
+
+def test_the_own_record_beside_leftovers_has_its_own_delete_with_the_first_run_warning(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers()).answers(),
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 0}],
+                 post_answers={STATE: [{"json": {"deleted": 1}}]}, probe=PROBES)
+    assert page["confirms"] == [OWN_ASK + sc_consequence()]
+    assert sent(page) == [{"action": "delete", "collector": "orders", "key": OWN_KEY}]
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old"', 'Item "old2"']
+    # no own record is left: the box to seed it is back above the leftovers
+    assert texts(page, ".rc-state-panel .rc-empty") == [NO_OWN]
+
+
+def sc_consequence():
+    return ("Its next run starts as a first run: every ${state.<key>} is empty (or its |default), so it may collect "
+            "again data it already indexed.")
+
+
+NO_OWN = "This collector has no saved state of its own yet: the next run starts as a first run."
+
+
+def test_delete_all_beside_leftovers_sends_no_key_and_uses_the_all_wording(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers()).answers(),
+                 steps=[{"click": ".rc-state-panel .rc-delete-all"}],
+                 post_answers={STATE: [{"json": {"deleted": 3}}]}, probe=PROBES)
+    assert sent(page) == [{"action": "delete", "collector": "orders"}]
+    assert page["confirms"][0].startswith('Delete all saved state of "orders"? This cannot be undone. Its next run')
+    assert texts(page, ".rc-state-panel .rc-empty") == ["No saved state yet: the next run starts as a first run."]
+
+
+def test_the_last_leftover_deleted_returns_the_own_record_to_the_plain_panel(node, tmp_path):
+    gateway = gateway_with({"newest": 1})
+    put(gateway, "orders", '"old"', {"newest": 2})
+    page = panel(node, tmp_path, Server(gateway).answers(), steps=[{"click": ".rc-state-record .rc-delete", "nth": 1}],
+                 post_answers={STATE: [{"json": {"deleted": 1}}]}, probe=PROBES + ["label.rc-label"])
+    assert texts(page, ".rc-state-item") == [] and texts(page, ".rc-state-unused") == []
+    assert texts(page, "label.rc-label") == ["State as JSON"]
+    assert texts(page, ".rc-state-record .rc-delete") == ["Delete saved state"]
+    assert probe(page, ".rc-state-panel .rc-delete-all") == []
+
+
+def test_only_leftover_items_say_the_collector_has_no_state_of_its_own_and_offer_a_seed(node, tmp_path):
+    server = Server(leftovers(own=False))
+    page = panel(node, tmp_path, server.answers(), probe=PROBES)
+    assert texts(page, ".rc-state-panel .rc-empty") == [NO_OWN]
+    assert [json.loads(p["value"]) for p in probe(page, ".rc-state-text")] == [{}, {"newest": 2}, {"newest": 3}]
+    seed = Server(leftovers(own=False)).post({"action": "set", "collector": "orders", "state": {"newest": 9}, "updated": None})
+    page = panel(node, tmp_path, server.answers(), steps=[fill('{"newest": 9}', ".rc-state-text"), SAVE],
+                 post_answers={STATE: [seed]}, probe=PROBES)
+    assert sent(page) == [{"action": "set", "collector": "orders", "state": {"newest": 9}, "updated": None}]
+    assert texts(page, ".rc-state-panel .rc-empty") == []
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old"', 'Item "old2"']
+    assert texts(page, ".rc-state-unused") == [UNUSED_ITEM + UNUSED_DELETE] * 2
+    assert texts(page, ".rc-state-record .rc-delete") == ["Delete"] * 3
+
+
+def test_a_seed_saved_beside_leftovers_stays_when_a_leftover_is_deleted(node, tmp_path):
+    # The model keeps the seed's record in front of the leftovers: a redraw (here, after a delete) shows it.
+    server = Server(leftovers(own=False))
+    seed = Server(leftovers(own=False)).post({"action": "set", "collector": "orders", "state": {"newest": 9},
+                                              "updated": None})
+    page = panel(node, tmp_path, server.answers(), steps=[fill('{"newest": 9}'), SAVE,
+                                                         {"click": ".rc-state-record .rc-delete", "nth": 1}],
+                 post_answers={STATE: [seed, {"json": {"deleted": 1}}]}, probe=PROBES)
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "old2"']
+    assert json.loads(probe(page, ".rc-state-text")[0]["value"]) == {"newest": 9}
+
+
+def test_only_leftover_items_read_only_say_it_without_the_box(node, tmp_path):
+    page = panel(node, tmp_path, Server(leftovers(own=False, can_write=False)).answers(), probe=PROBES)
+    assert texts(page, ".rc-state-panel .rc-empty") == [NO_OWN]
+    assert [json.loads(p["value"]) for p in probe(page, ".rc-state-text")] == [{"newest": 2}, {"newest": 3}]
+
+
+def test_the_own_record_left_on_a_collector_with_discover_says_a_run_ignores_it(node, tmp_path):
+    gateway, answers = own_left_on_discover()
+    page = panel(node, tmp_path, Server(gateway).answers(**answers), hash="#state=multi",
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 0}], post_answers={STATE: [{"json": {"deleted": 1}}]},
+                 probe=PROBES + ["label.rc-label"])
+    assert texts(page, ".rc-state-unused") == []   # (after the delete; the first draw is checked below)
+    page = panel(node, tmp_path, Server(gateway).answers(**answers), hash="#state=multi", probe=PROBES + ["label.rc-label"])
+    assert texts(page, ".rc-state-item") == ["The collector's own state", 'Item "a"']
+    assert texts(page, "label.rc-label") == ["State of the collector as JSON", 'State of item "a" as JSON']
+    assert texts(page, ".rc-state-unused") == [UNUSED_OWN + UNUSED_DELETE]
+    page = panel(node, tmp_path, Server(gateway).answers(**answers), hash="#state=multi",
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 0}], post_answers={STATE: [{"json": {"deleted": 1}}]},
+                 probe=PROBES)
+    own = sc.record_key(sc.stanza_of("multi"))
+    assert page["confirms"] == ['Delete the collector\'s own saved state of "multi"? This cannot be undone. Runs do not '
+                                'use it while discover_type is set, so deleting it does not affect the next run.']
+    assert sent(page) == [{"action": "delete", "collector": "multi", "key": own}]
+
+
+@pytest.mark.parametrize("what", ["tracking off", "settings do not parse", "no such collector"])
+def test_nothing_is_marked_unused_when_the_panels_own_note_already_explains_the_records(node, tmp_path, what):
+    if what == "tracking off":
+        gateway = leftovers(tracking="false", update="")
+    elif what == "settings do not parse":
+        gateway = leftovers(update="oops")
+    else:
+        gateway = Gateway({})
+        put(gateway, "orders", "", {"a": 1})
+        put(gateway, "orders", '"old"', {"a": 2})
+    page = panel(node, tmp_path, Server(gateway).answers(**{get_url(): served(gateway)}), probe=PROBES)
+    assert texts(page, ".rc-state-unused") == []
+    assert len(texts(page, ".rc-state-panel .rc-note")) >= 1
+
+
+def test_an_item_name_with_markup_in_the_hint_block_is_text(node, tmp_path):
+    gateway = gateway_with({"newest": 1})
+    put(gateway, "orders", '"<b>x</b>"', {"newest": 2})
+    page = panel(node, tmp_path, Server(gateway).answers(), probe=PROBES + ["b"])
+    assert probe(page, "b") == [] and texts(page, ".rc-state-item")[1] == 'Item "<b>x</b>"'
+
+
+@pytest.mark.parametrize("what", ["tracking off", "settings do not parse"])
+def test_deleting_a_record_no_run_reads_never_promises_a_first_run_while_the_settings_are_off(node, tmp_path, what):
+    # The hint waits for valid settings, but which record a run reads depends only on discover_type: the
+    # question must not say an item's next collect, or the next run, starts as a first run.
+    info = {"tracking": "false", "update": ""} if what == "tracking off" else {"update": "oops"}
+    page = panel(node, tmp_path, Server(leftovers(**info)).answers(),
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 1}], confirm_result=False, probe=PROBES)
+    assert texts(page, ".rc-state-unused") == []
+    assert page["confirms"] == [UNUSED_ASK]
+    gateway = Gateway({"multi": collector_info(discover=True, **info)})
+    put(gateway, "multi", "", {"newest": 1})
+    put(gateway, "multi", '"a"', {"newest": 2})
+    page = panel(node, tmp_path, Server(gateway).answers(**{get_url("multi"): served(gateway, "multi")}),
+                 hash="#state=multi", steps=[{"click": ".rc-state-record .rc-delete", "nth": 0}], confirm_result=False,
+                 probe=PROBES)
+    assert page["confirms"] == ['Delete the collector\'s own saved state of "multi"? This cannot be undone. Runs do not '
+                                'use it while discover_type is set, so deleting it does not affect the next run.']
+    # a record a run does read keeps its first-run warning
+    page = panel(node, tmp_path, Server(leftovers(**info)).answers(),
+                 steps=[{"click": ".rc-state-record .rc-delete", "nth": 0}], confirm_result=False, probe=PROBES)
+    assert page["confirms"] == [OWN_ASK + sc_consequence()]

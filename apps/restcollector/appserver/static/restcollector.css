@@ -919,6 +919,12 @@
     margin: 0 0 8px;
 }
 
+/* The note that no run reads a record sits between its heading and its box: room below it, the textarea's width. */
+#restcollector-inputs .rc-state-record .rc-state-unused {
+    margin: 0 0 6px;
+    max-width: 720px;
+}
+
 #restcollector-inputs .rc-state-more {
     margin: 0 0 12px;
 }

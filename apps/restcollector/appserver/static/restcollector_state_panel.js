@@ -3,7 +3,9 @@
  *
  * What a collector with state_tracking keeps between runs: one record (or, with discover_type, one
  * record per discovered item), shown as JSON. An administrator can change a record and save it, or
- * delete it; anyone else who can read it sees it read-only. The panel opens in place of the list
+ * delete it; anyone else who can read it sees it read-only. A record left from an earlier discover_type
+ * setting (an item's on a collector without discover, the collector's own on one with it) is shown with
+ * a note that no run reads it, and each record then has its own Delete. The panel opens in place of the list
  * (the address is #state=<name>), like the collector form.
  *
  * Everything goes through /services/restcollector/state with the signed-in user's own permissions.
@@ -22,6 +24,16 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
     var EXPLAIN = 'Values a run reads as ${state.<key>} and updates after it indexes records.';
     var READ_ONLY_NOTE = 'You can see this saved state but not change it: changing it needs write access to the ' +
         'collector\'s input, which your roles do not have.';
+    // Records the collector's current discover_type proves unused: a run reads only the collector's own record
+    // without discover, and only each discovered item's with it (restcollector.py _Tracking.begin).
+    var UNUSED_ITEM = 'Not used by a run: this item\'s record was kept from when discover_type was set, and without ' +
+        'discover_type a run reads only the collector\'s own state.';
+    var UNUSED_OWN = 'Not used by a run: this record was kept from before discover_type was set, and with ' +
+        'discover_type a run reads only each discovered item\'s state.';
+    // Only said to someone who has a Delete.
+    var UNUSED_DELETE = ' Delete it to remove it; the next run is not affected.';
+    var OWN_HEADING = 'The collector\'s own state';
+    var NO_OWN_YET = 'This collector has no saved state of its own yet: the next run starts as a first run.';
     var CONSEQUENCE = 'Its next run starts as a first run: every ${state.<key>} is empty (or its |default), ' +
         'so it may collect again data it already indexed.';
 
@@ -133,6 +145,38 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             return !!(model && model.can_edit && model.tracking && !model.problem);
         }
 
+        function isOwn(record) {
+            return !record.item;
+        }
+
+        // A collector without discover that holds item records left from when discover_type was set.
+        function mixed() {
+            var i;
+            if (!model || model.discover) { return false; }
+            for (i = 0; i < model.records.length; i += 1) {
+                if (!isOwn(model.records[i])) { return true; }
+            }
+            return false;
+        }
+
+        // Each record has its own Delete (and a heading) when more than one kind of record can be shown.
+        function perRecord() {
+            return !!(model && (model.discover || mixed()));
+        }
+
+        // Whether a run never reads this record, whatever the state settings say: which record a run reads
+        // depends only on discover_type. The delete question goes by this, so it never promises a first run.
+        function ignored(record) {
+            if (!model || !model.exists) { return false; }
+            return model.discover ? isOwn(record) : !isOwn(record);
+        }
+
+        // Whether the hint says so. Only while the panel's own notes (tracking off, settings that do not parse,
+        // no such collector) are not already explaining every record.
+        function unused(record) {
+            return !!(model && model.tracking && !model.problem && ignored(record));
+        }
+
         function lastWritten(record) {
             var $line = el('p', 'rc-hint rc-state-written');
             if (typeof record.updated === 'number' && isFinite(record.updated)) {
@@ -165,6 +209,15 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
         function deleteQuestion(record, all) {
             if (all || !record.key) {
                 return 'Delete all saved state of "' + name + '"? This cannot be undone. ' + CONSEQUENCE;
+            }
+            if (ignored(record)) {
+                return (isOwn(record) ? 'Delete the collector\'s own saved state of "' + name + '"? This cannot be undone. ' +
+                    'Runs do not use it while discover_type is set, so deleting it does not affect the next run.' :
+                    'Delete the saved state of this item of "' + name + '"? This cannot be undone. Runs do not use it, ' +
+                    'so deleting it does not affect the next run.');
+            }
+            if (isOwn(record)) {
+                return 'Delete the collector\'s own saved state of "' + name + '"? This cannot be undone. ' + CONSEQUENCE;
             }
             return 'Delete the saved state of this item of "' + name + '"? This cannot be undone. Its next collect of ' +
                 'this item starts as a first run: every ${state.<key>} is empty (or its |default), so it may ' +
@@ -210,7 +263,9 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
                 blocks[at] = fresh;
                 // The model keeps what the server answered, so a redraw (Show more) shows it too.
                 if (block.synthetic) {
-                    model.records = [record];
+                    // The collector's own record sorts before every item's, as the server lists them.
+                    model.records = [record].concat(model.records);
+                    if (block.$empty) { block.$empty.remove(); }
                 } else {
                     var shown = $.inArray(block.record, model.records);
                     if (shown >= 0) { model.records[shown] = record; }
@@ -235,7 +290,7 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             post(body, block).done(function () {
                 if (closed) { return; }
                 live.status('Deleted the saved state of "' + name + '".');
-                if (all || !model.discover) {
+                if (all) {
                     model.records = [];
                     model.more = false;
                 } else {
@@ -255,18 +310,28 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             var block = { record: record, synthetic: !!synthetic };
             var item = record.item ? record.item : '';
             // A record is named by its item whenever it has one (also one left from when discover_type was set),
-            // so two editors never share a label.
-            var named = model.discover || !!item;
+            // so two editors never share a label; the collector's own record is named once it is not alone.
+            var own = isOwn(record);
+            var separate = perRecord();
+            var named = separate || !own;
             var $block = el('div', 'rc-state-record');
             var id = 'rc-state-' + (record.key || 'one');
             if (named) {
-                $block.append(el('h4', 'rc-state-item', 'Item ' + item));
+                $block.append(el('h4', 'rc-state-item', own ? OWN_HEADING : 'Item ' + item));
             }
-            var label = named ? 'State of item ' + item + ' as JSON' : 'State as JSON';
+            var $hint = null;
+            if (unused(record)) {
+                $hint = el('p', 'rc-hint rc-state-unused', (own ? UNUSED_OWN : UNUSED_ITEM) +
+                    (model.can_edit ? UNUSED_DELETE : '')).attr('id', 'rc-state-unused-' + (record.key || 'one'));
+                $block.append($hint);
+            }
+            var label = !named ? 'State as JSON' : own ? 'State of the collector as JSON' :
+                'State of item ' + item + ' as JSON';
             var $label = el('label', 'rc-label', label).attr('for', id);
             var editable = canSave();
             var $text = el('textarea', 'rc-input rc-textarea rc-state-text').attr('id', id).attr('rows', '8')
                 .attr('spellcheck', 'false').attr('data-fid', 'state-text:' + (record.key || 'one'));
+            if ($hint) { $text.attr('aria-describedby', $hint.attr('id')); }
             block.base = pretty(record.state || {});
             $text.val(block.base);
             if (!editable) { $text.attr('readonly', 'readonly'); }
@@ -275,16 +340,16 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             $block.append($label, $text, lastWritten(record));
             var $row = el('div', 'rc-state-buttons');
             if (editable) {
-                block.$save = common.button('rc-primary rc-save', 'Save', named ? 'Save the state of item ' + item :
+                block.$save = common.button('rc-primary rc-save', 'Save', named && !own ? 'Save the state of item ' + item :
                     'Save the saved state of ' + name, 'save:' + (record.key || 'one'));
                 block.$save.on('click', function () { save(block); });
                 $row.append(block.$save);
             }
             if (model.can_edit && !synthetic) {
-                var $delete = common.button('rc-delete', model.discover ? 'Delete' : 'Delete saved state',
-                    model.discover ? 'Delete the saved state of item ' + item : 'Delete saved state of ' + name,
-                    'delete:' + (record.key || 'one'));
-                $delete.on('click', function () { remove(block, !model.discover); });
+                var $delete = common.button('rc-delete', separate ? 'Delete' : 'Delete saved state',
+                    !separate ? 'Delete saved state of ' + name : own ? 'Delete the collector\'s own saved state of ' + name :
+                        'Delete the saved state of item ' + item, 'delete:' + (record.key || 'one'));
+                $delete.on('click', function () { remove(block, !separate); });
                 $row.append($delete);
             }
             $block.append($row, block.$refusal);
@@ -324,7 +389,7 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             var any = !!(model && model.can_edit && model.records.length);
             // "Delete all" is for several items; one record has its own Delete.
             $deleteAllSlot.empty();
-            if (any && model.discover && model.records.length > 1) {
+            if (any && perRecord() && model.records.length > 1) {
                 var $deleteAll = common.button('rc-delete rc-delete-all', 'Delete all saved state',
                     'Delete all saved state of ' + name, 'delete-all');
                 $deleteAll.on('click', function () { remove(null, true); });
@@ -343,6 +408,18 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
             blocks = [];
             if (!model) { return; }
             if (model.records.length) {
+                // Item records and no record of the collector's own: nothing a run reads is kept yet. The own record
+                // sorts first, so the first record says whether there is one, however many pages follow.
+                if (!model.discover && model.tracking && !model.problem && !isOwn(model.records[0])) {
+                    var $none = el('p', 'rc-empty', NO_OWN_YET);
+                    $body.append($none);
+                    if (canSave()) {
+                        var first = recordBlock({ key: null, item: '', state: {}, updated: null }, true);
+                        first.$empty = $none;
+                        blocks.push(first);
+                        $body.append(first.$block);
+                    }
+                }
                 $.each(model.records, function (i, record) {
                     var block = recordBlock(record, false);
                     blocks.push(block);
@@ -354,8 +431,9 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
                 $body.append(el('p', 'rc-empty', 'No discovered item has saved state yet.'));
             } else if (canSave()) {
                 var seed = recordBlock({ key: null, item: '', state: {}, updated: null }, true);
+                seed.$empty = el('p', 'rc-empty', 'No saved state yet: the next run starts as a first run.');
                 blocks.push(seed);
-                $body.append(el('p', 'rc-empty', 'No saved state yet: the next run starts as a first run.'), seed.$block);
+                $body.append(seed.$empty, seed.$block);
             } else {
                 $body.append(el('p', 'rc-empty', 'No saved state yet: the next run starts as a first run.'));
             }
@@ -455,6 +533,9 @@ define('restcollector_state_panel', ['jquery', 'restcollector_common'], function
     return {
         DISCARD: DISCARD,
         READ_ONLY_NOTE: READ_ONLY_NOTE,
+        UNUSED_ITEM: UNUSED_ITEM,
+        UNUSED_OWN: UNUSED_OWN,
+        UNUSED_DELETE: UNUSED_DELETE,
         MAX_STATE_BYTES: MAX_STATE_BYTES,
         open: open,
         readState: readState,
