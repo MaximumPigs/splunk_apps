@@ -630,6 +630,54 @@ def test_user_badges_sit_under_the_name_inside_the_cell(page, web, user, shot):
     shot(page, "user_management-badges-settings")
 
 
+def test_the_settings_columns_do_not_squeeze_user_names(page, web, user, shot):
+    """A short name stays on one line and a long one wraps inside a column that keeps its width.
+
+    The model is stubbed (render-only, nothing is saved): copies of the sandbox user give a short
+    and a long name, and copies of a role make the Roles grid wide enough to squeeze it too.
+    """
+    long_name = "splktest_" + "a_really_quite_long_username_" * 2
+
+    def handle(route):
+        response = route.fetch()
+        document = response.json()
+        row = next(r for r in document["users"] if r["name"] == user)
+        names = {r["name"] for r in document["users"]}
+        document["users"] += [dict(row, name=n) for n in ("admin", long_name) if n not in names]
+        role = document["roles"][0]
+        document["roles"] += [dict(role, name="splktest_filler_%02d" % i, imported_roles=[])
+                              for i in range(60)]
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    try:
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail(str(exc))
+
+    def lines(name):
+        # One client rectangle for each line the name's text is drawn on.
+        return _name_cell(page, name).evaluate(
+            "el => { const r = document.createRange(); r.selectNodeContents(el); return r.getClientRects().length; }")
+
+    def check(tab):
+        for name in ("admin", long_name):
+            cell = page.locator(ROOT + ' th.ea-user:has(.ea-user-name:text-is("%s"))' % name)
+            expect(cell).to_have_count(1)
+            width = cell.bounding_box()["width"]
+            assert 180 <= width <= 310, "%s: the cell of %s is %dpx wide" % (tab, name, width)
+            assert cell.evaluate("el => el.scrollWidth <= el.clientWidth"), "%s: %s overflows" % (tab, name)
+        assert lines("admin") == 1, "%s: a short name is broken" % tab
+        assert lines(long_name) > 1, "%s: the long name does not wrap" % tab
+        expect(_name_cell(page, long_name)).to_have_attribute("title", "Show the effective access of " + long_name)
+
+    check("Roles")
+    _open_tab(page, "Settings")
+    shot(page, "user_management-settings-long-names")
+    check("Settings")
+
+
 def test_a_user_without_edit_user_sees_the_page_read_only(sandbox, web, shot):
     viewer_role = sandbox.create_role(label="easyadmin_uui_ro", imported_roles="user")
     name, password = sandbox.create_user(roles=[viewer_role], label="easyadmin_uui_ro")

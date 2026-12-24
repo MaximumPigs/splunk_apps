@@ -643,6 +643,13 @@ def test_the_legend_is_not_small_grey_text(css, page):
             assert "var(--ea-muted)" not in body or ".ea-key-text" in sel, (sel, body)
 
 
+def test_the_user_column_has_a_floor_and_a_ceiling():
+    """Item 350: without a minimum the setting columns squeeze the names to a few letters a line."""
+    cell = "#easyadmin-users .ea-table th.ea-user"
+    assert _declared("easyadmin_users.css", cell, "min-width") == ["180px"]
+    assert _declared("easyadmin_users.css", cell, "max-width") == ["280px"]
+
+
 @pytest.mark.parametrize("css", SHEET_IDS)
 def test_the_help_summary_has_a_visible_focus_ring(css):
     focus = [body for sel, body in _blocks(css) if ".ea-help summary:focus-visible" in sel or

@@ -705,6 +705,10 @@ filters, **Reload**, **Discard changes**, the Save count, and the page follows
 your Splunk theme). **Export CSV** saves the open tab as a file: see
 [Exporting a tab to CSV](#exporting-a-users-tab-to-csv).
 
+On both tabs the **User** column has a minimum width: a table too wide for the
+page scrolls sideways inside its box instead of squeezing the names. A name too
+long for the column wraps inside it, and hovering over the name shows it in full.
+
 - **Roles** has the users down the side and every role across the top, one
   checkbox per cell. The role names are drawn at an angle, rising to the right,
   between grid lines that lean at the same angle. Pointing at a box, or moving to
