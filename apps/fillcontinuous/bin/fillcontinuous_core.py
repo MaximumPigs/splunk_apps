@@ -1129,6 +1129,9 @@ def _rows_in_fixed_days(row_wall, ordered, span, tolerance):
         except _NoOffset:
             continue
         gap = later - earlier
+        # -1.7e308 and 1.7e308 are inf apart, which round() cannot take.
+        if not math.isfinite(gap):
+            continue
         if (abs(gap - round(gap / span) * span) <= tolerance
                 and abs(wall_gap - round(wall_gap / span) * span) > tolerance):
             return True
@@ -1360,6 +1363,18 @@ def build_grid(times, span, range_start=None, range_end=None,
     def guard():
         if len(grid) > max_buckets:
             raise too_many()
+
+    # Refused before any stepping. A day added to 1e300 is lost to rounding, so
+    # a loop that walks there makes no progress and never reaches guard(), and
+    # times that are inf apart cannot be counted at all. The whole range is
+    # measured, not each gap: near 4e25 every gap can be under the limit and
+    # still be walked without adding a bucket, once per row. A tenth and one span
+    # of slack, as a day bucket can be up to _MAX_CLOCK_SHIFT (a twelfth of a
+    # day) longer than its span; guard() still counts those. range_start needs
+    # no check here: the leading generators make their own.
+    final = last if range_end is None else max(last, range_end)
+    if (final - first) / span > max_buckets * 1.1 + 1:
+        raise too_many()
 
     offset, row_wall = _day_zone(utc_offset, ordered, span, tolerance)
 

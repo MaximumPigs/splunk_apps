@@ -108,6 +108,11 @@ message naming both factors.
 Both ceilings are capped at their defaults and can only be lowered. On a shared
 search head a limit one search can switch off is not a limit.
 
+With `span=` given, a row whose `_time` cannot be right, such as `1e300` from
+a broken event or `eval`, is more than `maxbuckets` spans from the other rows,
+so the search stops at once with the bucket limit's message (from 1.1.26). If
+neither your span nor your time range explains that message, look for such rows.
+
 When you leave `span` out and the rows are not binned, the span is the most
 common gap between rows, which for events that each keep their own second (or
 millisecond) can be tiny. If that span needs more than the bucket limit, or its

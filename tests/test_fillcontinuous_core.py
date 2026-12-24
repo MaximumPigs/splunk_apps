@@ -4,8 +4,10 @@ These exercise the pure core only, so they run without Splunk or splunklib.
 """
 
 import collections
+import contextlib
 import itertools
 import re
+import signal
 
 import pytest
 
@@ -24,6 +26,7 @@ from fillcontinuous_core import (
     fill,
     infer_span,
     is_search_bound,
+    off_grid_gaps,
     parse_field_list,
     parse_field_name,
     parse_limit,
@@ -35,6 +38,7 @@ from fillcontinuous_core import (
     refused_options_message,
     shown,
     split_field_token,
+    too_many_buckets_message,
     unquoted,
 )
 
@@ -2863,3 +2867,122 @@ def test_every_pick_of_days_around_a_change_fills_to_the_days_bin_labels(zone):
                 if _offgrid(rows, DAY, offset) != (0, None):
                     wrong.append((rows, "off grid"))
     assert not wrong, "%d wrong, first: %r" % (len(wrong), wrong[0])
+
+
+# ---------------------------------------------------------------------------
+# An absurd _time is refused before any stepping (item 381)
+# ---------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _time_limit(seconds=5):
+    """Fail instead of hanging: the loops these cases reached never ended."""
+    if not hasattr(signal, "SIGALRM"):
+        pytest.skip("no SIGALRM to stop a loop that never ends")
+
+    def expired(signum, frame):
+        pytest.fail("still running after %s s" % seconds)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def _search_zone(name):
+    return None if name is None else parse_splunk_tz(_captured_tz(name))
+
+
+_ABSURD = {
+    "rows-far-below": ([-1e300, 0], {}),
+    "rows-far-above": ([0, 1e300], {}),
+    "rows-inf-apart": ([-1.7e308, 1.7e308], {}),
+    "end-far-past-a-huge-row": ([1.7e308], {"range_end": 1.75e308}),
+    "end-past-a-huge-row": ([1e300], {"range_end": 1.1e300}),
+    "end-inf-past-the-last-row": ([-1.7e308], {"range_end": 1.7e308}),
+    "end-far-past-an-ordinary-row": ([0], {"range_end": 1e300}),
+    "start-inf-before-the-first-row": ([1.7e308], {"range_start": -1.7e308}),
+}
+
+
+@pytest.mark.parametrize("zone", [None, "utc", "london"])
+@pytest.mark.parametrize("case", sorted(_ABSURD))
+def test_an_absurd_time_is_refused_as_too_many_buckets(case, zone):
+    times, bounds = _ABSURD[case]
+    rows = [{"_time": repr(float(t)), "host": "a"} for t in times]
+    with _time_limit():
+        text = _refusal(lambda: fill(rows, ["host"], span=DAY,
+                                     utc_offset=_search_zone(zone), **bounds))
+    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT
+    assert text.endswith("Widen the span or narrow the time range.")
+
+
+@pytest.mark.parametrize("span", ["1us", "1" + "0" * 302 + "w"],
+                         ids=["smallest", "largest"])
+def test_rows_inf_apart_are_refused_at_the_smallest_and_largest_span(span):
+    with _time_limit():
+        text = _refusal(build_grid, [-1.7e308, 1.7e308], parse_span(span), None, None,
+                        DEFAULT_MAX_BUCKETS, _search_zone("utc"))
+    assert "more than 100000 time buckets" in text
+
+
+def test_an_absurd_time_beside_daily_rows_is_refused_with_the_inferred_wording():
+    rows = [{"_time": t} for t in (-1.7e308, 0, DAY, 2 * DAY)]
+    with _time_limit():
+        text = _refusal(lambda: fill(rows, [], utc_offset=_search_zone("utc")))
+    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS, inferred=True)
+
+
+@pytest.mark.parametrize("zone", [None, "utc", "london"])
+@pytest.mark.parametrize("times", [[-1.7e308, 1.7e308], [1.7e308, -1.7e308, 0]])
+def test_off_grid_gaps_raises_nothing_on_times_inf_apart(times, zone):
+    with _time_limit():
+        count, pair = off_grid_gaps(times, DAY, _search_zone(zone))
+    assert count >= 0 and (pair is None) == (count == 0)
+
+
+@pytest.mark.parametrize("zone", [None, "utc", "london"])
+def test_many_huge_times_each_under_the_limit_apart_are_refused_at_once(zone):
+    # Neighbouring floats near 4e25 are 99,420 days apart with none between them:
+    # each gap was walked for nothing, about 0.07 s a row, and never refused.
+    step = 2.0 ** 33
+    times = [2.0 ** 85 + n * step for n in range(5000)]
+    assert len(set(times)) == 5000 and step / DAY < DEFAULT_MAX_BUCKETS
+    with _time_limit():
+        text = _refusal(build_grid, times, DAY, None, None, DEFAULT_MAX_BUCKETS,
+                        _search_zone(zone))
+    assert text == too_many_buckets_message(DAY, DEFAULT_MAX_BUCKETS)
+
+
+def test_rows_26_hours_apart_still_count_as_one_day_bucket_each():
+    # Without a zone, a gap within two hours of a day holds no bucket: 100 of
+    # these rows are 100 buckets although they span 107 days.
+    rows = [n * 26 * 3600 for n in range(100)]
+    assert build_grid(rows, DAY, max_buckets=100) == rows
+    _refusal(build_grid, rows, DAY, None, None, 99)
+
+
+@pytest.mark.parametrize("zone", [None, "utc"])
+def test_a_range_of_exactly_maxbuckets_still_fills(zone):
+    offset = _search_zone(zone)
+    with _time_limit():
+        assert len(build_grid([0, 9 * DAY], DAY, max_buckets=10, utc_offset=offset)) == 10
+        assert len(build_grid([0], DAY, range_end=10 * DAY, max_buckets=10,
+                              utc_offset=offset)) == 10
+        for times, end in (([0, 10 * DAY], None), ([0], 10 * DAY + 1)):
+            _refusal(build_grid, times, DAY, None, end, 10, offset)
+
+
+def test_exactly_maxbuckets_across_the_clocks_going_back_still_fills():
+    # The window ends an hour more than four 86400 s days after the last row:
+    # over maxbuckets when measured in seconds, four local days all the same.
+    london = _zone_offset("Europe/London")
+    days = [LONDON[("oct", d)] for d in (24, 25, 26, 27)]
+    with _time_limit():
+        assert build_grid(days[:1], DAY, range_end=LONDON[("oct", 28)],
+                          max_buckets=4, utc_offset=london) == days
+        assert build_grid([days[0], days[-1]], DAY, max_buckets=4,
+                          utc_offset=london) == days

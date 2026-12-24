@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.25.
+Last reviewed against app version 1.1.26.
 
 
 ===============================================================================
@@ -307,6 +307,9 @@ where the search has no such window.
   with data, and an info message says so.
 - Every run over rows with a numeric `_time` that does not end in an error
   reports how many rows it added, across how many buckets and series.
+- From 1.1.26, with `span=` given, a `_time` far beyond any real date (such as
+  `1e300`) among other rows stops the search at once with the bucket limit's
+  message.
 
 ### Resource limits
 
