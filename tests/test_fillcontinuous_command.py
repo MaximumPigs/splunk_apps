@@ -970,7 +970,7 @@ def test_a_bare_field_name_is_not_an_option(command):
 # The real script, through the SDK's protocol: the unit tests above stand in for
 # splunkd, this one is the process splunkd would start. It is what showed that
 # the crash came out of the SDK's own loop, before prepare() could run.
-def _run_getinfo(tmp_path, *arguments, raw_args=None):
+def _run_getinfo(tmp_path, *arguments, raw_args=None, env=None):
     import json
     import os
     import subprocess
@@ -989,6 +989,10 @@ def _run_getinfo(tmp_path, *arguments, raw_args=None):
         [sys.executable, script],
         input=b"chunked 1.0,%d,0\n" % len(metadata) + metadata,
         capture_output=True, timeout=60,
+        # The SDK builds its own paths from SPLUNK_HOME, and from the current
+        # directory without it: a test must never let it write into the tree.
+        env=dict(os.environ, SPLUNK_HOME=str(tmp_path / "home"), **(env or {})),
+        cwd=str(tmp_path),
     )
     reply = run.stdout.decode("utf-8", "replace")
     body = json.loads(reply[reply.index("{"):]) if "{" in reply else {}
@@ -1001,7 +1005,7 @@ def _run_getinfo(tmp_path, *arguments, raw_args=None):
     (("span=1h", "maxbucket=10", "by", "host"), "did you mean maxbuckets?"),
     (("span=1h", "max{x}=10", "by", "host"), "max{x}=10"),
     (("span=1h", "maxbuckets=}{", "by", "host"), None),
-    (("record=a{b", "by", "host"), "Illegal value: record=a{b (use true or false)."),
+    (("record=a{b", "by", "host"), "Illegal value: record=a{b (use false, or leave it out: recording is not supported)."),
     (("logging_configuration=/etc/passwd", "by", "host"),
      "Illegal value: logging_configuration=/etc/passwd (use a file name"),
     (("logging_configuration=../../../../../../../../etc/passwd", "by", "host"),
@@ -1017,6 +1021,72 @@ def test_the_script_answers_a_wrong_option_with_one_readable_error(tmp_path, arg
     else:
         assert expected in messages[0]
         assert "fillcontinuous takes these options" in messages[0] or "Illegal" in messages[0]
+
+
+# record= is splunklib's debugging switch. With a true value the SDK saved the
+# search's job folder, session token included, under $SPLUNK_HOME, and then
+# failed the search (item 397).
+NOT_RECORDED = "(use false, or leave it out: recording is not supported)."
+
+
+def _run_with_a_job_folder(tmp_path, *arguments):
+    # info.csv is what makes the recording worth refusing: the SDK archives the
+    # job folder with it, so there must be one for the old code to copy.
+    (tmp_path / "info.csv").write_text("_auth_token\nnot-a-real-token\n", encoding="utf-8")
+    run, messages = _run_getinfo(tmp_path, *arguments)
+    home = tmp_path / "home"
+    written = sorted(str(path.relative_to(home)) for path in home.rglob("*"))
+    return run, messages, written
+
+
+@pytest.mark.parametrize("arguments,typed", [
+    (("record=true",), "true"),
+    (("record=T",), "T"),
+    (("record=1",), "1"),
+    (("record=Y",), "Y"),
+    (("record=yes",), "yes"),
+    (("record=TRUE",), "TRUE"),
+    # The last value used to win, so only one of these two orders recorded.
+    (("record=f", "record=t"), "t"),
+    (("record=t", "record=f"), "t"),
+])
+def test_the_script_refuses_to_record_and_writes_nothing(tmp_path, arguments, typed):
+    run, messages, written = _run_with_a_job_folder(tmp_path, *arguments, "by", "host")
+    assert written == []
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    assert messages == ["Illegal value: record=%s %s" % (typed, NOT_RECORDED)], run.stderr.decode()
+    assert run.returncode == 1, run.stderr.decode()
+
+
+@pytest.mark.parametrize("value", ["false", "F", "0", "n", "No"])
+def test_the_script_still_takes_a_false_record(tmp_path, value):
+    run, messages, written = _run_with_a_job_folder(tmp_path, "record=" + value, "by", "host")
+    assert (messages, written, run.returncode) == ([], [], 0), run.stderr.decode()
+
+
+@pytest.mark.parametrize("value", ["", "maybe", " true"])
+def test_an_unreadable_record_is_never_told_to_use_true(command, value):
+    message = _refused(command, "record=" + value, "by", "host")
+    assert message == "Illegal value: record=%s %s" % (value, NOT_RECORDED)
+    assert command.record is False
+
+
+def test_a_refused_record_leaves_the_sdks_recording_switched_off(command):
+    # The SDK looks at command.record itself, after prepare().
+    _refused(command, "record=true", "by", "host")
+    assert command.record is False
+
+
+@pytest.mark.parametrize("option", ["recrod=true", "Record=true", "recor=false"])
+def test_a_misspelled_record_is_not_suggested(command, option):
+    message = _refused(command, option, "by", "host")
+    assert message == ("Unrecognized option: %s. fillcontinuous takes these options: %s."
+                       % (option, OWN_OPTIONS))
+
+
+def test_the_sdks_other_options_are_still_suggested(command):
+    message = _refused(command, "loging_level=DEBUG", "by", "host")
+    assert "(did you mean logging_level?)" in message
 
 
 def test_a_group_field_on_no_row_is_one_readable_error_even_beside_a_brace(command):

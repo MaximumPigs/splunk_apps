@@ -11,8 +11,8 @@ survives at least one encoding round-trip outside our control.
 
 **Mind the character limits.** The submission form caps SUMMARY at 3000
 characters and SHORT DESCRIPTION at 380 - the summary is the longer of the two,
-which is the opposite of what the names suggest. Each section below states its
-limit and the current length.
+which is the opposite of what the names suggest. The headings of those two
+sections state the limits.
 
 **Markdown in the long fields only.** APP NAME is a short plain-text field;
 markup there would appear literally. DETAILS, INSTALLATION and TROUBLESHOOTING
@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.15.
+Last reviewed against app version 1.1.27.
 
 
 ===============================================================================
@@ -77,7 +77,7 @@ values that is missing from your results, so every series has a value in every
 bucket.
 
 The situation it addresses is a familiar one. Splunk fills time gaps for you
-only when you group by a single field: "timechart span=1h count by host" works
+only when you group by at most one field: "timechart span=1h count by host" works
 because timechart pivots that one field into a column per value. The moment you
 need a second dimension - host and sourcetype, service and status, index and
 source - you fall back to bin plus stats, and stats simply returns nothing for a
@@ -120,8 +120,8 @@ Summary instead." Must stand alone beside the title.
 
 A custom search command that fills missing time buckets across any number of
 group-by fields. Where stats alone returns nothing for a quiet bucket,
-fillcontinuous adds a row with 0, so every series stays continuous across the
-whole time range.
+fillcontinuous adds a row with 0, so every series stays continuous from the
+first bucket in your results to the last.
 
 
 ===============================================================================
@@ -134,9 +134,10 @@ series has a value in every bucket.
 
 ### The problem
 
-`timechart` zero-fills gaps for you, but only across a single split-by field.
-Add a second dimension and you fall back to `stats`, which returns nothing at
-all for buckets where nothing happened:
+`timechart` adds the missing time buckets for you (a count shows 0 there, an
+average is left empty), but only across a single split-by field. Add a second
+dimension and you fall back to `stats`, which returns nothing at all for buckets
+where nothing happened:
 
 ```spl
 index=web
@@ -151,8 +152,9 @@ the panel handles missing points rather than on your data.
 > **makecontinuous does not solve this.** It fills along one dimension and has
 > no concept of group-by fields, so it inserts a single valueless row per
 > missing bucket instead of one row per series - and it does not warn you. On
-> the example above it returns four rows where the answer is six, including one
-> row belonging to no host at all.
+> the three sample rows under Installation, "Verifying the install", it returns
+> four rows where the answer is six, including one row belonging to no host at
+> all.
 
 ### The solution
 
@@ -180,7 +182,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | --- | --- | --- |
 | `span` | inferred | Bucket width. Fixed-width units only: us, ms, cs, ds, s, m (minutes), h, d, w. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
-| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -: a name the results already use is refused. |
+| `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. A whole number from 1 to 100000: can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
@@ -232,20 +234,24 @@ where the search has no such window.
   that never appears is not invented, so the output does not expand into the
   full cross product of every field's values. This matches how timechart
   creates a column only for values it saw.
-- **The bucket grid is anchored on the timestamps in your results**, with
-  synthetic buckets inserted only between consecutive observed times - never
-  computed from a fabricated origin. Real rows are therefore never moved or
-  duplicated. When two of them are not a whole number of spans apart, filled
-  rows cannot line up with them and a warning says so.
+- **The bucket grid is anchored on the timestamps in your results.** Filled
+  buckets go between consecutive observed times and, with start= or end=, before
+  the first or after the last. They are counted from a real row, never from a
+  fabricated origin, so real rows are never moved or duplicated. When two of
+  them are not a whole number of spans apart, filled rows cannot line up with
+  them and a warning says so.
 - **Day and week buckets stay on local midnight across a daylight-saving
-  change.** Splunk bins d and w spans in the timezone of the user running the
-  search, so the day containing a transition is 23 or 25 hours, not 24. Filled
-  buckets, including those added by start and end, are placed in whole local
-  days in that timezone, which the command reads from the search, so they line
-  up with the real rows and a 25-hour day gets no extra row. When Splunk gives
-  no timezone, the command falls back to counting the gap by rounding: some
-  filled rows (at most half of a run of missing days) may then be an hour from
-  local midnight.
+  change** (for clocks that change at midnight itself, see 1.1.25 below). Splunk
+  bins d and w spans in the timezone of the user running the search, so the day
+  containing a transition is 23 or 25 hours, not 24. Filled buckets, including
+  those added by start and end, are placed in whole local days in that timezone,
+  which the command reads from the search, so they line up with the real rows
+  and a 25-hour day gets no extra row. When Splunk gives no timezone, the
+  command falls back to counting the gap by rounding: some filled rows (at most
+  half of a run of missing days, rounded up) may then be an hour from local
+  midnight. Rows binned in another timezone, such as a daily summary written in
+  UTC, keep their own time of day: when they lie on both sides of the change,
+  the rows filled between them are 24 hours apart, not on your local midnight.
 - **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
   raise a clear error, because months and years have no constant length and
   stepping them as seconds would silently misalign the buckets.
@@ -294,12 +300,16 @@ where the search has no such window.
   in their order, so `a` then `b` and `b` then `a` are two series. Use
   `eval host=mvsort(host)` first to treat them as one.
 - Aggregate fields are collected across all rows, so a field present on only
-  some rows still gets a fill value everywhere and the columns stay consistent.
+  some rows is still given the fill value on every added row and the columns
+  stay consistent. A real row that lacks it is not given one.
 - start=earliest and end=latest on an All time search fill nothing outside the
   data: the bound with no time to read falls back to the first or last bucket
   with data, and an info message says so.
-- Every run over rows with a numeric `_time` reports how many rows it added,
-  across how many buckets and series.
+- Every run over rows with a numeric `_time` that does not end in an error
+  reports how many rows it added, across how many buckets and series.
+- From 1.1.26, with `span=` given, a `_time` far beyond any real date (such as
+  `1e300`) among other rows stops the search at once with the bucket limit's
+  message.
 
 ### Resource limits
 
@@ -317,7 +327,19 @@ shared search head.
   where Python 3.9 became the default interpreter; 9.0 to 9.2 default to Python
   3.7, which this add-on is not tested against.
 - Search head only. No indexer or forwarder installation, and no configuration.
-- Collects no data, opens no network connections, reads and writes no files.
+- Collects no data and opens no network connections.
+- Reads its own search's info file (`info.csv`) for the search's time zone and,
+  with `start=earliest` or `end=latest`, its time range. It also reads a logging
+  configuration file from the add-on's own `local` or `default` folder, if one
+  is there (none is shipped). `logging_configuration=` can name a file in those
+  two folders and nowhere else.
+- Writes no files of its own. One thing can make it write: such a logging
+  configuration that sends the log to a file.
+- From 1.1.27 `record=true` is refused. It is a debugging option of Splunk's
+  Python SDK, and earlier versions saved a recording for it, with a copy of the
+  search's job folder, on the search head. Someone with access to the search
+  head's files can delete them: their names start with `FillContinuousCommand-`, in
+  `$SPLUNK_HOME/var/run/splunklib.searchcommands/recordings/`.
 
 
 ===============================================================================
@@ -328,9 +350,8 @@ Install the app on your search heads, using whichever method you normally use.
 No indexer or forwarder installation is needed, and there is nothing to
 configure afterwards.
 
-**Restart Splunk once it is in place.** A custom search command is not
-registered until the restart completes, so the command will not be found before
-then.
+**Restart Splunk if it asks you to, or if the command is not found** once the
+app is in place.
 
 ### Verifying the install
 
@@ -350,8 +371,8 @@ time buckets across two series - with `count=0` in the three that were filled.
 
 ### Upgrading
 
-Install the new version over the old one and restart. There are no saved
-searches, lookups or configuration to migrate.
+Install the new version over the old one, and restart if Splunk asks you to.
+There are no saved searches, lookups or configuration to migrate.
 
 
 ===============================================================================
@@ -360,18 +381,19 @@ TROUBLESHOOTING  (Markdown)
 
 **"Unknown search command 'fillcontinuous'"**
 
-The command has not been registered. Restart Splunk - this is required after
-installing an app that adds a custom search command. On a search head cluster,
+The command has not been registered. Restart Splunk. On a search head cluster,
 confirm the bundle reached every member. Also check the app is enabled under
 Apps > Manage Apps.
 
 **Nothing is filled; the result looks identical to the input**
 
-The span was probably inferred larger than you expected. Inference needs at
-least three distinct timestamps: with only two, the single observed gap becomes
-the span and there is nothing to fill. Pass `span` explicitly. Also confirm the
-results really are sparse - if every series already has a row in every bucket,
-there is nothing to add.
+The span was probably inferred larger than you expected. When you give no
+`span`, it is taken from the gaps between timestamps, so with only two distinct
+timestamps the one gap between them is the span and no bucket is added between
+them: unless `start` or `end` adds buckets outside them, only a series missing
+from one of the two gets a row. Pass `span` explicitly. Also confirm the results
+really are sparse - if every series already has a row in every bucket, there is
+nothing to add.
 
 **"fillcontinuous needs at least one group-by field"**
 
@@ -433,5 +455,6 @@ the platform selects the highest available. Check
 
 Errors appear in the job inspector and in
 `$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every run over rows with a numeric
-`_time` writes an INFO message saying how many rows were added, across how many
-buckets and series - a quick way to confirm the command did what you expected.
+`_time` that does not end in an error writes an INFO message saying how many
+rows were added, across how many buckets and series - a quick way to confirm the
+command did what you expected.

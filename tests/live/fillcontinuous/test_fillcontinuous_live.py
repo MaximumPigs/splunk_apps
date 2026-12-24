@@ -588,7 +588,7 @@ def test_a_day_with_two_midnights_is_filled_at_the_second(splunk):
 # The bucket-limit error
 # ---------------------------------------------------------------------------
 
-def _refusal(splunk, spl):
+def _refusal(splunk, spl, tz=None):
     """(the error text a user sees, the rows returned) for a search that fails.
 
     A runtime error from a search command arrives either as an HTTP error
@@ -597,11 +597,7 @@ def _refusal(splunk, spl):
     string so the test asserts on what the user reads, not on the transport.
     """
     try:
-        body = splunk.request(
-            "POST", "/services/search/jobs",
-            {"search": spl, "exec_mode": "oneshot", "count": 0,
-             "earliest_time": "-24h", "latest_time": "now"},
-        )
+        body = _run(splunk, spl, earliest="-24h", latest="now", tz=tz)
     except SplunkError as exc:
         return "%s %s" % (exc, exc.body or ""), []
     text = " ".join(m.get("text", "") for m in body.get("messages", []))
@@ -811,6 +807,28 @@ def test_an_unreachable_finite_start_is_the_bucket_limit_error(splunk):
     assert "OverflowError" not in text, text
 
 
+# A day added to 1e300 is lost to rounding, so in a UTC search (no clock changes,
+# whole days stepped on the local clock) these never reached the bucket limit, or
+# ended in an OverflowError (item 381).
+@pytest.mark.parametrize("times,options", [
+    pytest.param(("-1e300", "0"), "", id="row-far-below"),
+    pytest.param(("1.7e308",), "end=1.75e308", id="end-far-past"),
+    pytest.param(("-1.7e308", "1.7e308"), "", id="rows-inf-apart"),
+])
+def test_an_absurd_time_is_the_bucket_limit_error(splunk, times, options):
+    pick = ", ".join("n=%d, %s" % (n, value) for n, value in enumerate(times, 1))
+    spl = (
+        '| makeresults count=%d | streamstats count as n | eval _time=case(%s), host="a" '
+        "| table _time host | fillcontinuous span=1d %s by host" % (len(times), pick, options)
+    )
+    text, rows = _refusal(splunk, spl, tz="UTC")
+    text = _command_message(text)
+    assert text.rstrip() == (
+        "Filling this range at span=86400 would need more than 100000 time "
+        "buckets. Widen the span or narrow the time range."), text
+    assert not rows, rows
+
+
 # ---------------------------------------------------------------------------
 # start= and end= give timechart's buckets for the same window (item 268)
 # ---------------------------------------------------------------------------
@@ -1016,7 +1034,10 @@ LISTED = "span, fillvalue, marker, start, end, maxbuckets, maxrows, by"
     ("max{x}=10", ["Unrecognized option: max{x}=10"]),
     ("bogus={0}", ["Unrecognized option: bogus={0}"]),
     ('bogus="}{"', ["bogus=}{"]),
-    ("record=a{b", ["Illegal value: record=a{b (use true or false)."]),
+    ("record=a{b", ["Illegal value: record=a{b (use false, or leave it out: recording is not "
+                    "supported)."]),
+    ("record=true", ["Illegal value: record=true (use false, or leave it out: recording is not "
+                     "supported)."]),
     ("logging_configuration=/etc/passwd",
      ["Illegal value: logging_configuration=/etc/passwd (use a file name in the app's "
       "local or default folder)."]),
@@ -1033,6 +1054,18 @@ def test_a_wrong_option_says_what_the_command_takes(splunk, option, expected):
         assert part in text, text
     if "Illegal" not in text:
         assert LISTED in text, text
+
+
+def test_the_fillgaps_alias_refuses_to_record(splunk):
+    text = _error_text(splunk, SPARSE + " | fillgaps span=1h record=t by host")
+    assert "Illegal value: record=t (use false, or leave it out" in text, text
+
+
+def test_a_false_record_changes_nothing(search):
+    spl = SPARSE + " | fillcontinuous span=1h %s by host | eval epoch=_time | table epoch host count"
+    rows = search(spl % "record=false")
+    assert len(rows) == 6, rows
+    assert _grid(rows) == _grid(search(spl % ""))
 
 
 def test_two_unknown_options_are_reported_in_one_message(splunk):

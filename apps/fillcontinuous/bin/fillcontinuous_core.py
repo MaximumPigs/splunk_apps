@@ -313,11 +313,12 @@ def bare_field_tokens(args, raw_args, fieldnames):
 # options is built to fit, so the list of options, which comes last, is seen.
 _MESSAGE_CHARS = 255
 
-# What splunklib's own options take. Theirs are the only setters that refuse a
-# value (the command's own options are checked in prepare()), so these are the
-# only names an "Illegal value" can carry.
+# What splunklib's own options take. They are the only ones refused while the
+# arguments are read (the command's own options are checked in prepare()), so
+# these are the only names an "Illegal value" can carry. record= takes less than
+# splunklib would: the command refuses a true value.
 _SDK_OPTION_FORMS = {
-    "record": "true or false",
+    "record": "false, or leave it out: recording is not supported",
     "show_configuration": "true or false",
     "logging_level": "DEBUG, INFO, WARNING, ERROR, CRITICAL or NOTSET",
     "logging_configuration": "a file name in the app's local or default folder",
@@ -329,9 +330,9 @@ def refused_options_message(refused, valid, also=()):
 
     ``refused`` is a list of ``(kind, name, value)``: kind ``"unknown"`` for a
     name the command has no option for, ``"illegal"`` for a name it has with a
-    value its setter refused. ``valid`` is the option names to offer, in the
+    value that is not accepted. ``valid`` is the option names to offer, in the
     order they are documented; ``also`` are names it takes but does not list
-    (splunklib's own ``record`` and ``logging_level``), which may still be
+    (such as splunklib's own ``logging_level``), which may still be
     suggested. splunklib's own text is only "Unrecognized
     option: name=value", which neither says what the command does take nor
     notices a slip of one letter.
@@ -1129,6 +1130,9 @@ def _rows_in_fixed_days(row_wall, ordered, span, tolerance):
         except _NoOffset:
             continue
         gap = later - earlier
+        # -1.7e308 and 1.7e308 are inf apart, which round() cannot take.
+        if not math.isfinite(gap):
+            continue
         if (abs(gap - round(gap / span) * span) <= tolerance
                 and abs(wall_gap - round(wall_gap / span) * span) > tolerance):
             return True
@@ -1360,6 +1364,18 @@ def build_grid(times, span, range_start=None, range_end=None,
     def guard():
         if len(grid) > max_buckets:
             raise too_many()
+
+    # Refused before any stepping. A day added to 1e300 is lost to rounding, so
+    # a loop that walks there makes no progress and never reaches guard(), and
+    # times that are inf apart cannot be counted at all. The whole range is
+    # measured, not each gap: near 4e25 every gap can be under the limit and
+    # still be walked without adding a bucket, once per row. A tenth and one span
+    # of slack, as a day bucket can be up to _MAX_CLOCK_SHIFT (a twelfth of a
+    # day) longer than its span; guard() still counts those. range_start needs
+    # no check here: the leading generators make their own.
+    final = last if range_end is None else max(last, range_end)
+    if (final - first) / span > max_buckets * 1.1 + 1:
+        raise too_many()
 
     offset, row_wall = _day_zone(utc_offset, ordered, span, tolerance)
 

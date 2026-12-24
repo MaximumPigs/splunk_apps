@@ -237,10 +237,25 @@ class FillContinuousCommand(EventingCommand):
             # splunklib would report as a bare traceback with no message.
             self._refused_options.append(("illegal", name, value))
             return [arg]
+        if str(name) == "record" and option.value:
+            # splunklib's debugging switch: it saves the search's job folder,
+            # whose info.csv holds the session token, under $SPLUNK_HOME on the
+            # search head, nothing removes it, and the search then fails. The
+            # SDK's own Boolean has read the value, so no spelling of true is
+            # missed. Switched off here as well as refused: the SDK reads it
+            # again after prepare(). One true value refuses the command,
+            # whatever another record= says.
+            option.value = False
+            self._refused_options.append(("illegal", name, value))
+            return [arg]
         return result
 
     def _option_names(self):
-        """``(listed, unlisted)``: this command's options, then the SDK's own."""
+        """``(listed, unlisted)``: this command's options, then the SDK's own.
+
+        ``record`` is in neither: a suggestion would send the person to an
+        option whose only accepted value does nothing.
+        """
         # splunklib copies its own options onto every subclass, so "declared in
         # this class" is not enough: one a base class also declares is the SDK's.
         bases = type(self).__mro__[1:]
@@ -248,7 +263,7 @@ class FillContinuousCommand(EventingCommand):
             item.name for key, item in vars(type(self)).items()
             if isinstance(item, Option) and not any(key in vars(base) for base in bases)
         ]
-        return own, [name for name in self.options if name not in own]
+        return own, [name for name in self.options if name not in own and name != "record"]
 
     def _fail(self, message):
         """Report a fatal, user-facing error and stop.
