@@ -7040,6 +7040,245 @@ def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
     assert save_label(page) == ["Save 1003 change(s)"]
 
 
+# --------------------------- a time zone or email is checked at the field (item 357)
+
+TZ_NOTE = "Not a time zone name. Enter one such as Europe/London, capitals included."
+EMAIL_NOTE = "Not an email address. Enter one such as name@example.com."
+PROBLEM = ".ea-setting-problem"
+ALICE_TZ = user_field("alice")
+ALICE_EMAIL = user_field("alice", "email")
+BAD_TZ = type_value(ALICE_TZ, "Europe/Lundon")
+ALICE_CROSS = '.ea-discard-one[data-user="alice"][data-field="tz"]'
+
+
+class BadSettingsGateway(SettingsGateway):
+    """alice's saved values are already badly formed: set by REST or a .conf file."""
+
+    saved = {"alice": {"tz": "Bad/Zone", "email": "nope"}, "bob": {"email": " nope "}}
+
+
+def judged(node, tmp_path, steps, field=ALICE_TZ, **extra):
+    """The Settings page after ``steps``, probed for what one field's check can change."""
+    extra.setdefault("probe", [PROBLEM, ".ea-save", ".ea-discard-one", ".ea-copy-selected", field])
+    return settings_page(node, tmp_path, steps, **extra)
+
+
+def field_note(page, field=ALICE_TZ):
+    """The note tied to the field, or "", with its aria attributes asserted to agree."""
+    attrs = page["probes"][field][0]["attrs"]
+    notes = {e["attrs"]["id"]: e["text"] for e in page["probes"][PROBLEM]}
+    if "aria-invalid" not in attrs:
+        assert "aria-describedby" not in attrs, attrs
+        return ""
+    assert attrs["aria-invalid"] == "true", attrs
+    return notes[attrs["aria-describedby"]]
+
+
+def formats_without(*keys):
+    model = settings_model()
+    for field in model["fields"]:
+        for key in keys:
+            field.pop(key, None)
+    return model
+
+
+@pytest.mark.parametrize("name, value, note", [
+    ("tz", "Europe/Lundon", TZ_NOTE),
+    ("tz", "europe/london", TZ_NOTE),
+    ("tz", "x y", TZ_NOTE),
+    ("email", "nope", EMAIL_NOTE),
+    ("email", "a@b@c", EMAIL_NOTE),
+])
+def test_a_badly_formed_value_is_marked_on_leaving_and_is_not_staged(node, tmp_path, name, value, note):
+    field = user_field("alice", name)
+    steps = [tick_user("carol"), type_value(field, value)]
+    page = judged(node, tmp_path, steps, field)
+    assert field_note(page, field) == note
+    assert save_label(page) == ["Save changes"]
+    assert page["probes"][".ea-copy-selected"] == []
+    assert len(page["probes"][".ea-discard-one"]) == 1
+    # Another change is saved without it.
+    saved = settings_page(node, tmp_path, steps + [type_value(user_field("bob", "realname"), "Ops")] + SAVE)
+    assert [(c["user"], c["field"]) for c in posted(saved)[0]["changes"]] == [("bob", "realname")]
+
+
+def test_a_bad_value_drops_the_value_staged_before_it_in_that_cell(node, tmp_path):
+    page = judged(node, tmp_path, [tick_user("carol"), ALICE_LONDON, BAD_TZ])
+    assert field_note(page) == TZ_NOTE and save_label(page) == ["Save changes"]
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+@pytest.mark.parametrize("field, value", [(ALICE_TZ, "Europe/Lundon"), (ALICE_EMAIL, "nope")])
+def test_a_format_is_not_judged_while_the_value_is_first_typed(node, tmp_path, field, value):
+    assert field_note(judged(node, tmp_path, [{"fill": field, "value": value}], field), field) == ""
+
+
+def test_an_over_long_value_is_still_marked_at_once_while_typing(node, tmp_path):
+    field = user_field("alice", "email")
+    page = judged(node, tmp_path, [{"fill": field, "value": "x" * 1024}], field)
+    assert field_note(page, field).startswith("Too long to save: 1,024 characters.")
+
+
+def test_after_a_refusal_the_mark_follows_the_typing(node, tmp_path):
+    good = {"fill": ALICE_TZ, "value": LONDON}
+    assert field_note(judged(node, tmp_path, [BAD_TZ, good])) == ""
+    assert field_note(judged(node, tmp_path, [BAD_TZ, good, {"fill": ALICE_TZ, "value": "Europe/L"}])) == TZ_NOTE
+    # Left with a good value: it is staged, can be copied, and is judged afresh next time.
+    left = judged(node, tmp_path, [tick_user("carol"), BAD_TZ, type_value(ALICE_TZ, LONDON)])
+    assert field_note(left) == "" and save_label(left) == ["Save 1 change(s)"]
+    assert texts(left, ".ea-copy-selected") == ["Copy to 1 selected"]
+    again = judged(node, tmp_path, [BAD_TZ, type_value(ALICE_TZ, LONDON), {"fill": ALICE_TZ, "value": "Asia/"}])
+    assert field_note(again) == ""
+
+
+def test_an_empty_value_is_accepted_and_a_loaded_bad_one_is_left_alone(node, tmp_path):
+    def page_after(steps, field=ALICE_TZ):
+        return judged(node, tmp_path, steps, field, gateway=BadSettingsGateway)
+
+    untouched = page_after([])
+    assert field_note(untouched) == "" and untouched["probes"][PROBLEM] == []
+    back = page_after([type_value(ALICE_TZ, "Bad/Zone2"), type_value(ALICE_TZ, "Bad/Zone")])
+    assert field_note(back) == "" and save_label(back) == ["Save changes"]
+    assert back["probes"][".ea-discard-one"] == []
+    typed_back = page_after([type_value(ALICE_EMAIL, "nope2"), {"fill": ALICE_EMAIL, "value": "nope"}], ALICE_EMAIL)
+    assert field_note(typed_back, ALICE_EMAIL) == ""
+    spaced = page_after([type_value(ALICE_TZ, " Bad/Zone ")])
+    assert field_note(spaced) == "" and save_label(spaced) == ["Save changes"]
+    # A saved value with spaces round it, typed back exactly, is the saved value too.
+    bob = user_field("bob", "email")
+    exact = page_after([type_value(bob, "x"), type_value(bob, " nope ")], bob)
+    assert field_note(exact, bob) == "" and save_label(exact) == ["Save changes"]
+    emptied = page_after([type_value(ALICE_TZ, "")])
+    assert field_note(emptied) == "" and save_label(emptied) == ["Save 1 change(s)"]
+
+
+def test_without_zone_names_on_the_server_only_the_shape_is_checked(node, tmp_path):
+    model = formats_without("names")
+    accepted = judged(node, tmp_path, [type_value(ALICE_TZ, "Bad/Zone")], model=model)
+    assert field_note(accepted) == "" and save_label(accepted) == ["Save 1 change(s)"]
+    assert field_note(judged(node, tmp_path, [type_value(ALICE_TZ, "Bad Zone")], model=model)) == TZ_NOTE
+
+
+def test_with_no_rules_in_the_answer_the_page_checks_no_format(node, tmp_path):
+    # An endpoint process that still runs the previous version sends neither key.
+    page = judged(node, tmp_path, [type_value(ALICE_TZ, "Bad Zone")], model=formats_without("names", "pattern"))
+    assert field_note(page) == "" and save_label(page) == ["Save 1 change(s)"]
+
+
+@pytest.mark.parametrize("value", ["__proto__", "constructor", "toString", "hasOwnProperty"])
+def test_an_object_property_name_is_not_a_time_zone(node, tmp_path, value):
+    assert field_note(judged(node, tmp_path, [type_value(ALICE_TZ, value)])) == TZ_NOTE
+
+
+@pytest.mark.parametrize("then", [
+    [{"click": ".ea-tab", "nth": 0}, SETTINGS],
+    [{"click": ".ea-reload"}],
+    [type_value(user_field("bob", "realname"), "Ops")] + SAVE,
+], ids=["tab change", "reload", "save of another change"])
+def test_a_refused_value_and_its_note_are_kept(node, tmp_path, then):
+    page = judged(node, tmp_path, [BAD_TZ] + then, post_answer=SAVED)
+    assert field_note(page) == TZ_NOTE
+    assert page["probes"][ALICE_TZ][0]["value"] == "Europe/Lundon"
+    assert save_label(page) == ["Save changes"]
+
+
+@pytest.mark.parametrize("button", [ALICE_CROSS, ".ea-discard"], ids=["x", "discard changes"])
+def test_discarding_takes_the_refused_value_and_its_note_away(node, tmp_path, button):
+    # The redraw shows that the refused text is forgotten, not only taken off the screen.
+    page = judged(node, tmp_path, [BAD_TZ, {"click": button}, {"click": ".ea-tab", "nth": 0}, SETTINGS])
+    assert field_note(page) == "" and page["probes"][ALICE_TZ][0]["value"] == ""
+    assert page["probes"][PROBLEM] == [] and page["probes"][".ea-discard-one"] == []
+
+
+def test_a_copy_takes_the_place_of_a_refused_value(node, tmp_path):
+    carol = user_field("carol")
+    steps = [ALICE_LONDON, type_value(carol, "Bad Zone"), tick_user("carol"), ALICE_COPY]
+    page = judged(node, tmp_path, steps, carol)
+    assert field_note(page, carol) == "" and page["probes"][PROBLEM] == []
+    assert save_label(page) == ["Save 2 change(s)"]
+
+
+def test_a_reload_that_shows_the_refused_text_as_saved_ends_the_refusal(node, tmp_path):
+    steps = [type_value(ALICE_TZ, "Bad/Zone"), {"click": ".ea-reload"}]
+    page = judged(node, tmp_path, steps, later_models=[settings_model(BadSettingsGateway)])
+    assert field_note(page) == "" and page["probes"][PROBLEM] == []
+    assert page["probes"][".ea-discard-one"] == [] and save_label(page) == ["Save changes"]
+
+
+def test_a_value_staged_without_rules_is_held_back_once_a_reload_brings_them(node, tmp_path):
+    # The previous version's endpoint process sent no rules, so the page staged a bad zone; Apply
+    # would refuse the whole save for it.
+    steps = [tick_user("carol"), type_value(ALICE_TZ, "Bad Zone"), {"click": ".ea-reload"}]
+    page = judged(node, tmp_path, steps, model=formats_without("names", "pattern"),
+                  later_models=[settings_model()])
+    assert field_note(page) == TZ_NOTE and save_label(page) == ["Save changes"]
+    assert page["probes"][ALICE_TZ][0]["value"] == "Bad Zone"
+    assert page["probes"][".ea-copy-selected"] == [] and len(page["probes"][".ea-discard-one"]) == 1
+
+
+def test_a_reload_after_which_the_server_accepts_the_text_stages_it(node, tmp_path):
+    steps = [type_value(ALICE_TZ, "Bad/Zone"), {"click": ".ea-reload"}]
+    page = judged(node, tmp_path, steps, later_models=[formats_without("names")])
+    assert field_note(page) == "" and page["probes"][PROBLEM] == []
+    assert save_label(page) == ["Save 1 change(s)"] and len(page["probes"][".ea-discard-one"]) == 1
+
+
+def test_the_format_note_waits_for_a_held_mouse_button(node, tmp_path):
+    # Leaving a field happens as the mouse goes down on a row below: the note makes this row taller,
+    # so it waits for that click.
+    hold = {"mousedown": 'input.ea-select-user[data-user="bob"]', "hold": True}
+    held = judged(node, tmp_path, [hold, BAD_TZ])
+    assert field_note(held) == "" and held["probes"][PROBLEM] == []
+    assert field_note(judged(node, tmp_path, [hold, BAD_TZ, {"release": True}])) == TZ_NOTE
+    # A click that redraws the table has already marked the field: one note, not two.
+    again = judged(node, tmp_path, [{"mousedown": ".ea-tab", "nth": 1, "hold": True}, BAD_TZ, {"release": True}])
+    assert len(again["probes"][PROBLEM]) == 1 and field_note(again) == TZ_NOTE
+
+
+@pytest.mark.parametrize("cells, words", [
+    ([("bob", "email")], "1 setting cannot be saved as typed and is not included: bob / Email."),
+    ([("bob", "email"), ("carol", "tz")],
+     "2 settings cannot be saved as typed and are not included: bob / Email, carol / Time zone."),
+    ([("bob", "email"), ("bob", "tz"), ("carol", "tz"), ("carol", "email"), ("dan", "tz"), ("alice", "email")],
+     "6 settings cannot be saved as typed and are not included: bob / Email, bob / Time zone, "
+     "carol / Time zone, carol / Email, dan / Time zone and 1 more."),
+], ids=["one", "two", "more than five"])
+def test_the_review_names_the_values_left_out_for_their_format(node, tmp_path, cells, words):
+    steps = [type_value(user_field("dan", "realname"), "Dan")]
+    steps += [type_value(user_field(user, name), "not right") for user, name in cells]
+    page = settings_page(node, tmp_path, steps + SAVE_ONLY, probe=[".ea-review-note"])
+    assert texts(page, ".ea-review-note") == [words]
+
+
+def test_the_review_names_a_too_long_and_a_badly_formed_value_in_one_line(node, tmp_path):
+    steps = [type_value(user_field("dan", "realname"), "Dan"), type_value(user_field("bob", "realname"), "x" * 1024),
+             type_value(user_field("carol"), "Europe/Lundon")]
+    page = settings_page(node, tmp_path, steps + SAVE_ONLY, probe=[".ea-review-note"])
+    assert texts(page, ".ea-review-note") == [
+        "2 settings cannot be saved as typed and are not included: bob / Full name, carol / Time zone."]
+
+
+def test_the_page_accepts_the_same_time_zones_and_emails_as_the_server(node, tmp_path):
+    """Python's and JavaScript's \\s differ, so the sent pattern is tried on every BMP character."""
+    sent = {f["name"]: f.get("pattern") for f in settings_model()["fields"]}
+    assert sent["tz"] and sent["email"]
+    chars = [chr(i) for i in range(0x10000) if not 0xD800 <= i < 0xE000] + ["\U0001f600"]
+    values = {
+        "tz": ["Europe" + c for c in chars] + ["UTC\n", "a//b", "a/", "/a", "1a", "a", "Etc/GMT+10"],
+        "email": ["a%sb@c" % c for c in chars] + ["a@b\n", "@b", "a@", "a@b@c", "a@b"],
+    }
+    given = tmp_path / "values.json"
+    given.write_text(json.dumps({"values": values, "patterns": sent}), encoding="utf-8")
+    script = ("const d = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));"
+              "const out = {}; for (const k in d.values) { const r = new RegExp(d.patterns[k]);"
+              "out[k] = d.values[k].map(v => r.test(v)); } process.stdout.write(JSON.stringify(out));")
+    page = json.loads(subprocess.check_output([node, "-e", script, str(given)]))
+    for name, rule in (("tz", users_core.TZ_RE), ("email", users_core.EMAIL_RE)):
+        differs = [ascii(v) for v, accepted in zip(values[name], page[name])
+                   if accepted != bool(rule.match(v) and not users_core.CONTROL_RE.search(v))]
+        assert differs == [], name
+
+
 # ------------------------------------------- copy a staged setting to selected roles (item 353)
 
 class CopyRolesGateway(LockedAppGateway):

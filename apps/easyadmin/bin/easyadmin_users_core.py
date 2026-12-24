@@ -102,6 +102,16 @@ TZ_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+)*\Z")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\Z")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
+# The same two formats for the page, which checks them as a field is left; _clean_value stays the
+# authority. They are JavaScript source: "\Z" is "$" there (the page uses no "m" flag, so "$" is the
+# very end), and the email class is written out because JavaScript's "\s" is not Python's (U+FEFF,
+# U+0085 and U+001C-1F differ): every character \s or CONTROL_RE refuses here is listed.
+_NOT_IN_EMAIL = (r"@\x00-\x20\x7f\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000")
+PAGE_PATTERNS = {
+    "tz": TZ_RE.pattern.replace(r"\Z", "$"),
+    "email": "^[^%s]+@[^%s]+$" % (_NOT_IN_EMAIL, _NOT_IN_EMAIL),
+}
+
 
 _TIME_ZONES = []  # one cached set per process; available_timezones() scans the disk
 
@@ -380,6 +390,11 @@ def _field_record(name, label, kind):
     record = {"name": name, "label": label, "kind": kind}
     if kind == "text":
         record["max_length"] = SETTING_MAX_LENGTH
+    if name in PAGE_PATTERNS:
+        record["pattern"] = PAGE_PATTERNS[name]
+    # With no zone data the server checks only the shape, so the page gets no list and does the same.
+    if name == "tz" and _known_time_zones():
+        record["names"] = sorted(_known_time_zones())
     return record
 
 

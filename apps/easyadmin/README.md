@@ -842,12 +842,29 @@ What the page can change, and what it deliberately cannot:
 | --- | --- | --- |
 | *(tick box on Settings)* | Nothing by itself | Selects the user for **Copy to N selected** (see [below](#copying-a-setting-to-selected-users)). The box in the header selects every user shown that you can change. Only with `edit_user`: without it the column is not drawn. |
 | Role checkboxes | `roles` | The whole list is written, built from the user's roles read again just before the write, so a role granted elsewhere in the meantime is kept. |
-| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London` (Splunk accepts anything in both, so the app checks them). |
+| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London`, capitals included (Splunk accepts anything in both, so the app checks them: see [Time zone and email](#time-zone-and-email)). |
 | **Unlock** (shown only on a locked-out user) | `locked-out=0` | Splunk cannot be told to lock an account, so only unlocking is offered. |
 | **Require a new password** | `force-change-pass=1` | A REST sign-in as the user is then refused with Splunk's message that a password change has been requested (Splunk Web's own change-password screen was not looked at). Splunk does not report that this is pending, so the box is clear again after a save. |
 
 Creating and deleting users, and setting passwords, are not on the page: no
 password is ever typed into it. Use **Settings > Users** for those.
+
+### Time zone and email
+
+The page checks both fields when you leave them, not while you first type. A value the app would
+refuse is marked, with a note under the field: `Not a time zone name. Enter one such as
+Europe/London, capitals included.` or `Not an email address. Enter one such as name@example.com.` It
+is not staged or counted in **Save** or the tab counts, has no **Copy to N selected** button, and a
+value you had staged earlier in that cell is dropped. When you save other changes, the review says
+`1 setting cannot be saved as typed and is not included:` and names each value left out. Once a value
+has been marked, the note follows your typing and goes as soon as the value is right. The text stays
+in the field across a tab change, **Reload** and a save of other changes (after a **Reload** it is
+checked again against what Splunk then holds). The **x** beside it puts the saved value back, as does
+**Discard changes**.
+
+An empty value is accepted (it clears the setting), and a badly formed value that Splunk already
+holds is not marked while you leave it as it is. The endpoint checks both again on **Apply**, and one
+bad value there refuses the whole save.
 
 **Your own account.** You may change your own roles. The review before
 a save then says "This changes the roles of your own account (name). Removing
@@ -903,9 +920,8 @@ the review lists it. Nothing is sent until you press **Apply**.
   is staged. A value longer than 60 characters is cut with an ellipsis in that line.
 - If a ticked user already had a different staged value or refused text in that field, the copied value
   replaces it.
-- A time zone or email address is checked when you press **Apply**, not when you type it, and one that is
-  refused refuses the whole save. Correct it on the user you set it on and copy again: the corrected value
-  replaces the refused one on the others.
+- A badly formed time zone or email address is marked when you leave the field and has no button (see
+  [Time zone and email](#time-zone-and-email)), so correct it before you copy it.
 - The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**,
   a save and a change of tab keep them for the users still listed and editable.
 
@@ -2247,7 +2263,10 @@ POST /services/easyadmin/users
 
 `GET` returns `can_edit` (the caller holds `edit_user`), `user_name` (the
 caller), `roles` (every role the caller may see, with its `imported_roles`),
-`apps`, `fields` (the settings table's columns) and `users`. Each user has
+`apps`, `fields` (the settings table's columns) and `users`. The `tz` and `email` fields carry
+`pattern`, a JavaScript regular expression for the shape `POST` requires, and `tz` also `names`, the
+time zone names the search head's Python knows (absent when it knows none, and then only the shape is
+required). The page checks a typed value against these; `POST` checks it again. Each user has
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
@@ -2504,7 +2523,8 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   Splunk Cloud Platform (including the system users it holds, and what
   `sc_admin` may edit), nor on 9.3. Time zone names are checked by the app
   against the names the search head's Python knows, not by Splunk. Where that
-  Python has no time zone data, only the shape of the name is checked.
+  Python has no time zone data, only the shape of the name is checked, on the
+  page and by the endpoint alike.
 - Field extractions, field aliases, calculated fields, automatic lookups, source type renaming,
   lookup table files, alert actions, data models, navigation menus and prebuilt panels cannot be
   disabled or enabled here, nor can a dashboard that ships in an app's default folder (see

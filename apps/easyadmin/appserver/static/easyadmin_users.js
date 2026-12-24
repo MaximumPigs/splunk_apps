@@ -109,7 +109,7 @@ require([
         grid: null,            // what the Roles grid on show was drawn with (see shownGrid)
         rolePending: newMap(),    // user+roles+role -> true (grant) / false (revoke)
         settingPending: newMap(), // user+field -> {value, previous}
-        settingRefused: newMap(), // user+field -> the text typed, held back for being too long
+        settingRefused: newMap(), // user+field -> the text typed, held back: the server would refuse it
         actionPending: newMap(),  // user+action -> true
         explicit: newMap(),    // user+roles+role -> true for roles the user holds
         selected: newMap(),    // user name -> true: ticked on Settings (kept for the visit, never stored)
@@ -120,6 +120,7 @@ require([
         focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
         message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set}
         rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
+        formats: newMap(),     // field -> {shape: RegExp, names: map or null}, as the endpoint sends them
         panelUser: null        // the user whose effective access the open panel shows
     };
     var filterTimer = null;
@@ -195,6 +196,17 @@ require([
         state.byName = newMap();
         state.explicit = newMap();
         state.rolesByName = newMap();
+        state.formats = newMap();
+        // The server's own rules. Names go in a prototype-free map: "constructor" has a zone's shape.
+        $.each(data.fields, function (i, field) {
+            if (!field.pattern) { return; }
+            var names = null;
+            if (field.names && field.names.length) {
+                names = newMap();
+                $.each(field.names, function (j, name) { names[name] = true; });
+            }
+            state.formats[field.name] = { shape: new RegExp(field.pattern), names: names };
+        });
         $.each(data.roles, function (i, role) { state.rolesByName[role.name] = role; });
         $.each(data.users, function (i, user) {
             state.byName[user.name] = user;
@@ -233,12 +245,21 @@ require([
                 // again, so drop it and say so instead of leaving it stuck.
                 dropped.push(parts[0] + ' / ' + parts[1]);
                 delete state.settingPending[name];
+            } else if (settingProblem(parts[0], parts[1], state.settingPending[name].value, false)) {
+                // Staged under rules the reload no longer sends (an endpoint process of the previous
+                // version sent none): held back and marked now, as Apply would refuse the whole save.
+                stageSetting(parts[0], parts[1], state.settingPending[name].value);
             }
         }
-        // A refused value is the person's own text, so it stays whatever the reload shows; only a
-        // user who is gone takes theirs with them.
+        // A refused value is the person's own text, so it stays whatever the reload shows. It is
+        // judged again: if Splunk now holds that very text, or the server now accepts it, the refusal
+        // ends (accepted text becomes an ordinary unsaved change). A user who is gone takes theirs.
         for (name in state.settingRefused) {
-            if (!state.byName[name.split(SEP)[0]]) { delete state.settingRefused[name]; }
+            parts = name.split(SEP);
+            if (!state.byName[parts[0]]) { delete state.settingRefused[name]; continue; }
+            if (!settingProblem(parts[0], parts[1], state.settingRefused[name], false)) {
+                stageSetting(parts[0], parts[1], state.settingRefused[name]);
+            }
         }
         for (name in state.actionPending) {
             parts = name.split(SEP);
@@ -468,8 +489,9 @@ require([
         return label;
     }
 
-    // The note the review adds when a value was held back for being too long: what is not
-    // in this save, so nobody finds out afterwards that it was left out.
+    // The note the review adds when a value was held back (too long, or badly formed): what is not
+    // in this save, so nobody finds out afterwards that it was left out. The note under each field
+    // gives the reason.
     function refusedNote() {
         var labels = newMap();
         var names = [];
@@ -482,8 +504,8 @@ require([
         if (!names.length) { return ''; }
         var shown = names.slice(0, 5).join(', ');
         if (names.length > 5) { shown += ' and ' + (names.length - 5) + ' more'; }
-        return names.length + (names.length === 1 ? ' setting is' : ' settings are') +
-            ' too long to save and not included: ' + shown + '.';
+        return names.length + (names.length === 1 ? ' setting' : ' settings') +
+            ' cannot be saved as typed and ' + (names.length === 1 ? 'is' : 'are') + ' not included: ' + shown + '.';
     }
 
     // Save opens the review. The size check stays here, before the panel: over the cap, nothing is
@@ -959,7 +981,7 @@ require([
     }
 
     // The users that have unsaved work of any kind (a role tick, a setting, an action, or a value
-    // held back for being too long), by name. One pass over the maps, so a large site is not
+    // held back from the save), by name. One pass over the maps, so a large site is not
     // scanned once per user.
     function stagedUsers() {
         var staged = newMap();
@@ -1327,33 +1349,69 @@ require([
 
     var problemSeq = 0;
 
-    // Marks a field whose text is over the limit, or clears the mark: aria-invalid, the cell's
-    // ea-too-long class and a note under the field. The note is created once and its text
-    // updated in place while the person keeps typing. Its id comes from a counter, never from
-    // a user name. Returns whether the text is too long.
-    function markLength(input) {
+    // Fixed words: a note never repeats what was typed.
+    var FORMAT_NOTES = {
+        tz: 'Not a time zone name. Enter one such as Europe/London, capitals included.',
+        email: 'Not an email address. Enter one such as name@example.com.'
+    };
+
+    // True when the field still says what Splunk holds, so there is nothing to stage or judge.
+    function unchanged(raw, loaded) { return raw === loaded || trimmed(raw) === loaded; }
+
+    // Why the server would refuse this text, or "". Length first, as the server does. A format is
+    // judged only for a value the person changed (an empty one clears the setting), and not while it
+    // is first being typed: every time zone and email is wrong until it is nearly complete. Once
+    // refused (the cell is in state.settingRefused) it is judged at every keystroke.
+    function settingProblem(userName, field, raw, typing) {
+        var text = trimmed(raw);
+        var limit = fieldLimit(field);
+        if (common.tooLong(text, limit)) {
+            return 'Too long to save: ' + common.grouped(common.valueLength(text)) +
+                ' characters. Splunk stores at most ' + common.grouped(limit) + '.';
+        }
+        var format = state.formats[field];
+        if (!format || !text || unchanged(raw, loadedSetting(userName, field))) { return ''; }
+        if (typing && !(key(userName, field) in state.settingRefused)) { return ''; }
+        return format.shape.test(text) && (!format.names || format.names[text]) ? '' : FORMAT_NOTES[field];
+    }
+
+    // Stages what a text field or list now holds. A value the server would refuse (one refuses the
+    // whole save) is held in state.settingRefused so a redraw keeps what was typed, and any value
+    // staged earlier in this cell is dropped because the field no longer shows it.
+    function stageSetting(userName, field, raw) {
+        var cellKey = key(userName, field);
+        var loaded = loadedSetting(userName, field);
+        delete state.settingPending[cellKey];
+        delete state.settingRefused[cellKey];
+        if (settingProblem(userName, field, raw, false)) {
+            state.settingRefused[cellKey] = raw;
+        } else if (!unchanged(raw, loaded)) {
+            state.settingPending[cellKey] = { value: trimmed(raw), previous: loaded };
+        }
+    }
+
+    // Marks a field that has a problem, or clears the mark: aria-invalid, the cell's ea-too-long
+    // class (for either reason) and a note under the field. The note is created once and its text
+    // written only when it changes: it is an alert, so writing it at every key would announce it
+    // again. Its id comes from a counter, never from a user name.
+    function markProblem(input, typing) {
         var $input = $(input);
         var $cell = $input.closest('td');
-        var text = trimmed($input.val());
-        var limit = fieldLimit($input.attr('data-field'));
-        var long = common.tooLong(text, limit);
+        var message = settingProblem($input.attr('data-user'), $input.attr('data-field'), $input.val(), typing);
         var $note = $cell.find('.ea-setting-problem');
-        $cell.toggleClass('ea-too-long', long);
-        if (!long) {
+        $cell.toggleClass('ea-too-long', !!message);
+        if (!message) {
             $input.removeAttr('aria-invalid aria-describedby');
             $note.remove();
-            return false;
+            return;
         }
-        var message = 'Too long to save: ' + common.grouped(common.valueLength(text)) +
-            ' characters. Splunk stores at most ' + common.grouped(limit) + '.';
         if (!$note.length) {
             problemSeq += 1;
             $note = el('div', 'ea-setting-problem').attr({ role: 'alert', id: 'ea-setting-problem-' + problemSeq });
             $cell.append($note);
         }
-        $note.text(message);
+        if ($note.text() !== message) { $note.text(message); }
         $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
-        return true;
     }
 
     // The app the user's saved roles give, or null when it cannot be worked out. Splunk's own report
@@ -1495,7 +1553,7 @@ require([
                     $td.append($copy);
                 }
                 // A redraw keeps a refused value, so it keeps the mark and the note too.
-                if (cellKey in state.settingRefused) { markLength($row.find('.ea-setting-input')); }
+                if (cellKey in state.settingRefused) { markProblem($row.find('.ea-setting-input'), false); }
                 $tr.append($td);
             });
             $tr.append(lastLoginCell(user));
@@ -1783,7 +1841,7 @@ require([
     }
 
     // The Default app the user would have after Save: the one staged on the Settings tab, else
-    // the saved one. A value the field refused (too long) is not staged, so it never reaches here.
+    // the saved one. A value held back at its field is not staged, so it never reaches here.
     function heldDefaultApp(user) {
         var cellKey = key(user.name, 'defaultApp');
         return cellKey in state.settingPending ? state.settingPending[cellKey].value : user.defaultApp;
@@ -2132,7 +2190,8 @@ require([
             'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
-            'A value too long for Splunk to store is marked, with the limit, and not saved. ' +
+            'An unknown time zone name, a badly formed email address or a value too long for Splunk ' +
+            'to store is marked, with the reason, and not saved. ' +
             'Last sign-in is the date Splunk last saw the user sign in successfully, in your time zone ' +
             '(hover for the time); it is read-only and "never" means no successful sign-in. ' +
             'Splunk does not report whether a new password has been required, so that box ' +
@@ -2322,30 +2381,19 @@ require([
     });
 
     // And one for every settings field. "change" fires once editing is done,
-    // not on each keystroke. A value over the limit is not staged (a save would be refused whole
-    // by the server): it is held in state.settingRefused so a redraw keeps what was typed, and any
-    // value staged earlier in this cell is dropped because the field no longer shows it.
+    // not on each keystroke.
     $root.on('change', '.ea-setting-input', function () {
         var userName = this.getAttribute('data-user');
         var field = this.getAttribute('data-field');
         var cellKey = key(userName, field);
-        var loaded = loadedSetting(userName, field);
-        var raw = $(this).val();
-        var value = trimmed(raw);
-        if (common.tooLong(value, fieldLimit(field))) {
-            state.settingRefused[cellKey] = raw;
-            delete state.settingPending[cellKey];
-        } else {
-            delete state.settingRefused[cellKey];
-            if (value === loaded) {
-                delete state.settingPending[cellKey];
-            } else {
-                state.settingPending[cellKey] = { value: value, previous: loaded };
-            }
-        }
+        var input = this;
+        stageSetting(userName, field, $(this).val());
         var $cell = $(this).closest('td');
         $cell.toggleClass('ea-changed', cellKey in state.settingPending);
-        markLength(this);
+        // A note first shown here makes the row taller while the mouse may be going down on a row
+        // below, so it waits for that click. A click that redraws the table has marked the field itself,
+        // and this then writes only to the cell that was taken off.
+        redrawAfterPress(function () { markProblem(input, false); });
         // Only the Default app is in the effective-access panel; no other setting needs a redraw.
         if (field === 'defaultApp') { refreshPanel(userName); }
         // Add the x only if there is none: a recreated button would swallow the click that
@@ -2389,10 +2437,11 @@ require([
         });
     }
 
-    // While typing: only the mark and the note, so a long paste is told at once. Nothing is
-    // staged here and no tab is redrawn; that waits for "change".
+    // While typing: only the mark and the note, so a long paste is told at once and a refused value
+    // is cleared as soon as it is right. Nothing is staged here and no tab is redrawn; that waits
+    // for "change".
     $root.on('input', 'input.ea-setting-input', function () {
-        markLength(this);
+        markProblem(this, true);
     });
 
     // The x beside a staged setting. Updated in place, not with render(), so the grid keeps its
@@ -2408,7 +2457,7 @@ require([
         delete state.settingPending[key(userName, field)];
         delete state.settingRefused[key(userName, field)];
         $input.val(loaded === null || loaded === undefined ? '' : loaded);
-        markLength($input);
+        markProblem($input, false);
         $cell.removeClass('ea-changed');
         $cell.find('.ea-copy-selected').remove();
         $(this).remove();

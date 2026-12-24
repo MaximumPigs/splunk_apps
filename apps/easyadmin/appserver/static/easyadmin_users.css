@@ -459,8 +459,8 @@
     box-sizing: border-box;
 }
 
-/* A value over the length limit: a thicker border (not colour alone) and a note in words. The
-   note takes the page's text size and wraps inside the cell however long a word is. */
+/* A value that cannot be saved as typed (too long, or not a time zone or email): a thicker
+   border (not colour alone) and a note in words. The note takes the page's text size and wraps inside the cell however long a word is. */
 #easyadmin-users .ea-setting-cell input[aria-invalid="true"] {
     border-color: var(--ea-danger);
     box-shadow: inset 0 0 0 1px var(--ea-danger);

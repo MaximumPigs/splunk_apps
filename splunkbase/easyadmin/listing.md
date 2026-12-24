@@ -250,7 +250,8 @@ Open **Easy Admin > User management**. The **Roles** tab has a checkbox for
 every user and role; a user's last role cannot be unticked. The **Settings** tab
 has each user's full name, email, time zone, default app and last sign-in, an
 **Unlock** box on locked-out users and a **Require a new password** box. A value
-can be set on one user and copied to the users you tick. A filter keeps the
+can be set on one user and copied to the users you tick; a badly formed time
+zone or email address is marked at the field and is not saved or copied. A filter keeps the
 users who have not signed in for a number of days. Everything staged is saved at
 once. It needs the `edit_user` capability to save, cannot create or delete users
 or set passwords, and lists any user that is not a native Splunk user read-only.

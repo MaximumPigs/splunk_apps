@@ -391,16 +391,19 @@ def test_settings_are_edited_in_the_table_and_saved_together(splunk, users_page,
 
 
 def test_a_refused_setting_stays_staged_with_its_error(splunk, users_page, user):
-    """A time zone splunkd would store but the app refuses comes back as a per-request error."""
+    """A value the page does not check but the app refuses (a tab in a name) comes back as a
+    per-request error."""
     page = users_page
     _open_tab(page, "Settings")
-    _input(page, user, "tz").fill("Not/AZone")
-    _input(page, user, "tz").blur()
+    before = _content(splunk, user).get("realname")
+    _input(page, user, "realname").fill("A\tB")
+    _input(page, user, "realname").blur()
+    expect(_input(page, user, "realname")).to_have_value("A\tB")  # the premise: the field keeps a tab
     _save(page)
     error = page.locator(ROOT + " .ea-message.ea-error").inner_text()
-    assert "time zone" in error and user in error  # names the user, not "Change 1"
+    assert "control character" in error and user in error  # names the user, not "Change 1"
     assert page.locator(ROOT + " .ea-message.ea-error").get_attribute("role") == "alert"
-    assert _content(splunk, user).get("tz") in (None, "")
+    assert _content(splunk, user).get("realname") == before
     assert page.locator(ROOT + " .ea-save").inner_text().strip() == "Save 1 change(s)"
 
 
@@ -1407,7 +1410,7 @@ def test_saving_other_changes_says_the_long_value_is_left_out(splunk, users_page
     _input(page, user, "realname").blur()
     message = _save(page)
     assert message.startswith("Apply 1 change(s) to 1 user(s)?")
-    assert message.endswith("1 setting is too long to save and not included: %s / Full name." % user)
+    assert message.endswith("1 setting cannot be saved as typed and is not included: %s / Full name." % user)
     assert role in _roles(splunk, user)
     assert _content(splunk, user).get("realname") == before
     assert _input(page, user, "realname").input_value() == "A" * 5000
@@ -1981,24 +1984,24 @@ def test_the_tick_column_does_not_narrow_the_user_column_at_1280_wide(users_page
     assert with_ticks >= without - 1, "%s with the tick column, %s without" % (with_ticks, without)
 
 
-def test_a_copied_time_zone_that_is_refused_refuses_the_whole_save_and_can_be_copied_again(sandbox, open_view,
-                                                                                           splunk):
-    """What the README says: the zone is checked on Apply; then an emptied Full name is copied too."""
+def test_a_badly_formed_time_zone_has_no_copy_button_and_a_corrected_one_is_copied(sandbox, open_view,
+                                                                                    splunk):
+    """What the README says: a refused value cannot be copied; then an emptied Full name is copied too."""
     source, first, second = _two_to_copy(sandbox, "easyadmin_uui_cr")
     for name in (source, first, second):
         splunk.request("POST", "/services/authentication/users/%s" % name, {"realname": "Before"})
+        assert _content(splunk, name)["realname"] == "Before"
     page = open_view(APP, VIEW, ready=READY)
     _open_tab(page, "Settings")
     _filter_users(page, _prefix(source))
-    _type_and_leave(page, source, "tz", "Not/AZone")
     _tick(page, first).check()
     _tick(page, second).check()
-    _copy_button(page, source, "tz").click()
-    _save(page)
-    expect(page.locator(ROOT + " .ea-message.ea-error")).to_contain_text("time zone")
-    for name in (source, first, second):
-        assert _content(splunk, name).get("tz") in (None, ""), "nothing was written for " + name
+    _type_and_leave(page, source, "tz", "Not/AZone")
+    expect(_note(page, source, "tz")).to_have_text(TZ_NOTE)
+    expect(_copy_button(page, source, "tz")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-save")).to_be_disabled()
     _type_and_leave(page, source, "tz", "Asia/Tokyo")
+    expect(_note(page, source, "tz")).to_have_count(0)
     _copy_button(page, source, "tz").click()
     _type_and_leave(page, source, "realname", "")
     _copy_button(page, source, "realname").click()
@@ -2010,10 +2013,65 @@ def test_a_copied_time_zone_that_is_refused_refuses_the_whole_save_and_can_be_co
         assert (content.get("tz"), content.get("realname") or "") == ("Asia/Tokyo", ""), name
 
 
-def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
-    """A real click: the copy button that the typed value brings makes its row taller, which must not
-    move the box under the pointer. Short names (a long one makes the row tall enough already), so the
-    model is stubbed; nothing is saved."""
+TZ_NOTE = "Not a time zone name. Enter one such as Europe/London, capitals included."
+EMAIL_NOTE = "Not an email address. Enter one such as name@example.com."
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_badly_formed_time_zone_or_email_is_marked_as_the_field_is_left(sandbox, web, shot, theme):
+    """Item 357, in both themes: a session of its own user with that theme, with the axe scan of the
+    UX audit while the notes show (the audit itself cannot type). Nothing is saved."""
+    source, other, _unused = _two_to_copy(sandbox, "easyadmin_uui_fm")
+    name, password = sandbox.create_user(roles=["admin"], label="easyadmin_uui_theme")
+    write_user_prefs(sandbox.client, name, {"theme": theme})
+    try:
+        page = web.new_user_page(name, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    expect(page.locator(ROOT)).to_have_class(re.compile(r"\bea-dark\b") if theme == "dark"
+                                             else re.compile(r"^(?!.*\bea-dark\b)"))
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _tick(page, other).check()
+    for field, value, words in (("tz", "Europe/Lundon", TZ_NOTE), ("email", "name.example.com", EMAIL_NOTE)):
+        box, note = _input(page, source, field), _note(page, source, field)
+        box.fill(value)
+        expect(note).to_have_count(0)                     # not judged while it is first typed
+        box.press("Tab")
+        expect(note).to_have_text(words)
+        expect(note).to_have_attribute("role", "alert")
+        expect(box).to_have_attribute("aria-invalid", "true")
+        expect(box).to_have_attribute("aria-describedby", note.get_attribute("id"))
+        expect(_copy_button(page, source, field)).to_have_count(0)
+        assert _colour(note) == DANGER[theme]
+    expect(page.locator(ROOT + " .ea-save")).to_be_disabled()
+    shot(page, "user_management-setting-bad-format-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "bad-format-" + theme)
+    # More wrong typing writes nothing to the note: it is an alert, and each write announces it again.
+    box, note = _input(page, source, "tz"), _note(page, source, "tz")
+    note.evaluate("""node => {
+        window.eaNoteWrites = 0;
+        new MutationObserver(list => { window.eaNoteWrites += list.length; })
+            .observe(node, {childList: true, characterData: true, subtree: true});
+    }""")
+    box.press_sequentially("xy")
+    expect(box).to_have_attribute("aria-invalid", "true")
+    assert page.evaluate("window.eaNoteWrites") == 0
+    # Right again: the mark goes while typing, and leaving stages the value and brings the button.
+    email, email_note = _input(page, source, "email"), _note(page, source, "email")
+    email.fill("name@example.com")
+    expect(email_note).to_have_count(0)
+    expect(email).not_to_have_attribute("aria-invalid", "true")
+    email.blur()
+    expect(_copy_button(page, source, "email")).to_have_text("Copy to 1 selected")
+    message = _save(page, accept=False)
+    assert message.endswith("1 setting cannot be saved as typed and is not included: %s / Time zone." % source)
+
+
+def _open_with_short_rows(page, web, user):
+    """The Settings tab showing three users with short names, so what a value brings makes its row
+    visibly taller (a long name makes it tall enough already). The model is stubbed; nothing is saved."""
     def handle(route):
         response = route.fetch()
         document = response.json()
@@ -2028,13 +2086,34 @@ def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
         pytest.fail(str(exc))
     _open_tab(page, "Settings")
     _filter_users(page, "zz_")
+
+
+def _row_height(page, user):
+    return _tick(page, user).locator("xpath=ancestor::tr[1]").bounding_box()["height"]
+
+
+def test_a_click_on_a_row_below_right_after_a_bad_value_is_not_lost(page, web, user):
+    """A real click: the note that leaving the field brings makes its row taller."""
+    _open_with_short_rows(page, web, user)
+    height = _row_height(page, "zz_a")
+    _input(page, "zz_a", "tz").fill("Europe/Lundon")   # not left: the click is what ends the typing
+    _tick(page, "zz_b").click()
+    expect(_tick(page, "zz_b")).to_be_checked()
+    expect(_note(page, "zz_a", "tz")).to_have_text(TZ_NOTE)
+    assert _row_height(page, "zz_a") > height, "the premise"
+
+
+def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
+    """A real click: the copy button that the typed value brings makes its row taller, which must not
+    move the box under the pointer."""
+    _open_with_short_rows(page, web, user)
     _tick(page, "zz_c").check()
-    height = _tick(page, "zz_a").locator("xpath=ancestor::tr[1]").bounding_box()["height"]
+    height = _row_height(page, "zz_a")
     _input(page, "zz_a", "tz").fill("Europe/London")   # not left: the click is what ends the typing
     _tick(page, "zz_b").click()
     expect(_tick(page, "zz_b")).to_be_checked()
     expect(_copy_button(page, "zz_a", "tz")).to_have_text("Copy to 2 selected")
-    assert _tick(page, "zz_a").locator("xpath=ancestor::tr[1]").bounding_box()["height"] > height, "the premise"
+    assert _row_height(page, "zz_a") > height, "the premise"
     # A tab pressed straight after typing opens too, though its strip is drawn anew with the new count.
     _input(page, "zz_a", "email").fill("a@example.com")
     page.locator(ROOT + ' .ea-tab').first.click()
