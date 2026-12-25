@@ -1371,13 +1371,21 @@ account), a run asks for its token with a **refresh request**: a POST to `refres
 follows as a form field; with `basic` the header is sent), as RFC 6749 section 6 asks of a confidential client. If the
 server refuses the refresh token (HTTP 400, 401 or 403) the run logs one WARNING (`the stored refresh
 token of the account idp was refused (HTTP 401, invalid_token); getting a token with auth_request_params
-instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
+instead`) and makes the token request once. When the stored token is refused at the start of a run with
+the error `invalid_grant`, which is what RFC 6749 gives for a bad refresh token, the WARNING ends with the
+way to clear it (`... (HTTP 400, invalid_grant); getting a token with auth_request_params instead; if this
+warning comes back, edit the account and press Delete under Refresh token and save, or enter a new one`).
+Any other answer (another error code, or none) gives the WARNING without that advice, and so does a
+refresh after a request was answered HTTP 401 part way through a run, whichever refresh token it sends
+(that WARNING says `the refresh token`, not `the stored refresh token`); the next run starts from the
+stored token again. Any other failure of the refresh (a timeout, a 5xx, an
 answer that is not JSON or has no token) ends the run. A refresh token that the server returns is read
 from `refresh_token_field` (default `refresh_token`; a dotted path) and used for the rest of the run.
 
 **Clearing a revoked refresh token.** With rotation off nothing replaces a stored refresh token, so one
-the server has revoked is refused, with that WARNING, run after run. Delete it: edit the account, press
-**Delete** under **Refresh token** and save (or send the `null` shown in "Accounts"). Runs then make the
+the server has revoked is refused, with that WARNING, run after run; for an `invalid_grant` refusal the
+WARNING itself says what to do. Delete it: edit the account, press
+**Delete** under **Refresh token** and save (or send the `null` shown in "Accounts"), or enter a new one. Runs then make the
 token request directly. With rotation on, a refresh token the server returns later is stored again.
 
 **Rotation.** With `rotate_refresh_token = true` (a checkbox on the page; default false), each refresh

@@ -481,6 +481,27 @@ def test_a_rotated_refresh_token_is_saved_as_a_real_run_does_and_never_shown(env
     assert result["ok"] is True and written == [("refresh_token", "rotated-refresh-BBBB2222")]
 
 
+def test_a_stored_refresh_token_refused_as_invalid_grant_tells_the_tester_how_to_clear_it(env):
+    # The Test panel shows the run's WARNING in its messages: the advice must reach it whole.
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "auth_request_params": '[{"name":"grant_type","value":"client_credentials"}]'}
+    transport = Transport(
+        Reply(json.dumps({"error": "invalid_grant", "error_description": "SECRET-DETAIL"}).encode(),
+              status=400),
+        Reply(json.dumps({"access_token": "access-0001-zz", "token_type": "Bearer",
+                          "expires_in": 300}).encode()),
+        records(1))
+    result = go(transport, secrets={"client_secret": "client-secret-Q7x9", "refresh_token": "stored-refresh-AAAA1111"},
+                account=account)
+    assert result["ok"] is True
+    assert ("the stored refresh token of the account orders was refused (HTTP 400, invalid_grant); getting a "
+            "token with auth_request_params instead; if this warning comes back, edit the account and press "
+            "Delete under Refresh token and save, or enter a new one") in result["messages"]
+    dump = json.dumps(result)
+    for secret in ("SECRET-DETAIL", "access-0001-zz", "stored-refresh-AAAA1111", "client-secret-Q7x9"):
+        assert secret not in dump
+
+
 # ----------------------------------------------------- the leak sweep
 
 PASSWORD = "p4ss w/ord&\"1\\ \u00e9"

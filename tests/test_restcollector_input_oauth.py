@@ -143,6 +143,70 @@ def test_a_refused_stored_refresh_token_falls_back_to_the_token_request_once(env
     assert "SECRET-DETAIL" not in text and STORED_RT not in text
 
 
+ADVICE = ("; if this warning comes back, edit the account and press Delete under Refresh token "
+          "and save, or enter a new one")
+WARNING_STEM = ("WARNING collector my_collector: the stored refresh token of the account orders was "
+                "refused (HTTP %d, %s); getting a token with auth_request_params instead")
+
+
+@pytest.mark.parametrize("rotate", ["false", "true"])
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_a_stored_refresh_token_refused_as_invalid_grant_says_how_to_clear_or_replace_it(
+        env, status, rotate):
+    ok, _, _, _ = go(env, [refusal(status, "invalid_grant"), token_reply("access-2"), Reply(b"[]")],
+                     {"rotate_refresh_token": rotate}, Store(refresh_token=STORED_RT))
+    assert ok
+    text = log_text(env)
+    assert (WARNING_STEM % (status, "invalid_grant")) + ADVICE in text
+    # The advice ends the line: nothing follows it that a reader could take for part of it.
+    line = [l for l in text.splitlines() if "was refused" in l][0]
+    assert line.endswith(ADVICE) and "SECRET-DETAIL" not in text and STORED_RT not in text
+
+
+@pytest.mark.parametrize("code", ["invalid_token", "invalid_client", "unauthorized_client",
+                                  "invalid_scope", "invalid_request", "unsupported_grant_type",
+                                  "access_denied", "not_in_the_list", None])
+def test_a_stored_refresh_token_refused_for_another_reason_keeps_the_warning_without_advice(env, code):
+    # invalid_client and unauthorized_client point at the client id or secret, not at the token.
+    answer = refusal(401, code) if code else Reply(status=401)
+    ok, _, _, _ = go(env, [answer, token_reply("access-2"), Reply(b"[]")],
+                     store=Store(refresh_token=STORED_RT))
+    assert ok
+    line = [l for l in log_text(env).splitlines() if "was refused" in l][0]
+    shown = code if code in auth_core.OAUTH_REFUSALS else None
+    expected = WARNING_STEM % (401, shown) if shown else (
+        "WARNING collector my_collector: the stored refresh token of the account orders was refused "
+        "(HTTP 401); getting a token with auth_request_params instead")
+    assert line.endswith(expected) and "Delete" not in line
+
+
+def test_a_refresh_token_got_earlier_in_the_run_refused_as_invalid_grant_has_no_advice(env):
+    # Not the stored one: the account page has nothing to delete (the 401 path, mid-run).
+    answers = [token_reply("access-1", refresh=STORED_RT), Reply(status=401),
+               refusal(400, "invalid_grant"), token_reply("access-3"), Reply(b'[{"a":1}]')]
+    ok, _, _, _ = go(env, answers)
+    assert ok
+    text = log_text(env)
+    assert "refresh token of the account orders was refused (HTTP 400, invalid_grant)" in text
+    assert "Delete" not in text and "the stored refresh token" not in text
+
+
+def test_the_stored_refresh_token_refused_after_a_401_part_way_through_has_no_advice(env):
+    # The owner's choice: the refresh after a 401 is not told apart, even when the token it sends is
+    # still the stored one (the first answer gave no new one); the next run starts from the stored
+    # token and gives the advice then. The README says so.
+    answers = [token_reply("access-1"), Reply(status=401), refusal(400, "invalid_grant"),
+               token_reply("access-3"), Reply(b'[{"a":1}]')]
+    ok, _, transport, _ = go(env, answers, store=Store(refresh_token=STORED_RT))
+    assert ok
+    assert ("refresh_token", STORED_RT) in form_of(transport, 0)
+    assert ("refresh_token", STORED_RT) in form_of(transport, 2)
+    text = log_text(env)
+    assert ("WARNING collector my_collector: the refresh token of the account orders was refused (HTTP 400, "
+            "invalid_grant); getting a token with auth_request_params instead") in text
+    assert "Delete" not in text and "the stored refresh token" not in text
+
+
 def test_a_token_request_refused_after_the_fallback_ends_the_run_with_fixed_text(env):
     ok, writer, transport, _ = go(
         env, [refusal(401, "invalid_token"), refusal(401, "invalid_client")],

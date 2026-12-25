@@ -1530,6 +1530,14 @@ OAUTH_REFUSALS = {
 }
 
 
+# Added to the warning only for a stored token the server calls invalid_grant (RFC 6749: the
+# refresh token itself is bad). invalid_client and unauthorized_client point at the client id or
+# secret, where deleting the token would not help. "If it comes back": with rotation on, a token
+# the server returns may already have replaced the refused one.
+STORED_TOKEN_ADVICE = ("; if this warning comes back, edit the account and press Delete under "
+                       "Refresh token and save, or enter a new one")
+
+
 def oauth_code(exc):
     """The OAuth ``error`` of a refused answer when it is one of the fixed list,
     else ``""``. ``error_description`` is never read."""
@@ -2184,9 +2192,10 @@ class AuthSession(object):
                 self._refresh_token = None
                 self._report(logging.WARNING, "the %srefresh token of the account %s was refused "
                                               "(HTTP %d%s); getting a token with "
-                                              "auth_request_params instead"
+                                              "auth_request_params instead%s"
                              % ("stored " if stored else "", self.account, exc.status,
-                                ", " + code if code else ""))
+                                ", " + code if code else "",
+                                STORED_TOKEN_ADVICE if stored and code == "invalid_grant" else ""))
         if answer is None:
             how = "with auth_request_params"
             request = build_token_request(self.auth, secret, self.resolver)
