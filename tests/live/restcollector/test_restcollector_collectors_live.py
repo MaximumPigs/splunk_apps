@@ -310,6 +310,15 @@ def test_the_accounts_list_carries_the_form_schema_with_no_secret(splunk, accoun
     assert {"login_url", "username", "auth_header"} <= {s["name"] for s in login["settings"]}
 
 
+def test_the_username_help_names_basic_only_on_the_basic_form(splunk):
+    # #363: the sign-in form's help once said "For Basic it must not hold a colon."
+    answer = splunk.request("GET", "/services/restcollector/accounts")
+    helps = {t["id"]: next(s["help"] for s in t["settings"] if s["name"] == "username")
+             for t in answer["schema"]["types"] if t["id"] in ("basic", "login")}
+    assert helps == {"basic": "Required. The user name sent with the password. It must not hold a colon.",
+                     "login": "Required. The user name sent with the password."}
+
+
 # ------------------------------------------------- the collector form: read, create, update
 
 URL = "https://api.example.invalid/v1/items"

@@ -209,6 +209,16 @@ def test_the_servers_refusal_is_shown_in_the_form_and_the_typing_is_kept(open_vi
     assert accounts.stanza(name) is None
 
 
+def test_the_username_help_talks_about_the_colon_on_the_basic_form_only(open_view):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-authentication").select_option("basic")
+    expect(page.locator("#rc-f-username-help")).to_have_text(
+        "Required. The user name sent with the password. It must not hold a colon.")
+    page.locator("#rc-f-authentication").select_option("login")
+    expect(page.locator("#rc-f-username-help")).to_have_text("Required. The user name sent with the password.")
+
+
 # ----------------------------------------------- Google service account
 
 GOOGLE_SCOPE = "https://www.googleapis.com/auth/admin.directory.user.readonly"

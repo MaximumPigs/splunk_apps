@@ -527,6 +527,26 @@ def test_every_entry_has_a_label_help_kind_and_limit_the_page_can_draw():
             assert secret["kind"] in ("password", "json_key") and secret["max_chars"] == ac.MAX_SECRET_CHARS
 
 
+def _username_help(kind):
+    types = {t["id"]: t for t in ac.account_schema()["types"]}
+    return next(s for s in types[kind]["settings"] if s["name"] == "username")["help"]
+
+
+def test_the_username_help_names_the_colon_rule_only_where_it_applies():
+    # Basic joins the user name and password with a colon, so the endpoint refuses one that holds a colon;
+    # a sign-in account sends it in a body, so its form must not talk about Basic (#363).
+    assert _username_help("basic") == ("Required. The user name sent with the password. "
+                                       "It must not hold a colon.")
+    assert _username_help("login") == "Required. The user name sent with the password."
+    for kind in ("basic", "login"):
+        assert "Basic" not in _username_help(kind)
+    # Each help matches what the save does: Basic refuses a colon, a sign-in account takes one.
+    with pytest.raises(auth.core.SettingError):
+        auth.parse_account({"authentication": "basic", "username": "a:b"})
+    assert auth.parse_account({"authentication": "login", "username": "a:b",
+                               "login_url": "https://auth.example.test/x"}).username == "a:b"
+
+
 def test_the_rules_come_from_the_definitions_the_endpoint_checks_with():
     schema = ac.account_schema()
     assert schema["name_rule"] == ac.core.ACCOUNT_NAME_RULE and schema["name_max"] == 64

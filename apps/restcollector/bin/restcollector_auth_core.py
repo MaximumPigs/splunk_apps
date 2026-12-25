@@ -147,8 +147,7 @@ AUTH_TYPE_LABELS = {
 }
 ACCOUNT_FIELDS = {
     "username": {"label": "Username", "kind": "text", "max_length": MAX_USERNAME_LENGTH,
-                 "help": "Required. The user name sent with the password. For Basic it must not "
-                         "hold a colon."},
+                 "help": "Required. The user name sent with the password."},
     "login_url": {"label": "Sign-in URL", "kind": "url", "max_length": core.MAX_URL_LENGTH,
                   "help": "Required. The https:// URL the sign-in request is sent to (POST). It "
                           "takes no ${...} placeholders."},
@@ -337,7 +336,12 @@ ACCOUNT_FIELDS["token_location"] = {
 _IN_HEADER = {"token_location": ["header"]}
 
 # What a type shows differently from the other types that share the field.
-TYPE_FIELD_OVERRIDES = {"token": {
+TYPE_FIELD_OVERRIDES = {"basic": {
+    # Basic joins the user name and password with a colon, so save refuses one that holds a colon
+    # (parse_account); a sign-in account sends it in a body and takes any, so only this form says so.
+    "username": {"help": "Required. The user name sent with the password. It must not hold a "
+                         "colon."},
+}, "token": {
     "auth_header": {"when": _IN_HEADER,
                     "help": "The request header each collector request carries the token in, for "
                             "example X-API-Key. Blank uses Authorization."},

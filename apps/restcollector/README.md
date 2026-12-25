@@ -1227,7 +1227,8 @@ again.
 **`basic`.** An account with `authentication = basic` and `username`, and the secret `password`.
 Every request of a collector that uses it carries `Authorization: Basic ...`, built from the user
 name and the stored password, so an `Authorization` entry in that collector's `collect_headers` is
-refused (as with `login`, for its `auth_header`).
+refused (as with `login`, for its `auth_header`). The colon separates the user name from the password,
+so a `username` that holds one is refused when the account is saved; a `login` account has no such rule.
 
 ```
 [orders_api]
