@@ -231,3 +231,205 @@ def test_a_new_role_with_an_empty_default_app_makes_no_second_write():
                         raw_new_roles=[{"name": "fresh"}])
     assert all("defaultApp" not in fields for _name, fields in gateway.writes)
     assert [call for call in gateway.calls if call[0] == "update"] == []
+
+
+# ------------------------------------------------------------------ a deleted role's default app (item 360)
+# A role deleted outside Easy Admin leaves its user-prefs stanza, and splunkd gives a role created
+# again under that name the old default app (observed on 10.6.1). The fake gateway does the same
+# (``leftover``); Easy Admin clears it after the create unless a default app was staged.
+
+STARTS = ('the default app "launcher", which Splunk\'s user preferences kept from an earlier role '
+          'named "fresh"')
+CLEARED_LINE = ('role=fresh updated {"defaultApp": ""} (default app "launcher" kept in user '
+                'preferences from an earlier role of this name, cleared)')
+
+
+def create_fresh(gateway, *changes, **kwargs):
+    return core.submit_changes(gateway, list(changes) or [grant("fresh", "main")],
+                               raw_new_roles=kwargs.pop("raw_new_roles", [{"name": "fresh"}]),
+                               **kwargs)
+
+
+def default_app_writes(gateway):
+    return [fields for _name, fields in gateway.writes if "defaultApp" in fields]
+
+
+def test_a_new_role_does_not_start_with_the_default_app_a_deleted_role_left():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"})
+    summary = create_fresh(gateway)
+    assert gateway.writes[-1] == ("fresh", {"defaultApp": ""})
+    assert gateway.roles["fresh"]["defaultApp"] == ""
+    assert summary["results"] == [{"role": "fresh", "status": "created", "message": ""}]
+    assert summary["created"] == 1 and summary["failed"] == 0
+
+
+def test_a_new_role_with_not_set_staged_is_cleared_too():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"})
+    summary = create_fresh(gateway, setting("fresh", "defaultApp", "", ""))
+    assert gateway.roles["fresh"]["defaultApp"] == ""
+    assert summary["results"][0]["status"] == "created"
+
+
+def test_a_clone_does_not_start_with_the_default_app_a_deleted_role_left():
+    gateway = CreatingGateway({"user": {"defaultApp": ""}}, leftover={"fresh": "search"})
+    summary = create_fresh(gateway, grant("fresh", "main"),
+                           raw_new_roles=[{"name": "fresh", "clone_of": "user"}])
+    assert gateway.roles["fresh"]["defaultApp"] == ""
+    assert gateway.roles["fresh"]["capabilities"] == []   # still made exact: the five defaults are gone
+    assert summary["results"][0] == {"role": "fresh", "status": "created", "message": ""}
+
+
+def test_a_staged_default_app_is_written_once_and_no_empty_one_before_it():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"})
+    summary = create_fresh(gateway, setting("fresh", "defaultApp", "search", ""))
+    assert default_app_writes(gateway) == [{"defaultApp": "search"}]
+    assert gateway.roles["fresh"]["defaultApp"] == "search"
+    assert summary["results"][0]["status"] == "created"
+
+
+def test_a_role_without_a_leftover_makes_no_default_app_write():
+    gateway = CreatingGateway({"user": {}})
+    create_fresh(gateway)
+    assert default_app_writes(gateway) == []
+    assert [call for call in gateway.calls if call[0] == "update"] == []
+
+
+def test_the_clear_is_one_audit_line_and_not_in_the_message(caplog):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"})
+    with caplog.at_level(logging.INFO, logger="easyadmin"):
+        summary = create_fresh(gateway, user="alice")
+    assert summary["results"][0]["message"] == ""
+    lines = [r.getMessage() for r in caplog.records if "updated" in r.getMessage()]
+    assert lines == ["user=alice " + CLEARED_LINE]
+
+
+def test_a_refused_clear_says_what_the_role_starts_with_and_who_can_change_it(caplog):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"},
+                              refuse_default_app=["fresh"], prefs=[pref("fresh")])
+    with caplog.at_level(logging.WARNING, logger="easyadmin"):
+        summary = create_fresh(gateway, user="alice")
+    assert summary["results"] == [{"role": "fresh", "status": "error", "created": True, "message":
+                                   "Created, but it starts with %s, and it could not be cleared: %s"
+                                   % (STARTS, REASON)}]
+    assert "fresh" in gateway.roles and gateway.roles["fresh"]["defaultApp"] == "launcher"
+    assert summary["created"] == 0 and summary["failed"] == 1
+    warned = [r.getMessage() for r in caplog.records if "default app not saved" in r.getMessage()]
+    assert warned == ["user=alice role=fresh default app not saved: %s (default app \"launcher\" kept in "
+                      "user preferences from an earlier role of this name, not cleared)" % REASON]
+
+
+def test_a_refused_staged_default_app_does_not_speak_of_a_leftover(caplog):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"},
+                              refuse_default_app=["fresh"], prefs=[pref("fresh")])
+    with caplog.at_level(logging.WARNING, logger="easyadmin"):
+        create_fresh(gateway, setting("fresh", "defaultApp", "search", ""), user="alice")
+    warned = [r.getMessage() for r in caplog.records if "default app not saved" in r.getMessage()]
+    assert warned == ["user=alice role=fresh default app not saved: %s" % REASON]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"prefs": []},                                     # the acl lists nothing for the role
+    {"prefs": [], "prefs_error": core.GatewayError("down", status=500)},   # the acl cannot be read
+])
+def test_a_refused_clear_whose_reason_cannot_be_read_keeps_the_fallback_words(kwargs):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"},
+                              refuse_default_app=["fresh"], **kwargs)
+    message = create_fresh(gateway)["results"][0]["message"]
+    assert message.startswith("Created, but it starts with %s, and it could not be cleared: "
+                              "Splunk refused the default app for your account (" % STARTS)
+    assert message.endswith("which only some roles can write.")
+
+
+def test_a_clear_refused_for_another_reason_is_passed_on_as_it_is(monkeypatch):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"})
+
+    def refuse(name, fields):
+        if fields == {"defaultApp": ""}:
+            raise core.GatewayError("splunkd is busy", status=500)
+    original = gateway.update_role
+    monkeypatch.setattr(gateway, "update_role",
+                        lambda name, fields: refuse(name, fields) or original(name, fields))
+    message = create_fresh(gateway)["results"][0]["message"]
+    assert message == "Created, but it starts with %s, and it could not be cleared: splunkd is busy" % STARTS
+
+
+def test_a_skipped_import_and_a_refused_clear_are_one_message_in_that_order():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"}, refuse_create=["later"],
+                              refuse_default_app=["fresh"], prefs=[pref("fresh")])
+    summary = core.submit_changes(
+        gateway, [{"role": "fresh", "field": "imported_roles", "item": "later", "grant": True}],
+        raw_new_roles=[{"name": "fresh"}, {"name": "later"}])
+    message = summary["results"][0]["message"]
+    assert message == ("Created, but not everything was saved: it would import later, which could "
+                       "not be created. It also starts with %s, and it could not be cleared: %s"
+                       % (STARTS, REASON))
+
+
+def test_a_skipped_import_alone_keeps_its_message_when_the_clear_worked():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"}, refuse_create=["later"])
+    summary = core.submit_changes(
+        gateway, [{"role": "fresh", "field": "imported_roles", "item": "later", "grant": True}],
+        raw_new_roles=[{"name": "fresh"}, {"name": "later"}])
+    assert summary["results"][0]["message"] == ("Created, but not everything was saved: it would "
+                                                "import later, which could not be created.")
+    assert gateway.roles["fresh"]["defaultApp"] == ""
+
+
+def test_a_failed_finish_names_the_leftover_and_does_not_try_to_clear_it():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"}, refuse=["fresh"])
+    summary = create_fresh(gateway, raw_new_roles=[{"name": "fresh", "clone_of": "user"}])
+    result = summary["results"][0]
+    assert result["status"] == "error" and result["created"] is True
+    assert result["message"].startswith("Created, but not everything was saved: ")
+    assert result["message"].endswith(" It also starts with %s; it was not cleared." % STARTS)
+    assert default_app_writes(gateway) == []
+    assert gateway.roles["fresh"]["defaultApp"] == "launcher"
+
+
+def test_a_failed_finish_without_a_leftover_says_nothing_of_a_default_app():
+    gateway = CreatingGateway({"user": {}}, refuse=["fresh"])
+    result = create_fresh(gateway, raw_new_roles=[{"name": "fresh", "clone_of": "user"}])["results"][0]
+    assert "default app" not in result["message"]
+
+
+def test_a_failed_finish_with_a_default_app_staged_does_not_blame_the_leftover():
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": "launcher"}, refuse=["fresh"])
+    result = create_fresh(gateway, setting("fresh", "defaultApp", "search", ""),
+                          raw_new_roles=[{"name": "fresh", "clone_of": "user"}])["results"][0]
+    assert "It also starts with" not in result["message"]
+
+
+HOSTILE = [u"x" * 81, u'a "quoted" app', u"two\nlines", u"line separator", u"half \ud800 pair",
+           u"café ü"]
+
+
+@pytest.mark.parametrize("value", HOSTILE)
+@pytest.mark.parametrize("refuse", [False, True])
+def test_a_hostile_leftover_stays_short_and_on_one_log_line(value, refuse, tmp_path):
+    gateway = CreatingGateway({"user": {}}, leftover={"fresh": value},
+                              refuse_default_app=["fresh"] if refuse else [], prefs=[pref("fresh")])
+    path = tmp_path / "easyadmin.log"
+    handler = logging.FileHandler(str(path), encoding="utf-8")
+    handler.setFormatter(core.AuditFormatter("%(asctime)s %(levelname)s %(message)s"))
+    logger = logging.getLogger("easyadmin")
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        result = create_fresh(gateway, user="alice")["results"][0]
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        handler.close()
+    assert (result["created"] is True) if refuse else (result["status"] == "created")
+    shown = value[:80] + "..." if len(value) > 80 else value
+    log = path.read_text(encoding="utf-8")
+    if refuse:
+        assert shown in result["message"] and len(result["message"]) < 400
+        (line,) = [line for line in log.splitlines() if "default app not saved" in line]
+        assert line.endswith("not cleared)") and len(line) < 600
+    else:
+        (line,) = [line for line in log.splitlines() if "updated" in line]
+        assert "cleared)" in line and len(line) < 400
+    # one record per line: a newline, U+2028 or a lone surrogate in the value breaks none
+    assert all(line.split(" ", 3)[2] in ("INFO", "WARNING") for line in log.splitlines() if line)

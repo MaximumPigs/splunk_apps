@@ -515,7 +515,10 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   `schedule_rtsearch`, and its usual limits. What you tick and type before saving is added
   to those. Splunk gives the page no defaults before the role exists, so the setting
   fields of a new role start empty with the hint `Splunk default`; an empty field is not
-  sent.
+  sent. The one exception is the default app: when Splunk gives a new role a default app that a
+  deleted role of the same name left in user preferences and you staged none, Easy Admin clears it
+  after the create (see "Deleting roles"), so a role made with **Default app** `(not set)` has
+  none.
 - **A clone** starts with the ticks and settings set on the source role itself, on every
   tab, shown as unsaved changes you can edit before saving. Inherited values are not
   copied: the clone imports the same roles, and its row shades what they give, with the
@@ -637,7 +640,8 @@ page asks first, looks at what the role touches, and refuses what would lock som
     deleted. The message turns from a success into an information box, with `<role>: Deleted,
     but its default app ("<app>") is still in Splunk's user preferences: only roles that can
     write user preferences (admin) can remove it. A new role named "<role>" would start with it,
-    so check its default app if you create one.`
+    so check its default app if you create one.` This is about a role created elsewhere (in Settings
+    or through REST), or here by an account that cannot clear it (see below).
   - Splunk refuses to remove it: the same, with `Splunk did not remove it (<Splunk's reason>)`
     as the reason.
   - The entry cannot be read: `<role>: Deleted, but Easy Admin could not check whether Splunk
@@ -648,6 +652,22 @@ page asks first, looks at what the role touches, and refuses what would lock som
   Only the roles deleted by this save are cleaned up: preferences left by roles deleted earlier
   or elsewhere stay, because your account may not see every role that exists. The role's one
   `deleted` line in the app's log also says what happened to the default app.
+- **A role created here under such a name does not start with the old default app.** After the
+  create, Easy Admin reads the role back. When it has a default app and you staged none (or staged
+  `(not set)`), it is cleared with a write of its own, for a clone as well as a new role: the role
+  then has none, and the users who hold it get Splunk's system default. The result is the usual
+  `created`, with no extra line; the app's log has one `role=<role> updated {"defaultApp": ""}` line
+  that ends `(default app "<app>" kept in user preferences from an earlier role of this name,
+  cleared)`, which Recent changes shows as an applied role edit. A default app you staged is
+  written as chosen, with no clearing first. When your account cannot write user preferences, the
+  role is still created and the result is an error: `<role>: Created, but it starts with the default
+  app "<app>", which Splunk's user preferences kept from an earlier role named "<role>", and it
+  could not be cleared: only roles that can write user preferences (admin) can change a role's
+  default app.` (another refusal gives Splunk's own reason there). Ask someone who can write them
+  to change it. The app's log then has a `role=<role> default app not saved: ...` line that ends
+  `(default app "<app>" kept in user preferences from an earlier role of this name, not cleared)`. If finishing the role fails first, the message ends `It also starts with the
+  default app "<app>", ...; it was not cleared.` and no default app is written. The app's name is
+  cut to 80 characters in these messages.
 - **When Splunk answers an error to the delete.** Splunk was observed to answer HTTP 400
   (`got request for grantable roles of non-existing role=<name>`) to a user who deleted their
   own last role, and the role *was* deleted (and, as below, the user with it). So after any error
@@ -673,7 +693,10 @@ page asks first, looks at what the role touches, and refuses what would lock som
   app is still there after the role is deleted, and a role created again with that name, with no
   default app given, has the old one. An account that holds `edit_roles` and `edit_user` but not
   `admin_all_objects` can delete the role and read the object, and is refused with HTTP 403 when
-  it deletes it. The page removes the object where it can (above).
+  it deletes it. The page removes the object where it can (above). Writing an empty default app to
+  the role created again clears it: the role then reads `defaultApp` empty, the object keeps no
+  `default_namespace`, and a user who holds the role has `defaultAppSourceRole = system`. An
+  account that cannot write user preferences is refused that write with HTTP 403.
 - **`grantable_roles` of other roles, and the read and write permissions of objects, keep
   the name.** Nothing is edited for you: apart from the role's own default app, Easy Admin
   deletes the role and nothing else. On App
@@ -707,7 +730,9 @@ page asks first, looks at what the role touches, and refuses what would lock som
   is written afterwards, and a refusal of it is reported as `Created, but its default app was
   not saved: ...` (the role exists and nothing is sent again). A new role has no object to read
   the permission from, so its list is always enabled; if finishing the role fails first, its
-  default app is not attempted. When Splunk answers a **clone** with HTTP 403 (a user who holds only
+  default app is not attempted. The same refusal can come on the clear of a default app left by a
+  deleted role of the same name, and is reported as `Created, but it starts with the default app
+  ...` (see "Deleting roles"). When Splunk answers a **clone** with HTTP 403 (a user who holds only
   `edit_roles_grantable` cannot set a hidden attribute such as `srchIndexesDisallowed=_audit`), the
   message names the attributes the clone copied from its source with their values (long ones
   shortened), says the clone is not created without them because it would be more permissive than
