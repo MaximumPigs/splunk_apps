@@ -287,6 +287,8 @@ def read_action(line):
     ("WARNING user=admin role=r1 delete refused: status=403 x", "delete_role"),
     ("WARNING user=admin role=r1 delete refused: 1 user(s) hold only this role", "delete_role"),
     ('INFO user=admin role=r1 updated {"srchFilter": "user=evil action=delete"}', "edit_role"),
+    ('INFO user=admin role=r1 updated {"defaultApp": ""} (default app "launcher" kept in user preferences from an '
+     'earlier role of this name, cleared)', "edit_role"),
     ("WARNING user=admin role=r1 update refused: status=400 x", "edit_role"),
     ('INFO user=admin target=u1 updated {"roles": ["user"]}', "edit_user"),
     ("WARNING user=admin target=u1 failed: status=403 x", "edit_user"),

@@ -9,6 +9,7 @@ import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import expect
 
 from splk.rest import SplunkError
 
@@ -196,7 +197,7 @@ def test_an_object_that_cannot_be_toggled_shows_the_button_disabled_with_the_rea
         assert button.is_disabled()
         reason = page.locator(PANEL + " .ea-toggle-reason")
         assert reason.inner_text() == "Splunk cannot disable or enable objects of this type through its REST API."
-        assert reason.is_visible()
+        expect(reason).to_be_visible()
         # The bar says so too, for a selection of it.
         _object(page, name).locator(".ea-select").check()
         page.locator(ROOT + ' button[data-fid="disable-selected"]').click()
@@ -261,6 +262,8 @@ def test_the_state_filter_lists_only_disabled_objects_then_only_enabled_ones(ope
     page.locator(ROOT + ' button[data-fid="enable-selected"]').click()
     assert any(b.startswith("will be enabled") for b in _badges(_object(page, parked)))
     assert _object(page, parked).count() == 1
+    # A ticked object stays listed whatever the filters say (#358), so untick it before the next filter.
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
 
     _choose_state(page, "enabled")
     assert _object(page, parked).count() == 0 and _object(page, live).count() == 1

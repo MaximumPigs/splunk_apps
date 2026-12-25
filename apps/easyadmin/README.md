@@ -7,7 +7,8 @@ It has five pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
-  you like, on as many tabs as you like, then save them all at once. Roles
+  you like, on as many tabs as you like (or type a setting once and copy it to
+  the roles you tick), then save them all at once. Roles
   can be created, cloned and deleted in the same way.
 - **User management** shows every user against every role as checkboxes, and a
   table of their other settings (full name, email, time zone, default app),
@@ -83,6 +84,7 @@ Open **Easy Admin > Role management**.
 | **Hide internal indexes** | Ticked at first; not remembered between visits. Drawn only on a tab that has internal indexes (the Indexes tab). Hides the indexes Splunk marks as internal, those whose name starts with an underscore such as `_internal`; a wildcard such as `_*` is a grant, not an index, and stays. A column with an unsaved change stays on show. Untick it to tick or untick `_internal` and the others. |
 | **Hide disabled indexes** | Unticked at first; not remembered between visits. Drawn only on a tab that has a disabled index (the Indexes tab). Hides the index columns tagged **disabled** (Splunk is not indexing into them), ticked or not. A column with an unsaved change stays on show, and one that is also internal is counted under **Hide internal indexes**. The line beside the boxes says how many (`Hidden: 1 disabled index column(s).`); when the boxes leave no column, the grid names the boxes to untick. |
 | **The tick box in a column or row header** | On a checkbox tab, the box in a column's header ticks that column for every role shown, and the box in a role's name ticks every column shown for that role. If they are all ticked already, it unticks them. It is half-ticked when only some are ticked. It follows **Filter roles**, **Filter columns** and the hide boxes above, so roles and columns that are hidden are not touched, and the change is staged like any other until you save. On the Inheritance tab a role's own column is left out. It is disabled on a read-only page. |
+| **The tick box beside a role** (Providers, Restrictions, Resources) | Selects the role for **Copy to N selected** (see [below](#copying-a-value-to-selected-roles)). The box in the header selects every role shown, except those staged for deletion. Not shown on a read-only page. |
 | **Add a column by name** | On a checkbox tab, adds a column for a name no role holds yet, such as a wildcard (`web_*`) or an index that exists only on your indexers. Each added column shows an **x** before its name; see below. |
 | **New role...** | Opens a small form to stage a new role. See "Creating and cloning roles". Not shown on a read-only page. |
 | **Clone...** (beside a role's name) | Opens the same form to stage a role that starts from that role's own ticks and settings. Not shown on a read-only page. |
@@ -96,7 +98,7 @@ Open **Easy Admin > Role management**.
 | **x** beside a changed settings field | Discards that one change and puts back the value the page loaded; the other changes stay. |
 | **x** before the name of an added column | Removes that added column and every unsaved tick in it, under every attribute of the tab (on the Indexes tab, both Included and Default); the other changes and columns stay. A line says how many ticks went with it. |
 | A changed tick box | Click the box again: a box put back to its saved state is no longer a change. |
-| **Reload** | Fetches the current state again. Pending changes are kept. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
+| **Reload** | Fetches the current state again. Pending changes are kept; the ticks beside roles on the settings tabs are cleared. If the page cannot load at all, it shows Splunk's reason and a **Try again** button in place of the toolbar. If the roles cannot be read again after a save, the message keeps what the save did and adds that the table may show values from before it. |
 
 The app follows the theme set in your Splunk account preferences: **Light**,
 **Dark** or **Default System Theme**. With **Default System Theme**, which is
@@ -458,6 +460,42 @@ the other changes in the request. Before this, a negative limit reached
 splunkd, which refused that role's whole update after other roles were already
 written.
 
+### Copying a value to selected roles
+
+To give several roles the same setting on **Providers**, **Restrictions** or **Resources**, set it once
+and copy it. Tick the box at the left of each role that should get it (the box in the header ticks every
+role shown; it is half-ticked when only some are ticked, and ticking it when every one is ticked clears
+them). The three tabs share one selection, because their rows are the same roles. **Indexes**,
+**Capabilities** and **Inheritance** have no such boxes. Then set the value on one role and leave the
+field: under it a button reads **Copy to N selected**, where N is the number of ticked roles shown that
+the copy can reach, not counting the role you set it on. Press it and the same value is staged for each
+of them. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
+the review lists it. Nothing is sent until you press **Apply**.
+
+- The button appears only under a value that you have staged and the page accepts. A field showing
+  refused text, a field you have not changed (the values a clone starts with included) and a
+  **Default app** that is not an app your account can see have none, and there is none when no other
+  ticked role can get the value.
+- Only the value set on the role itself is copied, never what its `imported` line shows.
+- A role staged for deletion has a disabled box (hover it for why) and loses its tick; undoing the
+  deletion does not bring the tick back. A role staged with **New role** or **Clone** can be ticked and
+  can receive a copy, and a value you type on it can be copied.
+- Two kinds of ticked role are left out of N, and the message after the copy says so: for
+  **Default app**, a role whose default app your account cannot change; and for an empty list of
+  providers, a new role that is not a clone, because Splunk gives a new role every provider (`*`) and
+  an empty field on it is not sent.
+- An empty **Search filter** and the **(not set)** choice of **Default app** are values like any other:
+  copying one clears that setting for each ticked role.
+- The message says what was done, for example "Copied Standard user search limit 5 to 2 selected roles."
+  A role that already holds that value gets nothing staged, and the line says so ("1 already holds it, so
+  nothing was staged for it."). A ticked role that **Filter roles** hides is not counted and not changed;
+  the line says how many. The line goes as soon as you change what is staged. A value longer than 60
+  characters is cut with an ellipsis in it.
+- If a ticked role already had a different staged value or refused text in that field, the copied value
+  replaces it.
+- The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**,
+  a save and a change of tab keep them for the roles still listed.
+
 ### Creating and cloning roles
 
 **New role...** and **Clone...** stage a role like every other change: nothing reaches Splunk
@@ -477,7 +515,10 @@ until **Save**. A staged role is a row in the grid on every tab, with a dashed o
   `schedule_rtsearch`, and its usual limits. What you tick and type before saving is added
   to those. Splunk gives the page no defaults before the role exists, so the setting
   fields of a new role start empty with the hint `Splunk default`; an empty field is not
-  sent.
+  sent. The one exception is the default app: when Splunk gives a new role a default app that a
+  deleted role of the same name left in user preferences and you staged none, Easy Admin clears it
+  after the create (see "Deleting roles"), so a role made with **Default app** `(not set)` has
+  none.
 - **A clone** starts with the ticks and settings set on the source role itself, on every
   tab, shown as unsaved changes you can edit before saving. Inherited values are not
   copied: the clone imports the same roles, and its row shades what they give, with the
@@ -599,7 +640,8 @@ page asks first, looks at what the role touches, and refuses what would lock som
     deleted. The message turns from a success into an information box, with `<role>: Deleted,
     but its default app ("<app>") is still in Splunk's user preferences: only roles that can
     write user preferences (admin) can remove it. A new role named "<role>" would start with it,
-    so check its default app if you create one.`
+    so check its default app if you create one.` This is about a role created elsewhere (in Settings
+    or through REST), or here by an account that cannot clear it (see below).
   - Splunk refuses to remove it: the same, with `Splunk did not remove it (<Splunk's reason>)`
     as the reason.
   - The entry cannot be read: `<role>: Deleted, but Easy Admin could not check whether Splunk
@@ -610,6 +652,22 @@ page asks first, looks at what the role touches, and refuses what would lock som
   Only the roles deleted by this save are cleaned up: preferences left by roles deleted earlier
   or elsewhere stay, because your account may not see every role that exists. The role's one
   `deleted` line in the app's log also says what happened to the default app.
+- **A role created here under such a name does not start with the old default app.** After the
+  create, Easy Admin reads the role back. When it has a default app and you staged none (or staged
+  `(not set)`), it is cleared with a write of its own, for a clone as well as a new role: the role
+  then has none, and the users who hold it get Splunk's system default. The result is the usual
+  `created`, with no extra line; the app's log has one `role=<role> updated {"defaultApp": ""}` line
+  that ends `(default app "<app>" kept in user preferences from an earlier role of this name,
+  cleared)`, which Recent changes shows as an applied role edit. A default app you staged is
+  written as chosen, with no clearing first. When your account cannot write user preferences, the
+  role is still created and the result is an error: `<role>: Created, but it starts with the default
+  app "<app>", which Splunk's user preferences kept from an earlier role named "<role>", and it
+  could not be cleared: only roles that can write user preferences (admin) can change a role's
+  default app.` (another refusal gives Splunk's own reason there). Ask someone who can write them
+  to change it. The app's log then has a `role=<role> default app not saved: ...` line that ends
+  `(default app "<app>" kept in user preferences from an earlier role of this name, not cleared)`. If finishing the role fails first, the message ends `It also starts with the
+  default app "<app>", ...; it was not cleared.` and no default app is written. The app's name is
+  cut to 80 characters in these messages.
 - **When Splunk answers an error to the delete.** Splunk was observed to answer HTTP 400
   (`got request for grantable roles of non-existing role=<name>`) to a user who deleted their
   own last role, and the role *was* deleted (and, as below, the user with it). So after any error
@@ -635,7 +693,10 @@ page asks first, looks at what the role touches, and refuses what would lock som
   app is still there after the role is deleted, and a role created again with that name, with no
   default app given, has the old one. An account that holds `edit_roles` and `edit_user` but not
   `admin_all_objects` can delete the role and read the object, and is refused with HTTP 403 when
-  it deletes it. The page removes the object where it can (above).
+  it deletes it. The page removes the object where it can (above). Writing an empty default app to
+  the role created again clears it: the role then reads `defaultApp` empty, the object keeps no
+  `default_namespace`, and a user who holds the role has `defaultAppSourceRole = system`. An
+  account that cannot write user preferences is refused that write with HTTP 403.
 - **`grantable_roles` of other roles, and the read and write permissions of objects, keep
   the name.** Nothing is edited for you: apart from the role's own default app, Easy Admin
   deletes the role and nothing else. On App
@@ -669,7 +730,9 @@ page asks first, looks at what the role touches, and refuses what would lock som
   is written afterwards, and a refusal of it is reported as `Created, but its default app was
   not saved: ...` (the role exists and nothing is sent again). A new role has no object to read
   the permission from, so its list is always enabled; if finishing the role fails first, its
-  default app is not attempted. When Splunk answers a **clone** with HTTP 403 (a user who holds only
+  default app is not attempted. The same refusal can come on the clear of a default app left by a
+  deleted role of the same name, and is reported as `Created, but it starts with the default app
+  ...` (see "Deleting roles"). When Splunk answers a **clone** with HTTP 403 (a user who holds only
   `edit_roles_grantable` cannot set a hidden attribute such as `srchIndexesDisallowed=_audit`), the
   message names the attributes the clone copied from its source with their values (long ones
   shortened), says the clone is not created without them because it would be more permissive than
@@ -804,12 +867,29 @@ What the page can change, and what it deliberately cannot:
 | --- | --- | --- |
 | *(tick box on Settings)* | Nothing by itself | Selects the user for **Copy to N selected** (see [below](#copying-a-setting-to-selected-users)). The box in the header selects every user shown that you can change. Only with `edit_user`: without it the column is not drawn. |
 | Role checkboxes | `roles` | The whole list is written, built from the user's roles read again just before the write, so a role granted elsewhere in the meantime is kept. |
-| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London` (Splunk accepts anything in both, so the app checks them). |
+| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London`, capitals included (Splunk accepts anything in both, so the app checks them: see [Time zone and email](#time-zone-and-email)). |
 | **Unlock** (shown only on a locked-out user) | `locked-out=0` | Splunk cannot be told to lock an account, so only unlocking is offered. |
 | **Require a new password** | `force-change-pass=1` | A REST sign-in as the user is then refused with Splunk's message that a password change has been requested (Splunk Web's own change-password screen was not looked at). Splunk does not report that this is pending, so the box is clear again after a save. |
 
 Creating and deleting users, and setting passwords, are not on the page: no
 password is ever typed into it. Use **Settings > Users** for those.
+
+### Time zone and email
+
+The page checks both fields when you leave them, not while you first type. A value the app would
+refuse is marked, with a note under the field: `Not a time zone name. Enter one such as
+Europe/London, capitals included.` or `Not an email address. Enter one such as name@example.com.` It
+is not staged or counted in **Save** or the tab counts, has no **Copy to N selected** button, and a
+value you had staged earlier in that cell is dropped. When you save other changes, the review says
+`1 setting cannot be saved as typed and is not included:` and names each value left out. Once a value
+has been marked, the note follows your typing and goes as soon as the value is right. The text stays
+in the field across a tab change, **Reload** and a save of other changes (after a **Reload** it is
+checked again against what Splunk then holds). The **x** beside it puts the saved value back, as does
+**Discard changes**.
+
+An empty value is accepted (it clears the setting), and a badly formed value that Splunk already
+holds is not marked while you leave it as it is. The endpoint checks both again on **Apply**, and one
+bad value there refuses the whole save.
 
 **Your own account.** You may change your own roles. The review before
 a save then says "This changes the roles of your own account (name). Removing
@@ -865,9 +945,8 @@ the review lists it. Nothing is sent until you press **Apply**.
   is staged. A value longer than 60 characters is cut with an ellipsis in that line.
 - If a ticked user already had a different staged value or refused text in that field, the copied value
   replaces it.
-- A time zone or email address is checked when you press **Apply**, not when you type it, and one that is
-  refused refuses the whole save. Correct it on the user you set it on and copy again: the corrected value
-  replaces the refused one on the others.
+- A badly formed time zone or email address is marked when you leave the field and has no button (see
+  [Time zone and email](#time-zone-and-email)), so correct it before you copy it.
 - The ticks last until you press **Reload** or leave the page, and are never stored. **Discard changes**,
   a save and a change of tab keep them for the users still listed and editable.
 
@@ -1176,7 +1255,8 @@ page then shows Splunk's reason.
 
 The two pages share their controls and behave alike: the filters (**Filter roles** on both,
 **Filter users** and **Filter columns**), each applying after a short pause in typing; the hide
-boxes; the tick boxes in the headers; the x beside a staged change; **Export CSV**; **Reload**;
+boxes; the tick boxes in the headers; the tick boxes beside rows and **Copy to N selected** on the
+settings tabs; the x beside a staged change; **Export CSV**; **Reload**;
 **Discard changes**; the **Save** count; and your Splunk theme. If either page cannot load, it shows
 Splunk's reason and a **Try again** button, and its messages are announced to a screen reader. The
 filters carry a hover text saying what they match.
@@ -1189,8 +1269,9 @@ What differs, on purpose:
   tab has them.
 - The last-role guard, **Unlock**, **Require a new password** and the sign-in badges are only on
   User management, because roles have no such things.
-- The tick box per row and **Copy to N selected** are on User management's **Settings** tab (see
-  [Copying a setting to selected users](#copying-a-setting-to-selected-users)), not on Role management.
+- **Copy to N selected** on Role management serves three settings tabs with one selection (see
+  [Copying a value to selected roles](#copying-a-value-to-selected-roles)); User management has one
+  **Settings** tab (see [Copying a setting to selected users](#copying-a-setting-to-selected-users)).
 - The per-user view is on User management: click a user's name for what they get through all their
   roles (see [A user's effective access](#a-users-effective-access)). Role management shows the
   same question one role at a time, with the shaded cells and their reasons.
@@ -1222,6 +1303,7 @@ Splunk's own apps (Home, the Monitoring Console and the like) are hidden
 until you tick **Show Splunk's built-in apps**. Search & Reporting and
 Enterprise Security (`SplunkEnterpriseSecuritySuite`) are always shown with
 the installed apps, since that is where users keep their objects.
+Ticking or unticking the box makes a screen reader announce the new count, as the filters do.
 While you drag an object, a **Built-in apps** area lists the built-in apps
 that are hidden, as the **Hidden apps** area does for the others (see below).
 
@@ -1235,14 +1317,15 @@ added from the **Types** menu.
 
 | Control | What it does |
 | --- | --- |
-| **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When the name filter changes what is listed, a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. If some selected objects are then out of sight, the selection bar's sentence about them follows the count (for example "3 objects selected (2 hidden by the filters)."). |
+| **Filter objects by name** and **Types** | Narrow the objects in every box. **Types** is a drop-down of every type, with shortcuts for the common types, all and none. Apps with no matching object are hidden (see the next row). The list narrows once you pause typing for about a quarter of a second, and the field keeps focus and the cursor meanwhile. When the name filter changes what is listed, or a **Types** control does (a type's tick box, **Common types**, **All** or **None**; opening or closing the menu changes nothing and says nothing), a screen reader announces the new count (for example "Showing 3 apps and 12 objects (13 of 20 types).") without moving focus. An object you have ticked stays listed whatever this or any other filter says, so the count line adds how many of the listed objects are there only for that: "Showing 2 apps and 3 objects (13 of 20 types). 2 objects are listed only because they are selected." (one reads "1 object is listed only because it is selected."), and the announcement carries that sentence. "No objects match the filter ..." still shows when no object passes the filter, even though ticked ones are listed, and a box that lists only ticked objects counts "0 matches, plus 1 selected". Untick an object and its row stays where it is until the list is next redrawn (a keystroke in a filter, a sort, a menu), so rows do not jump under the pointer. |
 | **Owner** and **Sharing** | Two more menus beside **Types**, each a single choice that starts on **Any owner** and **Any sharing**. **Owner** lists the owners of the objects Splunk lists for you (case ignored, `nobody` included), and **Sharing** lists Private, This app and All apps, and System only when some object has it. They combine with the name filter, **Types**, **Filter apps by name** and the other switches, in Boxes and in Table. The count line and the announced count name them ("Showing 1 app and 2 objects (all types, owner alice, sharing Private)."), and when nothing matches the page says which filters are on. They match each object's *saved* owner and sharing: an object whose owner you have only staged to change with **Edit permissions** stays on show under its old owner until you Apply, so it does not vanish mid-task. A staged clone follows the owner and sharing of the object it copies. After Apply or Reload the menus keep their choice, even when that owner no longer owns anything (the page then says nothing matches, so you can see the re-owning worked). The **Owner** menu is at most 200px wide, so a long owner name is cut short with an ellipsis (the open list shows every name in full); hovering over the menu shows the chosen owner's whole name before its explanation ("Owner: <name>. ..."), and choosing **Any owner** or **Owner no longer exists** takes it away again. |
-| **State** | A third menu after **Sharing**, a single choice that starts on **Any state**: **Disabled** lists only the objects whose `disabled` setting is on (the grey `disabled` badge), so you can review what was parked and re-enable it, and **Enabled** lists the rest. It combines with the other filters in Boxes and in Table, and the count line says it ("Showing 1 app and 3 objects (all types, state Disabled)."). It tests each object's *saved* state, as **Owner** and **Sharing** test theirs: an object you have only staged to enable stays on the **Disabled** list until you Apply, so it does not vanish mid-task, and a staged disable or enable that the menu keeps out of view is counted in the box's "hidden by the filters" line. A staged clone follows the state of the object it copies. Field extractions, field aliases, calculated fields and automatic lookups have no disabled setting in Splunk, so they are always on the **Enabled** list. After Apply or Reload the menu keeps its choice. To re-enable what you find: choose **Disabled**, tick the objects (select all in a box ticks what is shown), **Enable**, then Apply. |
+| **State** | A third menu after **Sharing**, a single choice that starts on **Any state**: **Disabled** lists only the objects whose `disabled` setting is on (the grey `disabled` badge), so you can review what was parked and re-enable it, and **Enabled** lists the rest. It combines with the other filters in Boxes and in Table, and the count line says it ("Showing 1 app and 3 objects (all types, state Disabled)."). It tests each object's *saved* state, as **Owner** and **Sharing** test theirs: an object you have only staged to enable stays on the **Disabled** list until you Apply, so it does not vanish mid-task, and a staged disable or enable that the menu keeps out of view (on an object that is not ticked) is counted in the box's "hidden by the filters" line. A staged clone follows the state of the object it copies. Field extractions, field aliases, calculated fields and automatic lookups have no disabled setting in Splunk, so they are always on the **Enabled** list. After Apply or Reload the menu keeps its choice. To re-enable what you find: choose **Disabled**, tick the objects (select all in a box ticks what is shown), **Enable**, then Apply. |
 | **Owner no longer exists** | An entry at the top of the **Owner** menu that finds objects owned by someone who is not among the users Splunk lists, for example a shared report whose author has left (an owner who is gone also reads "name (no longer exists)" in the list, so you can pick one person). `nobody` and `splunk-system-user` are never counted. The entry is offered only to a caller who holds both `edit_user` and `admin_all_objects` and whose users list loaded: Splunk lists only the caller's own user without `edit_user`, and only the users the caller may grant with `edit_user` alone, so for anyone else every other owner would wrongly read as gone. Without it the menu's tooltip says which capabilities are needed. To re-own what you find: choose **Owner no longer exists**, tick the objects (select all in a box ticks what is shown), **Edit permissions**, set **Owner**, then Apply. **Limit:** Splunk stops listing the *private* objects of a deleted user altogether (on 10.6 they came back when the same account was created again), so this page cannot find them. Find a leaver's private objects first (Owner = them, Sharing = Private), re-own or share them, and only then delete the account. Objects shared with an app or all apps stay listed after their owner is deleted. |
-| **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, and a new or clone box, always stay on show. |
+| **Hide apps with no matching objects** | Ticked at first; not remembered between visits. Hides the box of every app that would list no object, with or without a filter applied, and the summary line says how many are hidden. That includes an empty or newly created app: drag onto the **Hidden apps** area (see below) to reach it, or untick the box. An app with staged changes, a new or clone box, and an app that holds a ticked object, always stay on show. Ticking or unticking it makes a screen reader announce the new count, as the filters do, also when the count comes out the same. |
 | **View: Boxes \| Table** | Boxes (the default) draws one box per app, for moving objects between apps. **Table** draws the same filtered objects as one sortable table. Not remembered between visits: the page always opens in Boxes. Every filter, and the staged changes, apply to both. See [The table view](#the-table-view). |
-| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
-| The tick box in an app's title | Selects every object shown in that app (after the filters). It is half-ticked when only some are selected. In the Table view, the box in the header does the same for every row shown (at most 1000). |
+| **Filter apps by name** | Shows only the apps whose name or label contains the text. An app with staged changes stays on show, and so does an app that holds a ticked object: when it is on show only for that (the filter or the built-in apps box would hide it), its box lists just the ticked objects and counts them as "2 selected", so one tick in a large built-in app does not list the whole app. An app the filter hides can still take a drop: it is listed in the **Hidden apps** area while you drag (in **Built-in apps** for a built-in app that **Show Splunk's built-in apps** hides). Like the object filter, it applies after a short pause in typing, and a screen reader then announces the new count in the same way. |
+| The tick box in an app's title | Selects every object shown in that app, the ticked ones a filter would hide included (it acts on every row drawn). It is half-ticked when only some are selected. In the Table view, the box in the header does the same for every row shown (at most 1000). |
+| **Show selected only** | Drawn in the selection bar, beside the count, only while something is selected; unticked at first and not remembered between visits. Ticked, it lists only the selected objects, whatever the filters say, in only the apps that hold one (Boxes and Table). The name, **Types**, **Owner**, **Sharing**, **State**, **Filter apps by name**, **Show Splunk's built-in apps** and **Hide apps with no matching objects** controls are disabled with their values kept (their hover text says to turn the switch off), and the count line reads "Showing only the selected objects: 3 objects in 2 apps. Turn off "Show selected only" to use the filters again." Unticked again, the filtered list is back as it was. Staged changes to objects that are not selected are not drawn: one line says how many ("1 staged deletion is not listed: only the selected objects are shown."), the toolbar still counts them, and staged new apps and staged app permissions show only when the app holds a selected object. Apps that are not drawn can still take a drop through the **Hidden apps** and **Built-in apps** areas while you drag. The switch turns itself off when nothing is selected any more (**Clear selection**, unticking the last object by its box, an app's select-all, the Table header or a Shift range, or an **Apply** or **Reload** that removes the selected objects), and the filters are usable again. After a tick that ends it, focus stays on the box if its row is still drawn, else it moves to **Filter objects by name**, as it does after **Clear selection**. It works from the keyboard (Tab to it, Space), and a screen reader hears the new count line each time it is ticked or unticked, and when it turns itself off: "Nothing selected." and the count line of the filtered list, after what an Apply or Reload says, if anything (a Shift range says "3 objects unticked; nothing selected." before the count line instead). |
 | Drag an object onto another app's box | Stages a move, or a copy for an object that ships in a default folder (which cannot be moved). Hold Ctrl (Cmd on a Mac) while dropping to copy instead. Dragging a ticked object takes every ticked object. While you drag, and only if **Filter apps by name** or **Hide apps with no matching objects** has hidden an app that can take objects, a **Hidden apps** area appears at the bottom centre of the window. Hold the dragged objects over it and it lists the hidden apps; drop on one as on its box (the app's box then shows, with the staged change). Likewise, while **Show Splunk's built-in apps** is unticked, a **Built-in apps** area beside it lists the hidden built-in apps that can take objects, including those the name filter hides, with its own list opening on hover. Hovering an area opens its list above the row, as a panel of columns as wide as the window allows; only one list is open at a time, so entering the other area closes it. When the list does not fit, a **▲ N more apps** strip shows at its top and a **▼ N more apps** strip at its bottom while there is more that way: hold the dragged objects over a strip and the list scrolls, with no wheel needed. While a details panel is open, the areas and their list stay to the left of it. Both areas go when the drag ends. They are for the pointer: with the keyboard, **To app...** and the details panel list every app. |
 | Tick objects, then **To app...** and **Move** or **Copy** | Stages a move or a copy without dragging. **Move** copies the objects that cannot be moved, as a drop does, and says so. |
 | **Edit permissions** | Opens a panel to set sharing, owner, and read and write roles on every ticked object. Fields left unchanged keep each object's own value. |
@@ -1279,8 +1362,11 @@ The filters narrow what a box lists, but a clone copies every type. Staged
 copies, moves, clones and deletions that the **Types** menu, **Owner**, **Sharing**, **State** or the name filter keep out
 of a box are counted in a line at its foot ("1 staged copy and 1 staged move
 are hidden by the filters."): a copy or move in the box it is going to, a move
-away ("1 staged move away") and a deletion in the box the object is in. A box
-that has such changes stays on show whatever the app filter says.
+away ("1 staged move away") and a deletion in the box the object is in. A change staged on a ticked
+object is not counted there, because the object is listed. A box
+that has such changes stays on show whatever the app filter says. With **Show selected only** on, the
+changes of objects that are not selected are summed in one line under the boxes instead ("1 staged
+deletion is not listed: only the selected objects are shown."), since the filters hid nothing.
 
 ### The table view
 
@@ -1288,7 +1374,7 @@ that has such changes stays on show whatever the app filter says.
 private object", "all disabled reports") without scrolling through the boxes. It lists
 the objects the boxes would list under the same filters (the name filter, **Types**,
 **Owner**, **Sharing**, **State**, **Filter apps by name**, the built-in apps box and **Hide apps with no matching
-objects**), one row each, with the same summary line above it.
+objects**) and the objects you have ticked, whatever those filters say, one row each, with the same summary line above it.
 
 | Column | Shows |
 | --- | --- |
@@ -1302,7 +1388,7 @@ objects**), one row each, with the same summary line above it.
 
 Click a column's name to sort by it, ascending; click it again for descending. The
 sorted column shows an arrow, and a screen reader is told ("Sorted by Owner,
-descending."), followed by the selection bar's sentence when some selected objects are out of sight.
+descending."), followed by the selection bar's sentence when some selected objects are not shown in the table (past its 1000 rows).
 Names, types, apps and owners sort character by character, ignoring case (so `a10` sorts before `a2`);
 **Sharing** sorts Private, This app, All apps, System; **State** puts rows with a staged
 change first, then disabled ones, then the rest. A staged clone's owner and sharing are not known yet, so it
@@ -1316,11 +1402,11 @@ A staged move shows as one row, in the app the object is going to, with its `mov
 badge (the struck-through row of the box is not repeated). A staged clone is a row of its
 own, in italics, with `clone of <name>`; its owner and sharing show a dash, because
 Splunk sets them when the clone is made. A staged deletion's name is struck through. Staged
-changes that the filters hide are counted in a line under the table.
+changes that the filters hide (or **Show selected only**, see above) are counted in a line under the table.
 
 The table draws at most 1000 rows. Beyond that it says `Showing the first 1000 of N
 objects; narrow them with the filters.` above the table and draws the first 1000 in the
-chosen order; when some of the rows it leaves out have a staged change, the message says how many and to sort by State. When nothing matches, the page says so instead of drawing an empty table.
+chosen order; when some of the rows it leaves out have a staged change, the message says how many and to sort by State. With **Show selected only** on the filters are disabled, so the message reads `Showing the first 1000 of N selected objects; sort by another column, or the other way, to see the rest.` and does not mention them. When nothing matches, the page says so instead of drawing an empty table.
 
 **Selecting in the table.** Each row has a tick box, labelled with the object's type and name
 (`Select search macro <name>`), and the box in the header ticks every row shown. The table uses the
@@ -1344,20 +1430,22 @@ tick every row between.`
 - The header box acts on the rows drawn: after every filter, and at most the first 1000 (its label
   then reads `Select all 1000 objects shown`). It is half-ticked when only some of them are ticked.
   Unticking it unticks those rows only.
-- An object you ticked that a filter later hides stays selected, and the bar still counts it, as in
-  Boxes. The bar then says how many are out of sight, for example `3 objects selected (2 hidden by the
-  filters)`, because its buttons act on every selected object, hidden or not. The note counts an
-  object as hidden when the name, owner, sharing or state filter, the type menu, the app filter or the
-  built-in apps box keeps it off the page, and goes away when the filters show it again.
-- A ticked object can also sort past the 1000 rows drawn, for example when you tick every row shown
+- An object you ticked that a filter later would hide stays selected **and listed**, in Boxes and in the
+  Table (its app too, see **Filter apps by name**). The count line says how many rows are there only for
+  that ("2 objects are listed only because they are selected."), and unticking one leaves its row in place
+  until the list is next redrawn. The select-all boxes act on every row drawn, so they include these rows,
+  and unticking them clears these too.
+- A ticked object can sort past the 1000 rows drawn, for example when you tick every row shown
   and then sort the other way. The bar says how many, for example `1000 objects selected (3 not shown
-  in the table)`, because its buttons act on those too. An object the filters hide is counted as
-  hidden only, never in both notes. Boxes has no such limit, so it has no such note.
-- A screen reader hears the bar's sentence, notes included, after the new count when **Filter objects by
-  name**, **Filter apps by name**, **Owner**, **Sharing** or **State** changes what is listed, and after
-  "Sorted by ..." when you sort, but only while some selected objects are out of sight. The announcement
-  after a Shift-click range then ends with that sentence too, for example `2 objects unticked; 1 object
-  selected (1 hidden by the filters).`
+  in the table)`, because its buttons act on those too. **Show selected only** brings them into view, up
+  to 1000 at a time. Boxes has no such limit, so it has no such note. The bar never says objects are
+  hidden by the filters: a ticked object is always listed.
+- A screen reader hears the new count line, with its "listed only because they are selected" sentence,
+  after **Filter objects by name**, **Filter apps by name**, **Owner**, **Sharing**, **State**, a **Types** control
+  (a type's tick box, **Common types**, **All** or **None**), **Show Splunk's built-in apps** or
+  **Hide apps with no matching objects** changes what is listed, followed by the bar's note when some selected objects are past the table's cap. After
+  "Sorted by ..." it hears the cap note only. The announcement after a Shift-click range is the range
+  and the count of selected objects, for example `4 objects ticked; 4 objects selected.`
 - A staged clone is not an object yet, so its row has an empty cell instead of a tick box.
 - Nothing can be dragged from the table; use **To app...**.
 
@@ -2207,7 +2295,10 @@ POST /services/easyadmin/users
 
 `GET` returns `can_edit` (the caller holds `edit_user`), `user_name` (the
 caller), `roles` (every role the caller may see, with its `imported_roles`),
-`apps`, `fields` (the settings table's columns) and `users`. Each user has
+`apps`, `fields` (the settings table's columns) and `users`. The `tz` and `email` fields carry
+`pattern`, a JavaScript regular expression for the shape `POST` requires, and `tz` also `names`, the
+time zone names the search head's Python knows (absent when it knows none, and then only the shape is
+required). The page checks a typed value against these; `POST` checks it again. Each user has
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
@@ -2464,7 +2555,8 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   Splunk Cloud Platform (including the system users it holds, and what
   `sc_admin` may edit), nor on 9.3. Time zone names are checked by the app
   against the names the search head's Python knows, not by Splunk. Where that
-  Python has no time zone data, only the shape of the name is checked.
+  Python has no time zone data, only the shape of the name is checked, on the
+  page and by the endpoint alike.
 - Field extractions, field aliases, calculated fields, automatic lookups, source type renaming,
   lookup table files, alert actions, data models, navigation menus and prebuilt panels cannot be
   disabled or enabled here, nor can a dashboard that ships in an app's default folder (see

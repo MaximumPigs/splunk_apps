@@ -146,6 +146,21 @@ def test_each_text_field_tells_the_page_how_long_it_may_be():
     assert limits == {"realname": 1023, "email": 1023, "tz": 1023, "defaultApp": None}
 
 
+def test_the_time_zone_and_email_fields_tell_the_page_what_is_accepted(monkeypatch):
+    """Item 357: the page marks a value the server would refuse as the field is left."""
+    monkeypatch.setattr(users_core, "_TIME_ZONES", [frozenset(("Europe/London", "Asia/Tokyo", "UTC"))])
+    fields = dict((f["name"], f) for f in model({})["fields"])
+    assert sorted(n for n, f in fields.items() if "pattern" in f) == ["email", "tz"]
+    assert fields["tz"]["names"] == ["Asia/Tokyo", "Europe/London", "UTC"]
+    assert [n for n, f in fields.items() if "names" in f] == ["tz"]
+
+
+def test_no_time_zone_names_are_sent_when_the_host_knows_none(monkeypatch):
+    monkeypatch.setattr(users_core, "_TIME_ZONES", [frozenset()])
+    tz = [f for f in model({})["fields"] if f["name"] == "tz"][0]
+    assert "names" not in tz and tz["pattern"]
+
+
 def test_can_edit_needs_the_edit_user_capability():
     assert model({}, user_capabilities=("edit_user",))["can_edit"] is True
     assert model({}, user_capabilities=("list_all_users",))["can_edit"] is False
@@ -464,6 +479,18 @@ def test_the_audit_line_names_roles_and_fields_but_never_values(caplog):
     assert any("user=alice" in l and "target=u" in l and "power" in l and "email" in l
                for l in lines)
     assert not any("secret@example.com" in l for l in lines)
+
+
+@pytest.mark.parametrize("field, value", [("tz", "Europe/Lundon"), ("tz", "europe/london"), ("email", "nope")])
+def test_a_bad_time_zone_or_email_sent_past_the_page_is_refused_with_400_and_nothing_written(field, value,
+                                                                                         monkeypatch):
+    """Item 357: the page's check is a convenience; the endpoint refuses the whole save itself."""
+    monkeypatch.setattr(users_core, "_TIME_ZONES", [frozenset(("Europe/London",))])
+    gateway = FakeGateway({"u": user_content()})
+    body = json.dumps({"changes": [role_change("u", "power"), setting("u", field, value, "")]})
+    status, payload = users_core.handle_request("POST", body, gateway, user="alice")
+    assert status == 400 and "u" in payload["messages"][0]["text"]
+    assert gateway.writes == []
 
 
 def test_nothing_is_written_when_any_change_is_malformed():

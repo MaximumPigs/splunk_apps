@@ -168,6 +168,14 @@ def test_a_bad_time_zone_and_email_are_refused(splunk, target_user):
         assert error.value.status == 400, field
 
 
+def test_the_model_sends_the_time_zone_names_and_email_rule_the_page_checks_by(splunk):
+    """Item 357: the names come from the zone data of Splunk's own Python, not this machine's."""
+    fields = {f["name"]: f for f in _model(splunk)["fields"]}
+    assert fields["tz"]["pattern"] and fields["email"]["pattern"]
+    assert "Europe/London" in fields["tz"]["names"] and "Not/AZone" not in fields["tz"]["names"]
+    assert "names" not in fields["email"] and "pattern" not in fields["realname"]
+
+
 def test_a_value_splunk_cannot_store_is_refused_before_anything_is_written(splunk, target_user, role_a):
     """splunkd stores at most 1023 characters in realname, email and tz, counted as characters
     (item 163). The endpoint refuses a longer one for the whole save, with the length in the

@@ -404,8 +404,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
 
     // ---------------------------------------------------------------- copy to selected rows
     //
-    // Index management and User management tick rows and copy one row's staged setting to them.
-    // The counting and the words live here so the two pages cannot drift. A row is anything with a
+    // Index, User and Role management tick rows and copy one row's staged setting to them.
+    // The counting and the words live here so the pages cannot drift. A row is anything with a
     // ``name``; the nouns ("selected index", "selected users") are each page's.
 
     function plural(count, one, many) {
@@ -443,8 +443,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     }
 
     // The header box of the tick column, and its words. ``one`` / ``many`` name what the rows are.
-    function setSelectAllBox($box, stats, one, many) {
-        var none = 'No ' + one + ' shown can be changed by your account';
+    // ``none`` says why it is disabled when no row shown can be ticked (default: the account may not).
+    function setSelectAllBox($box, stats, one, many, none) {
+        none = none || 'No ' + one + ' shown can be changed by your account';
         $box.each(function () { setSelectBox(this, stats.ticked, stats.eligible); });
         $box.attr({
             title: stats.eligible ? 'Select every ' + one + ' shown that you can change' : none,

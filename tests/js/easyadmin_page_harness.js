@@ -601,7 +601,12 @@ class JQ {
         this.each(function () { this.setAttribute(name, value); });
         return this;
     }
-    removeAttr(name) { this.each(function () { this.removeAttribute(name); }); return this; }
+    removeAttr(names) {
+        // jQuery removes every name in a space-separated list.
+        var list = String(names).split(/\s+/).filter(Boolean);
+        this.each(function () { var el = this; list.forEach(function (n) { el.removeAttribute(n); }); });
+        return this;
+    }
     prop(name, value) {
         if (name && typeof name === 'object') {
             var self = this;

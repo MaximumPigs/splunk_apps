@@ -181,7 +181,8 @@ def test_a_settings_tab_and_a_redraw_never_keep_a_highlight(role_page, child):
     assert page.locator(ROOT + " col.ea-col-hover, " + ROOT + " .ea-col-hover").count() == 0
     page.locator(ROOT + " .ea-role-filter").fill("")
     _open_tab(page, "Restrictions")
-    cell = page.locator(ROOT + " table.ea-settings tbody td").first
+    # Not the first cell of the row: that is the tick box beside the role.
+    cell = page.locator(ROOT + " table.ea-settings tbody td.ea-setting-cell").first
     cell.hover()
     cell.locator("input").focus()
     assert page.locator(ROOT + " .ea-col-hover").count() == 0

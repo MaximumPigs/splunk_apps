@@ -1095,3 +1095,77 @@
     outline: 2px solid var(--ea-fg);
     outline-offset: 2px;
 }
+
+/* The tick column on the settings tabs (only for an account that can edit roles) is the first
+   sticky column and the name column sticks beside it, so both stay put when the table scrolls
+   sideways: the name's left is the tick column's width. */
+#easyadmin-roles .ea-table th.ea-select-head,
+#easyadmin-roles .ea-table td.ea-select-cell {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    box-sizing: border-box;
+    width: 36px;
+    min-width: 36px;
+    max-width: 36px;
+    padding: 4px 0;
+    text-align: center;
+    vertical-align: top;
+    background: var(--ea-head);
+}
+
+#easyadmin-roles .ea-table th.ea-select-head {
+    z-index: 3;
+    vertical-align: bottom;
+}
+
+#easyadmin-roles .ea-table.ea-has-select th.ea-role,
+#easyadmin-roles .ea-table.ea-has-select th.ea-name-head {
+    left: 36px;
+}
+
+#easyadmin-roles .ea-select-head input,
+#easyadmin-roles .ea-select-cell input {
+    margin: 0;
+}
+
+#easyadmin-roles .ea-select-cell input:disabled,
+#easyadmin-roles .ea-select-head input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* "Copy to N selected" under a staged value. Splunk styles .btn-link, so it takes its colours from
+   the palette; 24 px high is the smallest target WCAG 2.5.8 accepts. */
+#easyadmin-roles .ea-copy-selected {
+    display: inline-block;
+    min-height: 24px;
+    margin: 2px 0 0;
+    padding: 0 2px;
+    border: none;
+    background: transparent;
+    color: var(--ea-fg);
+    font-size: 12px;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+#easyadmin-roles .ea-copy-selected[hidden] {
+    display: none;
+}
+
+#easyadmin-roles .ea-copy-selected:hover:not(:disabled) {
+    background: var(--ea-hover);
+}
+
+#easyadmin-roles .ea-copy-selected:focus-visible,
+#easyadmin-roles .ea-select-head input:focus-visible,
+#easyadmin-roles .ea-select-cell input:focus-visible {
+    outline: 2px solid var(--ea-fg);
+    outline-offset: 1px;
+}
+
+#easyadmin-roles .ea-copy-selected:disabled {
+    cursor: not-allowed;
+    color: var(--ea-muted);
+}

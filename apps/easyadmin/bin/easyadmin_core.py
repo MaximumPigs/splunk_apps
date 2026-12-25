@@ -1292,6 +1292,21 @@ def _create_new_roles(gateway, new_roles, plan, new_names, user, results):
     return created, failed
 
 
+def _cut(value):
+    """An outside value for a message or a log line: at most ``_REFUSAL_VALUE_CHARS`` long."""
+    return value[:_REFUSAL_VALUE_CHARS] + "..." if len(value) > _REFUSAL_VALUE_CHARS else value
+
+
+def _leftover_text(role, value):
+    """The default app a new role was given from an earlier role's user preferences, as words.
+
+    One text for every message about it, so they cannot drift. ``value`` is cut: it comes from a
+    conf file. It is quoted, and the response carries it JSON-encoded like every message.
+    """
+    return ('the default app "%s", which Splunk\'s user preferences kept from an earlier role named "%s"'
+            % (_cut(value), role))
+
+
 # Said when a clone was created but making it exact failed: splunkd's defaults may still be on it.
 _FINISH_NOTE = (" The new role may hold the five capabilities Splunk gives every new role "
                 "(edit_own_objects, list_all_objects, run_collect, run_mcollect, schedule_rtsearch): "
@@ -1306,10 +1321,18 @@ def _finish_new_role(gateway, name, info, plan, failed_new, user="unknown"):
     not be more permissive than its source). A plain new role keeps splunkd's defaults and only
     gains what is still to add. Imports of roles that could not be created are dropped and said.
     The staged default app is written last, on its own (see ``_write_default_app``).
+
+    The role is read back first. A default app it already has, when none was staged, is the one
+    splunkd gives a role created again under the name of a deleted role, from the user preferences
+    that role left behind (observed on 10.6.1). It is cleared with an empty write of its own, and a
+    refusal (an account that cannot write user preferences) is reported with the role left created.
+    After a failed finish it is named but not cleared, as a staged default app is not attempted.
     """
     skipped = [item for item in info["later"] if item in failed_new]
+    leftover = ""
     try:
         content = gateway.get_role(name)
+        leftover = as_text(content.get(DEFAULT_APP_FIELD)) if not _staged_default_app(plan, name) else ""
         staged = _staged_matrix(plan, name, set(info["later"]) | set(failed_new))[0]
         update = OrderedDict()
         matrix = plan.get(name, {"matrix": {}})["matrix"]
@@ -1326,19 +1349,42 @@ def _finish_new_role(gateway, name, info, plan, failed_new, user="unknown"):
         if update:
             gateway.update_role(name, update)
     except GatewayError as error:
-        return {"role": name, "status": "error", "created": True,
-                "message": "Created, but not everything was saved: %s%s" % (error, _FINISH_NOTE
-                                                                           if info["clone"] else "")}
+        message = "Created, but not everything was saved: %s%s" % (error, _FINISH_NOTE
+                                                                  if info["clone"] else "")
+        if leftover:
+            message += " It also starts with %s; it was not cleared." % _leftover_text(name, leftover)
+        return {"role": name, "status": "error", "created": True, "message": message}
     app = _staged_default_app(plan, name)
-    refused = _write_default_app(gateway, name, app, True)[0] if app else None
+    refused = None
+    clearing = bool(leftover) and not app   # a refusal is then about clearing, not about a staged one
+    if app:
+        refused = _write_default_app(gateway, name, app, True)[0]
+    elif leftover:
+        refused = _write_default_app(gateway, name, "", False)[0]
+        if refused is None:
+            # json.dumps: the value comes from a conf file and must not break or forge a line.
+            logger.info("user=%s role=%s updated %s (default app %s kept in user preferences from "
+                        "an earlier role of this name, cleared)", user, name,
+                        json.dumps({DEFAULT_APP_FIELD: ""}), json.dumps(_cut(leftover)))
     if refused is not None:
-        logger.warning("user=%s role=%s default app not saved: %s", user, name, refused)
+        # A refused clear names the default app the role keeps: the log is the only lasting record
+        # that the role starts with an earlier role's app, and no default app was asked for.
+        logger.warning("user=%s role=%s default app not saved: %s%s", user, name, refused,
+                       " (default app %s kept in user preferences from an earlier role of this name, "
+                       "not cleared)" % json.dumps(_cut(leftover)) if clearing else "")
     if skipped:
         message = ("Created, but not everything was saved: it would import %s, "
                    "which could not be created." % ", ".join(skipped))
-        if refused is not None:
+        if refused is not None and clearing:
+            message += (" It also starts with %s, and it could not be cleared: %s"
+                        % (_leftover_text(name, leftover), refused))
+        elif refused is not None:
             message += " Its default app was not saved either: %s" % refused
         return {"role": name, "status": "error", "created": True, "message": message}
+    if refused is not None and clearing:
+        return {"role": name, "status": "error", "created": True,
+                "message": "Created, but it starts with %s, and it could not be cleared: %s"
+                           % (_leftover_text(name, leftover), refused)}
     if refused is not None:
         return {"role": name, "status": "error", "created": True,
                 "message": "Created, but its default app was not saved: %s" % refused}
@@ -1377,7 +1423,8 @@ def _remove_default_app(gateway, role):
     """Remove the default app splunkd keeps for a role that has just been deleted.
 
     splunkd leaves the stanza [role_<name>] in user-prefs behind, and a role created again under
-    that name gets the old default app back (observed on 10.6.1). Only this role's stanza is
+    that name gets the old default app back (observed on 10.6.1; Easy Admin's own create clears
+    it again, see ``_finish_new_role``). Only this role's stanza is
     touched: sweeping up others could remove the default app of a role this account cannot see.
 
     Returns ``(state, message, note)``: ``state`` is "removed", "left" or None (there is no default
@@ -1509,6 +1556,8 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_new_roles=None, raw
     Order: every new role is created (one POST each); each is then finished (matrix lists made
     exact, imports of other new roles added); then the existing roles are changed. A new role can
     therefore be imported by an existing one, or import another new one, in the same save.
+    A new role that splunkd gave a default app from a deleted role of the same name, with none
+    staged, has it cleared.
 
     Checkbox changes are deltas: each existing role is re-read just before its write and only the
     submitted items are altered, so an edit made elsewhere since the page loaded is not

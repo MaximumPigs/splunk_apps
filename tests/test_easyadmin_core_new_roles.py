@@ -19,6 +19,9 @@ class CreatingGateway(FakeGateway):
     def __init__(self, *args, **kwargs):
         self.refuse_create = set(kwargs.pop("refuse_create", ()))
         self.hidden_hold = set(kwargs.pop("hold", ()))  # names splunkd holds that the caller cannot see
+        # {name: app}: the default app a deleted role of that name left in user preferences. splunkd
+        # gives it to a role created again with no default app (observed on 10.6.1, item 360).
+        self.leftover = dict(kwargs.pop("leftover", {}))
         super(CreatingGateway, self).__init__(*args, **kwargs)
         self.calls = []
 
@@ -39,6 +42,8 @@ class CreatingGateway(FakeGateway):
         content = dict(fields)
         content["capabilities"] = DEFAULTS + [c for c in core.as_list(fields.get("capabilities"))
                                               if c not in DEFAULTS]
+        if name in self.leftover and not fields.get("defaultApp"):
+            content["defaultApp"] = self.leftover[name]
         self.writes.append((name, dict(fields)))
         self.roles[name] = content
 

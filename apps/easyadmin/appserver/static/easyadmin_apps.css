@@ -180,6 +180,24 @@
     margin: 0;
 }
 
+/* The filters while "Show selected only" is on: they keep their values and cannot be used. Splunk styles inputs
+   by tag, so the colours come from the palette (muted text on the page's own surface) in both themes, not
+   from its disabled look, and the pointer says why nothing happens. */
+#easyadmin-apps .ea-toolbar input[type="text"]:disabled,
+#easyadmin-apps .ea-toolbar select:disabled,
+#easyadmin-apps .ea-toolbar .ea-types-button:disabled {
+    color: var(--ea-muted);
+    background: var(--ea-head);
+    border-color: var(--ea-border);
+    cursor: not-allowed;
+}
+
+#easyadmin-apps .ea-toolbar .ea-check.ea-disabled,
+#easyadmin-apps .ea-toolbar .ea-check.ea-disabled input {
+    color: var(--ea-muted);
+    cursor: not-allowed;
+}
+
 #easyadmin-apps .ea-actions {
     margin-left: auto;
     display: inline-flex;
