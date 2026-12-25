@@ -50,6 +50,7 @@ require([
     var size = common.size;
     var el = common.el;
     var quoted = common.quoted;
+    var redrawAfterPress = common.afterPress($root);
     var quotedList = common.quotedList;
     var requestLimit = common.requestLimit;
     var megabytes = common.megabytes;
@@ -204,6 +205,9 @@ require([
         tableSort: { column: 'name', dir: 'asc' },
         // Not remembered between page loads, like showBuiltin (owner's decision).
         hideEmpty: true,       // hide apps that list no object, with or without a filter applied
+        // "Show selected only": list just the ticked objects, whatever the filters say. Not remembered between
+        // page loads, and turned off by render() whenever nothing is selected (see there).
+        selectedOnly: false,
         panel: null,          // {mode: 'object', key}, {mode: 'bulk'}, {mode: 'appperms', app} or {mode: 'newapp', cloneOf, draft}
         busy: false,
         message: null,         // {kind: 'error' | 'success' | 'info', lines: [..]}
@@ -1321,8 +1325,9 @@ require([
         return words.join(', ');
     }
 
-    // The one test of whether an object is on show, so boxes, table, hidden-change counts and
-    // select-all cannot disagree. Owner, sharing and state are the object's saved ones: an object whose
+    // Whether an object PASSES THE FILTERS (name, Types, Owner, Sharing, State): the test the counts and the
+    // "No objects match" message use. Whether its row is drawn is listed() below, which also keeps a ticked
+    // object on show. Owner, sharing and state are the object's saved ones: an object whose
     // owner is staged to change, or whose Enable is staged, would vanish mid-task if the staged value were matched.
     function matches(obj) {
         if (!state.types[obj.type]) { return false; }
@@ -1339,6 +1344,19 @@ require([
         var source = state.byKey[clone.source] || {};
         return matches({ type: clone.type, name: clone.name, owner: source.owner, sharing: source.sharing,
             disabled: source.disabled });
+    }
+
+    // The one test of whether an object's row is drawn, so boxes, table, hidden-change counts and
+    // select-all cannot disagree. A ticked object always is, whatever the filters say (#358), and with
+    // "Show selected only" on only a ticked object is. The ticked rows that fail the filters are the ones
+    // the count line calls "listed only because they are selected".
+    function listed(obj) {
+        return state.selectedOnly ? !!state.selected[obj.key] : matches(obj) || !!state.selected[obj.key];
+    }
+
+    // A staged clone cannot be ticked, so only the filters list it, and not with "Show selected only" on.
+    function cloneListed(clone) {
+        return !state.selectedOnly && cloneMatches(clone);
     }
 
     function appMatches(app) {
@@ -1367,7 +1385,7 @@ require([
     function objectsByApp() {
         var map = newMap();
         $.each(state.data.objects, function (i, obj) {
-            if (!matches(obj)) { return; }
+            if (!listed(obj)) { return; }
             var app = appOf(obj);
             (map[app] = map[app] || []).push(obj);
             var pending = state.pending[obj.key];
@@ -1380,7 +1398,7 @@ require([
         });
         $.each(keys(state.clones), function (i, key) {
             var clone = state.clones[key];
-            if (cloneMatches(clone)) {
+            if (cloneListed(clone)) {
                 (map[clone.app] = map[clone.app] || []).push({ clone: clone });
             }
         });
@@ -1388,8 +1406,8 @@ require([
         return map;
     }
 
-    // App name -> {copy, move, out, del, clone}: the staged changes the filters keep out
-    // of its list. A copy and a move are counted where the object is going, a
+    // App name -> {copy, move, out, del, clone}: the staged changes the filters (or "Show selected only")
+    // keep out of its list. A copy and a move are counted where the object is going, a
     // move away and a deletion where it is (a move is in both boxes). A clone
     // copies every type whatever the Types menu and name filter show, so the box
     // counts these instead of listing them (a clone can stage up to 2000, and
@@ -1402,7 +1420,7 @@ require([
         }
         $.each(state.data.objects, function (i, obj) {
             var pending = state.pending[obj.key];
-            if (!pending || matches(obj)) { return; }
+            if (!pending || listed(obj)) { return; }
             if (pending.copyTo) { count(pending.copyTo, 'copy'); }
             if (pending.moveTo) { count(pending.moveTo, 'move'); count(obj.app, 'out'); }
             if (pending.del) { count(obj.app, 'del'); }
@@ -1410,13 +1428,15 @@ require([
         });
         $.each(keys(state.clones), function (i, key) {
             var clone = state.clones[key];
-            if (!cloneMatches(clone)) { count(clone.app, 'clone'); }
+            if (!cloneListed(clone)) { count(clone.app, 'clone'); }
         });
         return map;
     }
 
     // "2 staged copies, 1 staged move, 1 staged move away and 1 staged deletion are hidden by the filters."
-    function hiddenStagedText(entry) {
+    // With "Show selected only" on the filters hid nothing and are disabled, so the words do not blame them:
+    // "1 staged copy is not listed: only the selected objects are shown."
+    function hiddenStagedText(entry, selectedOnly) {
         var parts = [];
         if (entry.copy) { parts.push(plural(entry.copy, 'staged copy', 'staged copies')); }
         if (entry.move) { parts.push(plural(entry.move, 'staged move')); }
@@ -1426,7 +1446,8 @@ require([
         if (entry.toggle) { parts.push(plural(entry.toggle, 'staged disable or enable', 'staged disables or enables')); }
         var total = entry.copy + entry.move + entry.out + entry.del + entry.clone + entry.toggle;
         var head = parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0];
-        return head + (total === 1 ? ' is' : ' are') + ' hidden by the filters.';
+        return head + (total === 1 ? ' is' : ' are') +
+            (selectedOnly ? ' not listed: only the selected objects are shown.' : ' hidden by the filters.');
     }
 
     // The object filter and type menu narrow objects, not apps: every app
@@ -1447,13 +1468,31 @@ require([
     // `drop`, kept apart from `empty` and `builtin` because those count what the
     // switch and the tick box hid (the summary and the "No apps match" messages
     // say so), which an app the name filter hides is not.
+    // A ticked object is never hidden by any of these (#358): an app the app filter or the built-in box would
+    // hide, but that holds a ticked object, is on show too, and its box lists just the ticked objects
+    // (``only`` names such apps; the caller cuts their rows). Listing the whole of it would let one tick in a
+    // large built-in app flood the page.
+    // "Show selected only" is the other way round: every app without a real ticked row goes to the drop
+    // areas, staged changes or not, and nothing is counted as hidden by the switch or the filters (the
+    // sentences about those would blame controls that are disabled).
     // Returns {shown: apps to draw, empty: apps the switch hid, builtin: built-in
-    // apps the tick box hid, drop: {empty, builtin}: the apps each area lists}.
+    // apps the tick box hid, drop: {empty, builtin}: the apps each area lists, only: {app name: true}}.
     function appsOnShow(byApp, hidden) {
         var empty = [];
         var builtin = [];
+        var only = newMap();
         var drop = { empty: [], builtin: [] };
+        function holdsTicked(app) {
+            return $.grep(byApp[app.name] || [], function (item) {
+                return !item.ghostOf && !item.clone && state.selected[item.key];
+            }).length > 0;
+        }
         var shown = $.grep(appList(), function (app) {
+            if (state.selectedOnly) {
+                if (holdsTicked(app)) { return true; }
+                (app.builtin && !state.showBuiltin ? drop.builtin : drop.empty).push(app);
+                return false;
+            }
             if (app.pending) { return true; }   // staged: always on show, whatever the filters say
             if (state.appAcls[app.name]) { return true; }   // likewise its staged permissions
             if (hidden && hidden[app.name]) { return true; }
@@ -1464,10 +1503,12 @@ require([
             }
             if (!appMatches(app)) {
                 // Hidden by the app filter: in no count, but still a drop target.
+                if (holdsTicked(app)) { only[app.name] = true; return true; }
                 (app.builtin && !state.showBuiltin ? drop.builtin : drop.empty).push(app);
                 return false;
             }
             if (app.builtin && !state.showBuiltin) {
+                if (holdsTicked(app)) { only[app.name] = true; return true; }
                 builtin.push(app);
                 drop.builtin.push(app);
                 return false;
@@ -1480,7 +1521,7 @@ require([
             }
             return true;
         });
-        return { shown: shown, empty: empty, builtin: builtin, drop: drop };
+        return { shown: shown, empty: empty, builtin: builtin, drop: drop, only: only };
     }
 
     function targetApps() {
@@ -1571,6 +1612,9 @@ require([
     var $body = el('div', 'ea-body');
 
     var HIDE_EMPTY_LABEL = 'Hide apps with no matching objects';
+    var SELECTED_ONLY_LABEL = 'Show selected only';
+    // The title of every filter while "Show selected only" is on and they are disabled.
+    var FILTER_OFF_TITLE = 'Turn off ' + quoted(SELECTED_ONLY_LABEL) + ' to use this filter.';
 
     // The drop areas for hidden apps. Created once and kept in the page from the
     // first render, hidden by CSS: they are shown from a timer after a drag
@@ -1593,9 +1637,11 @@ require([
     };
     var hiddenTargets = { empty: [], builtin: [] };   // apps in each area that take a drop, from the last grid drawn
     var gridCount = '';        // "Showing N apps and M objects (...)." of the last grid drawn, for announceCount()
-    // What the last selection bar drawn said about selected objects out of sight, else ''. The bar is not a
+    // What the last selection bar drawn said about selected objects out of sight (past the table's cap), else ''. The bar is not a
     // live region (it would be read on every tick), so what announceCount() speaks repeats it.
     var unseenNote = '';
+    // render() turned "Show selected only" off because nothing is selected any more; it says so once it is drawn.
+    var selectedOnlyEnded = false;
     var countTimer = null;
     var lastStatus = '';       // what announce() last wrote, to compare with instead of the DOM (see announce())
     var lastAlert = '';
@@ -1803,25 +1849,30 @@ require([
 
     function renderToolbar() {
         var $bar = el('div', 'ea-toolbar');
-        $bar.append(el('input', 'ea-filter').attr({
+        // Every filter, disabled with its value kept, while "Show selected only" is on.
+        function offWhileSelectedOnly($control) {
+            if (state.selectedOnly) { $control.prop('disabled', true).attr('title', FILTER_OFF_TITLE); }
+            return $control;
+        }
+        $bar.append(offWhileSelectedOnly(el('input', 'ea-filter').attr({
             type: 'text', placeholder: 'Filter objects by name', 'aria-label': 'Filter objects by name',
             'data-fid': 'filter'
         }).val(state.filterDraft).on('input', function () {
             state.filterDraft = $(this).val();
             filterSoon();
-        }));
+        })));
 
         $bar.append(renderTypeMenu());
         $bar.append(renderOwnerMenu(), renderSharingMenu(), renderStateMenu());
 
-        $bar.append(el('input', 'ea-app-filter').attr({
+        $bar.append(offWhileSelectedOnly(el('input', 'ea-app-filter').attr({
             type: 'text', placeholder: 'Filter apps by name', 'aria-label': 'Filter apps by name',
             title: 'Hidden apps can still take a drop: drag objects over the "Hidden apps" area.',
             'data-fid': 'app-filter'
         }).val(state.appFilterDraft).on('input', function () {
             state.appFilterDraft = $(this).val();
             filterSoon();
-        }));
+        })));
 
         var $builtin = el('label', 'ea-check');
         $builtin.append(el('input').attr({ type: 'checkbox', 'data-fid': 'builtin' })
@@ -1840,6 +1891,11 @@ require([
             }));
         $builtin.attr('title', 'Built-in apps can still take a drop: drag objects over the "Built-in apps" area.');
         $hideEmpty.attr('title', 'Hides apps whose box would list no object. Hidden apps can still take a drop: drag objects over the "Hidden apps" area.');
+        if (state.selectedOnly) {
+            $.each([$builtin, $hideEmpty], function (i, $label) {
+                $label.addClass('ea-disabled').attr('title', FILTER_OFF_TITLE).find('input').prop('disabled', true);
+            });
+        }
         $hideEmpty.append(document.createTextNode(' ' + HIDE_EMPTY_LABEL));
         $bar.append($hideEmpty);
         $bar.append(renderViewSwitch());
@@ -1898,6 +1954,7 @@ require([
             onChange($(this).val());
             renderFilterResults();
         });
+        if (state.selectedOnly) { $select.prop('disabled', true).attr('title', FILTER_OFF_TITLE); }
         return $select;
     }
 
@@ -1970,7 +2027,7 @@ require([
             shown + ' of ' + total)).attr({
             type: 'button', 'aria-expanded': state.typesOpen ? 'true' : 'false',
             'aria-controls': 'ea-types-menu', 'data-fid': 'types-button'
-        }).append(el('span', 'ea-caret').attr('aria-hidden', 'true')).on('click', function () {
+        }).prop('disabled', state.selectedOnly).attr(state.selectedOnly ? { title: FILTER_OFF_TITLE } : {}).append(el('span', 'ea-caret').attr('aria-hidden', 'true')).on('click', function () {
             state.typesOpen = !state.typesOpen;
             render();
         }));
@@ -2008,34 +2065,16 @@ require([
     // those are depends on the filters and the sort, so renderGrid empties it and renderTable fills it.
     var pastCap = newMap();
 
-    // How many selected objects are not on show, and why: ``hidden`` by the filters (matches) or the app
-    // filter and built-in switch, ``cut`` for those that pass them but sort past the table's cap. The
-    // bar's buttons act on every selected object, seen or not, so the bar says how many are not. Each
-    // object goes through matches() and appsOnShow(), the tests that draw the page, so the count cannot
-    // disagree with it, and is counted once. Walking the selection is O(selected); the O(model)
-    // appsOnShow runs only when a selected object's app is one the app filter or built-in switch hides,
-    // because a box with staged changes stays on show whatever those say.
+    // How many selected objects the table, as last drawn, left out past MAX_TABLE_ROWS. Every other selected
+    // object is drawn (a ticked object is listed whatever the filters say), so this is the only way one is out
+    // of sight. The bar's buttons act on every selected object, seen or not, so the bar says how many are not.
+    // Walking the selection is O(selected).
     function unseenSelected() {
-        var shownApps = null;
-        var hiddenCount = 0;
         var cutCount = 0;
         $.each(keys(state.selected), function (i, objKey) {
-            var obj = state.byKey[objKey];
-            if (!obj) { return; }
-            if (!matches(obj)) { hiddenCount += 1; return; }
-            var app = state.apps[appOf(obj)];
-            if (app && (!appMatches(app) || (app.builtin && !state.showBuiltin))) {
-                if (!shownApps) {
-                    shownApps = newMap();
-                    $.each(appsOnShow(objectsByApp(), hiddenStagedByApp()).shown, function (j, shown) {
-                        shownApps[shown.name] = true;
-                    });
-                }
-                if (!shownApps[app.name]) { hiddenCount += 1; return; }
-            }
             if (pastCap[objKey]) { cutCount += 1; }
         });
-        return { hidden: hiddenCount, cut: cutCount };
+        return cutCount;
     }
 
     function renderSelectionBar() {
@@ -2055,12 +2094,21 @@ require([
                 'another app (hold Ctrl, or Cmd on a Mac, to copy instead of moving).'));
             return $bar;
         }
-        var unseen = unseenSelected();
-        var summary = plural(count, 'object') + ' selected' +
-            (unseen.hidden ? ' (' + unseen.hidden + ' hidden by the filters)' : '') +
-            (unseen.cut ? ' (' + unseen.cut + ' not shown in the table)' : '');
-        if (unseen.hidden || unseen.cut) { unseenNote = ' ' + summary + '.'; }
+        var cut = unseenSelected();
+        var summary = plural(count, 'object') + ' selected' + (cut ? ' (' + cut + ' not shown in the table)' : '');
+        if (cut) { unseenNote = ' ' + summary + '.'; }
         $bar.append(el('strong', null, summary));
+        // A native tick box in a label: the visible text names it, so no aria-label (it would have to repeat it).
+        var $only = el('label', 'ea-check ea-selected-only').attr('title', 'Lists only the ticked objects, whatever the filters say.');
+        $only.append(el('input').attr({ type: 'checkbox', 'data-fid': 'selected-only' })
+            .prop('checked', state.selectedOnly).on('change', function () {
+                state.selectedOnly = this.checked;
+                state.typesOpen = false;
+                render();
+                announceCount(gridCount + unseenNote);
+            }));
+        $only.append(document.createTextNode(' ' + SELECTED_ONLY_LABEL));
+        $bar.append($only);
         var $target = appOptions(el('select', 'ea-move-target').attr({ 'aria-label': 'Move or copy selected objects to app',
             'data-fid': 'move-target' }), '', 'To app...');
         $bar.append($target);
@@ -2128,6 +2176,9 @@ require([
             .on('click', function () {
                 state.selected = newMap();
                 render();
+                // The button goes with the selection: focus moves to the first filter, not to the page body.
+                var active = document.activeElement;
+                if (!active || !$root[0].contains(active)) { focusFid('filter'); }
             }));
         return $bar;
     }
@@ -2390,7 +2441,9 @@ require([
         return li;
     }
 
-    function renderApp(app, objects, hiddenStaged) {
+    // ``shape``: {pinned: how many of its real rows are listed only because they are ticked, only: the app is
+    // on show only for them}.
+    function renderApp(app, objects, hiddenStaged, shape) {
         var $box = el('section', 'ea-app').attr({ 'data-app': app.name, 'aria-label': 'App ' + app.label });
         if (!app.target) { $box.addClass('ea-app-fixed'); }
         if (app.pending) { $box.addClass('ea-app-new'); }
@@ -2449,9 +2502,12 @@ require([
         // counted apart: a clone's box holds only copies, and "0 objects" alone
         // reads as an empty box.
         var staged = objects.length - real.length;
-        $meta.append(el('span', null, (objectFilterOn() ?
-            plural(real.length, 'match', 'matches') : plural(real.length, 'object')) +
-            (staged ? ', ' + staged + ' staged' : '')));
+        // A filter counts what passes it, and says how many more are there for being ticked. A box that lists only
+        // ticked objects (the switch, or an app a filter hides) just says so.
+        var count = state.selectedOnly || shape.only ? real.length + ' selected' : objectFilterOn() ?
+            plural(real.length - shape.pinned, 'match', 'matches') + (shape.pinned ? ', plus ' + shape.pinned + ' selected' : '') :
+            plural(real.length, 'object');
+        $meta.append(el('span', null, count + (staged ? ', ' + staged + ' staged' : '')));
         if (app.pending) {
             $meta.append(el('span', 'ea-badge ea-badge-changed', app.cloneOf ? 'clone of ' + app.cloneOf : 'new app'));
         }
@@ -2697,10 +2753,13 @@ require([
                 var cut = rows.slice(MAX_TABLE_ROWS);
                 $.each(cut, function (i, row) { if (row.obj) { pastCap[row.obj.key] = true; } });
                 var staged = $.grep(cut, function (row) { return row.state === 0; }).length;
+                // With "Show selected only" on the filters are disabled: do not advise them.
                 $wrap.append(el('p', 'ea-message ea-info', 'Showing the first ' + MAX_TABLE_ROWS + ' of ' +
-                    rows.length + ' objects; narrow them with the filters.' + (staged ? ' ' +
+                    rows.length + (state.selectedOnly ?
+                        ' selected objects; sort by another column, or the other way, to see the rest.' :
+                        ' objects; narrow them with the filters.') + (staged ? ' ' +
                     plural(staged, 'row with a staged change is', 'rows with staged changes are') +
-                    ' not shown; sort by State to see them.' : '')));
+                    ' not shown; sort by State to see ' + (staged === 1 ? 'it.' : 'them.') : '')));
             }
             var table = setAttrs(node('table', 'ea-objtable'), {
                 'data-sort': state.tableSort.column + ':' + state.tableSort.dir
@@ -2716,7 +2775,7 @@ require([
             $wrap.append($(node('div', 'ea-table-scroll')).append(table));
         }
         var left = hiddenStagedTotal(hidden);
-        if (left) { $wrap.append(el('p', 'ea-muted ea-hidden-staged-line', hiddenStagedText(left))); }
+        if (left) { $wrap.append(el('p', 'ea-muted ea-hidden-staged-line', hiddenStagedText(left, state.selectedOnly))); }
         return $wrap;
     }
 
@@ -2726,6 +2785,12 @@ require([
         var hidden = hiddenStagedByApp();
         var onShow = appsOnShow(byApp, hidden);
         var apps = onShow.shown;
+        // An app on show only because it holds a ticked object lists just those (and their staged rows).
+        $.each(keys(onShow.only), function (i, name) {
+            byApp[name] = $.grep(byApp[name], function (item) {
+                return item.ghostOf ? state.selected[item.ghostOf.key] : state.selected[item.key];
+            });
+        });
         // Kept for the drag code: the apps the filters hid that can take a drop,
         // so dragstart does not rebuild the model of thousands of objects.
         hiddenTargets = {
@@ -2737,25 +2802,42 @@ require([
         var $wrap = el('div', 'ea-grid-wrap').attr({ 'data-filter': state.filter, 'data-app-filter': state.appFilter,
             'data-owner-filter': state.ownerFilter, 'data-sharing-filter': state.sharingFilter,
             'data-state-filter': state.stateFilter });
-        var builtinHidden = $.grep(state.data.apps, function (app) {
-            return app.builtin && !state.showBuiltin && appMatches(app);
-        }).length;
+        // The built-in apps the box actually hid: one on show for a ticked object or a staged change is not hidden.
+        var builtinHidden = onShow.builtin.length;
         var typeCount = shownTypeCount();
+        // ``shown``: every object row drawn. ``pinned``: those drawn only because they are ticked (they fail the
+        // filters, or their app is on show only for them). Only ticked objects are tested, so this stays cheap.
         var shown = 0;
+        var pinned = 0;
+        var pinnedByApp = newMap();
         $.each(apps, function (i, app) {
-            // Staged copies do not exist yet, so they are not counted.
-            shown += $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf && !item.clone; }).length;
+            var real = $.grep(byApp[app.name] || [], function (item) { return !item.ghostOf && !item.clone; });
+            shown += real.length;
+            pinnedByApp[app.name] = onShow.only[app.name] ? real.length : $.grep(real, function (obj) {
+                return state.selected[obj.key] && !matches(obj);
+            }).length;
+            pinned += pinnedByApp[app.name];
         });
+        var matched = shown - pinned;
         var allTypes = typeCount === state.data.types.length;
         var extra = filterWords(false);
         extra = extra ? ', ' + extra : '';
         var countText = 'Showing ' + plural(apps.length, 'app') + ' and ' + plural(shown, 'object') + ' (' +
             (allTypes ? 'all types' : typeCount + ' of ' + state.data.types.length + ' types') + extra + ').';
+        if (state.selectedOnly) {
+            // The filters are off while this is on: say what is listed, and how to get them back.
+            countText = 'Showing only the selected objects: ' + plural(shown, 'object') + ' in ' +
+                plural(apps.length, 'app') + '. Turn off ' + quoted(SELECTED_ONLY_LABEL) + ' to use the filters again.';
+        } else if (pinned) {
+            // Part of the count line, so a filter's announcement says it too: the filter must not look broken.
+            countText += ' ' + plural(pinned, 'object is', 'objects are') + ' listed only because ' +
+                (pinned === 1 ? 'it is' : 'they are') + ' selected.';
+        }
         gridCount = countText;
         var summary = countText;
         if (builtinHidden) {
             summary += ' ' + plural(builtinHidden, 'built-in app is', 'built-in apps are') +
-                ' hidden; tick "Show Splunk\'s built-in apps" to see them.';
+                ' hidden; tick "Show Splunk\'s built-in apps" to see ' + (builtinHidden === 1 ? 'it.' : 'them.');
         }
         if (onShow.empty.length) {
             summary += ' ' + plural(onShow.empty.length, 'app with no matching objects is',
@@ -2763,9 +2845,11 @@ require([
                 ' hidden; untick ' + quoted(HIDE_EMPTY_LABEL) + ' to see ' + (onShow.empty.length === 1 ? 'it.' : 'them.');
         }
         $wrap.append(el('p', 'ea-muted ea-summary', summary));
-        if (!typeCount) {
+        if (state.selectedOnly) {
+            // Nothing to say about types or matches: the filters are not in use.
+        } else if (!typeCount) {
             $wrap.append(el('p', 'ea-message ea-info', 'No object types are selected. Choose some under "Types".'));
-        } else if (objectFilterOn() && !shown) {
+        } else if (objectFilterOn() && !matched) {
             // The name filter alone keeps its sentence; with Owner, Sharing or State the filters are listed.
             var named = !menuFilterOn() ?
                 'No objects match the filter ' + quoted(state.filter) : 'No objects match the filters: ' + filterWords(true);
@@ -2787,8 +2871,15 @@ require([
         }
         if (state.view === 'table') { return $wrap.append(renderTable(apps, byApp, hidden, allTypes)); }
         var $grid = el('div', shown >= LARGE_GRID_ROWS ? 'ea-grid ea-grid-large' : 'ea-grid');
-        $.each(apps, function (i, app) { $grid.append(renderApp(app, byApp[app.name] || [], hidden[app.name])); });
-        return $wrap.append($grid);
+        $.each(apps, function (i, app) {
+            // With "Show selected only" on, one summed line under the grid says what is not listed, as the Table does.
+            $grid.append(renderApp(app, byApp[app.name] || [], state.selectedOnly ? null : hidden[app.name],
+                { pinned: pinnedByApp[app.name], only: !!onShow.only[app.name] }));
+        });
+        $wrap.append($grid);
+        var left = state.selectedOnly ? hiddenStagedTotal(hidden) : null;
+        if (left) { $wrap.append(el('p', 'ea-muted ea-hidden-staged-line', hiddenStagedText(left, true))); }
+        return $wrap;
     }
 
     // ---------------------------------------------------------------- panel
@@ -4578,6 +4669,10 @@ require([
     }
 
     function render() {
+        // "Show selected only" lists nothing once nothing is selected (Clear selection, an Apply or Reload that
+        // took the objects away): turn it off here, so every path that redraws the page does, and the filters
+        // are enabled again. The paths that only tick (selectionChanged) do it there.
+        if (state.selectedOnly && !size(state.selected)) { state.selectedOnly = false; selectedOnlyEnded = true; }
         common.applyTheme($root);
         if (!$body[0].parentNode) {
             // First render: replace the view's "Loading..." text with the
@@ -4588,6 +4683,7 @@ require([
         flushFilters();
         var snap = snapshot();
         $body.empty();
+        var statusBefore = lastStatus;
         announce();
         if (!state.data) {
             $body.append(renderMessages());
@@ -4598,6 +4694,7 @@ require([
             'aria-labelledby': 'ea-tab-' + state.tab });
         $body.append($panel);
         if (state.tab === 'conf') {
+            selectedOnlyEnded = false;   // no list on this tab to speak of; App management is drawn afresh later
             $panel.append(renderConfView());
             buildPanel();
             restore(snap);
@@ -4614,6 +4711,14 @@ require([
         $panel.append($grid);
         buildPanel();
         restore(snap);
+        if (selectedOnlyEnded && !state.busy) {
+            // The switch went off above (Clear selection, an Apply or Reload that left nothing selected) and the
+            // filtered list is back: say so, after what this render's message said (an old one is not re-read).
+            // Once the reload is done: while busy the page says what it is loading.
+            selectedOnlyEnded = false;
+            announceCount((lastStatus !== statusBefore && lastStatus ? lastStatus + ' ' : '') + 'Nothing selected. ' +
+                gridCount);
+        }
     }
 
     // A filter changed: swap in a new grid and leave the rest of the page alone.
@@ -4624,7 +4729,7 @@ require([
     // old grid needs no jQuery clean-up and can be replaced natively.
     function renderFilterResults() {
         var old = $root.find('.ea-grid-wrap')[0];
-        if (!old || !state.data || state.tab !== 'apps') {
+        if (!old || !state.data || state.tab !== 'apps' || (state.selectedOnly && !size(state.selected))) {
             render();
             return;
         }
@@ -4636,8 +4741,8 @@ require([
         var fid = active && old.contains(active) ? active.getAttribute('data-fid') : null;
         var next = renderGrid()[0];
         old.parentNode.replaceChild(next, old);
-        // The bar counts the selected objects the filters hide, so a new filter changes it (with nothing
-        // selected it only holds a hint). jQuery's replaceWith, as selectionChanged does: its buttons
+        // The bar counts the selected objects the table's cap leaves out, so a new sort or filter changes it (with
+        // nothing selected it only holds a hint). jQuery's replaceWith, as selectionChanged does: its buttons
         // have directly bound handlers.
         if (size(state.selected)) { $root.find('.ea-selection').first().replaceWith(renderSelectionBar()); }
         $(next).find('.ea-objects').each(function () {
@@ -4657,10 +4762,14 @@ require([
     // and nothing else. A full render() here cost 1 s at 5,000 rows and 2.5 s at
     // 20,000, for a tick. Three things read state.selected while drawing: the app's
     // select-all box or the table's header box (checked or half-ticked), the selection bar, and the open bulk
-    // permissions panel. Keep this function in step with anything new that does.
+    // permissions panel. Keep this function in step with anything new that does. Which rows are listed reads it
+    // too (a ticked object is always listed), but only on the next redraw: an unticked row stays where it is
+    // until then, so rows do not jump under the pointer and a mis-click can be undone. The one exception is
+    // "Show selected only" with nothing left selected: the switch and the list it narrowed end now, below.
     // ``box`` is the .ea-app section, or the .ea-objtable, the tick is in; its ticks are the same set
     // renderApp and renderTable count, and reading them is O(rows in it), not O(model).
-    function selectionChanged(box) {
+    // ``rangeText``: what a range of ticks says for itself when this ends "Show selected only", see below.
+    function selectionChanged(box, rangeText) {
         if (box) {
             var $ticks = $(box).find('.ea-select');
             var picked = $ticks.filter(':checked').length;
@@ -4678,6 +4787,20 @@ require([
             // buildPanel, not renderPanel: its snapshot and restore scan every
             // [data-fid] on the page, and focus is on the tick, which is untouched.
             buildPanel();
+        }
+        if (state.selectedOnly && !size(state.selected)) {
+            // Nothing is selected, so "Show selected only" has nothing to list: end it, as render() does, and draw the
+            // filtered list again. After the click, as a change handler's redraw can lose the next one (afterPress).
+            redrawAfterPress(function () {
+                if (!state.selectedOnly || size(state.selected)) { return; }
+                // Off here, not in render(), so this announcement (with a range's words) is the only one.
+                state.selectedOnly = false;
+                render();
+                // The row just unticked may be gone from the list it came back to, and focus with it.
+                var active = document.activeElement;
+                if (!active || !$root[0].contains(active)) { focusFid('filter'); }
+                announceCount((rangeText || 'Nothing selected.') + ' ' + gridCount);
+            });
         }
     }
 
@@ -4732,8 +4855,11 @@ require([
         if (table && !(shift && counted)) { tableAnchor = objKey; }
         // Not flushFilters(): as with a select-all, a tick acts on the list the person
         // can see; a pending filter redraws the grid later from state.selected.
-        selectionChanged($(this).closest('.ea-app, .ea-objtable')[0]);
-        if (counted > 1) {
+        // "Show selected only" ends with the last tick, and its redraw speaks for it (with the range's words).
+        var ending = state.selectedOnly && !size(state.selected);
+        selectionChanged($(this).closest('.ea-app, .ea-objtable')[0], counted > 1 ?
+            plural(counted, 'object') + ' unticked; nothing selected.' : '');
+        if (counted > 1 && !ending) {
             // Only the box clicked speaks for itself; the others in the range change silently. The bar,
             // just redrawn, has the whole sentence when some of what is left selected is out of sight.
             var left = size(state.selected);

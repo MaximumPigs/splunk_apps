@@ -1881,11 +1881,16 @@ def test_the_table_header_tick_selects_every_row_shown_and_only_those(node, tmp_
     assert page["probes"][TABLE_TICKED] == [] and "selected" not in page["root_text"].replace("Selected objects", "")
 
 
-def test_a_ticked_object_a_filter_hides_stays_selected(node, tmp_path):
-    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "Slow"}, {"uncheck": SHOWN_TICK}]
+def test_a_ticked_object_a_filter_hides_stays_listed_and_selected(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "Slow"}]
     page = run_page(node, tmp_path, "app_management", steps=steps, probe=[TABLE_TICKED])
     assert page["errors"] == [], failures(page)
-    assert "2 objects selected" in page["root_text"], "the hidden ones are still counted, as in Boxes"
+    assert len(page["probes"][TABLE_TICKED]) == 3, "a filter must not take a ticked row off the page"
+    assert "3 objects selected" in page["root_text"]
+    # The header acts on every row drawn, the ticked ones the filter would hide included.
+    page = run_page(node, tmp_path, "app_management", steps=steps + [{"uncheck": SHOWN_TICK}],
+                    probe=[TABLE_TICKED])
+    assert page["probes"][TABLE_TICKED] == [] and "Tick objects to move" in page["root_text"]
 
 
 BAR = ".ea-selection"
@@ -1897,57 +1902,108 @@ def bar_text(page):
     return bars[0]["text"]
 
 
-def test_the_bar_says_how_many_selected_objects_the_name_filter_hides(node, tmp_path):
+LISTED_ONLY = " objects are listed only because they are selected."
+
+
+def test_the_name_filter_keeps_ticked_objects_listed_and_the_count_line_says_so(node, tmp_path):
     both = [TO_TABLE, {"check": SHOWN_TICK}]
     narrow = {"fill": ".ea-filter", "value": "Slow"}
-    page = run_page(node, tmp_path, "app_management", steps=both + [narrow], probe=[BAR])
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow], probe=[BAR, ROW_NAMES, ".ea-summary"])
     assert page["errors"] == [], failures(page)
-    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
-    # One hidden reads as one; the same in Boxes.
+    assert sorted(names(page)) == ["Errors per hour", "Slow requests", "errors_only"], names(page)
+    assert bar_text(page).startswith("3 objects selected") and "hidden" not in bar_text(page), bar_text(page)
+    summary = page["probes"][".ea-summary"][0]["text"]
+    assert "2" + LISTED_ONLY in summary, summary
+    # One pinned row reads as one; the same in Boxes.
     one = {"fill": ".ea-filter", "value": "errors"}
-    page = run_page(node, tmp_path, "app_management", steps=both + [one], probe=[BAR])
-    assert "3 objects selected (1 hidden by the filters)" in bar_text(page), bar_text(page)
-    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"click": 'button[data-fid="view:boxes"]'}],
-                    probe=[BAR])
-    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
-    # Widening the filter again, or never narrowing it: the bar reads as it always did.
-    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"fill": ".ea-filter", "value": ""}],
-                    probe=[BAR])
-    assert "3 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
-    page = run_page(node, tmp_path, "app_management", steps=both, probe=[BAR])
+    page = run_page(node, tmp_path, "app_management", steps=both + [one], probe=[BAR, ".ea-summary"])
+    assert "1 object is listed only because it is selected." in page["probes"][".ea-summary"][0]["text"]
     assert "hidden" not in bar_text(page), bar_text(page)
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"click": 'button[data-fid="view:boxes"]'}],
+                    probe=[BAR, ".ea-summary", ".ea-object-name"])
+    assert len(page["probes"][".ea-object-name"]) == 3
+    assert "2" + LISTED_ONLY in page["probes"][".ea-summary"][0]["text"]
+    # Widened again, or never narrowed: no such sentence.
+    page = run_page(node, tmp_path, "app_management", steps=both + [narrow, {"fill": ".ea-filter", "value": ""}],
+                    probe=[BAR, ".ea-summary"])
+    assert "listed only" not in page["probes"][".ea-summary"][0]["text"]
+    page = run_page(node, tmp_path, "app_management", steps=both, probe=[BAR, ".ea-summary"])
+    assert "listed only" not in page["probes"][".ea-summary"][0]["text"] and "hidden" not in bar_text(page)
+    # Nothing ticked: a filter says nothing of the kind.
+    page = run_page(node, tmp_path, "app_management", steps=[TO_TABLE, narrow], probe=[".ea-summary"])
+    assert "listed only" not in page["probes"][".ea-summary"][0]["text"]
 
 
-def test_the_bar_counts_every_selected_object_when_the_filters_hide_them_all(node, tmp_path):
+def test_no_objects_match_still_shows_when_only_ticked_objects_are_listed(node, tmp_path):
     steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "no_such_object_zz"}]
-    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR])
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR, ROW_NAMES, ".ea-summary", ".ea-message"])
     assert page["errors"] == [], failures(page)
-    assert "3 objects selected (3 hidden by the filters)" in bar_text(page), bar_text(page)
+    assert len(names(page)) == 3, "every ticked row is still listed"
+    assert "3" + LISTED_ONLY in page["probes"][".ea-summary"][0]["text"]
+    assert any(m["text"].startswith('No objects match the filter "no_such_object_zz"')
+               for m in page["probes"][".ea-message"]), page["probes"][".ea-message"]
+    assert "hidden" not in bar_text(page), bar_text(page)
+    # In Boxes a box that lists only ticked rows says so beside its count.
+    page = run_page(node, tmp_path, "app_management",
+                    steps=[TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-filter", "value": "no_such_object_zz"},
+                           {"click": 'button[data-fid="view:boxes"]'}], probe=[".ea-app-meta"])
+    metas = " | ".join(m["text"] for m in page["probes"][".ea-app-meta"])
+    assert "0 matches, plus 1 selected" in metas and "0 matches, plus 2 selected" in metas, metas
 
 
-def test_the_bar_counts_objects_in_apps_the_app_filter_hides(node, tmp_path):
+def test_ticked_objects_stay_listed_when_types_is_narrowed_to_none_or_to_another_type(node, tmp_path):
+    both = [TO_TABLE, {"check": SHOWN_TICK}]
+    page = run_page(node, tmp_path, "app_management", steps=both + [{"click": 'button[data-fid="types-button"]'},
+                                                                   {"click": 'button[data-fid="types-2"]'}],
+                    probe=[ROW_NAMES, ".ea-message"])
+    assert page["errors"] == [], failures(page)
+    assert len(names(page)) == 3, names(page)
+    assert "No object types are selected" in page["root_text"]
+
+
+def test_the_app_filter_keeps_an_app_on_show_for_its_ticked_objects_and_lists_only_those(node, tmp_path):
     steps = [TO_TABLE, {"check": SHOWN_TICK}, {"fill": ".ea-app-filter", "value": "myapp"}]
-    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR])
+    page = run_page(node, tmp_path, "app_management", steps=steps, probe=[BAR, ROW_NAMES, ".ea-summary"])
     assert page["errors"] == [], failures(page)
-    assert "3 objects selected (2 hidden by the filters)" in bar_text(page), bar_text(page)
+    assert len(names(page)) == 3, names(page)
+    assert "3 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
+    assert "Showing 2 apps and 3 objects" in page["probes"][".ea-summary"][0]["text"]
+    # In Boxes the app the filter would hide lists only the ticked objects, not all of its own.
+    model = apps_model()
+    tick_one = [{"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, "errors_only", model=model)},
+                {"fill": ".ea-app-filter", "value": "myapp"}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=tick_one,
+                    probe=['section.ea-app[data-app="search"] .ea-object-name', ".ea-app-meta", BAR])
+    assert [p["text"] for p in page["probes"]['section.ea-app[data-app="search"] .ea-object-name']] == ["errors_only"]
+    assert "1 selected" in " | ".join(m["text"] for m in page["probes"][".ea-app-meta"])
+    assert "1 object is listed only because it is selected." in page["root_text"]
 
 
-def test_the_bar_counts_objects_in_built_in_apps_the_tick_box_hides(node, tmp_path):
+def test_the_built_in_tick_box_keeps_an_app_on_show_for_its_ticked_objects(node, tmp_path):
     # Launcher is the fixture's built-in app: give it an object, show it, select everything, then
-    # untick "Show Splunk's built-in apps". Its object is still selected, and now out of sight.
+    # untick "Show Splunk's built-in apps". Its object is still selected, and stays listed.
     gateway = AppsGateway()
     gateway.objects["admin/macros"] = gateway.objects["admin/macros"] + [
-        knowledge_object("macro", "launcher_macro", "launcher")]
+        knowledge_object("macro", "launcher_macro", "launcher"),
+        knowledge_object("macro", "launcher_other", "launcher")]
     model = _ok(apps_core.handle_request("GET", None, None, gateway))
     builtin = 'input[data-fid="builtin"]'
     steps = [{"check": builtin}, TO_TABLE, {"check": SHOWN_TICK}]
-    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BAR])
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BAR, ROW_NAMES])
     assert page["errors"] == [], failures(page)
-    assert "4 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
+    assert "5 objects selected" in bar_text(page) and "hidden" not in bar_text(page), bar_text(page)
     page = run_page(node, tmp_path, "app_management", model=model, steps=steps + [{"uncheck": builtin}],
-                    probe=[BAR])
+                    probe=[BAR, ROW_NAMES, ".ea-summary"])
     assert page["errors"] == [], failures(page)
-    assert "4 objects selected (1 hidden by the filters)" in bar_text(page), bar_text(page)
+    assert "launcher_macro" in names(page) and len(names(page)) == 5, names(page)
+    assert "hidden" not in bar_text(page), bar_text(page)
+    assert "built-in app is hidden" not in page["probes"][".ea-summary"][0]["text"], "it is on show, not hidden"
+    # Only the ticked objects of that app: untick one, redraw with the filter, and the other is all it lists.
+    one = {"uncheck": 'input[data-fid="sel:%s"]' % key_of(model, "launcher_other")}
+    page = run_page(node, tmp_path, "app_management", model=model,
+                    steps=steps + [{"uncheck": builtin}, one, {"fill": ".ea-filter", "value": "x"},
+                                   {"fill": ".ea-filter", "value": ""}], probe=[ROW_NAMES])
+    assert "launcher_other" not in names(page) and "launcher_macro" in names(page), names(page)
 
 
 def test_a_selected_object_in_a_box_the_page_keeps_on_show_is_not_counted_hidden(node, tmp_path):
@@ -1989,7 +2045,13 @@ def test_the_cap_message_counts_staged_rows_it_leaves_out(node, tmp_path):
     page = run_page(node, tmp_path, "app_management", model=model, steps=stage, probe=[ROW_NAMES])
     assert page["errors"] == [], failures(page)
     assert "Slow requests" not in names(page), "it sorts after m1199, past the cap"
-    assert "1 row with a staged change is not shown; sort by State to see them." in page["root_text"]
+    assert "1 row with a staged change is not shown; sort by State to see it." in page["root_text"]
+    last = select_fid(node, tmp_path, "m1199", model=model)
+    two = [{"check": '.ea-select[data-fid="%s"]' % slow}, {"check": '.ea-select[data-fid="%s"]' % last},
+           {"click": 'button[data-fid="delete-selected"]'}, TO_TABLE]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=two, probe=[ROW_NAMES])
+    assert page["errors"] == [], failures(page)
+    assert "2 rows with staged changes are not shown; sort by State to see them." in page["root_text"]
     page = run_page(node, tmp_path, "app_management", model=model,
                     steps=stage + [{"click": 'button[data-sort="state"]'}], probe=[ROW_NAMES])
     assert names(page)[0] == "Slow requests"
@@ -2033,15 +2095,16 @@ def test_the_boxes_view_has_no_cap_so_the_bar_has_no_note(node, tmp_path):
     assert "1000 objects selected" in text and "not shown" not in text, text
 
 
-def test_an_object_a_filter_hides_is_not_also_counted_past_the_cap(node, tmp_path):
-    # The filter "m" leaves the 1200 macros: "Errors per hour" is hidden by it, and of the selected
-    # macros m0000-m0199 are past the cap once reversed.
+def test_an_object_a_filter_would_hide_is_listed_and_counted_past_the_cap_once(node, tmp_path):
+    # The filter "m" leaves the 1200 macros, and "Errors per hour" stays listed because it is ticked. Reversed,
+    # the drawn thousand ends at m0200, so m0000-m0199 and "Errors per hour" (sorted last) are cut.
     narrow = {"fill": ".ea-filter", "value": "m"}
     text = cut_bar(node, tmp_path, 1200, REVERSE, narrow)
-    assert "1000 objects selected (1 hidden by the filters) (200 not shown in the table)" in text, text
-    # The app filter hides every one of them: all hidden, none "not shown".
+    assert "1000 objects selected (201 not shown in the table)" in text, text
+    assert "hidden" not in text, text
+    # The app filter would hide every one of them: they are listed, and 1000 rows fit the table.
     text = cut_bar(node, tmp_path, 1200, REVERSE, {"fill": ".ea-app-filter", "value": "no_such_app_zz"})
-    assert "1000 objects selected (1000 hidden by the filters)" in text and "not shown" not in text, text
+    assert text.startswith("1000 objects selected") and "hidden" not in text and "not shown" not in text, text
     # Narrowed to what fits the table, nothing is past the cap; widened again, the note is back.
     fits = {"fill": ".ea-filter", "value": "m00"}
     text = cut_bar(node, tmp_path, 1200, REVERSE, fits)
@@ -2051,8 +2114,9 @@ def test_an_object_a_filter_hides_is_not_also_counted_past_the_cap(node, tmp_pat
 
 
 # The bar is not a live region, so a screen reader hears what it says about selected objects that are out
-# of sight only if the announcement after a filter or a sort repeats it (item 289). STATUS and the menus
-# are defined further down the file.
+# of sight (past the table's cap) only if the announcement after a filter or a sort repeats it (item 289), and
+# the count line's note of objects listed only because they are selected is part of what a filter announces
+# (#358). STATUS and the menus are defined further down the file.
 def announced(node, tmp_path, *steps, model=None):
     """The whole status text and the grid's count sentence after the steps."""
     given = {} if model is None else {"model": model}
@@ -2063,7 +2127,9 @@ def announced(node, tmp_path, *steps, model=None):
 
 
 PICK_THREE = [TO_TABLE, {"check": SHOWN_TICK}]
-TWO_HIDDEN = " 3 objects selected (2 hidden by the filters)."
+def only_selected(n):
+    return " %s listed only because %s selected." % (("1 object is", "it is") if n == 1 else
+                                                      ("%d objects are" % n, "they are"))
 
 
 @pytest.mark.parametrize("narrow", [
@@ -2072,9 +2138,9 @@ TWO_HIDDEN = " 3 objects selected (2 hidden by the filters)."
      {"fill": ".ea-filter", "value": "Slow r"}],
     [{"fill": ".ea-app-filter", "value": "myapp"}],
 ], ids=["name-in-table", "name-in-boxes", "app-name"])
-def test_a_filter_announces_the_selected_objects_it_hides(node, tmp_path, narrow):
+def test_a_filter_announces_the_selected_objects_it_lists_though_they_do_not_match(node, tmp_path, narrow):
     text, count = announced(node, tmp_path, *(PICK_THREE + narrow))
-    assert text == count + TWO_HIDDEN
+    assert text == count + only_selected(2)
 
 
 @pytest.mark.parametrize("menu,value,model", [
@@ -2082,15 +2148,15 @@ def test_a_filter_announces_the_selected_objects_it_hides(node, tmp_path, narrow
     ("select.ea-owner-filter", "user:alice", lambda: owned_model()),
     ("select.ea-sharing-filter", "user", lambda: owned_model()),
 ], ids=["state", "owner", "sharing"])
-def test_a_menu_filter_announces_the_selected_objects_it_hides(node, tmp_path, menu, value, model):
+def test_a_menu_filter_announces_the_selected_objects_it_lists_though_they_do_not_match(node, tmp_path, menu, value, model):
     text, count = announced(node, tmp_path, *(PICK_THREE + [pick(menu, value)]), model=model())
-    assert text == count + TWO_HIDDEN
+    assert text == count + only_selected(2)
 
 
-def test_a_filter_that_matches_nothing_announces_every_selected_object_as_hidden(node, tmp_path):
+def test_a_filter_that_matches_nothing_announces_every_selected_object_as_listed_only_for_being_selected(node, tmp_path):
     text, count = announced(node, tmp_path, *(PICK_THREE + [{"fill": ".ea-filter", "value": "no_such_object_zz"}]))
-    assert count.startswith("Showing 0 apps and 0 objects"), count
-    assert text == count + " 3 objects selected (3 hidden by the filters)."
+    assert count.startswith("Showing 2 apps and 3 objects"), count
+    assert text == count + only_selected(3)
 
 
 def test_a_filter_announces_the_count_alone_when_nothing_selected_is_out_of_sight(node, tmp_path):
@@ -2109,7 +2175,7 @@ def test_a_filter_announces_the_count_alone_when_nothing_selected_is_out_of_sigh
 def test_a_filter_announces_the_selected_objects_past_the_table_cap(node, tmp_path):
     steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"fill": ".ea-filter", "value": "m"}]
     text, count = announced(node, tmp_path, *steps, model=big_model(1200))
-    assert text == count + " 1000 objects selected (1 hidden by the filters) (200 not shown in the table)."
+    assert text == count + only_selected(1) + " 1000 objects selected (201 not shown in the table)."
 
 
 def test_a_sort_announces_the_selected_objects_it_pushes_out_of_the_table(node, tmp_path):
@@ -2121,10 +2187,10 @@ def test_a_sort_announces_the_selected_objects_it_pushes_out_of_the_table(node, 
     assert text == "Sorted by Name, ascending."
 
 
-def test_a_sort_repeats_what_a_filter_already_hides(node, tmp_path):
+def test_a_sort_does_not_repeat_what_a_filter_lists_only_for_being_selected(node, tmp_path):
     steps = PICK_THREE + [{"fill": ".ea-filter", "value": "Slow"}, REVERSE]
     text, _ = announced(node, tmp_path, *steps)
-    assert text == "Sorted by Name, descending." + TWO_HIDDEN
+    assert text == "Sorted by Name, descending."
     text, _ = announced(node, tmp_path, TO_TABLE, REVERSE)
     assert text == "Sorted by Name, descending."
 
@@ -3506,8 +3572,8 @@ def test_with_both_menus_on_any_the_count_text_is_what_it_was(node, tmp_path):
 
 
 def test_a_staged_deletion_the_owner_filter_hides_is_counted_as_hidden(node, tmp_path):
-    steps = [{"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, "Slow requests", model=owned_model())},
-             {"click": 'button[data-fid="delete-selected"]'}, pick(OWNER_MENU, "user:bob")]
+    ticked = {"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, "Slow requests", model=owned_model())}
+    steps = [ticked, {"click": 'button[data-fid="delete-selected"]'}, untick(ticked), pick(OWNER_MENU, "user:bob")]
     page = run_page(node, tmp_path, "app_management", model=owned_model(owners=("alice", "bob")), steps=steps,
                     probe=[BOX_NAMES, ".ea-hidden-staged-line", ".ea-hidden-staged"])
     assert page["errors"] == [], failures(page)
@@ -3682,6 +3748,15 @@ def toggle_model(**states):
 def tick(node, tmp_path, name, **overrides):
     overrides.setdefault("model", toggle_model())
     return {"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, name, **overrides)}
+
+
+def untick(step):
+    """The step that unticks the box a ``tick()`` / ``{"check": ...}`` step ticked.
+
+    A ticked object stays listed whatever the filters say (#358), so a test of what a filter hides, or counts as
+    hidden, unticks the object it staged a change on before it filters.
+    """
+    return {"uncheck": step["check"]}
 
 
 PANEL_DETAILS = {"settings": [], "editable": False, "edit_note": None, "explicit_note": None}
@@ -3947,7 +4022,8 @@ def test_a_disable_can_be_staged_with_a_move(node, tmp_path):
 
 
 def test_a_staged_disable_the_filter_hides_is_counted_as_hidden(node, tmp_path):
-    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"fill": ".ea-filter", "value": "zzz"}]
+    ticked = tick(node, tmp_path, "errors_only")
+    steps = [ticked, {"click": DISABLE}, untick(ticked), {"fill": ".ea-filter", "value": "zzz"}]
     page = run_page(node, tmp_path, "app_management", model=toggle_model(), steps=steps)
     assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
 
@@ -3956,11 +4032,12 @@ def test_the_table_counts_a_hidden_staged_disable_and_a_hidden_deletion_in_the_s
     # The table sums the hidden counts itself: a count it did not know made the total NaN and the
     # line read "1 staged deletion are hidden".
     hide = {"fill": ".ea-filter", "value": "zzz"}
+    ticked = tick(node, tmp_path, "errors_only")
     page = run_page(node, tmp_path, "app_management", model=toggle_model(),
-                    steps=[tick(node, tmp_path, "errors_only"), {"click": DISABLE}, hide, TO_TABLE])
+                    steps=[ticked, {"click": DISABLE}, untick(ticked), hide, TO_TABLE])
     assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
     page = run_page(node, tmp_path, "app_management", model=toggle_model(),
-                    steps=[tick(node, tmp_path, "errors_only"), {"click": 'button[data-fid="delete-selected"]'},
+                    steps=[ticked, {"click": 'button[data-fid="delete-selected"]'}, untick(ticked),
                            hide, TO_TABLE])
     assert "1 staged deletion is hidden by the filters." in page["root_text"], page["root_text"]
 
@@ -5065,7 +5142,8 @@ def test_a_staged_disable_the_enabled_filter_hides_is_not_hidden_either(node, tm
 
 def test_a_staged_toggle_the_filter_hides_is_counted_as_hidden(node, tmp_path):
     model = toggle_model(**PARKED)
-    steps = [tick(node, tmp_path, "Slow requests", model=model), {"click": DISABLE}, pick(STATE_MENU, "disabled")]
+    ticked = tick(node, tmp_path, "Slow requests", model=model)
+    steps = [ticked, {"click": DISABLE}, untick(ticked), pick(STATE_MENU, "disabled")]
     page = run_page(node, tmp_path, "app_management", model=model, steps=steps, probe=[BOX_NAMES])
     assert page["errors"] == [], failures(page)
     assert "1 staged disable or enable is hidden by the filters." in page["root_text"], page["root_text"]
@@ -5162,15 +5240,15 @@ def test_a_range_that_unticks_everything_says_nothing_is_selected(node, tmp_path
     assert "Tick objects to move" in bar_text(page)
 
 
-def test_a_range_announces_the_selected_objects_that_are_out_of_sight(node, tmp_path):
-    # "Slow requests" is ticked, then the filter leaves only the m000n rows: the bar still counts it.
+def test_a_range_announces_the_count_of_the_selection_with_a_ticked_object_the_filter_does_not_match(node, tmp_path):
+    # "Slow requests" is ticked, then the filter leaves only the m000n rows: its row stays listed (#358).
     steps = [tick_step(7), {"fill": ".ea-filter", "value": "m000"}, tick_step(0), tick_step(2, shift=True)]
     page = range_page(node, tmp_path, steps)
-    assert status_text(page) == "3 objects ticked; 4 objects selected (1 hidden by the filters)."
-    # Unticking every row on show leaves only the hidden one, which the buttons still act on.
+    assert status_text(page) == "3 objects ticked; 4 objects selected."
+    # Unticking every row on show leaves the one that does not match, which stays listed and ticked.
     page = range_page(node, tmp_path, steps + [tick_step(2, shift=True)])
-    assert ticked_rows(page) == []
-    assert status_text(page) == "3 objects unticked; 1 object selected (1 hidden by the filters)."
+    assert ticked_rows(page) == [6], ticked_rows(page)
+    assert status_text(page) == "3 objects unticked; 1 object selected."
 
 
 def test_a_shift_click_with_no_anchor_acts_as_a_plain_click_and_becomes_the_anchor(node, tmp_path):
@@ -5189,11 +5267,12 @@ def test_a_plain_click_after_a_range_moves_the_anchor_and_ticks_one_row(node, tm
 
 
 def test_a_shift_click_when_the_anchor_is_filtered_away_acts_as_a_plain_click(node, tmp_path):
-    steps = [tick_step(0), {"fill": ".ea-filter", "value": "m00"}, tick_step(2, shift=True)]
+    # The anchor is ticked then unticked, so the filter takes its row away (a ticked row would stay listed, #358).
+    steps = [tick_step(0), tick_step(0), {"fill": ".ea-filter", "value": "m00"}, tick_step(2, shift=True)]
     page = range_page(node, tmp_path, steps)
     assert len(page["probes"][TABLE_TICKS]) == 6
     assert ticked_rows(page) == [2]
-    assert bar_text(page).startswith("2 objects selected (1 hidden by the filters)"), bar_text(page)
+    assert bar_text(page).startswith("1 object selected"), bar_text(page)
     page = range_page(node, tmp_path, steps + [tick_step(4, shift=True)])
     assert ticked_rows(page) == [2, 3, 4]
 
@@ -8345,3 +8424,269 @@ def test_hostile_names_a_cycle_and_markup_draw_as_text(node, tmp_path):
     assert lines[("constructor", "srchJobsQuota")] == after_save("70", "40")
     # The fixture's cycle: a value typed inside it draws without looping.
     imported_page(node, tmp_path, [RESOURCES, type_setting("cyc_b", "srchJobsQuota", "5")], model=model)
+
+
+# ---------------------------------------------------------------- "Show selected only" (#358)
+
+ONLY = 'input[data-fid="selected-only"]'
+ONLY_FILTERS = [".ea-filter", ".ea-app-filter", "button.ea-types-button", "select.ea-owner-filter",
+                "select.ea-sharing-filter", "select.ea-state-filter", 'input[data-fid="builtin"]',
+                'input[data-fid="hide-empty"]']
+ONLY_COUNT = 'Showing only the selected objects: %s. Turn off "Show selected only" to use the filters again.'
+FILTER_OFF = 'Turn off "Show selected only" to use this filter.'
+BOX_APPS = "section.ea-app"
+BOX_APP_META = ".ea-app-meta"
+
+
+def box_tick(node, tmp_path, name, **overrides):
+    """The step that ticks the named object's box (as shown in Boxes, built from the default model)."""
+    return {"check": '.ea-select[data-fid="%s"]' % select_fid(node, tmp_path, name, **overrides)}
+
+
+def only_page(node, tmp_path, steps, probe=(), **overrides):
+    page = run_page(node, tmp_path, "app_management", steps=list(steps), probe=[ONLY, ".ea-summary", BAR] +
+                    list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def summary_of(page):
+    return page["probes"][".ea-summary"][0]["text"]
+
+
+def test_the_switch_is_drawn_only_while_something_is_selected_and_starts_off(node, tmp_path):
+    slow = box_tick(node, tmp_path, "Slow requests")
+    page = only_page(node, tmp_path, [])
+    assert page["probes"][ONLY] == [], "nothing is selected"
+    page = only_page(node, tmp_path, [slow], probe=[BAR + " label"])
+    assert len(page["probes"][ONLY]) == 1 and page["probes"][ONLY][0]["checked"] is False
+    assert page["probes"][BAR + " label"][0]["text"].strip() == "Show selected only"
+    assert "aria-label" not in page["probes"][ONLY][0]["attrs"], "the visible label names it"
+    # Not drawn again after the selection is cleared.
+    page = only_page(node, tmp_path, [slow, {"click": 'button[data-fid="clear-selection"]'}])
+    assert page["probes"][ONLY] == []
+
+
+@pytest.mark.parametrize("table", [False, True], ids=["boxes", "table"])
+def test_show_selected_only_lists_only_the_ticked_objects_in_the_apps_that_hold_them(node, tmp_path, table):
+    view = [TO_TABLE] if table else []
+    slow = box_tick(node, tmp_path, "Slow requests")
+    probe = [ROW_NAMES, ".ea-object-name", BOX_APPS] + ONLY_FILTERS
+    # The filter does not match the ticked object: it is listed beside the matching ones.
+    steps = view + [slow, {"fill": ".ea-filter", "value": "errors_"}]
+    before = only_page(node, tmp_path, steps, probe=probe)
+    assert sorted(names(before, ROW_NAMES if table else ".ea-object-name")) == ["Slow requests", "errors_only"]
+    on = only_page(node, tmp_path, steps + [{"check": ONLY}], probe=probe)
+    assert names(on, ROW_NAMES if table else ".ea-object-name") == ["Slow requests"]
+    assert summary_of(on) == ONLY_COUNT % "1 object in 1 app"
+    assert [b["attrs"]["data-app"] for b in on["probes"][BOX_APPS]] == ([] if table else ["myapp"])
+    # Every filter is disabled and says why; the name keeps its value.
+    for selector in ONLY_FILTERS:
+        control = on["probes"][selector][0]
+        assert control["disabled"] is True, selector
+    for selector in ONLY_FILTERS[:6]:
+        assert on["probes"][selector][0]["attrs"]["title"] == FILTER_OFF, selector
+    assert on["probes"][".ea-filter"][0]["value"] == "errors_"
+    assert on["probes"][ONLY][0]["checked"] is True and on["probes"][ONLY][0]["disabled"] is False
+    # Off again: the same rows as before it was turned on, the filters usable.
+    off = only_page(node, tmp_path, steps + [{"check": ONLY}, {"uncheck": ONLY}], probe=probe)
+    assert sorted(names(off, ROW_NAMES if table else ".ea-object-name")) == ["Slow requests", "errors_only"]
+    assert summary_of(off) == summary_of(before)
+    assert all(off["probes"][selector][0]["disabled"] is False for selector in ONLY_FILTERS)
+    assert off["probes"][ONLY][0]["checked"] is False
+
+
+def test_show_selected_only_counts_several_objects_and_apps_in_its_count_line(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, {"check": ONLY}]
+    page = only_page(node, tmp_path, steps, probe=[ROW_NAMES])
+    assert summary_of(page) == ONLY_COUNT % "3 objects in 2 apps"
+    assert len(names(page)) == 3
+    # A box of the built-in app the tick box hides is not drawn either (and is not called hidden).
+    assert "hidden" not in summary_of(page)
+
+
+def test_show_selected_only_keeps_a_box_to_the_ticked_objects_of_an_app_and_names_the_count(node, tmp_path):
+    errors = box_tick(node, tmp_path, "errors_only")
+    page = only_page(node, tmp_path, [errors, {"check": ONLY}], probe=[BOX_APPS, BOX_APP_META, ".ea-object-name"])
+    assert [b["attrs"]["data-app"] for b in page["probes"][BOX_APPS]] == ["search"]
+    assert [p["text"] for p in page["probes"][".ea-object-name"]] == ["errors_only"]
+    assert "1 selected" in page["probes"][BOX_APP_META][0]["text"]
+
+
+def test_show_selected_only_sums_staged_changes_it_does_not_list_and_the_toolbar_still_counts_them(node, tmp_path):
+    model = toggle_model()
+    errors = tick(node, tmp_path, "Errors per hour", model=model)
+    slow = tick(node, tmp_path, "Slow requests", model=model)
+    # Delete one object, untick it, tick another, then show only that one.
+    for table in (False, True):
+        steps = ([TO_TABLE] if table else []) + [errors, {"click": BAR_DELETE}, untick(errors), slow, {"check": ONLY}]
+        page = run_page(node, tmp_path, "app_management", model=model, steps=steps,
+                        probe=[".ea-hidden-staged-line", ".ea-hidden-staged", APPLY, ROW_NAMES, ".ea-object-name"])
+        assert page["errors"] == [], failures(page)
+        line = "1 staged deletion is not listed: only the selected objects are shown."
+        assert [p["text"] for p in page["probes"][".ea-hidden-staged-line"]] == [line]
+        assert page["probes"][".ea-hidden-staged"] == [], "one summed line, not one per box"
+        assert "hidden by the filters" not in page["root_text"]
+        assert page["probes"][APPLY][0]["text"] == "Apply changes to 1 object"
+        assert names(page, ROW_NAMES if table else ".ea-object-name") == ["Slow requests"]
+
+
+def test_a_ticked_object_with_a_staged_deletion_is_listed_not_counted_as_hidden(node, tmp_path):
+    ticked = box_tick(node, tmp_path, "Slow requests")
+    steps = [ticked, {"click": BAR_DELETE}, {"fill": ".ea-filter", "value": "errors"}]
+    page = only_page(node, tmp_path, steps, probe=[BOX_NAMES, ".ea-hidden-staged"])
+    assert "Slow requests" in names(page, BOX_NAMES)
+    assert all("Slow requests" not in p["text"] for p in page["probes"][".ea-hidden-staged"])
+    assert "staged deletion is hidden" not in page["root_text"]
+
+
+def test_an_unticked_row_stays_listed_until_the_next_redraw(node, tmp_path):
+    slow = box_tick(node, tmp_path, "Slow requests")
+    errors = box_tick(node, tmp_path, "errors_only")
+    steps = [slow, errors, {"fill": ".ea-filter", "value": "errors_"}, untick(slow)]
+    page = only_page(node, tmp_path, steps, probe=[BOX_NAMES])
+    assert sorted(names(page, BOX_NAMES)) == ["Slow requests", "errors_only"], "the row does not jump away"
+    page = only_page(node, tmp_path, steps + [{"fill": ".ea-filter", "value": "errors_o"}], probe=[BOX_NAMES])
+    assert names(page, BOX_NAMES) == ["errors_only"]
+
+
+def test_the_select_all_boxes_act_on_every_row_drawn_ticked_only_ones_included(node, tmp_path):
+    slow = box_tick(node, tmp_path, "Slow requests")
+    steps = [TO_TABLE, slow, {"fill": ".ea-filter", "value": "errors_"}]
+    page = only_page(node, tmp_path, steps, probe=[SHOWN_TICK])
+    assert [s["attrs"]["aria-label"] for s in page["probes"][SHOWN_TICK]] == ["Select all 2 objects shown"]
+    page = only_page(node, tmp_path, steps + [{"check": SHOWN_TICK}], probe=[TABLE_TICKED])
+    assert len(page["probes"][TABLE_TICKED]) == 2 and "2 objects selected" in bar_text(page)
+
+
+def switch_gone(page):
+    assert page["probes"][ONLY] == [], "the switch is not drawn once nothing is selected"
+    assert all(page["probes"][selector][0]["disabled"] is False for selector in ONLY_FILTERS), \
+        "the filters are usable again"
+    assert "Showing only the selected objects" not in summary_of(page)
+
+
+@pytest.mark.parametrize("name,steps_after", [
+    ("clear-selection", [{"click": 'button[data-fid="clear-selection"]'}]),
+    ("untick-the-last", [{"uncheck": TABLE_TICKS}]),
+    ("table-header", [{"uncheck": SHOWN_TICK}]),
+    ("shift-range", [tick_step(0), tick_step(0, shift=True)]),
+])
+def test_show_selected_only_turns_itself_off_when_the_last_object_is_unticked_in_the_table(
+        node, tmp_path, name, steps_after):
+    first = [TO_TABLE, {"check": TABLE_TICKS}] if name in ("clear-selection", "untick-the-last") else \
+        [TO_TABLE, {"check": SHOWN_TICK}]
+    if name == "shift-range":
+        first = [TO_TABLE, tick_step(0), tick_step(2, shift=True)]
+        steps_after = [tick_step(2, shift=True)]
+    page = only_page(node, tmp_path, first + [{"check": ONLY}] + steps_after, probe=ONLY_FILTERS + [ROW_NAMES])
+    switch_gone(page)
+    assert len(names(page)) == 3, "the filtered list is drawn again"
+
+
+def test_show_selected_only_turns_itself_off_when_an_apps_select_all_clears_the_selection(node, tmp_path):
+    page = only_page(node, tmp_path, [SELECT_SEARCH, {"check": ONLY}, {"uncheck": SELECT_SEARCH["check"]}],
+                     probe=ONLY_FILTERS + [BOX_APPS])
+    switch_gone(page)
+    assert len(page["probes"][BOX_APPS]) == 2
+
+
+def test_show_selected_only_turns_itself_off_when_a_single_box_is_unticked(node, tmp_path):
+    slow = box_tick(node, tmp_path, "Slow requests")
+    page = only_page(node, tmp_path, [slow, {"check": ONLY}, untick(slow)], probe=ONLY_FILTERS + [BOX_APPS])
+    switch_gone(page)
+    assert len(page["probes"][BOX_APPS]) == 2
+    # The row is gone from the list it came back to: focus goes to "Filter objects by name" (the browser test
+    # shows it staying on the box when the row is drawn again; the harness's click does not focus).
+    page = only_page(node, tmp_path, [slow, {"fill": ".ea-filter", "value": "errors_"}, {"check": ONLY}, untick(slow)],
+                     probe=ONLY_FILTERS + [BOX_NAMES])
+    switch_gone(page)
+    assert names(page, BOX_NAMES) == ["errors_only"]
+    assert page["active"]["attrs"]["data-fid"] == "filter", page["active"]
+
+
+def test_show_selected_only_turns_itself_off_after_an_apply_or_a_reload_that_removes_the_objects(node, tmp_path):
+    slow_gone = apps_model()
+    slow_gone["objects"] = [o for o in slow_gone["objects"] if o["name"] != "Slow requests"]
+    slow = box_tick(node, tmp_path, "Slow requests")
+    reload_ = {"click": 'button[data-fid="reload"]'}
+    page = only_page(node, tmp_path, [slow, {"check": ONLY}, reload_], probe=ONLY_FILTERS, later_models=[slow_gone])
+    switch_gone(page)
+    answer = {"apps": [], "app_acls": [], "results": [], "applied": 1, "failed": 0}
+    page = only_page(node, tmp_path, [slow, {"click": BAR_DELETE}, {"check": ONLY}, {"click": APPLY}],
+                     probe=ONLY_FILTERS, later_models=[slow_gone], post_answer=answer)
+    switch_gone(page)
+
+
+def test_show_selected_only_with_over_a_thousand_selected_says_it_shows_the_first_thousand(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"check": ONLY}]
+    page = only_page(node, tmp_path, steps, model=big_model(1200), probe=[".ea-message", ROW_NAMES])
+    # 1000 objects selected: the table draws all of them, so there is no cap message yet.
+    assert len(names(page)) == 1000
+    # Tick a second page of rows by sorting the other way and ticking again: 1202 selected, 1000 drawn.
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"fill": ".ea-filter", "value": ""}]
+    more = [{"click": 'button[data-fid="view:boxes"]'}, {"check": '.ea-select-app[data-app="search"]'},
+            {"check": '.ea-select-app[data-app="myapp"]'}, TO_TABLE, {"check": ONLY}]
+    page = only_page(node, tmp_path, steps + more, model=big_model(1200), probe=[".ea-message", ROW_NAMES])
+    messages = [m["text"] for m in page["probes"][".ea-message"]]
+    assert any(m.startswith("Showing the first 1000 of 1202 selected objects; sort by another column, or the "
+                            "other way, to see the rest.") for m in messages), messages
+    assert not any("narrow them with the filters" in m for m in messages), messages
+    assert "1202 objects selected (202 not shown in the table)" in bar_text(page), bar_text(page)
+
+
+
+# The count line of the filtered list the switch gives back (the name filter "errors_" stays on).
+BACK = "Nothing selected. Showing 1 app and 1 object (13 of 20 types)."
+
+
+@pytest.mark.parametrize("name", ["untick", "clear-selection"])
+def test_a_screen_reader_hears_the_filtered_list_come_back_when_the_switch_turns_itself_off(node, tmp_path, name):
+    slow = box_tick(node, tmp_path, "Slow requests")
+    end = untick(slow) if name == "untick" else {"click": 'button[data-fid="clear-selection"]'}
+    page = only_page(node, tmp_path, [slow, {"fill": ".ea-filter", "value": "errors_"}, {"check": ONLY}, end],
+                     probe=ONLY_FILTERS + [STATUS])
+    switch_gone(page)
+    assert status_text(page) == BACK, "not the switch's old count line"
+    # The row or the button pressed is gone: focus is on the first filter, not on the page body.
+    assert page["active"]["attrs"].get("data-fid") == "filter", page["active"]
+
+
+def test_a_range_that_ends_the_switch_speaks_once_with_its_own_words(node, tmp_path):
+    steps = [tick_step(0), tick_step(2, shift=True), {"check": ONLY}, tick_step(2, shift=True)]
+    page = range_page(node, tmp_path, steps, extra=[ONLY])
+    assert page["probes"][ONLY] == []
+    assert status_text(page).startswith("3 objects unticked; nothing selected. Showing 2 apps and 8 objects"), \
+        status_text(page)
+    assert status_text(page).count("nothing selected") + status_text(page).count("Nothing selected") == 1
+
+
+def test_an_apply_or_reload_that_ends_the_switch_says_so_after_its_own_message(node, tmp_path):
+    slow_gone = apps_model()
+    slow_gone["objects"] = [o for o in slow_gone["objects"] if o["name"] != "Slow requests"]
+    slow = box_tick(node, tmp_path, "Slow requests")
+    page = only_page(node, tmp_path, [slow, {"check": ONLY}, {"click": 'button[data-fid="reload"]'}],
+                     probe=ONLY_FILTERS + [STATUS], later_models=[slow_gone])
+    switch_gone(page)
+    assert status_text(page).startswith("Nothing selected. Showing "), status_text(page)
+    answer = {"apps": [], "app_acls": [], "results": [], "applied": 1, "failed": 0}
+    page = only_page(node, tmp_path, [slow, {"click": BAR_DELETE}, {"check": ONLY}, {"click": APPLY}],
+                     probe=ONLY_FILTERS + [STATUS], later_models=[slow_gone], post_answer=answer)
+    switch_gone(page)
+    text = status_text(page)
+    assert "Nothing selected. Showing " in text and not text.startswith("Nothing selected."), \
+        "the Apply's own message comes first: " + text
+
+
+
+def test_the_summary_says_it_for_one_hidden_built_in_app_and_them_for_several(node, tmp_path):
+    # The default model has one built-in app ("launcher"); a second one makes it plural.
+    page = only_page(node, tmp_path, [])
+    assert summary_of(page).endswith(' 1 built-in app is hidden; tick "Show Splunk\'s built-in apps" to see it.'), \
+        summary_of(page)
+    model = apps_model()
+    extra = dict(next(a for a in model["apps"] if a["builtin"]), name="splunk_instrumentation", label="Instrumentation")
+    model["apps"].append(extra)
+    page = only_page(node, tmp_path, [], model=model)
+    assert summary_of(page).endswith(' 2 built-in apps are hidden; tick "Show Splunk\'s built-in apps" to see them.'), \
+        summary_of(page)

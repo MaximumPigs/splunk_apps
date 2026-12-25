@@ -558,7 +558,11 @@ def test_a_click_in_the_pause_acts_on_the_list_shown(open_view, macro):
     }""", [ROOT, first[:len(shared) + 1]])
     assert "2 objects selected" in page.locator(ROOT + " .ea-selection").inner_text()
     _wait_drawn(page, "data-filter", first[:len(shared) + 1])
-    assert _object(page, "search", first).count() == 1 and page.locator(ROOT + " .ea-object").count() == 1
+    # The select-all acted on the two rows shown before the pause; the second does not match the new text but
+    # is ticked, so it stays listed (#358), and the count line says so.
+    assert _object(page, "search", first).count() == 1 and _object(page, "search", second).count() == 1
+    assert page.locator(ROOT + " .ea-object").count() == 2
+    assert "1 object is listed only because it is selected." in page.locator(ROOT + " .ea-summary").inner_text()
     assert "2 objects selected" in page.locator(ROOT + " .ea-selection").inner_text()
 
 
@@ -2046,6 +2050,8 @@ def test_a_box_with_only_hidden_staged_copies_stays_on_show(open_view, macro, cl
     page.locator(ROOT + " .ea-move-target").select_option("launcher")
     page.locator(ROOT + ' button[data-fid="copy-selected"]').click()
     assert "copying to launcher" in _object(page, "search", name).inner_text()
+    # A ticked object stays listed whatever the filters say (#358): untick it before the Types menu hides it.
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
     _filter(page, "")
 
     page.locator(ROOT + ' button[data-fid="types-button"]').click()
@@ -2958,32 +2964,142 @@ def test_table_ticks_select_rows_and_the_header_selects_what_is_shown(open_view,
     assert header.evaluate("n => n.indeterminate && !n.checked") is True
 
 
-def test_the_bar_says_how_many_selected_objects_the_filters_hide(open_view, macro, shot):
+def test_ticked_objects_stay_listed_when_the_filters_would_hide_them(open_view, macro, shot):
     first, second = macro(), macro()
     page = _open(open_view)
     _filter(page, "easyadmin_ui_")
     _to_table(page)
     page.locator(TABLE + " .ea-select-shown").check()
-    assert _bar_text(page) == "2 objects selected", "nothing is hidden: the bar reads as it always did"
-    # Narrowing to one object: the other is still selected, and the bar says it is out of sight.
+    assert _bar_text(page) == "2 objects selected"
+    assert "listed only" not in page.locator(ROOT + " .ea-summary").inner_text()
+    # Narrowing to one object: the other is ticked, so it stays listed, and the count line says why.
     _filter(page, second)
-    assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
-    # The bar is not a live region, so the announcement after the filter repeats it.
-    _wait_status(page, _summary_sentence(page) + " 2 objects selected (1 hidden by the filters).")
-    shot(page, "app_management_bar_hidden_selection")
-    # The same in Boxes, and with the app filter hiding the app the objects are in.
+    assert _row_names(page) == sorted([first, second])
+    assert _bar_text(page) == "2 objects selected", "nothing is out of sight, so the bar has no note"
+    assert "1 object is listed only because it is selected." in page.locator(ROOT + " .ea-summary").inner_text()
+    # The count line is part of what the filter announces.
+    _wait_status(page, _summary_sentence(page) + " 1 object is listed only because it is selected.")
+    shot(page, "app_management_ticked_object_stays_listed")
+    # The same in Boxes, and with the app filter hiding the app the objects are in: the app stays on show and
+    # lists just the ticked objects.
     page.locator(VIEW_BOXES).click()
     page.wait_for_selector(READY)
-    assert _bar_text(page) == "2 objects selected (1 hidden by the filters)"
-    _filter(page, "easyadmin_ui_")
-    assert _bar_text(page) == "2 objects selected"
-    _wait_status(page, _summary_sentence(page))   # everything selected is on show again: the count alone
+    assert _object(page, "search", first).count() == 1 and _object(page, "search", second).count() == 1
     _app_filter(page, "launcher")
-    assert _bar_text(page) == "2 objects selected (2 hidden by the filters)"
-    _wait_status(page, _summary_sentence(page) + " 2 objects selected (2 hidden by the filters).")
-    _app_filter(page, "")
+    assert page.locator(ROOT + ' .ea-app[data-app="search"] .ea-select').count() == 2
+    expect(page.locator(ROOT + ' .ea-app[data-app="search"] .ea-app-meta')).to_contain_text("2 selected")
     assert _bar_text(page) == "2 objects selected"
-    assert _object(page, "search", first).locator(".ea-select").is_checked()
+    _wait_status(page, _summary_sentence(page) + " 2 objects are listed only because they are selected.")
+    # Unticking leaves the row where it is until the next redraw, then it goes.
+    _object(page, "search", first).locator(".ea-select").uncheck()
+    assert _object(page, "search", first).count() == 1
+    _app_filter(page, "")
+    _filter(page, second)
+    assert _object(page, "search", first).count() == 0 and _object(page, "search", second).count() == 1
+
+
+SELECTED_ONLY = ROOT + ' input[data-fid="selected-only"]'
+FILTER_BOXES = [".ea-filter", ".ea-app-filter", ".ea-types-button", ".ea-owner-filter", ".ea-sharing-filter",
+                ".ea-state-filter", 'input[data-fid="builtin"]', 'input[data-fid="hide-empty"]']
+
+
+def test_show_selected_only_lists_the_ticked_objects_and_comes_back(open_view, macro, shot):
+    ticked, other = macro(), macro()
+    page = _open(open_view)
+    _filter(page, "easyadmin_ui_")
+    expect(page.locator(SELECTED_ONLY)).to_have_count(0)   # nothing selected: no switch
+    _object(page, "search", ticked).locator(".ea-select").check()
+    expect(page.locator(SELECTED_ONLY)).to_have_count(1)
+    assert not page.locator(SELECTED_ONLY).is_checked()
+    _filter(page, other)   # "ticked" does not match, and stays listed
+    assert _object(page, "search", ticked).count() == 1
+    page.locator(SELECTED_ONLY).focus()
+    page.keyboard.press("Space")
+    expect(page.locator(ROOT + " .ea-summary")).to_have_text(
+        'Showing only the selected objects: 1 object in 1 app. Turn off "Show selected only" to use the filters again.')
+    assert page.locator(ROOT + " .ea-object").count() == 1 and _object(page, "search", other).count() == 0
+    assert _same_focus(page, page.locator(SELECTED_ONLY)), "the switch keeps the keyboard"
+    _wait_status(page, 'Showing only the selected objects: 1 object in 1 app. Turn off "Show selected only" to use '
+                       'the filters again.')
+    for selector in FILTER_BOXES:
+        expect(page.locator(ROOT + " " + selector)).to_be_disabled()
+    assert page.locator(ROOT + " .ea-filter").input_value() == other, "the filters keep their values"
+    assert page.locator(ROOT + " .ea-filter").get_attribute("title") == 'Turn off "Show selected only" to use this filter.'
+    assert _contrast(page.locator(ROOT + " .ea-filter")) >= 4.5, "a disabled filter is still readable"
+    shot(page, "app_management_show_selected_only")
+    # Apps that are not drawn (launcher has no ticked object) still take a drop, from the "Hidden apps" area.
+    assert _object(page, "launcher", ticked).count() == 0
+    _drag_to_hidden_app(page, _object(page, "search", ticked), "launcher")
+    expect(_object(page, "launcher", ticked)).to_have_count(1)
+    assert "moving from search" in _object(page, "launcher", ticked).inner_text()
+    # The other theme: flip the class the page sets itself.
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    assert _contrast(page.locator(ROOT + " .ea-filter")) >= 4.5
+    shot(page, "app_management_show_selected_only_other_theme")
+    page.evaluate("root => root.classList.toggle('ea-dark')", page.locator(ROOT).element_handle())
+    # Off again: the filtered list is back, with the ticked object still listed beside what matches.
+    page.locator(SELECTED_ONLY).uncheck()
+    for selector in FILTER_BOXES:
+        expect(page.locator(ROOT + " " + selector)).to_be_enabled()
+    assert _object(page, "search", other).count() == 1 and _object(page, "search", ticked).count() == 1
+
+
+def test_show_selected_only_turns_itself_off_after_the_last_untick_without_losing_the_next_click(
+        open_view, macro):
+    other = macro()
+    page = _open(open_view)
+    _filter(page, other)
+    _object(page, "search", other).locator(".ea-select").check()
+    page.locator(SELECTED_ONLY).check()
+    expect(page.locator(SELECTED_ONLY)).to_be_checked()
+    # Untick the last object with the mouse, then press a toolbar control straight away: the redraw that
+    # ends the switch must not move it from under the pointer.
+    _watch_redraws(page)
+    _object(page, "search", other).locator(".ea-select").uncheck()
+    expect(page.locator(SELECTED_ONLY)).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-filter")).to_be_enabled()
+    assert page.evaluate("() => document.activeElement.getAttribute('data-fid')").startswith("sel:"), \
+        "its row is drawn again, so the keyboard stays on its box"
+    assert page.locator(ROOT + " .ea-selection").inner_text().startswith("Tick objects to move")
+    assert page.locator(ROOT + " .ea-filter").input_value() == other
+    page.locator(VIEW_TABLE).click()
+    page.wait_for_selector(TABLE)
+    # Clear selection ends it too, from the Table.
+    _row(page, other).locator(".ea-select").check()
+    page.locator(SELECTED_ONLY).check()
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
+    expect(page.locator(SELECTED_ONLY)).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-filter")).to_be_enabled()
+    assert _row(page, other).count() == 1
+
+
+def test_show_selected_only_in_the_table_says_so_when_over_a_thousand_are_selected(open_view, macro, page, shot):
+    macro()
+    _stub_many_macros(page, 1003)
+    _open(open_view)
+    _filter(page, "zz_cap_obj_")
+    page.locator(VIEW_BOXES).click()
+    page.wait_for_selector(READY)
+    page.locator(ROOT + ' .ea-app[data-app="search"] .ea-select-app').check()
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text("1003 objects selected")
+    _to_table(page)
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text("1003 objects selected (3 not shown in the table)")
+    page.locator(SELECTED_ONLY).check()
+    expect(page.locator(ROOT + " .ea-table-wrap .ea-message")).to_have_text(
+        "Showing the first 1000 of 1003 selected objects; sort by another column, or the other way, to see the rest.")
+    expect(page.locator(ROOT + " .ea-selection strong")).to_have_text("1003 objects selected (3 not shown in the table)")
+    shot(page, "app_management_show_selected_only_past_cap")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_show_selected_only_passes_the_accessibility_scan_in_both_themes(open_view, macro, theme):
+    name = macro()
+    page = open_view(APP, VIEW, theme=theme, ready=READY)
+    _filter(page, name)
+    _object(page, "search", name).locator(".ea-select").check()
+    page.locator(SELECTED_ONLY).check()
+    expect(page.locator(ROOT + " .ea-filter")).to_be_disabled()
+    splk_ux.assert_accessible(page, APP, VIEW, "apps-selected-only-%s" % theme)
 
 
 def _stub_many_macros(page, count):
@@ -3082,6 +3198,8 @@ def test_table_hides_staged_changes_the_filters_hide_and_says_how_many(open_view
     _filter(page, name)
     _object(page, "search", name).locator(".ea-select").check()
     page.locator(ROOT + ' button[data-fid="delete-selected"]').click()
+    # A ticked object stays listed whatever the filters say (#358): untick it so the filter can hide it.
+    page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
     _filter(page, "no_such_object_zz")
     _to_table(page, wait=ROOT + " .ea-table-wrap")   # the staged app stays on show, with no row to list
     assert page.locator(TABLE).count() == 0
@@ -3322,14 +3440,14 @@ def test_table_shift_click_ticks_a_range_and_shift_space_does_too(open_view, mac
     page.locator(ROOT + ' button[data-fid="clear-selection"]').click()
     ticks.nth(3).click(modifiers=["Shift"])
     assert [ticks.nth(i).is_checked() for i in range(4)] == [True, True, True, True]
-    # With one of them hidden by a filter, the range's announcement says so, as the bar does.
+    # A filter that would leave one of them out takes none of the ticked rows away (#358): the range sees all four.
     _filter(page, "_range_row")
-    assert ticks.count() == 3
+    assert ticks.count() == 4
     ticks.nth(2).click(modifiers=["Shift"])
-    assert _bar_text(page) == "1 object selected (1 hidden by the filters)"
-    _wait_status(page, "3 objects unticked; 1 object selected (1 hidden by the filters).")
+    assert _bar_text(page) == "1 object selected"
+    _wait_status(page, "3 objects unticked; 1 object selected.")
     ticks.nth(2).click(modifiers=["Shift"])
-    _wait_status(page, "3 objects ticked; 4 objects selected (1 hidden by the filters).")
+    _wait_status(page, "3 objects ticked; 4 objects selected.")
     _filter(page, "easyadmin_ui_")
     # The Boxes view keeps single clicks.
     page.locator(VIEW_BOXES).click()
