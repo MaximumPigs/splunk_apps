@@ -8,6 +8,7 @@ import pytest
 
 import restcollector_auth_core as auth
 import restcollector_core as core
+import restcollector_discovercore as discovercore
 import restcollector_http as http
 
 URL = "https://api.example.test/records"
@@ -528,3 +529,101 @@ def test_reauthentication_reads_the_password_again():
     s.reauthenticate()
     second = s.apply(core.PreparedRequest("GET", URL, [], None)).headers
     assert first != second and base64.b64decode(second[0][1].split()[1]) == b"u:two-1234"
+
+
+# ------------------------------------------------------- the type's own secrets in a collector
+
+TYPE_ACCOUNTS = {
+    "oauth": {"authentication": "oauth", "login_url": "https://idp.example.test/token"},
+    "hmac": {"authentication": "hmac"},
+    "token": {"authentication": "token"},
+}
+REFUSALS = {
+    ("oauth", "client_secret"): "the secret client_secret of an OAuth account is sent with the "
+                                "token request only; it cannot be used in a template",
+    ("oauth", "refresh_token"): "the secret refresh_token of an OAuth account is sent with the "
+                                "token request only; it cannot be used in a template",
+    ("hmac", "hmac_key"): "the secret hmac_key of an HMAC account signs requests only; it cannot "
+                          "be used in a template",
+    ("token", "api_token"): "the secret api_token of a token account cannot be used as "
+                            "${secret:api_token}; use ${token}",
+}
+
+
+def pair(name, value):
+    return json.dumps([{"name": name, "value": value}])
+
+
+def use_of(name):
+    """``(setting, collector settings)`` for every place a collect template can read ``name``."""
+    use = "${secret:%s}" % name
+    return [
+        ("collect_url", {"collect_url": URL + "?k=" + use}),
+        ("collect_params", {"collect_params": pair("k", use)}),
+        ("collect_params", {"collect_params": pair(use, "v")}),
+        ("collect_headers", {"collect_headers": pair("X-K", use)}),
+        ("collect_body", {"collect_method": "post_with_body", "collect_body": "k=" + use}),
+        ("collect_body", {"collect_method": "other", "collect_verb": "PUT", "collect_body": use}),
+        # A branch no sample value takes, and a filtered value: found in the parsed template.
+        ("collect_params", {"collect_params": pair("k", "${if earliest == 0 then secret:%s}" % name)}),
+        ("collect_params", {"collect_params": pair("k", "${secret:%s|base64}" % name)}),
+        ("collect_params", {"collect_params": pair("k", "${latest}-" + use)}),
+    ]
+
+
+@pytest.mark.parametrize("kind,name", sorted(REFUSALS))
+def test_a_collector_template_that_reads_the_accounts_own_secret_is_refused(kind, name):
+    account = parsed(**TYPE_ACCOUNTS[kind])
+    for setting, more in use_of(name):
+        settings = core.parse_settings(dict({"collect_url": URL}, **more),
+                                       authentication=account.type, has_account=True)
+        with pytest.raises(core.SettingError) as info:
+            auth.check_against_collector(account, settings)
+        assert info.value.setting == setting, more
+        assert str(info.value) == "%s: %s" % (setting, REFUSALS[kind, name]), more
+
+
+@pytest.mark.parametrize("kind,name", sorted(REFUSALS))
+def test_a_discover_template_that_reads_the_accounts_own_secret_is_refused(kind, name):
+    account = parsed(**TYPE_ACCOUNTS[kind])
+    use = "${secret:%s}" % name
+    for setting, more in [("discover_url", {"discover_url": URL + "?k=" + use}),
+                          ("discover_params", {"discover_params": pair("k", use)}),
+                          ("discover_headers", {"discover_headers": pair("X-K", use)}),
+                          ("discover_body", {"discover_method": "post_with_body",
+                                             "discover_body": use})]:
+        raw = dict({"collect_url": URL + "/${id}", "discover_type": "http_request",
+                    "discover_url": URL}, **more)
+        settings = core.parse_settings(raw, item_fields=True, authentication=account.type,
+                                       has_account=True)
+        with pytest.raises(core.SettingError) as info:
+            discovercore.parse_discover(raw, settings, account)
+        assert str(info.value) == "%s: %s" % (setting, REFUSALS[kind, name]), more
+
+
+@pytest.mark.parametrize("kind,name", sorted(REFUSALS))
+def test_only_that_secret_of_that_type_is_refused(kind, name):
+    account = parsed(**TYPE_ACCOUNTS[kind])
+    others = sorted({n for _, n in REFUSALS} - {n for k, n in REFUSALS if k == kind})
+    for more in ([{"collect_params": pair("k", "${secret:other}")},
+                  {"collect_params": pair("k", "$${secret:%s}" % name)},
+                  {"collect_params": pair(name, "v")},
+                  # splunkd finds a secret by its exact name only: another (named) secret.
+                  {"collect_params": pair("k", "${secret:%s}" % name.upper())},
+                  # A body that collect_method does not send is never rendered.
+                  {"collect_body": "${secret:%s}" % name}]
+                 + [{"collect_params": pair("k", "${secret:%s}" % n)} for n in others]):
+        auth.check_against_collector(account, core.parse_settings(
+            dict({"collect_url": URL}, **more), authentication=account.type, has_account=True))
+
+
+@pytest.mark.parametrize("kind,setting,text,name", [
+    ("token", "authorize_expression", "${token}${if token == 'x' then secret:api_token}", "api_token"),
+    ("hmac", "hmac_string_to_sign", "${method}${if method == 'PUT' then secret:hmac_key}", "hmac_key"),
+    ("hmac", "hmac_signature_expression",
+     "${signature}${if timestamp == 'x' then secret:hmac_key}", "hmac_key"),
+])
+def test_an_accounts_own_template_is_refused_in_a_branch_the_samples_do_not_take(kind, setting,
+                                                                                 text, name):
+    error = refused(**dict(TYPE_ACCOUNTS[kind], **{setting: text}))
+    assert error.setting == setting and str(error) == "%s: %s" % (setting, REFUSALS[kind, name])

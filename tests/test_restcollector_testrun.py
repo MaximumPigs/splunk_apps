@@ -302,6 +302,81 @@ def test_a_failure_that_ends_after_the_limit_also_says_the_time_ran_out(env):
     assert result["cut_short"] == [tc.LIMIT_NOTE]
 
 
+@pytest.mark.parametrize("params, takes, error, message", [
+    # Cut by the test: request_timeout (300) is not why it ended, so it is not named.
+    ({"request_timeout": "300"}, 25, tc.LIMIT_ERROR, tc.LIMIT_ERROR),
+    # The answer trickles in: no single wait passes request_timeout, the whole test's time does.
+    ({"request_timeout": "5"}, 26, tc.LIMIT_ERROR, tc.LIMIT_ERROR),
+    # request_timeout ended both attempts.
+    ({"request_timeout": "5"}, 5, "the server did not answer in time (see request_timeout)",
+     "the server did not answer in time (see request_timeout); gave up after 1 retry"),
+])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_request_that_ran_out_of_time_names_what_ended_it(env, params, takes, error, message, wrapped):
+    fake = FakeTime()
+    failure = urllib.error.URLError(TimeoutError()) if wrapped else TimeoutError()
+    transport = Transport(failure, failure)
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += takes
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, params, fake=fake)
+    assert result["ok"] is False and result["message"] == message
+    assert {e["error"] for e in result["exchanges"]} == {error}
+    assert result["cut_short"] == ([tc.LIMIT_NOTE] if error == tc.LIMIT_ERROR else [])
+
+
+@pytest.mark.parametrize("params, takes, answer, error", [
+    ({"request_timeout": "24"}, 24, TimeoutError(), "the server did not answer in time (see request_timeout)"),
+    ({"retry_type": "static", "retry_codes": "503"}, 24.5, Reply(status=503),
+     "the server answered HTTP 503 to the collect_url request"),
+])
+def test_a_request_that_failed_too_late_to_retry_says_the_tests_limit_is_why(env, params, takes, answer, error):
+    """It ended before the limit, so its own reason stands, and the missing retry is explained by the
+    test's 25 seconds, not by a run's own limit (90% of interval)."""
+    fake = FakeTime()
+    transport = Transport(answer, records(1))
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += takes
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, params, fake=fake)
+    assert result["ok"] is False
+    assert result["message"] == error + "; not retried: the test's 25-second limit would pass"
+    assert [e["error"] for e in result["exchanges"]] == [error]
+    assert len(transport.requests) == 1 and fake.waits == []
+    assert result["cut_short"] == []
+
+
+@pytest.mark.parametrize("path, message", [
+    ("sign-in", "the sign-in request failed: " + tc.LIMIT_ERROR),
+    ("discover", "discover: " + tc.LIMIT_ERROR),
+    ("item", tc.LIMIT_NOTE),
+])
+def test_the_limit_is_named_whichever_request_it_ends(env, path, message):
+    fake = FakeTime()
+    transport = Transport(*([items_reply(2)] if path == "item" else []), TimeoutError())
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 13 if path == "item" else 25
+        return inner(request, timeout)
+    transport.open = slow
+    if path == "sign-in":
+        result = go(transport, {"request_timeout": "300"}, secrets={"password": "p4ss-w0rd/9z"},
+                    account=LOGGED, fake=fake)
+    else:
+        result = go(transport, dict(DISCOVER, request_timeout="300"), fake=fake)
+    assert result["ok"] is False and result["message"] == message
+    assert result["exchanges"][-1]["error"] == tc.LIMIT_ERROR
+    assert "request_timeout" not in json.dumps(result)
+    assert result["cut_short"] == [tc.LIMIT_NOTE]
+
+
 def test_every_request_timeout_is_shortened_to_the_time_left(env):
     fake = FakeTime()
     transport = Transport(records(1))
@@ -477,6 +552,34 @@ def test_a_test_sends_the_requests_a_real_run_sends(env):
     assert [r[0].full_url for r in tested.requests] == [r[0].full_url for r in real.requests][:2]
     assert [dict(r[0].header_items()) for r in tested.requests] == [dict(r[0].header_items()) for r in real.requests][:2]
     assert [json.loads(r["text"]) for r in result["records"]] == [json.loads(e.data) for e in writer.events][:4]
+
+
+def test_a_token_in_a_link_of_a_record_or_a_request_body_is_nowhere_in_the_answer(env):
+    link = "https://other.example.test/x?page=2&access_token=third-party-Q7"
+    params = {"collect_method": "post_with_body",
+              "collect_body": '{"callback": "/done?token=template-Zx9&ok=1"}'}
+    transport = Transport(Reply(json.dumps([{"next": link, "/seen?token=key-Lm4": 1}]).encode()))
+    result = go(transport, params)
+    assert result["ok"] is True, result["message"]
+    dump = json.dumps(result)
+    for token in ("third-party-Q7", "template-Zx9", "key-Lm4"):
+        assert token not in dump
+    assert json.loads(result["records"][0]["text"]) == {
+        "next": "https://other.example.test/x?page=2&access_token=" + MASK, "/seen?token=" + MASK: MASK}
+    assert result["exchanges"][0]["request"]["body"] == '{"callback": "/done?token=%s&ok=1"}' % MASK
+    # The sweep is not vacuous: the tokens were sent and received.
+    assert "template-Zx9" in transport.requests[0][0].data.decode()
+
+
+def test_a_captured_link_header_is_hidden_in_the_record_and_shown_in_the_response_headers(env):
+    link = '<https://api.example.test/x?page=2&access_token=third-party-Q7>; rel="next"'
+    params = {"capture_response_headers": "true", "safe_headers": "Link"}
+    result = go(Transport(Reply(b'[{"id": 1}]', headers={"Link": link})), params)
+    assert json.loads(result["records"][0]["text"])["response_headers"]["link"] == \
+        link.replace("third-party-Q7", MASK)
+    # The response's own list keeps the rule for headers, which a real run's events share.
+    shown = result["exchanges"][0]["response"]["headers"]
+    assert {h["name"]: h["value"] for h in shown}["Link"] == link
 
 
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):

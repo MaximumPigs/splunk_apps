@@ -187,6 +187,12 @@ def test_the_second_run_starts_where_the_first_ended(env):
     assert core.decode_state(open(state_file(env)).read()) == NOW + 75
 
 
+def test_a_record_holding_a_link_is_indexed_exactly_as_the_api_sent_it(env):
+    record = {"next": "https://h.example/x?page=2&access_token=third-party-Q7", "/a?token=b": 1}
+    ok, writer = run(env, Transport(Reply(json.dumps([record]).encode())))
+    assert ok and [json.loads(e.data) for e in writer.events] == [record]
+
+
 def test_a_failed_run_writes_nothing_and_does_not_move_the_range(env):
     run(env, Transport(Reply()), now=NOW)
     ok, writer = run(env, Transport(Reply(b"nope", status=500)), now=NOW + 60)
@@ -2095,6 +2101,29 @@ def test_saving_reads_the_account_with_the_validation_session_and_checks_the_typ
     accounts["orders"] = {}
     rc.RestCollector().validate_input(AccountDefinition(
         collect_url=URL, account="orders", collect_headers='[{"name":"Authorization","value":"${secret:k}"}]'))
+
+
+@pytest.mark.parametrize("account,secret,words", [
+    ({"authentication": "oauth", "login_url": LOGIN}, "client_secret",
+     "the secret client_secret of an OAuth account is sent with the token request only; it "
+     "cannot be used in a template"),
+    ({"authentication": "oauth", "login_url": LOGIN}, "refresh_token",
+     "the secret refresh_token of an OAuth account is sent with the token request only; it "
+     "cannot be used in a template"),
+    ({"authentication": "hmac"}, "hmac_key",
+     "the secret hmac_key of an HMAC account signs requests only; it cannot be used in a template"),
+    ({"authentication": "token"}, "api_token",
+     "the secret api_token of a token account cannot be used as ${secret:api_token}; use ${token}"),
+], ids=["client_secret", "refresh_token", "hmac_key", "api_token"])
+def test_saving_a_collector_that_reads_the_accounts_own_secret_is_refused(validating, account,
+                                                                          secret, words):
+    accounts, _ = validating
+    accounts["orders"] = account
+    use = '[{"name":"k","value":"${secret:%s}"}]' % secret
+    with pytest.raises(ValueError) as info:
+        rc.RestCollector().validate_input(AccountDefinition(
+            collect_url=URL, account="orders", collect_params=use))
+    assert str(info.value) == "collect_params: " + words
 
 
 def test_saving_with_no_account_refuses_a_secret_and_reads_nothing(validating):

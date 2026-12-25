@@ -62,7 +62,9 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
     var TEST_JSON_REFUSED = 'The test did not run: the JSON needs attention. Each problem is listed below.';
     var JSON_HELP = 'The same settings as the form, as JSON: "name" and "settings", with the settings the chosen types ' +
         'use. Values are text, so put numbers in quotes; lists of headers and parameters are JSON arrays. A setting you ' +
-        'leave out is blank. The account holds the credentials, so no secret appears here. Save checks the JSON first.';
+        'leave out is blank, and a blank one uses its default where it has one. The account holds the credentials, so ' +
+        'no secret appears here. Save checks the JSON first.';
+    var DEFAULTS_TITLE = 'What a blank means for these settings:';
     var MAX_SHOWN = 20;
     // A list or object nested deeper than this stays text (and is refused when typed): pretty-printing a deep one
     // would write a line for every level, each indented by it.
@@ -789,6 +791,21 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         // ---------------------------------------------------------- the JSON view
 
+        // The form's lists show the word a blank choice means; the JSON shows only "". So each one's default is
+        // named beside it, from the settings file, and all of them: the JSON can be edited to another type while
+        // this is on the screen. A list with no default (the verbs) is left out: a blank one there is refused.
+        function choiceDefaults() {
+            var $list = el('ul', 'rc-json-default-list').attr('aria-labelledby', 'rc-json-defaults-title');
+            $.each(schema.settings, function (i, item) {
+                if (item.kind === 'choice' && item['default'] !== undefined) {
+                    $list.append(el('li').append(el('code', 'rc-setting-name', item.name),
+                        el('span', null, ': ' + item['default'])));
+                }
+            });
+            return el('div', 'rc-json-defaults').attr('id', 'rc-json-defaults')
+                .append(el('p', null, DEFAULTS_TITLE).attr('id', 'rc-json-defaults-title'), $list);
+        }
+
         function readJson() {
             return readDocument(schema, form.$json.val(), {
                 mode: mode, fixedName: form.name, existing: options.existing, loaded: form.jsonValues
@@ -1112,7 +1129,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             .attr('wrap', 'off').attr('spellcheck', 'false').attr('autocomplete', 'off').attr('aria-invalid', 'false')
             .attr('aria-describedby', 'rc-json-help rc-json-error');
         form.$jsonError = el('div', 'rc-json-error').attr('id', 'rc-json-error').attr('role', 'alert');
-        form.$panels.json.append(el('p', 'rc-section-help', JSON_HELP).attr('id', 'rc-json-help'),
+        form.$panels.json.append(el('p', 'rc-section-help', JSON_HELP).attr('id', 'rc-json-help'), choiceDefaults(),
             el('label', 'rc-label', 'Collector as JSON').attr('for', 'rc-json-text'), form.$json, form.$jsonError);
 
         form.$json.on('input', function () { if (form.test) { form.test.markChanged(); } });

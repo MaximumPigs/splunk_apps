@@ -228,6 +228,9 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                         exchange.error = core.describe_error(exc)
                         raise
                     except Exception as exc:  # noqa: BLE001 - described by fixed text, re-raised
+                        if retry.classify(exc) == "timeout" and clock() >= deadline:
+                            # "see request_timeout" would send the person to a setting that did not end it.
+                            exc.safe_text = testcore.LIMIT_ERROR
                         exchange.error = core.describe_error(exc)
                         raise
                     finally:
@@ -248,7 +251,9 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
                     # The retry core's own words name the run's budget; this one is the test's.
                     note = core._own_attr(exc, "retry_note")  # pylint: disable=protected-access
                     if isinstance(note, str) and "time limit" in note:
-                        exc.retry_note = ("not retried: the test's %d-second limit would pass"
+                        # Said once: a request the limit itself ended already names it.
+                        cut = core._own_attr(exc, "safe_text") == testcore.LIMIT_ERROR  # pylint: disable=protected-access
+                        exc.retry_note = (None if cut else "not retried: the test's %d-second limit would pass"
                                           % testcore.TIME_LIMIT)
                     raise
                 retried[0] += used

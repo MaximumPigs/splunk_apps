@@ -4,6 +4,7 @@ ordinary input, held against the server's own rules, and the view itself driven 
 page: switching, editing, saving, cancelling and the keyboard.
 """
 
+import configparser
 import json
 import os
 import sys
@@ -11,8 +12,8 @@ import sys
 import pytest
 
 from test_restcollector_collector_form_scripts import (  # noqa: F401
-    COLLECTORS, NAMES, SCHEMA, URL, answers, choose, fill, form, in_form_order, is_hidden, one, saved, sent, shown,
-    stored, values)
+    COLLECTORS, NAMES, SCHEMA, SCHEMA_URL, URL, answers, choose, fill, form, in_form_order, is_hidden, one, saved,
+    sent, shown, stored, values)
 from test_restcollector_page_scripts import (  # noqa: F401
     REPO_ROOT, STATIC_DIR, error, failures, node, posts, probe, run_node, texts)
 
@@ -21,6 +22,12 @@ sys.path.insert(0, BIN)
 sys.path.insert(0, os.path.join(os.path.dirname(BIN), "lib"))
 
 import restcollector_collectorscore as cs  # noqa: E402
+import restcollector_core as core  # noqa: E402
+import restcollector_discovercore as discovercore  # noqa: E402
+import restcollector_paginationcore as paginationcore  # noqa: E402
+import restcollector_resultscore as resultscore  # noqa: E402
+import restcollector_retrycore as retrycore  # noqa: E402
+import restcollector_statecore as statecore  # noqa: E402
 
 RUNNER = os.path.join(REPO_ROOT, "tests", "js", "restcollector_schema_runner.js")
 SCHEMA_PATH = os.path.join(STATIC_DIR, "restcollector_collector_schema.json")
@@ -380,6 +387,86 @@ def test_the_json_view_holds_the_name_and_the_shown_settings_pretty_printed(node
     assert area["aria-describedby"] == "rc-json-help rc-json-error" and area["spellcheck"] == "false"
     assert "Collector as JSON" in texts(page, "label")
     assert "no secret appears here" in page["root_text"]
+
+
+# What the JSON view says a blank means, in the form's order. The verbs are chosen from a list too, but have no
+# default (a blank one is refused when the method is other), so they are not here.
+BLANK_MEANS = ["discover_type: none", "discover_method: get", "discover_response_format: json",
+               "discover_pagination_type: none", "collect_method: get", "pagination_type: none",
+               "retry_type: backoff"]
+DEFAULTS = "#rc-json-defaults li"
+
+
+def test_the_json_view_lists_what_a_blank_means_for_each_setting_chosen_from_a_list(node, tmp_path):
+    page = form(node, tmp_path, steps=open_json(),
+                probe=[DEFAULTS, "#rc-json-defaults ul", "#rc-json-defaults-title", "#rc-json-text"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, DEFAULTS) == BLANK_MEANS
+    assert texts(page, "#rc-json-defaults-title") == ["What a blank means for these settings:"]
+    assert probe(page, "#rc-json-defaults ul")[0]["attrs"]["aria-labelledby"] == "rc-json-defaults-title"
+    assert "a blank one uses its default where it has one" in page["root_text"]
+    # Beside the text area, not part of its description: it is not read out on every focus.
+    assert probe(page, "#rc-json-text")[0]["attrs"]["aria-describedby"] == "rc-json-help rc-json-error"
+    # The JSON itself still shows the blank.
+    assert json_text(page)["settings"]["collect_method"] == ""
+
+
+def test_the_list_of_defaults_is_the_whole_one_whatever_types_are_chosen(node, tmp_path):
+    # The JSON can be edited to another type while the list is on the screen.
+    got = answers(settings={"discover_type": "http_request", "discover_url": URL, "collect_method": "post",
+                            "pagination_type": "offset_limit", "retry_type": "disabled"})
+    page = form(node, tmp_path, "#edit=alpha-orders", answers_=got, steps=open_json(), probe=[DEFAULTS])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, DEFAULTS) == BLANK_MEANS
+
+
+def test_the_list_of_defaults_comes_from_the_settings_file_the_form_loaded(node, tmp_path):
+    changed = json.loads(json.dumps(SCHEMA))
+    by_name = {item["name"]: item for item in changed["settings"]}
+    by_name["retry_type"]["default"] = "static"
+    del by_name["collect_method"]["default"]
+    by_name["collect_verb"]["default"] = "PUT"
+    page = form(node, tmp_path, answers_=answers(**{SCHEMA_URL: {"json": changed}}), steps=open_json(),
+                probe=[DEFAULTS])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, DEFAULTS) == [
+        "discover_type: none", "discover_method: get", "discover_response_format: json",
+        "discover_pagination_type: none", "collect_verb: PUT", "pagination_type: none", "retry_type: static"]
+
+
+WITH_DEFAULT = [item for item in SCHEMA["settings"] if "default" in item]
+
+
+@pytest.mark.parametrize("item", WITH_DEFAULT, ids=[item["name"] for item in WITH_DEFAULT])
+def test_the_input_reads_a_blank_setting_as_the_default_the_page_names(item):
+    """The JSON view says a blank one uses its default: held for every setting that has one (the
+    source type, which only splunkd reads, by the test below)."""
+    base = {"collect_url": URL, "discover_url": URL, "discover_items": '["a"]', "discover_result": "[1]",
+            "response_attribute": "next", "discover_response_attribute": "next"}
+    base.update({other: allowed[0] for other, allowed in item.get("when", {}).items()})
+
+    def read_by_the_input(text):
+        raw = dict(base, **{item["name"]: text})
+        settings = core.parse_settings(raw)
+        return (settings, paginationcore.parse_pagination(raw), retrycore.parse_retry(raw),
+                statecore.parse_state(raw),
+                resultscore.parse_results(raw), discovercore.parse_discover(raw, settings))
+
+    blank, spelled = read_by_the_input(""), read_by_the_input(item["default"])
+    assert repr(blank) == repr(spelled)
+
+
+@pytest.mark.parametrize("name", ["interval", "sourcetype"])
+def test_a_blank_that_splunkd_itself_reads_becomes_the_default_the_page_names(name):
+    """splunkd reads these two, and no parser of the input sees the source type: a new collector leaves
+    a blank one out and inherits the app's own stanza, an edit saves the default in its place."""
+    default = {item["name"]: item["default"] for item in WITH_DEFAULT}[name]
+    settings = {"collect_url": URL, name: ""}
+    assert name not in cs.check_settings(settings, True)
+    shipped = configparser.ConfigParser(interpolation=None)
+    shipped.read(os.path.join(os.path.dirname(BIN), "default", "inputs.conf"), encoding="utf-8")
+    assert shipped["restcollector"][name] == default
+    assert cs.check_settings(settings, False)[name] == default
 
 
 def test_edit_shows_what_is_stored_and_never_a_secret_value(node, tmp_path):

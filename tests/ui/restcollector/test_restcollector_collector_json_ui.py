@@ -65,6 +65,31 @@ def test_the_json_never_carries_a_secret_value_of_the_account_the_collector_name
     assert page_log(page).page_errors == []
 
 
+def test_the_json_view_names_what_a_blank_choice_means(open_view, shot, page_log):
+    """The form's lists show get, none, ...; the JSON shows "", so the words are named beside it."""
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    listed = page.locator("#rc-json-defaults li")
+    expect(page.locator("#rc-json-defaults")).to_be_hidden()
+    document = _open_json(page)
+    assert document["settings"]["collect_method"] == "" and document["settings"]["retry_type"] == ""
+    expect(page.locator("#rc-json-defaults-title")).to_be_visible()
+    expect(listed).to_have_text([
+        "discover_type: none", "discover_method: get", "discover_response_format: json",
+        "discover_pagination_type: none", "collect_method: get", "pagination_type: none", "retry_type: backoff"])
+    # Beside the text area, and not read out with it on every focus.
+    described = page.locator(JSON_TEXT)
+    expect(described).to_have_accessible_description(re.compile("a blank one uses its default"))
+    expect(described).not_to_have_accessible_description(re.compile("backoff"))
+    shot(page, "collector-json-defaults")
+    # The words are the ones the form's lists show for the same blanks.
+    page.locator("#rc-view-form").click()
+    expect(page.locator("#rc-f-collect_method")).to_have_value("get")
+    expect(page.locator("#rc-f-retry_type")).to_have_value("backoff")
+    expect(page.locator("#rc-json-defaults")).to_be_hidden()
+    assert page_log(page).page_errors == []
+
+
 def _focus_outline(page, selector):
     """The outline the browser draws round ``selector`` while it has the keyboard focus."""
     control = page.locator(selector)

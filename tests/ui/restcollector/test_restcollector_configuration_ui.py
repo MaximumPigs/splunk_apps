@@ -379,6 +379,33 @@ def test_an_oauth_account_is_made_with_the_rotation_box_and_no_secret_is_shown(
     assert page_log(page).page_errors == []
 
 
+def test_an_oauth_account_whose_token_request_reads_the_client_secret_is_refused_at_that_field(
+        open_view, accounts, shot, page_log):
+    name = new_name("acct")
+    accounts.track(name)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill(name)
+    page.locator("#rc-f-authentication").select_option("oauth")
+    page.locator("#rc-f-login_url").fill("https://idp.example.test/oauth/token")
+    page.locator("#rc-f-client_secret").fill(CLIENT_SECRET)
+    params = page.locator("#rc-f-auth_request_params")
+    typed = '[{"name": "audience", "value": "${secret:client_secret}"}]'
+    params.fill(typed)
+    page.locator(ROOT + " .rc-save").click()
+    refused = ("auth_request_params: the secret client_secret of an OAuth account is sent with the "
+               "token request only; it cannot be used in a template")
+    expect(page.locator("#rc-f-auth_request_params-error")).to_contain_text(refused)
+    expect(page.locator(ROOT + " .rc-form-error")).to_contain_text(refused)
+    expect(params).to_have_value(typed)
+    expect(params).to_have_attribute("aria-invalid", "true")
+    expect(page.locator("#rc-f-client_secret")).to_have_value(CLIENT_SECRET)
+    shot(page, "configuration-account-form-oauth-secret-in-template-refused")
+    assert accounts.stanza(name) is None
+    assert accounts.secret_names(name) == []
+    assert page_log(page).page_errors == []
+
+
 def test_an_oauth_account_that_uses_http_basic_is_made_and_moved_back_to_form_fields(
         open_view, accounts, shot, page_log):
     name = new_name("acct")

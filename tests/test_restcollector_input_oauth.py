@@ -262,10 +262,20 @@ def test_the_token_can_be_used_in_a_template_and_the_two_secrets_cannot(env):
         params = {"collect_headers": '[{"name":"X-Leak","value":"${secret:%s}"}]' % name}
         ok, _, transport, _ = go(env, [token_reply("access-1")], params, Store(refresh_token=STORED_RT))
         assert not ok
-        assert "cannot be used in a template" in log_text(env)
-        # only the token request was sent: the collect request failed while it was built
-        assert len(transport.requests) == 1
-        assert sent(transport, 0)[1] == TOKEN_URL
+        assert ("collect_headers: the secret %s of an OAuth account is sent with the token request "
+                "only; it cannot be used in a template" % name) in log_text(env)
+        # Refused with the settings, so not even the token is asked for.
+        assert transport.requests == []
+
+
+def test_a_saved_account_whose_refresh_request_reads_the_client_secret_fails_before_any_request(env):
+    """With no refresh token stored the refresh request is never built, so such an account
+    used to run."""
+    params = {"refresh_grant_params": '[{"name":"k","value":"${secret:client_secret}"}]'}
+    ok, _, transport, _ = go(env, [token_reply(), Reply()], params)
+    assert not ok and transport.requests == []
+    assert ("the account orders is not valid: refresh_grant_params: the secret client_secret of an "
+            "OAuth account is sent with the token request only") in log_text(env)
 
 
 def test_a_named_secret_in_the_token_request_is_sent(env):

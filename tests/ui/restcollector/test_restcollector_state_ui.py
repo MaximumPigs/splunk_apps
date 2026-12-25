@@ -18,7 +18,7 @@ from playwright.sync_api import expect
 
 from splk import ui as splk_ui
 from splk import ux
-from splk.sandbox import write_user_prefs
+from splk.sandbox import modinput_name, write_user_prefs
 
 from restcollector_ui_helpers import APP, SCHEME
 
@@ -149,6 +149,36 @@ def test_delete_asks_first_cancel_keeps_the_record_and_ok_removes_it(saved, open
     assert len(questions) == 2 and questions[0] == questions[1]
     assert "This cannot be undone." in questions[0] and "first run" in questions[0]
     assert "${state.<key>}" in questions[0]
+
+
+OWN_UNUSED = ("Not used by a run: this record was kept from before discover_type was set, and with discover_type a "
+              "run reads only each discovered item's state. Delete it to remove it; the next run is not affected.")
+
+
+def test_the_collectors_own_record_left_from_before_discover_says_a_run_ignores_it_and_deletes_alone(
+        saved, open_view, sandbox, shot):
+    """The item records left from when discover_type was set (the other case of the hint) need a discover run
+    against the mock; the node harness covers them against the endpoint's own code."""
+    made = saved()
+    # splunkd validates the whole input on an update: a discover collector's URL names the item (${id}).
+    sandbox.update("modinput", modinput_name(SCHEME, made.stanza), discover_type="item_list", discover_items='["g1"]',
+                   collect_url="https://splktest.invalid/v1/items/${id}?apikey=%s" % made.marker)
+    before = read(sandbox.client, made.stanza)   # setup asserts its premise: discover is on, the own record is left
+    assert before["discover"] is True and [r["item"] for r in before["records"]] == [""], before
+    page = open_panel(open_view, made)
+    expect(page.locator(PANEL + " .rc-state-item")).to_have_text("The collector's own state")
+    expect(page.locator(PANEL + " .rc-state-unused")).to_have_text(OWN_UNUSED)
+    expect(page.locator(TEXT)).to_have_attribute("aria-describedby", page.locator(PANEL + " .rc-state-unused")
+                                                  .get_attribute("id"))
+    shot(page, "state-unused")
+    ux.assert_accessible(page, APP, VIEW, "state-unused")
+    asked = []
+    page.once("dialog", lambda dialog: (asked.append(dialog.message), dialog.accept()))
+    page.locator(PANEL + " .rc-delete").click()
+    expect(page.locator(ROOT + " .rc-status")).to_have_text('Deleted the saved state of "%s".' % made.stanza)
+    assert asked == ['Delete the collector\'s own saved state of "%s"? This cannot be undone. Runs do not use it while '
+                     'discover_type is set, so deleting it does not affect the next run.' % made.stanza]
+    assert read(sandbox.client, made.stanza)["records"] == []
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])

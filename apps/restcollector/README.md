@@ -153,9 +153,16 @@ not change collectors has neither tab: the read-only view shows the same few val
 
 * The document is the whole collector: `name` and `settings`, with every setting the chosen types
   use (as the form shows them), in the form's order. A blank setting is `""`; a setting you leave
-  out is blank, as an empty field on the form is. A setting a chosen type does not use is not
-  listed. Choosing another type in the JSON (`"pagination_type": "offset_limit"`) and listing its
-  settings is how you use them.
+  out is blank, as an empty field on the form is, and a blank one uses its default where it has one
+  (see "Settings"). A setting a chosen type does not use is not listed. Choosing another type in the
+  JSON (`"pagination_type": "offset_limit"`) and listing its settings is how you use them.
+* Above the text area, under "What a blank means for these settings:", the page lists the defaults of
+  the settings the form offers as a list of words, taken from the same settings file:
+  `discover_type` `none`, `discover_method` `get`, `discover_response_format` `json`,
+  `discover_pagination_type` `none`, `collect_method` `get`, `pagination_type` `none` and
+  `retry_type` `backoff`. All seven are listed whichever types you have chosen. The form's other two
+  lists, `collect_verb` and `discover_verb`, have no default and are not listed: a blank verb is
+  refused when its method is `other`. The list changes nothing in the JSON or in what Save sends.
 * Every value is text, as on the server, so a number goes in quotes (`"interval": "300"`). The one
   exception is a setting that holds JSON: the parameters and headers (of the collect and of the
   discover request), the discover items list and the discover result are shown, and accepted, as a
@@ -328,7 +335,8 @@ is not rendered.
 **Placeholders.** `${earliest}` and `${latest}` (epoch seconds) work now;
 they are numbers, so a field after them (`${earliest.ms}`) is refused.
 `${secret:<name>}` works everywhere a placeholder does in the collect settings
-when the collector has an `account` (it reads a secret of that account), and `${token}` when that
+when the collector has an `account` (it reads a secret of that account, except one the account's
+type keeps to itself, such as `client_secret` of `oauth`: see "Accounts"), and `${token}` when that
 account's `authentication` is `token`, `login`, `oauth` or `google_service_account` (see "Accounts"); without an account, or with another type, it is
 refused. `${id}` and the fields of an item work when a
 `discover_type` is set (see "Discover") and are refused without one, with a message
@@ -617,7 +625,8 @@ an object under the reserved key `response_headers`, named in lower case:
 * A bad template is refused when the collector is saved, naming `event_fields`, the entry and its
   field name, for example `event_fields: entry 1 (region): the value: position 3: ...`.
 
-The **Test** button's sample shows both as they would be indexed.
+The **Test** button's sample shows both as they would be indexed, apart from what a test run hides
+(see "Test run", "What is hidden").
 
 ## Saved state
 
@@ -691,15 +700,28 @@ each discovered item, 100 items at a time with **Show more**), when it was last 
 the collector keeps (the keys of `state_update_expression`). **Save** replaces the record with the
 JSON in the box: it must be a JSON object of at most 64 KB, with keys the collector keeps, and the
 page says what is wrong before anything is sent, and shows the server's reason when the server
-refuses. **Delete saved state** (with discover, **Delete** for one item and **Delete all saved
-state**) asks first and says what it does: the next run starts as a first run, so every
-`${state.<key>}` is empty (or its `|default`) and it may collect again data it already indexed. It
-cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
+refuses. **Delete saved state** (with discover, or when records are left over from another `discover_type`
+setting, **Delete** for one record and **Delete all saved state**) asks first and says what it does: the
+next run starts as a first run, so every `${state.<key>}` is empty (or its `|default`) and it may
+collect again data it already indexed (for a record no run reads, see below: it says that deleting it
+does not affect the next run). It cannot be undone, and it does not reset the time range (see "Time range"). **Refresh** reads the
 state again; **Back to collectors** returns to the list. Typed changes that were not saved are asked
 about before Back, Refresh or closing the page.
 
-* A collector with no state yet shows an empty `{}` to type a first value into; one with discover and
-  no state says so and has no box, since an item's record needs the item.
+* A collector with no state yet shows an empty `{}` to type a first value into, and so does one that
+  has only item records left over (see the next point); one with discover and no state says so and has
+  no box, since an item's record needs the item.
+* A run reads only the collector's own record when `discover_type` is `none`, and only each discovered
+  item's record otherwise. A record the other setting left behind (an item's on a collector whose
+  `discover_type` is now `none`, the collector's own on one that now has a discover type) is shown with
+  "Not used by a run" and why. It can still be changed and saved (it counts again if the setting is
+  changed back, for an item only if that item is discovered again), and each record then has its own
+  **Delete**. For a record no run reads it asks first and says that runs do not use it, so deleting it
+  does not affect the next run (also while state tracking is off or the settings do not parse); for the
+  record a run does read it gives the usual first-run warning. With several records **Delete all saved
+  state** appears, with its usual warning. A record is marked only while state tracking is on and its
+  settings are valid, and only when the setting proves it unused: an item the API no longer returns is
+  not marked. A reader without write access sees the note without the sentence about **Delete**.
 * With `state_tracking` off, or state settings that do not parse, the panel says so, lists any state
   left over read-only, and lets you delete it; nothing can be saved, as a run would not use it.
 * Saving or deleting is refused while a run of the collector is going (see below), because the run
@@ -991,7 +1013,9 @@ endpoint rules. It differs in what it limits and what it does not do:
 * **Time.** The whole test, secrets read included, has 25 seconds, because Splunk Web gives up on
   a call to splunkd after about 30. Each request's timeout is cut to the time left, a retry wait
   that would end past the limit is not made, and a test that runs out says "The test stopped at its
-  25-second limit." with the requests made so far.
+  25-second limit." with the requests made so far. A request the limit ended says "the server did not
+  answer before the test's 25-second limit"; one that reached its own `request_timeout` first says
+  "the server did not answer in time (see request_timeout)", as a run does.
 * **Nothing is written.** No event is indexed, no checkpoint or last-run record is written (the
   Inputs page's "last run" does not change), saved state is read and never saved, and the run's
   log lines are not written to `restcollector.log`: its warnings and errors are returned as
@@ -1007,7 +1031,8 @@ The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or wh
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
 `response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
-same fixed words as the log. A 4xx or 5xx answer has both its response and an error.
+same fixed words as the log, except for a request the test's limit ended (see Time). A 4xx or 5xx
+answer has both its response and an error.
 
 **What is hidden.** It is done on the server, in this order, and then each URL, header value, body
 and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part):
@@ -1028,10 +1053,24 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
-   `<name>value</name>`; a query string's `;` separates fields as `&` does. A real run indexes the records
-   as the API sent them (plus `response_headers` and `event_fields` when set); a test shows these
-   fields hidden, so a sample is not what the index would hold. A body that is not text shows only its size, and one nested too deeply to be checked is
-   not shown.
+   `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+
+   The same names are looked for in the parameters of a link held in a URL, a request body, a
+   sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
+   link or what follows its `#`, also percent-encoded inside another parameter
+   (`next=https%3A%2F%2F...`). Only the parameter's value is `********`, so
+   `/items?page=2&access_token=********` can still be read. The value ends at the next `&`, `;` or
+   `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
+   that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
+   with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing
+   quote instead. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
+   a `Link` header shows among the response's headers; the same header captured into a record
+   (`capture_response_headers`) is hidden in the sample.
+
+   A real run requests links and indexes the records as the API sent them (plus `response_headers`
+   and `event_fields` when set); a test shows the above hidden, so a sample is not what the index
+   would hold. A body that is not text shows only its size, and one nested too deeply to be checked
+   is not shown.
 
 **Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
 refuses a caller without `admin`, `sc_admin` or the `admin_all_objects` capability (the same check as
@@ -1147,7 +1186,9 @@ never a value (`accounts endpoint: alice created account orders_api (basic; secr
 **In a collector.** `account = orders_api` (blank: no authentication). Saving a collector whose
 account does not exist is refused (`account: no account named orders_api exists; create it first`),
 and so is using `${token}` with an account that has no token (only `token`, `login`, `oauth` and `google_service_account` have one), `${secret:<name>}` with no
-account, or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `oauth` or `token` account refuses its `auth_header`, an `hmac` account a header named like its signature, timestamp or nonce header). A `token` account with `token_location = body` adds no header, and refuses a collector that does not send `${token}` in its body (see "Authentication"). If the session that saves
+account, a secret the account's type keeps to itself in a collect or discover template
+(`client_secret` and `refresh_token` of `oauth`, `hmac_key` of `hmac`, `api_token` of `token`,
+`service_account_key` of `google_service_account`; see "Authentication"), or an `Authorization` header with a `basic`, `login` or `google_service_account` account (an `oauth` or `token` account refuses its `auth_header`, an `hmac` account a header named like its signature, timestamp or nonce header). A `token` account with `token_location = body` adds no header, and refuses a collector that does not send `${token}` in its body (see "Authentication"). If the session that saves
 the collector cannot read the accounts, those checks that need the account are left to the run. The
 account is read at the start of every run, before any request, so a change to it, a replaced
 password included, reaches every collector that uses it on its next run, with no restart.
@@ -1220,8 +1261,11 @@ to the logs of servers and proxies, so prefer the header or the body.
 
 Spaces and line breaks around a pasted token are removed when it is saved. A blank token is refused,
 and so is one a header cannot carry (with `header`: a line break, a control or non-ASCII character in
-the header value, or a value over 8192 characters). `${secret:api_token}` is refused: in
-`authorize_expression` when the account is saved, and in a collector when it runs. Write `${token}`.
+the header value, or a value over 8192 characters). `${secret:api_token}` is refused: write
+`${token}`. In `authorize_expression` it is refused when the account is saved. In a collector's
+collect or discover templates it is refused when the collector is saved or test-run, naming the
+setting, and a collector that already holds it (saved by an earlier version, or its account was
+changed to this type afterwards) fails its next run with the same message, before any request.
 
 Observed on a live Splunk against the mock API only: a token saved with blank space around it and
 accepted by the mock's basic-authentication route (as `Basic ${token}`), a bare token in
@@ -1334,9 +1378,14 @@ refresh be refused, which it recovers from with the token request. Changing `log
 a token issued by one server is never sent to another.
 
 **Secrets cannot be used in templates.** `${secret:client_secret}` and `${secret:refresh_token}` are
-refused in every template of an account of this type and of its collectors (the run ends before any
-request, with `... is sent with the token request only; it cannot be used in a template`): the app
-sends both to the token server itself. The tokens are masked in logs and events like every secret.
+refused in every template of an account of this type and of its collectors, because the app sends
+both to the token server itself. Saving such an account or collector is refused, as is a test run of
+the collector, naming the setting, for example `collect_params: the secret client_secret of an OAuth
+account is sent with the token request only; it cannot be used in a template`. A collector that
+already holds one (saved by an earlier version, or its account was changed to this type
+afterwards), and a collector of an account saved by an earlier version with one, fails its next run
+before any request is sent; the line in the log ends with the same message.
+`${secret:<other name>}` still works. The tokens are masked in logs and events like every secret.
 
 **`google_service_account`.** For Google APIs that take a service account. The account holds
 `scopes` (one or more, separated by spaces or commas), an optional `subject` (the email address of
@@ -1489,10 +1538,13 @@ server is not sent it (neither `hmac_nonce_header` nor `${nonce}` in `hmac_signa
 because the server could never check the signature; the same goes for a `${...}` that does not exist or
 a template that cannot render. A collector header named like the signature, timestamp or nonce header is
 refused when the collector is saved and when it runs. `${token}` is not available, and
-`${secret:hmac_key}` is refused (the run ends with `the secret hmac_key of an HMAC account signs
-requests only; it cannot be used in a template`, before any request), because the key signs and is never
-sent. A redirect is not signed again: the first request's headers go to the same host and port, as
-every configured header does, and are dropped when the redirect leaves them, so a redirected request
+`${secret:hmac_key}` is refused, because the key signs and is never sent: in the string to sign and
+the signature header's value when the account is saved, and in a collector's collect or discover
+templates when the collector is saved or test-run, naming the setting (`collect_headers: the secret
+hmac_key of an HMAC account signs requests only; it cannot be used in a template`). A collector that
+already holds it (saved by an earlier version, or its account was changed to this type afterwards)
+fails its next run with the same message, before any request. A redirect is not signed again: the
+first request's headers go to the same host and port, as every configured header does, and are dropped when the redirect leaves them, so a redirected request
 carries a signature made for the original URL. The signature header is a credential for one request:
 the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
 
@@ -1756,8 +1808,9 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   `sc_admin` and `admin_all_objects` before reading a secret or sending a request, calls splunkd
   with the caller's own session (which never goes to the API), and sends only the requests a real
   run of the same settings would send, under the same HTTPS-only rules. Its answer is redacted on
-  the server (see "Test run"): no stored secret, token or sensitive-named field, and no header value
-  but the allowed ones. It holds at most 40 exchanges of 50 headers and 1,024 characters a text.
+  the server (see "Test run"): no stored secret, token or sensitive-named field or link parameter
+  (except in a header that `safe_headers` shows), and no header value but the allowed ones. It holds
+  at most 40 exchanges of 50 headers and 1,024 characters a text.
 * **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
   changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)
   and four values.
