@@ -73,7 +73,7 @@ safe_headers = <string>
 
 request_timeout = <integer>
 * Seconds to wait for each connection and read, 1 to 300. Default: 30.
-* A whole response is also cut off after about 10 minutes.
+* A whole request, its redirects and the answer included, is also cut off after 10 minutes.
 
 capture_response_headers = <boolean>
 * true adds the response's headers to each event that is a JSON object, as an object under

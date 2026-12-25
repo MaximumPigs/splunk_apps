@@ -328,6 +328,25 @@ def test_a_request_that_ran_out_of_time_names_what_ended_it(env, params, takes, 
     assert result["cut_short"] == ([tc.LIMIT_NOTE] if error == tc.LIMIT_ERROR else [])
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_request_the_transport_stopped_at_the_tests_limit_names_that_limit(env, wrapped):
+    """The transport ends a request at the time the test has left (core.ResponseTooSlow, from a
+    server that sends its headers or redirects slowly): the test's limit is named, as for a wait."""
+    fake = FakeTime()
+    failure = core.ResponseTooSlow(25)
+    failure = urllib.error.URLError(failure) if wrapped else failure
+    transport = Transport(failure)
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 25
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, {"request_timeout": "5"}, fake=fake)
+    assert result["ok"] is False and result["message"] == tc.LIMIT_ERROR
+    assert [e["error"] for e in result["exchanges"]] == [tc.LIMIT_ERROR]
+
+
 @pytest.mark.parametrize("params, takes, answer, error", [
     ({"request_timeout": "24"}, 24, TimeoutError(), "the server did not answer in time (see request_timeout)"),
     ({"retry_type": "static", "retry_codes": "503"}, 24.5, Reply(status=503),

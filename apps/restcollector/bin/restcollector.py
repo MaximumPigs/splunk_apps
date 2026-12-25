@@ -28,6 +28,7 @@ default/inputs.conf): no match statements, no "X | Y" annotations.
 
 import logging
 import logging.handlers
+import math
 import os
 import re
 import signal
@@ -128,9 +129,12 @@ def write_last_run(path, finished, ok, records=None, pages=None, message=""):
 
 
 def running_span(interval, budget, paged):
-    """Seconds the run-in-progress marker says a run may still be going.
+    """Seconds the run-in-progress marker first says a run may still be going.
 
-    A request started inside the run's time limit (``budget``) may take one whole response
+    A run that is still sending requests after that moves the marker on before each request
+    (``renew_marker`` in ``collect``); the span is only what a run inside its limits needs.
+
+    A request started inside the run's time limit (``budget``) may take its whole limit
     (``http.MAX_TOTAL_SECONDS``) more, and a paged run keeps asking for pages until its paging
     time limit, which is often longer than the budget. A marker that ended sooner would let the
     saved state endpoint accept a change that the run then overwrites when it ends.
@@ -681,6 +685,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
     applier = None
     marked = False
     marker = None
+    # The marker as written: when the run began, and how far it now says the run may go on. A
+    # request that could outlast it moves ``until`` on (``renew_marker``); ``renewing`` goes False
+    # after one failed write so a full disk costs one warning, not one per request.
+    held = {"begun": 0, "until": 0, "renewing": True}
     redactor.clear()
 
     def record(ok, records=None, pages=None, message=""):
@@ -719,8 +727,10 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
             try:
                 begun = wall()
                 paged = pagination.type != "none" or discover.pagination.type != "none"
-                write_running(marker, begun, begun + running_span(settings.interval, budget, paged)
-                              + core.RUNNING_SLACK_SECONDS)
+                until = int(begun + running_span(settings.interval, budget, paged)
+                            + core.RUNNING_SLACK_SECONDS)
+                write_running(marker, begun, until)
+                held["begun"], held["until"] = begun, until
                 marked = True
             except (OSError, ValueError, OverflowError):
                 log.warning("collector %s: the run-in-progress marker could not be written; the "
@@ -734,8 +744,36 @@ def collect(stanza, params, checkpoint_dir, writer, opener=None, now=None, flush
         # The session that signs, once it exists (an HMAC account); see ``attempt``.
         signer = []
 
+        def renew_marker():
+            """Move the marker's ``until`` on when the request about to be sent could end after it.
+
+            The first ``until`` covers a run's time limits, but a discover run sends one request
+            per item and a sign-in request comes before the first collect request, and neither is
+            held to those limits: past ``until`` the saved state endpoint would take a change that
+            this run then overwrites when it ends. Every attempt of every request passes here.
+            """
+            if not marked or not held["renewing"]:
+                return
+            # A request takes at most http.MAX_TOTAL_SECONDS in all (connecting, every redirect
+            # and the whole answer share that one limit), but looking up the host name before it
+            # is held only by the resolver's own timeouts. Three request timeouts, or the minute of
+            # slack when that is longer, cover that with room to spare. Rounded up: a fraction cut
+            # off would end it early.
+            waits = max(3 * timeout, core.RUNNING_SLACK_SECONDS)
+            needed = math.ceil(wall() + waits + http.MAX_TOTAL_SECONDS)
+            if needed <= held["until"]:  # also when the wall clock went backwards: never earlier
+                return
+            try:
+                write_running(marker, held["begun"], needed)
+                held["until"] = needed
+            except (OSError, ValueError, OverflowError):
+                held["renewing"] = False
+                log.warning("collector %s: the run-in-progress marker could not be renewed; the "
+                            "saved state endpoint may not see that this run is still going", name)
+
         def send(prepared, setting="collect_url", cap=core.MAX_RESPONSE_BYTES, error_cap=0):
             def attempt():
+                renew_marker()
                 # Signed here, not once per page: every retry of this request is a new
                 # attempt, and a stale timestamp or a repeated nonce is what a signed API
                 # refuses. Only the collector's own requests are signed (not a token request).

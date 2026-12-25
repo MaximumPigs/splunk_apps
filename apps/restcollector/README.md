@@ -221,7 +221,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
-| `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
+| `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole request, its redirects and the answer included, is also cut off after 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
@@ -770,10 +770,15 @@ until you delete it here.
 checkpoint under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run
 ends. The latest time is the run's time limit (see "Retries"), or for a paged run its paging time
 limit (see "Pagination") when that is longer, plus 600 seconds for a response still being received
-and a minute of slack. The endpoint treats a collector as running only while that file is there,
-before that time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
-can see it: from a search head that does not run the input (a forwarder runs it), the endpoint cannot tell
-that a run is going.
+and a minute of slack. Before each request that could still be going after that time (for example
+one item of a collector with many discovered items, a request after a slow sign-in, or a request of
+a collector with a long `request_timeout`), the run moves the time on to cover that request: the 600 seconds a request may take in all
+(connecting, every redirect and the whole answer), plus three times the collector's `request_timeout`
+or a minute, whichever is longer, for looking up the host name, which that limit does not hold, and
+to spare. The endpoint treats a collector as running only while that file is there, before that
+time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the
+input can see it: from a search head that does not run the input (a forwarder runs it), the endpoint
+cannot tell that a run is going.
 
 ```
 state_tracking = true
@@ -1626,7 +1631,7 @@ the setting that moves a limit; a limit with none is fixed.
 | Limit | Value | Changed by | Explained in |
 | --- | --- | --- | --- |
 | Response size | 16 MiB | none | "Results" |
-| Time to receive one whole response | 600 seconds | none | "Settings" (`request_timeout`) |
+| Time to receive one whole response | 600 seconds in all: connecting, the TLS handshake, every redirect and the whole answer | none | "Settings" (`request_timeout`) |
 | Wait for the server | 30 seconds by default, 1 to 300 | `request_timeout` | "Settings" |
 | Pages in one run | 50 by default, at most 1000 | `page_limit` | "Pagination" |
 | Paging time of one run | 3 times `interval`, at least 600 and at most 3600 seconds | `interval` | "Pagination" |
