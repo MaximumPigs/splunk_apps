@@ -24,8 +24,9 @@ series. This module does the same job keyed on the whole tuple of group-by
 fields, so every series gets its own row in every bucket.
 
 The bucket grid is anchored on the timestamps actually present in the data:
-synthetic buckets are only inserted *between* consecutive observed times, never
-computed from a fabricated origin. That keeps generated rows aligned with
+synthetic buckets go *between* consecutive observed times and, with
+``range_start`` or ``range_end``, before the first or after the last. They are
+counted from a real row, never from a fabricated origin. That keeps generated rows aligned with
 whatever binning produced the input. Day and week boundaries are not a constant
 number of seconds apart across a daylight-saving transition. Given the search
 user's UTC offsets (``utc_offset``), buckets of a whole number of days are
@@ -39,6 +40,7 @@ install or the vendored SDK on sys.path.
 
 import bisect
 import collections
+import datetime
 import difflib
 import functools
 import math
@@ -73,6 +75,7 @@ __all__ = [
     "span_text",
     "split_field_token",
     "too_many_buckets_message",
+    "edge_time_text",
     "too_many_rows_message",
     "unquoted",
 ]
@@ -1250,45 +1253,60 @@ _INFERRED_SPAN_CHARS = 18
 # span as it is or make it finer: those get the given-span advice instead.
 _BIN_EXAMPLE_SECONDS = 3600
 
+# What splunkd shows of a command's error text; a message stays under it.
+_MESSAGE_LIMIT = 256
 
-def too_many_buckets_message(span, max_buckets, inferred=False):
+_EPOCH_UTC = datetime.datetime(1970, 1, 1)
+
+
+def too_many_buckets_message(span, max_buckets, inferred=False, earliest=None,
+                             latest=None, earliest_option=None, latest_option=None):
     """The refusal for a range needing more than ``max_buckets`` buckets.
 
     Under 256 characters (what splunkd shows of a command's error), the advice
     last. An inferred span is one the person never typed, so the text says where
     it came from and that binning the rows first is the fix.
+
+    ``earliest`` and ``latest`` are the edges of the range that was measured, so
+    a row with an absurd ``_time`` is named instead of being hunted for;
+    ``earliest_option`` / ``latest_option`` (``"start"``, ``"end"``) say that
+    option set that edge rather than a row. Without edges the text has no times.
+    When it would pass 256 characters the dates go first, then the times.
     """
     # The command's validator caps maxbuckets at its default, so at the default
     # the only fixes are a wider span or a narrower range; advising a raise
     # there would send the user into a second error.
     lowered = max_buckets < DEFAULT_MAX_BUCKETS
     if inferred and span < _BIN_EXAMPLE_SECONDS:
-        return (
-            "fillcontinuous inferred span=%s from the gaps between rows, which "
-            "needs more than %d time buckets. Bin the rows first, for example "
-            "bin _time span=1h, %s." % (
-                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
-                "give span=, or raise maxbuckets (up to %d)" % DEFAULT_MAX_BUCKETS
-                if lowered else "or give span="))
-    if inferred:
-        return (
-            "fillcontinuous inferred span=%s from the gaps between rows, which "
-            "needs more than %d time buckets. %s." % (
-                _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets,
-                "Give a wider span=, narrow the time range, or raise maxbuckets "
-                "(up to %d)" % DEFAULT_MAX_BUCKETS
-                if lowered else "Give a wider span= or narrow the time range"))
-    if lowered:
-        advice = (
-            "Widen the span, narrow the time range, or raise maxbuckets "
-            "(up to %d)." % DEFAULT_MAX_BUCKETS
-        )
+        advice = ("Bin the rows first, for example bin _time span=1h, %s." % (
+            "give span=, or raise maxbuckets (up to %d)" % DEFAULT_MAX_BUCKETS
+            if lowered else "or give span="))
+    elif inferred:
+        advice = "%s." % (
+            "Give a wider span=, narrow the time range, or raise maxbuckets "
+            "(up to %d)" % DEFAULT_MAX_BUCKETS
+            if lowered else "Give a wider span= or narrow the time range")
+    elif lowered:
+        advice = ("Widen the span, narrow the time range, or raise maxbuckets "
+                  "(up to %d)." % DEFAULT_MAX_BUCKETS)
     else:
         advice = "Widen the span or narrow the time range."
-    return (
-        "Filling this range at span=%s would need more than %d time "
-        "buckets. %s" % (_format_span(span), max_buckets, advice)
-    )
+    if inferred:
+        head = ("fillcontinuous inferred span=%s from the gaps between rows, which "
+                "needs more than %d time buckets" % (
+                    _cut(span_text(span), _INFERRED_SPAN_CHARS), max_buckets))
+    else:
+        # Cut like the inferred span: the times need the room.
+        head = ("Filling this range at span=%s would need more than %d time buckets"
+                % (_cut(_format_span(span), _INFERRED_SPAN_CHARS), max_buckets))
+    if earliest is not None and latest is not None:
+        for dates in (True, False):
+            text = "%s from %s to %s. %s" % (
+                head, edge_time_text(earliest, earliest_option, dates),
+                edge_time_text(latest, latest_option, dates), advice)
+            if len(text) < _MESSAGE_LIMIT:
+                return text
+    return "%s. %s" % (head, advice)
 
 
 def too_many_rows_message(span, bucket_count, series_count, projected, max_rows,
@@ -1358,8 +1376,19 @@ def build_grid(times, span, range_start=None, range_end=None,
     tolerance = _tolerance(span, (first, last, range_start, range_end))
     grid = []
 
+    # The edges the refusal names: a row's time, or start= / end= when that
+    # option pushed the edge past it (the same tests that add the leading and
+    # trailing buckets, so the label says what built the grid).
+    earliest, earliest_option = (
+        (range_start, "start") if range_start is not None and range_start < first - tolerance
+        else (first, None))
+    latest, latest_option = (
+        (range_end, "end") if range_end is not None and range_end > last + tolerance
+        else (last, None))
+
     def too_many():
-        return FillContinuousError(too_many_buckets_message(span, max_buckets, inferred))
+        return FillContinuousError(too_many_buckets_message(
+            span, max_buckets, inferred, earliest, latest, earliest_option, latest_option))
 
     def guard():
         if len(grid) > max_buckets:
@@ -1913,6 +1942,45 @@ def _sortable(key):
 def _format_time(moment):
     """Render an epoch the way Splunk writes ``_time``."""
     return _format_number(moment)
+
+
+def _utc_date(moment):
+    """``moment`` (epoch seconds) as ``YYYY-MM-DD HH:MM:SS`` in UTC, or None past years 1 to 9999.
+
+    Worked out by hand from a fixed epoch: ``strftime`` writes year 1 as ``1``
+    (not ``0001``) on Linux, ``fromtimestamp`` fails for negative times on
+    Windows, and formatting in the process's own zone crashed #381. The
+    fraction is dropped (floored), so -0.5 is the last second of 1969.
+    """
+    try:
+        when = _EPOCH_UTC + datetime.timedelta(seconds=math.floor(moment))
+    except (OverflowError, ValueError):
+        return None
+    return "%04d-%02d-%02d %02d:%02d:%02d" % (
+        when.year, when.month, when.day, when.hour, when.minute, when.second)
+
+
+def edge_time_text(moment, option=None, with_date=True):
+    """An edge of a refused range as a person reads it: ``[start=|end=]<epoch>[ (<date> UTC)]``.
+
+    A time inside years 1 to 9999 is written as Splunk writes ``_time`` and, with
+    ``with_date``, its UTC date. One outside them has no date and is rounded to
+    six significant digits in scientific form (``1e300``): the exact value of a
+    1e300 is 301 digits, and nobody can search for it by equality anyway.
+    """
+    # The date is worked out from the epoch as printed (six decimals), not the
+    # raw float: 99999.9999996 prints as 100000, and a date of 03:46:39 beside it
+    # would name a second the text does not.
+    printed = round(float(moment), 6)
+    date = _utc_date(printed)
+    if date is None:
+        mantissa, exponent = ("%.5e" % moment).split("e")
+        text = "%se%d" % (mantissa.rstrip("0").rstrip("."), int(exponent))
+    else:
+        text = _format_time(printed)
+        if with_date:
+            text += " (%s UTC)" % date
+    return (option + "=" + text) if option else text
 
 
 def _format_span(span):

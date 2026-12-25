@@ -186,3 +186,27 @@ def test_the_published_texts_say_record_is_refused_and_what_earlier_versions_lef
     assert "Someone with access to the search head's files can" in text
     assert "An administrator can" not in text
     assert "`$SPLUNK_HOME/var/run/splunklib.searchcommands/recordings/`" in text
+
+
+def test_the_bucket_limit_docs_say_the_message_names_the_times():
+    """From 1.1.29 the refusal names the earliest and latest time (item 402).
+
+    The README used to tell people to look for the bad row themselves; its quotes
+    of the message are the code's own text, so they cannot drift from it.
+    """
+    from fillcontinuous_core import build_grid, too_many_buckets_message
+    with open(os.path.join(APP, "README.md"), encoding="utf-8") as handle:
+        readme = handle.read()
+    listing_path = os.path.join(ROOT, "splunkbase", "fillcontinuous", "listing.md")
+    with open(listing_path, encoding="utf-8") as handle:
+        listing = handle.read()
+    assert "look for such rows." not in readme
+    assert "names the earliest and latest time" in readme
+    assert "names the earliest and latest time" in listing
+    assert "1.1.29" in readme and "1.1.29" in listing
+    with pytest.raises(Exception) as excinfo:
+        build_grid([0, 1e300], 86400.0)
+    assert str(excinfo.value) in readme
+    inferred = too_many_buckets_message(
+        0.5, 100000, True, 1767225600.5, 1767312000)
+    assert inferred in readme

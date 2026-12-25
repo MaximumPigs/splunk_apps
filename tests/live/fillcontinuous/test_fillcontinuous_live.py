@@ -649,7 +649,9 @@ def test_an_inferred_span_over_the_bucket_limit_says_it_was_inferred_and_to_bin(
     text, rows = _refusal(splunk, UNBINNED + " | fillcontinuous by host")
     text = _command_message(text)
     assert text.startswith("fillcontinuous inferred span=500ms from the gaps between rows"), text
-    assert "needs more than 100000 time buckets" in text, text
+    # The times of the range are named: the first row and the one a day later.
+    assert ("needs more than 100000 time buckets from %d.5 (2026-01-01 00:00:00 UTC) to %d "
+            "(2026-01-02 00:00:00 UTC). Bin the rows first" % (T0, T0 + 86400)) in text, text
     # The advice comes last and splunkd cuts a command's error at 256 characters.
     assert text.rstrip().endswith(
         "Bin the rows first, for example bin _time span=1h, or give span=."), text
@@ -662,6 +664,9 @@ def test_an_inferred_span_over_a_lowered_bucket_limit_still_offers_maxbuckets(sp
     text = _command_message(_error_text(splunk, UNBINNED + " | fillcontinuous maxbuckets=10 by host"))
     assert text.startswith("fillcontinuous inferred span=500ms"), text
     assert text.rstrip().endswith("give span=, or raise maxbuckets (up to 100000)."), text
+    # Under the limit of 256 the dates do not fit beside this advice; the times stay.
+    assert "more than 10 time buckets from %d.5 to %d. Bin the rows first" % (
+        T0, T0 + 86400) in text, text
     assert len(text) < 256, (len(text), text)
 
 
@@ -810,12 +815,16 @@ def test_an_unreachable_finite_start_is_the_bucket_limit_error(splunk):
 # A day added to 1e300 is lost to rounding, so in a UTC search (no clock changes,
 # whole days stepped on the local clock) these never reached the bucket limit, or
 # ended in an OverflowError (item 381).
-@pytest.mark.parametrize("times,options", [
-    pytest.param(("-1e300", "0"), "", id="row-far-below"),
-    pytest.param(("1.7e308",), "end=1.75e308", id="end-far-past"),
-    pytest.param(("-1.7e308", "1.7e308"), "", id="rows-inf-apart"),
+# The refusal names the time that stretches the range (item 402): the row's, or
+# the option's when it set the edge, with no date for one outside years 1 to 9999.
+@pytest.mark.parametrize("times,options,named", [
+    pytest.param(("-1e300", "0"), "", "-1e300 to 0 (1970-01-01 00:00:00 UTC)", id="row-far-below"),
+    pytest.param(("1.7e308",), "end=1.75e308", "1.7e308 to end=1.75e308", id="end-far-past"),
+    pytest.param(("-1.7e308", "1.7e308"), "", "-1.7e308 to 1.7e308", id="rows-inf-apart"),
+    pytest.param(("0", "10"), "start=-1e12", "start=-1e12 to 10 (1970-01-01 00:00:10 UTC)",
+                 id="start-far-before"),
 ])
-def test_an_absurd_time_is_the_bucket_limit_error(splunk, times, options):
+def test_an_absurd_time_is_the_bucket_limit_error(splunk, times, options, named):
     pick = ", ".join("n=%d, %s" % (n, value) for n, value in enumerate(times, 1))
     spl = (
         '| makeresults count=%d | streamstats count as n | eval _time=case(%s), host="a" '
@@ -825,7 +834,7 @@ def test_an_absurd_time_is_the_bucket_limit_error(splunk, times, options):
     text = _command_message(text)
     assert text.rstrip() == (
         "Filling this range at span=86400 would need more than 100000 time "
-        "buckets. Widen the span or narrow the time range."), text
+        "buckets from %s. Widen the span or narrow the time range." % named), text
     assert not rows, rows
 
 
