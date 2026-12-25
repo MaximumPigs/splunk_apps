@@ -339,6 +339,39 @@ def test_inputs_shows_a_markup_name_as_text(node, tmp_path):
     assert texts(page, ".rc-name") == ["<img src=x onerror=boom()>"]
 
 
+BREAKABLE = "a_much-longer.name:x/y@z"
+
+
+def test_inputs_marks_break_points_in_a_name_and_changes_nothing_a_person_reads(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"] = [collector(BREAKABLE), collector("plainname")]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=[".rc-name", ".rc-name wbr"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-name") == [BREAKABLE, "plainname"]
+    # One hint after each of _ - . : / @, none after the last character.
+    assert len(probe(page, ".rc-name wbr")) == 6
+    assert probe(page, ".rc-name")[0]["attrs"]["scope"] == "row"
+
+
+def test_inputs_break_points_go_between_parts_never_after_the_last_character(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"] = [collector("plainname"), collector("ends_with_dash-")]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=[".rc-name", ".rc-name wbr"])
+    assert page["errors"] == [], failures(page)
+    # Rows are in name order. "plainname" has no break character; "ends_with_dash-" has three, the last at the end.
+    assert texts(page, ".rc-name") == ["ends_with_dash-", "plainname"]
+    assert len(probe(page, ".rc-name wbr")) == 2
+
+
+def test_inputs_an_edit_link_and_data_name_still_carry_the_whole_name(node, tmp_path):
+    answer = collectors_answer()
+    answer["collectors"] = [collector(BREAKABLE)]
+    page = run_page(node, tmp_path, "inputs", {COLLECTORS: {"json": answer}}, probe=["tbody tr", ".rc-edit"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, "tbody tr")[0]["attrs"]["data-name"] == BREAKABLE
+    assert BREAKABLE in probe(page, ".rc-edit")[0]["attrs"]["aria-label"]
+
+
 def test_inputs_an_endpoint_error_is_an_alert_with_retry(node, tmp_path):
     answers = {COLLECTORS: [error("The collectors could not be read; check that Splunk is running.", 503),
                             {"json": collectors_answer()}]}
@@ -591,6 +624,17 @@ def test_configuration_loads_and_draws_the_tabs_and_the_accounts(node, tmp_path)
     secrets = texts(page, ".rc-secrets-cell")
     assert secrets == ["Password: not set", "None", "Password: setapikey: set"]
     assert "Loading" not in page["root_text"] and len(probe(page, ".rc-add")) == 1
+
+
+def test_configuration_an_account_name_gets_the_same_break_points(node, tmp_path):
+    answers = accounts_answer()
+    names = [a["name"] for a in answers["accounts"]]
+    assert names, "the harness's accounts answer changed shape"
+    answers["accounts"][0]["name"] = BREAKABLE
+    page = configuration(node, tmp_path, {ACCOUNTS: {"json": answers}}, probe=[".rc-name", ".rc-name wbr"])
+    assert page["errors"] == [], failures(page)
+    assert BREAKABLE in texts(page, ".rc-name")
+    assert len(probe(page, ".rc-name wbr")) == 6
 
 
 def test_configuration_deep_link_opens_the_logging_tab(node, tmp_path):

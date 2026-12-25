@@ -64,3 +64,45 @@ def test_a_placeholder_is_readable_and_fainter_than_typed_text(theme):
     typed = contrast(colours["--rc-input-fg"], background)
     assert placeholder >= 4.5, placeholder
     assert typed >= 1.5 * placeholder, (typed, placeholder)
+
+
+def _rule(selector):
+    found = [declarations for selectors, declarations in rules() if selector in selectors]
+    assert len(found) == 1, (selector, found)
+    return found[0]
+
+
+@pytest.mark.parametrize("root", ROOTS)
+def test_the_name_column_keeps_a_minimum_width_and_breaks_a_word_only_as_a_last_resort(root):
+    # `word-break: break-word` let the column shrink to one character: `example_mock_records` on five lines.
+    declarations = _rule(root + " .rc-table th.rc-name")
+    assert declarations["min-width"] == "14em"
+    assert declarations["overflow-wrap"] == "anywhere"
+    assert "word-break" not in declarations
+
+
+def test_a_failed_result_keeps_a_minimum_width_and_its_cap():
+    declarations = _rule("#restcollector-inputs .rc-result-failed")
+    assert declarations["min-width"] == "12em"
+    assert declarations["overflow-wrap"] == "anywhere"
+    assert declarations["max-width"] == "36ch"
+    assert "word-break" not in declarations
+
+
+def test_no_table_cell_is_allowed_to_shrink_to_a_letter_a_line():
+    cells = re.compile(r"(^|[\s.])(th|td|rc-name|rc-result[\w-]*|rc-host|rc-account|rc-app)\b")
+    for selectors, declarations in rules():
+        if any(cells.search(selector) for selector in selectors):
+            assert declarations.get("word-break") != "break-word", selectors
+
+
+def test_the_name_stays_in_view_when_the_inputs_list_scrolls_sideways():
+    # UX Y1: a list wider than the page scrolls in .rc-table-wrap with its first column kept in view.
+    wrap = "#restcollector-inputs .rc-table-wrap .rc-table "
+    for selector in (wrap + "th.rc-name", wrap + "thead th:first-child"):
+        declarations = _rule(selector)
+        assert declarations["position"] == "sticky", selector
+        assert declarations["left"] == "0", selector
+    # An opaque background, in the row's own colour and its hover colour, so nothing shows through.
+    assert _rule(wrap + "tbody th.rc-name")["background"] == "var(--rc-bg)"
+    assert _rule(wrap + "tbody tr:hover th.rc-name")["background"] == "var(--rc-hover)"

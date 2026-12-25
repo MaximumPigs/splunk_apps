@@ -65,7 +65,10 @@ call the app's REST endpoints with your own session, so Splunk decides what you 
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
 and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
-filter box narrows the list by name, host, index or account.
+filter box narrows the list by name, host, index or account. A name that is too long for its column
+wraps after an underscore, hyphen, dot, colon, slash or at sign (or at a space), and breaks inside a
+word only where a part between those is itself wider than the column; when the page is too narrow
+for every column the list scrolls sideways in its own box.
 
 * **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
   collector form" below), with a **Configure as JSON** view of the same settings. The address becomes

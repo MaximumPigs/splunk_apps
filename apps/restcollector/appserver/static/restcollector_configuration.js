@@ -305,7 +305,7 @@ require([
             $delete.on('click', function () { removeAccount(account.name); });
             $actions.append($edit, $delete);
         }
-        $row.append(el('th', 'rc-name', account.name).attr('scope', 'row'),
+        $row.append(common.breakableText(el('th', 'rc-name'), account.name).attr('scope', 'row'),
             el('td', 'rc-auth', type ? type.label : account.authentication),
             secretsCell(account), $actions);
         return $row;

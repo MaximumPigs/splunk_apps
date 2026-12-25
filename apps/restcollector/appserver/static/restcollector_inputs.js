@@ -172,7 +172,7 @@ require([
 
     function rowFor(row) {
         var $row = el('tr', 'rc-row' + (row.enabled ? '' : ' rc-row-off')).attr('data-name', row.name);
-        var $name = el('th', 'rc-name', row.name).attr('scope', 'row');
+        var $name = common.breakableText(el('th', 'rc-name'), row.name).attr('scope', 'row');
         var $host = el('td', 'rc-host', row.host || 'Not set');
         var $schedule = el('td', 'rc-schedule', common.intervalText(row.interval));
         if (typeof row.interval === 'number') { $schedule.attr('title', row.interval + ' seconds'); }
