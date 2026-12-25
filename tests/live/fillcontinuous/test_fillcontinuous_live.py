@@ -1200,6 +1200,11 @@ def test_the_keywords_take_the_searchs_own_earliest_and_latest_modifiers(splunk)
 
     addinfo, after the command, reports the window the search ran over, so the
     expected buckets come from the same search and no clock is compared.
+
+    The search runs with tz=UTC so the admin's own zone does not decide it
+    (#414). On the dev Splunk, -3h@h and ``bin _time span=1h`` both gave whole
+    UTC hours in Asia/Kolkata and Australia/Adelaide too, while @d followed the
+    zone; the pin keeps the test from relying on that.
     """
     rows = splunk.oneshot(
         "search index=_internal earliest=-3h@h latest=-1h@h | head 1 "
@@ -1207,7 +1212,7 @@ def test_the_keywords_take_the_searchs_own_earliest_and_latest_modifiers(splunk)
         "| fillcontinuous span=1h start=earliest end=latest by host "
         "| addinfo | eval epoch=_time, lo=info_min_time, hi=info_max_time "
         "| table epoch lo hi",
-        earliest="-24h", latest="now")
+        earliest="-24h", latest="now", tz="UTC")
     lo, hi = int(float(rows[0]["lo"])), int(float(rows[0]["hi"]))
     assert hi - lo == 7200 and lo % 3600 == 0, rows
     assert _epochs(rows) == [lo, lo + 3600], rows
