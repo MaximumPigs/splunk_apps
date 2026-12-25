@@ -361,6 +361,10 @@ ordinary text.
 | `json` | `{"p":"${'a"b'\|json}"}` | `{"p":"a\"b"}` |
 | `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
 
+A secret, `${token}` or `${password}` sent through `base64` (or `urlencode` or `json`, in any chain)
+is masked in logs, events and the test run like the secret itself: base64 hides nothing.
+The time filters, and `default` when it gives its own text, make other text, so what follows them is not masked.
+
 `json` is for a value placed inside a JSON string in `login_body` or `collect_body`: it
 escapes `"`, `\` and control characters (a line break becomes `\n`) and leaves other
 characters as they are. It does not add the quotes, so write them yourself, which also lets you
@@ -1046,7 +1050,9 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    and every token, refresh token, Basic credential, assertion and signature the run learned is
    replaced by `********` wherever it appears: in the URL and query, headers (even a shown
    one), request body, response headers, sample records, notes and messages, including its
-   URL-encoded and JSON-escaped forms. A secret of any length is hidden, even one to three
+   URL-encoded, JSON-escaped and base64 forms (the base64 also of the other two, and a chain of
+   `urlencode`, `base64` and `json` that a template applies to a secret, `${token}` or
+   `${password}`, as in `${secret:key|base64|base64}`). A secret of any length is hidden, even one to three
    characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
@@ -1742,8 +1748,10 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
 * **Secrets** live only in `storage/passwords`, in one realm per account, and the accounts
   endpoint never returns one (an answer holds `password_set` and the names of the secrets). Secrets and tokens of four or more
   characters are replaced by `********` in every `restcollector.log` line and in
-  every event's text before it is written, including their URL-encoded, JSON-escaped
-  and Basic-credential forms; a secret of one to three characters is not masked.
+  every event's text before it is written, including their URL-encoded, JSON-escaped,
+  base64 and Basic-credential forms (also a chain of `urlencode`, `base64` and `json` that a
+  template applies to a secret, `${token}` or `${password}`); a secret of one to three characters
+  is not masked.
 * **Reading an account** is one request for that stanza's exact name, and **reading a secret** one
   request for that entry's exact name in the account's realm, to splunkd's
   management port, made through the bundled Splunk SDK with the input's own

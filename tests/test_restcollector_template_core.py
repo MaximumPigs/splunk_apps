@@ -264,6 +264,72 @@ def test_a_secret_is_resolved_by_the_context_and_never_in_a_condition():
     assert render("${secret:" + "a" * 128 + "}", {"secret": lambda n: "ok"}) == "ok"
 
 
+class Told:
+    """A secret resolver that records each encoding the template reports."""
+
+    def __init__(self):
+        self.told = []
+
+    def __call__(self, name):
+        return "S-" + name
+
+    def encoded(self, text):
+        self.told.append(text)
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def told(text, **more):
+    resolver = Told()
+    out = render(text, dict({"secret": resolver, "token": "tok/1", "password": "pw 1",
+                             "username": "alice"}, **more))
+    return out, resolver.told
+
+
+def test_each_encoding_applied_to_a_secret_is_told_to_the_resolver():
+    one = b64("S-k")
+    assert told("${secret:k|base64}") == (one, [one])
+    assert told("${secret:k|base64|base64}") == (b64(one), [one, b64(one)])
+    out, got = told("${secret:k|urlencode|json|base64}")
+    assert out == b64("S-k") and got == ["S-k", "S-k", b64("S-k")]
+    assert told("${secret:k|json|base64|urlencode}")[1] == ["S-k", b64("S-k"), b64("S-k")]
+
+
+def test_a_token_and_a_password_alone_are_secrets_too():
+    assert told("${token|base64}") == (b64("tok/1"), [b64("tok/1")])
+    assert told("${password|urlencode|base64}")[1] == ["pw%201", b64("pw%201")]
+
+
+def test_what_is_not_a_secret_is_not_told():
+    for text in ("${state.x|base64}", "${username|base64}", "${'lit'|base64}", "${token.x|base64}",
+                 "${earliest|base64}"):
+        assert told(text, state={"x": "v"}, earliest=5)[1] == [], text
+
+
+def test_the_chain_stops_at_a_filter_that_makes_other_text():
+    one = b64("S-k")
+    assert told('${secret:k|base64|default("x")}')[1] == [one]
+    # default leaves a secret that is not empty as it is, so what follows it is still the secret's.
+    assert told('${secret:k|default("x")|base64}')[1] == [one]
+    blank = Told()
+    blank.__class__ = type("Blank", (Told,), {"__call__": lambda self, name: ""})
+    assert render('${secret:k|default("x")|base64}', {"secret": blank}) == b64("x") and blank.told == []
+    with pytest.raises(t.TemplateError):
+        told("${secret:k|epoch}")
+    # A secret that is a time: what a time filter makes from it, and any encoding after, is not told.
+    timed = Told()
+    timed.__class__ = type("Timed", (Told,), {"__call__": lambda self, name: "1700000000"})
+    assert render("${secret:k|urlencode|iso8601|base64}", {"secret": timed}) == b64("2023-11-14T22:13:20Z")
+    assert timed.told == ["1700000000"]
+
+
+def test_a_resolver_without_the_hook_renders_as_before():
+    assert render("${secret:k|base64|base64}", {"secret": lambda name: "S-" + name}) == b64(b64("S-k"))
+    assert render("${token|base64}", {"token": "t1"}) == b64("t1")
+
+
 # ------------------------------------------------------------ parse errors
 
 @pytest.mark.parametrize("text,position,reason", [

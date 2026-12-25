@@ -31,8 +31,8 @@ Rules that run through the module:
 * Every error here has fixed text (``safe_text``). None holds a password, a
   token, a header value or any part of a response.
 * Every secret, token and credential header that is read or built is
-  registered with the ``Redactor``, which masks it (and its URL-encoded, JSON
-  and base64 forms) in each log record and each event.
+  registered with the ``Redactor``, which masks it (and its URL-encoded and JSON
+  forms, and the base64 of each) in each log record and each event.
 * The Google key's private key, the signed JWT and the access token are
   registered with the ``Redactor`` before anything is sent, and the signer is
   this module's own standard-library code (no third-party library).
@@ -494,7 +494,7 @@ class AccountStoreError(AuthError):
 
 class Redactor(object):
     """Masks registered values in text. ``add`` takes a value and registers
-    the forms it can take in a URL, in JSON and as a Basic credential."""
+    the forms it can take in a URL, in JSON and in base64 (of each of those)."""
 
     def __init__(self, min_length=MIN_REDACT_LENGTH):
         # A log keeps the default (a 1-3 character value would mask half of every line); the
@@ -512,19 +512,37 @@ class Redactor(object):
             return
         forms = {
             value,
-            urllib.parse.quote(value, safe=""),
-            urllib.parse.quote_plus(value),
             json.dumps(value)[1:-1],
             json.dumps(value, ensure_ascii=False)[1:-1],
         }
+        try:
+            forms.add(urllib.parse.quote(value, safe=""))
+            forms.add(urllib.parse.quote_plus(value))
+        except UnicodeEncodeError:
+            # An unpaired surrogate (JSON accepts "\ud800"): nothing can send its URL form, and
+            # an add that raised would end the run before the raw and JSON forms were masked.
+            pass
+        # The template's base64 filter, alone or after urlencode or json, and an API that echoes
+        # what it was sent: base64 is trivially reversed, so each form is masked in base64 too, and
+        # in the percent-encoded spelling of that base64 (=, + and / in a URL). One level only: a
+        # deeper chain is reported by the template (SecretResolver.encoded).
+        for form in list(forms):
+            try:
+                encoded = base64.b64encode(form.encode("utf-8")).decode("ascii")
+            except UnicodeEncodeError:
+                # An unpaired surrogate: the template refuses such a value before sending, so
+                # there is no base64 of it to echo; the raw and JSON forms stay.
+                continue
+            forms.add(encoded)
+            forms.add(urllib.parse.quote(encoded, safe=""))
         forms = {form for form in forms if len(form) >= self._min}
         if forms <= self._values:
             return
         self._values |= forms
         # Longest first, so a header value is masked whole rather than leaving
         # the scheme word of "Bearer <token>" half-masked.
-        self._pattern = re.compile("|".join(
-            re.escape(form) for form in sorted(self._values, key=len, reverse=True)))
+        self._pattern = re.compile("(?=(" + "|".join(
+            re.escape(form) for form in sorted(self._values, key=len, reverse=True)) + "))")
 
     @property
     def active(self):
@@ -533,7 +551,42 @@ class Redactor(object):
     def redact(self, text):
         if self._pattern is None or not isinstance(text, str):
             return text
-        return self._pattern.sub(MASK, text)
+        # Every occurrence is found, also one that starts inside another (a lookahead does not
+        # consume the text), and the overlapping ones are masked as one: "abcd1234" and "1234wxyz"
+        # in "abcd1234wxyz" must not leave "wxyz" shown. Two that only touch stay two masks.
+        spans = []
+        for match in self._pattern.finditer(text):
+            start, end = match.start(), match.start() + len(match.group(1))
+            if spans and start < spans[-1][1]:
+                if end > spans[-1][1]:
+                    spans[-1][1] = end
+            else:
+                spans.append([start, end])
+        if not spans:
+            return text
+        out, at = [], 0
+        for start, end in spans:
+            out.append(text[at:start])
+            out.append(MASK)
+            at = end
+        out.append(text[at:])
+        return "".join(out)
+
+
+class SecretResolver(object):
+    """What a template's ``${secret:<name>}`` calls: it returns the secret, and the template
+    reports each encoding it applied to a secret, a token or a password (``encoded``), so a
+    chain such as ``|base64|base64`` is masked too, which the redactor's one level cannot see."""
+
+    def __init__(self, resolve, register):
+        self._resolve = resolve
+        self._register = register
+
+    def __call__(self, name):
+        return self._resolve(name)
+
+    def encoded(self, text):
+        self._register(text)
 
 
 class RedactingFilter(logging.Filter):
@@ -1974,9 +2027,10 @@ class AuthSession(object):
         # The refresh token this run holds: the stored one, then whatever the
         # server last returned.
         self._refresh_token = None
+        self.resolver = SecretResolver(self._resolve, redactor.add)
 
     # secrets ---------------------------------------------------------
-    def resolver(self, name):
+    def _resolve(self, name):
         """For ``${secret:<name>}``: read once per run, then cached."""
         # The second line of defence: the settings are refused before a run sends anything.
         reserved = RESERVED_SECRETS.get(self.type, {})
@@ -2179,7 +2233,8 @@ class AuthSession(object):
             # With a harmless token first: a fault left over is authorize_expression's or a
             # named secret's, and blaming the token would send the admin to the wrong place.
             try:
-                authorization_value(self.auth, core.SAMPLE_VALUE, self.resolver)
+                # Not self.resolver: the sample's encodings ("1" as "MQ==") are no secret's.
+                authorization_value(self.auth, core.SAMPLE_VALUE, self._resolve)
             except core.SettingError as exc:
                 raise AuthError("the header of the account %s cannot be sent: %s; check "
                                 "authorize_expression and the secrets it uses"
@@ -2191,8 +2246,7 @@ class AuthSession(object):
                             "on the account" % (self.account, exc.message)) from None
         self._token = token
         self._redactor.add(token)
-        # An API may echo the base64 form a template sent: ${token|base64}.
-        self._redactor.add(base64.b64encode(token.encode("utf-8")).decode("ascii"))
+        # Its base64 form (an API may echo ${token|base64}) is registered by add.
         if in_header:
             value = authorization_value(self.auth, token, self.resolver)
             # The credential without its scheme word, as for basic. Only when that word is typed

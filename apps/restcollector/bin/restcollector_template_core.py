@@ -32,6 +32,9 @@ Rules that run through the module:
   deep and 256 nodes, a text at most 256 placeholders. Parsing and evaluating
   are linear in the text, and nesting is counted so a hostile ``((((`` is a
   ``TemplateError``, never a ``RecursionError``.
+* A secret, ``${token}`` or ``${password}`` that goes through ``urlencode``, ``base64`` or ``json``
+  has each output reported to the context's secret resolver (``encoded``), when it has one, so a run
+  can mask the encoded text.
 * Root names (``earliest``, ``token``, ...) are not checked here: the caller
   knows which ones its feature supplies, and gets each use with its position
   in ``root_uses``.
@@ -280,6 +283,15 @@ class _Filter:
             raise TemplateError(self.position, "the time cannot be formatted")
 
 
+# The roots that hold a secret when used alone: a login or OAuth token, and the account's password.
+# ${username}, ${signature} and ${state.*} are not secrets, and masking them would blank plain text.
+SECRET_ROOTS = ("token", "password")
+# The filters whose output is still the secret's own text in another spelling. Any other filter
+# (a time filter; ``default`` when it gives its own text) makes text that is not the secret, so a
+# chain stops being reported there.
+ENCODING_FILTERS = ("urlencode", "base64", "json")
+
+
 class _Value:
     """An operand and the filters applied to it, left to right."""
     __slots__ = ("operand", "filters", "position")
@@ -290,13 +302,34 @@ class _Value:
         # Of the operand, for an error about the text the whole placeholder gives.
         self.position = position
 
+    def _holds_a_secret(self):
+        operand = self.operand
+        return isinstance(operand, _Secret) or (
+            isinstance(operand, _Path) and operand.root in SECRET_ROOTS and not operand.segments)
+
     def render(self, context):
         value = self.operand.evaluate(context)
+        # The resolver of a run takes each encoding of a secret (``encoded``), so an API that
+        # echoes ${secret:k|base64|base64} is masked: the redactor alone knows one level.
+        report = None
+        if self._holds_a_secret():
+            try:
+                report = context.get("secret").encoded
+            except AttributeError:
+                pass  # a plain function (the save-time sample, a test): nothing to tell
         for item in self.filters:
+            before = value
             value = item.apply(value)
             if isinstance(value, str) and len(value) > MAX_RENDERED_LENGTH:
                 raise TemplateError(item.position, "the value is longer than %d characters "
                                     "after this filter" % MAX_RENDERED_LENGTH)
+            if report is not None:
+                if item.name == "default" and value is before:
+                    pass  # the secret was not empty: default left it as it was
+                elif item.name not in ENCODING_FILTERS:
+                    report = None
+                elif callable(report) and isinstance(value, str):
+                    report(value)
         return _sendable(to_text(value), self.position)
 
 
