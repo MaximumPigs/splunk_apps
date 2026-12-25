@@ -505,6 +505,44 @@ def test_fill_orders_output_by_time_then_series():
     ]
 
 
+def test_fill_orders_group_values_as_text_like_stats():
+    """`stats count by _time host` sorts the by values as text (observed on the dev Splunk:
+    "9","10","2" come out 10, 2, 9), so numeric-looking values must not be ordered as numbers."""
+    records = [_record(0, host, "x", 1) for host in ("9", "10", "2")]
+    records.append(_record(7200, "9", "x", 1))
+    result = fill(records, ["host"], span=3600)
+
+    seen = [(r["_time"], r["host"]) for r in result.records]
+    assert seen == [
+        ("0", "10"), ("0", "2"), ("0", "9"),
+        ("3600", "10"), ("3600", "2"), ("3600", "9"),
+        ("7200", "10"), ("7200", "2"), ("7200", "9"),
+    ]
+
+
+def test_fill_orders_mixed_group_values_by_code_point_like_stats():
+    """Observed stats order: digits, upper case, `_`, lower case, then non-ASCII."""
+    hosts = ["Z", "_x", "a", "\u00e9", "-1", "10", "9", "z"]
+    records = [_record(0, host, "x", 1) for host in hosts]
+    records.append(_record(7200, "a", "x", 1))
+    result = fill(records, ["host"], span=3600)
+
+    expected = ["-1", "10", "9", "Z", "_x", "a", "z", "\u00e9"]
+    for bucket in ("0", "3600", "7200"):
+        assert [r["host"] for r in result.records if r["_time"] == bucket] == expected
+
+
+def test_fill_orders_two_group_fields_one_after_the_other():
+    """Field by field, like a tuple: (10,a) (2,10) (2,z): the first field decides, as text."""
+    records = [_record(0, "2", "z", 1), _record(0, "10", "a", 1), _record(0, "2", "10", 1),
+               _record(7200, "10", "a", 1)]
+    result = fill(records, ["host", "sourcetype"], span=3600)
+
+    for bucket in ("0", "3600", "7200"):
+        assert [(r["host"], r["sourcetype"]) for r in result.records if r["_time"] == bucket] == [
+            ("10", "a"), ("2", "10"), ("2", "z")]
+
+
 def test_fill_marks_synthesised_rows_when_asked():
     records = [_record(100, "A", "x", 1), _record(300, "A", "x", 3)]
     result = fill(records, ["host"], span=100, marker_field="was_filled")

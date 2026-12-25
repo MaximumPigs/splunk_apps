@@ -422,8 +422,10 @@ want the field genuinely empty.
   there is no meaningful zero for them. Real rows always keep every field they
   arrived with, including `_raw` and other `_` fields, even when a synthesised
   row is the first one written.
-- **Output is ordered by `_time`, then by the group-by values**, matching the
-  ordering of the `stats by _time, ...` that almost always precedes it.
+- **Output is ordered by `_time`, then by the group-by values** as text, field by
+  field, which is the order `stats by _time, ...` gives them: `10` comes before
+  `2`, and upper case before lower case. For numbers in numeric order, add
+  `| sort 0 _time num(<field>)` after the command.
 
 ## App icon
 
