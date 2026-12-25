@@ -490,14 +490,17 @@ def test_half_a_surrogate_pair_in_a_link_does_not_break_the_answer():
     '?token=\\"a' * 100000,
 ], ids=range(28))
 def test_masking_links_in_hostile_text_takes_linear_time(text):
+    # CPU time, not the clock: the longest of these needs a few seconds of work, and on a host
+    # busy with other runs the wait for a core took it past the limit. A scan that is not
+    # linear spends CPU, so it is still caught.
     for body, content_type in ((text, "text/plain"), (json.dumps({"v": text}), ""),
                                (json.dumps({text: 1}), ""), (text, "application/x-www-form-urlencoded")):
-        started = time.monotonic()
+        started = time.process_time()
         tc.mask_text(body, NONE, content_type)
-        assert time.monotonic() - started < 10
-    started = time.monotonic()
+        assert time.process_time() - started < 10
+    started = time.process_time()
     tc.mask_url("https://h.example/p" + text, NONE)
-    assert time.monotonic() - started < 10
+    assert time.process_time() - started < 10
 
 
 def test_a_long_run_with_no_equals_sign_takes_little_memory():
