@@ -1606,7 +1606,7 @@ require([
     // part each render rebuilds, and only their text changes (A5). The
     // visible messages below them carry no role, to avoid a double reading.
     // Three things write to the status region: announce() (the page's message),
-    // the Copy button, and announceCount() (after a filter, a sort or a range of ticks).
+    // the Copy button, and announceCount() (after a filter, the Types menu, the two app tick boxes, a sort or a range of ticks).
     var $liveStatus = el('div', 'ea-sr-only').attr({ role: 'status', 'aria-live': 'polite' });
     var $liveAlert = el('div', 'ea-sr-only').attr({ role: 'alert', 'aria-live': 'assertive' });
     var $body = el('div', 'ea-body');
@@ -1741,6 +1741,15 @@ require([
             countTimer = null;
             $liveStatus.text(text);
         }, 50);
+    }
+
+    // A control that changes what the boxes or the table list but redraws the whole page (the Types menu's
+    // tick boxes and shortcuts, "Show Splunk's built-in apps", "Hide apps with no matching objects"): draw, then
+    // say the new count as the filters do. render() writes only a message that changed, so an old page message
+    // is not read again, while announceCount() clears what the region held (a count that is now wrong).
+    function renderAndAnnounceCount() {
+        render();
+        announceCount(gridCount + unseenNote);
     }
 
     // announce() compares with what it wrote itself, not with the region's
@@ -1878,7 +1887,7 @@ require([
         $builtin.append(el('input').attr({ type: 'checkbox', 'data-fid': 'builtin' })
             .prop('checked', state.showBuiltin).on('change', function () {
                 state.showBuiltin = this.checked;
-                render();
+                renderAndAnnounceCount();
             }));
         $builtin.append(document.createTextNode(" Show Splunk's built-in apps"));
         $bar.append($builtin);
@@ -1887,7 +1896,7 @@ require([
         $hideEmpty.append(el('input').attr({ type: 'checkbox', 'data-fid': 'hide-empty' })
             .prop('checked', state.hideEmpty).on('change', function () {
                 state.hideEmpty = this.checked;
-                render();
+                renderAndAnnounceCount();
             }));
         $builtin.attr('title', 'Built-in apps can still take a drop: drag objects over the "Built-in apps" area.');
         $hideEmpty.attr('title', 'Hides apps whose box would list no object. Hidden apps can still take a drop: drag objects over the "Hidden apps" area.');
@@ -2044,7 +2053,7 @@ require([
             $quick.append(el('button', 'btn btn-link', choice[0]).attr({ type: 'button', 'data-fid': 'types-' + i })
                 .on('click', function () {
                     state.types = choice[1]();
-                    render();
+                    renderAndAnnounceCount();
                 }));
         });
         $menu.append($quick);
@@ -2053,7 +2062,7 @@ require([
             $label.append(el('input').attr({ type: 'checkbox', 'data-fid': 'type:' + type.id })
                 .prop('checked', !!state.types[type.id]).on('change', function () {
                     if (this.checked) { state.types[type.id] = true; } else { delete state.types[type.id]; }
-                    render();
+                    renderAndAnnounceCount();
                 }));
             $label.append(icon(type.id), document.createTextNode(' ' + type.label));
             $menu.append($label);

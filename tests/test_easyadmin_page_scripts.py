@@ -2195,6 +2195,81 @@ def test_a_sort_does_not_repeat_what_a_filter_lists_only_for_being_selected(node
     assert text == "Sorted by Name, descending."
 
 
+# #359: the Types menu and the two tick boxes redraw the whole page, and used to say nothing, so the status
+# region kept the last filter's count (or nothing). Each now speaks the new count as the filters do.
+TYPES_OPEN = {"click": 'button[data-fid="types-button"]'}
+BUILTIN_BOX = 'input[data-fid="builtin"]'
+HIDE_EMPTY_BOX = 'input[data-fid="hide-empty"]'
+WIDE_CONTROLS = [
+    ("type-box", [TYPES_OPEN, {"uncheck": 'input[data-fid="type:macro"]'}]),
+    ("common-types", [TYPES_OPEN, {"click": 'button[data-fid="types-0"]'}]),
+    ("all-types", [TYPES_OPEN, {"click": 'button[data-fid="types-1"]'}]),
+    ("no-types", [TYPES_OPEN, {"click": 'button[data-fid="types-2"]'}]),
+    ("built-in", [{"check": BUILTIN_BOX}]),
+    ("hide-empty", [{"uncheck": HIDE_EMPTY_BOX}]),
+]
+
+
+@pytest.mark.parametrize("steps", [c[1] for c in WIDE_CONTROLS], ids=[c[0] for c in WIDE_CONTROLS])
+def test_the_types_menu_and_the_two_tick_boxes_announce_the_new_count(node, tmp_path, steps):
+    text, count = announced(node, tmp_path, *steps)
+    assert count.startswith("Showing "), count
+    assert text == count
+
+
+@pytest.mark.parametrize("steps", [c[1] for c in WIDE_CONTROLS if c[0] in ("type-box", "hide-empty")],
+                         ids=["type-box", "hide-empty"])
+def test_those_controls_replace_the_count_a_name_filter_left_in_the_status_region(node, tmp_path, steps):
+    narrow = {"fill": ".ea-filter", "value": "Slow"}
+    before, old_count = announced(node, tmp_path, narrow)
+    assert before == old_count, "premise: the filter announced its count"
+    text, count = announced(node, tmp_path, narrow, *steps)
+    assert text == count
+    assert count != old_count, "premise: the control changed the list, so the old count would be wrong"
+
+
+def test_the_built_in_box_replaces_the_count_a_name_filter_left_in_the_status_region(node, tmp_path):
+    gateway = AppsGateway()
+    gateway.objects["admin/macros"] = gateway.objects["admin/macros"] + [
+        knowledge_object("macro", "launcher_macro", "launcher")]
+    model = _ok(apps_core.handle_request("GET", None, None, gateway))
+    narrow = {"fill": ".ea-filter", "value": "launcher_"}
+    before, old_count = announced(node, tmp_path, narrow, model=model)
+    assert before == old_count, "premise: the filter announced its count"
+    text, count = announced(node, tmp_path, narrow, {"check": BUILTIN_BOX}, model=model)
+    assert text == count
+    assert count != old_count and "1 object" in count, (count, old_count)
+
+
+def test_the_hide_empty_box_announces_the_count_even_when_it_does_not_change_it(node, tmp_path):
+    # Every app of the fixture lists an object once the built-in one is hidden, so unticking changes nothing.
+    # A change is still announced, as the filters do: the person cannot otherwise tell the box worked.
+    _, before = announced(node, tmp_path)
+    text, count = announced(node, tmp_path, {"uncheck": HIDE_EMPTY_BOX})
+    assert count == before, "premise: unticking changed nothing the count says"
+    assert text == count
+
+
+def test_those_controls_announce_the_selected_objects_a_narrower_list_keeps_on_show(node, tmp_path):
+    steps = PICK_THREE + [TYPES_OPEN, {"uncheck": 'input[data-fid="type:macro"]'}]
+    text, count = announced(node, tmp_path, *steps)
+    assert text == count + only_selected(1)
+    # Show selected only disables these controls, so there is no second path to a stale line.
+
+
+def test_those_controls_announce_the_selected_objects_past_the_table_cap(node, tmp_path):
+    steps = [TO_TABLE, {"check": SHOWN_TICK}, REVERSE, {"uncheck": HIDE_EMPTY_BOX}]
+    text, count = announced(node, tmp_path, *steps, model=big_model(1200))
+    assert text == count + " 1000 objects selected (202 not shown in the table)."
+
+
+def test_those_controls_do_not_read_an_old_page_message_again(node, tmp_path):
+    # Deleting stages a change and the page says so; the control after it speaks the count alone.
+    steps = PICK_THREE + [{"click": 'button[data-fid="delete-selected"]'}, {"uncheck": HIDE_EMPTY_BOX}]
+    text, count = announced(node, tmp_path, *steps)
+    assert text == count, text
+
+
 def test_a_staged_clone_past_the_cap_does_not_break_the_page_or_the_count(node, tmp_path):
     # A clone's row has no object behind it. This one sorts just after "Slow requests", so both are past the cap.
     model = big_model(1200)

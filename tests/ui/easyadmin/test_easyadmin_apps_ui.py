@@ -536,6 +536,49 @@ def test_a_later_render_does_not_reread_an_old_message(open_view, macro):
     assert page.locator(STATUS).text_content() == sentence
 
 
+def test_the_types_menu_and_the_two_tick_boxes_announce_the_new_count(open_view, macro):
+    """#359: each of these redraws the page; the region held the last filter's count, or nothing."""
+    name = macro()
+    page = _open(open_view)
+    _filter(page, name)
+    one = _summary_sentence(page)
+    assert one.startswith("Showing 1 app and 1 object (")
+    _wait_status(page, one)
+    # Types: a tick box, then the shortcuts. The macro type off leaves nothing listed, so the old count is wrong.
+    page.locator(ROOT + ' button[data-fid="types-button"]').click()
+    page.locator(ROOT + ' input[data-fid="type:macro"]').uncheck()
+    nothing = _summary_sentence(page)
+    assert nothing != one and nothing.startswith("Showing 0 apps and 0 objects (")
+    _wait_status(page, nothing)
+    page.locator(ROOT + ' button[data-fid="types-1"]').click()    # All
+    everything = _summary_sentence(page)
+    assert "all types" in everything
+    _wait_status(page, everything)
+    page.locator(ROOT + ' button[data-fid="types-2"]').click()    # None
+    _wait_status(page, _summary_sentence(page))
+    # The two tick boxes. Filtering by name first leaves that count in the region, as the issue observed.
+    page.locator(ROOT + ' button[data-fid="types-0"]').click()    # Common types
+    _filter(page, name)
+    one = _summary_sentence(page)
+    _wait_status(page, one)
+    # Search & Reporting stays on show without the box, so the count is the same: it is announced all the same.
+    page.evaluate("""(sel) => {
+        window.__eaStatusChanges = 0;
+        new MutationObserver(records => { window.__eaStatusChanges += records.length; })
+            .observe(document.querySelector(sel), {childList: true, characterData: true, subtree: true});
+    }""", STATUS)
+    page.locator(ROOT + ' input[data-fid="builtin"]').uncheck()
+    assert _summary_sentence(page) == one
+    _wait_status(page, one)
+    assert page.evaluate("() => window.__eaStatusChanges") >= 1
+    page.locator(ROOT + ' input[data-fid="builtin"]').check()
+    _wait_status(page, one)
+    page.locator(HIDE).uncheck()
+    _wait_status(page, _summary_sentence(page))
+    page.locator(HIDE).check()
+    _wait_status(page, _summary_sentence(page))
+
+
 def test_a_click_in_the_pause_acts_on_the_list_shown(open_view, macro):
     """Until the pause ends the grid shows the old list, so a select-all tick acts on that list."""
     first, second = macro(), macro()
