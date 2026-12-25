@@ -791,6 +791,86 @@ def test_mvsort_before_the_command_makes_both_orders_one_series(search):
 
 
 # ---------------------------------------------------------------------------
+# Order within a bucket (item 413)
+# ---------------------------------------------------------------------------
+
+# `stats ... by _time h` sorts the by values as text, byte by byte (observed on the dev
+# Splunk: "9","10","2" come out 10, 2, 9). The command keeps that order in every bucket, so
+# these tests compare it with stats on the same input instead of restating a list, and the
+# first one also pins the literal order the README names. No empty or space-padded values: they
+# do not come back as they went in (separate issue), which would fail these for another reason.
+
+def _order_input(count, evals):
+    """Every value at T0, and the last row again at T0+2h: the bucket in between is all filled
+    rows and the last holds one real row among filled ones."""
+    return (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=%d + if(n==%d, 7200, 0), %s" % (count, T0, count, evals)
+    )
+
+
+def _by_bucket(rows, fields):
+    by_bucket = {}
+    for row in rows:
+        by_bucket.setdefault(int(float(row["epoch"])), []).append(tuple(row[f] for f in fields))
+    return by_bucket
+
+
+def _orders(search, count, evals, fields):
+    """(order stats gave at T0, {epoch: order the command gave}) as lists of value tuples."""
+    base = _order_input(count, evals) + " | stats count by _time %s" % " ".join(fields)
+    show = " | eval epoch=_time | table epoch %s count" % " ".join(fields)
+    stats_order = _by_bucket(search(base + show), fields)[T0]
+    rows = search(base + " | fillcontinuous span=1h by %s" % " ".join(fields) + show)
+    return stats_order, _by_bucket(rows, fields)
+
+
+@pytest.mark.parametrize("values", [
+    'h=case(n==1,"9",n==2,"10",n==3,"2",n==4,"9")',
+    "h=case(n==1,9,n==2,10,n==3,2,n==4,9)",
+], ids=["strings", "numbers"])
+def test_numeric_group_values_keep_the_stats_order_in_every_bucket(search, values):
+    stats_order, by_bucket = _orders(search, 4, values, ["h"])
+    assert stats_order == [("10",), ("2",), ("9",)]
+    assert sorted(by_bucket) == [T0, T0 + 3600, T0 + 7200]
+    for epoch, order in by_bucket.items():
+        assert order == stats_order, epoch
+
+
+def test_mixed_group_values_keep_the_stats_order_in_every_bucket(search):
+    values = ('h=case(n==1,"-1",n==2,"10",n==3,"9",n==4,"Z",n==5,"_x",n==6,"a",n==7,"z",'
+              'n==8,"\u00e9",n==9,"a")')
+    stats_order, by_bucket = _orders(search, 9, values, ["h"])
+    assert len(stats_order) == 8
+    assert sorted(by_bucket) == [T0, T0 + 3600, T0 + 7200]
+    for epoch, order in by_bucket.items():
+        assert order == stats_order, epoch
+
+
+def test_two_group_by_fields_keep_the_stats_order_in_every_bucket(search):
+    values = ('a=case(n==1,"1",n==2,"10",n==3,"1",n==4,"z",n==5,"z"), '
+              'b=case(n==1,"z",n==2,"a",n==3,"10",n==4,"x",n==5,"x")')
+    stats_order, by_bucket = _orders(search, 5, values, ["a", "b"])
+    assert stats_order == [("1", "10"), ("1", "z"), ("10", "a"), ("z", "x")]
+    assert sorted(by_bucket) == [T0, T0 + 3600, T0 + 7200]
+    for epoch, order in by_bucket.items():
+        assert order == stats_order, epoch
+
+
+def test_sort_num_after_the_command_gives_numeric_order(search):
+    """The README's advice for numeric order."""
+    rows = search(
+        _order_input(4, 'h=case(n==1,"9",n==2,"10",n==3,"2",n==4,"9")')
+        + " | stats count by _time h | fillcontinuous span=1h by h "
+        "| sort 0 _time num(h) | eval epoch=_time | table epoch h count"
+    )
+    by_bucket = _by_bucket(rows, ["h"])
+    assert sorted(by_bucket) == [T0, T0 + 3600, T0 + 7200]
+    for epoch, order in by_bucket.items():
+        assert order == [("2",), ("9",), ("10",)], epoch
+
+
+# ---------------------------------------------------------------------------
 # Non-finite start and end
 # ---------------------------------------------------------------------------
 
@@ -1120,6 +1200,11 @@ def test_the_keywords_take_the_searchs_own_earliest_and_latest_modifiers(splunk)
 
     addinfo, after the command, reports the window the search ran over, so the
     expected buckets come from the same search and no clock is compared.
+
+    The search runs with tz=UTC so the admin's own zone does not decide it
+    (#414). On the dev Splunk, -3h@h and ``bin _time span=1h`` both gave whole
+    UTC hours in Asia/Kolkata and Australia/Adelaide too, while @d followed the
+    zone; the pin keeps the test from relying on that.
     """
     rows = splunk.oneshot(
         "search index=_internal earliest=-3h@h latest=-1h@h | head 1 "
@@ -1127,7 +1212,7 @@ def test_the_keywords_take_the_searchs_own_earliest_and_latest_modifiers(splunk)
         "| fillcontinuous span=1h start=earliest end=latest by host "
         "| addinfo | eval epoch=_time, lo=info_min_time, hi=info_max_time "
         "| table epoch lo hi",
-        earliest="-24h", latest="now")
+        earliest="-24h", latest="now", tz="UTC")
     lo, hi = int(float(rows[0]["lo"])), int(float(rows[0]["hi"]))
     assert hi - lo == 7200 and lo % 3600 == 0, rows
     assert _epochs(rows) == [lo, lo + 3600], rows

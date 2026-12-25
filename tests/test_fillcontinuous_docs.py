@@ -210,3 +210,17 @@ def test_the_bucket_limit_docs_say_the_message_names_the_times():
     inferred = too_many_buckets_message(
         0.5, 100000, True, 1767225600.5, 1767312000)
     assert inferred in readme
+
+
+def test_the_order_docs_say_text_order_like_stats_and_how_to_get_numeric_order():
+    """Group-by values come out as text, as `stats by` gives them (item 413).
+
+    Observed on the dev Splunk: stats orders "9", "10", "2" as 10, 2, 9, and so does the command.
+    """
+    for path in (os.path.join(APP, "README.md"),
+                 os.path.join(ROOT, "splunkbase", "fillcontinuous", "listing.md")):
+        with open(path, encoding="utf-8") as handle:
+            text = " ".join(handle.read().split())
+        assert "then by the group-by values** as text, field by field" in text, path
+        assert "`10` comes before `2`" in text, path
+        assert "`| sort 0 _time num(<field>)`" in text, path

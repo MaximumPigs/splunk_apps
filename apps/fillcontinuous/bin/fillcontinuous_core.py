@@ -1856,8 +1856,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             output.append((bucket, sort_key, synthetic))
             filled_count += 1
 
-    # Matches the ordering of `stats by _time, ...`, which is what the input
-    # almost always is, so the command does not reshuffle a caller's results.
+    # Text order, as `stats by _time, ...` gives it (see _sortable): that is what
+    # the input almost always is, so the command does not reshuffle a caller's results.
     output.sort(key=lambda item: (item[0], item[1]))
 
     ordered_records = [item[2] for item in output]
@@ -1927,6 +1927,10 @@ def _series_value(value):
 
 def _sortable(key):
     """Sort key for a series tuple, since None and str do not compare.
+
+    Values compare as text, never as numbers: `stats count by _time h` orders
+    the by values as text, byte by byte (observed on the dev Splunk: "9", "10",
+    "2" come out 10, 2, 9), and the output follows it. Do not make this numeric.
 
     A multivalue sorts as its values joined by a newline, which is how Splunk
     shows it as one string; str() of the tuple would put "('a', 'b')" first.

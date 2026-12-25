@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.29.
+Last reviewed against app version 1.1.30.
 
 
 ===============================================================================
@@ -255,8 +255,10 @@ where the search has no such window.
 - **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
   raise a clear error, because months and years have no constant length and
   stepping them as seconds would silently misalign the buckets.
-- **Output is ordered by _time, then by the group-by values**, matching the
-  ordering of the `stats by _time, ...` that almost always precedes it.
+- **Output is ordered by _time, then by the group-by values** as text, field by
+  field, which is the order `stats by _time, ...` gives them: `10` comes before
+  `2`, and upper case before lower case. For numbers in numeric order, add
+  `| sort 0 _time num(<field>)` after the command.
 
 ### Things worth knowing
 
