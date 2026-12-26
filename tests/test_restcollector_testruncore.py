@@ -268,6 +268,8 @@ def test_a_link_in_xml_or_plain_text_hides_the_value_of_a_sensitive_parameter(te
     # A name in angle brackets that nothing closes is no XML, and its value was hidden before.
     ("<token>=abc", "<token>=%s"),
     ("<api_token>=#abc&page=2", "<api_token>=%s&page=2"),
+    # A line break before it does not make it XML.
+    ("\n<token>=abc&page=2", "\n<token>=%s&page=2"),
     # A link in angle brackets keeps the one that closes it.
     ('</x?token=abc>;rel="next"', '</x?token=%s>;rel="next"'),
     ('<https://h/x?page=2&token=abc>;rel="next"', '<https://h/x?page=2&token=%s>;rel="next"'),
@@ -360,6 +362,102 @@ def test_a_sensitive_element_is_hidden_whole_however_its_cdata_is_written(text, 
     exchange = tc.Exchange("collect_url", None, 1, 0, "POST", "https://h.example/x",
                            [("Content-Type", "text/xml")], text.encode())
     assert tc.public_exchange(exchange, frozenset(), NONE)["request"]["body"] == shown
+
+
+def record_and_request_body(text):
+    """``text`` as the two places that read XML elements show it: a sample record and a request body."""
+    result = tc.public_result([], [text], 1, [], [], True, "ok", 1, 2, NONE, frozenset())
+    exchange = tc.Exchange("collect_url", None, 1, 0, "POST", "https://h.example/x",
+                           [("Content-Type", "text/xml")], text.encode())
+    return [result["records"][0]["text"], tc.public_exchange(exchange, frozenset(), NONE)["request"]["body"]]
+
+
+@pytest.mark.parametrize("text, shown", [
+    # An answer that was cut off: in the value, in the closing tag, in a CDATA section.
+    ("<r><password>SEC1", "<r><password>%s"),
+    ("<r><password>SEC1</passw", "<r><password>%s"),
+    ("<r><password>SEC1</", "<r><password>%s"),
+    ("<r><password>SEC1<", "<r><password>%s"),
+    ("<r><password><![CDATA[SEC1", "<r><password>%s"),
+    ("<password><![CDATA[SEC1]]", "<password>%s"),
+    ("<r><password><![CDATA[SEC1]]>", "<r><password>%s"),
+    ("<r><password><![CDATA[a<b]]>SEC1", "<r><password>%s"),
+    ("<r><password><![CDATA[a]]><![CDATA[SEC1]]></passw", "<r><password>%s"),
+    ("<r><password>SEC1<![CDA", "<r><password>%s"),
+    # A ``>`` as the last character is part of the value, not the end of a tag.
+    ("<r><password>SEC1>", "<r><password>%s"),
+    # A value that starts with ``=`` makes a text without spaces look like a form.
+    ("<r><password>=a;SEC1", "<r><password>%s"),
+    ("<r><password>=a&SEC1=b", "<r><password>%s"),
+    ("<r><token:Value>=a;SEC1", "<r><token:********>%s"),
+    # A prefix, attributes, line breaks round the value, base64 padding.
+    ('<s:Token a="1" b="x">SEC1', '<s:Token a="1" b="x">%s'),
+    ("<r>\n <api_key >\n  SEC1\n", "<r>\n <api_key >%s"),
+    ("<password>SEC1==", "<password>%s"),
+    # A prefix that is itself a sensitive word reads as a pair first and takes the tag's name with it.
+    ('<token:Password a="1,2">SEC1', '<token:********,2">%s'),
+    ("<r><token:Value>SEC1</token:Val", "<r><token:********>%s"),
+    # What stands before the open element stays readable.
+    ("<r><user>bob</user><password>p1</password><token>SEC1", "<r><user>bob</user><password>%s</password><token>%s"),
+    ("HTTP said <secret>SEC1 and more", "HTTP said <secret>%s"),
+    ("<r><password />x<token>SEC1", "<r><password />x<token>%s"),
+    # The open element stands in the quoted value of a pair: hidden before the pair rule it would
+    # take the closing quote, and SEC0 would show.
+    ('password:"SEC0>SEC1<token>SEC2</pass"SEC3', 'password:"%s"SEC3'),
+])
+def test_a_sensitive_element_the_text_stops_in_is_hidden_to_the_end(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+@pytest.mark.parametrize("value", [
+    "SECRET", '"SECRET"', "'SECRET'", '"SECRET', "  SECRET  ", "\n SECRET\n",
+    # Holding what ends a value elsewhere: a tag's brackets, a form's separators, a pair's.
+    "a<SECRET", "a>SECRET", "a&b;SECRET", "a=SECRET", "a, SECRET", "token: SECRET", "]] SECRET",
+    # Encoded: percent, character references, base64 with its padding.
+    "%53ECRET%26SECRET", "&#83;ECRET&amp;SECRET", "U0VDUkVU==",
+])
+@pytest.mark.parametrize("opening", ["<r><password>", "<r><password><![CDATA[", "<r><password><![CDATA[x]]>"])
+def test_a_cut_off_element_is_hidden_however_its_value_is_written(opening, value):
+    # What follows the opening tag is hidden whole, so no spelling of the value is left to look for.
+    tag = "<r><password>"
+    for text in (opening + value, opening + value + "</passw"):
+        assert record_and_request_body(text) == [tag + MASK] * 2, text
+
+
+@pytest.mark.parametrize("document", [
+    "<r><user>bob</user><password>SECRETVALUE</password><id>5</id></r>",
+    "<r>\n <password>\n  SECRETVALUE\n </password>\n <id>5</id>\n</r>",
+    "<password>SECRETVALUE==</password>",
+    '<s:Token a="1" b="x">SECRETVALUE</s:Token ><id>5</id>',
+    "<r><password><![CDATA[SECRETVALUE]]></password><id>5</id></r>",
+    "<r> <password>\n<![CDATA[SECRETVALUE]]>\n</password> <id>5</id></r>",
+    "<password><![CDATA[a<bSECRET]]]]><![CDATA[>VALUE]]></password><id>5</id>",
+    "<password>x<![CDATA[<SECRET]]>VALUE</password>",
+    "<a><![CDATA[n]]></a><password>=SECRETVALUE</password>",
+    "HTTP said <token>SECRETVALUE</token> and more",
+    '<token:Password a="1,2">SECRETVALUE</token:Password>',
+])
+def test_a_document_cut_at_any_point_shows_no_part_of_its_secret(document):
+    parts = [word[i:i + 3] for word in ("SECRET", "VALUE") for i in range(len(word) - 2)]
+    for cut in range(len(document) + 1):
+        for shown in record_and_request_body(document[:cut]):
+            assert not [part for part in parts if part in shown], (document[:cut], shown)
+
+
+@pytest.mark.parametrize("text", [
+    # Nothing stands after the tag, or the element holds nothing.
+    "<password>", "<password>\n", "<token />\n", "<r><password />x", "<a><token />done</a>",
+    # A harmless name.
+    "<name>abc",
+    # An element that holds other elements is left as it is, cut off or not.
+    "<password>abc<id>5", "<password>abc<id>5</id></password>",
+])
+def test_text_with_nothing_cut_off_in_a_sensitive_element_is_shown_as_it_is(text):
+    assert record_and_request_body(text) == [text] * 2
+
+
+def test_an_empty_element_with_a_sensitive_prefix_gains_no_second_mask():
+    assert record_and_request_body("<token:Value/>\n") == ["<token:%s>\n" % MASK] * 2
 
 
 def test_a_discovered_item_that_is_a_link_is_hidden_in_labels_and_messages():
@@ -488,7 +586,13 @@ def test_half_a_surrogate_pair_in_a_link_does_not_break_the_answer():
     'a:"' + "&token:'" * 100000,
     '?token="a' * 100000 + '\\"',
     '?token=\\"a' * 100000,
-], ids=range(28))
+    # The search for an element the text stops in: many open before a long tail, in plain text and
+    # in a closing tag that never ends; and many inside one long run of sections that a tag follows,
+    # so that none of them ends the search.
+    "<token>a<" * 60000 + " " * 500000,
+    "<token><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000 + "<b/>",
+    "<token>a</token" * 70000,
+], ids=range(31))
 def test_masking_links_in_hostile_text_takes_linear_time(text):
     # CPU time, not the clock: the longest of these needs a few seconds of work, and on a host
     # busy with other runs the wait for a core took it past the limit. A scan that is not

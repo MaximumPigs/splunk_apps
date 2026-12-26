@@ -723,6 +723,16 @@ def test_a_captured_link_header_is_hidden_in_the_record_and_shown_in_the_respons
     assert {h["name"]: h["value"] for h in shown}["Link"] == link
 
 
+def test_an_xml_answer_that_was_cut_off_shows_no_secret_in_its_sample_or_the_request_body(env):
+    cut = "<r><user>bob</user><password>SECRET-cut-off"
+    body = "<q><client_secret><![CDATA[SECRET-in-body"
+    result = go(Transport(Reply(cut.encode(), content_type="text/xml")),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["records"][0]["text"] == "<r><user>bob</user><password>%s" % MASK
+    assert result["exchanges"][0]["request"]["body"] == "<q><client_secret>%s" % MASK
+    assert "SECRET-" not in json.dumps(result)
+
+
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
     error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
     result = go(Transport(error), {"retry_type": "disabled"})

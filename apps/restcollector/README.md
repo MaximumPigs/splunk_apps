@@ -1068,6 +1068,11 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
    `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+   When the text stops before such an element is closed, as in an answer that was cut off, everything
+   after its opening tag is `********`, a half-written closing tag included. A sensitive name in angle
+   brackets in ordinary text is read the same way: `send <token> as a header` is shown as
+   `send <token>********` when no other tag follows. A text without spaces that begins with such a tag
+   and a `=`, as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden.
 
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
