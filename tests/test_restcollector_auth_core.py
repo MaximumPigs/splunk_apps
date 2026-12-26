@@ -403,6 +403,74 @@ def test_the_redactor_masks_every_form_of_a_value():
     assert r.redact("authorization: Basic " + credential) == "authorization: ********"
 
 
+def _b64(text):
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+@pytest.mark.parametrize("secret", ["ak-9f8e7d6c5b4a", 'p&ss "w0rd"/\u00e9 +x', "a/b+c=d e"])
+def test_the_redactor_masks_the_base64_of_every_form_of_a_value(secret):
+    import urllib.parse
+    r = auth.Redactor()
+    r.add(secret)
+    spellings = [secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret),
+                 json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]]
+    for spelling in spellings:
+        encoded = _b64(spelling)
+        assert r.redact("x " + encoded + " y") == "x ******** y", spelling
+        # The base64 text itself put in a URL: = + / are percent-encoded.
+        assert r.redact("x " + urllib.parse.quote(encoded, safe="") + " y") == "x ******** y", spelling
+
+
+def test_the_redactor_does_not_raise_on_a_lone_surrogate_and_keeps_the_other_forms():
+    r = auth.Redactor()
+    r.add("ab\ud800cd")
+    assert r.active
+    assert r.redact("x ab\\ud800cd y") == "x ******** y"
+    assert r.redact("x ab\ud800cd y") == "x ******** y"
+
+
+def test_a_short_value_registers_no_base64_form_in_a_log_and_all_of_it_in_a_test_run():
+    r = auth.Redactor()
+    r.add("abc")
+    assert not r.active and r.redact(_b64("abc")) == _b64("abc")
+    shown = auth.Redactor(min_length=1)
+    shown.add("q")
+    assert shown.redact("x cQ== y") == "x ******** y"
+
+
+def test_two_values_that_overlap_in_the_text_are_masked_whole():
+    r = auth.Redactor()
+    r.add("abcd1234")
+    r.add("1234wxyz")
+    assert r.redact("abcd1234wxyz") == "********"
+    assert r.redact("a abcd1234wxyz b") == "a ******** b"
+    # Two that only touch are two masks, as before.
+    r.clear()
+    r.add("abcd")
+    r.add("wxyz")
+    assert r.redact("abcdwxyz") == "****************"
+
+
+def test_the_log_filter_masks_the_base64_of_a_secret_and_of_that_base64():
+    r = auth.Redactor()
+    r.add("hunter2-secret")
+    once = _b64("hunter2-secret")
+    r.add(_b64(once))
+    record = logging.LogRecord("x", logging.INFO, "f", 1, "sent %s and %s", (once, _b64(once)), None)
+    auth.RedactingFilter(r).filter(record)
+    assert record.getMessage() == "sent ******** and ********"
+
+
+def test_the_resolver_returns_the_secret_and_registers_what_a_template_encoded():
+    redactor = auth.Redactor()
+    session = auth.AuthSession(parsed(authentication="basic", username="u"), "c1",
+                               lambda name: "apikey-value-1" if name == "apikey" else "pw-value-12",
+                               Scripted(), redactor)
+    assert session.resolver("apikey") == "apikey-value-1"
+    session.resolver.encoded("some-encoded-text")
+    assert redactor.redact("a some-encoded-text b") == "a ******** b"
+
+
 def test_the_redactor_ignores_short_values_and_prefers_the_longest():
     r = auth.Redactor()
     r.add("abc")

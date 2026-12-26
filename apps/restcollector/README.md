@@ -65,7 +65,10 @@ call the app's REST endpoints with your own session, so Splunk decides what you 
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
 and the last run's time and result ("120 records, 3 pages", "Failed: ..." or "Not run yet"). A
-filter box narrows the list by name, host, index or account.
+filter box narrows the list by name, host, index or account. A name that is too long for its column
+wraps after an underscore, hyphen, dot, colon, slash or at sign (or at a space), and breaks inside a
+word only where a part between those is itself wider than the column; when the page is too narrow
+for every column the list scrolls sideways in its own box.
 
 * **Add collector**, **Edit** and **Clone** open the collector form in place of the list (see "The
   collector form" below), with a **Configure as JSON** view of the same settings. The address becomes
@@ -221,7 +224,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
 | `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
-| `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole response is also cut off after about 10 minutes. |
+| `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole request, its redirects and the answer included, is also cut off after 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
 | `interval` | `300` | Whole seconds, at least 1. A cron schedule is refused. |
@@ -360,6 +363,10 @@ ordinary text.
 | `base64` | `${'user:pw'\|base64}` | `dXNlcjpwdw==` |
 | `json` | `{"p":"${'a"b'\|json}"}` | `{"p":"a\"b"}` |
 | `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
+
+A secret, `${token}` or `${password}` sent through `base64` (or `urlencode` or `json`, in any chain)
+is masked in logs, events and the test run like the secret itself: base64 hides nothing.
+The time filters, and `default` when it gives its own text, make other text, so what follows them is not masked.
 
 `json` is for a value placed inside a JSON string in `login_body` or `collect_body`: it
 escapes `"`, `\` and control characters (a line break becomes `\n`) and leaves other
@@ -770,10 +777,15 @@ until you delete it here.
 checkpoint under `$SPLUNK_HOME/var/lib/splunk/modinputs/restcollector`, and removes it when the run
 ends. The latest time is the run's time limit (see "Retries"), or for a paged run its paging time
 limit (see "Pagination") when that is longer, plus 600 seconds for a response still being received
-and a minute of slack. The endpoint treats a collector as running only while that file is there,
-before that time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the input
-can see it: from a search head that does not run the input (a forwarder runs it), the endpoint cannot tell
-that a run is going.
+and a minute of slack. Before each request that could still be going after that time (for example
+one item of a collector with many discovered items, a request after a slow sign-in, or a request of
+a collector with a long `request_timeout`), the run moves the time on to cover that request: the 600 seconds a request may take in all
+(connecting, every redirect and the whole answer), plus three times the collector's `request_timeout`
+or a minute, whichever is longer, for looking up the host name, which that limit does not hold, and
+to spare. The endpoint treats a collector as running only while that file is there, before that
+time, its process still exists, and the collector is enabled. Only the Splunk instance that runs the
+input can see it: from a search head that does not run the input (a forwarder runs it), the endpoint
+cannot tell that a run is going.
 
 ```
 state_tracking = true
@@ -1041,7 +1053,9 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    and every token, refresh token, Basic credential, assertion and signature the run learned is
    replaced by `********` wherever it appears: in the URL and query, headers (even a shown
    one), request body, response headers, sample records, notes and messages, including its
-   URL-encoded and JSON-escaped forms. A secret of any length is hidden, even one to three
+   URL-encoded, JSON-escaped and base64 forms (the base64 also of the other two, and a chain of
+   `urlencode`, `base64` and `json` that a template applies to a secret, `${token}` or
+   `${password}`, as in `${secret:key|base64|base64}`). A secret of any length is hidden, even one to three
    characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
@@ -1213,7 +1227,8 @@ again.
 **`basic`.** An account with `authentication = basic` and `username`, and the secret `password`.
 Every request of a collector that uses it carries `Authorization: Basic ...`, built from the user
 name and the stored password, so an `Authorization` entry in that collector's `collect_headers` is
-refused (as with `login`, for its `auth_header`).
+refused (as with `login`, for its `auth_header`). The colon separates the user name from the password,
+so a `username` that holds one is refused when the account is saved; a `login` account has no such rule.
 
 ```
 [orders_api]
@@ -1356,13 +1371,21 @@ account), a run asks for its token with a **refresh request**: a POST to `refres
 follows as a form field; with `basic` the header is sent), as RFC 6749 section 6 asks of a confidential client. If the
 server refuses the refresh token (HTTP 400, 401 or 403) the run logs one WARNING (`the stored refresh
 token of the account idp was refused (HTTP 401, invalid_token); getting a token with auth_request_params
-instead`) and makes the token request once. Any other failure of the refresh (a timeout, a 5xx, an
+instead`) and makes the token request once. When the stored token is refused at the start of a run with
+the error `invalid_grant`, which is what RFC 6749 gives for a bad refresh token, the WARNING ends with the
+way to clear it (`... (HTTP 400, invalid_grant); getting a token with auth_request_params instead; if this
+warning comes back, edit the account and press Delete under Refresh token and save, or enter a new one`).
+Any other answer (another error code, or none) gives the WARNING without that advice, and so does a
+refresh after a request was answered HTTP 401 part way through a run, whichever refresh token it sends
+(that WARNING says `the refresh token`, not `the stored refresh token`); the next run starts from the
+stored token again. Any other failure of the refresh (a timeout, a 5xx, an
 answer that is not JSON or has no token) ends the run. A refresh token that the server returns is read
 from `refresh_token_field` (default `refresh_token`; a dotted path) and used for the rest of the run.
 
 **Clearing a revoked refresh token.** With rotation off nothing replaces a stored refresh token, so one
-the server has revoked is refused, with that WARNING, run after run. Delete it: edit the account, press
-**Delete** under **Refresh token** and save (or send the `null` shown in "Accounts"). Runs then make the
+the server has revoked is refused, with that WARNING, run after run; for an `invalid_grant` refusal the
+WARNING itself says what to do. Delete it: edit the account, press
+**Delete** under **Refresh token** and save (or send the `null` shown in "Accounts"), or enter a new one. Runs then make the
 token request directly. With rotation on, a refresh token the server returns later is stored again.
 
 **Rotation.** With `rotate_refresh_token = true` (a checkbox on the page; default false), each refresh
@@ -1626,7 +1649,7 @@ the setting that moves a limit; a limit with none is fixed.
 | Limit | Value | Changed by | Explained in |
 | --- | --- | --- | --- |
 | Response size | 16 MiB | none | "Results" |
-| Time to receive one whole response | 600 seconds | none | "Settings" (`request_timeout`) |
+| Time to receive one whole response | 600 seconds in all: connecting, the TLS handshake, every redirect and the whole answer | none | "Settings" (`request_timeout`) |
 | Wait for the server | 30 seconds by default, 1 to 300 | `request_timeout` | "Settings" |
 | Pages in one run | 50 by default, at most 1000 | `page_limit` | "Pagination" |
 | Paging time of one run | 3 times `interval`, at least 600 and at most 3600 seconds | `interval` | "Pagination" |
@@ -1737,8 +1760,10 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
 * **Secrets** live only in `storage/passwords`, in one realm per account, and the accounts
   endpoint never returns one (an answer holds `password_set` and the names of the secrets). Secrets and tokens of four or more
   characters are replaced by `********` in every `restcollector.log` line and in
-  every event's text before it is written, including their URL-encoded, JSON-escaped
-  and Basic-credential forms; a secret of one to three characters is not masked.
+  every event's text before it is written, including their URL-encoded, JSON-escaped,
+  base64 and Basic-credential forms (also a chain of `urlencode`, `base64` and `json` that a
+  template applies to a secret, `${token}` or `${password}`); a secret of one to three characters
+  is not masked.
 * **Reading an account** is one request for that stanza's exact name, and **reading a secret** one
   request for that entry's exact name in the account's realm, to splunkd's
   management port, made through the bundled Splunk SDK with the input's own

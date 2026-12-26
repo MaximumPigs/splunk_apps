@@ -10,10 +10,13 @@ Every collector is created through ``sandbox`` (``splktest_*``, deleted after ea
 found by the page's own ``data-name`` attribute, never by a substring of a row's text.
 """
 
+import json
+
 import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk.sandbox import write_user_prefs
 
 from restcollector_ui_helpers import APP, error_answer, is_disabled
 
@@ -108,6 +111,8 @@ def test_add_edit_and_clone_are_links_that_open_the_apps_own_form(collector, ope
     # The address names the form, so a reload reopens it.
     assert page.url.endswith("#edit=%s" % made.stanza), page.url
     page.reload()
+    # A whole page load gets the time open_view gives one (30 s): expect's own 5 s is too short on a busy host.
+    page.wait_for_selector(ROOT + " .rc-form-title")
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text('Edit the collector "%s"' % made.stanza)
 
 
@@ -248,3 +253,180 @@ def test_a_common_script_that_does_not_load_is_reported_not_left_loading(open_vi
     expect(alert).to_contain_text('"restcollector_common"')
     expect(alert).to_contain_text("Reload the page")
     expect(page.locator(ROOT)).not_to_contain_text("Loading collectors")
+
+
+# ------------------------------------------------------------------ a name too long for its column
+
+# Measured in the page: the text nodes of a cell are grouped by the top of each character's box, so a
+# name drawn over five lines gives five groups. A character is found with a Range over its text node.
+_LINES = """(cell) => {
+    const lines = new Map();
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+        for (let i = 0; i < node.data.length; i++) {
+            const range = document.createRange();
+            range.setStart(node, i);
+            range.setEnd(node, i + 1);
+            const box = range.getClientRects()[0];
+            if (!box) { continue; }
+            const top = Math.round(box.top);
+            lines.set(top, (lines.get(top) || "") + node.data[i]);
+        }
+    }
+    return Array.from(lines.keys()).sort((a, b) => a - b).map((top) => lines.get(top));
+}"""
+
+SHORT = "example_mock_records"
+SNAKE = "a_much_longer_collector_name_for_the_weekly_billing_export_job_eu_west"
+UNBROKEN = "y" * 80
+# Has break characters, but its middle part alone is wider than the column.
+MIXED = "billing_" + "x" * 60 + "_eu"
+LONGEST = "z" * 1017
+FAILED_MESSAGE = ("The API answered HTTP 401 Unauthorized; check the account's credentials. "
+                  "See https://api.example.com/v2/orders/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+
+def _listed(names):
+    now = 1_700_000_000
+    rows = []
+    for name in names:
+        failed = name == "failing_collector"
+        rows.append({"name": name, "app": "restcollector", "enabled": True, "host": "api.example.com",
+                     "interval": 300, "index": "main", "sourcetype": "restcollector", "account": "shop",
+                     "last_run": {"finished": now, "ok": not failed, "records": None if failed else 5,
+                                  "pages": None if failed else 1, "message": FAILED_MESSAGE if failed else ""}})
+    return {"can_edit": True, "collectors": rows}
+
+
+# The width a 36ch cap allows in the failed result cell's own font, measured in the page.
+_CAP = """(cell) => {
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:36ch;padding:0;border:0";
+    cell.appendChild(probe);
+    const cap = probe.getBoundingClientRect().width;
+    probe.remove();
+    const style = getComputedStyle(cell);
+    const content = cell.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    return {cap: cap, content: content};
+}"""
+
+# Each row's cells, left to right, with how far any of them draws past its own box.
+_ROW_BOXES = """(table) => Array.from(table.querySelectorAll("tbody tr")).map((row) =>
+    Array.from(row.children).map((c) => {
+        const box = c.getBoundingClientRect();
+        return {left: box.left, right: box.right, spill: c.scrollWidth - c.clientWidth};
+    }))"""
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_collector_name_is_not_broken_in_the_middle_of_a_word(sandbox, web, shot, theme):
+    # The page follows the signed-in user's saved theme over ``?theme=``, so a throwaway admin holds each one.
+    user, password = sandbox.create_user(roles=["admin"], label="rcui_names_theme")
+    write_user_prefs(sandbox.client, user, {"theme": theme})
+    names = [SHORT, SNAKE, UNBROKEN, MIXED, LONGEST, "failing_collector"]
+    answer = _listed(names)
+    try:
+        page = web.new_user_page(user, password)
+        page.route(ENDPOINT, lambda route: route.fulfill(status=200, content_type="application/json",
+                                                           body=json.dumps(answer)))
+        web.open_view(page, APP, VIEW, ready_selector=READY, settle_ms=500)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    cell = lambda name: _row(page, name).locator("th.rc-name")  # noqa: E731
+    expect(cell(SHORT)).to_have_count(1)
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
+    shot(page, "inputs-long-names-%s" % theme)
+
+    # A typical name is on one line, and no name cell is narrower than 14em.
+    assert page.evaluate(_LINES, cell(SHORT).element_handle()) == [SHORT]
+    for name in names:
+        box = cell(name).evaluate("(c) => ({w: c.getBoundingClientRect().width, "
+                                  "f: parseFloat(getComputedStyle(c).fontSize)})")
+        assert box["w"] >= 14 * box["f"], (name[:30], box)
+
+    # A name with break characters wraps after one of them: every line but the last ends in "_".
+    snake_lines = page.evaluate(_LINES, cell(SNAKE).element_handle())
+    assert "".join(snake_lines) == SNAKE
+    assert len(snake_lines) > 1, snake_lines
+    assert all(line.endswith("_") for line in snake_lines[:-1]), snake_lines
+
+    # A part wider than the column breaks inside, but only after the name has broken at its "_".
+    mixed_lines = page.evaluate(_LINES, cell(MIXED).element_handle())
+    assert "".join(mixed_lines) == MIXED
+    assert mixed_lines[0] == "billing_", mixed_lines
+    assert mixed_lines[-1].endswith("_eu") or mixed_lines[-1] == "eu", mixed_lines
+
+    # The longest legal name is shown in full and does not widen the cell past the page's list wrapper.
+    assert "".join(page.evaluate(_LINES, cell(LONGEST).element_handle())) == LONGEST
+    assert "".join(page.evaluate(_LINES, cell(UNBROKEN).element_handle())) == UNBROKEN
+    wrap = page.locator(ROOT + " .rc-table-wrap").evaluate("(w) => w.getBoundingClientRect().width")
+    assert cell(LONGEST).evaluate("(c) => c.getBoundingClientRect().width") <= wrap
+
+    # A failed result is at least 12em wide, no wider than its 36ch cap, and wraps at spaces, not inside a
+    # word; the URL, which has no space, is broken over lines rather than widening the cell.
+    failed = _row(page, "failing_collector").locator(".rc-result-failed")
+    size = failed.evaluate("(c) => ({w: c.getBoundingClientRect().width, f: parseFloat(getComputedStyle(c).fontSize)})")
+    assert size["w"] >= 12 * size["f"], size
+    cap = failed.evaluate(_CAP)
+    assert cap["content"] <= cap["cap"] + 1, cap
+    lines = page.evaluate(_LINES, failed.element_handle())
+    text = "".join(lines)
+    assert text == "Failed: " + FAILED_MESSAGE
+    before_url = text.index("https://")
+    # Every line that ends before the URL ends at a space: nothing is cut inside a word.
+    consumed = 0
+    before, holding_url = 0, 0
+    for line in lines:
+        consumed += len(line)
+        if consumed <= before_url:
+            assert line.endswith(" "), lines
+            before += 1
+        else:
+            holding_url += 1
+    assert before >= 2, lines
+    # The URL alone is longer than 36ch, so it is drawn over more than one line.
+    assert holding_url >= 2, lines
+
+
+def test_a_list_too_wide_for_the_page_scrolls_in_its_own_box(open_view, page, shot):
+    """Narrower than every column needs: the list scrolls sideways in its focusable region, the page does
+    not, and no cell draws over its neighbour."""
+    answer = _listed([SHORT, SNAKE, LONGEST, "failing_collector"])
+    page.route(ENDPOINT, lambda route: route.fulfill(status=200, content_type="application/json",
+                                                       body=json.dumps(answer)))
+    page.set_viewport_size({"width": 1024, "height": 900})
+    page = open_view(APP, VIEW, ready=READY)
+    expect(_row(page, SHORT)).to_have_count(1)
+    wrap = page.locator(ROOT + " .rc-table-wrap")
+    expect(wrap).to_have_attribute("tabindex", "0")
+    expect(wrap).to_have_attribute("role", "region")
+    expect(wrap).to_have_attribute("aria-label", "Collectors")
+    sizes = wrap.evaluate("(w) => ({scroll: w.scrollWidth, client: w.clientWidth, "
+                          "root: document.getElementById('restcollector-inputs').getBoundingClientRect().right, "
+                          "right: w.getBoundingClientRect().right})")
+    assert sizes["scroll"] > sizes["client"], sizes
+    assert sizes["right"] <= sizes["root"] + 1, sizes
+    shot(page, "inputs-long-names-narrow")
+    for row in wrap.locator("table").evaluate(_ROW_BOXES):
+        for left, right in zip(row, row[1:]):
+            assert left["right"] <= right["left"] + 1, row
+        assert all(c["spill"] <= 1 for c in row), row
+    # The keyboard reaches what is off to the right.
+    wrap.focus()
+    for _ in range(5):
+        page.keyboard.press("ArrowRight")
+    expect(wrap).to_be_focused()
+    page.wait_for_function("(w) => w.scrollLeft > 0", arg=wrap.element_handle())
+    # Scrolled, the names stay at the box's left edge, so each row still says which collector it is.
+    left = wrap.evaluate("(w) => w.getBoundingClientRect().left")
+    name = _row(page, SHORT).locator("th.rc-name")
+    assert abs(name.evaluate("(c) => c.getBoundingClientRect().left") - left) <= 1
+    heading = wrap.locator("thead th").first
+    expect(heading).to_have_text("Name")
+    assert abs(heading.evaluate("(c) => c.getBoundingClientRect().left") - left) <= 1
+    # Nothing scrolled under the name shows through it.
+    colours = name.evaluate("(c) => getComputedStyle(c).backgroundColor")
+    assert colours not in ("rgba(0, 0, 0, 0)", "transparent"), colours
+    shot(page, "inputs-long-names-narrow-scrolled")

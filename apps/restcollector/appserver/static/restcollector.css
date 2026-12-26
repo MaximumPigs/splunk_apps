@@ -349,7 +349,30 @@
 #restcollector-inputs .rc-table th.rc-name,
 #restcollector-configuration .rc-table th.rc-name {
     font-weight: 600;
-    word-break: break-word;
+    /* `word-break: break-word` counts a break after every letter in the cell's minimum width, so the
+       auto-layout table squeezed this column to one character. The minimum fits a typical name whole;
+       the page script marks break points (<wbr>) after _ - . : / @ for a longer one, and
+       `overflow-wrap: anywhere` is only the last resort for a name that has none. */
+    min-width: 14em;
+    overflow-wrap: anywhere;
+}
+
+/* A list wider than the page scrolls sideways in .rc-table-wrap. The name stays in view, so a person who
+   scrolled to Edit or Delete can still tell which collector the row is (UX Y1). The cell needs a background
+   of its own, or the cells scrolling under it would show through. */
+#restcollector-inputs .rc-table-wrap .rc-table th.rc-name,
+#restcollector-inputs .rc-table-wrap .rc-table thead th:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+}
+
+#restcollector-inputs .rc-table-wrap .rc-table tbody th.rc-name {
+    background: var(--rc-bg);
+}
+
+#restcollector-inputs .rc-table-wrap .rc-table tbody tr:hover th.rc-name {
+    background: var(--rc-hover);
 }
 
 #restcollector-inputs .rc-row-off .rc-name,
@@ -366,7 +389,9 @@
     color: var(--rc-danger);
     font-weight: 600;
     max-width: 36ch;
-    word-break: break-word;
+    /* The same flaw as the name cell: a break after every letter let the cell shrink to 48 px. */
+    min-width: 12em;
+    overflow-wrap: anywhere;
 }
 
 #restcollector-inputs .rc-result-none {

@@ -430,6 +430,8 @@ ERRORS = [
     core.ResponseError("data_field was not found"),
     core.HTTPStatusError(500),
     core.ResponseTooLarge(),
+    core.ResponseTooSlow(600),
+    urllib.error.URLError(core.ResponseTooSlow(600)),
     core.RedirectRefused(),
     urllib.error.HTTPError("https://%s/x?t=1" % SECRET_HOST, 404, "Not Found", {}, None),
     urllib.error.HTTPError("https://%s/x?t=1" % SECRET_HOST, 302, "Found", {}, None),
@@ -499,6 +501,14 @@ def test_describe_error_names_the_request_by_its_setting_and_says_what_retrying_
     assert core.describe_error(timeout) == (
         "the server did not answer in time (see request_timeout); gave up after 1 retry")
     assert "16 MiB" in core.describe_error(core.ResponseTooLarge())
+    # A request that used up its whole limit: request_timeout could not have helped, so it is not named.
+    slow = core.ResponseTooSlow(600)
+    slow.retry_note = "gave up after 1 retry"
+    assert core.describe_error(slow) == (
+        "the server did not send its whole response within 600 seconds, the limit for one request "
+        "and its redirects; gave up after 1 retry")
+    assert core.describe_error(urllib.error.URLError(core.ResponseTooSlow(25))).startswith(
+        "the server did not send its whole response within 25 seconds")
     assert "certificate" in core.describe_error(ssl.SSLCertVerificationError("x"))
     assert "request_timeout" in core.describe_error(socket.timeout("x"))
     assert "resolved" in core.describe_error(socket.gaierror(-2, "x"))
@@ -980,6 +990,33 @@ def test_a_run_marker_round_trips_and_is_running_only_inside_its_window():
     assert core.decode_running(text, 1100, alive=lambda pid: None) is True   # cannot be told
 
 
+def test_a_renewed_marker_is_running_though_its_run_began_more_than_the_ceiling_ago():
+    # A run that outlasts its first until moves until on and leaves started where it was.
+    text = core.encode_running(1000, 6000, 1)
+    assert 6000 - 1000 > core.MAX_RUNNING_SPAN
+    assert core.decode_running(text, 5000) is True
+    assert core.decode_running(text, 5999) is True
+    assert core.decode_running(text, 6000) is False
+
+
+def test_a_marker_that_says_more_than_the_ceiling_ahead_of_the_read_is_not_running():
+    text = core.encode_running(1000, 6000, 1)
+    assert core.decode_running(text, 1100) is False     # until 4900 s after now
+    edge = 6000 - core.MAX_RUNNING_SPAN
+    assert core.decode_running(text, edge) is True
+    assert core.decode_running(text, edge - 1) is False
+
+
+def test_the_longest_renewal_is_inside_the_ceiling():
+    # A renewal says at most three waits of the largest request_timeout and one response ahead.
+    assert 3 * core.MAX_TIMEOUT + 600 <= core.MAX_RUNNING_SPAN
+
+
+def test_a_marker_that_ends_before_it_began_is_not_running():
+    assert core.decode_running(core.encode_running(1000, 900, 1), 950) is False
+    assert core.decode_running(core.encode_running(1000, 900, 1), 899) is False
+
+
 def test_a_marker_is_named_by_a_hash_beside_the_checkpoint_and_the_last_run_record():
     name = core.running_name("restcollector://a/b")
     assert name.endswith(core.RUNNING_SUFFIX) and "/" not in name
@@ -997,7 +1034,7 @@ def test_a_marker_is_named_by_a_hash_beside_the_checkpoint_and_the_last_run_reco
     '{"started": 1000, "until": 1e400, "pid": 1}', '{"started": 1000, "until": NaN, "pid": 1}',
     '{"started": 1000, "until": Infinity, "pid": 1}',
     '{"started": 1000, "until": 10000000000000, "pid": 1}',      # far in the future
-    '{"started": 1000, "until": 9999999, "pid": 1}',             # a span over the budget ceiling
+    '{"started": 1000, "until": 9999999, "pid": 1}',             # a span far over the ceiling
     '{"started": -5, "until": 1500, "pid": 1}', '{"started": 0, "until": 1500, "pid": 1}',
     '{"started": 1600, "until": 1500, "pid": 1}', '{"started": 1e30, "until": 1e30, "pid": 1}',
     '{"started": ' + "9" * 5000 + ', "until": 1500, "pid": 1}',

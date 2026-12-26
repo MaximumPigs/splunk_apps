@@ -291,6 +291,17 @@ def test_only_the_credential_is_masked_not_the_words_beside_it(expression, token
     assert token not in run._redactor.redact("echo: " + run._header_value)
 
 
+def test_the_sample_token_of_the_header_check_masks_nothing():
+    # The header is checked with the sample token "1" first; its encodings ("MQ==", "TVE9PQ==") are
+    # no secret's, and masking them would blank that text in every event.
+    run = session(account(authorize_expression="Basic ${token|base64|base64}"), {"api_token": "tok-abcdef-123"})
+    run.start()
+    plain = '{"a": "MQ==", "b": "TVE9PQ=="}'
+    assert run._redactor.redact(plain) == plain
+    twice = base64.b64encode(base64.b64encode(b"tok-abcdef-123")).decode()
+    assert run._redactor.redact("x " + twice) == "x ********"
+
+
 def test_the_credential_after_a_typed_scheme_word_is_masked_whole():
     run = session(account(authorize_expression="Key ${secret:key_id}:${token|base64}"),
                   {"api_token": "tok-abcdef-123", "key_id": "ab"})

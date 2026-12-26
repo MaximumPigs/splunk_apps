@@ -158,6 +158,20 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         return $node;
     }
 
+    // Put `text` in `$cell` as text nodes, with a line-break hint (<wbr>) after each run of _ - . : / @ so
+    // a name too long for its column wraps between its parts, not in the middle of a word. The hints
+    // add no characters: the cell's text is still exactly `text`. Built from nodes, never markup.
+    function breakableText($cell, text) {
+        if (text === undefined || text === null) { return $cell; }
+        var parts = String(text).match(/[^_\-.:\/@]*[_\-.:\/@]+|[^_\-.:\/@]+/g) || [];
+        var node = $cell[0];
+        parts.forEach(function (part, index) {
+            node.appendChild(document.createTextNode(part));
+            if (index < parts.length - 1) { node.appendChild(document.createElement('wbr')); }
+        });
+        return $cell;
+    }
+
     function hasOwn(map, name) {
         return Object.prototype.hasOwnProperty.call(map, name);
     }
@@ -310,6 +324,7 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         request: request,
         errorText: errorText,
         el: el,
+        breakableText: breakableText,
         hasOwn: hasOwn,
         button: button,
         focusFid: focusFid,

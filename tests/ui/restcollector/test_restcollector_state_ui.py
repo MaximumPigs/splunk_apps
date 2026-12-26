@@ -82,6 +82,8 @@ def test_the_address_reopens_the_panel_after_a_reload(saved, open_view):
     made = saved()
     page = open_panel(open_view, made)
     page.reload()
+    # A whole page load gets the time open_view gives one (30 s): expect's own 5 s is too short on a busy host.
+    page.wait_for_selector(TEXT)
     expect(page.locator(TEXT)).to_have_value('{\n  "newest": 1700000000\n}')
 
 

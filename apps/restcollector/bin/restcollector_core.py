@@ -30,6 +30,7 @@ Two rules run through the whole module:
   because a stanza edited by hand in inputs.conf skips the first.
 """
 
+import errno
 import hashlib
 import http.client
 import json
@@ -174,6 +175,18 @@ class HTTPStatusError(Exception):
 
 class ResponseTooLarge(Exception):
     pass
+
+
+class ResponseTooSlow(TimeoutError):
+    """A request that used up its whole time limit (connecting, redirects and the response
+    together), whatever ``request_timeout`` is: so it is not described as one that waited too
+    long for an answer."""
+
+    def __init__(self, seconds):
+        # An errno, as a socket timeout has: on Python 3.9 socket.SocketIO reads ``args[0]`` of
+        # any OSError raised inside a read, and an empty ``args`` turned this into an IndexError.
+        TimeoutError.__init__(self, errno.ETIMEDOUT, "the request's time limit was used up")
+        self.seconds = seconds
 
 
 class RedirectRefused(Exception):
@@ -1023,9 +1036,13 @@ def decode_last_run(text):
 RUNNING_SUFFIX = ".running.json"
 MAX_RUNNING_BYTES = 256
 RUNNING_SLACK_SECONDS = 60
-# The longest span a marker may hold: the 3600-second ceiling of the run's time limit and of its
-# paging time limit, one whole response after it (restcollector_http.MAX_TOTAL_SECONDS) and the
-# slack, with a minute to spare. A longer span is a broken marker, never a run.
+# The furthest ahead of the time it is read that a marker may say a run will still be going: the
+# 3600-second ceiling of the run's time limit and of its paging time limit, one whole response
+# after it (restcollector_http.MAX_TOTAL_SECONDS) and the slack, with a minute to spare. A run that
+# outlasts its first ``until`` renews the marker, moving ``until`` (never ``started``) to the whole
+# limit of the request it is about to send, plus three request timeouts (at most 3 x 300 s) or the
+# slack when longer, so counted from the read it stays well inside this. A marker that says
+# more is a broken one, never a run.
 MAX_RUNNING_SPAN = 3600 + 600 + 120
 
 
@@ -1046,6 +1063,10 @@ def decode_running(text, now, alive=None):
     Anything unreadable, out of range, expired or whose process is gone
     (``alive(pid)`` is False) is "not running": a broken or stale marker must
     never keep a collector's state locked for good. Never raises.
+
+    A run that goes on longer than its first ``until`` renews the marker (a later ``until``, the
+    same ``started``), so the span is checked from ``now``, not from ``started``: a broken marker
+    still locks a collector for at most ``MAX_RUNNING_SPAN`` past any read.
     """
     if not isinstance(text, str) or len(text) > MAX_RUNNING_BYTES:
         return False
@@ -1061,7 +1082,9 @@ def decode_running(text, now, alive=None):
             return False
         if not 0 < started < 10 ** 11 or not 0 < until < 10 ** 11 or pid < 1 or pid > 2 ** 31:
             return False
-        if until - started > MAX_RUNNING_SPAN or not started - RUNNING_SLACK_SECONDS <= now < until:
+        if until < started or until - now > MAX_RUNNING_SPAN:
+            return False
+        if not started - RUNNING_SLACK_SECONDS <= now < until:
             return False
         return alive(pid) is not False if alive is not None else True
     except (ValueError, TypeError, RecursionError, OverflowError):
@@ -1123,6 +1146,9 @@ def _describe(exc):
     if isinstance(exc, ResponseTooLarge):
         return ("the response is larger than the %d MiB limit; nothing was indexed"
                 % MAX_RESPONSE_MIB)
+    if isinstance(exc, ResponseTooSlow):
+        return ("the server did not send its whole response within %d seconds, the limit for one "
+                "request and its redirects" % exc.seconds)
     if isinstance(exc, RedirectRefused):
         return ("a redirect was not followed (its target was missing or not an https:// "
                 "URL, the request could not safely be sent again, or there were more "

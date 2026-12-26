@@ -7,6 +7,7 @@ import signal
 import threading
 import time
 import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -2037,6 +2038,41 @@ def test_a_secret_of_an_account_never_reaches_the_log_or_an_event(env):
     assert PASSWORD not in writer.events[0].data and "APIKEY-9981" not in writer.events[0].data
     assert PASSWORD not in log_text(env) and "APIKEY-9981" not in log_text(env)
     assert sent(transport, 0)[2]["x-key"] == "APIKEY-9981"
+
+
+def test_a_secret_sent_through_base64_never_reaches_the_log_or_an_event(env):
+    key = "APIKEY-9981"
+    once = base64.b64encode(key.encode()).decode()
+    twice = base64.b64encode(once.encode()).decode()
+    body = json.dumps({"one": once, "two": twice, "url": urllib.parse.quote(once, safe="")})
+    transport = Transport(Reply(body.encode()))
+    headers = ('[{"name":"X-K","value":"${secret:apikey|base64}"},'
+               '{"name":"X-K2","value":"${secret:apikey|base64|base64}"}]')
+    ok, writer = collect_with(env, transport, {"account": ACCOUNT, "collect_headers": headers},
+                              lambda name: dict(BASIC),
+                              read_secret={"password": PASSWORD, "apikey": key}.get)
+    assert ok
+    data = writer.events[0].data
+    assert once not in data and twice not in data and data.count("********") == 3
+    assert sent(transport, 0)[2]["x-k"] == once and sent(transport, 0)[2]["x-k2"] == twice
+    assert once not in log_text(env) and twice not in log_text(env)
+
+
+def test_a_base64_form_of_a_secret_that_a_log_line_names_is_masked_there(env):
+    # A failed discovered item is logged with its id, which comes from the response: an API that
+    # lists the base64 text it was sent puts it in restcollector.log unless the redactor knows it.
+    key = "APIKEY-9981"
+    once = base64.b64encode(key.encode()).decode()
+    twice = base64.b64encode(once.encode()).decode()
+    transport = Transport(reply_json([once, twice]), Reply(b"x", status=500), Reply(b"x", status=500))
+    ok, _ = discovered(env, transport, {"collect_headers":
+                                        '[{"name":"X-K","value":"${secret:apikey|base64|base64}"}]'},
+                       secrets={"apikey": key})
+    assert not ok
+    lines = error_lines(env)
+    # Not vacuous: each item's line is there, naming a masked id.
+    assert sum("(id ********)" in line for line in lines) == 2, lines
+    assert once not in log_text(env) and twice not in log_text(env)
 
 
 def test_a_collector_with_no_account_cannot_use_a_secret_or_a_token(env):

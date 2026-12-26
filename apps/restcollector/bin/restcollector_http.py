@@ -25,7 +25,11 @@ No splunklib import: the opener is injectable so unit tests script the
 transport.
 """
 
+import http.client
+import math
+import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,19 +43,140 @@ from restcollector_core import (
     HTTPStatusError,
     RedirectRefused,
     ResponseTooLarge,
+    ResponseTooSlow,
     SettingError,
     check_https_url,
 )
 
 # The timeout bounds each connect and each wait for data; a server sending a
-# byte at a time would otherwise hold a run for ever, so a whole response is
-# also bounded.
+# byte at a time would otherwise hold a run for ever, so a whole request is
+# also bounded: connecting, the TLS handshake, the headers, every redirect hop
+# and the body share this one limit (``_Limit``).
 MAX_TOTAL_SECONDS = 600
 CHUNK = 64 * 1024
 
 # headers: [(name, value)], kept for the paging types and sign-in steps that
 # read one. Never logged.
 Response = namedtuple("Response", ["status", "content_type", "body", "headers"], defaults=((),))
+
+
+class _Limit(object):
+    """The one time limit of a fetch, and the time each socket wait may take.
+
+    urllib and http.client hold each wait (a connect, a read of the status line or of a header,
+    a handshake) to the socket timeout on its own and start again on every redirect hop, so a
+    server that sends its headers a byte at a time inside ``request_timeout`` could hold a
+    request for as long as it liked. Each wait is therefore given ``request_timeout`` or what is
+    left of the limit, whichever is shorter (``_timed``)."""
+
+    def __init__(self, seconds, timeout, clock):
+        self.seconds = seconds
+        self._timeout = timeout if isinstance(timeout, (int, float)) and timeout > 0 else None
+        self._clock = clock
+        self._end = clock() + seconds
+
+    def expired(self):
+        return self._clock() > self._end
+
+    def refused(self):
+        return ResponseTooSlow(int(math.ceil(self.seconds)))
+
+    def next_wait(self):
+        """``(seconds, cut)``: the timeout of the next wait, and whether the limit cut it."""
+        left = self._end - self._clock()
+        if left <= 0:
+            raise self.refused()
+        if self._timeout is None or left < self._timeout:
+            return left, True
+        return self._timeout, False
+
+
+# The limit of the fetch in progress on this thread. The sockets read it at each wait, so it
+# reaches every connection urllib opens for the request, redirect hops and proxies included.
+_active = threading.local()
+
+
+def _timed(sock, call, *args):
+    limit = getattr(_active, "limit", None)
+    if limit is None:
+        return call(*args)
+    wait, cut = limit.next_wait()
+    sock.settimeout(wait)
+    try:
+        return call(*args)
+    except socket.timeout:  # TimeoutError from Python 3.10 on
+        if cut:
+            raise limit.refused()
+        raise
+
+
+class _TimedSocket(socket.socket):
+    """The TCP socket of a request: connecting, a proxy's answer and plain sends."""
+
+    def connect(self, address):
+        return _timed(self, super(_TimedSocket, self).connect, address)
+
+    def recv(self, *args):
+        return _timed(self, super(_TimedSocket, self).recv, *args)
+
+    def recv_into(self, *args):
+        return _timed(self, super(_TimedSocket, self).recv_into, *args)
+
+    def send(self, *args):
+        return _timed(self, super(_TimedSocket, self).send, *args)
+
+    def sendall(self, *args):
+        # One timeout covers the whole of sendall since Python 3.5.
+        return _timed(self, super(_TimedSocket, self).sendall, *args)
+
+
+class _TimedSSLSocket(ssl.SSLSocket):
+    """The TLS socket of a request. ``recv``, ``recv_into`` and ``sendall`` all come down to
+    ``read`` and ``send``. The handshake is held to one socket timeout as a whole (CPython's
+    ``do_handshake`` keeps one deadline across its waits), so it gets what is left too."""
+
+    def do_handshake(self, *args):
+        return _timed(self, super(_TimedSSLSocket, self).do_handshake, *args)
+
+    def read(self, *args):
+        return _timed(self, super(_TimedSSLSocket, self).read, *args)
+
+    def send(self, *args):
+        return _timed(self, super(_TimedSSLSocket, self).send, *args)
+
+
+def _connect(address, timeout=None, source_address=None):
+    """``socket.create_connection`` with ``_TimedSocket``: each address tried gets what is left."""
+    host, port = address
+    failure = None
+    for family, kind, proto, _name, where in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        sock = _TimedSocket(family, kind, proto)
+        try:
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(where)
+            return sock
+        except ResponseTooSlow:
+            sock.close()
+            raise
+        except OSError as exc:
+            sock.close()
+            failure = exc
+    if failure is None:
+        failure = OSError("getaddrinfo returned no address")
+    raise failure
+
+
+class _TimedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        http.client.HTTPSConnection.__init__(self, *args, **kwargs)
+        # The hook http.client itself offers for this (it is set in __init__ on 3.9 to 3.13).
+        self._create_connection = _connect
+
+
+class _TimedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TimedHTTPSConnection, req, context=self._context)
 
 
 def make_context():
@@ -120,13 +245,16 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def make_opener(context=None):
-    """An opener with no plain-HTTP handler."""
+    """An opener with no plain-HTTP handler, whose connections keep to the limit of the fetch
+    that uses them."""
     context = context or make_context()
+    # The documented way to have wrap_socket return a subclass.
+    context.sslsocket_class = _TimedSSLSocket
     opener = urllib.request.OpenerDirector()
     for handler in (
         urllib.request.ProxyHandler(),
         urllib.request.UnknownHandler(),
-        urllib.request.HTTPSHandler(context=context),
+        _TimedHTTPSHandler(context=context),
         urllib.request.HTTPDefaultErrorHandler(),
         SafeRedirectHandler(),
         urllib.request.HTTPErrorProcessor(),
@@ -135,12 +263,16 @@ def make_opener(context=None):
     return opener
 
 
-def _read_capped(resp, cap, clock, max_seconds=None):
+def _seconds(max_seconds):
+    # Read at call time: a test lowers the module's limit.
+    return MAX_TOTAL_SECONDS if max_seconds is None else max_seconds
+
+
+def _read_capped(resp, cap, clock, max_seconds=None, limit=None):
     length = resp.headers.get("Content-Length") if resp.headers is not None else None
     if length and length.strip().isdigit() and int(length) > cap:
         raise ResponseTooLarge()
-    # Read at call time: a test lowers the module's limit.
-    deadline = clock() + (MAX_TOTAL_SECONDS if max_seconds is None else max_seconds)
+    limit = limit or _Limit(_seconds(max_seconds), None, clock)
     chunks = []
     total = 0
     # read1 returns what has arrived; read(n) would wait for n bytes, each
@@ -155,8 +287,9 @@ def _read_capped(resp, cap, clock, max_seconds=None):
         if total > cap:
             raise ResponseTooLarge()
         chunks.append(chunk)
-        if clock() > deadline:
-            raise TimeoutError()
+        # Also for a response whose reads are not on a socket of this module.
+        if limit.expired():
+            raise limit.refused()
     return b"".join(chunks)
 
 
@@ -187,8 +320,9 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
     caller asks, for an API whose error code says what to fix), ``RedirectRefused``, ``ResponseTooLarge``, or the transport's
     own exception, which the caller describes with ``describe_error``.
 
-    ``max_seconds`` bounds the whole response: a run keeps ``MAX_TOTAL_SECONDS``, a test run passes the
-    time it has left.
+    ``max_seconds`` bounds the whole request, from connecting to the last byte of the body and across
+    every redirect hop (``ResponseTooSlow`` when it is used up): a run keeps ``MAX_TOTAL_SECONDS``, a
+    test run passes the time it has left. Only looking up the host name is not held to it.
     """
     # The last line of defence before bytes leave: the URL is re-checked here.
     check_https_url(prepared.url, setting)
@@ -196,6 +330,16 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
     for name, value in prepared.headers:
         request.add_header(name, value)
     opener = opener or make_opener()
+    limit = _Limit(_seconds(max_seconds), timeout, clock)
+    previous = getattr(_active, "limit", None)
+    _active.limit = limit
+    try:
+        return _fetch(opener, request, timeout, cap, error_cap, limit)
+    finally:
+        _active.limit = previous
+
+
+def _fetch(opener, request, timeout, cap, error_cap, limit):
     try:
         resp = opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
@@ -210,7 +354,7 @@ def fetch(prepared, timeout, opener=None, cap=MAX_RESPONSE_BYTES, clock=time.mon
         raise HTTPStatusError(status, _pairs(exc.headers), body)
     try:
         status = getattr(resp, "status", None) or resp.getcode()
-        body = _read_capped(resp, cap, clock, max_seconds)
+        body = _read_capped(resp, cap, None, limit=limit)
         content_type = resp.headers.get("Content-Type") if resp.headers is not None else None
         headers = list(resp.headers.items()) if resp.headers is not None else []
     finally:

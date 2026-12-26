@@ -328,6 +328,25 @@ def test_a_request_that_ran_out_of_time_names_what_ended_it(env, params, takes, 
     assert result["cut_short"] == ([tc.LIMIT_NOTE] if error == tc.LIMIT_ERROR else [])
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_request_the_transport_stopped_at_the_tests_limit_names_that_limit(env, wrapped):
+    """The transport ends a request at the time the test has left (core.ResponseTooSlow, from a
+    server that sends its headers or redirects slowly): the test's limit is named, as for a wait."""
+    fake = FakeTime()
+    failure = core.ResponseTooSlow(25)
+    failure = urllib.error.URLError(failure) if wrapped else failure
+    transport = Transport(failure)
+    inner = transport.open
+
+    def slow(request, timeout=None):
+        fake.now += 25
+        return inner(request, timeout)
+    transport.open = slow
+    result = go(transport, {"request_timeout": "5"}, fake=fake)
+    assert result["ok"] is False and result["message"] == tc.LIMIT_ERROR
+    assert [e["error"] for e in result["exchanges"]] == [tc.LIMIT_ERROR]
+
+
 @pytest.mark.parametrize("params, takes, answer, error", [
     ({"request_timeout": "24"}, 24, TimeoutError(), "the server did not answer in time (see request_timeout)"),
     ({"retry_type": "static", "retry_codes": "503"}, 24.5, Reply(status=503),
@@ -462,6 +481,27 @@ def test_a_rotated_refresh_token_is_saved_as_a_real_run_does_and_never_shown(env
     assert result["ok"] is True and written == [("refresh_token", "rotated-refresh-BBBB2222")]
 
 
+def test_a_stored_refresh_token_refused_as_invalid_grant_tells_the_tester_how_to_clear_it(env):
+    # The Test panel shows the run's WARNING in its messages: the advice must reach it whole.
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "auth_request_params": '[{"name":"grant_type","value":"client_credentials"}]'}
+    transport = Transport(
+        Reply(json.dumps({"error": "invalid_grant", "error_description": "SECRET-DETAIL"}).encode(),
+              status=400),
+        Reply(json.dumps({"access_token": "access-0001-zz", "token_type": "Bearer",
+                          "expires_in": 300}).encode()),
+        records(1))
+    result = go(transport, secrets={"client_secret": "client-secret-Q7x9", "refresh_token": "stored-refresh-AAAA1111"},
+                account=account)
+    assert result["ok"] is True
+    assert ("the stored refresh token of the account orders was refused (HTTP 400, invalid_grant); getting a "
+            "token with auth_request_params instead; if this warning comes back, edit the account and press "
+            "Delete under Refresh token and save, or enter a new one") in result["messages"]
+    dump = json.dumps(result)
+    for secret in ("SECRET-DETAIL", "access-0001-zz", "stored-refresh-AAAA1111", "client-secret-Q7x9"):
+        assert secret not in dump
+
+
 # ----------------------------------------------------- the leak sweep
 
 PASSWORD = "p4ss w/ord&\"1\\ \u00e9"
@@ -504,6 +544,107 @@ def test_no_secret_of_the_account_is_anywhere_in_the_answer(env):
     sent = transport.requests[0][0]
     assert API_KEY in sent.full_url and API_KEY in sent.data.decode()
     assert "Authorization" in {name.title() for name in dict(sent.header_items())}
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def encoded_forms(secret, chains=False):
+    """What an API could echo of ``secret``: base64 of each spelling, and that in a URL. ``chains``:
+    the secrets a template encodes twice (the run reports those; the others are known at one level)."""
+    out = set()
+    for form in forms(secret):
+        out |= {b64(form), urllib.parse.quote(b64(form), safe=""), urllib.parse.quote_plus(b64(form))}
+    if chains:
+        out |= {b64(b64(secret)), urllib.parse.quote(b64(secret), safe=""),
+                b64(urllib.parse.quote(b64(secret), safe=""))}
+    return out
+
+
+def test_no_base64_form_of_a_secret_is_anywhere_in_the_answer(env):
+    secrets = {"password": PASSWORD, "apikey": API_KEY, "spare": UNUSED}
+    everything = sorted(encoded_forms(PASSWORD) | encoded_forms(API_KEY, True) | encoded_forms(UNUSED))
+    params = {
+        "collect_url": "https://%s/records?k=${secret:apikey|base64}&c=${secret:apikey|base64|base64}" % HOST,
+        "collect_method": "post_with_body",
+        "collect_body": json.dumps({"a": "${secret:apikey|base64}", "b": "${secret:apikey|base64|base64}",
+                                    "c": "${secret:apikey|urlencode|base64}",
+                                    "d": "${secret:apikey|json|base64}",
+                                    "e": "${secret:apikey|base64|urlencode}"}),
+        "collect_headers": json.dumps([{"name": "X-Api-Key", "value": "${secret:apikey|base64}"}]),
+        "safe_headers": "X-Api-Key, X-Echo",
+    }
+    transport = Transport(echoing(everything))
+    result = go(transport, params, secrets=secrets)
+    assert result["exchanges"], result
+    for dump in (json.dumps(result), json.dumps(result, ensure_ascii=False)):
+        for form in everything:
+            assert form not in dump, form
+    # Not vacuous: the requests did carry the base64 text, and what is shown is the mask per value.
+    sent = transport.requests[0][0]
+    assert b64(API_KEY) in sent.full_url and b64(b64(API_KEY)) in sent.data.decode()
+    shown = result["exchanges"][0]["request"]
+    assert shown["body"].count(MASK) == 5 and b64(API_KEY) not in json.dumps(shown)
+    assert [r["text"] for r in result["records"]]
+
+
+def test_a_login_account_masks_the_base64_of_the_token_and_the_password(env):
+    token = "tok-Zq81xYv"
+    password = "p4ss-w0rd/9z"
+    account = dict(LOGGED, login_body='{"u": "alice", "p": "${password|base64}"}')
+    echoed = sorted({b64(token), b64(b64(token)), b64(password), urllib.parse.quote(b64(password), safe="")})
+    transport = Transport(Reply(json.dumps({"data": {"token": token}}).encode()),
+                          Reply(json.dumps([{"echo": text} for text in echoed]).encode()))
+    result = go(transport, {"collect_headers": json.dumps(
+        [{"name": "X-T", "value": "${token|base64}"}, {"name": "X-T2", "value": "${token|base64|base64}"}])},
+        secrets={"password": password}, account=account)
+    assert result["ok"] is True, result["message"]
+    sign_in = transport.requests[0][0]
+    assert b64(password) in sign_in.data.decode()
+    assert b64(token) in dict(transport.requests[1][0].header_items()).get("X-t")
+    dump = json.dumps(result)
+    for form in echoed:
+        assert form not in dump, form
+    assert dump.count(MASK) >= len(echoed)
+
+
+def test_an_oauth_account_masks_the_base64_of_the_access_token(env):
+    access = "access-0001-zz"
+    account = {"authentication": "oauth", "login_url": "https://idp.example.test/token",
+               "auth_request_params": '[{"name":"grant_type","value":"client_credentials"}]'}
+    echoed = [b64(access), b64(b64(access))]
+    transport = Transport(
+        Reply(json.dumps({"access_token": access, "token_type": "Bearer", "expires_in": 300}).encode()),
+        Reply(json.dumps([{"echo": text} for text in echoed]).encode()))
+    result = go(transport, {"collect_headers": json.dumps(
+        [{"name": "X-T", "value": "${token|base64}"}, {"name": "X-T2", "value": "${token|base64|base64}"}])},
+        secrets={"client_secret": "client-secret-Q7x9"}, account=account)
+    assert result["ok"] is True, result["message"]
+    assert b64(access) in dict(transport.requests[1][0].header_items()).get("X-t")
+    dump = json.dumps(result)
+    for form in echoed + [access]:
+        assert form not in dump, form
+
+
+def test_a_secret_with_a_lone_surrogate_does_not_end_the_test_with_a_traceback(env):
+    result = go(Transport(records(1)), secrets={"password": "p4ss-\ud800-w0rd"})
+    assert isinstance(result, dict) and "traceback" not in json.dumps(result).lower()
+    # The refusal the admin can act on, naming the secret and not its value.
+    assert result["ok"] is False and result["message"] == (
+        "the secret password of the account orders holds a character that cannot be sent (an "
+        "unpaired surrogate); set it again on the account")
+
+
+def test_a_secret_of_one_to_three_characters_is_masked_with_its_base64_in_a_test_run(env):
+    # The test run masks a secret of any length (a log does not, min 4): its base64 too, and that
+    # base64 as a URL spells it. "Zq" is a secret the run never sends.
+    echoed = [b64("Zq"), "x " + urllib.parse.quote(b64("Zq"), safe="") + " y"]
+    result = go(Transport(echoing(echoed)), secrets={"password": PASSWORD, "spare": "Zq"})
+    assert result["ok"] is True, result["message"]
+    dump = json.dumps(result)
+    assert b64("Zq") not in dump and urllib.parse.quote(b64("Zq"), safe="") not in dump
+    assert [r["text"] for r in result["records"]] == ['{"echo": "********"}', '{"echo": "x ******** y"}']
 
 
 def test_the_sweep_bites_when_the_redactor_masks_nothing(env, monkeypatch):

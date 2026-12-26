@@ -514,6 +514,210 @@ def test_the_marker_span_covers_the_longest_a_run_may_still_be_going(interval, p
     assert span + core.RUNNING_SLACK_SECONDS <= core.MAX_RUNNING_SPAN
 
 
+class SlowTransport(Transport):
+    """Each request takes ``seconds`` of the fake clock; the marker is read as the state endpoint
+    would, when the request starts and again when its answer is in (the moment the run's own
+    store write is about to overwrite a change made meanwhile)."""
+
+    def __init__(self, fake, env, seconds, answers):
+        super().__init__(*answers)
+        self.fake, self.env, self.seconds = fake, env, seconds
+        self.readings = []
+
+    def reading(self):
+        try:
+            with open(marker_path(self.env), encoding="utf-8") as handle:
+                text = handle.read()
+        except FileNotFoundError:
+            return "no marker"
+        return core.decode_running(text, int(self.fake.wall()))
+
+    def open(self, request, timeout=None):
+        self.readings.append(self.reading())
+        self.fake.now += self.seconds
+        self.readings.append(self.reading())
+        return super().open(request, timeout)
+
+
+def discovered(count):
+    return dict(DISCOVER, discover_items=json.dumps([{"id": "i%d" % n} for n in range(count)]),
+                state_update_expression="", state_merge_expression="")
+
+
+def test_a_discover_run_with_many_slow_items_is_seen_running_throughout(env):
+    # 200 items at 20 s each is 4000 s, far past the first until (54 + 600 + 60 s): the marker read
+    # as "not running" from item 36 on, so a set or delete made through the state endpoint was
+    # accepted and then overwritten by the item that was in flight.
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 20, [Reply(b"[]") for _ in range(200)])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(200)["discover_items"]},
+                       fake=fake)
+    assert ok and len(transport.requests) == 200
+    assert transport.readings == [True] * 400
+    assert not os.path.exists(marker_path(env))
+
+
+def test_a_failing_discover_run_is_seen_running_throughout_and_leaves_no_marker(env):
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 20, [Reply(b"x", status=500) for _ in range(60)])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(60)["discover_items"],
+                                         "retry_type": "disabled"}, fake=fake)
+    assert not ok and len(transport.requests) == 60
+    assert transport.readings == [True] * 120
+    assert not os.path.exists(marker_path(env))
+
+
+def test_a_slow_sign_in_before_a_slow_request_is_seen_running_throughout(env):
+    # A token request of 590 s, then a collect request of 590 s: 1180 s, over the first until.
+    from test_restcollector_input import with_account
+    from test_restcollector_input_oauth import OAUTH, TOKEN_URL, token_reply
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 590, [token_reply(), Reply(b'[{"id":1}]')])
+    params, read_account = with_account(dict(OAUTH, interval="60", state_tracking="true"),
+                                        {"client_secret": "client-secret-Q7x9"})
+    ok = rc.collect(STANZA, params, env["checkpoints"], FakeWriter(), opener=transport, now=NOW,
+                    flush=lambda: None, read_secret={"client_secret": "client-secret-Q7x9"}.get,
+                    read_account=read_account, clock=fake.clock, wall=fake.wall, stop=fake,
+                    open_store=Store, write_secret=lambda name, value: None)
+    assert ok and transport.requests[0][0].full_url == TOKEN_URL and len(transport.requests) == 2
+    assert transport.readings == [True] * 4
+    assert not os.path.exists(marker_path(env))
+
+
+@pytest.mark.parametrize("discover", [False, True])
+def test_a_request_that_waits_its_whole_timeout_three_times_is_seen_running_throughout(env, discover):
+    # request_timeout 300: the transport holds a request to 600 s in all (tests/
+    # test_restcollector_http_limit.py), and the renewal keeps three request timeouts beyond that
+    # for the host name lookup and to spare. A request that took nearly all of it is still seen as
+    # running throughout; a renewal to 600 s and a minute would read "not running" from 660 s.
+    fake = FakeTime()
+    count = 3 if discover else 1
+    transport = SlowTransport(fake, env, 3 * 300 + 600 - 10, [Reply(b"[]") for _ in range(count)])
+    params = {"request_timeout": "300"}
+    if discover:
+        params.update({"collect_url": RECORD_URL, "discover_type": "item_list",
+                       "discover_items": discovered(count)["discover_items"]})
+    ok, _, _ = tracked(env, transport, params, fake=fake)
+    assert ok and len(transport.requests) == count
+    assert transport.readings == [True] * (2 * count)
+    assert not os.path.exists(marker_path(env))
+
+
+def write_counter(monkeypatch, fail_from=None, error=OSError("disk full")):
+    """Count the marker writes; from the ``fail_from``-th on they raise ``error``."""
+    real, writes = rc.write_running, []
+
+    def counted(path, started, until):
+        writes.append((int(started), int(until)))
+        if fail_from is not None and len(writes) >= fail_from:
+            raise error
+        return real(path, started, until)
+    monkeypatch.setattr(rc, "write_running", counted)
+    return writes
+
+
+@pytest.mark.parametrize("params,answers", [
+    ({}, [Reply(b'[{"id":1}]')]),
+    ({"data_field": "items", "pagination_type": "response_body", "response_attribute": "next_url"},
+     [page_reply([{"e": 1}], "/records?c=1"), page_reply([{"e": 2}], None)]),
+])
+def test_a_run_inside_its_first_span_writes_the_marker_once(env, monkeypatch, params, answers):
+    # New behaviour (a run that never renews), so it cannot fail first.
+    writes = write_counter(monkeypatch)
+    fake = FakeTime()
+    ok, _, _ = tracked(env, SlowTransport(fake, env, 5, answers), params, fake=fake)
+    assert ok and len(writes) == 1
+
+
+def test_a_renewed_marker_keeps_when_the_run_began_and_moves_until_on(env, monkeypatch):
+    writes = write_counter(monkeypatch)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 590, [Reply(b"[]"), Reply(b"[]")])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(2)["discover_items"]},
+                       fake=fake)
+    first = NOW + 54 + 600 + core.RUNNING_SLACK_SECONDS
+    # The second item starts at 590 s: its request could end at 590 + 3 x 30 + 600 s (the default
+    # request_timeout three times), after the first until.
+    assert ok and writes == [(NOW, first), (NOW, NOW + 590 + 3 * 30 + 600)]
+
+
+def test_a_renewal_counts_three_times_the_request_timeout_when_that_is_over_a_minute(env, monkeypatch):
+    writes = write_counter(monkeypatch)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 5, [Reply(b"[]")])
+    ok, _, _ = tracked(env, transport, {"request_timeout": "300"}, fake=fake)
+    # The first until (54 + 600 + 60 s) is shorter than 3 x 300 + 600 s from the request's start.
+    assert ok and writes == [(NOW, NOW + 54 + 600 + core.RUNNING_SLACK_SECONDS),
+                             (NOW, NOW + 3 * 300 + 600)]
+
+
+def test_a_renewal_rounds_up_a_wall_clock_with_a_fraction(env, monkeypatch):
+    # Cut off, the fraction would end the marker up to a second before the request may end.
+    writes = write_counter(monkeypatch)
+    fake = FakeTime(wall=NOW + 0.75)
+    transport = SlowTransport(fake, env, 5, [Reply(b"[]")])
+    ok, _, _ = tracked(env, transport, {"request_timeout": "300"}, fake=fake)
+    assert ok and writes[-1][1] == NOW + 3 * 300 + 600 + 1
+
+
+@pytest.mark.parametrize("timeout", ["1", "20"])
+def test_a_short_request_timeout_renews_with_a_minute_of_slack(env, monkeypatch, timeout):
+    writes = write_counter(monkeypatch)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 590, [Reply(b"[]"), Reply(b"[]")])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(2)["discover_items"],
+                                         "request_timeout": timeout}, fake=fake)
+    assert ok and writes[-1] == (NOW, NOW + 590 + 600 + core.RUNNING_SLACK_SECONDS)
+
+
+def test_a_wall_clock_that_goes_back_never_moves_until_earlier(env, monkeypatch):
+    writes = write_counter(monkeypatch)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 590, [Reply(b"[]") for _ in range(4)])
+    open_ = transport.open
+
+    def back_after_the_second(request, timeout=None):
+        if len(transport.requests) == 2:
+            fake.wall_start -= 5000
+        return open_(request, timeout)
+    transport.open = back_after_the_second
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(4)["discover_items"]},
+                       fake=fake)
+    assert ok and len(transport.requests) == 4
+    untils = [until for _, until in writes]
+    assert len(untils) >= 2 and untils == sorted(untils)
+
+
+def test_a_marker_that_cannot_be_renewed_warns_once_and_never_changes_the_run(env, monkeypatch):
+    writes = write_counter(monkeypatch, fail_from=2)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 100, [Reply(b"[]") for _ in range(30)])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(30)["discover_items"]},
+                       fake=fake)
+    assert ok and len(transport.requests) == 30
+    lines = [line for line in log_text(env).splitlines() if "could not be renewed" in line]
+    assert len(lines) == 1 and "WARNING collector my_collector:" in lines[0]
+    assert len(writes) == 2          # one failed write, and none tried after it
+    assert not os.path.exists(marker_path(env))
+
+
+@pytest.mark.parametrize("error", [ValueError("x"), OverflowError("x")])
+def test_a_renewal_that_raises_another_error_is_the_same_warning(env, monkeypatch, error):
+    write_counter(monkeypatch, fail_from=2, error=error)
+    fake = FakeTime()
+    transport = SlowTransport(fake, env, 400, [Reply(b"[]") for _ in range(3)])
+    ok, _, _ = tracked(env, transport, {"collect_url": RECORD_URL, "discover_type": "item_list",
+                                         "discover_items": discovered(3)["discover_items"]},
+                       fake=fake)
+    assert ok and "could not be renewed" in log_text(env)
+
+
 def test_the_marker_is_gone_after_a_failed_run_too(env):
     ok, _, _ = tracked(env, Transport(Reply(b"nope", status=500)), {"retry_type": "disabled"})
     assert not ok and not os.path.exists(marker_path(env))

@@ -78,6 +78,9 @@ def test_a_link_to_the_logging_tab_opens_it(open_view, page):
     address = first.url.split("#")[0]
     page.goto("about:blank")
     page.goto(address + "#logging")
+    # A whole page load gets the time open_view gives one (30 s): expect's own 5 s is too short on a busy host.
+    # The level's box is visible only on the Logging tab, so a link that opens another tab still fails here.
+    page.wait_for_selector("#rc-loglevel")
     expect(page.locator("#rc-tab-logging")).to_have_attribute("aria-selected", "true")
     expect(page.locator("#rc-loglevel")).to_be_visible()
 
@@ -207,6 +210,16 @@ def test_the_servers_refusal_is_shown_in_the_form_and_the_typing_is_kept(open_vi
     expect(page.locator(ROOT + " .rc-save")).to_be_enabled()
     expect(page.locator("#rc-f-password")).to_have_value(PASSWORD)
     assert accounts.stanza(name) is None
+
+
+def test_the_username_help_talks_about_the_colon_on_the_basic_form_only(open_view):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-authentication").select_option("basic")
+    expect(page.locator("#rc-f-username-help")).to_have_text(
+        "Required. The user name sent with the password. It must not hold a colon.")
+    page.locator("#rc-f-authentication").select_option("login")
+    expect(page.locator("#rc-f-username-help")).to_have_text("Required. The user name sent with the password.")
 
 
 # ----------------------------------------------- Google service account
