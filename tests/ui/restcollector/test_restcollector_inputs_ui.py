@@ -111,6 +111,8 @@ def test_add_edit_and_clone_are_links_that_open_the_apps_own_form(collector, ope
     # The address names the form, so a reload reopens it.
     assert page.url.endswith("#edit=%s" % made.stanza), page.url
     page.reload()
+    # A whole page load gets the time open_view gives one (30 s): expect's own 5 s is too short on a busy host.
+    page.wait_for_selector(ROOT + " .rc-form-title")
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text('Edit the collector "%s"' % made.stanza)
 
 

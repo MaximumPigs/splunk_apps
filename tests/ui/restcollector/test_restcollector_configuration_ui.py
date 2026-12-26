@@ -78,6 +78,9 @@ def test_a_link_to_the_logging_tab_opens_it(open_view, page):
     address = first.url.split("#")[0]
     page.goto("about:blank")
     page.goto(address + "#logging")
+    # A whole page load gets the time open_view gives one (30 s): expect's own 5 s is too short on a busy host.
+    # The level's box is visible only on the Logging tab, so a link that opens another tab still fails here.
+    page.wait_for_selector("#rc-loglevel")
     expect(page.locator("#rc-tab-logging")).to_have_attribute("aria-selected", "true")
     expect(page.locator("#rc-loglevel")).to_be_visible()
 
