@@ -907,7 +907,7 @@ class ConfGateway(FakeGateway):
         self.files = files or {}
         self.reads = []
 
-    def read_own_conf(self, conf, app, user):
+    def read_own_conf(self, conf, app, user, must_read=None):
         self.reads.append((conf, app, user))
         return self.files
 
@@ -2052,6 +2052,105 @@ def test_settings_then_disable_writes_the_settings_first(monkeypatch):
     assert order == ["settings"] and _toggles(gateway)
     assert outcome["settings_applied"] is True
     assert outcome["message"] == 'Changed 1 setting of macro "m". Disabled search macro "m".'
+
+
+class NoReadBackToggle(FakeGateway):
+    """Takes the disable or enable, then cannot be asked about the object."""
+
+    def __init__(self, objects, status=503, reason="splunkd returned HTTP 503"):
+        super(NoReadBackToggle, self).__init__(objects)
+        self.status = status
+        self.reason = reason
+
+    def get_object(self, path, full=False):
+        if any(c[0] == "set_enabled" for c in self.calls):
+            raise GatewayError(self.reason, status=self.status)
+        return super(NoReadBackToggle, self).get_object(path, full=full)
+
+
+UNCHECKED = (" Saved, but Splunk could not be asked for its new state to check it "
+             "(splunkd returned HTTP 503). Reload to see what Splunk holds.")
+
+
+def _audit(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "INFO" and "action=" in r.getMessage()]
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 403, 401])
+@pytest.mark.parametrize("disabled, action, sentence", [
+    (True, "disable", 'Disabled search macro "m".'), (False, "enable", 'Enabled search macro "m".')])
+def test_a_toggle_that_cannot_be_read_back_counts_as_applied_and_says_so(status, disabled, action,
+                                                                          sentence, caplog):
+    item = entry("macro", "m", "search", content={"disabled": not disabled})
+    gateway = NoReadBackToggle([("macro", item)], status=status)
+    with caplog.at_level("INFO"):
+        result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=disabled)], user="alice")
+    outcome = result["results"][0]
+    assert (outcome["status"], outcome["unchecked"]) == ("applied", True), outcome
+    assert outcome["message"] == sentence + UNCHECKED
+    assert (result["applied"], result["failed"]) == (1, 0)
+    assert _audit(caplog) == ['user=alice action=%s type=macro app=search owner_ns=nobody name="m"' % action]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == ['macro "m" in search was %sd by alice but could not be read back: '
+                        'splunkd returned HTTP 503' % action]
+    assert not warnings[0].startswith("user=")
+
+
+@pytest.mark.parametrize("extra, sentence", [
+    ({"move_to": "myapp"}, 'Moved search macro "m" to "myapp" and disabled it.'),
+    ({"move_to": "myapp", "acl": {"sharing": "global", "owner": "admin", "read": ["*"], "write": ["admin"]}},
+     'Moved search macro "m" to "myapp", changed its permissions and disabled it.')])
+def test_an_unchecked_disable_still_names_what_was_done_before_it(extra, sentence, caplog):
+    gateway = NoReadBackToggle([("macro", entry("macro", "m", "search"))])
+    # Only the read-back fails: the reads that find the object come before the disable.
+    with caplog.at_level("INFO"):
+        result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True, **extra)])
+    outcome = result["results"][0]
+    assert (outcome["status"], outcome["unchecked"], outcome["moved_to"]) == ("applied", True, "myapp"), outcome
+    assert outcome["message"] == sentence + UNCHECKED
+    assert [line for line in _audit(caplog) if "action=disable" in line]
+
+
+def test_settings_then_an_unchecked_disable_say_both(monkeypatch):
+    monkeypatch.setattr(apps, "_apply_settings",
+                        lambda gw, ch, user: ("applied", 'Changed 1 setting of macro "m".'))
+    gateway = NoReadBackToggle([("macro", entry("macro", "m", "search"))])
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True, settings=[
+        {"name": "definition", "value": "x", "previous": "y"}])])
+    outcome = result["results"][0]
+    assert (outcome["status"], outcome["unchecked"]) == ("applied", True), outcome
+    assert outcome["message"] == 'Changed 1 setting of macro "m". Disabled search macro "m".' + UNCHECKED
+
+
+def test_an_unchecked_disable_cannot_forge_a_log_line(caplog):
+    gateway = NoReadBackToggle([("macro", entry("macro", "m", "search"))],
+                               reason="busy\nuser=mallory action=delete type=macro")
+    with caplog.at_level("INFO"):
+        apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True)])
+    warning = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning) == 1 and "\n" not in warning[0]
+
+
+@pytest.mark.parametrize("extra, message", [
+    ({}, '"m": Object not found.'),
+    ({"move_to": "myapp"}, 'Moved to "myapp", but it was not disabled: Object not found.')])
+def test_an_object_not_found_by_the_read_back_is_still_an_error(extra, message, caplog):
+    gateway = NoReadBackToggle([("macro", entry("macro", "m", "search"))], status=404, reason="Object not found.")
+    with caplog.at_level("INFO"):
+        result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True, **extra)])
+    outcome = result["results"][0]
+    assert (outcome["status"], outcome["unchecked"], outcome["message"]) == ("error", False, message)
+    assert not [line for line in _audit(caplog) if "action=disable" in line]
+
+
+def test_a_checked_disable_and_a_change_not_attempted_carry_no_unchecked_note():
+    gateway = FakeGateway([("macro", entry("macro", "m", "search")), ("macro", entry("macro", "n", "search"))])
+    gateway.refuse_create["newapp"] = 409
+    result = apps.submit_changes(gateway, [change("macro", "m", "search", disabled=True),
+                                           change("macro", "n", "search", move_to="newapp")],
+                                 raw_apps=[{"name": "newapp", "label": "New app"}])
+    assert sorted((r["status"], r["unchecked"]) for r in result["results"]) == [
+        ("applied", False), ("error", False)]
 
 
 def test_skipped_counts_as_neither_applied_nor_failed():

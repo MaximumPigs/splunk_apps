@@ -202,9 +202,12 @@ class AppsGateway(roles_rest.SplunkdGateway):
             self._local_reader = conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"])
         return self._local_reader.read_local(conf, app)
 
-    def read_own_conf(self, conf, app, user):
-        """The object's own layers of <conf>.conf: app default and local, owner's folder."""
-        return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
+    def read_own_conf(self, conf, app, user, must_read=None):
+        """The object's own layers of <conf>.conf: app default and local, owner's folder.
+
+        ``must_read``: the layer whose file must be readable (see ConfFileReader.read_own_layers).
+        """
+        return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user, must_read)
 
     def _export_reader(self):
         # One reader per gateway (one per request): it keeps the byte budget of the files it served.

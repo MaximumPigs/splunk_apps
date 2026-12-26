@@ -102,3 +102,69 @@ def test_read_conf_refuses_a_conf_over_the_total_limit_with_413(reader, conf_res
     with pytest.raises(conf_rest.core.EasyAdminError) as caught:
         reader.read_conf("savedsearches")
     assert caught.value.status == 413
+
+
+# ------------------------------ the check after a settings edit: unreadable is not "not there" (item 364)
+
+def test_a_layer_that_must_be_read_is_returned_and_a_missing_file_is_an_answer(reader):
+    assert reader.read_own_layers("savedsearches", "myapp", must_read="local") == {"local": u"[a]\nx = 1\n"}
+    assert reader.read_own_layers("macros", "system", must_read="local") == {"local": u"[m]\ny = 2\n"}
+    assert reader.read_own_layers("macros", "myapp", must_read="local") == {}
+    assert reader.read_own_layers("macros", "nope", must_read="local") == {}
+
+
+def _refused(conf_rest, reader, *args, **kw):
+    with pytest.raises(conf_rest.core.GatewayError) as caught:
+        reader.read_own_layers(*args, **kw)
+    assert caught.value.status == 500   # not 404: that would read as an answer
+    return str(caught.value)
+
+
+def test_a_file_linked_out_of_etc_cannot_be_checked(conf_rest, reader, tmp_path):
+    # An app whose folder is a link to a working copy elsewhere: Splunk reads and writes it.
+    outside = tmp_path / "work"
+    (outside / "local").mkdir(parents=True)
+    (outside / "local" / "macros.conf").write_text(u"[m]\n", encoding="utf-8")
+    try:
+        os.symlink(str(outside), str(tmp_path / "etc" / "apps" / "linked"), target_is_directory=True)
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("symbolic links need a privilege here")
+    assert reader.read_own_layers("macros", "linked") == {}
+    assert reader.read_own_layers("macros", "linked", must_read="user") == {}   # another layer was written
+    assert _refused(conf_rest, reader, "macros", "linked", must_read="local") == "it links outside etc/"
+
+
+def test_a_file_over_the_size_limit_cannot_be_checked(conf_rest, reader, monkeypatch):
+    monkeypatch.setattr(conf_rest.conf_core, "MAX_FILE_CHARS", 5)
+    assert reader.read_own_layers("savedsearches", "myapp") == {}
+    assert _refused(conf_rest, reader, "savedsearches", "myapp",
+                    must_read="local") == "it is longer than 5 characters"
+
+
+def test_a_file_that_cannot_be_opened_or_looked_at_cannot_be_checked(conf_rest, reader, monkeypatch):
+    def refuse(*_args, **_kw):
+        raise PermissionError(13, "Permission denied")
+    with monkeypatch.context() as patch:
+        patch.setattr(conf_rest.io, "open", refuse)
+        assert reader.read_own_layers("savedsearches", "myapp") == {}
+        assert _refused(conf_rest, reader, "savedsearches", "myapp", must_read="local") == "it could not be opened"
+    # A folder on the way that may not be entered: isfile() only says False.
+    with monkeypatch.context() as patch:
+        patch.setattr(conf_rest.os.path, "isfile", lambda path: False)
+        patch.setattr(conf_rest.os, "stat", refuse)
+        assert _refused(conf_rest, reader, "savedsearches", "myapp", must_read="local") == "it could not be opened"
+
+
+@pytest.mark.parametrize("folder, user, layer", [("apps", None, "local"), ("users", "alice", "user")])
+def test_a_folder_that_cannot_be_listed_is_not_an_app_or_user_without_the_file(conf_rest, reader, monkeypatch,
+                                                                             folder, user, layer):
+    real = os.listdir
+
+    def listdir(path):
+        if os.path.basename(str(path)) == folder:
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+    monkeypatch.setattr(conf_rest.os, "listdir", listdir)
+    reader.read_own_layers("savedsearches", "myapp", user)   # as before: what can be read
+    assert _refused(conf_rest, reader, "savedsearches", "myapp", user,
+                    must_read=layer) == "the folder etc/%s could not be listed" % folder

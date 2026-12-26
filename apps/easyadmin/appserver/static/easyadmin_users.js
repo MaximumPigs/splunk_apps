@@ -118,7 +118,8 @@ require([
         busy: false,
         review: false,         // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
-        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set}
+        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set,
+                               //  unchecked: true when it says a save could not be checked}
         rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
         formats: newMap(),     // field -> {shape: RegExp, names: map or null}, as the endpoint sends them
         panelUser: null        // the user whose effective access the open panel shows
@@ -748,10 +749,15 @@ require([
         }).done(function (body) {
             var failed = newMap();
             var lines = [];
+            // A saved user can carry a note: the write went through but Splunk could not be asked
+            // to check it. An unchanged user's message is counted below, not repeated.
+            var notes = [];
             $.each(body.results || [], function (i, result) {
                 if (result.status === 'error') {
                     failed[result.user] = true;
                     lines.push(result.user + ': ' + result.message);
+                } else if (result.status === 'updated' && result.message) {
+                    notes.push(result.user + ': ' + result.message);
                 }
             });
             // Keep the edits of users that failed, so they can be retried or
@@ -764,13 +770,14 @@ require([
             if (body.failed) {
                 lines.unshift('Updated ' + body.updated + ' user(s); ' + body.failed +
                     ' could not be updated and still show as unsaved:');
-                state.message = { kind: 'error', lines: lines };
+                state.message = { kind: 'error', lines: lines.concat(notes) };
             } else {
                 var done = 'Updated ' + body.updated + ' user(s).';
                 if (body.unchanged) {
                     done += ' ' + body.unchanged + ' already matched what you asked for.';
                 }
-                state.message = { kind: 'success', lines: [done] };
+                state.message = notes.length ? { kind: 'info', unchecked: true, lines: [done].concat(notes) } :
+                    { kind: 'success', lines: [done] };
             }
             load();
         }).fail(function (xhr) {
@@ -2384,8 +2391,9 @@ require([
         refreshPanel();
         // Only the message box is replaced: a full render would redraw a grid
         // of thousands of rows. A bulk tick that kept nothing also clears the
-        // last "kept" note, which no longer describes the grid.
-        if (lines.length || (state.message && state.message.kind === 'info')) {
+        // last "kept" note, which no longer describes the grid; what a save said
+        // it could not check still holds, so that stays.
+        if (lines.length || (state.message && state.message.kind === 'info' && !state.message.unchecked)) {
             state.message = lines.length ? { kind: 'info', lines: lines } : null;
             $root.find('.ea-messages').replaceWith(renderMessage());
         }

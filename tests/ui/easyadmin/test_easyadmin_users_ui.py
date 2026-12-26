@@ -2119,3 +2119,44 @@ def test_a_click_on_a_row_below_right_after_typing_is_not_lost(page, web, user):
     page.locator(ROOT + ' .ea-tab').first.click()
     expect(page.locator(ROOT + " .ea-tab").first).to_have_attribute("aria-selected", "true")
     expect(page.locator(ROOT + " .ea-save")).to_have_text("Save 2 change(s)")
+
+
+UNCHECKED_ROLES = ("Saved, but Splunk could not be asked for the user's roles to check them "
+                   "(splunkd returned HTTP 503). Reload to see what Splunk holds.")
+
+
+def test_a_save_that_could_not_be_checked_is_shown_saved_with_its_note(splunk, users_page, user, role, shot):
+    """A read back cannot be made to fail on a real Splunk, so the save is made for real and only
+    the note is put into its answer; the unit tests hold what the handler does when it fails."""
+    page = users_page
+    _box(page, user, role).check()
+
+    def handle(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        document["results"][0]["message"] = UNCHECKED_ROLES
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/users?**", handle)
+
+    page.locator(ROOT + " .ea-save").click()
+    page.locator(ROOT + " .ea-review-apply").click()
+    lines = page.locator(ROOT + " .ea-messages .ea-message.ea-info div")
+    said = ["Updated 1 user(s).", "%s: %s" % (user, UNCHECKED_ROLES)]
+    expect(lines).to_have_text(said)
+    expect(page.locator(ROOT + " .ea-message.ea-info", has_text="Working...")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-message.ea-error")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-save")).to_be_disabled()   # nothing is left staged
+    assert role in _roles(splunk, user)
+    for theme in ("light", "dark"):
+        page.locator(ROOT).evaluate("(root, dark) => root.classList.toggle('ea-dark', dark)", theme == "dark")
+        shot(page, "user_management-unchecked-save-%s" % theme)
+
+    # A row box with nothing of its own to say leaves the note where it is.
+    _row_box(page, user).click()
+    expect(page.locator(ROOT + " .ea-save")).to_be_enabled()
+    expect(lines).to_have_text(said)

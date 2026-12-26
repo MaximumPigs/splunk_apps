@@ -1077,6 +1077,14 @@ the server, and read-only users can use it too.
   dropped by Splunk, which answers success. The app therefore refuses a role
   that is not in the role list, and reads the user's roles back after the
   write and reports any role Splunk did not apply.
+- **When the check cannot be made.** If Splunk takes the write but cannot then
+  be asked for the roles (for example it answers HTTP 503), the user counts as
+  updated and is no longer marked as unsaved. The page says so for each such
+  user, under the counts and in an information box instead of the green one:
+  `<user>: Saved, but Splunk could not be asked for the user's roles to check
+  them (<reason>). Reload to see what Splunk holds.` When other users failed, the
+  notes follow the failures. An answer that the user was not found is still an
+  error.
 - **Not atomic across users.** Every user is attempted; any that Splunk refuses
   are listed with Splunk's reason and stay marked as unsaved.
 - **Size limit.** One save can send at most 16 MB. The page refuses a larger
@@ -1794,7 +1802,11 @@ object's `settings changed (N)` badge, or **Discard this change**, drops it.
   refused ("changed since the page loaded") and nothing is written.
 - Splunkd can answer success and write nothing (seen for props and tags
   when copying), so after each write the file is read back, and a setting that
-  did not arrive is reported as an error.
+  did not arrive is reported as an error. If that file cannot be read (for example
+  the app's folder is a symbolic link to a place outside `etc/`), the object counts
+  as applied, and its message, shown like the one for an unchecked
+  [disable](#disabling-and-enabling-objects), says `Saved, but not checked (<file>
+  could not be read: <reason>). Reload to see what Splunk holds.`
 - Settings are written first; if a move or a permission change on the same
   object then fails, the page says that the settings were changed.
 
@@ -1968,12 +1980,19 @@ until **Apply**.
   enable, and the reverse, and the page says so (`Replaced the staged copy with a disable`). Staging
   a deletion drops it, and an object staged for deletion is left alone by **Disable** and **Enable**
   (its panel button stays unavailable until **Keep this object**).
+- **When the check cannot be made.** If Splunk takes the disable or enable but the object cannot then
+  be read back (for example Splunk answers HTTP 503), the object counts as applied and is no longer
+  staged. Its message says what was done and then `Saved, but Splunk could not be asked for its new
+  state to check it (<reason>). Reload to see what Splunk holds.` Every such message is shown, however
+  many objects were changed, in an information box instead of the green one (after the failures when
+  there are any). An answer that the object is not found is still an error.
 - **Already in that state at Apply.** If someone else changed it meanwhile, the object is skipped
   (`... was already disabled; nothing was changed.`), which counts as neither applied nor failed.
 - **Refused.** Splunk's reason is shown for that object and the change stays staged. If a move or a
   permission change was written and the disable then failed, the message says which part was done
   and only the disable stays staged, on the object where it now is.
-- Each write is logged as `action=disable` or `action=enable` (see [Recent changes](#recent-changes)).
+- Each write is logged as `action=disable` or `action=enable` (see [Recent changes](#recent-changes)),
+  also when it could not be checked, which adds a warning to the log saying so.
 
 Disable and enable use only Splunk's own `<object>/disable` and `<object>/enable` actions. Writing
 `disabled=` to the object itself is never used: on a lookup definition Splunk answered 404 and
@@ -2100,7 +2119,9 @@ says so and what to do (widen the range, or choose All users and All actions)
 instead of showing only an empty table.
 
 What it leaves out: a read of the **Configuration precedence** tab, which changes
-nothing, and the log's diagnostic lines.
+nothing, and the log's diagnostic lines. A save, settings edit, disable or enable that Splunk took
+but could not then be asked to check reads **Applied**; the warning that it was not
+checked is one of those diagnostic lines.
 
 A copy or a clone is logged once its permissions are set, so one that Splunk refuses
 the permissions of (and that is removed again) appears only as **Not applied**, not
@@ -2214,7 +2235,7 @@ Exporting an app needs `admin_all_objects` as well, because the files are
 read from disk; a package never holds `passwords.conf`.
 
 Index edits (the index, its app and the old and new value of each setting, which are not personal data), role edits, object moves, copies, permission changes, settings edits (the
-names of the settings, never their values) and deletions, app creations,
+names of the settings, never their values), disabling, enabling and deletions, app creations,
 changes to an app's own permissions and
 app exports (user, app, merged or not, contents, format, file count and size, never content)
 are logged to
@@ -2237,7 +2258,8 @@ for, and the log says what was wrong with the answer without quoting it. The end
 HTTP 502, or carries on where it already does when a list fails (for example Role management's user
 counts and app choice, or App management's list of one object type). A save does not change a role,
 user, index or object it could not read: it reports that one as failed and goes on with the rest.
-When the unreadable answer is to the check after a write, the write has already been made.
+When the unreadable answer is to the check after a write, the write has already been made: an index
+save, a user save and a disable or enable then count as saved, with a note that they were not checked.
 
 ### Role management
 
@@ -2345,7 +2367,8 @@ seven with their label and whether the page combines them across roles (`combine
 `tz` and `defaultApp` (with `value` and the `previous` value the change was
 based on); an `action` is `unlock` or `force_password_change`. The response has
 one result per user with `status` of `updated`, `unchanged` or `error`, plus
-`updated`, `unchanged` and `failed` counts. At most 5000 changes per request, at most
+`updated`, `unchanged` and `failed` counts. The `message` of an `updated` result
+is empty unless Splunk took the write but could not then be asked for the user's roles. At most 5000 changes per request, at most
 1023 characters in a `realname`, `email` or `tz` value (HTTP 400 otherwise; the
 model's `fields` give it as `max_length`) and at most 16 MB of request body; a
 larger body is refused with HTTP 413 before it is read, and nothing is written.
@@ -2494,7 +2517,9 @@ newline and tab refused). Each result also has `settings_applied`. `acl` always 
 toggled (HTTP 400, nothing written). The object is re-read first, and refused when Splunk lists no
 such action for it or the caller cannot write it. The response
 has one result per object with `status` of `applied`, `skipped` (already in the state asked for) or
-`error`, its `message`, `moved_to` when it was moved, `acl_applied` when its permissions were written
+`error`, its `message`, `unchecked` (true when Splunk took a disable, an enable or a settings edit but the
+object or its file could not then be read back; `status` is `applied` and the message says so), `moved_to` when it was moved,
+`acl_applied` when its permissions were written
 and `now_key` when the object is now somewhere else than its `key`, plus `applied` and `failed`
 counts (`skipped` is in neither). At most 2000 objects per request, and at most 16 MB of request body
 (measured in bytes, before the change list is read): a larger request is refused

@@ -8114,6 +8114,138 @@ def test_a_failed_reload_after_applying_to_objects_keeps_what_was_applied(node, 
     assert "Could not load the apps." not in page["root_text"]
 
 
+# ------------------------------ a save that was accepted but could not be checked (item 364)
+
+NOTE_BOXES = [".ea-messages .ea-message.ea-%s div" % kind for kind in ("success", "info", "error")]
+USER_NOTE = ("Saved, but Splunk could not be asked for the user's roles to check them "
+             "(splunkd returned HTTP 503). Reload to see what Splunk holds.")
+OBJECT_NOTE = ('Disabled search macro "errors_only". Saved, but Splunk could not be asked for its new state '
+               "to check it (splunkd returned HTTP 503). Reload to see what Splunk holds.")
+TICK_ADMINS = [{"check": '.ea-cell input[data-user="%s"][data-item="admin"]' % user} for user in ("alice", "bob")]
+
+
+def user_answer(*results):
+    count = lambda status: len([r for r in results if r[1] == status])
+    return {"results": [{"user": u, "status": status, "message": message} for u, status, message in results],
+            "updated": count("updated"), "unchanged": count("unchanged"), "failed": count("error")}
+
+
+def saved_users(node, tmp_path, answer, after=(), **overrides):
+    page = run_page(node, tmp_path, "user_management", steps=TICK_ADMINS + SAVE + list(after), post_answer=answer,
+                    probe=NOTE_BOXES + [".ea-save"], **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def boxes(page):
+    return tuple(message_box(page, kind) for kind in ("success", "info", "error"))
+
+
+def test_user_saves_that_could_not_be_checked_are_told_in_the_information_box(node, tmp_path):
+    # bob's note is not one to repeat: an unchanged user is counted, as before.
+    answer = user_answer(("alice", "updated", USER_NOTE), ("carol", "updated", ""),
+                         ("bob", "unchanged", "User already matched the requested state."))
+    page = saved_users(node, tmp_path, answer)
+    assert boxes(page) == ([], ["Updated 2 user(s). 1 already matched what you asked for.",
+                                "alice: " + USER_NOTE], [])
+    assert save_label(page) == ["Save changes"]   # the saved edit is no longer staged
+
+
+def test_a_user_save_with_every_check_made_is_still_the_green_box(node, tmp_path):
+    page = saved_users(node, tmp_path, user_answer(("alice", "updated", ""), ("bob", "updated", "")))
+    assert boxes(page) == (["Updated 2 user(s)."], [], [])
+
+
+def test_an_unchecked_user_save_is_told_beside_another_users_failure(node, tmp_path):
+    answer = user_answer(("alice", "updated", USER_NOTE), ("bob", "error", "Role=admin is not grantable"))
+    page = saved_users(node, tmp_path, answer)
+    assert boxes(page) == ([], [], [
+        "Updated 1 user(s); 1 could not be updated and still show as unsaved:",
+        "bob: Role=admin is not grantable", "alice: " + USER_NOTE])
+    assert save_label(page) == ["Save 1 change(s)"]   # only the failed one
+
+
+def test_an_unchecked_user_save_is_still_told_when_the_users_cannot_be_read_again(node, tmp_path):
+    page = saved_users(node, tmp_path, user_answer(("alice", "updated", USER_NOTE)), later_status=503)
+    success, info, error = boxes(page)
+    assert (success, info) == ([], [])
+    assert error[:2] == ["Updated 1 user(s).", "alice: " + USER_NOTE] and len(error) == 3, error
+    assert error[2].startswith("The users could not be read again, so the table may show values from before the save: ")
+
+
+@pytest.mark.parametrize("box", [{"check": ".ea-select-column", "nth": 0}, {"check": ".ea-select-row", "nth": 0}],
+                         ids=["column", "row"])
+def test_the_note_of_an_unchecked_save_stays_when_a_row_or_column_box_is_ticked(node, tmp_path, box):
+    page = saved_users(node, tmp_path, user_answer(("alice", "updated", USER_NOTE)), after=[box])
+    assert save_label(page) != ["Save changes"], "the premise: the box staged something"
+    assert boxes(page) == ([], ["Updated 1 user(s).", "alice: " + USER_NOTE], [])
+
+
+def test_a_bulk_untick_that_keeps_a_role_says_so_in_place_of_the_note(node, tmp_path):
+    # Column 2 is "user", the only role alice has: unticking it has something of its own to say.
+    page = saved_users(node, tmp_path, user_answer(("alice", "updated", USER_NOTE)),
+                       after=[{"uncheck": ".ea-select-column", "nth": 2}])
+    assert message_box(page, "info") == ["1 user(s) kept user: a user must keep at least one role."]
+
+
+def object_results(model, *results):
+    return [{"key": key_of(model, name) if name in ("errors_only", "Errors per hour") else name,
+             "status": status, "message": message, "unchecked": unchecked}
+            for name, status, message, unchecked in results]
+
+
+def applied_objects(node, tmp_path, results, **overrides):
+    model = toggle_model()
+    model["warnings"] = []   # their box has the information style too
+    listed = object_results(model, *results)
+    answer = {"apps": [], "app_acls": [], "restart_required": False, "results": listed,
+              "applied": len([r for r in listed if r["status"] == "applied"]),
+              "failed": len([r for r in listed if r["status"] == "error"])}
+    steps = [tick(node, tmp_path, "errors_only"), {"click": DISABLE}, {"click": APPLY}]
+    page = run_page(node, tmp_path, "app_management", model=model, steps=steps, post_answer=answer, probe=NOTE_BOXES,
+                    **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def test_an_unchecked_disable_is_told_in_the_information_box(node, tmp_path):
+    page = applied_objects(node, tmp_path, [("errors_only", "applied", OBJECT_NOTE, True),
+                                            ("Errors per hour", "applied", 'Disabled "Errors per hour".', False)])
+    assert boxes(page) == ([], ["Applied changes to 2 objects:", OBJECT_NOTE, 'Disabled "Errors per hour".'], [])
+
+
+def test_a_checked_apply_is_still_the_green_box(node, tmp_path):
+    page = applied_objects(node, tmp_path, [("errors_only", "applied", 'Disabled "errors_only".', False)])
+    assert boxes(page) == (["Applied changes to 1 object:", 'Disabled "errors_only".'], [], [])
+
+
+def test_every_note_is_shown_past_the_first_ten_objects(node, tmp_path):
+    plain = [("plain%02d" % i, "applied", 'Disabled "plain%02d".' % i, False) for i in range(12)]
+    notes = [("late%d" % i, "applied", "Note %d." % i, True) for i in range(11)]
+    page = applied_objects(node, tmp_path, plain + notes)
+    assert message_box(page, "info") == (
+        ["Applied changes to 23 objects:"] + ["Note %d." % i for i in range(11)] +
+        ['Disabled "plain%02d".' % i for i in range(10)] + ["...and 2 more."])
+
+
+def test_an_unchecked_disable_is_told_beside_another_objects_failure(node, tmp_path):
+    page = applied_objects(node, tmp_path, [
+        ("errors_only", "applied", OBJECT_NOTE, True),
+        ("Errors per hour", "error", '"Errors per hour": You do not have permission.', False),
+        ("quiet", "applied", 'Disabled "quiet".', False)])
+    assert boxes(page) == ([], [], [
+        "Applied 2 changes; 1 item could not be changed and still show as staged:",
+        '"Errors per hour": You do not have permission.', OBJECT_NOTE])
+
+
+def test_an_unchecked_disable_is_still_told_when_the_apps_cannot_be_read_again(node, tmp_path):
+    page = applied_objects(node, tmp_path, [("errors_only", "applied", OBJECT_NOTE, True)], later_status=503)
+    success, info, error = boxes(page)
+    assert (success, info) == ([], [])
+    assert error[:2] == ["Applied changes to 1 object:", OBJECT_NOTE] and len(error) == 3, error
+    assert error[2].startswith("The apps could not be read again, so the page may show values from before the save: ")
+
+
 # ---------------------------------------- "imported:" values follow what is staged (item 313)
 
 # Values that differ role by role, so it shows whose value a line is. A role or field not named

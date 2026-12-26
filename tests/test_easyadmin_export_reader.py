@@ -159,6 +159,17 @@ def test_the_gateway_passes_folders_on(apps_rest, home, monkeypatch):
     assert names == {"metadata/default.meta"}
 
 
+def test_the_gateway_says_when_the_file_it_must_read_cannot_be_read(apps_rest, home, monkeypatch):
+    # Item 364: the check after a settings edit must not take an unreadable file for one without the setting.
+    monkeypatch.setenv("SPLUNK_HOME", str(home))
+    monkeypatch.setattr(apps_rest.conf_rest.conf_core, "MAX_FILE_CHARS", 0)
+    gateway = apps_rest.AppsGateway("token")
+    assert gateway.read_own_conf("app", "demo", None) == {}
+    with pytest.raises(apps_rest.core.GatewayError) as caught:
+        gateway.read_own_conf("app", "demo", None, must_read="local")
+    assert str(caught.value) == "it is longer than 0 characters"
+
+
 # ------------------------------------------------ AppsGateway.copy_lookup_file (item 147)
 # New code: before it existed these tests failed with an AttributeError.
 

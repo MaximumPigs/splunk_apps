@@ -628,7 +628,20 @@ def _submit_one(gateway, user, entry, caller):
         # checked, so a failed read-back cannot leave a change unrecorded.
         logger.info("user=%s target=%s updated %s", caller, user, _audit_summary(postargs))
         if roles_wanted is not None:
-            actual = as_list(gateway.get_user(user).get("roles"))
+            try:
+                actual = as_list(gateway.get_user(user).get("roles"))
+            except GatewayError as error:
+                # "Not found" is an answer. Anything else means only that the check could not be
+                # made: reporting the save as failed would tell the person a role was not granted
+                # when Splunk accepted it. The note is kept out of the audit shape, or Recent
+                # changes would add a Not applied row beside the Applied one.
+                if error.status == 404:
+                    raise
+                logger.warning("The user %s was saved by %s but could not be read back: %s",
+                               json.dumps(user), caller, CONTROL_RE.sub(" ", str(error)))
+                return {"user": user, "status": "updated", "message":
+                        "Saved, but Splunk could not be asked for the user's roles to check them "
+                        "(%s). Reload to see what Splunk holds." % error}
             missing = [r for r in roles_wanted if r not in actual]
             unexpected = [r for r in actual if r not in roles_wanted]
             if missing or unexpected:

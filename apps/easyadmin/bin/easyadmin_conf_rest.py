@@ -116,30 +116,47 @@ class ConfFileReader(object):
 
     def _read(self, path):
         """The text of one .conf file, or None (missing, outside etc/, too long)."""
+        return self._read_or_why(path)[0]
+
+    def _read_or_why(self, path):
+        """(text, why) of one .conf file: ``why`` says what kept a file from being read.
+
+        Both are None for a file that is not there, which is an answer; a file that
+        could not be looked at is not the same thing.
+        """
         try:
             if not os.path.isfile(path):
-                return None
+                # isfile() is also False when a folder on the way may not be entered.
+                try:
+                    os.stat(path)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                return None, None
             if not self._inside_etc(path):
                 logger.warning("Skipped %s: it links outside etc/", path)
-                return None
+                return None, "it links outside etc/"
             with io.open(path, encoding="utf-8", errors="replace") as handle:
                 # Read one character past the limit rather than trusting
                 # the size checked earlier: the file may have grown.
                 text = handle.read(conf_core.MAX_FILE_CHARS + 1)
         except (IOError, OSError) as error:
             logger.info("Could not read %s: %s", path, error)
-            return None
+            return None, "it could not be opened"
         if len(text) > conf_core.MAX_FILE_CHARS:
             logger.warning("Skipped %s: longer than %d characters", path, conf_core.MAX_FILE_CHARS)
-            return None
-        return text
+            return None, "it is longer than %d characters" % conf_core.MAX_FILE_CHARS
+        return text, None
 
-    def read_own_layers(self, conf, app, user=None):
+    def read_own_layers(self, conf, app, user=None, must_read=None):
         """{layer: text} for one object's own files: default, local and user.
 
         ``app`` and ``user`` come from the request, so they are never put in
         a path as given: they must equal an entry listed in etc/apps (or be
         "system") and etc/users. The conf name is one the code chose.
+
+        ``must_read`` names a layer that was just written: when its file, or the
+        list of apps or users it is found by, cannot be read, that is a GatewayError
+        and not a file without the setting. A file that is missing is left out.
         """
         if not conf_core.CONF_NAME_RE.match(conf):
             return {}
@@ -148,6 +165,9 @@ class ConfFileReader(object):
             system = os.path.join(self._etc, "system")
             folders = [("default", os.path.join(system, "default")), ("local", os.path.join(system, "local"))]
         else:
+            if must_read and not self._apps():
+                # Never really empty: this app is in it.
+                raise core.GatewayError("the folder etc/apps could not be listed", status=500)
             if app not in self._apps():
                 return {}
             folders = [("default", os.path.join(self._etc, "apps", app, "default")),
@@ -156,12 +176,16 @@ class ConfFileReader(object):
                 try:
                     users = os.listdir(os.path.join(self._etc, "users"))
                 except OSError:
+                    if must_read == "user":
+                        raise core.GatewayError("the folder etc/users could not be listed", status=500)
                     users = []
                 if user in users:
                     folders.append(("user", os.path.join(self._etc, "users", user, app, "local")))
         files = {}
         for layer, folder in folders:
-            text = self._read(os.path.join(folder, conf + ".conf"))
+            text, why = self._read_or_why(os.path.join(folder, conf + ".conf"))
+            if why and layer == must_read:
+                raise core.GatewayError(why, status=500)
             if text is not None:
                 files[layer] = text
         return files

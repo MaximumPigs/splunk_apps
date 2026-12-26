@@ -1382,7 +1382,9 @@ def _apply_settings(gateway, change, user):
     the app had none. The type endpoints refuse partial edits (a macro needs
     ``definition`` and ``args`` again, a transform its REGEX) and one dropped
     an alias that was not posted. splunkd can answer 200 and write nothing
-    for props and tags, so the result is read back from the files.
+    for props and tags, so the result is read back from the files. When the
+    file cannot be read at all, the settings count as written:
+    ``change["unchecked"]`` is set and the message says so.
     """
     type_id, ns, app, name = change["type"], change["ns"], change["app"], change["name"]
     label = TYPES[type_id]["label"].lower()
@@ -1435,12 +1437,18 @@ def _apply_settings(gateway, change, user):
 
     gateway.set_conf(ns, app, conf, stanza, dict((s["name"], s["value"]) for s in settings))
 
-    after = _own_history(gateway.read_own_conf(conf, app, reader_user), stanza, only)
+    unchecked = None   # why the file could not be read back
     missing = []
-    for item in settings:
-        seen = dict(after.get(item["name"], []))
-        if layer not in seen or _squash(seen[layer]) != _squash(item["value"]):
-            missing.append(item["name"])
+    try:
+        after = _own_history(gateway.read_own_conf(conf, app, reader_user, must_read=layer), stanza, only)
+    except GatewayError as error:
+        # Splunk accepted the write: "nothing was changed" would be untrue.
+        unchecked = "%s.conf could not be read: %s" % (conf, error)
+    else:
+        for item in settings:
+            seen = dict(after.get(item["name"], []))
+            if layer not in seen or _squash(seen[layer]) != _squash(item["value"]):
+                missing.append(item["name"])
     if missing:
         logger.warning("user=%s action=settings type=%s app=%s owner_ns=%s name=%s keys=%s did not reach the %s file",
                        user, type_id, app, ns, json.dumps(name), json.dumps(missing), layer)
@@ -1451,7 +1459,14 @@ def _apply_settings(gateway, change, user):
     # Names only: a value can be a search, a path or a credential in a custom key.
     logger.info("user=%s action=settings type=%s app=%s owner_ns=%s name=%s keys=%s",
                 user, type_id, app, ns, json.dumps(name), json.dumps([s["name"] for s in settings]))
-    return "applied", 'Changed %s of %s "%s".' % (plural_settings(len(settings)), label, name)
+    message = 'Changed %s of %s "%s".' % (plural_settings(len(settings)), label, name)
+    if unchecked is not None:
+        # Not the audit shape: Recent changes shows the line above as Applied, which it was.
+        logger.warning("%s %s in %s had its settings saved by %s but they could not be read back: %s",
+                       type_id, json.dumps(name), app, user, CONTROL_RE.sub(" ", unchecked))
+        change["unchecked"] = True
+        message += " Saved, but not checked (%s). Reload to see what Splunk holds." % unchecked
+    return "applied", message
 
 
 def plural_settings(count):
@@ -1473,14 +1488,21 @@ def _apply_one(gateway, change, user):
     if status == "error":
         return status, message, None
     change["settings_applied"] = True
+    # A later failure makes the whole result an error, which is not "applied but unchecked":
+    # what is known of the settings goes into its message instead.
+    unchecked = change.pop("unchecked", False)
+    changed = 'The settings of "%s" were changed%s, but the rest was not: ' % (
+        change["name"], " (not checked: their file could not be read)" if unchecked else "")
     if not (change["move_to"] or change["copy_to"] or change["acl"] or change["disabled"] is not None):
+        change["unchecked"] = unchecked
         return status, message, None
     try:
         rest = _apply_object(gateway, change, user)
     except GatewayError as error:
-        return ("error", 'The settings of "%s" were changed, but the rest was not: %s' % (change["name"], error), None)
+        return "error", "%s%s" % (changed, error), None
     if rest[0] == "error":
-        return "error", 'The settings of "%s" were changed, but the rest was not: %s' % (change["name"], rest[1]), rest[2]
+        return "error", changed + rest[1], rest[2]
+    change["unchecked"] = unchecked or change.get("unchecked", False)
     # "skipped" (already in the state asked for) still wrote the settings.
     return "applied", "%s %s" % (message, rest[1]), rest[2]
 
@@ -1519,7 +1541,10 @@ def _toggle_step(gateway, change, user, wanted, toggling, moved_to):
 
     It goes last, to the namespace and app the object ends up in, and the
     result is read back: splunkd answers 200 to an action it did not carry
-    out (a data model, or the wrong namespace).
+    out (a data model, or the wrong namespace). When the read back cannot be
+    made at all, the change counts as applied: ``change["unchecked"]`` is set
+    and the message says it was not checked. A "not found" answer is not that,
+    and stays an error.
     """
     type_id, name = change["type"], change["name"]
     label = TYPES[type_id]["label"].lower()
@@ -1535,19 +1560,34 @@ def _toggle_step(gateway, change, user, wanted, toggling, moved_to):
         return ("applied", "%s. It was already %s." % (_changed_text(change, label, moved_to, None), word)
                 if done else "It was already %s." % word, moved_to)
     path = object_path(type_id, ns, app, name)
+    unchecked = None   # why the result could not be read back
     try:
         gateway.set_enabled(path, wanted)
-        after = get_in_app(gateway, type_id, ns, app, name)
-        if _is_true((after.get("content") or {}).get("disabled", False)) != wanted:
-            raise GatewayError('Splunk accepted the request, but "%s" is still %s.' % (
-                name, "enabled" if wanted else "disabled"))
+        try:
+            after = get_in_app(gateway, type_id, ns, app, name)
+        except GatewayError as error:
+            if error.status == 404:
+                raise
+            unchecked = error
+        else:
+            if _is_true((after.get("content") or {}).get("disabled", False)) != wanted:
+                raise GatewayError('Splunk accepted the request, but "%s" is still %s.' % (
+                    name, "enabled" if wanted else "disabled"))
     except GatewayError as error:
         if not done:
             raise
         return ("error", "%s, but it was not %s: %s" % (done, word, error), moved_to)
     logger.info("user=%s action=%s type=%s app=%s owner_ns=%s name=%s",
                 user, "disable" if wanted else "enable", type_id, app, ns, json.dumps(name))
-    return ("applied", "%s." % _changed_text(change, label, moved_to, word), moved_to)
+    message = "%s." % _changed_text(change, label, moved_to, word)
+    if unchecked is not None:
+        # Not the audit shape: Recent changes shows the line above as Applied, which it was.
+        logger.warning("%s %s in %s was %s by %s but could not be read back: %s",
+                       type_id, json.dumps(name), app, word, user, CONTROL_RE.sub(" ", str(unchecked)))
+        change["unchecked"] = True
+        message += (" Saved, but Splunk could not be asked for its new state to check it (%s). "
+                    "Reload to see what Splunk holds." % unchecked)
+    return ("applied", message, moved_to)
 
 
 def _changed_text(change, label, moved_to, word):
@@ -1700,7 +1740,7 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None, raw_app_
         target = change["move_to"] or change["copy_to"]
         if target in not_created:
             results.append({"key": change["key"], "status": "error", "moved_to": None, "copied_to": None,
-                            "copy_instead": False, "settings_applied": False,
+                            "copy_instead": False, "settings_applied": False, "unchecked": False,
                             "message": '"%s" was not %s: the app "%s" was not created.' % (
                                 change["name"], "moved" if change["move_to"] else "copied", target)})
             continue
@@ -1724,7 +1764,9 @@ def submit_changes(gateway, raw_changes, user="unknown", raw_apps=None, raw_app_
                         "moved_to": moved_to, "copied_to": change["copy_to"] if change.get("copied") else None,
                         "copy_instead": bool(change.get("copy_instead")),
                         # The settings were written even if a later step failed.
-                        "settings_applied": bool(change.get("settings_applied"))})
+                        "settings_applied": bool(change.get("settings_applied")),
+                        # Applied, but not read back: the message is a note the page must show.
+                        "unchecked": bool(change.get("unchecked"))})
     acl_results = [_apply_app_acl(gateway, spec, user) for spec in acl_specs]
     everything = app_results + results + acl_results
     return {
