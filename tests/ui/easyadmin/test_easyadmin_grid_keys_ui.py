@@ -394,40 +394,39 @@ def test_the_user_grid_is_one_tab_stop_and_the_users_name_is_in_the_arrow_keys(u
     assert "ea-select-row" in _where(page)["cls"], "the edge"
 
 
-def test_arrows_skip_the_box_the_last_role_guard_disables(users, user, child):
+def test_arrows_reach_the_box_the_last_role_guard_locks(users, user, child):
     page = users
     boxes = _user_boxes(page, user)
     held = users_ui._box(page, user, "user")
-    assert held.is_disabled(), "premise: the user's only role cannot be unticked"
+    assert held.get_attribute("aria-disabled") == "true" and not held.evaluate("el => el.disabled"), (
+        "premise: the user's only role cannot be unticked, and its box can take focus")
     labels = boxes.evaluate_all("els => els.map(el => el.getAttribute('aria-label'))")
     at = labels.index(held.get_attribute("aria-label"))
     assert 0 < at, "premise: a box to the left of the held role"
     boxes.nth(at - 1).focus()
     page.keyboard.press("ArrowRight")
-    # The next enabled box to the right, or (when the held role is the last column) no move.
-    expected = labels[at + 1] if at + 1 < len(labels) else labels[at - 1]
-    assert _where(page)["label"] == expected
-    if at + 1 < len(labels):
-        page.keyboard.press("ArrowLeft")
-        assert _where(page)["label"] == labels[at - 1], "back over the disabled box"
+    assert _where(page)["label"] == labels[at]
+    page.keyboard.press("ArrowLeft")
+    assert _where(page)["label"] == labels[at - 1]
 
 
-def test_the_tab_stop_leaves_a_box_the_guard_disables(users, user, child):
+def test_the_tab_stop_stays_on_a_box_the_guard_locks(users, user, child):
     page = users
     second = users_ui._box(page, user, child)
     first = users_ui._box(page, user, "user")
     second.check()                      # the second role: now `user` can be unticked
     assert second.evaluate("el => document.activeElement === el")
     assert _tab_stops(page, USERS_GRID) == [False]
-    # Untick `user` without moving focus: `second` is now the only role, so its box is disabled,
-    # and it was the tab stop.
+    # Untick `user` without moving focus: `second` is now the only role, so its box is locked,
+    # and it stays the tab stop and focused.
     first.evaluate("el => el.click()")
-    assert second.is_disabled() and second.get_attribute("tabindex") != "0"
-    assert _tab_stops(page, USERS_GRID) == [False], "the grid keeps one enabled tab stop"
-    # It is reachable: Tab from before the grid lands on it, and the grid is still one stop.
+    assert second.get_attribute("aria-disabled") == "true" and second.get_attribute("tabindex") == "0"
+    assert second.evaluate("el => document.activeElement === el")
+    assert _tab_stops(page, USERS_GRID) == [False], "the grid keeps one tab stop"
+    # Tab from before the grid lands on it, and the grid is still one stop.
     page.locator(users_ui.ROOT + " .ea-help summary").focus()
     page.keyboard.press("Tab")
-    assert _where(page)["inGrid"] and not page.evaluate("() => document.activeElement.disabled")
+    assert _where(page)["label"] == second.get_attribute("aria-label")
 
 
 def test_space_on_a_users_name_opens_the_panel_and_escape_returns_to_it(users, user, child):

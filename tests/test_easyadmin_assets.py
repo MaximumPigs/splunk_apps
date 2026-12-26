@@ -765,3 +765,18 @@ def test_the_light_hover_tint_matches_roles_and_users(css, root):
     assert contrast(hover, light["--ea-head"]) >= 1.06
     red, _green, blue = _rgb(hover)
     assert blue - red < 0.05, "the hover tint must stay a neutral grey"
+
+
+@pytest.mark.parametrize("css,page", [("easyadmin_roles.css", "roles"), ("easyadmin_users.css", "users")])
+def test_the_reason_line_never_changes_height_and_a_disabled_box_passes_a_tap_to_its_cell(css, page):
+    """Item 373: a box takes focus as the mouse goes down on it, so a line that grew when it filled would
+    move the grid from under the pointer. And a browser sends no click from a disabled box."""
+    root = "#easyadmin-%s " % page
+    rules = [(media, selector.split("*/")[-1].strip(), body) for media, selector, body in _media_of_rules(css)]
+    line = [(media, body) for media, selector, body in rules if selector == root + ".ea-cell-reason"]
+    assert [media for media, _body in line] == [None, "@media (max-width: 900px)"]
+    for _media, body in line:
+        assert re.search(r"(^|;|\s)height\s*:\s*(20|40)px", body), body
+    boxes = [body for media, selector, body in rules
+             if selector == root + '.ea-table[role="grid"] .ea-cell input:disabled']
+    assert boxes and re.search(r"pointer-events\s*:\s*none", boxes[0])

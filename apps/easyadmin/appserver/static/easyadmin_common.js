@@ -331,7 +331,17 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // the hover text. The keyboard is on the box, and a screen reader does not read the cell's title
     // from there, so the same words are the box's description, from a hidden span. The span goes
     // after the box: rowCells and columnCells take the box to be the cell's first child.
-    function explainCell(td, input, why) {
+    //
+    // `locked`: `why` says why this box cannot be changed although the grid can be edited. It is
+    // aria-disabled, not disabled, so the arrow keys still reach it and its reason; the handler in
+    // watchCellReasons cancels its click.
+    function explainCell(td, input, why, locked) {
+        if (locked) { input.setAttribute('aria-disabled', 'true'); } else { input.removeAttribute('aria-disabled'); }
+        describeCell(td, input, why);
+        if (td === reasonCell) { drawReason(); }
+    }
+
+    function describeCell(td, input, why) {
         var note = input.nextSibling;
         if (!why) {
             td.removeAttribute('title');
@@ -349,6 +359,70 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             input.setAttribute('aria-describedby', note.getAttribute('id'));
         }
         note.textContent = why;
+    }
+
+    // ---------------------------------------------------------------- the reason in view
+    //
+    // A title shows only under a mouse. The line above a checkbox grid says the same words for the
+    // cell the keyboard is on, or that was clicked or tapped, for a person who has no hover.
+
+    var reasonCell = null;   // the cell the line speaks of
+    var reasonBox = null;    // the line on the page
+
+    // A new, empty line for the page to put above its grid. Its height is fixed by the stylesheet,
+    // empty or not: a box takes focus as the mouse goes down on it, and a grid that moved then
+    // would lose the click. No live region: a screen reader already has the words as the box's
+    // description.
+    function reasonLine() {
+        reasonBox = el('div', 'ea-cell-reason')[0];
+        return reasonBox;
+    }
+
+    function drawReason() {
+        if (!reasonBox) { return; }
+        var why = reasonCell && reasonCell.getAttribute('title');
+        var $line = $(reasonBox).empty();
+        if (why) {
+            $line.append(el('span', 'ea-cell-reason-name',
+                reasonCell.firstChild.getAttribute('aria-label') + ':'),
+            el('span', 'ea-cell-reason-why', why));
+        }
+    }
+
+    function showReason(td) {
+        reasonCell = td;
+        drawReason();
+    }
+
+    // For a page to call before it draws its grid again: the cell the line speaks of is going.
+    function clearReason() {
+        showReason(null);
+    }
+
+    // The checkbox cell a node is, or is in; a settings table is not a grid and has no line.
+    function reasonCellOf(node) {
+        return node.closest('table[role="grid"] td.ea-cell');
+    }
+
+    // Binds the delegated handlers once on the page root. On the root, not the document: iOS Safari
+    // is known for not sending the document a click from a plain cell (not tried here).
+    function watchCellReasons($root) {
+        var doc = $root[0].ownerDocument;
+        $root.on('focusin', function (event) { showReason(reasonCellOf(event.target)); });
+        // Also when focus goes to nothing, which no focusin follows.
+        $root.on('focusout', clearReason);
+        $root.on('click', function (event) {
+            var td = reasonCellOf(event.target);
+            if (td) {
+                // Cancelled, the browser puts the tick back and sends no change.
+                if (event.target.getAttribute('aria-disabled') === 'true') { event.preventDefault(); }
+                showReason(td);
+            } else if (!(reasonCell && reasonCell.contains(doc.activeElement))) {
+                // Should focus stay on the box when something that takes none is clicked, so does its
+                // reason.
+                clearReason();
+            }
+        });
     }
 
     function updateLineBox(box, inputs, cellEligible) {
@@ -1925,6 +1999,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         rowCells: rowCells,
         columnCells: columnCells,
         explainCell: explainCell,
+        reasonLine: reasonLine,
+        clearReason: clearReason,
+        watchCellReasons: watchCellReasons,
         updateLineBox: updateLineBox,
         refreshSelectBoxes: refreshSelectBoxes,
         lineChanged: lineChanged,

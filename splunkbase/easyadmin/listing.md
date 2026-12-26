@@ -217,8 +217,9 @@ is exported.
   save changes.
 - **Shaded** - the role already has the item without listing it, through an
   imported role, a chain of imported roles, or an index wildcard. Hover for the
-  reason. Unticking cannot remove inherited access; change the role it comes
-  from.
+  reason; a line above the grid also shows it for the box the keyboard is on, or
+  for a cell you click or tap beside its box. Unticking cannot remove inherited
+  access; change the role it comes from.
 - **Outlined** - an unsaved change.
 
 ### Columns that are not known items
@@ -462,7 +463,8 @@ that role was written. Reload, check the new value, and make your change again.
 **A cell is unticked but the role still has the item**
 
 The cell is shaded: the item comes from an imported role or an index wildcard,
-not from an entry on the role itself. Hover over the cell to see which.
+not from an entry on the role itself. Hover over the cell, or click in it
+beside the box, to see which.
 
 **A capability shows as shaded rather than ticked**
 

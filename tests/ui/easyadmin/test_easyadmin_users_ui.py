@@ -247,7 +247,7 @@ def test_the_last_role_cannot_be_unticked(users_page, user, role):
     page = users_page
     only = _box(page, user, "user")
     assert only.is_checked() and only.is_disabled()
-    assert "at least one role" in (only.get_attribute("title") or "")
+    assert "at least one role" in (_cell(only).get_attribute("title") or "")
     # With a second role ticked, either can be unticked again.
     _box(page, user, role).check()
     assert not only.is_disabled()

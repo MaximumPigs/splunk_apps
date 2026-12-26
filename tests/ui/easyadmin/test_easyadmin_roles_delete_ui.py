@@ -110,7 +110,8 @@ def test_delete_lists_who_is_affected_stages_the_deletion_and_applies_it(roles_p
     assert role in [e["name"] for e in splunk.request(
         "GET", "/services/authorization/roles", {"count": 0})["entry"]]
     # Its row cannot be ticked, and nor can its column on the Inheritance tab.
-    assert page.locator('%s input[data-role="%s"]:not(:disabled)' % (ROOT, role)).count() == 0
+    assert page.locator('%s input[data-role="%s"]:not(:disabled):not([aria-disabled="true"])'
+                        % (ROOT, role)).count() == 0
     _open_tab(page, "Inheritance")
     other = page.locator('%s input[data-role="%s"][data-field="imported_roles"][data-item="%s"]'
                          % (ROOT, importer, role))

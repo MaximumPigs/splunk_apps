@@ -1169,3 +1169,64 @@
     cursor: not-allowed;
     color: var(--ea-muted);
 }
+
+/*
+ * The reason of the focused or clicked cell, in one line above the grid. A fixed height, empty or
+ * not: a box takes focus as the mouse goes down, so a grid that moved then would lose the click.
+ * A long name is cut first, then a long reason; the hover text has both in full.
+ */
+#easyadmin-roles .ea-cell-reason {
+    display: flex;
+    gap: 6px;
+    height: 20px;
+    margin: 0 0 6px 0;
+    line-height: 20px;
+    color: var(--ea-fg);
+}
+
+#easyadmin-roles .ea-cell-reason span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#easyadmin-roles .ea-cell-reason .ea-cell-reason-name {
+    font-weight: 600;
+}
+
+#easyadmin-roles .ea-cell-reason .ea-cell-reason-why {
+    flex-shrink: 0;
+    max-width: 70%;
+}
+
+/* A browser sends no click from a disabled box; without this a tap on one would show no reason. */
+#easyadmin-roles .ea-table[role="grid"] .ea-cell input:disabled {
+    pointer-events: none;
+}
+
+/* A box that cannot be changed but takes focus. Full strength while focused: its ring would fade too. */
+#easyadmin-roles .ea-cell input[type="checkbox"][aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+#easyadmin-roles .ea-cell input[type="checkbox"][aria-disabled="true"]:focus-visible {
+    opacity: 1;
+}
+
+/* A narrow window has no room for both beside each other: two rows, still a fixed height. */
+@media (max-width: 900px) {
+    #easyadmin-roles .ea-cell-reason {
+        display: block;
+        height: 40px;
+    }
+
+    #easyadmin-roles .ea-cell-reason span {
+        display: block;
+    }
+
+    #easyadmin-roles .ea-cell-reason .ea-cell-reason-why {
+        max-width: none;
+    }
+}

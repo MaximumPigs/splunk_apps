@@ -1593,7 +1593,7 @@ require([
                     'data-field': field,
                     'data-item': column.name,
                     'aria-label': role.name + ' / ' + column.name
-                }).prop('checked', checked).prop('disabled', !canEdit || !!locked);
+                }).prop('checked', checked).prop('disabled', !canEdit);
                 if (reason) { $td.addClass('ea-effective'); }
                 if (column.kind === 'added') {
                     $td.addClass('ea-added');
@@ -1602,7 +1602,7 @@ require([
                     $td.addClass('ea-changed');
                 }
                 $tr.append($td.append($box));
-                if (locked || reason) { explainCell($td[0], $box[0], locked || reason); }
+                if (locked || reason) { explainCell($td[0], $box[0], locked || reason, !!locked); }
             });
             $body.append($tr);
         });
@@ -1801,7 +1801,7 @@ require([
                 var reason = input.checked ? '' : model.reason(role, input.getAttribute('data-item'));
                 var locked = deletionLock(role, input.getAttribute('data-field'), input.getAttribute('data-item'));
                 if (reason) { td.classList.add('ea-effective'); } else { td.classList.remove('ea-effective'); }
-                explainCell(td, input, locked || reason);
+                explainCell(td, input, locked || reason, !!locked);
             }
         });
     }
@@ -2244,6 +2244,7 @@ require([
         });
         state.grid = null;
         state.drawn = [];
+        common.clearReason();
         if (!state.data.roles.length) {
             updateExportButton(tab);
             $wrap.append(el('p', 'ea-empty', 'No roles are visible to your account.'));
@@ -2326,7 +2327,9 @@ require([
             $.each(columns, function (j, column) {
                 if ($.inArray(column.name, cell.explicit) !== -1) {
                     row.push('X');
-                } else if (state.exportInheritance && cell.effective[column.name]) {
+                } else if (state.exportInheritance &&
+                        // Its own names only: a plain object has a "constructor" that is no reason.
+                        Object.prototype.hasOwnProperty.call(cell.effective, column.name)) {
                     row.push('I');
                 } else {
                     row.push('');
@@ -2501,7 +2504,9 @@ require([
     function legend(tab) {
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
-                'effective through an imported role or a wildcard (hover for the reason). ' +
+                'effective through an imported role or a wildcard. Hover the cell for the reason; the line ' +
+                'above the grid says it when you click or tap in the cell beside its box' +
+                (state.data.can_edit ? ' or move to the box with the arrow keys' : '') + '. ' +
                 'Shading follows unsaved changes: it shows what the role will have after Save. ' +
                 'An outlined cell is an unsaved change. A highlighted column was added here and is ' +
                 'not saved yet: tick it for a role and save, or discard it with the \u00d7 before its name. ' +
@@ -2510,7 +2515,10 @@ require([
                 'hide rows or columns with no ticks, internal indexes and disabled indexes; a row or column with ' +
                 'an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
-                'Space ticks, and Tab moves on past the grid.' + USERS_LEGEND + newRoleLegend();
+                'Space ticks, and Tab moves on past the grid.' +
+                (state.data.can_edit ? ' A box locked by a staged deletion is dimmed: the arrow keys still ' +
+                    'reach it, and the line above the grid says why it cannot be changed.' : '') +
+                USERS_LEGEND + newRoleLegend();
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. It follows unsaved changes: it shows what Splunk will report ' +
@@ -2635,6 +2643,7 @@ require([
         if (tab.type === 'matrix') { $root.append(renderViewOptions(tab)); }
         $root.append(renderMessage());
         $root.append(renderLegend(tab));
+        if (tab.type === 'matrix') { $root.append(common.reasonLine()); }
         $root.append(el('div', 'ea-table-wrap'));
         renderBody(tab);
         updateSaveButtons();
@@ -3373,6 +3382,7 @@ require([
     common.columnHighlight($root);
     // Last, after every page handler on the root: it reads the disabled state they set.
     common.gridKeys($root);
+    common.watchCellReasons($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

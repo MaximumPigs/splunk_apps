@@ -252,10 +252,19 @@ closes again on the next visit. The text below says the same in full.
 - **Shaded** means the role already has the item without listing it. It may
   come from an imported role (including roles further up the inheritance
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. A shaded box, and one that a staged
-  deletion locks, also has the cell's hover text as its accessible
-  description, for screen readers. Unticking cannot remove inherited
-  access: change the role it comes from.
+  Hover over the cell for the reason. A shaded box, and a locked one (see
+  below), also has the cell's hover text as its accessible description, for
+  screen readers. Unticking cannot remove inherited access: change the role it
+  comes from.
+- **The reason on screen.** A line above each checkbox grid gives a shaded or
+  locked cell's reason as `role / column: reason`, in the words of its hover
+  text, for the box the keyboard is on and for a cell you click or tap. On a page
+  you can edit, a click on a box still ticks or unticks it, so to read without
+  changing anything click in the cell beside the box. The line is empty for a
+  cell with nothing to say and when focus leaves the grid. It keeps its height,
+  so the grid does not move; a long name or reason is cut with an ellipsis (the
+  hover text has it in full), and in a window 900 px wide or less the cell's name
+  and the reason take a row each.
 - **Shading follows unsaved changes.** It shows what the role will have after
   Save, not what is saved. Untick an entry a role lists itself and also gets
   through an imported role, and the box stays shaded and outlined: the role
@@ -304,7 +313,11 @@ does. The row's own controls and the column header's are on the arrow keys too,
 in the order they are drawn: the row's tick-all box, then **Clone...** (or the
 **x** on a role staged as new), then the boxes; and in the header row an added
 column's **x** and then its tick-all box. Up from the first role reaches the
-column's tick-all box. The arrow keys skip a box that is disabled. When the grid
+column's tick-all box. A box that is locked on a page you can edit (by a staged
+role deletion, or because it is a user's last role) is dimmed and
+`aria-disabled`: the arrow keys still reach it, Space or a click changes nothing, and the line above
+the grid says why. The arrow keys skip a box that is disabled, as every box is on
+a read-only page or in the row of a user you cannot change. When the grid
 is drawn again (a filter, **Reload**, switching to another tab and back)
 the Tab stop stays on the same role and column if they are still shown, and
 otherwise goes back to the first box; each tab and attribute remembers its own
@@ -596,8 +609,9 @@ page asks first, looks at what the role touches, and refuses what would lock som
   **Stage deletion** stages it; **Cancel** and **Escape** close the panel and stage nothing, and
   focus goes back to the role's **Delete...**.
 - **A staged deletion** keeps its row in place, with its name struck through, a `will be deleted`
-  badge and an **x** (`Undo the deletion of <name>`). Its tick boxes and setting fields are disabled,
-  and its column on the Inheritance tab cannot be ticked for another role (hover it for why).
+  badge and an **x** (`Undo the deletion of <name>`). Its setting fields are disabled. Its tick boxes,
+  and its column on the Inheritance tab, are locked: dimmed, still reached by the arrow keys, and the
+  line above the grid (or the hover text) says why they cannot be changed.
   **Discard changes** drops it. **Review changes** has a `Delete role` line under the role, with
   what the panel said (`Held by 3 users directly; imported by 1 role; named in the permissions
   of 4 objects.`), and an **x** that undoes it.
@@ -779,13 +793,14 @@ long for the column wraps inside it, and hovering over the name shows it in full
   underlined) as well as its row, as on Role management. The grid is one Tab stop
   and the arrow keys, Home, End, Ctrl+Home, Ctrl+End and Space work as described under
   "Moving with the keyboard" under [Reading a checkbox](#reading-a-checkbox) on Role management; the
-  user's name button is in the row, before the row's boxes, and the arrow keys skip a box
-  that is disabled (a user's last role).
+  user's name button is in the row, before the row's boxes.
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason, which is also the box's accessible description, for
-  screen readers). A user's last ticked role cannot be unticked, because
-  Splunk refuses a user with no role. The key above the grid shows a sample of
+  screen readers, and shows in the line above the grid). A user's last ticked
+  role cannot be unticked, because Splunk refuses a user with no role: its box is
+  locked, the arrow keys still reach it, and the line says
+  `A user must keep at least one role.` The key above the grid shows a sample of
   ticked, shaded and outlined cells, and a `read-only` sample when at least one
   listed user is read-only; "Click a user's name to see what they can search and
   do" and the rest of the wording are under **How this page works**, closed at

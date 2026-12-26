@@ -1277,7 +1277,7 @@ def test_staging_a_deletion_marks_the_row_counts_in_save_and_sends_it_last(node,
     assert [p["text"] for p in page["probes"]["th.ea-role-deleting .ea-role-name"]] == ["analyst"]
     assert [p["text"] for p in page["probes"][".ea-badge-delete"]] == ["will be deleted"]
     assert page["probes"][".ea-discard-delete"][0]["attrs"]["aria-label"] == "Undo the deletion of analyst"
-    assert all(p["disabled"] for p in page["probes"]['.ea-cell input[data-role="analyst"]'])
+    assert all(locked_box(p) for p in page["probes"]['.ea-cell input[data-role="analyst"]'])
     assert 'Staged the deletion of "analyst". Save to delete it.' in page["root_text"]
     assert "Save 1 change(s)" in page["root_text"]
     assert posted(page) == []
@@ -1323,7 +1323,7 @@ def test_a_staged_role_cannot_be_ticked_for_another_role_to_import(node, tmp_pat
     assert page["errors"] == [], failures(page)
     locked = page["probes"]['.ea-cell input[data-role="solo"][data-item="analyst"]'][0]
     free = page["probes"]['.ea-cell input[data-role="solo"][data-item="lead"]'][0]
-    assert locked["disabled"] and not free["disabled"]
+    assert locked_box(locked) and not locked_box(free) and not free["disabled"]
 
 
 def test_the_review_lists_the_deletion_with_its_counts_and_its_x_undoes_it(node, tmp_path):
@@ -3067,9 +3067,9 @@ def test_home_end_and_ctrl_home_end(node, tmp_path, view):
     assert "ea-select-row" in page["active"]["classes"]
     width = columns_of(page)
     page = key_page(node, tmp_path, view, [focus(1), press("End")])
-    # User management: alice holds one role, whose box is disabled (a user keeps one role), so End
-    # stops at the last box that can take focus.
-    assert active_label(page) == label_of(page, width - (2 if view == "user_management" else 1))
+    # User management: alice's one role cannot be unticked, but its box still takes focus, so its
+    # reason can be reached: End goes to the row's last box on both pages.
+    assert active_label(page) == label_of(page, width - 1)
     page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True)])
     assert page["active"]["tag"] == "input" and "ea-select-column" not in page["active"]["classes"]
     page = key_page(node, tmp_path, view, [focus(1), press("End", ctrl=True), press("Home", ctrl=True)])
@@ -4466,8 +4466,15 @@ def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(no
                   [{"check": ".ea-select-column", "nth": 0}]):
         page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=DESCRIBED_PROBES)
         assert page["errors"] == [], failures(page)
-        assert described(page, "data-user") == dict(
-            ((entry["name"], "user"), "Inherited through power") for entry in entries), steps
+        expected = dict(((entry["name"], "user"), "Inherited through power") for entry in entries)
+        # power is the last role of each user who can be changed, until a second one is ticked (by the
+        # first user's own box or row box).
+        editable = [user["name"] for user in model["users"] if user["editable"]]
+        assert name in editable and len(editable) < len(entries), "premise: a read-only user too"
+        for who in editable:
+            if who != name or not steps or steps[0]["check"] == ".ea-select-column":
+                expected[(who, "power")] = LAST_ROLE
+        assert described(page, "data-user") == expected, steps
 
 
 def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(node, tmp_path):
@@ -8765,3 +8772,338 @@ def test_the_summary_says_it_for_one_hidden_built_in_app_and_them_for_several(no
     page = only_page(node, tmp_path, [], model=model)
     assert summary_of(page).endswith(' 2 built-in apps are hidden; tick "Show Splunk\'s built-in apps" to see them.'), \
         summary_of(page)
+
+
+# ------------------------------- the reason in a line above the grid, for keyboard and touch (item 373)
+
+REASON = ".ea-cell-reason"
+REASON_NAME = ".ea-cell-reason-name"
+REASON_WHY = ".ea-cell-reason-why"
+REASON_PROBES = [REASON, REASON_NAME, REASON_WHY]
+LAST_ROLE = "A user must keep at least one role."
+ANALYST_LOCK = "analyst is staged for deletion, so no role can import it."
+
+
+def locked_box(probed):
+    """A box that cannot be changed but can still take focus."""
+    return probed["attrs"].get("aria-disabled") == "true" and not probed["disabled"]
+
+
+def reason_line(page):
+    """What the line above the grid says, as (cell, reason), or None when it is empty."""
+    lines = page["probes"][REASON]
+    assert len(lines) == 1, "one line, kept in the page whether or not it says anything"
+    names, whys = texts(page, REASON_NAME), texts(page, REASON_WHY)
+    assert len(names) == len(whys) <= 1
+    if not names:
+        assert lines[0]["text"] == ""
+        return None
+    return names[0], whys[0]
+
+
+def reason_page(node, tmp_path, steps=(), view="role_management", probe=(), **overrides):
+    if view == "role_management":
+        overrides.setdefault("model", inherit_model())
+    page = run_page(node, tmp_path, view, steps=list(steps), probe=REASON_PROBES + list(probe), **overrides)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def lock_page(node, tmp_path, steps=(), probe=()):
+    """Role management with analyst staged for deletion."""
+    page = delete_page(node, tmp_path, steps=[open_delete("analyst"), STAGE_DELETE] + list(steps),
+                       probe=REASON_PROBES + list(probe))
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+def tab_nth(name):
+    return {"click": ".ea-tab", "nth": [t["id"] for t in delete_model()["tabs"]].index(name)}
+
+
+def userbox(user, role):
+    return '.ea-cell input[data-user="%s"][data-item="%s"]' % (user, role)
+
+
+def inherited_users_model(roles=None, can_edit=True):
+    """Every user holds only power, which imports user: one shaded box and one last role each."""
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["roles"] = [(roles or ["power"])[0]]
+    holder = (roles or ["power"])[0]
+    listed = [{"name": "user", "content": {}}, {"name": holder, "content": {"imported_roles": ["user"]}}]
+    caps = ["edit_user"] if can_edit else []
+    return entries[0]["name"], users_core.build_model(
+        entries, listed, ["search"], {"username": "admin", "capabilities": caps, "roles": ["admin"]}, now=LOGIN_NOW)
+
+
+WEBAPP = cellbox("power", "webapp")
+WEBAPP_REASON = ("power / webapp:", "Matched by wildcard * on this role")
+
+
+def test_focus_on_a_shaded_box_shows_its_reason_above_the_grid(node, tmp_path):
+    page = reason_page(node, tmp_path, [TAB_INDEXES])
+    assert reason_line(page) is None, "nothing has focus yet"
+    page = reason_page(node, tmp_path, [TAB_INDEXES, {"focus": WEBAPP}])
+    assert reason_line(page) == WEBAPP_REASON
+
+
+@pytest.mark.parametrize("away", [
+    {"focus": cellbox("power", "main")},          # a box with no reason
+    {"focus": ".ea-table .ea-select-column"},     # a header control
+    {"focus": ".ea-role-filter"},                 # out of the grid
+    {"blur": True},                               # to nothing at all
+], ids=["plain-box", "header-box", "filter", "blur"])
+def test_the_line_empties_when_focus_leaves_the_shaded_box(node, tmp_path, away):
+    assert reason_line(reason_page(node, tmp_path, [TAB_INDEXES, {"focus": WEBAPP}, away])) is None
+
+
+def test_the_line_follows_the_focused_boxs_own_tick(node, tmp_path):
+    main = cellbox("power", "main")   # listed by power and also got through user
+    steps = [TAB_INDEXES, {"focus": main}, {"uncheck": main}]
+    page = reason_page(node, tmp_path, steps)
+    assert reason_line(page) == ("power / main:", "Inherited from an imported role")
+    assert reason_line(reason_page(node, tmp_path, steps + [{"check": main}])) is None
+
+
+def test_the_line_stays_with_a_focused_box_when_something_else_is_clicked(node, tmp_path):
+    # No focusout came: the box is still the one in use.
+    page = reason_page(node, tmp_path, [TAB_INDEXES, {"focus": WEBAPP}, {"click": ".ea-legend"}])
+    assert reason_line(page) == WEBAPP_REASON
+
+
+def test_clicking_a_cell_shows_its_reason_without_focus(node, tmp_path):
+    steps = [TAB_INDEXES, {"click": "td.ea-effective"}]
+    page = reason_page(node, tmp_path, steps, probe=["td.ea-effective", "td.ea-effective input"])
+    cell, box = page["probes"]["td.ea-effective"][0], page["probes"]["td.ea-effective input"][0]
+    assert reason_line(page) == (box["attrs"]["aria-label"] + ":", cell["attrs"]["title"])
+    assert reason_line(reason_page(node, tmp_path, steps + [{"click": ".ea-legend"}])) is None
+    assert reason_line(reason_page(node, tmp_path, steps + [{"click": cellbox("power", "main")}])) is None
+
+
+def test_user_management_shows_the_reason_of_the_focused_box(node, tmp_path):
+    name, model = inherited_users_model()
+    page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management", model=model)
+    assert reason_line(page) == (name + " / user:", "Inherited through power")
+    page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}, {"focus": ".ea-filter"}],
+                       view="user_management", model=model)
+    assert reason_line(page) is None
+
+
+def test_the_line_says_so_when_the_focused_box_becomes_the_users_last_role(node, tmp_path):
+    steps = [{"focus": userbox("bob", "power")}]
+    page = reason_page(node, tmp_path, steps, view="user_management")
+    assert reason_line(page) is None, "premise: bob holds two roles"
+    steps.append({"uncheck": userbox("bob", "user")})
+    page = reason_page(node, tmp_path, steps, view="user_management", probe=[userbox("bob", "power")])
+    assert reason_line(page) == ("bob / power:", LAST_ROLE)
+    assert locked_box(page["probes"][userbox("bob", "power")][0])
+    steps.append({"check": userbox("bob", "user")})
+    page = reason_page(node, tmp_path, steps, view="user_management", probe=[userbox("bob", "power")])
+    assert reason_line(page) is None
+    assert "aria-disabled" not in page["probes"][userbox("bob", "power")][0]["attrs"]
+
+
+def test_a_last_role_that_is_also_inherited_says_it_is_the_last(node, tmp_path):
+    name, model = inherited_users_model()
+    holder = [user for user in model["users"] if user["name"] == name][0]
+    holder["roles"] = ["power", "user"]
+    steps = [{"focus": userbox(name, "user")}]
+    page = reason_page(node, tmp_path, steps, view="user_management", model=model)
+    assert reason_line(page) == (name + " / user:", "Inherited through power"), "premise"
+    page = reason_page(node, tmp_path, steps + [{"uncheck": userbox(name, "power")}], view="user_management",
+                       model=model)
+    assert reason_line(page) == (name + " / user:", LAST_ROLE)
+
+
+def test_a_users_last_role_takes_focus_and_a_tick_changes_nothing(node, tmp_path):
+    only = userbox("alice", "user")
+    page = reason_page(node, tmp_path, [{"tick": only}], view="user_management", probe=[only, ".ea-save"])
+    box = page["probes"][only][0]
+    assert locked_box(box) and box["checked"]
+    assert reason_line(page) == ("alice / user:", LAST_ROLE)
+    assert [b["text"] for b in page["probes"][".ea-save"]] == ["Save changes"], "nothing staged"
+    # On the cell, as on Role management, and in the box's description; no longer on the box itself.
+    assert "title" not in box["attrs"] and box["attrs"]["aria-describedby"]
+
+
+def test_a_box_locked_by_a_staged_deletion_takes_focus_and_a_tick_changes_nothing(node, tmp_path):
+    box = cellbox("lead", "analyst")
+    steps = [tab_nth("inheritance"), {"focus": box}]
+    before = lock_page(node, tmp_path, steps, probe=[box, ".ea-save"])
+    assert reason_line(before) == ("lead / analyst:", ANALYST_LOCK)
+    after = lock_page(node, tmp_path, steps + [{"tick": box}], probe=[box, ".ea-save"])
+    assert locked_box(after["probes"][box][0])
+    assert after["probes"][box][0]["checked"] == before["probes"][box][0]["checked"]
+    assert after["probes"][".ea-save"] == before["probes"][".ea-save"]
+    assert reason_line(after) == ("lead / analyst:", ANALYST_LOCK)
+
+
+def test_a_locked_box_stays_locked_when_its_row_is_shaded_again(node, tmp_path):
+    box = cellbox("lead", "analyst")
+    page = lock_page(node, tmp_path, [tab_nth("inheritance"), {"check": cellbox("lead", "power")}], probe=[box])
+    assert locked_box(page["probes"][box][0])
+
+
+def test_undoing_the_deletion_unlocks_the_boxes(node, tmp_path):
+    box = cellbox("lead", "analyst")
+    page = lock_page(node, tmp_path, [{"click": ".ea-discard-delete"}, tab_nth("inheritance")], probe=[box])
+    assert "aria-disabled" not in page["probes"][box][0]["attrs"]
+
+
+def test_a_header_box_leaves_a_locked_box_alone(node, tmp_path):
+    steps = [tab_nth("inheritance")]
+    locked, free = cellbox("solo", "analyst"), cellbox("solo", "lead")
+    before = lock_page(node, tmp_path, steps, probe=[locked, free])
+    after = lock_page(node, tmp_path, steps + [{"check": 'tr[data-row="solo"] .ea-select-row'}],
+                      probe=[locked, free])
+    assert after["probes"][free][0]["checked"] and not before["probes"][free][0]["checked"], "premise"
+    assert after["probes"][locked][0]["checked"] == before["probes"][locked][0]["checked"]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_on_a_read_only_page_a_click_shows_the_reason(node, tmp_path, view):
+    if view == "role_management":
+        model = inherit_model()
+        model["can_edit"] = False
+        first = [TAB_INDEXES]
+    else:
+        model = inherited_users_model(can_edit=False)[1]
+        assert not model["can_edit"], "premise"
+        first = []
+    probes = ["td.ea-effective", "td.ea-effective input", ".ea-cell input"]
+    page = reason_page(node, tmp_path, first + [{"click": "td.ea-effective"}], view=view, model=model, probe=probes)
+    cell, box = page["probes"]["td.ea-effective"][0], page["probes"]["td.ea-effective input"][0]
+    assert reason_line(page) == (box["attrs"]["aria-label"] + ":", cell["attrs"]["title"])
+    # Still disabled, and so out of the arrow keys.
+    assert all(b["disabled"] and "aria-disabled" not in b["attrs"] for b in page["probes"][".ea-cell input"])
+    page = reason_page(node, tmp_path, first + [{"click": "td.ea-effective"}, {"click": ".ea-legend"}],
+                       view=view, model=model)
+    assert reason_line(page) is None
+
+
+def test_the_row_of_a_user_who_cannot_be_changed_shows_its_reason_on_a_click(node, tmp_path):
+    """The page can be edited, one user cannot: that row is as on a read-only page, its last role included."""
+    _name, model = inherited_users_model()
+    fixed = [user["name"] for user in model["users"] if not user["editable"]]
+    assert model["can_edit"] and len(fixed) == 1, "premise"
+    shaded, only = userbox(fixed[0], "user"), userbox(fixed[0], "power")
+    page = reason_page(node, tmp_path, [{"click": shaded}], view="user_management", model=model,
+                       probe=[shaded, only])
+    assert reason_line(page) == (fixed[0] + " / user:", "Inherited through power")
+    for selector in (shaded, only):
+        box = page["probes"][selector][0]
+        assert box["disabled"] and "aria-disabled" not in box["attrs"], selector
+    assert page["probes"][only][0]["checked"], "premise: a last role"
+    page = reason_page(node, tmp_path, [{"click": shaded}, {"click": only}], view="user_management", model=model)
+    assert reason_line(page) is None, "nothing to say: the row's tag says why it is read-only"
+
+
+def test_a_role_named_like_an_object_property_shades_nobody(node, tmp_path):
+    """The reasons are looked up by role name, and every plain object has a "constructor"."""
+    name, model = inherited_users_model()
+    model["roles"].append(dict(model["roles"][0], name="constructor", imported_roles=[]))
+    box = userbox(name, "constructor")
+    page = reason_page(node, tmp_path, [{"focus": box}, {"click": ".ea-export"}], view="user_management",
+                       model=model, probe=["td.ea-effective input"])
+    assert {b["attrs"]["data-item"] for b in page["probes"]["td.ea-effective input"]} == {"user"}
+    header, first = csv_rows(page["downloads"][0])[:2]
+    assert dict(zip(header, first))["constructor"] == "" and dict(zip(header, first))["user"] == "I"
+    page = reason_page(node, tmp_path, [{"click": box}], view="user_management", model=model)
+    assert reason_line(page) is None
+
+
+# No index called __proto__: a name that starts with "_" is an internal index, hidden here.
+@pytest.mark.parametrize("tab,name", [
+    (TAB_INDEXES, "constructor"), (TAB_CAPS, "constructor"), (TAB_CAPS, "__proto__"),
+    (TAB_ROLES, "constructor"), (TAB_ROLES, "__proto__"),
+], ids=["index", "capability", "capability-proto", "role", "role-proto"])
+def test_the_roles_csv_marks_only_real_inheritance_of_an_item_named_like_an_object_property(
+        node, tmp_path, tab, name):
+    """The server's reasons are looked up by column name, and every plain object has a "constructor"."""
+    class Hostile(InheritGateway):
+        # keeper lists an index, a capability and an import of that name; child gets the first two from
+        # keeper, and the import through it.
+        SPEC = [entry for entry in InheritGateway.SPEC if entry[0] != "site"] + [
+            (name, [], [], [], []),
+            ("keeper", [name], [name], [name], []),
+            ("child", ["keeper"], [], [], []),
+        ]
+
+    model = _ok(core.handle_request("GET", None, Hostile()))
+    page = inherit_page(node, tmp_path, [tab, {"click": ".ea-export"}], model=model)
+    rows = csv_rows(page["downloads"][0])
+    at = rows[0].index(name)
+    marks = dict((row[0], row[at]) for row in rows[1:] if row[at])
+    shaded = set(role for role, item in shading(page) if item == name)
+    expected = {"keeper": "X", "child": "I"}
+    if tab is TAB_INDEXES:   # these two list the wildcard *
+        expected.update({"admin": "I", "power": "I"})
+    assert marks == expected
+    assert shaded == set(role for role in marks if marks[role] == "I"), "the file says what the grid shades"
+
+
+@pytest.mark.parametrize("button", ["Reload", "Discard changes", "Undo the deletion"])
+def test_the_line_drops_a_lock_that_is_gone(node, tmp_path, button):
+    box = cellbox("lead", "analyst")
+    steps = [tab_nth("inheritance"), {"focus": box}]
+    page = lock_page(node, tmp_path, steps, probe=[".ea-actions button"])
+    assert reason_line(page) == ("lead / analyst:", ANALYST_LOCK), "premise"
+    if button == "Undo the deletion":
+        away = {"click": ".ea-discard-delete"}
+    else:
+        away = {"click": ".ea-actions button", "nth": texts(page, ".ea-actions button").index(button)}
+    # A reload keeps the staged deletion, so the lock is still true there: only the line is new.
+    page = lock_page(node, tmp_path, steps + [away], probe=[box])
+    assert reason_line(page) is None
+    assert locked_box(page["probes"][box][0]) == (button == "Reload")
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_redraw_leaves_no_reason_of_a_cell_that_is_gone(node, tmp_path, view):
+    # A reason shown by a click has no focus to lose, so only the redraw itself can take it away.
+    if view == "role_management":
+        model, first, field, kept = inherit_model(), [TAB_INDEXES], ".ea-role-filter", "admin"
+    else:
+        name, model = inherited_users_model()
+        first, field, kept = [], ".ea-filter", name
+    steps = first + [{"click": "td.ea-effective"}]
+    assert reason_line(reason_page(node, tmp_path, steps, view=view, model=model))
+    # No row left, then the same row drawn anew: either way the clicked cell is gone.
+    for text in ("zzz_nothing_matches", kept):
+        page = reason_page(node, tmp_path, steps + [{"fill": field, "value": text}], view=view, model=model)
+        assert reason_line(page) is None, text
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_another_tab_starts_with_no_reason_and_a_settings_tab_has_no_line(node, tmp_path, view):
+    if view == "role_management":
+        model, first, box = inherit_model(), [TAB_INDEXES], WEBAPP
+        matrix = TAB_CAPS
+    else:
+        name, model = inherited_users_model()
+        first, box = [], userbox(name, "user")
+        matrix = {"click": ".ea-tab", "nth": 0}
+    steps = first + [{"focus": box}, {"click": ".ea-tab", "nth": SETTINGS_TAB[view]}]
+    page = reason_page(node, tmp_path, steps, view=view, model=model, probe=[".ea-table.ea-settings"])
+    assert page["probes"][".ea-table.ea-settings"], "premise: a settings table is drawn"
+    assert page["probes"][REASON] == []
+    assert reason_line(reason_page(node, tmp_path, steps + [matrix], view=view, model=model)) is None
+
+
+def test_a_role_name_holding_markup_is_shown_as_text(node, tmp_path):
+    markup = "<b>boss</b>"
+    name, model = inherited_users_model(roles=[markup])
+    page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management",
+                       model=model, probe=[".ea-cell-reason b"])
+    assert reason_line(page) == (name + " / user:", "Inherited through " + markup)
+    assert page["probes"][".ea-cell-reason b"] == []
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_help_says_where_the_reason_shows(node, tmp_path, view):
+    page = run_page(node, tmp_path, view, probe=[".ea-help p"])
+    assert page["errors"] == [], failures(page)
+    said = " ".join(texts(page, ".ea-help p"))
+    assert "the line above the grid" in said
+    assert "hover for the reason)" not in said
