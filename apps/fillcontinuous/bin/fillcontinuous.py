@@ -41,6 +41,7 @@ from splunklib.searchcommands import (  # noqa: E402  (must follow the sys.path 
     Option,
     dispatch,
 )
+from splunklib.searchcommands.internals import CsvDialect  # noqa: E402
 
 from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_BUCKETS,
@@ -51,10 +52,12 @@ from fillcontinuous_core import (  # noqa: E402
     bare_field_tokens,
     check_marker,
     check_range_order,
+    csv_line,
     field_names,
     fill,
     is_bare_file_name,
     is_search_bound,
+    mark_empty_values,
     off_grid_message,
     parse_field_list,
     parse_field_name,
@@ -63,6 +66,7 @@ from fillcontinuous_core import (  # noqa: E402
     parse_span,
     parse_splunk_tz,
     refused_options_message,
+    restore_empty_values,
     search_bound,
     split_field_token,
 )
@@ -250,6 +254,24 @@ class FillContinuousCommand(EventingCommand):
             self._refused_options.append(("illegal", name, value))
             return [arg]
         return result
+
+    def _read_csv_records(self, ifile):
+        """The SDK's records, with empty strings told apart from absent fields.
+
+        Overrides a private method of the SDK, whose csv reader gives '' for
+        both. A second read of the text, with a mark in every "" cell, says
+        which was which; see fillcontinuous_core for what splunkd sends.
+        """
+        read = super(FillContinuousCommand, self)._read_csv_records
+        text = ifile.read()
+        records = read(io.StringIO(text))
+        marked_text = mark_empty_values(text)
+        if marked_text is None:
+            for record in records:
+                yield restore_empty_values(record, None)
+            return
+        for record, marked in zip(records, read(io.StringIO(marked_text))):
+            yield restore_empty_values(record, marked)
 
     def _option_names(self):
         """``(listed, unlisted)``: this command's options, then the SDK's own.
@@ -443,6 +465,13 @@ class FillContinuousCommand(EventingCommand):
         # as _raw, so when one sorts first every real row would silently lose
         # them. Register the union once, before the first yield.
         self._record_writer.custom_fields.update(field_names(result.records))
+
+        # The SDK's csv writer leaves edge spaces and empty strings unquoted,
+        # which splunkd strips and drops (see csv_line). Its own row function is
+        # replaced, header and rows alike; the buffer and line end stay its own.
+        writer = self._record_writer
+        writer._writerow = lambda values: writer._buffer.write(
+            csv_line(values) + CsvDialect.lineterminator)
 
         for record in result.records:
             yield record

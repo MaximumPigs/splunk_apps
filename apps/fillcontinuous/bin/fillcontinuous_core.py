@@ -618,6 +618,72 @@ def check_range_order(range_start, range_end, search_bounds=()):
     )
 
 
+# splunkd's chunked CSV, both ways. It strips the spaces and tabs at either end
+# of a cell that is not quoted, and reads an unquoted empty cell as no value,
+# while "" is an empty string (observed on the dev Splunk). Python's csv module
+# cannot say either thing: it writes " x " and "" without quotes, and reads ""
+# and nothing alike. Quoting every cell is no answer, as splunkd then takes each
+# absent field for an empty string.
+
+# "" with nothing else in its cell, or what looks like it inside a quoted value.
+# The literal comes first so that the search for it is fast.
+_EMPTY_QUOTES = re.compile(r'""(?<![^,\n]"")(?![^,\r\n])')
+
+# What must be quoted: what CSV needs, edge whitespace, and the empty string.
+_NEEDS_QUOTES = re.compile(r'[",\r\n]|\A\s|\s\Z|\A\Z')
+
+
+def mark_empty_values(text):
+    """``text`` with "x" in each cell that was "", or None when there is none.
+
+    Read beside the original by restore_empty_values: only cells the original
+    reads as empty are looked at, so no value can be mistaken for the mark.
+    """
+    parts = []
+    copied = counted = quotes = 0
+    for found in _EMPTY_QUOTES.finditer(text):
+        quotes += text.count('"', counted, found.start())
+        counted = found.start()
+        # An odd number of quotes so far: inside a quoted value, which has its
+        # own quotes doubled, so it is not a cell.
+        if quotes % 2:
+            continue
+        parts.extend((text[copied:counted], '"x"'))
+        copied = found.end()
+    if not parts:
+        return None
+    parts.append(text[copied:])
+    return "".join(parts)
+
+
+def restore_empty_values(record, marked):
+    """Tell an empty string from no value in ``record``, in place, and return it.
+
+    ``marked`` is the same row read from mark_empty_values' text, or None when
+    that found no "" cell. An empty cell becomes "" when it was sent as "" and
+    None (the field is absent) when nothing was sent. The fields stay, so a
+    column the rows have is still seen as one.
+    """
+    for name, value in record.items():
+        if value == "":
+            record[name] = "" if marked is not None and marked[name] != "" else None
+    return record
+
+
+def csv_line(values):
+    """One CSV row, without its line end: None is no value, "" is quoted."""
+    cells = []
+    for value in values:
+        if value is None:
+            cells.append("")
+            continue
+        text = str(value)
+        if _NEEDS_QUOTES.search(text):
+            text = '"%s"' % text.replace('"', '""')
+        cells.append(text)
+    return ",".join(cells)
+
+
 def parse_field_name(name, text):
     """Return ``text`` if it can name a field the command writes, else raise."""
     if text is None:
@@ -1714,6 +1780,10 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     # argument, so None means "use the default" rather than being an error.
     if fillvalue is None:
         fillvalue = "0"
+    elif fillvalue == "":
+        # "" asks for a field with no value. Written as an empty string it
+        # would reach Splunk as one (see csv_line).
+        fillvalue = None
     if max_buckets is None:
         max_buckets = DEFAULT_MAX_BUCKETS
     if max_rows is None:
@@ -1822,7 +1892,10 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     # Built once per series, not per row: a multivalue of a thousand values
     # filled across many buckets would otherwise copy its list and its joined
     # sort string into every synthetic row (hundreds of MB from two input rows).
-    sort_keys = {key: _sortable(key) for key in series_order}
+    # An absent value sorts as the empty string does, so the two series are told
+    # apart to keep one order in every bucket: absent first.
+    sort_keys = {key: (_sortable(key), tuple(value is not None for value in key))
+                 for key in series_order}
 
     for moment, key, record in originals:
         if marker_field:

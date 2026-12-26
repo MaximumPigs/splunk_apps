@@ -327,7 +327,9 @@ index=web
 A gap in a CPU reading means "not measured", not "zero", so the filled rows say
 so. `fillvalue` writes the literal text you give it, so `fillvalue="null"`
 produces the four characters `null` rather than an actual null — use `""` if you
-want the field genuinely empty.
+want the field genuinely empty, with no value at all (`isnull` is true). From
+1.1.31 spaces at either end of the text are kept, so `fillvalue=" - "` writes
+them too.
 
 ## Behaviour worth knowing
 
@@ -381,6 +383,19 @@ want the field genuinely empty.
   so nothing is silently lost if the input is not what the command expected.
 - **Duplicate rows are preserved.** The command never deduplicates real data; it
   only adds rows where a `(series, bucket)` pair is absent.
+- **Spaces and empty values come back as they arrived.** From 1.1.31 a value keeps
+  the spaces and tabs at its start and end, an empty string stays an empty string
+  and an absent field stays absent. Earlier versions could trim those spaces,
+  and returned an empty string as an absent field. One thing is not kept: Splunk turns
+  a carriage return followed by a line feed, inside a value, into a line feed.
+- **Group-by values that look alike are separate series.** `a`, ` a` and `a ` are
+  three, and each filled row carries its own series' value exactly. An empty
+  string and an absent value are two more: before 1.1.31 those two were one
+  series, so a search that has both can now return more rows, and they count
+  towards `maxrows`. To make such values one series, change them before
+  `stats`: `| eval host=trim(host)` removes the spaces and tabs, and
+  `| eval host=coalesce(host, "")` turns an absent value into an empty string
+  (`stats ... by host` drops a row whose `host` is absent and keeps an empty one).
 - **A quoted group-by name that holds a comma is one field.** From 1.1.18
   `by "Region, Zone"` groups by the single field `Region, Zone`; 1.1.17 split it
   at the comma and refused both halves, and earlier versions merged every series
@@ -414,6 +429,7 @@ want the field genuinely empty.
   copied into the command.
 - **A group-by field that is absent on some real rows stays absent** on the
   synthesised ones for that series, rather than being invented as an empty string.
+  A series whose value is an empty string gets the empty string.
 - **Aggregate fields are collected across all rows**, so a field that only
   appears on some rows is still given the fill value on every added row and the
   columns stay consistent. A real row that lacks it is not given one.
@@ -424,7 +440,9 @@ want the field genuinely empty.
   row is the first one written.
 - **Output is ordered by `_time`, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
-  `2`, and upper case before lower case. For numbers in numeric order, add
+  `2`, and upper case before lower case. Of two series that differ only in one
+  having no value where the other has an empty string, the one with no value
+  comes first. For numbers in numeric order, add
   `| sort 0 _time num(<field>)` after the command.
 
 ## App icon

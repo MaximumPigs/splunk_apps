@@ -1235,3 +1235,114 @@ def test_the_readme_quotes_the_off_grid_warning_word_for_word():
     with open(readme, encoding="utf-8") as handle:
         lines = handle.read().splitlines()
     assert any("`%s`" % OFF_GRID_WARNING in line for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# Spaces and empty strings survive the trip through splunkd (#415). Asserted on
+# the text itself: a CSV reader reads " x " and x, or "" and nothing, alike.
+# ---------------------------------------------------------------------------
+
+def test_the_wire_quotes_edge_spaces_and_empty_strings_and_nothing_for_absent(command):
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.prepare()
+
+    command._finished = True
+    command._record_writer.write_records(command.transform(iter([
+        {"_time": "0", "host": " a", "v": " x ", "e": "", "n": None},
+        {"_time": "7200", "host": "", "v": "p", "e": "q", "n": None},
+    ])))
+    lines = command._record_writer._buffer.getvalue().split("\r\n")
+
+    assert lines[0] == "_time,__mv__time,host,__mv_host,v,__mv_v,e,__mv_e,n,__mv_n"
+    assert lines[1:-1] == [
+        '0,,"",,0,,0,,0,',           # filled: the empty-string series
+        '0,," a",," x ",,"",,,',     # real
+        '3600,,"",,0,,0,,0,',
+        '3600,," a",,0,,0,,0,',
+        '7200,,"",,p,,q,,,',         # real
+        '7200,," a",,0,,0,,0,',
+    ]
+
+
+def _run_search(tmp_path, bodies, *arguments):
+    """The real script, one getinfo then one execute chunk per body.
+
+    Returns the body of every reply chunk that has one.
+    """
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = os.path.join(os.path.dirname(fillcontinuous.__file__), "fillcontinuous.py")
+
+    def chunk(metadata, body=""):
+        metadata = json.dumps(metadata).encode()
+        body = body.encode("utf-8")
+        return b"chunked 1.0,%d,%d\n" % (len(metadata), len(body)) + metadata + body
+
+    sent = chunk({"action": "getinfo", "preview": False, "searchinfo": {
+        "args": list(arguments), "raw_args": list(arguments),
+        "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
+        "search": "x", "sid": "1", "username": "u", "app": "a",
+        "maxresultrows": 50000, "splunk_version": "9.3.0"}})
+    for number, body in enumerate(bodies, 1):
+        sent += chunk({"action": "execute", "finished": number == len(bodies)}, body)
+    run = subprocess.run(
+        [sys.executable, script], input=sent, capture_output=True, timeout=60,
+        env=dict(os.environ, SPLUNK_HOME=str(tmp_path / "home")), cwd=str(tmp_path),
+    )
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+
+    replies, rest = [], run.stdout
+    while rest:
+        header, rest = rest.split(b"\n", 1)
+        metadata_length, body_length = (int(n) for n in header.split(b" ", 1)[1].split(b",")[1:])
+        body = rest[metadata_length:metadata_length + body_length]
+        rest = rest[metadata_length + body_length:]
+        if body:
+            replies.append(body.decode("utf-8"))
+    return replies
+
+
+_HEADER = '"_time",__mv__time,h,__mv_h,v,__mv_v\n'
+
+
+def test_the_script_gives_back_spaces_empty_strings_and_absent_fields_as_they_came(tmp_path):
+    rows = [
+        '0,," a",," x ",',
+        '0,,"",,"",',           # both empty strings
+        '0,,,,,',               # both absent
+        '0,,"a ",,"q""r",',
+        '0,,a,,"a,b",',
+    ]
+    replies = _run_search(tmp_path, [_HEADER + "\n".join(rows) + "\n"], "span=1h", "by", "h")
+    lines = "".join(replies).split("\r\n")
+    assert lines[0] == "_time,__mv__time,h,__mv_h,v,__mv_v"
+    assert sorted(lines[1:-1]) == sorted([
+        '0,," a",," x ",',
+        '0,,"",,"",',
+        '0,,,,,',
+        '0,,"a ",,"q""r",',
+        '0,,a,,"a,b",',
+    ])
+
+
+def test_the_script_keeps_an_empty_string_in_every_input_chunk(tmp_path):
+    replies = _run_search(tmp_path, [
+        _HEADER + '0,,"",," x ",\n',
+        _HEADER + '7200,,"",,"",\n',
+    ], "span=1h", "by", "h")
+    lines = "".join(replies).split("\r\n")
+    assert lines[1:-1] == ['0,,"",," x ",', '3600,,"",,0,', '7200,,"",,"",']
+
+
+def test_the_script_reads_a_multivalue_beside_an_empty_value(tmp_path):
+    # splunkd was seen to send an unused __mv_ cell as nothing; were one sent as
+    # "", the multivalue column must not replace the value with an empty list.
+    replies = _run_search(tmp_path, [
+        _HEADER + '0,,"a\nb",$a$;$b$,v,""\n',
+    ], "span=1h", "by", "h")
+    lines = "".join(replies).split("\r\n")
+    assert lines[1:-1] == ['0,,"a\nb",$a$;$b$,v,']
