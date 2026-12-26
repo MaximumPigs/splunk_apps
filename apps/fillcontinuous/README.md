@@ -154,7 +154,7 @@ option name when there is one and the options the command does take:
 maxbucket=10 (did you mean maxbuckets?). fillcontinuous takes these options:
 span, fillvalue, marker, start, end, maxbuckets, maxrows, by.` Every unknown
 option is named in the one message, as many as fit with the list (splunkd shows
-255 characters of it; the rest are counted), and a brace in an option's name or
+255 bytes of it; the rest are counted), and a brace in an option's name or
 value is shown as typed.
 
 The options every Splunk Python SDK command takes are checked too, and say what
@@ -177,8 +177,28 @@ with `FillContinuousCommand-`, in
 `span=1mon`, `span=1q` and `span=1y` raise an error rather than being treated as
 a fixed number of seconds. A month has no constant length, so stepping it as
 seconds would drift out of alignment with Splunk's own calendar binning and
-silently emit buckets at the wrong timestamps. Use `bin` for calendar binning and
-fill at a fixed span, or aggregate after filling.
+silently emit buckets at the wrong timestamps.
+
+For counts and sums by month, bin by day, fill at `span=1d`, then bin by month
+and add up:
+
+```spl
+index=web | bin _time span=1d | stats count by _time, host
+| fillcontinuous span=1d by host
+| bin _time span=1mon | stats sum(count) as count by _time, host
+```
+
+Each host gets a row for every month from the first to the last in the results,
+with 0 where it had no events. For quarters or years, use `span=1q` or `span=1y`
+in the last `bin`.
+
+- An average or a distinct count cannot be rebuilt from daily values this way,
+  and the zeros in the added rows pull an average down.
+- Bin by day before filling, not by quarter: rows already binned by quarter can
+  land in the wrong quarter once `start=` is added.
+- Splunk counts quarters from the earliest row's month (an earliest row in
+  February gives quarters from 1 February and 1 May), so a `start=` can move
+  them.
 
 ## How the bucket grid is built
 

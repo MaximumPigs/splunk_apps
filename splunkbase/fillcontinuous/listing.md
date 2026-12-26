@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.31.
+Last reviewed against app version 1.1.32.
 
 
 ===============================================================================
@@ -255,7 +255,8 @@ where the search has no such window.
   the rows filled between them are 24 hours apart, not on your local midnight.
 - **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
   raise a clear error, because months and years have no constant length and
-  stepping them as seconds would silently misalign the buckets.
+  stepping them as seconds would silently misalign the buckets. Troubleshooting
+  below gives the search for monthly, quarterly and yearly counts and sums.
 - **Output is ordered by _time, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
   `2`, and upper case before lower case. Of two series that differ only in one
@@ -429,8 +430,26 @@ know which fields identify a series:
 **"Span '1mon' uses a calendar unit"**
 
 Calendar spans are rejected rather than approximated, because months, quarters
-and years have no constant length. Use a fixed-width span (s, m, h, d, w), or
-bin by the calendar unit first and fill at a fixed span.
+and years have no constant length. For counts and sums by month, bin by day,
+fill at span=1d, then bin by month and add up:
+
+```spl
+index=web | bin _time span=1d | stats count by _time, host
+| fillcontinuous span=1d by host
+| bin _time span=1mon | stats sum(count) as count by _time, host
+```
+
+Each host gets a row for every month from the first to the last in the results,
+with 0 where it had no events. For quarters or years, use `span=1q` or `span=1y`
+in the last `bin`.
+
+- An average or a distinct count cannot be rebuilt from daily values this way,
+  and the zeros in the added rows pull an average down.
+- Bin by day before filling, not by quarter: rows already binned by quarter can
+  land in the wrong quarter once `start=` is added.
+- Splunk counts quarters from the earliest row's month (an earliest row in
+  February gives quarters from 1 February and 1 May), so a `start=` can move
+  them.
 
 **"Could not read span '...'"**
 
