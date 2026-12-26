@@ -5,7 +5,10 @@ These exercise the pure core only, so they run without Splunk or splunklib.
 
 import collections
 import contextlib
+import csv
+import io
 import itertools
+import random
 import re
 import signal
 
@@ -22,8 +25,11 @@ from fillcontinuous_core import (
     check_marker,
     check_range_bound,
     check_range_order,
+    csv_line,
     field_names,
     fill,
+    mark_empty_values,
+    restore_empty_values,
     infer_span,
     is_search_bound,
     off_grid_gaps,
@@ -1343,9 +1349,9 @@ def test_parse_splunk_tz_is_quick_on_the_longest_accepted_string():
     import time
     many = ";".join("@%d 0" % i for i in range(4000))
     text = "### SERIALIZED TIMEZONE FORMAT 1.0;Y0 NW 55;%s;F;$" % many
-    start = time.time()
+    start = time.process_time()    # not the clock: a busy host is not a slow parser
     assert parse_splunk_tz(text) is not None
-    assert time.time() - start < 1.0
+    assert time.process_time() - start < 1.0
 
 
 def test_a_zone_that_runs_out_part_way_redoes_that_stretch_in_fixed_seconds():
@@ -2459,11 +2465,12 @@ def test_split_field_token_trims_a_long_run_of_spaces_in_linear_time():
     # splunkd splits arguments at ASCII spaces but not at a non-breaking one, so
     # one argument can start with a long run of them. Trimming that with
     # pop(0) took over five seconds for 300,000; the scan is meant to be linear.
+    # CPU time, because by the clock the wait for a core counted too (#418).
     import time
-    started = time.monotonic()
+    started = time.process_time()
     assert split_field_token("\u00a0" * 300000 + "a") == ["a"]
     assert split_field_token("a" + "\u00a0" * 300000 + ",b") == ["a", "b"]
-    assert time.monotonic() - started < 2.0
+    assert time.process_time() - started < 2.0
 
 
 @pytest.mark.parametrize("raw", [
@@ -2934,20 +2941,24 @@ def test_every_pick_of_days_around_a_change_fills_to_the_days_bin_labels(zone):
 
 @contextlib.contextmanager
 def _time_limit(seconds=5):
-    """Fail instead of hanging: the loops these cases reached never ended."""
-    if not hasattr(signal, "SIGALRM"):
-        pytest.skip("no SIGALRM to stop a loop that never ends")
+    """Fail instead of hanging: the loops these cases reached never ended.
+
+    The limit is CPU time, which such a loop uses up just the same. By the
+    clock, a busy host that keeps the test waiting for a core turned it red.
+    """
+    if not hasattr(signal, "SIGPROF"):
+        pytest.skip("no SIGPROF to stop a loop that never ends")
 
     def expired(signum, frame):
-        pytest.fail("still running after %s s" % seconds)
+        pytest.fail("still running after %s s of CPU time" % seconds)
 
-    previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
+    previous = signal.signal(signal.SIGPROF, expired)
+    signal.setitimer(signal.ITIMER_PROF, seconds)
     try:
         yield
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        signal.setitimer(signal.ITIMER_PROF, 0)
+        signal.signal(signal.SIGPROF, previous)
 
 
 def _search_zone(name):
@@ -3233,3 +3244,188 @@ def test_a_hostile_given_span_is_cut_at_18_characters_so_both_times_still_fit():
         "Filling this range at span=604800000000000... would need more than 1 time buckets "
         "from start=-1.79769e308 to end=1e300. " + _ADVICE_GIVEN_LOWERED), text
     assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+# ---------------------------------------------------------------------------
+# Spaces and empty strings survive the trip through splunkd (#415)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value,cell", [
+    (None, ""),
+    ("", '""'),
+    ("plain", "plain"),
+    ("in ner", "in ner"),
+    (" x", '" x"'),
+    ("x ", '"x "'),
+    ("\tx", '"\tx"'),
+    ("x\t", '"x\t"'),
+    ("\u00a0x\u00a0", '"\u00a0x\u00a0"'),
+    (" ", '" "'),
+    ("a,b", '"a,b"'),
+    ('q"r', '"q""r"'),
+    ("a\rb", '"a\rb"'),
+    ("a\nb", '"a\nb"'),
+    ("a\r\nb", '"a\r\nb"'),
+    ("\n", '"\n"'),
+    (7, "7"),
+])
+def test_csv_line_quotes_only_what_splunkd_would_otherwise_change(value, cell):
+    # An unquoted cell loses its edge spaces in splunkd and an unquoted empty
+    # one is read as absent; quoting an absent one would make it empty.
+    assert csv_line([value]) == cell
+    assert csv_line(["a", value, None]) == "a,%s," % cell
+
+
+@pytest.mark.parametrize("text,marked", [
+    ('""', '"x"'),
+    ('"",a\n', '"x",a\n'),
+    ('a,"",b\n', 'a,"x",b\n'),
+    ('a,""\r\nb,""', 'a,"x"\r\nb,"x"'),
+    ('h\n""\n', 'h\n"x"\n'),
+    ('"","",""\n', '"x","x","x"\n'),
+    # Beside a value that holds what looks like an empty cell.
+    ('"a,"",b","",c\n', '"a,"",b","x",c\n'),
+])
+def test_mark_empty_values_marks_every_cell_that_is_quoted_and_empty(text, marked):
+    assert mark_empty_values(text) == marked
+
+
+@pytest.mark.parametrize("text", [
+    "",
+    "a,,b\n",
+    '" "," x "\n',
+    # Quotes that are part of a value, not a cell of their own.
+    '"a,"""",b",c\n',
+    '""""\n',
+    '"a"""\n',
+    '"a,"",b",c\n',
+    '"q""""r","x""\n"""\n',
+    'a"b,c""d\n',
+])
+def test_mark_empty_values_leaves_alone_text_with_no_empty_quoted_cell(text):
+    assert mark_empty_values(text) is None
+
+
+@pytest.mark.parametrize("value,marked_value,expected", [
+    ("", "", None),          # sent as nothing: absent
+    ("", "x", ""),           # sent as "": an empty string
+    (" x ", " x ", " x "),
+    ([], [], []),
+])
+def test_restore_empty_values_tells_an_empty_string_from_no_value(value, marked_value, expected):
+    record = {"h": value}
+    assert restore_empty_values(record, {"h": marked_value}) == {"h": expected}
+
+
+def test_restore_empty_values_without_a_marked_record_reads_every_empty_cell_as_absent():
+    assert restore_empty_values({"h": "", "v": "a"}, None) == {"h": None, "v": "a"}
+
+
+def _read_back(text):
+    """``text`` (header first) read the way the command reads a chunk."""
+    def parse(body):
+        reader = csv.reader(io.StringIO(body))
+        header = next(reader)
+        return [dict(zip(header, row)) for row in reader]
+
+    marked = mark_empty_values(text)
+    records = parse(text)
+    marks = [None] * len(records) if marked is None else parse(marked)
+    assert len(records) == len(marks)
+    return [restore_empty_values(r, m) for r, m in zip(records, marks)]
+
+
+def test_values_written_and_read_back_are_the_ones_that_went_in():
+    generator = random.Random(415)
+    alphabet = ["a", "x", " ", "\t", ",", '"', "\n", "\r", "$", "\u00a0", "\ue000"]
+
+    def value():
+        kind = generator.randrange(6)
+        if kind == 0:
+            return None
+        if kind == 1:
+            return ""
+        return "".join(generator.choice(alphabet) for _ in range(generator.randrange(1, 6)))
+
+    fields = ["f0", "f1", "f2", " g "]
+    for _ in range(300):
+        rows = [{name: value() for name in fields} for _ in range(generator.randrange(1, 5))]
+        lines = [csv_line(fields)] + [csv_line([row[name] for name in fields]) for row in rows]
+        text = "".join(line + "\r\n" for line in lines)
+        assert _read_back(text) == rows, repr(text)
+
+
+@pytest.mark.parametrize("text", [
+    '"' * 5000000,
+    '"' + '""' * 2500000,
+    'h\n' + ',""' * 300000,
+    ',"' * 2500000,
+], ids=["quotes", "unterminated", "many-empty-cells", "many-openings"])
+def test_mark_empty_values_on_hostile_text_is_quick(text):
+    with _time_limit():
+        mark_empty_values(text)
+
+
+def test_csv_line_on_a_hostile_value_is_quick():
+    # Sized to take a fraction of the limit on a busy host, and still far over
+    # it for anything quadratic.
+    with _time_limit():
+        csv_line([" " * 1000000 + "x", "x" + " " * 1000000, "x" * 1000000])
+
+
+def test_fill_keeps_an_empty_and_an_absent_group_value_apart():
+    records = [
+        {"_time": "0", "host": "", "n": "1"},
+        {"_time": "0", "host": None, "n": "2"},
+        {"_time": "7200", "host": "a", "n": "3"},
+    ]
+    result = fill(records, ["host"], span=3600)
+    assert result.series_count == 3
+    by_time = {}
+    for record in result.records:
+        by_time.setdefault(record["_time"], []).append(record.get("host", "<absent>"))
+    assert by_time["3600"] == ["<absent>", "", "a"]
+    assert by_time["7200"] == ["<absent>", "", "a"]
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_fill_orders_empty_and_absent_series_the_same_way_in_every_bucket(flip):
+    # Both sort as "", so without a tie-break each bucket kept whatever order
+    # its rows happened to arrive or be synthesised in.
+    first = [
+        {"_time": "0", "host": "", "n": "1"},
+        {"_time": "0", "host": None, "n": "2"},
+    ]
+    later = [
+        {"_time": "7200", "host": "", "n": "3"},
+        {"_time": "7200", "host": None, "n": "4"},
+    ]
+    if flip:
+        later.reverse()
+    result = fill(first + later, ["host"], span=3600)
+    assert [(r["_time"], r.get("host")) for r in result.records] == [
+        (moment, host) for moment in ("0", "3600", "7200") for host in (None, "")
+    ]
+
+
+@pytest.mark.parametrize("value", [" a ", "a ", " ", "\tb"])
+def test_fill_gives_filled_rows_the_series_exact_value(value):
+    records = [
+        {"_time": "0", "host": value, "n": "1"},
+        {"_time": "7200", "host": "other", "n": "2"},
+    ]
+    result = fill(records, ["host"], span=3600)
+    filled = [r for r in result.records if r["_time"] == "3600"]
+    assert sorted(r["host"] for r in filled) == sorted([value, "other"])
+
+
+def test_fill_with_an_empty_fillvalue_leaves_no_value_on_filled_rows():
+    records = [{"_time": "0", "host": "a", "n": "1"}, {"_time": "7200", "host": "a", "n": "2"}]
+    result = fill(records, ["host"], span=3600, fillvalue="")
+    filled = result.records[1]
+    assert filled["_time"] == "3600" and "n" in filled and filled["n"] is None
+
+
+def test_fill_keeps_the_spaces_of_a_fillvalue():
+    records = [{"_time": "0", "host": "a", "n": "1"}, {"_time": "7200", "host": "a", "n": "2"}]
+    assert fill(records, ["host"], span=3600, fillvalue=" - ").records[1]["n"] == " - "

@@ -797,8 +797,8 @@ def test_mvsort_before_the_command_makes_both_orders_one_series(search):
 # `stats ... by _time h` sorts the by values as text, byte by byte (observed on the dev
 # Splunk: "9","10","2" come out 10, 2, 9). The command keeps that order in every bucket, so
 # these tests compare it with stats on the same input instead of restating a list, and the
-# first one also pins the literal order the README names. No empty or space-padded values: they
-# do not come back as they went in (separate issue), which would fail these for another reason.
+# first one also pins the literal order the README names. Empty and space-padded values are
+# further down, with the rest of what must come back as it went in.
 
 def _order_input(count, evals):
     """Every value at T0, and the last row again at T0+2h: the bucket in between is all filled
@@ -1745,3 +1745,154 @@ def test_an_off_grid_search_that_also_hits_a_limit_shows_only_the_error(splunk):
     body = _run(splunk, spl)
     assert "not a whole number" not in _texts(body), body
     assert "maxbuckets" in _texts(body) or "time buckets" in _texts(body), body
+
+
+# ---------------------------------------------------------------------------
+# Spaces, empty strings and absent fields come back as they went in (#415).
+# Values are shown between [ ] by eval, so nothing on the way to the test can
+# alter them unseen, and an absent one reads <null>.
+# ---------------------------------------------------------------------------
+
+def _show(*fields):
+    return "".join(
+        ' | eval %s_shown=if(isnull(%s), "<null>", "[".%s."]"), %s_len=coalesce(len(%s), -1)'
+        % (f, f, f, f, f) for f in fields)
+
+
+# One row per value in v; h names the row. m is a multivalue with blank and
+# empty members.
+AWKWARD_ROWS = (
+    "| makeresults count=14 | streamstats count as n "
+    "| eval _time=%d, h=\"h\".n, v=case("
+    "n==1, \" x \", n==2, \"\", n==3, null(), n==4, urldecode(\"%%09t%%09\"), "
+    "n==5, \"a,b \", n==6, \" q\\\"r \", n==7, \"p$q \", n==8, urldecode(\"c%%0Dd\"), "
+    "n==9, urldecode(\"e%%0Af\"), n==10, urldecode(\"%%C2%%A0n%%C2%%A0\"), "
+    "n==11, \" \", n==12, \"$a$;$b$\", n==13, \"\\\"\\\"\", n==14, \",\\\"\\\",\"), "
+    "m=mvappend(\" a \", \"\", \"b \"), _raw=\"  raw \".n.\"  \" "
+    "| fields - n" % T0
+)
+
+
+def test_real_rows_come_back_with_the_same_spaces_empty_strings_and_absent_fields(search):
+    show = (_show("v") + ' | eval m_shown="[".mvjoin(m, "|")."]", m_count=mvcount(m), '
+                         'raw_shown="["._raw."]" '
+                         '| table h v_shown v_len m_shown m_count raw_shown')
+    without = search(AWKWARD_ROWS + show)
+    with_command = search(AWKWARD_ROWS + " | fillcontinuous span=1h by h" + show)
+
+    by_h = {row["h"]: row for row in with_command}
+    assert len(with_command) == len(without) == 14, with_command
+    assert by_h == {row["h"]: row for row in without}
+    # The input really is what the test says it is.
+    assert (by_h["h1"]["v_shown"], by_h["h1"]["v_len"]) == ("[ x ]", "3"), by_h["h1"]
+    assert (by_h["h2"]["v_shown"], by_h["h2"]["v_len"]) == ("[]", "0"), by_h["h2"]
+    assert (by_h["h3"]["v_shown"], by_h["h3"]["v_len"]) == ("<null>", "-1"), by_h["h3"]
+    assert by_h["h1"]["m_shown"] == "[ a ||b ]", by_h["h1"]
+    assert by_h["h1"]["raw_shown"] == "[  raw 1  ]", by_h["h1"]
+
+
+def test_a_field_name_with_edge_spaces_is_kept(search):
+    rows = search(
+        "| makeresults | eval _time=%d, h=\"a\", v=\"1\" | rename v as \" c \" "
+        "| fillcontinuous span=1h by h | foreach * [ eval names=mvappend(names, \"[<<FIELD>>]\") ] "
+        "| eval names=mvjoin(names, \"\") | table names" % T0)
+    assert "[ c ]" in rows[0]["names"], rows
+
+
+# Five series at T0 and a lone real row for "a" at T0+2h: four or five filled
+# rows in each later bucket.
+EDGE_SERIES = (
+    "| makeresults count=6 | streamstats count as n "
+    "| eval _time=%d + if(n==6, 7200, 0), "
+    "h=case(n==1, \" a\", n==2, \"a\", n==3, \"a \", n==4, \"\", n==6, \"a\"), count=n "
+    "| fields - n" % T0
+)
+EDGE_VALUES = ["<null>", "[]", "[ a]", "[a]", "[a ]"]
+
+
+def _by_time(rows):
+    out = {}
+    for row in rows:
+        out.setdefault(int(float(row["epoch"])) - T0, []).append(row["h_shown"])
+    return out
+
+
+def test_series_differing_by_edge_spaces_or_empty_and_absent_are_each_filled(search):
+    rows = search(EDGE_SERIES + " | fillcontinuous span=1h by h" + _show("h")
+                  + " | eval epoch=_time | table epoch h_shown count")
+    by_time = _by_time(rows)
+    assert set(by_time) == {0, 3600, 7200}, rows
+    assert sorted(by_time[0]) == sorted(EDGE_VALUES), rows
+    # Every series once in each bucket, with its own value, in one order.
+    assert by_time[3600] == by_time[7200], rows
+    assert sorted(by_time[3600]) == sorted(EDGE_VALUES), rows
+    assert by_time[3600].index("<null>") < by_time[3600].index("[]"), rows
+    assert sorted(r["count"] for r in rows) == sorted(["1", "2", "3", "4", "5", "6"] + ["0"] * 9)
+
+
+def test_edge_space_and_empty_values_keep_the_stats_order_in_every_bucket(search):
+    base = _order_input(
+        8, 'h=case(n==1,"a ",n==2,"a",n==3," a",n==4,"",n==5,urldecode("%09a"),'
+           'n==6,"B",n==7," ",true(),"a") | stats count by _time h')
+    show = _show("h") + " | eval epoch=_time | table epoch h_shown"
+    stats_order = _by_time(search(base + show))[0]
+    assert stats_order == ["[]", "[\ta]", "[ ]", "[ a]", "[B]", "[a]", "[a ]"]
+
+    by_time = _by_time(search(base + " | fillcontinuous span=1h by h" + show))
+    assert by_time == {0: stats_order, 3600: stats_order, 7200: stats_order}
+
+
+@pytest.mark.parametrize("merge,values", [
+    # The two ways the README gives to make such series one again.
+    ("eval h=trim(h)", ["<null>", "[]", "[a]"]),
+    ('eval h=coalesce(h, "")', ["[]", "[ a]", "[a]", "[a ]"]),
+])
+def test_the_readmes_ways_to_merge_such_series_work_through_stats(search, merge, values):
+    rows = search(EDGE_SERIES + " | %s | stats sum(count) as count by _time, h" % merge
+                  + " | fillcontinuous span=1h by h" + _show("h")
+                  + " | eval epoch=_time | table epoch h_shown count")
+    by_time = _by_time(rows)
+    # stats drops the rows with no h at all, which trim leaves absent.
+    expected = [v for v in values if v != "<null>"]
+    assert sorted(by_time[3600]) == sorted(expected), rows
+
+
+@pytest.mark.parametrize("fillvalue,shown,length", [
+    (" - ", "[ - ]", "3"),
+    (" ", "[ ]", "1"),
+    ("", "<null>", "-1"),
+])
+def test_a_fillvalue_keeps_its_spaces_and_an_empty_one_is_null(search, fillvalue, shown, length):
+    rows = search(SPARSE + ' | fillcontinuous span=1h fillvalue="%s" by host' % fillvalue
+                  + _show("count") + " | eval epoch=_time | table epoch host count_shown count_len")
+    filled = [r for key, r in _grid(rows).items() if key not in REAL_KEYS]
+    assert len(filled) == 3, rows
+    assert {(r["count_shown"], r["count_len"]) for r in filled} == {(shown, length)}, filled
+
+
+def test_spaces_empty_strings_and_absent_fields_survive_a_multi_chunk_result(search):
+    """60,000 rows, so more than one input and output chunk.
+
+    makeresults alone stops at 50,000 rows, hence the mvexpand.
+    """
+    base = (
+        "| makeresults count=30000 | eval k=mvrange(0,2) | mvexpand k "
+        "| streamstats count as n "
+        "| eval _time=%d + 3600*(n%%2), h=\"h\".floor((n-1)/2), "
+        "v=case(n%%3==0, \"\", n%%3==1, \" v \") | fields - n k " % T0
+    )
+    kinds = (' | eval kind=case(isnull(v), "absent", v=="", "empty", v==" v ", "spaced", '
+             'true(), "other") | stats count by kind')
+    without = {r["kind"]: r["count"] for r in search(base + kinds)}
+    with_command = {r["kind"]: r["count"]
+                    for r in search(base + "| fillcontinuous span=1h by h" + kinds)}
+    assert without == {"absent": "20000", "empty": "20000", "spaced": "20000"}
+    assert with_command == without
+
+
+def test_splunk_turns_a_carriage_return_and_line_feed_into_a_line_feed(search):
+    """What the README says is not kept. The command is given both characters."""
+    rows = ("| makeresults | eval _time=%d, h=\"a\", v=urldecode(\"a%%0D%%0Ab\")" % T0)
+    show = " | eval v_len=len(v) | table v_len"
+    assert search(rows + show)[0]["v_len"] == "4"
+    assert search(rows + " | fillcontinuous span=1h by h" + show)[0]["v_len"] == "3"

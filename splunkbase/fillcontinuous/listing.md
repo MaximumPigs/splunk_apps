@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.30.
+Last reviewed against app version 1.1.31.
 
 
 ===============================================================================
@@ -213,7 +213,8 @@ index=web
 A gap in a CPU reading means "not measured", not "zero", so the filled rows say
 so. `fillvalue` writes the literal text you give it, so `fillvalue="null"`
 produces the four characters `null` rather than an actual null - use `""` if you
-want the field genuinely empty.
+want the field genuinely empty, with no value at all. From 1.1.31 spaces at
+either end of the text are kept.
 
 **Cover the whole window, including buckets with no events at all**
 
@@ -257,7 +258,9 @@ where the search has no such window.
   stepping them as seconds would silently misalign the buckets.
 - **Output is ordered by _time, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
-  `2`, and upper case before lower case. For numbers in numeric order, add
+  `2`, and upper case before lower case. Of two series that differ only in one
+  having no value where the other has an empty string, the one with no value
+  comes first. For numbers in numeric order, add
   `| sort 0 _time num(<field>)` after the command.
 
 ### Things worth knowing
@@ -297,7 +300,18 @@ where the search has no such window.
   field, or lists the fields the rows have, instead of merging every series into
   one.
 - A group-by field absent from some real rows stays absent on added rows for that
-  series, rather than being invented as an empty string.
+  series, rather than being invented as an empty string. A series whose value is
+  an empty string gets the empty string.
+- From 1.1.31, values come back as they arrived: the spaces and tabs at their
+  start and end are kept, an empty string stays an empty string and an absent
+  field stays absent. Earlier versions could trim the spaces, and returned an empty
+  string as absent. Splunk itself turns a carriage return followed by a line feed,
+  inside a value, into a line feed.
+- Group-by values that differ only by such spaces are separate series, and so are
+  an empty string and an absent value. Before 1.1.31 the last two were one series,
+  so a search with both can now return more rows. To make such values one series,
+  use `eval host=trim(host)` or `eval host=coalesce(host, "")` before
+  `stats`.
 - A group-by field holding several values is one series made of all its values
   in their order, so `a` then `b` and `b` then `a` are two series. Use
   `eval host=mvsort(host)` first to treat them as one.
