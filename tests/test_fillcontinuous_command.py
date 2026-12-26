@@ -233,6 +233,10 @@ def test_prepare_rejects_a_calendar_span(command):
     # error_exit writes the message and terminates the command.
     with pytest.raises(SystemExit):
         command.prepare()
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1, command.messages
+    assert errors[0].endswith(
+        "| bin _time span=1mon | stats sum(count) as count by _time host"), errors
 
 
 def test_prepare_accepts_a_fixed_width_span(command):

@@ -103,8 +103,8 @@ _FIELD_NAME = re.compile(r"[_.a-zA-Z-][_.a-zA-Z0-9-]*\Z")
 # digits with a ValueError, 3.9 would spend time converting them.
 _MAX_LIMIT_CHARS = 20
 
-# How much of a refused value a message repeats.
-_SHOWN_CHARS = 40
+# How much of a refused value a message repeats, in UTF-8 bytes: see _size.
+_SHOWN_BYTES = 40
 
 _FIELD_CHARS = "letters, digits, _, . and -, not starting with a digit"
 
@@ -127,9 +127,6 @@ _UNIT_SECONDS = {
     "w": 604800, "week": 604800, "weeks": 604800,
 }
 
-# Rejected rather than approximated: a month and a year have no constant length,
-# so stepping them as a fixed number of seconds would drift out of alignment
-# with Splunk's own calendar binning and silently produce wrong buckets.
 # Dimensionless slack for a bucket count, as opposed to the tolerance used when
 # comparing timestamps. Keeps an exact multiple such as 300/100 from flooring to
 # 2 because the division landed on 2.9999999996.
@@ -146,11 +143,16 @@ _DAY_SECONDS = 86400
 # rounding a gap to a whole number of spans is never ambiguous.
 _MAX_CLOCK_SHIFT = 7200
 
-_CALENDAR_UNITS = frozenset([
-    "mon", "month", "months",
-    "q", "qtr", "qtrs", "quarter", "quarters",
-    "y", "yr", "yrs", "year", "years",
-])
+# Rejected rather than approximated: a month and a year have no constant length,
+# so stepping them as a fixed number of seconds would drift out of alignment
+# with Splunk's own calendar binning and silently produce wrong buckets. Each
+# unit maps to the span the refusal advises binning by, never the typed one: bin
+# returns no rows and no message for spans such as 13mon or 5q.
+_CALENDAR_UNITS = {
+    "mon": "1mon", "month": "1mon", "months": "1mon",
+    "q": "1q", "qtr": "1q", "qtrs": "1q", "quarter": "1q", "quarters": "1q",
+    "y": "1y", "yr": "1y", "yrs": "1y", "year": "1y", "years": "1y",
+}
 
 FillResult = collections.namedtuple(
     "FillResult",
@@ -183,11 +185,17 @@ def field_names(records):
 class FillContinuousError(ValueError):
     """A user-facing configuration or input error, safe to show in SPL.
 
-    Keep the text under 256 characters: splunkd cuts a search command's error
-    there (observed on the dev Splunk, a message ended mid-word at 256), so
+    Keep the text under 256 bytes: splunkd cuts a search command's error there
+    (observed on the dev Splunk, a message ended mid-word at 256, and one with
+    Arabic digits, two bytes each, after 215 characters), so
     whatever follows, usually the advice, never reaches the person. The unit
     suite holds every refusal to that, with the longest value it echoes.
     """
+
+
+def _size(text):
+    """The length of ``text`` as splunkd counts it for the cut: UTF-8 bytes."""
+    return len(text.encode("utf-8", "replace"))
 
 
 def shown(text):
@@ -195,11 +203,13 @@ def shown(text):
 
     The value is whatever the person (or a dashboard token) typed, so it can be
     thousands of characters long or hold newlines. A message repeats enough of
-    it to recognise (``-24h@h``) and no more.
+    it to recognise (``-24h@h``) and no more. The cut is counted in bytes, as
+    splunkd's is, and never leaves part of a character.
     """
     text = "".join(c if c.isprintable() else "?" for c in str(text))
-    if len(text) > _SHOWN_CHARS:
-        text = text[:_SHOWN_CHARS] + "..."
+    if _size(text) > _SHOWN_BYTES:
+        kept = text.encode("utf-8", "replace")[:_SHOWN_BYTES]
+        text = kept.decode("utf-8", "ignore") + "..."
     return text
 
 
@@ -314,7 +324,7 @@ def bare_field_tokens(args, raw_args, fieldnames):
 
 # The most of an error splunkd shows (see FillContinuousError): a refusal of
 # options is built to fit, so the list of options, which comes last, is seen.
-_MESSAGE_CHARS = 255
+_MESSAGE_BYTES = 255
 
 # What splunklib's own options take. They are the only ones refused while the
 # arguments are read (the command's own options are checked in prepare()), so
@@ -343,7 +353,7 @@ def refused_options_message(refused, valid, also=()):
     Unknown names are reported before illegal values, as the command's other
     refusals report only the first wrong option: both in one message would not
     fit in what splunkd shows. As many refusals are named as fit in
-    ``_MESSAGE_CHARS`` with the advice, and the rest are counted.
+    ``_MESSAGE_BYTES`` with the advice, and the rest are counted.
 
     The name and value are whatever was typed, so they are cleaned and cut by
     ``shown`` like every other echoed value. The caller must pass the result to
@@ -376,7 +386,7 @@ def refused_options_message(refused, valid, also=()):
             parts.append(part)
         head = "Illegal value%s: " % ("s" if len(parts) > 1 else "")
         tail = "."
-    return head + _fitted(parts, _MESSAGE_CHARS - len(head) - len(tail)) + tail
+    return head + _fitted(parts, _MESSAGE_BYTES - _size(head) - _size(tail)) + tail
 
 
 def is_bare_file_name(value):
@@ -397,7 +407,7 @@ def is_bare_file_name(value):
 
 
 def _fitted(parts, room):
-    """``parts`` joined, as many as fit in ``room`` with a count of the rest.
+    """``parts`` joined, as many as fit in ``room`` bytes with a count of the rest.
 
     The first is always named: one cut value and its suggestion fit by design,
     which the unit suite holds with the longest name and value.
@@ -405,7 +415,7 @@ def _fitted(parts, room):
     named = parts[:1]
     for part in parts[1:]:
         left = len(parts) - len(named) - 1
-        if len(", ".join(named + [part]) + _more(left)) > room:
+        if _size(", ".join(named + [part]) + _more(left)) > room:
             break
         named.append(part)
     return ", ".join(named) + _more(len(parts) - len(named))
@@ -589,8 +599,10 @@ def check_range_order(range_start, range_end, search_bounds=()):
     """
     if range_start is None or range_end is None or range_end > range_start:
         return
-    start_text = shown(_format_number(range_start))
-    end_text = shown(_format_number(range_end))
+    # 32 characters: longer than any time a search can have, and short enough
+    # that every message below fits what splunkd shows.
+    start_text = _cut(_format_number(range_start), 32)
+    end_text = _cut(_format_number(range_end), 32)
     if "start" in search_bounds and "end" in search_bounds:
         raise FillContinuousError(
             "fillcontinuous start=earliest end=latest: the search's latest time "
@@ -614,7 +626,7 @@ def check_range_order(range_start, range_end, search_bounds=()):
         "fillcontinuous end=%s is not later than start=%s, so the range covers "
         "no time (end= is exclusive); swap them if they were given the wrong "
         "way round."
-        % (shown(_format_number(range_end)), shown(_format_number(range_start)))
+        % (end_text, start_text)
     )
 
 
@@ -789,10 +801,10 @@ def parse_span(text):
 
     if unit in _CALENDAR_UNITS:
         raise FillContinuousError(
-            "Span '%s' uses a calendar unit. fillcontinuous supports fixed-width "
-            "spans only (us, ms, cs, ds, s, m, h, d, w), because months, quarters and "
-            "years have no constant length and stepping them as seconds would "
-            "misalign the generated buckets against Splunk's calendar binning." % (shown(text),)
+            "Span '%s' uses a calendar unit, not a fixed width (us, ms, cs, ds, s, m, h, d, w). "
+            "For counts and sums, fill at span=1d, then add for example "
+            "| bin _time span=%s | stats sum(count) as count by _time host"
+            % (shown(text), _CALENDAR_UNITS[unit])
         )
 
     if unit not in _UNIT_SECONDS:
@@ -1686,7 +1698,7 @@ def check_group_fields_present(group_fields, seen, candidates):
     Every missing field is named in the one message, each with its closest
     candidate. When one has none, the fields the rows do have are listed, as
     many as fit: that list is what the person needs to correct it. The text is
-    kept to what splunkd shows (``_MESSAGE_CHARS``), the advice last.
+    kept to what splunkd shows (``_MESSAGE_BYTES``), the advice last.
     """
     missing = []
     for field in group_fields:
@@ -1733,20 +1745,19 @@ def check_group_fields_present(group_fields, seen, candidates):
     advice = ""
     if quoted_parts:
         # _fitted always names the first part, and says how many it left out.
-        base = (len(head) + len(parts[0]) + len(_more(len(parts) - 1))
-                + len(middle) + len(check))
+        base = _size(head + parts[0] + _more(len(parts) - 1) + middle + check)
         advice = _quote_advice(
-            group_fields, candidates, lambda form: base + len(form) <= _MESSAGE_CHARS)
+            group_fields, candidates, lambda form: base + _size(form) <= _MESSAGE_BYTES)
     named = _fitted(
-        parts, _MESSAGE_CHARS - len(head) - len(middle) - len(advice) - len(check))
+        parts, _MESSAGE_BYTES - _size(head + middle + advice + check))
     text = head + named + middle + advice
     if unmatched and candidates:
-        room = _MESSAGE_CHARS - len(text) - len(" The rows have: .")
+        room = _MESSAGE_BYTES - _size(text + " The rows have: .")
         listed = "%s The rows have: %s." % (
             text, _fitted([shown_field(name) for name in candidates], room))
         # _fitted always names the first field; when even that does not fit
         # beside long names, the general advice is what is left room for.
-        if len(listed) <= _MESSAGE_CHARS:
+        if _size(listed) <= _MESSAGE_BYTES:
             check = listed[len(text):]
     text += check
     raise FillContinuousError(text)

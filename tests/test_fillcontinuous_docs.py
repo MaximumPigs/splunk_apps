@@ -224,3 +224,27 @@ def test_the_order_docs_say_text_order_like_stats_and_how_to_get_numeric_order()
         assert "then by the group-by values** as text, field by field" in text, path
         assert "`10` comes before `2`" in text, path
         assert "`| sort 0 _time num(<field>)`" in text, path
+
+
+@pytest.mark.parametrize("path", [
+    ("apps", "fillcontinuous", "README.md"),
+    ("splunkbase", "fillcontinuous", "listing.md"),
+])
+def test_the_published_texts_give_a_calendar_search_that_fills_by_day_first(path):
+    # "Fill at a fixed span" over month bins added rows on 31 January and 31 May
+    # (#429), so the advice is the whole search, with what it cannot rebuild.
+    text = " ".join(read(*path).split())
+    assert ("| bin _time span=1d | stats count by _time, host "
+            "| fillcontinuous span=1d by host | bin _time span=1mon "
+            "| stats sum(count) as count by _time, host") in text
+    assert "fill at a fixed span" not in text
+    assert "counts and sums" in text
+    assert "a distinct count cannot be rebuilt" in text
+    # Not "the first row": bin gives rows sorted newest first the same quarters.
+    assert "Splunk counts quarters from the earliest row's month" in text
+
+
+def test_the_search_assistant_says_how_to_get_calendar_totals():
+    text = " ".join(read("apps", "fillcontinuous", "default", "searchbnf.conf")
+                    .replace("\\\n", " ").split())
+    assert "For monthly counts or sums, fill at span=1d, then bin by month and sum." in text

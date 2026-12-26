@@ -15,6 +15,7 @@ import signal
 import pytest
 
 from fillcontinuous_core import (
+    _CALENDAR_UNITS,
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     FillContinuousError,
@@ -92,6 +93,48 @@ def test_parse_span_names_us_among_the_units_it_takes():
     with pytest.raises(FillContinuousError) as excinfo:
         parse_span("1mon")
     assert "(us, ms, cs, ds, s, m, h, d, w)" in str(excinfo.value)
+
+
+# What the refusal advises for each calendar unit (#429). bin returns no rows and
+# no message for spans such as 13mon or 5q, so the typed value is never repeated.
+_CALENDAR_ADVICE = {
+    "1mon": ["mon", "month", "months"],
+    "1q": ["q", "qtr", "qtrs", "quarter", "quarters"],
+    "1y": ["y", "yr", "yrs", "year", "years"],
+}
+
+
+def _advice(advised):
+    return "| bin _time span=%s | stats sum(count) as count by _time host" % advised
+
+
+def test_every_calendar_unit_the_command_knows_has_an_advised_span_here():
+    listed = [unit for units in _CALENDAR_ADVICE.values() for unit in units]
+    assert sorted(listed) == sorted(_CALENDAR_UNITS)
+
+
+@pytest.mark.parametrize("advised,unit", [
+    (advised, unit) for advised, units in _CALENDAR_ADVICE.items() for unit in units])
+@pytest.mark.parametrize("magnitude", ["1", "0" * 300 + "1", "9" * 400],
+                         ids=["one", "300-zeros", "400-nines"])
+def test_a_calendar_refusal_is_whole_and_ends_with_the_search_to_add(
+        advised, unit, magnitude):
+    # splunkd shows about 255 characters of a command's error, so the advice,
+    # which is last, was the part that got cut.
+    for typed in (magnitude + unit, magnitude + unit.upper()):
+        text = _refusal(parse_span, typed)
+        assert len(text) < _SPLUNKD_MESSAGE_LIMIT, (len(text), text)
+        assert "calendar unit" in text and "(us, ms, cs, ds, s, m, h, d, w)" in text
+        assert "fill at span=1d" in text and "counts and sums" in text, text
+        assert text.endswith(_advice(advised)), text
+
+
+@pytest.mark.parametrize("typed,advised", [
+    ("13mon", "1mon"), ("1.5mon", "1mon"), ("5q", "1q"), ("100y", "1y")])
+def test_a_calendar_refusal_never_advises_a_span_bin_returns_nothing_for(typed, advised):
+    text = _refusal(parse_span, typed)
+    assert text.startswith("Span '%s' " % typed), text
+    assert text.endswith(_advice(advised)), text
 
 
 def test_parse_span_reads_bare_m_as_minutes_not_months():
@@ -1874,6 +1917,32 @@ def test_the_range_order_refusal_fits_what_splunkd_shows():
     assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
 
 
+@pytest.mark.parametrize("bounds,advice", [
+    ((), "swap them if they were given the wrong way round."),
+    (("start",), "Give a later end=, or pick a time range that starts earlier."),
+    (("end",), "Give an earlier start=, or pick a time range that ends later."),
+    (("start", "end"), "Pick a time range that ends after it starts."),
+])
+@pytest.mark.parametrize("start,end", [
+    (1.7e308, -1.7e308), (1.797e308, 1.797e308), (-1.7e308, -1.797e308),
+    (-1.797e308, -1.797e308),
+])
+def test_every_range_order_refusal_is_whole_for_any_finite_times(
+        bounds, advice, start, end):
+    text = _refusal(check_range_order, start, end, bounds)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, (len(text), text)
+    assert text.endswith(advice), text
+    # All four forms show a time the same way: its first 29 characters.
+    for value in (start, end):
+        assert str(int(value))[:29] + "..." in text, text
+        assert str(int(value))[:30] not in text, text
+
+
+def test_a_time_a_search_can_have_is_shown_whole_in_the_range_refusal():
+    text = _refusal(check_range_order, 1767225600.123456, 1767225600.123455)
+    assert "start=1767225600.123456" in text and "end=1767225600.123455" in text
+
+
 # Review of item 269: every message that echoes a value it was given, not only
 # the new option parsers, stays inside what splunkd shows.
 @pytest.mark.parametrize("start,end", [
@@ -1886,6 +1955,73 @@ def test_the_range_order_refusal_cuts_huge_bounds(start, end):
 
 
 _LONG_NAME = "a" * 300
+
+
+# splunkd counts the cut in UTF-8 bytes: on the dev Splunk a calendar refusal of
+# 246 characters that echoed 40 Arabic digits (two bytes each) ended at
+# "| stats sum". These texts take 2, 3 and 4 bytes a character.
+_WIDE = ["\u00e9" * 300, "\u5e97\u8217" * 150, "\U0001f600" * 300]
+_OPTIONS = ["span", "fillvalue", "marker", "start", "end", "maxbuckets", "maxrows", "by"]
+
+
+def _bytes(text):
+    return len(text.encode("utf-8"))
+
+
+@pytest.mark.parametrize("wide", _WIDE, ids=["2-byte", "3-byte", "4-byte"])
+@pytest.mark.parametrize("refuse,ending", [
+    (lambda wide: _refusal(parse_range_bound, "start", wide), "return start]"),
+    (lambda wide: _refusal(parse_limit, "maxrows", wide, 1000000), "not raise it."),
+    (lambda wide: _refusal(parse_field_name, "marker", wide + " y"), "marker=was_filled."),
+    (lambda wide: _refusal(parse_field_list, wide + " y"), 'by "Cost Center"'),
+    (lambda wide: _refusal(check_marker, "__mv_" + wide, ["host"]), "marker=was_filled."),
+    (lambda wide: _refusal(check_marker, wide, [wide]), "marker=was_filled."),
+    (lambda wide: _refusal(
+        fill, [{"_time": "0", "host": "a", wide: "1"}], ["host"], 3600, "0", None, None,
+        wide), "before this command."),
+    (lambda wide: refused_options_message([("unknown", wide, wide)] * 3, _OPTIONS),
+     "maxrows, by."),
+], ids=["start", "maxrows", "marker", "by", "marker-mv", "marker-by", "marker-taken",
+        "options"])
+def test_a_refusal_that_echoes_non_ascii_text_fits_in_bytes(wide, refuse, ending):
+    text = refuse(wide)
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+    assert text.rstrip().endswith(ending), text
+
+
+@pytest.mark.parametrize("digit", ["\u0663", "\U0001d7d7"], ids=["2-byte", "4-byte"])
+def test_a_calendar_refusal_with_non_ascii_digits_fits_in_bytes(digit):
+    text = _refusal(parse_span, digit * 300 + "mon")
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+    assert text.endswith(_advice("1mon")), text
+
+
+def test_an_echoed_value_is_cut_between_characters_not_inside_one():
+    # 40 bytes are 13 whole three-byte characters and a third of the next.
+    assert shown("\u5e97" * 14) == "\u5e97" * 13 + "..."
+    assert shown("\u5e97" * 13) == "\u5e97" * 13
+    assert shown("a" * 40) == "a" * 40
+    assert shown("a" * 41) == "a" * 40 + "..."
+    # Half a surrogate pair cannot be encoded; it is replaced, not raised on.
+    assert shown("\ud800" * 41) == "?" * 40 + "..."
+
+
+_WIDE_NAMES = ["\u5e97\u8217\u30b3\u30fc\u30c9%d" % n for n in range(30)]
+
+
+@pytest.mark.parametrize("missing,candidates,ending", [
+    (["zone"], _WIDE_NAMES, " more."),
+    (_WIDE_NAMES, [], "Check the spelling and case."),
+    (["'" + "\u5e97" * 12, "\u540d" * 12 + "'"], ["\u5e97" * 12 + " " + "\u540d" * 12],
+     'Use double quotes: by "Cost Center".'),
+    # No room for even one of the rows' fields, so the general advice stays.
+    (["\u5e97" * 12, "\u540d" * 12, "\u8217" * 12], ["\U0001f600" * 10],
+     "Check the spelling and case."),
+], ids=["fields-listed", "many-missing", "quoting-slip", "no-room-for-a-field"])
+def test_the_missing_field_refusal_fits_in_bytes(missing, candidates, ending):
+    text = _refusal(check_group_fields_present, missing, set(), candidates)
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+    assert text.endswith(ending), text
 
 
 @pytest.mark.parametrize("marker,group", [

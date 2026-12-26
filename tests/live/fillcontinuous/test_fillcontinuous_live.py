@@ -7,6 +7,7 @@ Input is synthesised with makeresults, so no index or seed data is needed.
 
 import re
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -614,6 +615,78 @@ def _command_message(text):
     prefix = "Error in 'fillcontinuous' command: "
     assert prefix in text, text
     return text.split(prefix, 1)[1]
+
+
+# ---------------------------------------------------------------------------
+# Calendar spans: refused, with a search that gives the months (#429)
+# ---------------------------------------------------------------------------
+
+def _events_at(*times):
+    """One event of host a at each epoch."""
+    cases = ", ".join("n==%d, %d" % (n, t) for n, t in enumerate(times, 1))
+    return (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=case(%s), host=\"a\" | table _time host" % (len(times), cases))
+
+
+# 12:00 UTC on 10 January, 12 April, 20 June and 15 October 2026.
+JAN_10, APR_12, JUN_20, OCT_15 = 1768046400, 1775995200, 1781956800, 1792065600
+AS_DATES = " | eval day=strftime(_time, \"%F %T\") | table day count"
+
+
+def _dated_counts(rows):
+    return [(row["day"], row["count"]) for row in rows]
+
+
+def _calendar_refusal(splunk, span):
+    text, rows = _refusal(
+        splunk, _events_at(JAN_10, APR_12) + " | fillcontinuous span=%s by host" % span,
+        tz="UTC")
+    assert rows == [], rows
+    return _command_message(text)
+
+
+@pytest.mark.parametrize("span,advised", [
+    ("1mon", "1mon"), ("13mon", "1mon"), ("1QTRS", "1q"),
+    ("9" * 400 + "years", "1y"), ("\u0663" * 60 + "mon", "1mon")],
+    ids=["1mon", "13mon", "1QTRS", "400-digits", "arabic-digits"])
+def test_a_calendar_span_refusal_is_whole_and_ends_with_the_search_to_add(
+        splunk, span, advised):
+    # splunkd showed this message cut in the middle of a sentence. It counts
+    # bytes: with Arabic digits (two each) the cut came at "| stats sum".
+    text = _calendar_refusal(splunk, span)
+    assert len(text) < 256, (len(text), text)
+    assert text.rstrip().endswith(
+        "| bin _time span=%s | stats sum(count) as count by _time host" % advised), text
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Europe/London"])
+def test_the_search_the_calendar_refusal_advises_gives_every_month(splunk, zone):
+    text = _calendar_refusal(splunk, "1mon")
+    assert "| bin _time" in text, text
+    advised = text[text.index("| bin _time"):].rstrip()
+    rows = splunk.oneshot(
+        _events_at(JAN_10, APR_12, JUN_20)
+        + " | bin _time span=1d | stats count by _time host "
+        "| fillcontinuous span=1d by host " + advised + AS_DATES, tz=zone)
+    assert _dated_counts(rows) == [
+        ("2026-0%d-01 00:00:00" % month, count)
+        for month, count in enumerate(["1", "0", "0", "1", "0", "1"], 1)], rows
+
+
+def test_the_readmes_calendar_search_gives_every_quarter(splunk):
+    """The README's own lines, from bin on, with 1q in the last bin as it says."""
+    readme = Path(__file__).resolve().parents[3] / "apps" / APP / "README.md"
+    section = readme.read_text(encoding="utf-8").split(
+        "### Calendar spans are rejected, not approximated", 1)[1]
+    search_text = " ".join(section.split("```spl\n", 1)[1].split("```", 1)[0].split())
+    assert search_text.startswith("index=web | bin _time") and "span=1mon" in search_text
+    pipeline = search_text[len("index=web "):].replace("span=1mon", "span=1q")
+    rows = splunk.oneshot(
+        _events_at(JAN_10, APR_12, OCT_15) + " " + pipeline + AS_DATES, tz="UTC")
+    assert _dated_counts(rows) == [
+        ("2026-%02d-01 00:00:00" % month, count)
+        for month, count in [(1, "1"), (4, "1"), (7, "0"), (10, "1")]], rows
 
 
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
