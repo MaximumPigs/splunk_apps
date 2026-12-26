@@ -828,6 +828,26 @@ def test_saving_an_invalid_form_sends_nothing_and_points_at_the_field(node, tmp_
     assert page["active"]["attrs"]["id"] == "rc-f-name"
 
 
+def test_the_refusal_that_points_at_marked_fields_goes_with_the_last_mark_on_an_account(node, tmp_path):
+    steps = [{"click": ".rc-add"}, HMAC_SELECT, {"click": ".rc-save"}, {"fill": "#rc-f-name", "value": "signer"}]
+    probes = [".rc-form-error", "#rc-f-name-error", "#rc-f-hmac_key-error"]
+    page = configuration(node, tmp_path, steps=steps, probe=probes)
+    assert texts(page, ".rc-form-error") == ["The account was not saved: 2 fields need attention. Each is marked below."]
+    assert texts(page, "#rc-f-name-error") == [""] and texts(page, "#rc-f-hmac_key-error")[0]
+    page = configuration(node, tmp_path, steps=steps + [{"fill": "#rc-f-hmac_key", "value": "the-hmac-key"}], probe=probes)
+    assert page["errors"] == [], failures(page)
+    assert [texts(page, one) for one in probes] == [[""], [""], [""]]
+
+
+def test_a_refusal_by_the_server_stays_when_another_field_of_the_account_is_edited(node, tmp_path):
+    # Also after a refusal of the page's own, whose rule (gone with the last mark) is not the server's.
+    steps = [{"click": ".rc-add"}, {"click": ".rc-save"}, {"fill": "#rc-f-name", "value": "new"}, {"click": ".rc-save"},
+             {"fill": "#rc-f-name", "value": "newer"}]
+    page = configuration(node, tmp_path, steps=steps, post_answers={ACCOUNTS: error("The account store is busy.", 503)},
+                         probe=[".rc-form-error"])
+    assert len(posts(page)) == 1 and texts(page, ".rc-form-error") == ["The account store is busy."]
+
+
 def test_a_new_basic_account_sends_the_typed_password_once_and_shows_it_nowhere(node, tmp_path):
     created = accountscore.to_public("zed", {"authentication": "basic", "username": "zoe"}, {"password"})
     page = configuration(node, tmp_path, steps=[

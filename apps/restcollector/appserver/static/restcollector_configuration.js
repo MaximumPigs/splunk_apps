@@ -603,6 +603,18 @@ require([
         if (!entry) { return; }
         entry.$error.text(message || '');
         entry.$control.attr('aria-invalid', message ? 'true' : 'false');
+        // The page's own refusal only points at the marked fields, so it goes with the last mark. The
+        // server's stays: it says something the page cannot check.
+        if (form.pointsAtMarks && !anyMarked(form)) {
+            form.pointsAtMarks = false;
+            form.$error.text('');
+        }
+    }
+
+    function anyMarked(form) {
+        var found = false;
+        $.each(form.fields, function (key, entry) { if (entry && entry.$error.text()) { found = true; } });
+        return found;
     }
 
     // Re-checks one field as it is typed, never the others: a person is not told about a field
@@ -933,6 +945,7 @@ require([
             $.each(found, function (key, message) { showProblem(form, key, message); });
             form.$error.text('The account was not saved: ' + (keys.length === 1 ? 'one field needs' : keys.length +
                 ' fields need') + ' attention. Each is marked below.');
+            form.pointsAtMarks = true;
             if (form.fields[keys[0]]) { form.fields[keys[0]].$control.focus(); }
             return;
         }
@@ -971,7 +984,7 @@ require([
             account: account, $identity: null, $keyControl: null, $held: Object.create(null),
             mode: mode, name: account ? account.name : '', auth: account ? account.authentication : 'none',
             values: {}, typed: {}, removed: {}, $removals: Object.create(null), named: Object.create(null), heldNamed: Object.create(null), newName: '', newValue: '',
-            held: Object.create(null), fields: Object.create(null), saving: false, initial: ''
+            held: Object.create(null), fields: Object.create(null), saving: false, initial: '', pointsAtMarks: false
         };
         if (!typeOf(form.auth)) { form.auth = schema.types.length ? schema.types[0].id : 'none'; }
         readHeld(form, account);

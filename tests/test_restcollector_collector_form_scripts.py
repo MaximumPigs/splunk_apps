@@ -631,3 +631,125 @@ def test_closed_stays_closed_through_the_json_view_and_is_forgotten_with_the_for
     page = form(node, tmp_path, steps=steps + [{"click": ".rc-cancel"}, {"click": ".rc-add"}], probe=SECTION_PROBES)
     assert page["errors"] == [], failures(page)
     assert len(expanded(page)) == len(SCHEMA["sections"]) and closed(page) == []
+
+
+# ---------------------------------------------------------------- a list with no default (the verbs)
+
+# The settings that show each verb list, the words of its empty choice, and the steps that show it.
+VERBS = {
+    "collect_verb": ("Choose a verb", {"collect_method": "other"}),
+    "discover_verb": ("Choose a discover verb",
+                      {"discover_type": "http_request", "discover_url": URL, "discover_method": "other"}),
+}
+VERB_WORDS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+
+def show_verb(name):
+    """The steps a person takes on a new collector until the verb list is on the screen."""
+    steps = [fill("#rc-f-name", "brand-new"), fill("#rc-f-collect_url", URL)]
+    for setting, word in VERBS[name][1].items():
+        steps.append(choose("#rc-f-" + setting, word) if setting != "discover_url" else fill("#rc-f-" + setting, word))
+    return steps
+
+
+def verb_probes(name):
+    return ["#rc-f-" + name, "#rc-f-%s option" % name, "#rc-f-%s-error" % name]
+
+
+def options(page, name):
+    return [(p["attrs"]["value"], p["text"]) for p in probe(page, "#rc-f-%s option" % name)]
+
+
+@pytest.mark.parametrize("name", sorted(VERBS))
+def test_a_verb_list_with_nothing_chosen_shows_an_empty_choice_and_no_verb(node, tmp_path, name):
+    page = form(node, tmp_path, steps=show_verb(name), probe=verb_probes(name))
+    assert page["errors"] == [], failures(page)
+    assert values(page, "#rc-f-" + name) == [""]
+    assert options(page, name) == [("", VERBS[name][0])] + [(word, word) for word in VERB_WORDS]
+
+
+@pytest.mark.parametrize("button", [".rc-save", ".rc-test"])
+@pytest.mark.parametrize("name", sorted(VERBS))
+def test_save_and_test_ask_for_the_verb_while_the_list_still_shows_that_none_is_chosen(node, tmp_path, name, button):
+    page = form(node, tmp_path, steps=show_verb(name) + [{"click": button}], probe=verb_probes(name))
+    assert page["errors"] == [], failures(page)
+    assert posts(page) == []
+    assert texts(page, "#rc-f-%s-error" % name) == [
+        "%s: is required when %s is other; use one of %s" % (name, name.replace("verb", "method"), ", ".join(VERB_WORDS))]
+    assert page["active"]["attrs"]["id"] == "rc-f-" + name
+    assert values(page, "#rc-f-" + name) == [""]
+
+
+@pytest.mark.parametrize("name", sorted(VERBS))
+def test_get_chosen_first_time_clears_the_message_and_is_saved(node, tmp_path, name):
+    steps = show_verb(name) + [{"click": ".rc-save"}, choose("#rc-f-" + name, "GET")]
+    page = form(node, tmp_path, steps=steps, probe=verb_probes(name))
+    assert texts(page, "#rc-f-%s-error" % name) == [""]
+    page = form(node, tmp_path, steps=steps + [{"click": ".rc-save"}], post_answers=saved())
+    assert page["errors"] == [], failures(page)
+    body, = sent(page)
+    assert body["settings"][name] == "GET"
+
+
+REFUSALS = {".rc-save": (".rc-form-error", "The collector was not saved: "), ".rc-test": (".rc-test-error", "The test did not run: ")}
+
+
+@pytest.mark.parametrize("button", sorted(REFUSALS))
+@pytest.mark.parametrize("mend", [("#rc-f-collect_verb", "GET"), ("#rc-f-collect_method", "get")])
+def test_the_refusal_that_points_at_marked_fields_goes_with_the_last_mark(node, tmp_path, button, mend):
+    where, lead = REFUSALS[button]
+    # The name is not asked for by a test, so its own mark does not keep a test's refusal on the page.
+    steps = show_verb("collect_verb") + [fill("#rc-f-request_timeout", "999"), {"click": button}]
+    page = form(node, tmp_path, steps=steps + [choose(*mend)], probe=[where])
+    assert texts(page, where) == [lead + "2 fields need attention. Each is marked below."]
+    page = form(node, tmp_path, steps=steps + [choose(*mend), fill("#rc-f-request_timeout", "30")],
+                probe=[where, "#rc-f-collect_verb-error", "#rc-f-request_timeout-error"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, where) == [""]
+    assert texts(page, "#rc-f-collect_verb-error") == [""] and texts(page, "#rc-f-request_timeout-error") == [""]
+
+
+def test_a_name_with_a_problem_does_not_keep_a_tests_refusal_but_keeps_a_saves(node, tmp_path):
+    steps = [fill("#rc-f-name", "-bad"), choose("#rc-f-collect_method", "other"), fill("#rc-f-collect_url", URL)]
+    mend = choose("#rc-f-collect_verb", "GET")
+    page = form(node, tmp_path, steps=steps + [{"click": ".rc-test"}, mend], probe=[".rc-test-error", "#rc-f-name-error"])
+    assert texts(page, ".rc-test-error") == [""] and texts(page, "#rc-f-name-error")[0]
+    page = form(node, tmp_path, steps=steps + [{"click": ".rc-save"}, mend], probe=[".rc-form-error"])
+    assert texts(page, ".rc-form-error")[0].startswith("The collector was not saved: ")
+
+
+@pytest.mark.parametrize("name", sorted(VERBS))
+def test_a_verb_can_be_put_back_to_none_and_that_is_not_a_change(node, tmp_path, name):
+    got = answers(settings=VERBS[name][1])
+    steps = [choose("#rc-f-" + name, "GET"), choose("#rc-f-" + name, "")]
+    page = form(node, tmp_path, "#edit=alpha-orders", answers_=got, steps=steps, probe=verb_probes(name))
+    assert page["errors"] == [], failures(page)
+    # The empty choice stays in the list once a verb was picked, and picking it again says what is missing.
+    assert options(page, name)[0] == ("", VERBS[name][0])
+    assert texts(page, "#rc-f-%s-error" % name)[0].startswith(name + ": is required when ")
+    page = form(node, tmp_path, "#edit=alpha-orders", answers_=got, steps=steps + [{"click": ".rc-cancel"}],
+                probe=[".rc-form"])
+    assert page["confirms"] == [] and probe(page, ".rc-form") == []
+
+
+@pytest.mark.parametrize("stored_verb,shown_verb", [("PUT", "PUT"), ("get", "GET"), ("PURGE", "PURGE"), ("", ""),
+                                                    ("  ", "")])
+@pytest.mark.parametrize("name", sorted(VERBS))
+def test_edit_shows_the_stored_verb_and_a_stored_blank_as_none_chosen(node, tmp_path, name, stored_verb, shown_verb):
+    got = answers(settings=dict(VERBS[name][1], **{name: stored_verb}))
+    page = form(node, tmp_path, "#edit=alpha-orders", answers_=got, probe=verb_probes(name))
+    assert page["errors"] == [], failures(page)
+    assert values(page, "#rc-f-" + name) == [shown_verb]
+    assert options(page, name)[0] == ("", VERBS[name][0])
+
+
+WITH_A_DEFAULT = [item["name"] for item in SCHEMA["settings"] if item["kind"] == "choice" and "default" in item]
+
+
+def test_a_list_that_has_a_default_offers_no_empty_choice(node, tmp_path):
+    page = form(node, tmp_path, probe=["#rc-f-%s option" % name for name in WITH_A_DEFAULT])
+    assert page["errors"] == [], failures(page)
+    assert len(WITH_A_DEFAULT) == 7
+    for name in WITH_A_DEFAULT:
+        item = next(i for i in SCHEMA["settings"] if i["name"] == name)
+        assert options(page, name) == [(word, word) for word in item["choices"]]

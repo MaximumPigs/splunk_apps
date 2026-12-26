@@ -206,6 +206,36 @@ def test_a_value_the_form_would_refuse_is_marked_and_said_above_the_form_when_th
     shot(page, "collector-json-to-form-marked")
 
 
+def test_a_refused_tests_sentence_goes_once_the_field_is_put_right_in_the_json(open_view, shot, page_log):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-name").fill("splktest_rcjson_unsaved")
+    page.locator("#rc-f-collect_url").fill(URL)
+    page.locator("#rc-f-interval").fill("0")
+    page.locator(ROOT + " .rc-test").click()
+    said = page.locator(ROOT + " .rc-test-error")
+    expect(said).to_have_text("The test did not run: one field needs attention. Each is marked below.")
+    document = _open_json(page)
+    document["settings"]["interval"] = "60"
+    page.locator(JSON_TEXT).fill(json.dumps(document))
+    page.locator("#rc-view-form").click()
+    expect(page.locator("#rc-f-interval")).to_have_value("60")
+    expect(page.locator("#rc-f-interval-error")).to_have_text("")
+    expect(said).to_have_text("")
+    page.locator(ROOT + " .rc-test").scroll_into_view_if_needed()
+    shot(page, "collector-json-refused-test-mended")
+    # The same for a test refused in the JSON view, whose sentence points at the list of problems there.
+    _open_json(page)
+    page.locator(JSON_TEXT).fill("{")
+    page.locator(ROOT + " .rc-test").click()
+    expect(said).to_have_text("The test did not run: the JSON needs attention.")
+    page.locator(JSON_TEXT).fill(json.dumps(document))
+    page.locator("#rc-view-form").click()
+    expect(page.locator("#rc-view-form")).to_have_attribute("aria-selected", "true")
+    expect(said).to_have_text("")
+    assert page_log(page).page_errors == []
+
+
 def test_the_server_checks_the_saved_json_again_and_its_refusal_lands_above_save(collector, open_view, inputs):
     made = collector()
     page = open_view(APP, VIEW, ready=READY)

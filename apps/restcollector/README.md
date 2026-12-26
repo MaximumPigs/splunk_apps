@@ -109,6 +109,9 @@ table below and in messages) and its help text.
   unless the retry type is `disabled`, and the two state expressions when saved state is on.
   Settings you typed for a type you then switch away from come back if you switch back, but are
   not saved: a new collector is created without them, and a saved edit blanks them in the stanza.
+* The two verb lists have no default. While no verb is chosen they show **Choose a verb** (**Choose a
+  discover verb** for the discover request), and **Save** and **Test** ask for one before anything is
+  sent.
 * What you type is checked as you type, against the same settings file the input reads
   (`appserver/static/restcollector_collector_schema.json`), with the same words the server uses
   (`request_timeout: must be a whole number of seconds from 1 to 300`). Save with a problem sends

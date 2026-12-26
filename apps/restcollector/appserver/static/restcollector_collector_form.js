@@ -540,7 +540,9 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         var form = {
             schema: schema, mode: mode, name: mode === 'edit' ? source.name : '', values: {}, fields: Object.create(null),
             wrappers: Object.create(null), refreshers: Object.create(null), saving: false, initial: '', closed: false,
-            view: 'form', jsonBuilt: '', jsonValues: null
+            // jsonBuilt: the JSON as first shown (for "was it edited"); jsonHeld: the JSON the form's state came from or was
+            // written to (for "is there anything to read").
+            view: 'form', jsonBuilt: '', jsonHeld: '', jsonValues: null
         };
         $.each(schema.settings, function (i, item) {
             var stored = source && source.settings && typeof source.settings[item.name] === 'string'
@@ -616,6 +618,20 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             });
         }
 
+        function anyMarked(except) {
+            var found = false;
+            $.each(form.fields, function (key, entry) { if (entry && key !== except && entry.$error.text()) { found = true; } });
+            return found;
+        }
+
+        // Called where marks are taken away (a Save of the form marks again whatever is still wrong). The sentence
+        // above the form only ever points at the marked fields, so it goes with the last mark. A test does not ask
+        // for the name, so a mark there does not keep the sentence of a refused test.
+        function marksSettled() {
+            if (!anyMarked()) { form.$error.text(''); }
+            if (form.test && !anyMarked('name')) { form.test.refusalMended('settings'); }
+        }
+
         // After a change: re-check the changed field, and any field already showing a problem (its
         // rule may have changed with the type), never the others.
         function changed(name) {
@@ -628,6 +644,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                     showProblem(key, key === 'name' || shown[key] ? problemFor(key) : '');
                 }
             }
+            marksSettled();
             if (name === 'interval') { updateIntervalHint(); }
             if (name === 'index') { updateIndexWarning(); }
             if (form.test) { form.test.markChanged(); }
@@ -685,16 +702,21 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         function choiceControl(item) {
             var $select = el('select', 'rc-input');
             // The stored word, even one the schema does not list, stays an option, so it is not lost on save.
+            // A list with no default (the verbs) also has an empty choice, so that it shows what will be saved
+            // while nothing is chosen. It stays once a word is picked, so the pick can be undone.
             function fill() {
                 var stored = strip(form.values[item.name] || '');
                 var known = false;
                 $select.empty();
+                if (item['default'] === undefined) {
+                    $select.append(el('option', null, 'Choose a ' + item.label.toLowerCase()).attr('value', ''));
+                }
                 $.each(item.choices, function (i, word) {
                     $select.append(el('option', null, word).attr('value', word));
                     if (word === normal(item, stored)) { known = true; }
                 });
                 if (stored && !known) { $select.append(el('option', null, stored).attr('value', stored)); }
-                $select.val(stored ? (known ? normal(item, stored) : stored) : item['default'] || item.choices[0]);
+                $select.val(stored ? (known ? normal(item, stored) : stored) : item['default'] || '');
             }
             fill();
             form.refreshers[item.name] = fill;
@@ -791,9 +813,10 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
 
         // ---------------------------------------------------------- the JSON view
 
-        // The form's lists show the word a blank choice means; the JSON shows only "". So each one's default is
-        // named beside it, from the settings file, and all of them: the JSON can be edited to another type while
-        // this is on the screen. A list with no default (the verbs) is left out: a blank one there is refused.
+        // A form list with a default shows that word while the setting is blank; the JSON shows only "". So each
+        // default is named beside it, from the settings file, and all of them: the JSON can be edited to another
+        // type while this is on the screen. A list with no default (the verbs, whose form list shows an empty
+        // choice) is left out: a blank one there is refused.
         function choiceDefaults() {
             var $list = el('ul', 'rc-json-default-list').attr('aria-labelledby', 'rc-json-defaults-title');
             $.each(schema.settings, function (i, item) {
@@ -812,9 +835,11 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             });
         }
 
+        // A refused test's sentence points at this list, so it goes when the list does.
         function clearJsonProblems() {
             form.$jsonError.empty();
             form.$json.attr('aria-invalid', 'false');
+            if (form.test) { form.test.refusalMended('json'); }
         }
 
         // The problems of the text, one line each (the first MAX_SHOWN), said where the person is looking.
@@ -822,7 +847,8 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             var $list = el('ul', 'rc-json-problems');
             $.each(problems.slice(0, MAX_SHOWN), function (i, found) { $list.append(el('li', null, found.text)); });
             if (problems.length > MAX_SHOWN) { $list.append(el('li', null, 'and ' + (problems.length - MAX_SHOWN) + ' more')); }
-            form.$jsonError.empty().append(el('p', 'rc-json-summary', summary), $list);
+            clearJsonProblems();
+            form.$jsonError.append(el('p', 'rc-json-summary', summary), $list);
             form.$json.attr('aria-invalid', 'true');
             form.$jsonError.attr('tabindex', '-1').focus();
         }
@@ -857,13 +883,14 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                 form.jsonBuilt = JSON.stringify(toDocument(schema, form.name, form.values, true), null, 2);
             }
             form.$json.val(form.jsonBuilt);
+            form.jsonHeld = form.$json.val();
             clearJsonProblems();
         }
 
         // Leaves the JSON for the form: refused (false) when the text cannot be read; otherwise what it says is
         // in the form, with each value problem marked at its field as if it had been typed.
         function leaveJson() {
-            if (form.$json.val() === form.jsonBuilt) {
+            if (form.$json.val() === form.jsonHeld) {
                 clearJsonProblems();
                 return true;
             }
@@ -882,6 +909,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                 showProblem(key, message);
                 marked += 1;
             });
+            marksSettled();
             if (marked) {
                 form.$error.text('The JSON is in the form but not saved: ' + (marked === 1 ? 'one field needs' : marked +
                     ' fields need') + ' attention. Each is marked below.');
@@ -956,7 +984,8 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
         }
 
         // What a test sends: {body: {settings, name?}} from the form or, in the JSON view, from what the JSON says (read
-        // and checked as Save does, but the form is left as it is); or {refused: sentence} after the problems are shown.
+        // and checked as Save does, but the form is left as it is); or {refused: sentence} after the problems are shown,
+        // with pointsAt: what the sentence points at, the marked fields ('settings') or the JSON's list ('json').
         // A name is not needed to test: an unsaved collector is tested from its settings alone.
         function testRequest() {
             var values = form.values;
@@ -967,7 +996,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                 });
                 if (blocking.length) {
                     showJsonProblems(TEST_JSON_REFUSED, blocking);
-                    return { refused: 'The test did not run: the JSON needs attention.' };
+                    return { refused: 'The test did not run: the JSON needs attention.', pointsAt: 'json' };
                 }
                 clearJsonProblems();
                 values = result.values;
@@ -976,7 +1005,7 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
                 delete found.name;
                 var count = markFound(found);
                 if (count) {
-                    return { refused: 'The test did not run: ' + attention(count) + ' attention. Each is marked below.' };
+                    return { refused: 'The test did not run: ' + attention(count) + ' attention. Each is marked below.', pointsAt: 'settings' };
                 }
             }
             var settings = {};
@@ -996,13 +1025,18 @@ define('restcollector_collector_form', ['jquery', 'splunk.util', 'restcollector_
             if (form.view === 'json') {
                 // The JSON is the form here: read and checked as a whole (the name and every shown setting)
                 // before anything is sent, then put into the form's state as what is saved.
+                marksSettled();
                 var result = readJson();
                 if (result.problems.length) {
                     showJsonProblems(SAVE_REFUSED, result.problems);
                     return;
                 }
                 clearJsonProblems();
-                if (form.$json.val() !== form.jsonBuilt) { applyDocument(result); }
+                if (form.$json.val() !== form.jsonHeld) {
+                    applyDocument(result);
+                    // Also when the server then refuses it: going back to the text first shown is a change to read.
+                    form.jsonHeld = form.$json.val();
+                }
             } else {
                 found = allProblems();
             }
