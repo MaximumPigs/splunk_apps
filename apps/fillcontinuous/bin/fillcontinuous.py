@@ -47,6 +47,7 @@ from fillcontinuous_core import (  # noqa: E402
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     SEARCH_BOUND_KEYWORDS,
+    CalendarSpan,
     FillContinuousError,
     all_time_note,
     bare_field_tokens,
@@ -102,9 +103,10 @@ class FillContinuousCommand(EventingCommand):
 
     span = Option(
         doc="""**Syntax:** **span=***<span>*
-        **Description:** Bucket width, using fixed-width units only (us, ms, cs,
-        ds, s, m for minutes, h, d, w). Inferred from the most common gap between
-        buckets when omitted.""",
+        **Description:** Bucket width: us, ms, cs, ds, s, m for minutes, h, d, w,
+        or a calendar span Splunk's bin makes (1, 2, 3, 4, 6 or 12 with mon, 1, 2
+        or 4 with q, 1 to 70 with y). Inferred from the most common gap between
+        buckets when omitted, which never gives a calendar span.""",
         require=False,
     )
 
@@ -189,9 +191,11 @@ class FillContinuousCommand(EventingCommand):
         # only be worked out once every row has been seen, so rows accumulate
         # here and are emitted on the final chunk.
         self._buffered = []
-        self._span_seconds = None
         self._group_fields = []
-        # The parsed options: the Option attributes hold only what was typed.
+        # The parsed options. splunklib keeps the option `x` in `_x`, so those
+        # below that are named so replace what was typed; the parsed span has a
+        # name of its own, as it is not the text `span` holds.
+        self._parsed_span = None
         self._marker = None
         self._start = None
         self._end = None
@@ -326,7 +330,7 @@ class FillContinuousCommand(EventingCommand):
                 parse_field_name("marker", self.marker), self._group_fields
             )
             if self.span is not None:
-                self._span_seconds = parse_span(self.span)
+                self._parsed_span = parse_span(self.span)
             # start=earliest / end=latest are resolved on the last chunk, not
             # here: during getinfo the search's info.csv does not yet hold its
             # window (_search_et / _search_lt), and splunklib keeps what it read.
@@ -416,7 +420,7 @@ class FillContinuousCommand(EventingCommand):
             result = fill(
                 self._buffered,
                 self._group_fields,
-                span=self._span_seconds,
+                span=self._parsed_span,
                 fillvalue=self.fillvalue,
                 range_start=range_start,
                 range_end=range_end,
@@ -450,7 +454,7 @@ class FillContinuousCommand(EventingCommand):
             # text, is the template, as the text holds numbers from the data.
             self.write_warning("{}", off_grid_message(
                 result.off_grid_pair, result.off_grid_count, result.span,
-                self._span_seconds is None))
+                self._parsed_span is None))
 
         if result.bucket_count:
             self.write_info(
@@ -485,22 +489,25 @@ class FillContinuousCommand(EventingCommand):
         it is missing or not in the form this command understands the answer is
         None, and day buckets are placed from the real rows as before: the
         results are still right in any zone without daylight saving, so this is
-        only logged, never shown to the person searching.
+        only logged, never shown to the person searching. A calendar span has no
+        such fallback: fill() then refuses the search.
 
         Only ``tz`` is read: the same file holds the search's auth token.
         """
-        if self._span_seconds is not None and self._span_seconds < 86400:
+        calendar = isinstance(self._parsed_span, CalendarSpan)
+        if self._parsed_span is not None and not calendar and self._parsed_span < 86400:
             return None            # sub-day buckets are placed in fixed seconds
         try:
             serialised = getattr(self.search_results_info, "tz", None)
         except Exception:
             serialised = None
-        utc_offset = parse_splunk_tz(serialised)
+        utc_offset = parse_splunk_tz(serialised, calendar)
         if utc_offset is None:
             # No value, path or file content: the text could hold anything.
             self.logger.warning(
-                "fillcontinuous could not read the search's timezone; day and "
-                "week buckets are placed from the real rows"
+                "fillcontinuous could not read the search's timezone; %s",
+                "span=%s is refused" % self._parsed_span.text if calendar else
+                "day and week buckets are placed from the real rows"
             )
         return utc_offset
 

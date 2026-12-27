@@ -226,25 +226,66 @@ def test_the_order_docs_say_text_order_like_stats_and_how_to_get_numeric_order()
         assert "`| sort 0 _time num(<field>)`" in text, path
 
 
-@pytest.mark.parametrize("path", [
+_CALENDAR_DOCS = [
     ("apps", "fillcontinuous", "README.md"),
     ("splunkbase", "fillcontinuous", "listing.md"),
-])
-def test_the_published_texts_give_a_calendar_search_that_fills_by_day_first(path):
-    # "Fill at a fixed span" over month bins added rows on 31 January and 31 May
-    # (#429), so the advice is the whole search, with what it cannot rebuild.
-    text = " ".join(read(*path).split())
-    assert ("| bin _time span=1d | stats count by _time, host "
-            "| fillcontinuous span=1d by host | bin _time span=1mon "
-            "| stats sum(count) as count by _time, host") in text
-    assert "fill at a fixed span" not in text
-    assert "counts and sums" in text
-    assert "a distinct count cannot be rebuilt" in text
-    # Not "the first row": bin gives rows sorted newest first the same quarters.
-    assert "Splunk counts quarters from the earliest row's month" in text
+    ("apps", "fillcontinuous", "default", "searchbnf.conf"),
+]
 
 
-def test_the_search_assistant_says_how_to_get_calendar_totals():
-    text = " ".join(read("apps", "fillcontinuous", "default", "searchbnf.conf")
-                    .replace("\\\n", " ").split())
-    assert "For monthly counts or sums, fill at span=1d, then bin by month and sum." in text
+def _flat(path):
+    return " ".join(read(*path).replace("\\\n", " ").split())
+
+
+def _multiples(kind):
+    from fillcontinuous_core import _CALENDAR_MULTIPLES
+    counts = list(_CALENDAR_MULTIPLES[kind][1])
+    if kind == "y":
+        assert counts == list(range(counts[0], counts[-1] + 1))
+        return "%d to %d" % (counts[0], counts[-1])
+    return ", ".join(str(n) for n in counts[:-1]) + " or %d" % counts[-1]
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS, ids=["readme", "listing", "searchbnf"])
+def test_the_published_texts_list_the_calendar_spans_the_command_takes(path):
+    text = _flat(path).replace("`", "")
+    for said in ("%s with mon" % _multiples("mon"), "%s with q" % _multiples("q"),
+                 "%s with y" % _multiples("y")):
+        assert said in text, (path, said)
+    # And none still says they are refused, or gives the fill-by-day route as
+    # the way to get them.
+    assert "fixed-width units only" not in text.lower()
+    assert "are rejected, not approximated" not in text
+    assert "uses a calendar unit" not in text
+    assert "fill at span=1d, then bin by month" not in text
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS[:2], ids=["readme", "listing"])
+def test_the_published_monthly_average_leaves_an_empty_month_empty(path):
+    # With the default 0 an empty month would read as a real average of 0.
+    assert ('| bin _time span=1mon | stats avg(bytes) as bytes by _time, host '
+            '| fillcontinuous span=1mon fillvalue="" by host') in _flat(path)
+
+
+def test_the_search_assistant_has_a_monthly_example():
+    assert ('| bin _time span=1mon | stats avg(bytes) as bytes by _time, host '
+            '| fillcontinuous span=1mon fillvalue="" by host') in _flat(_CALENDAR_DOCS[2])
+
+
+def test_the_readme_quotes_the_calendar_messages_as_the_command_writes_them():
+    from fillcontinuous_core import (CalendarSpan, FillContinuousError,
+                                     build_calendar_grid, off_grid_message, parse_span)
+    text = _flat(_CALENDAR_DOCS[0])
+    assert off_grid_message((1767312000,), 57, parse_span("1mon"), False) in text
+    with pytest.raises(FillContinuousError) as refused:
+        parse_span("5mon")
+    assert str(refused.value) in text
+    with pytest.raises(FillContinuousError) as no_zone:
+        build_calendar_grid([0], CalendarSpan("1mon", 1, False))
+    assert str(no_zone.value) in text
+
+
+def test_the_troubleshooting_entry_quotes_the_refusal():
+    listing = _flat(_CALENDAR_DOCS[1])
+    assert "is not a calendar span Splunk's bin makes" in listing
+    assert "Supported units are us, ms, cs, ds, s, m (minutes), h, d, w, mon, q and y." in listing
