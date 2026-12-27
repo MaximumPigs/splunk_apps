@@ -652,9 +652,10 @@ def test_the_redactor_is_fast_on_a_large_event():
     for number in range(20):
         r.add("secret-value-number-%02d" % number)
     text = ("x" * 60 + "secret-value-number-07") * 1000
-    began = time.perf_counter()
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    began = time.process_time()
     out = r.redact(text)
-    assert time.perf_counter() - began < 1 and "secret-value" not in out and len(text) > 64 * 1024
+    assert time.process_time() - began < 1 and "secret-value" not in out and len(text) > 64 * 1024
 
 
 def test_the_filter_masks_the_message_and_its_arguments():

@@ -834,12 +834,13 @@ def test_rendered_lengths_are_limited(monkeypatch):
 def test_a_hostile_body_of_dollars_and_braces_is_handled_quickly():
     import time
     for text in ("$" * 60000, "${" * 30000, "$${" * 20000, "{$" * 30000):
-        began = time.perf_counter()
+        # CPU time, not the clock: a busy host makes a test wait for a core.
+        began = time.process_time()
         try:
             settings(collect_method="post_with_body", collect_body=text)
         except core.SettingError:
             pass
-        assert time.perf_counter() - began < 1
+        assert time.process_time() - began < 1
 
 
 @pytest.mark.parametrize("raw", [

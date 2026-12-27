@@ -431,14 +431,16 @@ def test_a_single_equals_is_refused_in_a_condition_only_where_a_comparison_is_ex
 # ------------------------------------------------------------------ bounds
 
 def timed(function):
-    began = time.perf_counter()
+    """Run ``function`` within 1 s of CPU time and return the TemplateError it raised, or None."""
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    began = time.process_time()
     try:
         function()
     except t.TemplateError as error:
         result = error
     else:
         result = None
-    assert time.perf_counter() - began < 1
+    assert time.process_time() - began < 1
     return result
 
 

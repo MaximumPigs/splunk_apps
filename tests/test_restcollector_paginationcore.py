@@ -133,12 +133,13 @@ def test_settings_of_another_type_are_ignored():
 
 def test_a_long_condition_parses_quickly():
     text = " and ".join("a%d == %d" % (i, i) for i in range(300))
-    started = time.monotonic()
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
     try:
         parse(pagination_type="response_body", response_attribute="n", last_page_expression=text[:4096])
     except core.SettingError:
         pass
-    assert time.monotonic() - started < 2
+    assert time.process_time() - started < 2
 
 
 # ----------------------------------------------------------------- links
@@ -160,9 +161,10 @@ def test_a_huge_link_header_is_refused_and_a_big_one_is_fast():
     with pytest.raises(core.ResponseError):
         pg.parse_links("<https://a.test/>; rel=next" + " " * (64 * 1024))
     big = ", ".join('<https://a.test/%d>; rel="x"' % i for i in range(1500))
-    started = time.monotonic()
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
     assert len(pg.parse_links(big)) == 1500
-    assert time.monotonic() - started < 1
+    assert time.process_time() - started < 1
 
 
 def test_header_names_match_without_regard_to_case_and_repeats_join():

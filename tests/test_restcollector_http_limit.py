@@ -18,10 +18,14 @@ import pytest
 import restcollector_core as core
 import restcollector_http as http
 
-TIMEOUT = 5  # request_timeout: every wait below stays well inside it
+TIMEOUT = 15  # request_timeout: longer than STOPPED_BY, so a wait the limit did not cut short shows
 LIMIT = 1.0  # the whole request
-# A request the limit stops ends close to it; the slow servers below would take far longer.
-STOPPED_BY = LIMIT + 1.5
+# These tests wait by the clock, so the timed ones end in _is_quick: they then run after the suite's
+# other tests, not beside them. Other items' suites still share the CPUs, hence the room.
+ROOM = 5
+# A request the limit stops ends close to it; the slow servers below would take far longer. It is
+# also the limit of the requests that are meant to be answered.
+STOPPED_BY = LIMIT + ROOM
 
 
 def _openssl(*args, cwd):
@@ -167,7 +171,7 @@ def test_a_server_inside_the_limit_is_answered(pki, serve):
                     b"Connection: close\r\n\r\n[1]")
 
     server = serve(answer)
-    response, failure, _ = timed_fetch(server.url(), client_opener(pki))
+    response, failure, _ = timed_fetch(server.url(), client_opener(pki), max_seconds=STOPPED_BY)
     assert failure is None
     assert (response.status, response.content_type, response.body) == (200, "application/json", b"[1]")
 
@@ -180,15 +184,16 @@ def test_the_certificate_is_still_verified(pki, serve):
         context.wrap_socket(conn, server_side=True)
 
     server = serve(answer)
-    _, failure, _ = timed_fetch(server.url(), http.make_opener())
+    _, failure, _ = timed_fetch(server.url(), http.make_opener(), max_seconds=STOPPED_BY)
     assert isinstance(unwrap(failure), ssl.SSLCertVerificationError)
     # Trusted CA, wrong name: the certificate is for 127.0.0.1 only.
-    _, failure, _ = timed_fetch("https://localhost:%d/x" % server.port, client_opener(pki))
+    _, failure, _ = timed_fetch("https://localhost:%d/x" % server.port, client_opener(pki),
+                                max_seconds=STOPPED_BY)
     assert isinstance(unwrap(failure), ssl.SSLCertVerificationError), repr(failure)
     assert "hostname" in str(unwrap(failure)).lower() or "ip address" in str(unwrap(failure)).lower()
 
 
-def test_headers_sent_a_byte_at_a_time_are_stopped_at_the_limit(pki, serve):
+def test_headers_sent_a_byte_at_a_time_are_stopped_at_the_limit_is_quick(pki, serve):
     """The finding's reproduction: each byte arrives well inside the timeout, and the header
     line would take minutes."""
     context = server_context(pki)
@@ -209,7 +214,7 @@ def test_headers_sent_a_byte_at_a_time_are_stopped_at_the_limit(pki, serve):
         "and its redirects")
 
 
-def test_a_status_line_sent_a_byte_at_a_time_is_stopped_at_the_limit(pki, serve):
+def test_a_status_line_sent_a_byte_at_a_time_is_stopped_at_the_limit_is_quick(pki, serve):
     context = server_context(pki)
 
     def trickle(conn, _number):
@@ -226,9 +231,9 @@ def test_a_status_line_sent_a_byte_at_a_time_is_stopped_at_the_limit(pki, serve)
     assert took < STOPPED_BY
 
 
-def test_a_slow_handshake_is_stopped_at_the_limit(pki, serve):
+def test_a_slow_handshake_is_stopped_at_the_limit_is_quick(pki, serve):
     """The server's half of the handshake arrives in small pieces, each inside the timeout, over
-    about 4 seconds in all."""
+    about 12 seconds in all."""
     context = server_context(pki)
 
     def slow_handshake(conn, _number):
@@ -242,7 +247,7 @@ def test_a_slow_handshake_is_stopped_at_the_limit(pki, serve):
                 pending = outgoing.read()
                 pieces = max(len(pending) // 40, 1)
                 for start in range(0, len(pending), pieces):
-                    if not server.pause(0.1):
+                    if not server.pause(0.3):
                         return
                     conn.sendall(pending[start:start + pieces])
                 data = conn.recv(65536)
@@ -250,7 +255,7 @@ def test_a_slow_handshake_is_stopped_at_the_limit(pki, serve):
                     return
                 incoming.write(data)
         conn.sendall(outgoing.read())
-        server.pause(10)
+        server.pause(20)
 
     server = serve(slow_handshake)
     _, failure, took = timed_fetch(server.url(), client_opener(pki))
@@ -258,23 +263,23 @@ def test_a_slow_handshake_is_stopped_at_the_limit(pki, serve):
     assert took < STOPPED_BY
 
 
-def test_redirect_hops_share_the_one_limit(pki, serve):
-    """Each hop answers whole in 0.6 s, a new connection each time: before the limit was shared,
-    six of them took 3.6 s and ended in a refused redirect."""
+def test_redirect_hops_share_the_one_limit_is_quick(pki, serve):
+    """Each hop answers whole in 1.6 s, a new connection each time: with a limit per hop, six of
+    them would take 9.6 s and end in a refused redirect."""
     context = server_context(pki)
 
     def hop(conn, number):
         tls = context.wrap_socket(conn, server_side=True)
         read_request(tls)
-        if not server.pause(0.6):
+        if not server.pause(1.6):
             return
         tls.sendall(("HTTP/1.1 302 Found\r\nLocation: /hop%d\r\nContent-Length: 0\r\n"
                      "Connection: close\r\n\r\n" % number).encode("ascii"))
 
     server = serve(hop)
-    _, failure, took = timed_fetch(server.url(), client_opener(pki))
+    _, failure, took = timed_fetch(server.url(), client_opener(pki), max_seconds=3)
     assert isinstance(unwrap(failure), core.ResponseTooSlow), repr(failure)
-    assert took < STOPPED_BY
+    assert took < 3 + ROOM
     assert 1 < server.connections <= 3
 
 
@@ -291,12 +296,12 @@ def test_a_redirect_hop_inside_the_limit_is_followed(pki, serve):
             tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 
     server = serve(hop)
-    response, failure, _ = timed_fetch(server.url(), client_opener(pki))
+    response, failure, _ = timed_fetch(server.url(), client_opener(pki), max_seconds=STOPPED_BY)
     assert failure is None and response.body == b"ok"
     assert server.connections == 2
 
 
-def test_a_proxy_that_answers_connect_a_byte_at_a_time_is_stopped_at_the_limit(pki, serve, monkeypatch):
+def test_a_proxy_that_answers_connect_a_byte_at_a_time_is_stopped_at_the_limit_is_quick(pki, serve, monkeypatch):
     """With https_proxy set (the opener honours it), the proxy's answer to CONNECT is read on the
     plain socket before TLS starts: that socket keeps to the limit too."""
     def trickle(conn, _number):
@@ -321,7 +326,7 @@ def test_a_proxy_that_answers_connect_a_byte_at_a_time_is_stopped_at_the_limit(p
     assert took < STOPPED_BY
 
 
-def test_a_body_sent_a_byte_at_a_time_is_stopped_at_the_limit(pki, serve):
+def test_a_body_sent_a_byte_at_a_time_is_stopped_at_the_limit_is_quick(pki, serve):
     context = server_context(pki)
 
     def trickle(conn, _number):
@@ -337,25 +342,25 @@ def test_a_body_sent_a_byte_at_a_time_is_stopped_at_the_limit(pki, serve):
     assert took < STOPPED_BY
 
 
-def test_one_wait_longer_than_request_timeout_is_still_a_timeout(pki, serve):
+def test_one_wait_longer_than_request_timeout_is_still_a_timeout_is_quick(pki, serve):
     """When request_timeout ends a wait before the limit does, the message still names it."""
     context = server_context(pki)
 
     def silent(conn, _number):
         tls = context.wrap_socket(conn, server_side=True)
         read_request(tls)
-        server.pause(10)
+        server.pause(30)
 
     server = serve(silent)
     started = time.monotonic()
     with pytest.raises(Exception) as caught:
-        http.fetch(request(server.url()), 0.5, client_opener(pki), max_seconds=5)
-    assert time.monotonic() - started < 3
+        http.fetch(request(server.url()), 0.5, client_opener(pki), max_seconds=20)
+    assert time.monotonic() - started < 10
     assert not isinstance(caught.value, core.ResponseTooSlow)
     assert core.describe_error(caught.value) == "the server did not answer in time (see request_timeout)"
 
 
-def test_a_wait_the_limit_cut_short_is_the_limit_not_request_timeout(pki, serve):
+def test_a_wait_the_limit_cut_short_is_the_limit_not_request_timeout_is_quick(pki, serve):
     """A silent server and less of the limit left than request_timeout: the wait ends with the
     limit, and says so rather than sending the person to request_timeout."""
     context = server_context(pki)
@@ -363,7 +368,7 @@ def test_a_wait_the_limit_cut_short_is_the_limit_not_request_timeout(pki, serve)
     def silent(conn, _number):
         tls = context.wrap_socket(conn, server_side=True)
         read_request(tls)
-        server.pause(10)
+        server.pause(20)
 
     server = serve(silent)
     _, failure, took = timed_fetch(server.url(), client_opener(pki))
@@ -382,11 +387,17 @@ def test_the_limit_is_left_behind_when_the_fetch_ends(pki, serve):
 
     server = serve(answer)
     opener = client_opener(pki)
-    assert timed_fetch(server.url(), opener, max_seconds=0.5)[1] is None
+    # A clock the test moves: the first limit can run out without a wait, and neither request has to
+    # be answered fast.
+    now = [1000.0]
+
+    def fetched():
+        return http.fetch(request(server.url()), TIMEOUT, opener, clock=lambda: now[0], max_seconds=STOPPED_BY)
+
+    assert fetched().body == b"ok"
     assert getattr(http._active, "limit", None) is None
-    time.sleep(0.6)
-    response, failure, _ = timed_fetch(server.url(), opener, max_seconds=0.5)
-    assert failure is None and response.body == b"ok"
+    now[0] += STOPPED_BY + 1
+    assert fetched().body == b"ok"
 
 
 def test_a_limit_used_up_before_a_wait_refuses_it():

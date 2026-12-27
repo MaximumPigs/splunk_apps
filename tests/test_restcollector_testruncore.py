@@ -142,9 +142,10 @@ def test_plain_text_and_xml_hide_the_value_of_a_sensitive_name(text, shown):
 @pytest.mark.parametrize("text", ['"token":"' * 200000, "<token>" * 200000, "token='" * 200000,
                                   "a:" * 500000, "token" + " " * 1000000 + "x", "token: x, " * 200000])
 def test_masking_hostile_text_takes_linear_time(text):
-    started = time.monotonic()
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
     tc.mask_text(text, NONE, "text/plain")
-    assert time.monotonic() - started < 10
+    assert time.process_time() - started < 10
 
 
 def test_a_query_parameter_after_a_semicolon_is_masked_too():
@@ -626,9 +627,10 @@ def test_a_long_run_with_no_equals_sign_takes_little_memory():
 
 def test_very_many_field_names_that_become_equal_take_linear_time():
     body = json.dumps({"?token=%d" % n: n for n in range(60000)})
-    started = time.monotonic()
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
     shown = json.loads(tc.mask_text(body, NONE))
-    assert time.monotonic() - started < 10
+    assert time.process_time() - started < 10
     assert len(shown) == 60000 and "?token=%s (60000)" % MASK in shown
 
 

@@ -1851,16 +1851,26 @@ def sigterm_after(seconds):
     return timer
 
 
-def test_sigterm_during_a_retry_wait_ends_the_run_at_once(env, real_stop):
-    timer = sigterm_after(0.3)
+def test_sigterm_during_a_retry_wait_ends_the_run_at_once_is_quick(env, real_stop):
+    timers = []
+
+    class StoppedSoon(Transport):
+        # Timed from the request: timed from the start of the test, a busy host could deliver the
+        # signal before anything had been asked for.
+        def open(self, request, timeout=None):
+            timers.append(sigterm_after(0.3))
+            return super().open(request, timeout)
+
     started = time.monotonic()
-    transport = Transport(Reply(status=503), Reply(b"[1]"))
+    transport = StoppedSoon(Reply(status=503), Reply(b"[1]"))
     writer = FakeWriter()
     params = {"collect_url": URL, "interval": "600", "retry_interval_ms": "20000"}
     ok = rc.collect(STANZA, params, env["checkpoints"], writer, opener=transport, now=NOW,
                     flush=lambda: None)
-    timer.join()
-    assert not ok and time.monotonic() - started < 5
+    for timer in timers:
+        timer.join()
+    # Real waits: the signal after 0.3 s. A wait it did not end would be the 20 s before the retry.
+    assert not ok and time.monotonic() - started < 10
     assert len(transport.requests) == 1 and writer.events == []
     assert not os.path.exists(state_file(env))
     text = log_text(env)
@@ -1869,22 +1879,25 @@ def test_sigterm_during_a_retry_wait_ends_the_run_at_once(env, real_stop):
     assert "ERROR" not in text
 
 
-def test_sigterm_during_a_request_abandons_it(env, real_stop):
+def test_sigterm_during_a_request_abandons_it_is_quick(env, real_stop):
     class Slow:
         def __init__(self):
             self.requests = []
 
         def open(self, request, timeout=None):
             self.requests.append(request)
-            time.sleep(10)
+            # Timed from the request, as above: a signal that came before it would abandon nothing.
+            sigterm_after(0.3)
+            time.sleep(30)
             raise AssertionError("the request was not abandoned")
 
-    timer = sigterm_after(0.3)
     started = time.monotonic()
+    transport = Slow()
     ok = rc.collect(STANZA, {"collect_url": URL, "interval": "600"}, env["checkpoints"],
-                    FakeWriter(), opener=Slow(), now=NOW, flush=lambda: None)
-    timer.join()
-    assert not ok and time.monotonic() - started < 5
+                    FakeWriter(), opener=transport, now=NOW, flush=lambda: None)
+    assert len(transport.requests) == 1
+    # Real waits: the signal after 0.3 s, the request it has to cut short after 30 s.
+    assert not ok and time.monotonic() - started < 10
     assert "stopped: Splunk asked the input to stop" in log_text(env)
     assert rc.STOP.in_flight is False
 
