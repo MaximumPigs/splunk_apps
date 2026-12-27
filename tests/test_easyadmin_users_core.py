@@ -443,17 +443,63 @@ def test_the_zone_list_is_read_once_for_many_changes(monkeypatch):
     assert len(calls) == 1
 
 
-def test_a_write_that_lands_but_cannot_be_read_back_is_still_audited(caplog):
-    class NoReadBack(FakeGateway):
-        def get_user(self, name):
-            if self.writes:
-                raise core.GatewayError("read failed", status=500)
-            return super(NoReadBack, self).get_user(name)
+class NoReadBack(FakeGateway):
+    """Takes the write, then cannot be asked about the user it wrote."""
 
-    gateway = NoReadBack({"u": user_content()})
+    def __init__(self, users, status=503, reason="splunkd returned HTTP 503", unread=None):
+        super(NoReadBack, self).__init__(users)
+        self.status = status
+        self.reason = reason
+        self.unread = unread   # the users that cannot be read back; None: all of them
+
+    def get_user(self, name):
+        written = [target for target, _ in self.writes]
+        if name in written and (self.unread is None or name in self.unread):
+            raise core.GatewayError(self.reason, status=self.status)
+        return super(NoReadBack, self).get_user(name)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 403, 401])
+def test_a_write_that_lands_but_cannot_be_read_back_is_still_audited(status, caplog):
+    # Splunk accepted the write: calling it a failure would tell the admin the role was not granted.
+    gateway = NoReadBack({"u": user_content()}, status=status)
     with caplog.at_level("INFO", logger="easyadmin"):
         result = users_core.submit_changes(gateway, [role_change("u", "power")], user="alice")
-    assert result["failed"] == 1
+    assert (result["updated"], result["failed"]) == (1, 0)
+    assert result["results"] == [{"user": "u", "status": "updated", "message": (
+        "Saved, but Splunk could not be asked for the user's roles to check them "
+        "(splunkd returned HTTP 503). Reload to see what Splunk holds.")}]
+    lines = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert [l for level, l in lines if level == "INFO" and "target=u updated" in l]
+    warnings = [l for level, l in lines if level == "WARNING"]
+    assert warnings == ['The user "u" was saved by alice but could not be read back: splunkd returned HTTP 503']
+    # "user=..." is the audit shape: Recent changes would add a row beside the applied one.
+    assert not warnings[0].startswith("user=")
+
+
+def test_the_users_after_an_unchecked_one_are_still_written_and_checked():
+    gateway = NoReadBack({"a": user_content(), "b": user_content()}, unread=("a",))
+    result = users_core.submit_changes(gateway, [role_change("a", "power"), role_change("b", "power")])
+    assert [(r["user"], r["status"], bool(r["message"])) for r in result["results"]] == [
+        ("a", "updated", True), ("b", "updated", False)]
+    assert [name for name, _ in gateway.writes] == ["a", "b"]
+
+
+def test_an_unchecked_save_cannot_forge_a_log_line(caplog):
+    gateway = NoReadBack({"u": user_content()}, reason="busy\nuser=mallory target=root updated {}")
+    with caplog.at_level("INFO", logger="easyadmin"):
+        users_core.submit_changes(gateway, [role_change("u", "power")], user="alice")
+    warning = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning) == 1 and "\n" not in warning[0]
+
+
+def test_a_user_not_found_by_the_read_back_is_still_an_error(caplog):
+    # "not found" is an answer, not a check that could not be made.
+    gateway = NoReadBack({"u": user_content()}, status=404, reason="User u was not found.")
+    with caplog.at_level("INFO", logger="easyadmin"):
+        result = users_core.submit_changes(gateway, [role_change("u", "power")], user="alice")
+    assert result["results"] == [{"user": "u", "status": "error", "message": "User u was not found."}]
+    assert (result["updated"], result["failed"]) == (0, 1)
     assert any("target=u updated" in r.getMessage() for r in caplog.records)
 
 

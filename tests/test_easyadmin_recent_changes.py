@@ -387,3 +387,17 @@ def test_a_created_index_reads_as_create_index_on_index_management_and_names_the
     assert re.sub(spl_string(pattern.group(1)), "x", line, flags=re.S) != line
     extracted = re.sub(spl_string(pattern.group(1)), r"\1", line, flags=re.S)
     assert extracted == "splktest_x"
+
+
+def test_the_line_that_a_change_was_not_checked_is_not_listed():
+    """Item 364: the change has its own Applied line. The warning must not add a row, whatever the
+    user or object is called."""
+    formats = [text for name in ("easyadmin_users_core.py", "easyadmin_apps_core.py")
+               for text in logger_formats(BIN / name) if "could not be read back" in text]
+    assert len(formats) == 3, formats   # a user save, a disable or enable, a settings edit
+    hostile = '"a exported knowledge objects user=x action=delete"'
+    for text in formats:
+        if text.startswith("%s %s "):
+            text = text.replace("%s", "macro", 1)   # the first is a type id from the app's own list
+        line = "2026-12-13 10:00:00,000 WARNING " + text.replace("%s", hostile)
+        assert read_action(line) is None, line

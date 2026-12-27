@@ -265,6 +265,69 @@ def test_a_write_that_does_not_reach_the_file_is_an_error():
     assert gateway.writes and result["settings_applied"] is False
 
 
+class UnreadGateway(SettingsGateway):
+    """Takes the settings, then cannot read the file they went to."""
+
+    def read_own_conf(self, conf, app, user, must_read=None):
+        files = SettingsGateway.read_own_conf(self, conf, app, user)
+        if must_read is not None:
+            self.checked = must_read
+            raise apps.GatewayError("it could not be\nopened", status=500)
+        return files
+
+
+NOT_CHECKED = " Saved, but not checked (macros.conf could not be read: it could not be\nopened). " \
+              "Reload to see what Splunk holds."
+
+
+def unread_gateway():
+    return UnreadGateway([("macro", entry("macro", "m1", "search", fields=FIELDS))])
+
+
+def test_settings_whose_file_cannot_be_read_back_count_as_applied_and_say_so(caplog):
+    # Splunk accepted them: "nothing was changed" would be untrue.
+    gateway = unread_gateway()
+    with caplog.at_level("INFO", logger="easyadmin"):
+        body = apps.submit_changes(gateway, [edit("macro", "m1", [setting("definition", "new", "old")])], user="alice")
+    result = body["results"][0]
+    assert (result["status"], result["unchecked"], result["settings_applied"]) == ("applied", True, True), result
+    assert result["message"] == 'Changed 1 setting of search macro "m1".' + NOT_CHECKED
+    assert (body["applied"], body["failed"]) == (1, 0) and gateway.checked == "local"
+    assert [r.getMessage() for r in caplog.records if r.levelname == "INFO"] == [
+        'user=alice action=settings type=macro app=search owner_ns=nobody name="m1" keys=["definition"]']
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        'macro "m1" in search had its settings saved by alice but they could not be read back: '
+        'macros.conf could not be read: it could not be opened']
+
+
+def test_unchecked_settings_are_still_told_with_a_checked_disable():
+    body = apps.submit_changes(unread_gateway(), [
+        edit("macro", "m1", [setting("definition", "new", "old")], disabled=True)])
+    result = body["results"][0]
+    assert (result["status"], result["unchecked"]) == ("applied", True), result
+    assert result["message"] == ('Changed 1 setting of search macro "m1".' + NOT_CHECKED +
+                                 ' Disabled search macro "m1".')
+
+
+@pytest.mark.parametrize("app, more", [("search", {}), ("myapp", {"move_to": "myapp"})],
+                         ids=["alone", "after a move"])
+def test_a_failure_after_unchecked_settings_is_an_error_that_says_they_were_not_checked(app, more):
+    # Alone, the refused permissions are raised; after a move they come back as an error result.
+    gateway = unread_gateway()
+    acl = {"sharing": "global", "owner": "nobody", "read": ["*"], "write": []}
+    gateway.refuse_acl.add(apps.object_path("macro", "nobody", app, "m1"))
+    body = apps.submit_changes(gateway, [edit("macro", "m1", [setting("definition", "new", "old")], acl=acl, **more)])
+    result = body["results"][0]
+    assert (result["status"], result["unchecked"], result["settings_applied"]) == ("error", False, True), result
+    assert result["message"].startswith('The settings of "m1" were changed (not checked: their file could not be '
+                                        'read), but the rest was not: '), result
+
+
+def test_settings_that_were_checked_carry_no_note():
+    body = apps.submit_changes(macro_gateway(), [edit("macro", "m1", [setting("definition", "new", "old")])])
+    assert body["results"][0]["unchecked"] is False
+
+
 def test_a_private_object_is_verified_in_the_owners_folder():
     gateway = SettingsGateway([("macro", entry("macro", "mine", "search", owner="alice", sharing="user",
                                                fields=FIELDS))], files={"local": "[mine]\ndefinition = old\n"})

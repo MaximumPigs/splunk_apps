@@ -199,6 +199,9 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `(imported)` column holding what the imported roles provide.
+  For a role that imports no role the column still holds what Splunk reports
+  (`0` for the search and disk limits, `-1` for the two times), where the page
+  shows no line.
   A list, such as several providers, is written as one cell with the values
   separated by commas.
 - Every tab has a `user count` column after `role`: how many users hold the role
@@ -217,8 +220,9 @@ is exported.
   save changes.
 - **Shaded** - the role already has the item without listing it, through an
   imported role, a chain of imported roles, or an index wildcard. Hover for the
-  reason. Unticking cannot remove inherited access; change the role it comes
-  from.
+  reason; a line above the grid also shows it for the box the keyboard is on, or
+  for a cell you click or tap beside its box. Unticking cannot remove inherited
+  access; change the role it comes from.
 - **Outlined** - an unsaved change.
 
 ### Columns that are not known items
@@ -270,8 +274,10 @@ filters, and is open to read-only users.
   (a UTC time, `never` or `not reported`) and `locked_out`. With
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
   user's saved roles give, also for a user with an app of their own (blank if one
-  of that user's roles is not in the page's role list). Before 1.54.1 it held the
-  user's own app for such users: a script that wants the app a user gets should
+  of that user's roles is not in the page's role list, or while Splunk still runs
+  the previous version of the app's endpoint). Both are blank for a user Splunk
+  reports no default app for. Before 1.54.1, `defaultApp (from roles)` held the
+  user's own app for users with one: a script that wants the app a user gets should
   read `defaultApp` first, and this column when `defaultApp` is blank.
 
 ## Index management
@@ -462,7 +468,8 @@ that role was written. Reload, check the new value, and make your change again.
 **A cell is unticked but the role still has the item**
 
 The cell is shaded: the item comes from an imported role or an index wildcard,
-not from an entry on the role itself. Hover over the cell to see which.
+not from an entry on the role itself. Hover over the cell, or click in it
+beside the box, to see which.
 
 **A capability shows as shaded rather than ticked**
 

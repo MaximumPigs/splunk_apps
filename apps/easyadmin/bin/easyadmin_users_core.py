@@ -490,8 +490,8 @@ def parse_changes(raw, known_roles):
         if not isinstance(change, dict):
             raise EasyAdminError("Change %d is not an object." % position)
         user = core._clean_string(change.get("user"), "user", position)
-        # Never a path segment that climbs or cannot be quoted, nor a line break in the audit log.
-        if user in (".", "..") or CONTROL_RE.search(user) or not core.is_encodable(user):
+        # Never a path segment that climbs, nor a line break in the audit log.
+        if user in (".", "..") or CONTROL_RE.search(user):
             raise EasyAdminError("Change %d: %r is not a user name." % (position, user))
         field = change.get("field")
         if field is not None and not isinstance(field, str):
@@ -509,7 +509,7 @@ def parse_changes(raw, known_roles):
             if name not in per_user["actions"]:
                 per_user["actions"].append(name)
         elif field == ROLE_FIELD:
-            item = core._clean_string(change.get("item"), "item", position)
+            item = core._clean_string(change.get("item"), "item", position, of=" of roles for user %s" % user)
             grant = change.get("grant")
             if not isinstance(grant, bool):
                 raise EasyAdminError("Change %d: grant must be true or false." % position)
@@ -532,6 +532,8 @@ def parse_changes(raw, known_roles):
             if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
                 raise EasyAdminError("Change %d: previous must be the value the page loaded."
                                      % position)
+            core.refuse_unencodable(previous, "Change %d: the previous value of %s for user %s"
+                                    % (position, SETTING_LABELS[field], user))
             if field in per_user["settings"]:
                 raise EasyAdminError("Change %d sets %s on user %s twice." % (position, field, user))
             per_user["settings"][field] = (value, previous)
@@ -628,7 +630,20 @@ def _submit_one(gateway, user, entry, caller):
         # checked, so a failed read-back cannot leave a change unrecorded.
         logger.info("user=%s target=%s updated %s", caller, user, _audit_summary(postargs))
         if roles_wanted is not None:
-            actual = as_list(gateway.get_user(user).get("roles"))
+            try:
+                actual = as_list(gateway.get_user(user).get("roles"))
+            except GatewayError as error:
+                # "Not found" is an answer. Anything else means only that the check could not be
+                # made: reporting the save as failed would tell the person a role was not granted
+                # when Splunk accepted it. The note is kept out of the audit shape, or Recent
+                # changes would add a Not applied row beside the Applied one.
+                if error.status == 404:
+                    raise
+                logger.warning("The user %s was saved by %s but could not be read back: %s",
+                               json.dumps(user), caller, CONTROL_RE.sub(" ", str(error)))
+                return {"user": user, "status": "updated", "message":
+                        "Saved, but Splunk could not be asked for the user's roles to check them "
+                        "(%s). Reload to see what Splunk holds." % error}
             missing = [r for r in roles_wanted if r not in actual]
             unexpected = [r for r in actual if r not in roles_wanted]
             if missing or unexpected:

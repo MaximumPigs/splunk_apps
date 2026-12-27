@@ -2071,17 +2071,30 @@ def _settings_tabs(client):
     return [tab for tab in model["tabs"] if tab["type"] == "settings"]
 
 
+def _importing_roles(client):
+    """The roles that import a role: only they have "imported" lines."""
+    model = client.request("GET", "/services/easyadmin/roles")
+    return set(role["name"] for role in model["roles"] if role["imported_roles"])
+
+
 def test_the_imported_lines_are_the_servers_when_nothing_is_staged(open_view, sandbox):
-    """On real splunkd, every line and hover text on the three tabs is what the endpoint answered."""
+    """On real splunkd, every line and hover text on the three tabs is what the endpoint answered,
+    and a role that imports nothing has none although the endpoint answers 0 for it."""
     parent = sandbox.create_role(label="easyadmin_ui_ip", **_IMPORTED_VALUES)
-    sandbox.create_role(label="easyadmin_ui_ic", imported_roles=parent)
+    child = sandbox.create_role(label="easyadmin_ui_ic", imported_roles=parent)
     tabs = _settings_tabs(sandbox.client)
     assert len(tabs) == 3
+    importing = _importing_roles(sandbox.client)
+    assert child in importing and parent not in importing
+    resources = next(tab for tab in tabs if tab["id"] == "resources")
+    assert resources["values"][parent]["srchJobsQuota"]["imported"] == "0"
     page = open_view(APP, VIEW, ready=READY)
     for tab in tabs:
         _open_tab(page, tab["label"])
         expected = {}
         for role, fields in tab["values"].items():
+            if role not in importing:
+                continue
             for field, loaded in fields.items():
                 value = loaded["imported"]
                 value = ", ".join(value) if isinstance(value, list) else value
@@ -2096,7 +2109,8 @@ def test_a_ticked_import_shows_its_values_before_the_save_as_splunk_reports_them
     tabs = _settings_tabs(sandbox.client)
     page = open_view(APP, VIEW, ready=READY)
     _open_tab(page, "Resources")
-    expect(_imported_line(page, child, "srchJobsQuota")).to_have_text("imported: 0")
+    expect(_setting(page, child, "srchJobsQuota")).to_be_visible()
+    expect(_imported_line(page, child, "srchJobsQuota")).to_have_count(0)
     _open_tab(page, "Inheritance")
     _box(page, child, parent, field="imported_roles").check()
 
@@ -2106,7 +2120,7 @@ def test_a_ticked_import_shows_its_values_before_the_save_as_splunk_reports_them
         before.update(_imported_lines(page, child))
     assert dict((field, line) for (_role, field), (line, _title) in before.items()) == \
         dict((field, "imported: " + value) for field, value in _IMPORTED_VALUES.items())
-    assert before[(child, "srchJobsQuota")][1] == "From imported roles after Save: 7. Saved now: 0."
+    assert before[(child, "srchJobsQuota")][1] == "From imported roles after Save: 7."
     assert before[(child, "srchFilter")][1] == "From imported roles after Save: host=splktest_imported."
 
     _save(page)
@@ -2122,6 +2136,13 @@ def test_a_ticked_import_shows_its_values_before_the_save_as_splunk_reports_them
         value = ", ".join(value) if isinstance(value, list) else str(value)
         assert (line, title) == ("imported: " + value, "From imported roles: " + value), field
 
+    # The last import unticked: the lines and their hover texts go before the save.
+    _open_tab(page, "Inheritance")
+    _box(page, child, parent, field="imported_roles").uncheck()
+    for tab in tabs:
+        _open_tab(page, tab["label"])
+        assert _imported_lines(page, child) == {}, tab["id"]
+
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_imported_values_follow_typed_values_and_staged_roles(open_view, sandbox, shot, theme):
@@ -2135,6 +2156,9 @@ def test_imported_values_follow_typed_values_and_staged_roles(open_view, sandbox
     _open_tab(page, "Resources")
     line = _imported_line(page, child, "srchJobsQuota")
     expect(line).to_have_text("imported: 7")
+    # The imported role imports nothing itself: no line beside its own values.
+    expect(_setting(page, parent, "srchJobsQuota")).to_be_visible()
+    expect(_imported_line(page, parent, "srchJobsQuota")).to_have_count(0)
 
     # Typed and left: the importer's line follows at once, and the x puts it back.
     _setting(page, parent, "srchJobsQuota").fill("11")

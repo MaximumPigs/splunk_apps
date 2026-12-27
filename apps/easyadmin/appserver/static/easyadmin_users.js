@@ -118,7 +118,8 @@ require([
         busy: false,
         review: false,         // the Review changes panel is open (Save opens it, Apply sends)
         focusAfterApply: false,  // after a save, put focus back on Save (or the filter) once redrawn
-        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set}
+        message: null,         // {kind: 'error' | 'success' | 'info', lines: [..], cap / copy: true when it describes the staged set,
+                               //  unchecked: true when it says a save could not be checked}
         rolesByName: newMap(), // role name -> {imported_roles, access}, for the access panel
         formats: newMap(),     // field -> {shape: RegExp, names: map or null}, as the endpoint sends them
         panelUser: null        // the user whose effective access the open panel shows
@@ -210,6 +211,11 @@ require([
         $.each(data.roles, function (i, role) { state.rolesByName[role.name] = role; });
         $.each(data.users, function (i, user) {
             state.byName[user.name] = user;
+            // Read by role name, and a plain object has a "constructor" of its own to give as a reason.
+            var inherited = newMap();
+            var through;
+            for (through in user.inherited) { inherited[through] = user.inherited[through]; }
+            user.inherited = inherited;
             $.each(user.roles, function (j, role) {
                 state.explicit[key(user.name, 'roles', role)] = true;
             });
@@ -587,7 +593,7 @@ require([
             if (row) { return !userShown(row, inactive); }
             return !!state.filter && name.toLowerCase().indexOf(state.filter.toLowerCase()) === -1;
         };
-        // A user must keep one role (the grid disables the last ticked box; splunkd refuses none). Discarding
+        // A user must keep one role (the grid locks the last ticked box; splunkd refuses none). Discarding
         // the tick of the only role a user would hold leaves them none, so that line's x is locked, and the
         // note names the unticks to discard first. One pass over the staged ticks, not one per line: a column
         // box can stage a tick for every user at once.
@@ -743,10 +749,15 @@ require([
         }).done(function (body) {
             var failed = newMap();
             var lines = [];
+            // A saved user can carry a note: the write went through but Splunk could not be asked
+            // to check it. An unchanged user's message is counted below, not repeated.
+            var notes = [];
             $.each(body.results || [], function (i, result) {
                 if (result.status === 'error') {
                     failed[result.user] = true;
                     lines.push(result.user + ': ' + result.message);
+                } else if (result.status === 'updated' && result.message) {
+                    notes.push(result.user + ': ' + result.message);
                 }
             });
             // Keep the edits of users that failed, so they can be retried or
@@ -759,13 +770,14 @@ require([
             if (body.failed) {
                 lines.unshift('Updated ' + body.updated + ' user(s); ' + body.failed +
                     ' could not be updated and still show as unsaved:');
-                state.message = { kind: 'error', lines: lines };
+                state.message = { kind: 'error', lines: lines.concat(notes) };
             } else {
                 var done = 'Updated ' + body.updated + ' user(s).';
                 if (body.unchanged) {
                     done += ' ' + body.unchanged + ' already matched what you asked for.';
                 }
-                state.message = { kind: 'success', lines: [done] };
+                state.message = notes.length ? { kind: 'info', unchecked: true, lines: [done].concat(notes) } :
+                    { kind: 'success', lines: [done] };
             }
             load();
         }).fail(function (xhr) {
@@ -1125,7 +1137,8 @@ require([
     }
 
     // A user must keep one role (splunkd refuses none), so the last ticked
-    // box is disabled. Recomputed for one row whenever one of its boxes moves.
+    // box is locked, and says why; a box nobody may change is disabled.
+    // Recomputed for one row whenever one of its boxes moves.
     function guardRow($tr, user) {
         var canEdit = state.data.can_edit && user.editable;
         // Cells only: the row's own tick-all box is not a role.
@@ -1133,12 +1146,11 @@ require([
         var ticked = $tr.find('td.ea-cell input:checked').length + outsideOf(user.name);
         $tr.find('td.ea-cell input').each(function () {
             var last = this.checked && ticked === 1;
-            $(this).prop('disabled', !canEdit || last);
-            if (canEdit && last) {
-                $(this).attr('title', 'A user must keep at least one role.');
-            } else {
-                $(this).removeAttr('title');
-            }
+            var locked = canEdit && last ? 'A user must keep at least one role.' : '';
+            this.disabled = !canEdit;
+            // The lock first: it is what stops the person, also where the role is inherited too.
+            explainCell(this.parentNode, this,
+                locked || user.inherited[this.getAttribute('data-item')] || '', !!locked);
         });
     }
 
@@ -1308,9 +1320,8 @@ require([
                 if (reason) { $td.addClass('ea-effective'); }
                 if (cellKey in state.rolePending) { $td.addClass('ea-changed'); }
                 $tr.append($td.append($box));
-                if (reason) { explainCell($td[0], $box[0], reason); }
             });
-            guardRow($tr, user);
+            guardRow($tr, user);   // locks the last role, and says why a cell is shaded
             $body.append($tr);
         });
         $table.append($body);
@@ -1414,24 +1425,29 @@ require([
         $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
     }
 
+    // Whether the page can work out the app these roles give. Not when one of them is not in the role
+    // list, nor when the endpoint sent the roles without values (the previous version, still running).
+    // Only the user's own roles count: defaultApp is not inherited, so an unlisted role they import
+    // changes nothing.
+    function rolesAppKnown(roleNames) {
+        if (!state.data.limits) { return false; }
+        // rolesByName is a prototype-free map, so a lookup cannot hit an inherited name.
+        return !$.grep(roleNames || [], function (role) { return !state.rolesByName[role]; }).length;
+    }
+
     // The app the user's saved roles give, or null when it cannot be worked out. Splunk's own report
     // is that app only for a user without an app of their own: for one with their own it reports that
-    // own app, so the roles are worked out here, as the access panel does. A role of the user's own
-    // the list does not hold (or a list not loaded) means they cannot be. Only the user's own roles
-    // count: defaultApp is not inherited, so an unlisted role they import changes nothing.
+    // own app, so the roles are worked out here, as the access panel does.
     function appFromRoles(user) {
         if (!user.defaultApp) { return user.defaultAppEffective; }
-        // rolesByName is a prototype-free map, so a lookup cannot hit an inherited name.
-        var unlisted = $.grep(user.roles || [], function (role) { return !state.rolesByName[role]; });
-        if (unlisted.length) { return null; }
+        if (!rolesAppKnown(user.roles)) { return null; }
         return common.effectiveAccess(user.roles, state.rolesByName, '').default_app.value;
     }
 
-    // What the first choice of Default app returns the user to. A choice has to name something, so
-    // where the roles cannot be worked out it keeps Splunk's report.
+    // What the first choice of Default app returns the user to. Where the roles cannot be worked out,
+    // or Splunk reported no app, it says so: naming the report would name the user's own app.
     function roleDefaultApp(user) {
-        var app = appFromRoles(user);
-        return (app === null ? user.defaultAppEffective : app) || 'none';
+        return appFromRoles(user) || 'not known';
     }
 
     function appSelect(user, canEdit) {
@@ -1602,6 +1618,7 @@ require([
             'data-inactive': inactive.on ? String(inactive.days) : '', 'data-selected': '0' });
         state.grid = null;
         state.drawn = [];
+        common.clearReason();
         var unreported = unreportedLeftOut(inactive);
         var readOnly = hiddenReadOnly();
         var note = hiddenNote(null, unreported, readOnly);
@@ -1819,7 +1836,6 @@ require([
     // one user's roles are merged. Same shape as App management's panel: non-modal, Close and
     // Escape, focus to the title and back.
 
-    var ACCESS_DEFAULT_APP = 'launcher';
     var ACCESS_HINT = 'Click a user\'s name to see what they can search and do through all their ' +
         'roles, including unsaved role and default app changes.';
 
@@ -1900,19 +1916,28 @@ require([
         return limit.value + ', ' + oneSource(limit.source.role, limit.source.via);
     }
 
-    function defaultAppInfo(user, access, changed) {
-        if (changed) { return access.default_app; }
+    // held is the roles access was merged from; only a changed state needs it.
+    function defaultAppInfo(user, access, changed, held) {
+        // Splunk reports no app where this account may not see it. The user may then have an app of
+        // their own, which would win over any role, so only one staged here can be named.
+        var reported = !!user.defaultAppEffective;
+        if (changed) {
+            var known = access.default_app.kind === 'user' || (reported && rolesAppKnown(held));
+            return known ? access.default_app : { kind: 'unknown' };
+        }
         // What Splunk reports for the roles as saved, not the page's own reading of them.
         if (user.defaultApp) { return { kind: 'user', value: user.defaultApp, source: null }; }
+        if (!reported) { return { kind: 'unknown' }; }
         if (user.defaultAppSource && user.defaultAppSource !== 'system') {
             return { kind: 'role', value: user.defaultAppEffective, source: user.defaultAppSource };
         }
-        return { kind: 'system', value: user.defaultAppEffective || ACCESS_DEFAULT_APP, source: null };
+        return { kind: 'system', value: user.defaultAppEffective, source: null };
     }
 
     function defaultAppText(info) {
         if (info.kind === 'user') { return info.value + ', set on the user (overrides the roles)'; }
         if (info.kind === 'role') { return info.value + ', from ' + quoted(info.source); }
+        if (info.kind === 'unknown') { return 'Not known: your account cannot see all that decides it'; }
         return 'Splunk\'s default (' + info.value + ')';
     }
 
@@ -2117,7 +2142,7 @@ require([
         }
 
         accessSection($panel, 'Default app');
-        var info = defaultAppInfo(user, now, changed || appChanged);
+        var info = defaultAppInfo(user, now, changed || appChanged, held);
         var $app = el('p', 'ea-access-item', defaultAppText(info));
         if ((changed || appChanged) &&
                 defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {
@@ -2165,7 +2190,10 @@ require([
     function legend() {
         if (state.tabId === 'roles') {
             return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
-                'effective through another of the user\'s roles (hover for the reason). ' +
+                'effective through another of the user\'s roles. Hover the cell for the reason; the line ' +
+                'above the grid says it when you click or tap in the cell beside its box' +
+                (state.data.can_edit ? ' or move to the box with the arrow keys (not in a read-only ' +
+                    'user\'s row)' : '') + '. ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
                 'Filter roles shows only the role columns whose name contains the text (put a name in ' +
@@ -2176,6 +2204,8 @@ require([
                 'a user with an unsaved change stays. In the grid, the arrow keys move between boxes, Home and ' +
                 'End go to the ends of a row, Ctrl+Home and Ctrl+End to the first and last box, ' +
                 'Space ticks, and Tab moves on past the grid. ' +
+                (state.data.can_edit ? 'The last role of a user you can change is dimmed: the arrow keys ' +
+                    'still reach it, and the line above the grid says why it cannot be unticked. ' : '') +
                 'Not signed in for N days shows only users who have gone that long without signing in, ' +
                 'users who never have included (leave it blank to show everyone); it works on both tabs. ' +
                 'A user Splunk does not report as a native Splunk user is read-only and tagged with how it signs in (such as SAML); hover the tag for why.';
@@ -2254,6 +2284,7 @@ require([
         $root.append(renderViewOptions());
         $root.append(renderMessage());
         $root.append(renderLegend());
+        if (state.tabId === 'roles') { $root.append(common.reasonLine()); }
         $root.append(el('div', 'ea-table-wrap'));
         renderBody();
         updateSaveButtons();
@@ -2373,8 +2404,9 @@ require([
         refreshPanel();
         // Only the message box is replaced: a full render would redraw a grid
         // of thousands of rows. A bulk tick that kept nothing also clears the
-        // last "kept" note, which no longer describes the grid.
-        if (lines.length || (state.message && state.message.kind === 'info')) {
+        // last "kept" note, which no longer describes the grid; what a save said
+        // it could not check still holds, so that stays.
+        if (lines.length || (state.message && state.message.kind === 'info' && !state.message.unchecked)) {
             state.message = lines.length ? { kind: 'info', lines: lines } : null;
             $root.find('.ea-messages').replaceWith(renderMessage());
         }
@@ -2510,6 +2542,7 @@ require([
     common.columnHighlight($root);
     // Last, after every page handler on the root: it reads the disabled state they set.
     common.gridKeys($root);
+    common.watchCellReasons($root);
     start();
 }, function (err) {
     // A script this page needs did not load: most often easyadmin_common.js, the helpers it

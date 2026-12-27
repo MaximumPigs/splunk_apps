@@ -217,10 +217,12 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `<attribute> (imported)` column holding what the imported roles provide.
-  A list, such as several providers, is written as one cell with the values
-  separated by commas. These columns hold the saved values too: when unsaved
-  changes make the page show other `imported` values, the message after the
-  export says how many.
+  For a role that imports no role the column still holds what Splunk reports
+  (`0` for the search and disk limits, `-1` for the two times), where the page
+  shows no line. A list, such as several providers, is written as one cell with
+  the values separated by commas. These columns hold the saved values too: when
+  unsaved changes make the page show other `imported` values, or take a line
+  away, the message after the export says how many.
 - Every tab has a `user count` column after `role`: how many users hold the role
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
@@ -252,10 +254,19 @@ closes again on the next visit. The text below says the same in full.
 - **Shaded** means the role already has the item without listing it. It may
   come from an imported role (including roles further up the inheritance
   chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. A shaded box, and one that a staged
-  deletion locks, also has the cell's hover text as its accessible
-  description, for screen readers. Unticking cannot remove inherited
-  access: change the role it comes from.
+  Hover over the cell for the reason. A shaded box, and a locked one (see
+  below), also has the cell's hover text as its accessible description, for
+  screen readers. Unticking cannot remove inherited access: change the role it
+  comes from.
+- **The reason on screen.** A line above each checkbox grid gives a shaded or
+  locked cell's reason as `role / column: reason`, in the words of its hover
+  text, for the box the keyboard is on and for a cell you click or tap. On a page
+  you can edit, a click on a box still ticks or unticks it, so to read without
+  changing anything click in the cell beside the box. The line is empty for a
+  cell with nothing to say and when focus leaves the grid. It keeps its height,
+  so the grid does not move; a long name or reason is cut with an ellipsis (the
+  hover text has it in full), and in a window 900 px wide or less the cell's name
+  and the reason take a row each.
 - **Shading follows unsaved changes.** It shows what the role will have after
   Save, not what is saved. Untick an entry a role lists itself and also gets
   through an imported role, and the box stays shaded and outlined: the role
@@ -304,7 +315,11 @@ does. The row's own controls and the column header's are on the arrow keys too,
 in the order they are drawn: the row's tick-all box, then **Clone...** (or the
 **x** on a role staged as new), then the boxes; and in the header row an added
 column's **x** and then its tick-all box. Up from the first role reaches the
-column's tick-all box. The arrow keys skip a box that is disabled. When the grid
+column's tick-all box. A box that is locked on a page you can edit (by a staged
+role deletion, or because it is a user's last role) is dimmed and
+`aria-disabled`: the arrow keys still reach it, Space or a click changes nothing, and the line above
+the grid says why. The arrow keys skip a box that is disabled, as every box is on
+a read-only page or in the row of a user you cannot change. When the grid
 is drawn again (a filter, **Reload**, switching to another tab and back)
 the Tab stop stays on the same role and column if they are still shown, and
 otherwise goes back to the first box; each tab and attribute remembers its own
@@ -349,15 +364,20 @@ checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
 
-**Imported values.** With nothing unsaved, the `imported` line and its hover
-text are exactly what Splunk reports for the role. They follow unsaved changes:
-ticking or unticking an import (on this role or on one it imports), staging a
-deletion, **New role** or **Clone**, and typing a value on an imported role all
-change the line at once to what Splunk will report after **Save**, and hovering
-a changed line also gives the saved value, if there was one. A role staged for deletion shows none, and a new
-role shows none until it imports a role. A role that imports nothing reports
-`0` for the search and disk limits and `-1` for the two times, so that is what
-its lines read.
+**Imported values.** Only a role that imports a role has `imported` lines. With
+nothing unsaved, each line and its hover text are exactly what Splunk reports for
+the role. For a role that imports no role Splunk still reports `0` for the
+search and disk limits and `-1` for the two times, but those get no line: beside
+the note that a search job limit of `0` means no limit, one would read as if the
+role inherited unlimited searches. A `0` or `-1` under a role that does import
+one comes from the import. The lines follow unsaved changes: ticking or
+unticking an import (on this role or on one it imports), staging a deletion,
+**New role** or **Clone**, and typing a value on an imported role all change them
+at once to what Splunk will report after **Save**, and hovering a changed line
+also gives the value of the saved line, if there was one. Unticking a role's last
+import, or staging the deletion of the only role it imports, takes its lines
+away. A role staged for deletion shows none, and a new role shows none until it
+imports a role.
 
 What Splunk reports, over every role reached through imports at any depth and
 never the role itself (seen on Splunk 10.6.1):
@@ -374,11 +394,11 @@ never the role itself (seen on Splunk 10.6.1):
 Where unsaved changes affect a value that cannot be worked out, the page says so
 instead of guessing:
 `imported (may change on Save): 3`, where `3` is the saved value, or
-`imported: not known until you save` when there is none. That happens when the
-role imports a new role whose limits or providers Splunk will choose (its filter
-is known: it has none) or a role your account cannot see. Before using a rule
-the page also checks it against what Splunk reports for your saved roles; on a
-Splunk that combines that setting otherwise it says the same.
+`imported: not known until you save` when there is no saved line. That happens
+when the role imports a new role whose limits or providers Splunk will choose
+(its filter is known: it has none) or a role your account cannot see. Before
+using a rule the page also checks it against what Splunk reports for your saved
+roles; on a Splunk that combines that setting otherwise it says the same.
 
 **Default app.** On the Resources tab a role's **Default app** is a list, not free text:
 `(not set)`, then the apps your account can see, sorted ignoring case, disabled and hidden apps
@@ -458,7 +478,11 @@ srchJobsQuota must be 0 or more.`, `... must be at most 9007199254740991.`,
 `... must be at least -9007199254740991.`): HTTP 400, nothing written, also not
 the other changes in the request. Before this, a negative limit reached
 splunkd, which refused that role's whole update after other roles were already
-written.
+written. The endpoint refuses a name or value holding half of a character that
+needs two parts, such as a cut-off emoji, the same way, the value the page
+loaded included (`Change 5: srchFilter for role power contains a character that
+is not valid text.`). In a search filter or a list the page does not mark it as
+you type, so you first see that message after **Save**.
 
 ### Copying a value to selected roles
 
@@ -596,8 +620,9 @@ page asks first, looks at what the role touches, and refuses what would lock som
   **Stage deletion** stages it; **Cancel** and **Escape** close the panel and stage nothing, and
   focus goes back to the role's **Delete...**.
 - **A staged deletion** keeps its row in place, with its name struck through, a `will be deleted`
-  badge and an **x** (`Undo the deletion of <name>`). Its tick boxes and setting fields are disabled,
-  and its column on the Inheritance tab cannot be ticked for another role (hover it for why).
+  badge and an **x** (`Undo the deletion of <name>`). Its setting fields are disabled. Its tick boxes,
+  and its column on the Inheritance tab, are locked: dimmed, still reached by the arrow keys, and the
+  line above the grid (or the hover text) says why they cannot be changed.
   **Discard changes** drops it. **Review changes** has a `Delete role` line under the role, with
   what the panel said (`Held by 3 users directly; imported by 1 role; named in the permissions
   of 4 objects.`), and an **x** that undoes it.
@@ -779,13 +804,14 @@ long for the column wraps inside it, and hovering over the name shows it in full
   underlined) as well as its row, as on Role management. The grid is one Tab stop
   and the arrow keys, Home, End, Ctrl+Home, Ctrl+End and Space work as described under
   "Moving with the keyboard" under [Reading a checkbox](#reading-a-checkbox) on Role management; the
-  user's name button is in the row, before the row's boxes, and the arrow keys skip a box
-  that is disabled (a user's last role).
+  user's name button is in the row, before the row's boxes.
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason, which is also the box's accessible description, for
-  screen readers). A user's last ticked role cannot be unticked, because
-  Splunk refuses a user with no role. The key above the grid shows a sample of
+  screen readers, and shows in the line above the grid). A user's last ticked
+  role cannot be unticked, because Splunk refuses a user with no role: its box is
+  locked, the arrow keys still reach it, and the line says
+  `A user must keep at least one role.` The key above the grid shows a sample of
   ticked, shaded and outlined cells, and a `read-only` sample when at least one
   listed user is read-only; "Click a user's name to see what they can search and
   do" and the rest of the wording are under **How this page works**, closed at
@@ -830,7 +856,13 @@ long for the column wraps inside it, and hovering over the name shows it in full
   `(role default: launcher)`. For a user with an app of their own, Splunk reports
   that app as the default, so the page works the app out from the user's saved
   roles, as the access panel does, and names `launcher` when none of them sets
-  one; if one of the user's own roles is not in the list, it shows Splunk's report), **Last sign-in**, **Locked
+  one. The choice reads `(role default: not known)`, naming no app, when the page
+  cannot tell it: for a user with an app of their own, if one of the user's own
+  roles is not in the role list the page was given or the previous version of the
+  app's endpoint is still running; and for any user Splunk reports no default app
+  for. An account whose role imports `user` and adds `edit_user`, without
+  `admin_all_objects`, was given no report for other users (Splunk 10.6.1), also
+  for one with an app of their own), **Last sign-in**, **Locked
   out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
   last signed in successfully, in your browser's time zone (`2026-12-14`), with the
   time and how long ago it was in its hover text. A native Splunk user who has
@@ -1015,6 +1047,12 @@ imported role that comes last by name, so a role that imports one role at 3600 a
 reports -1 when the second sorts last, yet a user holding it was held to 3600 seconds.
 With no unsaved role or default app change the default app shown is the one Splunk reports for the user.
 
+The line reads `Not known: your account cannot see all that decides it`, naming no app, when the
+page cannot tell which one the user gets: when Splunk reports no default app for the user (they may
+have one of their own), and after a change of roles or a cleared default app when one of the roles
+the user would hold is not in the role list the page was given. A default app set on the user, saved
+where Splunk reports it or chosen on the Settings tab, is still named.
+
 ### Exporting a users tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per user, named
@@ -1035,7 +1073,9 @@ the server, and read-only users can use it too.
   with an app of their own, Splunk reports that app as the default, so the page works
   this column out from the roles, naming `launcher` when none of them sets one. It is
   left blank when one of that user's roles is not in the role list the page was given,
-  because the roles' app cannot be worked out then. Before version 1.54.1 the column
+  or while the previous version of the app's endpoint is still running, because the
+  roles' app cannot be worked out then. For a user Splunk reports no default app for,
+  `defaultApp` and this column are both blank: the app they get is not known. Before version 1.54.1 the column
   held the user's own app for such users, so a script that reads it as the app a user
   gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
   does not report it.
@@ -1062,6 +1102,14 @@ the server, and read-only users can use it too.
   dropped by Splunk, which answers success. The app therefore refuses a role
   that is not in the role list, and reads the user's roles back after the
   write and reports any role Splunk did not apply.
+- **When the check cannot be made.** If Splunk takes the write but cannot then
+  be asked for the roles (for example it answers HTTP 503), the user counts as
+  updated and is no longer marked as unsaved. The page says so for each such
+  user, under the counts and in an information box instead of the green one:
+  `<user>: Saved, but Splunk could not be asked for the user's roles to check
+  them (<reason>). Reload to see what Splunk holds.` When other users failed, the
+  notes follow the failures. An answer that the user was not found is still an
+  error.
 - **Not atomic across users.** Every user is attempted; any that Splunk refuses
   are listed with Splunk's reason and stay marked as unsaved.
 - **Size limit.** One save can send at most 16 MB. The page refuses a larger
@@ -1079,7 +1127,9 @@ the server, and read-only users can use it too.
   **x** beside it puts the saved value back, as does **Discard changes**;
   shortening the text to 1,023 characters or fewer stages it like any other
   edit. The endpoint refuses a longer value with HTTP 400, for the whole save,
-  before anything is written.
+  before anything is written. It refuses text holding half of a character that
+  needs two parts, such as a cut-off emoji, the same way (`Change 2: full name
+  for user bob contains a character that is not valid text.`).
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
 
@@ -1779,7 +1829,11 @@ object's `settings changed (N)` badge, or **Discard this change**, drops it.
   refused ("changed since the page loaded") and nothing is written.
 - Splunkd can answer success and write nothing (seen for props and tags
   when copying), so after each write the file is read back, and a setting that
-  did not arrive is reported as an error.
+  did not arrive is reported as an error. If that file cannot be read (for example
+  the app's folder is a symbolic link to a place outside `etc/`), the object counts
+  as applied, and its message, shown like the one for an unchecked
+  [disable](#disabling-and-enabling-objects), says `Saved, but not checked (<file>
+  could not be read: <reason>). Reload to see what Splunk holds.`
 - Settings are written first; if a move or a permission change on the same
   object then fails, the page says that the settings were changed.
 
@@ -1953,12 +2007,19 @@ until **Apply**.
   enable, and the reverse, and the page says so (`Replaced the staged copy with a disable`). Staging
   a deletion drops it, and an object staged for deletion is left alone by **Disable** and **Enable**
   (its panel button stays unavailable until **Keep this object**).
+- **When the check cannot be made.** If Splunk takes the disable or enable but the object cannot then
+  be read back (for example Splunk answers HTTP 503), the object counts as applied and is no longer
+  staged. Its message says what was done and then `Saved, but Splunk could not be asked for its new
+  state to check it (<reason>). Reload to see what Splunk holds.` Every such message is shown, however
+  many objects were changed, in an information box instead of the green one (after the failures when
+  there are any). An answer that the object is not found is still an error.
 - **Already in that state at Apply.** If someone else changed it meanwhile, the object is skipped
   (`... was already disabled; nothing was changed.`), which counts as neither applied nor failed.
 - **Refused.** Splunk's reason is shown for that object and the change stays staged. If a move or a
   permission change was written and the disable then failed, the message says which part was done
   and only the disable stays staged, on the object where it now is.
-- Each write is logged as `action=disable` or `action=enable` (see [Recent changes](#recent-changes)).
+- Each write is logged as `action=disable` or `action=enable` (see [Recent changes](#recent-changes)),
+  also when it could not be checked, which adds a warning to the log saying so.
 
 Disable and enable use only Splunk's own `<object>/disable` and `<object>/enable` actions. Writing
 `disabled=` to the object itself is never used: on a lookup definition Splunk answered 404 and
@@ -1995,6 +2056,10 @@ splunkd's defaults.
 - Each object is re-read just before it is changed. If it is no longer where
   the page saw it (someone moved, renamed or deleted it meanwhile), it is not
   touched, the page says so, and a reload shows where it is now.
+- A name or value in an Apply holding half of a character that needs two parts,
+  such as a cut-off emoji, refuses the whole Apply before anything is written, new apps
+  and app permissions included (`Change 1: the value of "definition" contains a
+  character that is not valid text.`).
 - A move keeps the object's owner and sharing. A private object stays private
   to its owner.
 - When one object is moved and re-permissioned, the move happens first and
@@ -2085,7 +2150,9 @@ says so and what to do (widen the range, or choose All users and All actions)
 instead of showing only an empty table.
 
 What it leaves out: a read of the **Configuration precedence** tab, which changes
-nothing, and the log's diagnostic lines.
+nothing, and the log's diagnostic lines. A save, settings edit, disable or enable that Splunk took
+but could not then be asked to check reads **Applied**; the warning that it was not
+checked is one of those diagnostic lines.
 
 A copy or a clone is logged once its permissions are set, so one that Splunk refuses
 the permissions of (and that is removed again) appears only as **Not applied**, not
@@ -2199,7 +2266,7 @@ Exporting an app needs `admin_all_objects` as well, because the files are
 read from disk; a package never holds `passwords.conf`.
 
 Index edits (the index, its app and the old and new value of each setting, which are not personal data), role edits, object moves, copies, permission changes, settings edits (the
-names of the settings, never their values) and deletions, app creations,
+names of the settings, never their values), disabling, enabling and deletions, app creations,
 changes to an app's own permissions and
 app exports (user, app, merged or not, contents, format, file count and size, never content)
 are logged to
@@ -2215,6 +2282,11 @@ index=_internal source=*easyadmin.log
 
 Each page is backed by one endpoint, which can also be scripted.
 
+A save in which a name or value holds half of a character that needs two parts (in JSON, `"\ud800"`
+with no second half) is refused with HTTP 400 and writes nothing, the `previous` values included.
+What an endpoint ignores is not checked: an unknown key in a change, or the `read` and `write` lists
+of a private object.
+
 An answer from splunkd that the app cannot read (an entry without a name or without its content, for
 example) counts as a failed request. The message is `splunkd returned an unexpected answer for
 <path>; see easyadmin.log on the search head`, where `<path>` is the splunkd path that was asked
@@ -2222,7 +2294,8 @@ for, and the log says what was wrong with the answer without quoting it. The end
 HTTP 502, or carries on where it already does when a list fails (for example Role management's user
 counts and app choice, or App management's list of one object type). A save does not change a role,
 user, index or object it could not read: it reports that one as failed and goes on with the rest.
-When the unreadable answer is to the check after a write, the write has already been made.
+When the unreadable answer is to the check after a write, the write has already been made: an index
+save, a user save and a disable or enable then count as saved, with a note that they were not checked.
 
 ### Role management
 
@@ -2330,7 +2403,8 @@ seven with their label and whether the page combines them across roles (`combine
 `tz` and `defaultApp` (with `value` and the `previous` value the change was
 based on); an `action` is `unlock` or `force_password_change`. The response has
 one result per user with `status` of `updated`, `unchanged` or `error`, plus
-`updated`, `unchanged` and `failed` counts. At most 5000 changes per request, at most
+`updated`, `unchanged` and `failed` counts. The `message` of an `updated` result
+is empty unless Splunk took the write but could not then be asked for the user's roles. At most 5000 changes per request, at most
 1023 characters in a `realname`, `email` or `tz` value (HTTP 400 otherwise; the
 model's `fields` give it as `max_length`) and at most 16 MB of request body; a
 larger body is refused with HTTP 413 before it is read, and nothing is written.
@@ -2472,14 +2546,17 @@ whose name already exists is reported as an error and not overwritten. `settings
 file has another; it can go with `move_to`, `copy_to` and `acl`, not with
 `delete`, and its names and values are validated (no `=`, `[`, `#`, `eai:` or
 secret names, values up to 65536 characters, control characters other than
-newline and tab refused). Each result also has `settings_applied`. `acl` always carries `sharing` and `owner`; `read` and `write` are ignored for
+newline and tab refused; half of a character that needs two parts is refused in both). Each result
+also has `settings_applied`. `acl` always carries `sharing` and `owner`; `read` and `write` are ignored for
 `"sharing": "user"`. An empty `write` list leaves no write roles. `disabled` is `true` to disable and
 `false` to enable (a real boolean: `1` and `"true"` are refused). It can go with `move_to`, `acl` and
 `settings`; it is refused with `delete`, `copy_to` and `clone_as`, and for a type that cannot be
 toggled (HTTP 400, nothing written). The object is re-read first, and refused when Splunk lists no
 such action for it or the caller cannot write it. The response
 has one result per object with `status` of `applied`, `skipped` (already in the state asked for) or
-`error`, its `message`, `moved_to` when it was moved, `acl_applied` when its permissions were written
+`error`, its `message`, `unchecked` (true when Splunk took a disable, an enable or a settings edit but the
+object or its file could not then be read back; `status` is `applied` and the message says so), `moved_to` when it was moved,
+`acl_applied` when its permissions were written
 and `now_key` when the object is now somewhere else than its `key`, plus `applied` and `failed`
 counts (`skipped` is in neither). At most 2000 objects per request, and at most 16 MB of request body
 (measured in bytes, before the change list is read): a larger request is refused

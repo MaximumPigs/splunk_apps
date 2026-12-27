@@ -123,6 +123,8 @@ def test_disable_and_enable_flip_the_state_and_keep_owner_sharing_and_roles(splu
     result = apply(splunk, [ref(obj, disabled=True)])
     assert (result["applied"], result["failed"]) == (1, 0), result
     assert result["results"][0]["message"].startswith("Disabled ")
+    # Read back and checked, so the page draws it as a plain success.
+    assert result["results"][0]["unchecked"] is False
     assert is_disabled(entry_of(splunk, endpoint, name))
     assert who_can(entry_of(splunk, endpoint, name)) == before
     assert find(model(splunk), type_id, name)["disabled"] is True

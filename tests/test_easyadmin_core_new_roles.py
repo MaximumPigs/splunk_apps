@@ -321,13 +321,18 @@ def test_a_clone_of_dot_or_dot_dot_is_refused_before_any_request(bad):
     assert gateway.calls == []
 
 
-@pytest.mark.parametrize("bad", [".", "..", "user\nrole=admin", "a\x7fb", "a\ud800"])
-def test_a_change_to_a_role_named_dot_dot_or_with_a_control_character_is_refused(bad):
+@pytest.mark.parametrize("bad, words", [
+    (".", "is not a role name"), ("..", "is not a role name"), ("user\nrole=admin", "is not a role name"),
+    ("a\x7fb", "is not a role name"),
+    # Half a surrogate pair is refused by the check every value of a change gets, before the name's own.
+    ("a\ud800", "Change 2: role contains a character that is not valid text."),
+])
+def test_a_change_to_a_role_named_dot_dot_or_with_a_control_character_is_refused(bad, words):
     gateway = CreatingGateway({"user": {}})
     for change in (grant(bad, "main"), setting(bad, "srchJobsQuota", "3", "")):
         with pytest.raises(core.EasyAdminError) as caught:
             core.submit_changes(gateway, [grant("user", "main"), change])
-        assert "is not a role name" in str(caught.value) and caught.value.status == 400
+        assert words in str(caught.value) and caught.value.status == 400
     assert gateway.calls == []
 
 

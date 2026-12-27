@@ -15,7 +15,7 @@
  *            later_status (optional: an HTTP error status answered to every GET after the first),
  *            model (the endpoint's GET answer), later_models (optional: the answers to the second, third... GET, the last
  *            one repeated; a Reload after the server's data changed), post_answer (optional: what a POST to the endpoint, an Apply,
- *            answers with, as JSON; without it the POST is refused with HTTP 500), details (optional: the answer to the
+ *            answers with, as JSON; without it the POST is refused with HTTP 500), post_status (optional: with post_answer, an HTTP error status the POST is refused with, post_answer being the body), details (optional: the answer to the
  *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), details_status (optional: with details, an HTTP error status that GET is refused with), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
@@ -769,6 +769,10 @@ function ajax(options) {
                 xhr.status = config.endpoint_status;
                 deferred.reject(xhr, 'error', 'error');
             }
+        } else if (method === 'POST' && url === config.endpoint && config.post_status >= 400) {
+            xhr.status = config.post_status;
+            xhr.responseJSON = config.post_answer;
+            deferred.reject(xhr, 'error', 'error');
         } else if (method === 'POST' && url === config.endpoint && config.post_answer) {
             xhr.status = 200;
             deferred.resolve(newContextValue(JSON.stringify(config.post_answer)), 'success', xhr);

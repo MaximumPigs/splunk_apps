@@ -53,8 +53,9 @@ import time
 from collections import OrderedDict
 
 try:  # Python 3
-    from urllib.parse import parse_qs
+    from urllib.parse import parse_qs, quote
 except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
+    from urllib import quote
     from urlparse import parse_qs
 
 logger = logging.getLogger("easyadmin")
@@ -297,13 +298,33 @@ def plain_refusal(text):
 def is_encodable(text):
     """False for text holding half a surrogate pair, which JSON can carry ("\\ud800").
 
-    It cannot be written as UTF-8, so quoting it into a splunkd path raises UnicodeEncodeError.
+    It cannot be written as UTF-8, so it can be neither quoted into a splunkd path nor sent.
     """
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
         return False
     return True
+
+
+def refuse_unencodable(text, what):
+    """Raise EasyAdminError when ``text`` holds half a surrogate pair. ``what`` names it: the value
+    itself is not repeated."""
+    if not is_encodable(text):
+        raise EasyAdminError("%s contains a character that is not valid text." % what)
+
+
+def path_part(text):
+    """``text`` as one segment of a splunkd path; the only place this app quotes one.
+
+    Names are checked before a save starts, so half a surrogate pair here is a bug or came from
+    splunkd. It is a GatewayError because a save may be under way, and the loops that save row by row
+    catch nothing else: the other rows keep their results.
+    """
+    if not is_encodable(text):
+        raise GatewayError("a name holds a character that is not valid text, so Splunk was not asked",
+                           status=400)
+    return quote(text, safe="")
 
 
 def as_list(value):
@@ -823,7 +844,7 @@ def read_model(gateway):
 
 # ------------------------------------------------------------------ changes
 
-def _clean_string(value, what, position, allow_empty=False):
+def _clean_string(value, what, position, allow_empty=False, of=""):
     if not isinstance(value, str):
         raise EasyAdminError("Change %d: %s must be a string." % (position, what))
     if value != value.strip() or (not value and not allow_empty):
@@ -832,10 +853,11 @@ def _clean_string(value, what, position, allow_empty=False):
     if len(value) > MAX_VALUE_LENGTH:
         raise EasyAdminError("Change %d: %s is longer than %d characters."
                              % (position, what, MAX_VALUE_LENGTH))
+    refuse_unencodable(value, "Change %d: %s%s" % (position, what, of))
     return value
 
 
-def _clean_setting(value, kind, field, position):
+def _clean_setting(value, kind, field, position, of=""):
     """Validate a settings value against its kind; returns the value to write."""
     if kind == "list":
         if not isinstance(value, list):
@@ -848,12 +870,12 @@ def _clean_setting(value, kind, field, position):
         cleaned = []
         seen = set()
         for item in value:
-            item = _clean_string(item, field + " value", position)
+            item = _clean_string(item, field + " value", position, of=of)
             if item not in seen:
                 seen.add(item)
                 cleaned.append(item)
         return cleaned
-    text = _clean_string(value, field, position, allow_empty=(kind in ("text", "app")))
+    text = _clean_string(value, field, position, allow_empty=(kind in ("text", "app")), of=of)
     if kind == "int" and not INT_RE.match(text):
         raise EasyAdminError("Change %d: %s must be a whole number." % (position, field))
     if kind == "int":
@@ -874,8 +896,8 @@ def _clean_setting(value, kind, field, position):
 def _check_role_in_path(name, what):
     """Refuse a role name that would not stay one segment of a splunkd path, or that would split
     a log line. quote(safe="") encodes "/", but leaves a bare "." or ".." as is, which would make
-    it a relative segment of /services/authorization/roles/<name>, and it raises on text that is
-    not encodable, part way through a save. The users and apps pages refuse the same."""
+    it a relative segment of /services/authorization/roles/<name>, and text that is not encodable
+    cannot be a segment at all (see path_part). The users and apps pages refuse the same."""
     if (name in (".", "..") or any(ord(char) < 32 or ord(char) == 127 for char in name)
             or not is_encodable(name)):
         raise EasyAdminError("%s %r is not a role name." % (what, name))
@@ -978,7 +1000,8 @@ def parse_changes(raw, new_names=(), allow_empty=False, app_names=None):
         per_role = plan.setdefault(role, {"matrix": OrderedDict(), "settings": OrderedDict()})
 
         if field in MATRIX_FIELDS:
-            item = _clean_string(change.get("item"), "item", position)
+            item = _clean_string(change.get("item"), "item", position,
+                                 of=" of %s for role %s" % (field, role))
             grant = change.get("grant")
             if not isinstance(grant, bool):
                 raise EasyAdminError("Change %d: grant must be true or false." % position)
@@ -996,7 +1019,7 @@ def parse_changes(raw, new_names=(), allow_empty=False, app_names=None):
             delta["grant" if grant else "revoke"].append(item)
         elif field in SETTING_KINDS:
             kind = SETTING_KINDS[field]
-            value = _clean_setting(change.get("value"), kind, field, position)
+            value = _clean_setting(change.get("value"), kind, field, position, " for role %s" % role)
             previous = change.get("previous")
             if kind == "list":
                 previous = as_list(previous) if isinstance(previous, list) else None
@@ -1005,6 +1028,9 @@ def parse_changes(raw, new_names=(), allow_empty=False, app_names=None):
             if previous is None:
                 raise EasyAdminError("Change %d: previous must be the value the page loaded."
                                      % position)
+            for text in previous if kind == "list" else [previous]:
+                refuse_unencodable(text, "Change %d: the previous value of %s for role %s"
+                                   % (position, field, role))
             if field in per_role["settings"]:
                 raise EasyAdminError("Change %d sets %s on role %s twice." % (position, field, role))
             # A value equal to the loaded one writes nothing, so it needs no check (the role may

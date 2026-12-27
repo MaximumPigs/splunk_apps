@@ -39,11 +39,6 @@ import os
 import shutil
 import sys
 
-try:  # Python 3
-    from urllib.parse import quote
-except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
-    from urllib import quote
-
 # splunkd starts persistent handlers with its own working directory, so the
 # app's bin/ is not reliably importable until it is added here.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -151,7 +146,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
         # ``name`` is checked by easyadmin_apps_core.parse_app_acls and quoted
         # here, so it cannot change the path.
         try:
-            entries = self._app_entries(self._read("/services/apps/local/%s" % quote(name, safe="")))
+            entries = self._app_entries(self._read("/services/apps/local/%s" % core.path_part(name)))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -163,7 +158,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
     def set_app_acl(self, name, postargs):
         # The caller's own token: splunkd decides whether they may change it.
         # ``postargs`` is built by easyadmin_apps_core.app_acl_postargs.
-        self._request("/services/apps/local/%s/acl" % quote(name, safe=""), method="POST",
+        self._request("/services/apps/local/%s/acl" % core.path_part(name), method="POST",
                       postargs=dict(postargs))
 
     def list_objects(self, endpoint):
@@ -202,9 +197,12 @@ class AppsGateway(roles_rest.SplunkdGateway):
             self._local_reader = conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"])
         return self._local_reader.read_local(conf, app)
 
-    def read_own_conf(self, conf, app, user):
-        """The object's own layers of <conf>.conf: app default and local, owner's folder."""
-        return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user)
+    def read_own_conf(self, conf, app, user, must_read=None):
+        """The object's own layers of <conf>.conf: app default and local, owner's folder.
+
+        ``must_read``: the layer whose file must be readable (see ConfFileReader.read_own_layers).
+        """
+        return conf_rest.ConfFileReader(os.environ["SPLUNK_HOME"]).read_own_layers(conf, app, user, must_read)
 
     def _export_reader(self):
         # One reader per gateway (one per request): it keeps the byte budget of the files it served.
@@ -258,7 +256,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
         if not conf_core.CONF_NAME_RE.match(conf):
             raise core.GatewayError("Not a configuration file name.", status=400)
         self._request("/servicesNS/%s/%s/configs/conf-%s/%s" % (
-            quote(ns, safe=""), quote(app, safe=""), conf, quote(stanza, safe="")),
+            core.path_part(ns), core.path_part(app), conf, core.path_part(stanza)),
             method="POST", postargs=dict(postargs))
 
     def set_enabled(self, path, disabled):
@@ -302,7 +300,7 @@ class AppsGateway(roles_rest.SplunkdGateway):
                                                    os.path.basename(real)))
         try:
             shutil.copyfile(real, staged)   # streamed, so a large file is not read into memory
-            self._request("/servicesNS/%s/%s/data/lookup-table-files" % (quote(ns, safe=""), quote(target, safe="")),
+            self._request("/servicesNS/%s/%s/data/lookup-table-files" % (core.path_part(ns), core.path_part(target)),
                           method="POST", postargs={"name": name, "eai:data": staged})
         finally:
             try:

@@ -34,11 +34,6 @@ import logging
 import os
 import sys
 
-try:  # Python 3
-    from urllib.parse import quote
-except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
-    from urllib import quote
-
 # splunkd starts persistent handlers with its own working directory, so the
 # app's bin/ is not reliably importable until it is added here.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -76,7 +71,7 @@ class UsersGateway(roles_rest.SplunkdGateway):
     def get_user(self, name):
         try:
             entries = self._entries(self._read(
-                "/services/authentication/users/%s" % quote(name, safe="")))
+                "/services/authentication/users/%s" % core.path_part(name)))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -93,7 +88,7 @@ class UsersGateway(roles_rest.SplunkdGateway):
         body = {}
         for field, value in postargs.items():
             body[field] = list(value) if isinstance(value, (list, tuple)) else value
-        self._request("/services/authentication/users/%s" % quote(name, safe=""),
+        self._request("/services/authentication/users/%s" % core.path_part(name),
                       method="POST", postargs=body)
 
 

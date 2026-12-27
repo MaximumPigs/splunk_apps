@@ -18,7 +18,7 @@ settle_ms = 1500
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
 click = [
-    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])',
     '#easyadmin-roles .ea-save',
 ]
 ready = "#easyadmin-roles .ea-message.ea-error"
@@ -27,7 +27,7 @@ ready = "#easyadmin-roles .ea-message.ea-error"
 [[views.role_management.states]]
 name = "review"
 click = [
-    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-roles td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])',
     '#easyadmin-roles .ea-save',
 ]
 ready = "#easyadmin-roles .ea-review"
@@ -52,7 +52,7 @@ ready = "#easyadmin-roles th.ea-role-new"
 # one tick that is never saved.
 [[views.role_management.states]]
 name = "column-highlight"
-click = ['#easyadmin-roles td.ea-cell input[data-item]:not(:disabled)']
+click = ['#easyadmin-roles td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])']
 ready = "#easyadmin-roles col.ea-col-hover"
 
 # Hide disabled indexes ticked (item 281). The box is drawn only where an index is disabled, so
@@ -91,7 +91,7 @@ settle_ms = 1500
 name = "cap-refusal"
 query = "ea_max_request_bytes=30"
 click = [
-    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])',
     '#easyadmin-users .ea-save',
 ]
 ready = "#easyadmin-users .ea-message.ea-error"
@@ -100,7 +100,7 @@ ready = "#easyadmin-users .ea-message.ea-error"
 [[views.user_management.states]]
 name = "review"
 click = [
-    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled)',
+    '#easyadmin-users td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])',
     '#easyadmin-users .ea-save',
 ]
 ready = "#easyadmin-users .ea-review"
@@ -114,7 +114,7 @@ ready = "#easyadmin-users .ea-panel"
 # The column under the pointer lit, as on Role management.
 [[views.user_management.states]]
 name = "column-highlight"
-click = ['#easyadmin-users td.ea-cell input[data-item]:not(:disabled)']
+click = ['#easyadmin-users td.ea-cell input[data-item]:not(:disabled):not([aria-disabled="true"])']
 ready = "#easyadmin-users col.ea-col-hover"
 
 # "How this page works" opened: the wording the key above the grid leaves out.

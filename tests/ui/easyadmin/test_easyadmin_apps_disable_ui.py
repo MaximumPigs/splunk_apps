@@ -5,6 +5,7 @@ afterwards. They check what a person sees and, after Apply, what splunkd says th
 REST client.
 """
 
+import json
 import time
 import urllib.parse
 
@@ -272,3 +273,43 @@ def test_the_state_filter_lists_only_disabled_objects_then_only_enabled_ones(ope
     _filter(page, "easyadmin_uidis_zzz")
     assert 'No objects match the filters: "easyadmin_uidis_zzz", state Enabled' in page.locator(ROOT).inner_text()
     _choose_state(page, "any")
+
+
+def test_a_disable_that_could_not_be_checked_is_shown_applied_with_its_note(open_view, macros, sandbox_client, shot):
+    """A read back cannot be made to fail on a real Splunk, so the disable is made for real and only
+    the note is put into its answer; the unit tests hold what the handler does when it fails."""
+    (name,) = macros(1)
+    page = _open(open_view)
+    _filter(page, name)
+    _object(page, name).locator(".ea-select").check()
+    page.locator(ROOT + ' button[data-fid="disable-selected"]').click()
+    note = ('Disabled search macro "%s". Saved, but Splunk could not be asked for its new state to check it '
+            '(splunkd returned HTTP 503). Reload to see what Splunk holds.' % name)
+    sent = []
+
+    def handle(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        response = route.fetch()
+        document = response.json()
+        sent.append(dict(document["results"][0]))
+        document["results"][0].update({"message": note, "unchecked": True})
+        route.fulfill(response=response, body=json.dumps(document),
+                      headers=dict(response.headers, **{"content-type": "application/json"}))
+    page.route("**/services/easyadmin/apps?**", handle)
+
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator(ROOT + " .ea-apply").click()
+    box = page.locator(ROOT + " .ea-messages .ea-message.ea-info", has_text="Applied changes")
+    expect(box.locator("div")).to_have_text(["Applied changes to 1 object:", note])
+    page.locator(ROOT + " .ea-busy").wait_for(state="detached")
+    page.wait_for_selector(READY)
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_count(0)
+    expect(page.locator(ROOT + " .ea-message.ea-error")).to_have_count(0)
+    # The server said it had checked: the note above is the only thing this test put in.
+    assert [(r["status"], r["unchecked"]) for r in sent] == [("applied", False)]
+    assert _state(sandbox_client, name)[0] is True
+    for theme in ("light", "dark"):
+        page.locator(ROOT).evaluate("(root, dark) => root.classList.toggle('ea-dark', dark)", theme == "dark")
+        shot(page, "app_management-unchecked-apply-%s" % theme)

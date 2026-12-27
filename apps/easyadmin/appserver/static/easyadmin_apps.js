@@ -1233,6 +1233,11 @@ require([
                     }
                 }
             });
+            // Applied, but Splunk could not be asked to check it: the message is a note, and every
+            // note is shown, whatever else there is to say.
+            var notes = $.map($.grep(body.results || [], function (r) {
+                return r.status !== 'error' && r.unchecked;
+            }), function (r) { return r.message; });
             if (body.failed) {
                 state.message = { kind: 'error', lines: ['Applied ' + plural(body.applied, 'change') + '; ' +
                     plural(body.failed, 'item') + ' could not be changed and still show as staged:']
@@ -1243,10 +1248,11 @@ require([
                         ' cannot be moved. Apply again to copy ' + (copiesInstead === 1 ? 'it.' : 'them.')] : [])
                     .concat(aclOnOriginal.length ? ['The staged permission change of ' +
                         quotedList(aclOnOriginal) + ' now applies to the original, which stays where ' +
-                        'it is; set the copy\'s permissions after applying.'] : []) };
+                        'it is; set the copy\'s permissions after applying.'] : []).concat(notes) };
             } else {
                 // Say what was done, object by object (the server words each one).
-                var done = $.map($.grep(body.results || [], function (r) { return r.status !== 'error'; }),
+                // The notes are listed apart, so they are not told twice or cut off with the rest.
+                var done = $.map($.grep(body.results || [], function (r) { return r.status !== 'error' && !r.unchecked; }),
                     function (r) { return r.message; });
                 // An object already in the state asked for was skipped, not changed: it is told, not counted.
                 var changed = $.grep(body.results || [], function (r) { return r.status === 'applied'; }).length;
@@ -1258,7 +1264,8 @@ require([
                         (aclLines.length ? ' and to the permissions of ' + plural(aclLines.length, 'app') : '') + ':' :
                         !aclLines.length ? 'Nothing needed to change:' :
                         'Changed the permissions of ' + plural(aclLines.length, 'app') + ':';
-                state.message = { kind: 'success', lines: [heading].concat(appLines).concat(aclLines)
+                state.message = { kind: notes.length ? 'info' : 'success',
+                    lines: [heading].concat(appLines).concat(aclLines).concat(notes)
                     .concat(done.slice(0, 10))
                     .concat(done.length > 10 ? ['...and ' + (done.length - 10) + ' more.'] : []) };
             }
