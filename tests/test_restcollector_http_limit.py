@@ -376,6 +376,23 @@ def test_a_wait_the_limit_cut_short_is_the_limit_not_request_timeout_is_quick(pk
     assert took < STOPPED_BY
 
 
+def test_an_answer_the_server_cuts_off_is_not_taken_as_whole(pki, serve):
+    """Over TLS through the app's own opener: the connection closes after 16 of the 500 bytes."""
+    context = server_context(pki)
+
+    def cut(conn, _number):
+        tls = context.wrap_socket(conn, server_side=True)
+        read_request(tls)
+        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 500\r\n\r\n"
+                    b"0123456789abcdef")
+        tls.close()
+
+    server = serve(cut)
+    response, failure, _ = timed_fetch(server.url(), client_opener(pki), max_seconds=STOPPED_BY)
+    assert response is None, response
+    assert core.describe_error(failure) == "the connection was closed before the response was complete"
+
+
 def test_the_limit_is_left_behind_when_the_fetch_ends(pki, serve):
     """A later fetch, or a socket used outside a fetch, is not held to an earlier fetch's limit."""
     context = server_context(pki)

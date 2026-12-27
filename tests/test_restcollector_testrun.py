@@ -22,7 +22,7 @@ import restcollector_statecore as sc
 import restcollector_testrun as tr
 import restcollector_testruncore as tc
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
-    API, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, env, page_reply)
+    API, CUT_OFF, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, cut_off, env, page_reply)
 
 STANZA = "restcollector://tested"
 MASK = tc.MASK
@@ -249,6 +249,31 @@ def test_a_401_signs_in_again_and_both_sign_ins_show(env):
 def test_a_missing_secret_is_a_failed_test_with_the_fixed_text(env):
     result = go(Transport(), secrets={}, account={"authentication": "basic", "username": "alice"})
     assert result["ok"] is False and "no password stored" in result["message"]
+
+
+def test_a_test_says_an_answer_was_cut_off_and_marks_the_retry(env):
+    result = go(Transport(cut_off(b"order 1 shi", "text/plain"), records(1)))
+    assert result["ok"] is True and result["records_total"] == 1
+    assert reasons(result) == [("collect", 1, 0, None), ("collect", 1, 1, 200)]
+    assert result["exchanges"][0]["error"] == CUT_OFF
+
+
+def test_a_test_of_an_answer_cut_off_fails_and_shows_no_record_of_it(env):
+    result = go(Transport(cut_off(b"order 1 shi", "text/plain")), {"retry_type": "disabled"})
+    assert result["ok"] is False and result["message"] == CUT_OFF
+    assert result["records"] == [] and result["records_total"] == 0
+    assert "order 1" not in json.dumps(result)
+
+
+def test_a_cut_off_sign_in_answer_is_asked_for_again_and_its_token_never_shown(env):
+    token = "tok-Zq81xYv"
+    transport = Transport(cut_off(b'{"data": {"token": "tok-Zq81', "application/json"),
+                          Reply(json.dumps({"data": {"token": token}}).encode()), records(1))
+    result = go(transport, secrets={"password": "p4ss-w0rd/9z"}, account=LOGGED)
+    assert result["ok"] is True, result["message"]
+    assert [(e["stage"], e["retry"], e["error"]) for e in result["exchanges"]] == [
+        ("authentication", 0, CUT_OFF), ("authentication", 1, None), ("collect", 0, None)]
+    assert "tok-Zq81" not in json.dumps(result)
 
 
 # ----------------------------------------------------------- time limit

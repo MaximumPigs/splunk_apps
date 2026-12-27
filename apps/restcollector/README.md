@@ -601,6 +601,11 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
 * A response that is not JSON (or holds an integer of more than 4300 digits, which
   Python 3.11 and later refuse to parse) is indexed as one raw event, even when
   `data_field` is set.
+* An answer that was cut off (fewer bytes than its `Content-Length`, or a
+  chunked one without its end) is not indexed, not even the part that arrived:
+  it fails as a closed connection does (see "Retries"). An answer that declares
+  no length and is not chunked ends where the server closes the connection, so
+  a cut in one cannot be seen.
 * The event time is the time the run ended (`${latest}`). Time fields inside a
   record are not read.
 * The source is `restcollector://<name>`; the sourcetype is `restcollector`
@@ -830,9 +835,10 @@ checked when the input is saved (a message that names the setting) and on every 
 
 * **What is retried.** An answer whose status is in `retry_codes` (`429` and `503` by
   default), a request that timed out (once, whatever `retry_limit` is), and a connection that
-  was closed or reset before the response was complete. A 2xx answer is never retried, and
-  a 2xx code in `retry_codes` is refused when the input is saved. Every other status (a 400,
-  401, 404 or 500, for example) is an error at once.
+  was closed or reset before the response was complete (a cut-off answer, see "Results",
+  included). A 2xx answer that arrived whole is never retried, and a 2xx code in `retry_codes`
+  is refused when the input is saved. Every other status (a 400, 401, 404 or 500, for example)
+  is an error at once.
 * **What is never retried**: a TLS or certificate error (retrying cannot fix it, and it may
   mean someone is intercepting the connection), a host name that does not resolve, a refused
   connection, a redirect that is refused, and a response over the size limit.
@@ -859,8 +865,9 @@ checked when the input is saved (a message that names the setting) and on every 
   HTTP 503; retry 1 of 5 in 1.0 s` (or `timed out`, or `lost its connection`; the request is
   `discover_url` or `login_url` for those). A run that succeeded after retries says so in its
   summary line (`GET 3 records, 2 retries in 5.1 s`).
-* **A reset POST may be sent twice**, because the input cannot know whether the server saw the
-  first one. Set `retry_connection_reset = false` for an API that cannot take that.
+* **A POST may be sent twice** when its connection is lost: the server may have acted on the
+  first one (after a cut-off answer it has at least received it). Set
+  `retry_connection_reset = false` for an API that cannot take that.
 * **Stopping.** When the input process receives SIGTERM it stops: a wait ends at once, a request
   that is on the wire is abandoned, no further request is made and the page being written is
   finished. The run logs one WARNING (`stopped: Splunk asked the input to stop; the time range was
@@ -1024,6 +1031,8 @@ endpoint refuses them too, with HTTP 403).
 * What is shown is what the server hid secrets in (see below), drawn as text. How to fix names the
   section of the form to look at: the one holding the setting a message names, the account on the
   Configuration page for a failed sign-in, Retries for a busy API, Pagination from the second page on.
+  For a connection that closed before the whole answer arrived it names no section: it says to check
+  the API, and any proxy or load balancer between it and Splunk.
 * When a setting changes after a result is shown, a note over the result says it is out of date.
 
 
@@ -1068,7 +1077,7 @@ The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or wh
 `collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
-`response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
+`response` (`status`, `elapsed_ms` and `headers`; none when no whole answer came) and an `error` in the
 same fixed words as the log, except for a request the test's limit ended (see Time). A 4xx or 5xx
 answer has both its response and an error.
 
@@ -1752,6 +1761,15 @@ objects, so event_fields and response_headers were not added to them` (the API a
 with an array of plain values): neither setting changes such an event. Or it logged `event_fields:
 <field> was left out of N event(s): position P: <reason>`: that template failed for those events.
 Check it with **Test**, which shows the same lines under its messages, or turn the setting off.
+
+**"the connection was closed before the response was complete".** The API, or something between
+it and Splunk such as a proxy or load balancer, closed the connection early: the answer had fewer
+bytes than its `Content-Length`, a chunked answer had no end, or no answer came at all. Nothing of
+that answer is indexed. It is retried (`retry_connection_reset`), and when the retries are used up
+the run fails and the time range does not move, so the next run covers it again; pages already
+indexed stay indexed. If it happens on every run, look at the API's side: an API that declares a
+longer `Content-Length` than it sends fails this way every time, and no setting accepts such an
+answer.
 
 **Certificate errors.** The line is `collector orders: failed: the TLS connection failed or the
 server's certificate was not trusted; check the certificate chain and the host name`. It is never

@@ -10,6 +10,7 @@ axe scan of the UX audit is run on it, since ``ux.toml`` states can only click a
 Everything made is a ``splktest_`` object. The only request that leaves Splunk is to the mock API.
 """
 
+import json
 import os
 import secrets
 
@@ -201,6 +202,28 @@ def test_the_keyboard_runs_a_test_and_opens_a_request(open_view, mock):
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(0)
     page.keyboard.press("Enter")
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(1)
+
+
+def test_an_answer_that_was_cut_off_says_to_check_the_api_not_the_urls_host(open_view, mock, shot):
+    """The mock cannot close a connection part way, so the test endpoint's reply is scripted here, in the
+    words a test run of a cut-off answer gives (tests/test_restcollector_testrun.py)."""
+    closed = "the connection was closed before the response was complete"
+    sent = {"method": "GET", "url": mock + "/records", "headers": [], "body": None, "truncated": []}
+    reply = {"ok": False, "message": closed, "range": {"earliest": 1700000000, "latest": 1700000060},
+             "exchanges": [{"stage": "collect", "setting": "collect_url", "item": None, "page": 1, "retry": 0,
+                            "request": sent, "response": None, "error": closed}],
+             "records": [], "records_total": 0, "notes": [], "cut_short": [], "messages": []}
+    page = open_view(APP, VIEW, ready=READY)
+    page.route("**/services/restcollector/testrun*",
+               lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(reply)))
+    add_paged_collector(page, mock, "mk" + secrets.token_hex(4))
+    run_test(page)
+    shot(page, "test-run-cut-off")
+    expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text("The test failed: " + closed)
+    expect(page.locator(SECTION + " .rc-test-fix")).to_have_text(
+        "How to fix: The connection closed before the whole answer arrived. Test again; if it keeps happening, "
+        "check the API, and any proxy or load balancer between it and Splunk.")
+    expect(page.locator(SECTION + " .rc-exchange-error")).to_have_text(closed)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])

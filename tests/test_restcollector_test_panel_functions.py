@@ -4,6 +4,7 @@ worked out here with ``zoneinfo`` (not by the page's own arithmetic), in Europe/
 with a clock change is in the corpus."""
 
 import datetime
+import http.client
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import zoneinfo
 
 import pytest
 
+import restcollector_core as core
 import restcollector_testruncore as tc
 from test_restcollector_page_scripts import STATIC_DIR, REPO_ROOT, node, node_runtime  # noqa: F401
 
@@ -192,6 +194,11 @@ def answer(message, *exchanges, ok=False, cut_short=()):
             "records": [], "records_total": 0, "messages": []}
 
 
+# The server's words for a connection closed before the whole answer, and what the page says to do.
+CLOSED = core.describe_error(http.client.IncompleteRead(b""))
+CLOSED_FIX = ("The connection closed before the whole answer arrived. Test again; if it keeps happening, check the "
+              "API, and any proxy or load balancer between it and Splunk.")
+
 FIXES = [
     # a setting the message names wins over everything else
     (answer("collect_url: must start with https://"), "Correct collect_url in the Collect section, then test again."),
@@ -219,6 +226,14 @@ FIXES = [
      "Check the URL's host in the Collect section, and that this Splunk server can reach it."),
     (answer("x", exchange("discover", "discover_url", 404, None)), "Check the URL in the Discover section."),
     (answer("x", exchange(status=404, page=2)), "Check the URL in the Pagination section."),
+    # a connection that closed early is neither the host's name nor the account's doing
+    (answer(CLOSED, exchange(status=None, error=CLOSED)), CLOSED_FIX),
+    (answer("the sign-in request failed: " + CLOSED,
+            exchange("authentication", "login_url", None, None, CLOSED)), CLOSED_FIX),
+    (answer(CLOSED, exchange(status=None, page=3, error=CLOSED)), CLOSED_FIX),
+    # ... and only when it is the failure that ended the test
+    (answer("x", exchange(status=None, error=CLOSED), exchange(status=404, retry=1)),
+     "Check the URL in the Collect section."),
     # the last failing request decides, not the first
     (answer("x", exchange(status=503), exchange(status=503, retry=1), exchange(status=404, retry=2)),
      "Check the URL in the Collect section."),

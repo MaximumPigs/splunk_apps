@@ -268,9 +268,18 @@ def _seconds(max_seconds):
     return MAX_TOTAL_SECONDS if max_seconds is None else max_seconds
 
 
+def _over(declared, cap):
+    """Whether a Content-Length, any text a server likes to send, is a number above ``cap``."""
+    if not (declared.isascii() and declared.isdigit()):
+        return False
+    digits = declared.lstrip("0")
+    # Counted first: int() raises ValueError on more than 4300 digits.
+    return len(digits) > len(str(cap)) or int(digits or "0") > cap
+
+
 def _read_capped(resp, cap, clock, max_seconds=None, limit=None):
     length = resp.headers.get("Content-Length") if resp.headers is not None else None
-    if length and length.strip().isdigit() and int(length) > cap:
+    if length and _over(length.strip(), cap):
         raise ResponseTooLarge()
     limit = limit or _Limit(_seconds(max_seconds), None, clock)
     chunks = []
@@ -290,6 +299,14 @@ def _read_capped(resp, cap, clock, max_seconds=None, limit=None):
         # Also for a response whose reads are not on a socket of this module.
         if limit.expired():
             raise limit.refused()
+    # A body that stops short of its Content-Length just ends here, as a complete one does (a cut
+    # chunked body raises on its own). http.client counts down the bytes still promised: None when
+    # no length was declared, 0 when all arrived or no body belongs to the answer (HEAD, 204, 304).
+    missing = getattr(resp, "length", None)
+    if missing:
+        # The same error as a cut chunked body, so it is retried and described the same way.
+        # Nothing of the part that arrived goes with it: it may hold a token no mask knows yet.
+        raise http.client.IncompleteRead(b"", missing)
     return b"".join(chunks)
 
 
