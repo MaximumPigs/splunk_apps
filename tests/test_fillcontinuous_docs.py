@@ -296,3 +296,25 @@ def test_the_troubleshooting_entry_quotes_the_refusal():
     listing = _flat(_CALENDAR_DOCS[1])
     assert "is not a calendar span Splunk's bin makes" in listing
     assert "Supported units are us, ms, cs, ds, s, m (minutes), h, d, w, mon, q and y." in listing
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS, ids=["readme", "listing", "searchbnf"])
+def test_the_published_texts_state_how_a_left_out_span_is_worked_out(path):
+    """Item 450: the smallest gap that divides the others, within its limits."""
+    from fillcontinuous_core import _FINEST_BUCKETS_PER_TIME, _FINEST_GAP_SECONDS
+    assert _FINEST_GAP_SECONDS == 1
+    text = _flat(path).replace("`", "")
+    for said in ("the smallest gap", "every other gap is a whole multiple of it",
+                 "%d buckets for each distinct" % _FINEST_BUCKETS_PER_TIME,
+                 "more than a second" if path[-1] != "searchbnf.conf" else "over a second",
+                 "else the most common" if path[-1] == "searchbnf.conf" else "most common gap"):
+        assert said in text, (path, said)
+    assert "The most common gap still decides" not in text
+    assert "inferred from the most common gap" not in text
+
+
+def test_the_option_help_states_how_a_left_out_span_is_worked_out():
+    text = " ".join(read("apps", "fillcontinuous", "bin", "fillcontinuous.py").split())
+    assert ("the smallest one where every other is a whole multiple of it and it is over a "
+            "second (within limits, see the README), else the most common one") in text
+    assert "Inferred from the most common gap" not in text

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.34.
+Last reviewed against app version 1.1.35.
 
 
 ===============================================================================
@@ -180,7 +180,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). An inferred span is never a calendar one. |
+| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
@@ -310,6 +310,15 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   daily and weekly rows are no longer read as 23 or 25 hour buckets there. Two
   rows alone, 23 hours apart across a change, are read as one day: give
   `span=23h` if that is your bin.
+- From 1.1.35, when no span is given, it is the smallest gap between rows where
+  every other gap is a whole multiple of it, so hourly rows that are mostly two
+  hours apart are read as `1h`, not `2h`. The smallest gap takes the place of
+  the most common one only when it is more than a second, needs no more than 100
+  buckets for each distinct time in the results, and fits `maxbuckets` and
+  `maxrows`. Otherwise the span is the most common gap, as before, and the
+  off-grid warning may then name a wider span than your bin. Give `span=` then,
+  and for rows binned at a second or less that have gaps in them, or rows whose
+  gaps never include the bin itself.
 - From 1.1.25, where the clocks change at midnight itself (Egypt, Chile, the
   Azores), filled day rows are where `bin` puts that day. A real row on a day
   whose midnight was skipped (it reads 01:00) no longer pushes the days filled
@@ -432,12 +441,12 @@ Apps > Manage Apps.
 **Nothing is filled; the result looks identical to the input**
 
 The span was probably inferred larger than you expected. When you give no
-`span`, it is taken from the gaps between timestamps, so with only two distinct
-timestamps the one gap between them is the span and no bucket is added between
-them: unless `start` or `end` adds buckets outside them, only a series missing
-from one of the two gets a row. Pass `span` explicitly. Also confirm the results
-really are sparse - if every series already has a row in every bucket, there is
-nothing to add.
+`span`, it is taken from the gaps between timestamps (see "Things worth
+knowing" in Details), so with only two distinct timestamps the one gap between
+them is the span and no bucket is added between them: unless `start` or `end`
+adds buckets outside them, only a series missing from one of the two gets a
+row. Pass `span` explicitly. Also confirm the results really are sparse - if
+every series already has a row in every bucket, there is nothing to add.
 
 **"fillcontinuous needs at least one group-by field"**
 
