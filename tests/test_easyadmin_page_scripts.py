@@ -4401,7 +4401,7 @@ def test_a_shaded_box_is_described_by_the_cells_hover_text(node, tmp_path):
     assert said == shading(page)
     assert said[("power", "webapp")] == "Matched by wildcard * on this role", "premise: a wildcard reason"
     page = described_page(node, tmp_path, [TAB_ROLES])
-    assert described(page)[("admin", "user")] == "Inherited through power"
+    assert described(page)[("admin", "user")] == 'Inherited through "power"'
 
 
 def test_the_description_follows_the_boxs_own_tick(node, tmp_path):
@@ -4417,7 +4417,7 @@ def test_the_description_follows_an_import_ticked_in_the_same_row(node, tmp_path
     # No redraw: ticking power re-shades site's row, where user now comes through it.
     steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
     page = described_page(node, tmp_path, steps)
-    assert described(page)[("site", "user")] == "Inherited through power"
+    assert described(page)[("site", "user")] == 'Inherited through "power"'
     page = described_page(node, tmp_path, steps + [{"uncheck": cellbox("site", "power")}])
     assert ("site", "user") not in described(page)
 
@@ -4466,7 +4466,7 @@ def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(no
                   [{"check": ".ea-select-column", "nth": 0}]):
         page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=DESCRIBED_PROBES)
         assert page["errors"] == [], failures(page)
-        expected = dict(((entry["name"], "user"), "Inherited through power") for entry in entries)
+        expected = dict(((entry["name"], "user"), 'Inherited through "power"') for entry in entries)
         # power is the last role of each user who can be changed, until a second one is ticked (by the
         # first user's own box or row box).
         editable = [user["name"] for user in model["users"] if user["editable"]]
@@ -4501,13 +4501,13 @@ def test_the_default_attribute_follows_unticks_too(node, tmp_path):
 def test_an_import_a_role_also_gets_through_another_stays_shaded_when_unticked(node, tmp_path):
     # ra imports rb and rc, and rb imports rc.
     page = inherit_page(node, tmp_path, [TAB_ROLES, {"uncheck": cellbox("ra", "rc")}])
-    assert shading(page)[("ra", "rc")] == "Inherited through rb"
+    assert shading(page)[("ra", "rc")] == 'Inherited through "rb"'
 
 
 def test_ticking_an_import_shades_what_it_gives_at_once_and_on_the_other_tabs(node, tmp_path):
     steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
     page = inherit_page(node, tmp_path, steps)
-    assert shading(page)[("site", "user")] == "Inherited through power"
+    assert shading(page)[("site", "user")] == 'Inherited through "power"'
     assert ("site", "power") not in shading(page), "a ticked box is not shaded"
     page = inherit_page(node, tmp_path, steps + [TAB_CAPS])
     caps = dict((item, reason) for (role, item), reason in shading(page).items() if role == "site")
@@ -4520,7 +4520,7 @@ def test_a_staged_new_role_shades_what_its_staged_import_gives(node, tmp_path):
     steps = NEW_ROLE_STEPS + [TAB_ROLES]
     assert not [k for k in shading(inherit_page(node, tmp_path, steps)) if k[0] == "splktest_x"], "premise"
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}])
-    assert shading(page)[("splktest_x", "user")] == "Inherited through power"
+    assert shading(page)[("splktest_x", "user")] == 'Inherited through "power"'
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}, TAB_CAPS])
     assert shading(page)[("splktest_x", "search")] == "Inherited from an imported role"
 
@@ -4563,7 +4563,7 @@ def test_a_clone_of_a_role_whose_import_is_staged_for_deletion_shades_nothing_th
     stage = [open_delete("analyst"), STAGE_DELETE]
     answers = {"get_answers": {APPS_URL: apps_answer()}}
     page = inherit_page(node, tmp_path, [TAB_ROLES], **answers)
-    assert shading(page)[("lead", "user")] == "Inherited through analyst", "premise"
+    assert shading(page)[("lead", "user")] == 'Inherited through "analyst"', "premise"
     page = inherit_page(node, tmp_path, stage + [TAB_ROLES, {"click": '.ea-clone[data-role="lead"]'},
                                                  {"click": ".ea-new-role-stage"}], **answers)
     assert not [k for k in shading(page) if k[0] in ("lead_copy", "lead")], shading(page)
@@ -9244,7 +9244,7 @@ def test_clicking_a_cell_shows_its_reason_without_focus(node, tmp_path):
 def test_user_management_shows_the_reason_of_the_focused_box(node, tmp_path):
     name, model = inherited_users_model()
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management", model=model)
-    assert reason_line(page) == (name + " / user:", "Inherited through power")
+    assert reason_line(page) == (name + " / user:", 'Inherited through "power"')
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}, {"focus": ".ea-filter"}],
                        view="user_management", model=model)
     assert reason_line(page) is None
@@ -9270,7 +9270,7 @@ def test_a_last_role_that_is_also_inherited_says_it_is_the_last(node, tmp_path):
     holder["roles"] = ["power", "user"]
     steps = [{"focus": userbox(name, "user")}]
     page = reason_page(node, tmp_path, steps, view="user_management", model=model)
-    assert reason_line(page) == (name + " / user:", "Inherited through power"), "premise"
+    assert reason_line(page) == (name + " / user:", 'Inherited through "power"'), "premise"
     page = reason_page(node, tmp_path, steps + [{"uncheck": userbox(name, "power")}], view="user_management",
                        model=model)
     assert reason_line(page) == (name + " / user:", LAST_ROLE)
@@ -9350,7 +9350,7 @@ def test_the_row_of_a_user_who_cannot_be_changed_shows_its_reason_on_a_click(nod
     shaded, only = userbox(fixed[0], "user"), userbox(fixed[0], "power")
     page = reason_page(node, tmp_path, [{"click": shaded}], view="user_management", model=model,
                        probe=[shaded, only])
-    assert reason_line(page) == (fixed[0] + " / user:", "Inherited through power")
+    assert reason_line(page) == (fixed[0] + " / user:", 'Inherited through "power"')
     for selector in (shaded, only):
         box = page["probes"][selector][0]
         assert box["disabled"] and "aria-disabled" not in box["attrs"], selector
@@ -9456,7 +9456,7 @@ def test_a_role_name_holding_markup_is_shown_as_text(node, tmp_path):
     name, model = inherited_users_model(roles=[markup])
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management",
                        model=model, probe=[".ea-cell-reason b"])
-    assert reason_line(page) == (name + " / user:", "Inherited through " + markup)
+    assert reason_line(page) == (name + " / user:", 'Inherited through "%s"' % markup)
     assert page["probes"][".ea-cell-reason b"] == []
 
 

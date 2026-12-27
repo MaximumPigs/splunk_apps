@@ -429,10 +429,10 @@ def _effective_by_import(explicit, imported, columns, wildcards):
 def _inherited_roles(role_name, imports):
     """Roles reached through imported roles of imported roles.
 
-    Returns {role: the directly imported role it comes through}. splunkd
-    reports only the direct list in imported_roles, so the chain is walked
-    here. Guards against cycles, which splunkd should refuse but which would
-    otherwise loop forever.
+    Returns {role: the sentence the pages show, naming the directly imported
+    role it comes through}. splunkd reports only the direct list in
+    imported_roles, so the chain is walked here. Guards against cycles,
+    which splunkd should refuse but which would otherwise loop forever.
     """
     reasons = {}
     for direct in imports.get(role_name, []):
@@ -443,7 +443,7 @@ def _inherited_roles(role_name, imports):
             if current in seen:
                 continue
             seen.add(current)
-            reasons.setdefault(current, "Inherited through %s" % direct)
+            reasons.setdefault(current, 'Inherited through "%s"' % direct)
             stack.extend(imports.get(current, []))
     return reasons
 

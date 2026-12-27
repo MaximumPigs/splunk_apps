@@ -126,11 +126,11 @@ def test_model_names_the_roles_a_user_reaches_through_imports():
     roles = {"user": {}, "power": {"imported_roles": ["user"]},
              "admin": {"imported_roles": "power"}}
     m = model({"u": user_content(roles=["admin"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": "Inherited through admin",
-                                        "user": "Inherited through admin"}
+    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"',
+                                        "user": 'Inherited through "admin"'}
     # A role the user holds directly is not shown as inherited.
     m = model({"u": user_content(roles=["admin", "user"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": "Inherited through admin"}
+    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"'}
 
 
 def test_model_lists_apps_fields_and_the_caller():

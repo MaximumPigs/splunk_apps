@@ -288,7 +288,7 @@ def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, hold
     assert _state(held) == [True, False, "true"], "locked, not disabled"
     top = _grid_top(page, USERS)
     inherited.focus()
-    _says(page, inherited, "Inherited through %s" % child, USERS)
+    _says(page, inherited, 'Inherited through "%s"' % child, USERS)
     assert _grid_top(page, USERS) == top
     held.focus()
     _says(page, held, LAST_ROLE, USERS)
@@ -318,6 +318,6 @@ def test_a_tap_on_a_disabled_box_of_a_read_only_users_page_shows_the_reason(open
     box = users_ui._box(page, holder, "user")
     assert box.evaluate("node => node.disabled"), "premise: nobody can change this page"
     _mouse_click(page, box)
-    _says(page, box, "Inherited through %s" % child, USERS)
+    _says(page, box, 'Inherited through "%s"' % child, USERS)
     page.locator(USERS + " .ea-legend").click(position={"x": 3, "y": 3})
     _empty(page, USERS)

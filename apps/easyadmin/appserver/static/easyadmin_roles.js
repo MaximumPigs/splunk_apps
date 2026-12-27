@@ -1702,7 +1702,7 @@ require([
                     var current = stack.pop();
                     if (seen[current]) { continue; }
                     seen[current] = true;
-                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + direct; }
+                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + quoted(direct); }
                     $.each(imports(current), function (j, next) { stack.push(next); });
                 }
             });
