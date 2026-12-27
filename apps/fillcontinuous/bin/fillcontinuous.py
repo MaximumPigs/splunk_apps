@@ -105,8 +105,10 @@ class FillContinuousCommand(EventingCommand):
         doc="""**Syntax:** **span=***<span>*
         **Description:** Bucket width: us, ms, cs, ds, s, m for minutes, h, d, w,
         or a calendar span Splunk's bin makes (1, 2, 3, 4, 6 or 12 with mon, 1, 2
-        or 4 with q, 1 to 70 with y). Inferred from the most common gap between
-        buckets when omitted, which never gives a calendar span.""",
+        or 4 with q, 1 to 70 with y). When omitted it is inferred from the gaps
+        between buckets: the smallest one where every other is a whole multiple
+        of it and it is over a second (within limits, see the README), else the
+        most common one. It is never a calendar span.""",
         require=False,
     )
 

@@ -19,6 +19,7 @@ from fillcontinuous_core import (
     _CALENDAR_MULTIPLES,
     _CALENDAR_UNITS,
     _first_day_of_month,
+    _inferred_spans,
     _month_of_day,
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
@@ -186,6 +187,148 @@ def test_infer_span_needs_two_distinct_times():
     assert infer_span([500]) is None
     assert infer_span([500, 500, 500]) is None
     assert infer_span([]) is None
+
+
+# ---------------------------------------------------------------------------
+# Sparse rows: the smallest gap, where every other gap is a multiple of it
+# (item 450)
+# ---------------------------------------------------------------------------
+
+# Rows binned at 1h with gaps mostly of two hours: the old rule read 2h.
+SPARSE_HOURS = (0, 2, 4, 5, 7, 10, 12, 13)
+BASE = 1767225600
+
+
+def _hour_rows(hours, hosts=("a",)):
+    return [{"_time": str(BASE + hour * 3600), "host": host, "count": "1"}
+            for hour in hours for host in hosts]
+
+
+def test_sparse_hourly_rows_are_read_as_hourly():
+    result = fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"])
+    assert result.span == HOUR
+    assert (result.bucket_count, len(result.records)) == (14, 28)
+    assert result.off_grid_count == 0
+    assert result == fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"], span=HOUR)
+
+
+@pytest.mark.parametrize("width", [86400.0, 604800.0], ids=["days", "weeks"])
+def test_sparse_daily_and_weekly_rows_are_read_at_their_own_width(width):
+    times = [BASE + n * width for n in ((0, 1, 3, 5, 7) if width == 86400 else (0, 1, 5, 9))]
+    result = fill(_day_rows(times), ["host"])
+    assert result.span == width
+    assert result.bucket_count == (8 if width == 86400 else 10)
+    assert result.off_grid_count == 0
+    assert result == fill(_day_rows(times), ["host"], span=width)
+
+
+@pytest.mark.parametrize("zone", ["london", None])
+def test_sparse_local_days_across_a_clock_change_are_read_as_days(zone):
+    offset = parse_splunk_tz(_captured_tz(zone)) if zone else None
+    # Gaps of one day, two, two days and an hour (the clocks go back) and two.
+    times = [LONDON[("oct", d)] for d in (22, 23, 25, 27)] + [LONDON_OCT_29]
+    result = fill(_day_rows(times), ["host"], utc_offset=offset)
+    assert result.span == DAY
+    assert _filled(result) == [LONDON[("oct", d)] for d in (24, 26, 28)]
+    assert result.off_grid_count == 0
+
+
+@pytest.mark.parametrize("zone", ["london", None])
+def test_a_gap_that_only_looks_like_a_clock_change_day_is_still_a_multiple(zone):
+    offset = parse_splunk_tz(_captured_tz(zone)) if zone else None
+    # Rows binned at 50m. The 25 hours over the night the clocks go back are a
+    # day on the local clock, which 50m does not divide, but 30 whole buckets.
+    first = LONDON[("oct", 25)]
+    times = [first + n * 3000 for n in (0, 30, 31, 33, 35, 37)]
+    result = fill(_day_rows(times), ["host"], utc_offset=offset)
+    assert result.span == 3000
+    assert result.bucket_count == 38
+    assert result.off_grid_count == 0
+
+
+def test_gaps_with_no_smallest_divisor_keep_the_most_common_one():
+    result = fill(_hour_rows((0, 2, 4, 7)), ["host"])
+    assert result.span == 2 * HOUR
+    assert result.off_grid_count == 1
+
+
+@pytest.mark.parametrize("times,span", [
+    # Unbinned events: a one-second gap divides every other whole-second gap.
+    ([0, 1, 300, 600, 900], 300),
+    ([0, 0.5, 10.5, 20.5], 10),
+    ([0, 1, 11, 21], 10),
+    ([0, 2, 12, 22], 2),
+], ids=["unbinned", "half-second", "one-second", "two-seconds"])
+def test_a_smallest_gap_of_one_second_or_less_is_not_used(times, span):
+    assert infer_span([BASE + moment for moment in times]) == span
+
+
+@pytest.mark.parametrize("minutes,span", [
+    # 500 one-minute buckets over 5 row times are 100 for each; 501 are not.
+    ((0, 1, 201, 401, 499), 60),
+    ((0, 1, 201, 401, 500), 200 * 60),
+], ids=["at-the-limit", "one-over"])
+def test_a_smallest_gap_needing_over_100_buckets_for_each_row_time_is_not_used(minutes, span):
+    assert infer_span([BASE + minute * 60 for minute in minutes]) == span
+
+
+def test_no_width_is_offered_for_a_single_time():
+    assert _inferred_spans([500, 500]) == []
+
+
+def test_times_too_far_apart_to_count_are_still_refused_by_the_width_between_them():
+    # A width can be read (the two gaps), so it is the bucket limit that refuses.
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(_day_rows([-1.7e308, 0, 1.7e308]), ["host"])
+    assert str(excinfo.value).startswith("fillcontinuous inferred span="), str(excinfo.value)
+
+
+def test_gaps_whose_total_overflows_keep_the_most_common_one():
+    assert infer_span([-1.7e308, -1.6e308, 0, 1.6e308]) == 1.6e308
+
+
+@pytest.mark.parametrize("limit,span,buckets", [(14, HOUR, 14), (13, 2 * HOUR, 9)])
+def test_the_smaller_width_is_used_only_when_it_fits_maxbuckets(limit, span, buckets):
+    result = fill(_hour_rows(SPARSE_HOURS), ["host"], max_buckets=limit)
+    assert (result.span, result.bucket_count) == (span, buckets)
+    # The wider span leaves rows off its grid, so the search warns as it did.
+    assert result.off_grid_count == (0 if span == HOUR else 3)
+
+
+@pytest.mark.parametrize("limit,span,rows", [(28, HOUR, 28), (27, 2 * HOUR, 18)])
+def test_the_smaller_width_is_used_only_when_it_fits_maxrows(limit, span, rows):
+    result = fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"], max_rows=limit)
+    assert (result.span, len(result.records)) == (span, rows)
+
+
+@pytest.mark.parametrize("bound", [
+    {"range_start": BASE - 150000 * HOUR}, {"range_end": BASE + 150013 * HOUR},
+], ids=["start", "end"])
+def test_a_far_bound_that_only_the_wider_span_reaches_still_returns_rows(bound):
+    result = fill(_hour_rows(SPARSE_HOURS), ["host"], **bound)
+    assert result.span == 2 * HOUR
+    assert 75000 < result.bucket_count < DEFAULT_MAX_BUCKETS
+
+
+@pytest.mark.parametrize("bound", [
+    {"range_start": BASE - 10 * HOUR}, {"range_end": BASE + 24 * HOUR},
+], ids=["start", "end"])
+def test_rows_that_start_or_end_add_count_towards_maxrows_at_the_smaller_width(bound):
+    # 24 hourly buckets for two hosts pass 40 rows; 2h ones do not.
+    result = fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"], max_rows=40, **bound)
+    assert result.span == 2 * HOUR
+    assert len(result.records) <= 40
+    assert fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"], **bound).span == HOUR
+
+
+@pytest.mark.parametrize("limits,said", [
+    ({"max_buckets": 8}, "fillcontinuous inferred span=2h from the gaps between rows"),
+    ({"max_rows": 17}, "fillcontinuous inferred span=2h from the rows;"),
+], ids=["buckets", "rows"])
+def test_when_neither_width_fits_the_refusal_names_the_most_common_gap(limits, said):
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(_hour_rows(SPARSE_HOURS, ("a", "b")), ["host"], **limits)
+    assert str(excinfo.value).startswith(said), str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------

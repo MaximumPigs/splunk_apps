@@ -1723,23 +1723,84 @@ def test_a_quoted_group_by_name_with_a_space_is_filled_per_series(search, by):
     }, rows
 
 
-def test_the_span_is_inferred_from_the_most_common_gap_when_left_out(search):
-    """Rows at hours 0, 2, 4, 8 and 9: gaps of 2, 2, 4 and 1 hours.
-
-    The most common gap (2h) is the span, so only hour 6 is filled. The one
-    1h gap means a smallest-gap or common-divisor rule would fill hours 1, 3,
-    5, 6 and 7 instead, so this tells the README's rule from those.
-    """
-    rows = search(
-        "| makeresults count=5 | streamstats count as n "
-        "| eval _time=%d + 3600*case(n==1, 0, n==2, 2, n==3, 4, n==4, 8, true(), 9), "
-        "host=\"a\", count=n | fields - n "
+def _hours_left_out(hours):
+    """One row of host a at each of ``hours`` after T0, filled with no span."""
+    cases = ", ".join("n==%d, %d" % (i + 1, hour) for i, hour in enumerate(hours))
+    return (
+        "| makeresults count=%d | streamstats count as n "
+        "| eval _time=%d + 3600*case(%s), host=\"a\", count=n | fields - n "
         "| fillcontinuous marker=was_filled by host "
-        "| eval epoch=_time | table epoch host count was_filled" % T0)
+        "| eval epoch=_time | table epoch host count was_filled"
+        % (len(hours), T0, cases))
+
+
+def test_the_span_left_out_is_the_smallest_gap_that_divides_the_others(search):
+    """Rows at hours 0, 2, 4, 8 and 9: gaps of 2, 2, 4 and 1 hours (item 450).
+
+    Every gap is a whole multiple of the 1h one, so hours 1, 3, 5, 6 and 7 are
+    filled, although most rows are two hours apart.
+    """
+    rows = search(_hours_left_out((0, 2, 4, 8, 9)))
     assert [int(float(r["epoch"])) for r in rows] == [
-        T0 + h * 3600 for h in (0, 2, 4, 6, 8, 9)], rows
-    assert [r["was_filled"] for r in rows] == ["0", "0", "0", "1", "0", "0"], rows
-    assert rows[3]["count"] == "0", rows
+        T0 + h * 3600 for h in range(10)], rows
+    assert [r["was_filled"] for r in rows] == [
+        "0", "1", "0", "1", "0", "1", "1", "1", "0", "0"], rows
+
+
+def test_gaps_with_no_smallest_divisor_are_filled_at_the_most_common_one(splunk):
+    """Hours 0, 2, 4 and 7: 3h is no multiple of 2h, so 2h fills only hour 6."""
+    body = _run(splunk, _hours_left_out((0, 2, 4, 7)))
+    rows = body.get("results", [])
+    assert [(int(float(r["epoch"])), r["was_filled"]) for r in rows] == [
+        (T0 + h * 3600, "1" if h == 6 else "0") for h in (0, 2, 4, 6, 7)], body
+    assert "not a whole number of span=2h (inferred)" in _texts(body), body
+
+
+def test_sparse_london_days_with_no_span_are_filled_as_at_one_day(splunk):
+    """22, 23, 25, 27 and 29 October 2026, London midnights (item 450).
+
+    Most gaps are two days, one of them an hour longer as the clocks go back.
+    """
+    times = [1792623600, 1792710000, 1792882800, 1793059200, LONDON_OCT_29]
+    rows, text = _left_out_and_given(splunk, _rows_at(times), "Europe/London", "1d")
+    assert [(epoch, filled) for epoch, _, filled in rows] == [
+        (1792623600, "0"), (1792710000, "0"), (1792796400, "1"), (1792882800, "0"),
+        (1792972800, "1"), (1793059200, "0"), (1793145600, "1"), (LONDON_OCT_29, "0")], rows
+    assert "not a whole number" not in text, text
+
+
+# Item 450: two hosts binned at 1h, on hours whose gaps are mostly two hours.
+_SPARSE_HOURS = (
+    "| makeresults count=16 | streamstats count as n "
+    "| eval i=floor((n-1)/2), "
+    "_time=%d + 3600*case(i==0, 0, i==1, 2, i==2, 4, i==3, 5, i==4, 7, i==5, 10, "
+    "i==6, 12, true(), 13), host=if(n%%2==1, \"web01\", \"web02\"), sourcetype=\"access\" "
+    "| stats count by _time, host, sourcetype " % T0
+)
+
+
+def _sparse_hours(splunk, options):
+    body = _run(splunk, _SPARSE_HOURS +
+                "| fillcontinuous %s by host, sourcetype "
+                "| eval epoch=_time | table epoch host sourcetype count" % options)
+    rows = [(int(float(r["epoch"])), r["host"], r["count"]) for r in body.get("results", [])]
+    return rows, _texts(body)
+
+
+def test_sparse_hourly_rows_with_no_span_give_the_rows_of_span_1h(splunk):
+    rows, text = _sparse_hours(splunk, "")
+    assert rows == _sparse_hours(splunk, "span=1h")[0], rows
+    assert len(rows) == 28, rows
+    assert sorted({epoch for epoch, _, _ in rows}) == [T0 + h * 3600 for h in range(14)], rows
+    assert "not a whole number" not in text, text
+
+
+def test_a_smaller_span_over_maxbuckets_falls_back_to_the_most_common_gap(splunk):
+    """1h needs 14 buckets; 2h needs 9, so the search still returns rows."""
+    rows, text = _sparse_hours(splunk, "maxbuckets=13")
+    assert sorted({epoch for epoch, _, _ in rows}) == [
+        T0 + h * 3600 for h in (0, 2, 4, 5, 7, 9, 10, 12, 13)], (rows, text)
+    assert "not a whole number of span=2h (inferred)" in text, text
 
 
 def _with_unusable_times(bad_time):

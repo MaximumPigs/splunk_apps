@@ -90,7 +90,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, the most common gap between buckets is used, counted in whole days across a clock change (see below); that is never a calendar span. |
+| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span. |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. Day and week buckets stay on local midnight, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -123,9 +123,10 @@ written `start=<time>` or `end=<time>`. When the message would pass the 256
 characters splunkd shows, the dates are left out first; the times go only for an
 inferred span under an hour, a lowered `maxbuckets` and long fractional times.
 
-When you leave `span` out and the rows are not binned, the span is the most
-common gap between rows, which for events that each keep their own second (or
-millisecond) can be tiny. If that span needs more than the bucket limit, or its
+When you leave `span` out and the rows are not binned, the span is usually the
+most common gap between rows (a smallest gap of a second or less does not take
+its place, see When `span` is left out), which for events that each keep their
+own second (or millisecond) can be tiny. If that span needs more than the bucket limit, or its
 product with the series count passes the row limit, the error says the span was
 inferred and where the fix goes. From 1.1.22, for rows 0.5 seconds apart:
 `fillcontinuous inferred span=500ms from the gaps between rows, which needs more than 100000 time buckets from 1767225600.5 (2026-01-01 00:00:00 UTC) to 1767312000 (2026-01-02 00:00:00 UTC). Bin the rows first, for example bin _time span=1h, or give span=.`
@@ -284,8 +285,7 @@ From 1.1.24 a `span` you leave out allows for the clock change too. A gap that i
 23 or 25 hours in seconds and a day on the search's local clock counts as one
 day (167 or 169 hours as one week), so daily rows around a change give `1d` and
 weekly rows `1w`. Earlier versions could take the odd length as the span and add
-rows for days that do not exist. The most common gap still decides, so rows that
-are mostly two days apart give `2d`. Rows binned with `bin _time span=23h` are
+rows for days that do not exist. Rows binned with `bin _time span=23h` are
 still read as `23h` in the usual case, but two rows alone, 23 hours apart across
 a change, are read as one day: give `span=23h` if that is the bin. Without a
 timezone from Splunk, a gap off whole days by a clock change's length is counted
@@ -304,6 +304,34 @@ day the clocks changed. Each filled row is then placed from the nearer real row
 buckets added by `start=` and `end=` step a fixed 86400 seconds. A search with
 no daylight saving is unaffected either way. A note is written to the command's
 `search.log`; nothing is shown in Splunk Web.
+
+### When `span` is left out
+
+The span is worked out from the gaps between the distinct times in the results,
+counted in whole days across a clock change as above. From 1.1.35 it is the
+smallest gap when every other gap is a whole multiple of it, else the most
+common gap, as in earlier versions. So rows binned at 1h on hours 0, 2, 4, 5,
+7, 10, 12 and 13 give `1h`, although they are mostly two hours apart, and daily
+rows on days 0, 1, 3, 5 and 7 give `1d`. Earlier versions read `2h` and `2d`
+there, and left those gaps open. A gap counted as whole days may be a multiple
+in plain seconds instead, as 25 hours are of `50m`.
+
+The smallest gap takes the place of the most common one only when
+
+- it is more than a second, as events timed to the whole second often include
+  two a second apart, which divides every other gap;
+- filling from the first row to the last at that width takes no more than 100
+  buckets for each distinct time, so that one job that ran twice a minute apart
+  does not turn daily rows into minutes;
+- the result then fits `maxbuckets` and `maxrows`, with `start=` and `end=`
+  counted in.
+
+Otherwise the most common gap is used, and the warning about rows that are not a
+whole number of spans apart (below) may then name a wider span than the one the
+rows were binned at: give `span=`. Give it too for rows binned at a second or
+less with gaps in them, and for rows whose gaps never include the bin itself,
+such as 1h bins that are only ever two or three hours apart: the results cannot
+show the bin.
 
 ## Examples
 

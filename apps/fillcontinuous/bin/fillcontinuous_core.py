@@ -856,10 +856,34 @@ def parse_span(text):
     return seconds
 
 
+# A smallest gap of this or less is taken for chance, not the bin: busy
+# whole-second events often hold two a second apart, which divides every other
+# gap, and filling at it would bury the advice to bin them first.
+_FINEST_GAP_SECONDS = 1
+# A smallest gap needing more buckets than this for each distinct row time is a
+# stray pair (a daily job that ran twice a minute apart), not the bin. Simulated
+# hourly rows with one hour in fifty present stayed within it.
+_FINEST_BUCKETS_PER_TIME = 100
+
+
 def infer_span(times, utc_offset=None):
     """Guess the bucket width from the gaps between distinct timestamps.
 
-    Returns the most common difference, or None when there are fewer than two
+    Returns the first width _inferred_spans offers: the smallest gap when every
+    other one is a whole multiple of it (within its limits), else the most
+    common one. None when there are fewer than two distinct timestamps.
+    """
+    spans = _inferred_spans(times, utc_offset)
+    return spans[0] if spans else None
+
+
+def _inferred_spans(times, utc_offset=None):
+    """The widths to try for a span left out, the best first.
+
+    Sparse rows are often two buckets apart more than one, so where every gap is
+    a whole multiple of the smallest, that is the width, and the most common gap
+    follows it for a fill that would pass maxbuckets or maxrows at the smaller
+    one. Otherwise the most common gap alone. Empty when there are fewer than two
     distinct timestamps to compare. A day or week across a clock change is not a
     whole number of 24 hours, so such a gap is first counted in days: in local
     wall-clock time with ``utc_offset`` (a function from an epoch to the search
@@ -875,7 +899,7 @@ def infer_span(times, utc_offset=None):
             gaps.append((earlier, later, delta))
 
     if not gaps:
-        return None
+        return []
 
     lengths = [delta for _, _, delta in gaps]
     # Two or more gaps of one length are the width the rows were binned at
@@ -886,7 +910,20 @@ def infer_span(times, utc_offset=None):
     # Most frequent difference wins. Ties break toward the smaller span so that
     # data with many long gaps is still filled at the finer resolution.
     counts = collections.Counter(lengths)
-    return max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+    common = max(counts.items(), key=lambda item: (item[1], -item[0]))[0]
+
+    finest = min(lengths)
+    if (_FINEST_GAP_SECONDS < finest < common
+            # Gaps add up to one bucket fewer than the grid; the half
+            # allows for float noise.
+            and sum(lengths) / finest < _FINEST_BUCKETS_PER_TIME * len(ordered) - 0.5
+            # In plain seconds too: 25 hours across a clock change count as a
+            # day, but between rows binned at 50m they are 30 whole buckets.
+            and all(abs(math.remainder(length, finest)) <= 1e-6
+                    or abs(math.remainder(delta, finest)) <= 1e-6
+                    for (_, _, delta), length in zip(gaps, lengths))):
+        return [finest, common]
+    return [common]
 
 
 def _on_whole_days(seconds):
@@ -1974,7 +2011,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     dropped, so nothing is silently lost. A multivalue group value (a list) is
     one series made of its values in order, and filled rows carry the same list.
     ``marker_field`` must be a new field: one the rows already carry is refused
-    rather than overwritten. ``span`` is seconds, None to infer them, or a
+    rather than overwritten. ``span`` is seconds, None to infer them (the
+    widths of _inferred_spans, the first that fits both limits), or a
     CalendarSpan; ``utc_offset`` is passed to ``build_grid`` or, for a calendar
     span, to ``build_calendar_grid``.
     """
@@ -2067,18 +2105,19 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     check_group_fields_present(group_fields, group_seen, value_fields)
 
     inferred = span is None
+    widths = [span]
     if inferred:
-        span = infer_span(observed_times, utc_offset)
-        # Times less than a microsecond apart are one bucket to infer_span, so
+        widths = _inferred_spans(observed_times, utc_offset)
+        # Times less than a microsecond apart are one bucket to the inference, so
         # only a difference that overflows gets its own words.
-        if span is None and not math.isfinite(
+        if not widths and not math.isfinite(
                 max(observed_times) - min(observed_times)):
             raise FillContinuousError(
                 "Cannot infer a span: the rows' times are too far apart to "
                 "measure. Pass span explicitly, for example: fillcontinuous "
                 "span=1h by host"
             )
-        if span is None:
+        if not widths:
             raise FillContinuousError(
                 "Cannot infer a span from a single time bucket. Pass span "
                 "explicitly, for example: fillcontinuous span=1h by host"
@@ -2090,10 +2129,27 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             max_buckets=max_buckets, utc_offset=utc_offset,
         )
     else:
-        grid = build_grid(
-            observed_times, span, range_start=range_start, range_end=range_end,
-            max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
-        )
+        # A finer width than the most common gap must never turn a search that
+        # returned rows into a refusal: past either limit, go on to the next,
+        # and only the last one's refusal is heard.
+        *finer, span = widths
+        for width in finer:
+            try:
+                grid = build_grid(
+                    observed_times, width, range_start=range_start,
+                    range_end=range_end, max_buckets=max_buckets,
+                    utc_offset=utc_offset, inferred=inferred,
+                )
+            except FillContinuousError:
+                continue
+            if len(grid) * len(series_order) <= max_rows:
+                span = width
+                break
+        else:
+            grid = build_grid(
+                observed_times, span, range_start=range_start, range_end=range_end,
+                max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
+            )
 
     # Checked before anything is materialised. The grid on its own may be well
     # inside its limit while the product is not: a few hundred rows spread over
@@ -2321,7 +2377,7 @@ def span_text(span):
     if milliseconds >= 1 and abs(milliseconds - round(milliseconds)) <= 1e-9 * milliseconds:
         return shown("%dms" % round(milliseconds))
     microseconds = span * 1e6
-    # The tolerance is relative but tight (1e-12): infer_span rounds to 6
+    # The tolerance is relative but tight (1e-12): the inference rounds to 6
     # decimals, so a float error is about 1e-16 of the value, while a span with a
     # fraction of a microsecond must not be rounded into another one.
     if microseconds >= 1 and abs(microseconds - round(microseconds)) <= 1e-12 * microseconds:
@@ -2383,7 +2439,7 @@ def _calendar_alternative(span, moment):
     None for any other. ``moment`` is a real row's time, which says whether
     yearly rows begin in January.
     """
-    # Whole days only: infer_span has already counted out a clock change, and a
+    # Whole days only: the inference has already counted out a clock change, and a
     # longer span text (2682001s) would push the advice past the cut.
     days = span / _DAY_SECONDS
     for shortest, longest, kind, calendar in _CALENDAR_LENGTHS:
