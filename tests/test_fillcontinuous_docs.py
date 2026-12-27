@@ -285,6 +285,13 @@ def test_the_readme_quotes_the_calendar_messages_as_the_command_writes_them():
     assert str(no_zone.value) in text
 
 
+def test_the_readme_quotes_the_monthly_ending_of_the_off_grid_warning():
+    from fillcontinuous_core import off_grid_message
+    said = off_grid_message((1767225600, 1767231000), 1, 31 * 86400.0, True)
+    ending = said[said.index("For monthly rows"):]
+    assert "`%s`" % ending in _flat(_CALENDAR_DOCS[0]), ending
+
+
 def test_the_troubleshooting_entry_quotes_the_refusal():
     listing = _flat(_CALENDAR_DOCS[1])
     assert "is not a calendar span Splunk's bin makes" in listing

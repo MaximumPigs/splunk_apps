@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.33.
+Last reviewed against app version 1.1.34.
 
 
 ===============================================================================
@@ -288,6 +288,11 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   first two rows that are off it and the advice to run `bin _time span=<span>`
   first (with a calendar span, the first row that does not begin a bucket). Rows
   are unchanged. A span finer than the bin is not detected.
+- From 1.1.34, when no span is given and the span in that warning is as long as
+  a month (28 to 31 days), a quarter (89 to 92) or a year (365 or 366), the
+  warning names the calendar span first: `span=1mon`, `span=1q`, and for yearly
+  rows `span=1y` when they begin in January or `span=12mon` when they do not.
+  `bin _time` at the fixed width is then for rows that were never binned.
 - From 1.1.22, when no span is given and the span the command works out from the
   gaps between rows needs too many buckets or rows, the error says the span was
   inferred and advises running `bin _time span=1h` first, or giving `span=`.

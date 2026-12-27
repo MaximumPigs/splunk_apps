@@ -742,14 +742,73 @@ def test_daily_rows_at_a_monthly_span_are_warned_about_and_not_moved(splunk):
         "miss it. Run bin _time span=1mon before stats, in this time zone."), said
 
 
-def test_monthly_rows_with_no_span_keep_their_warning_and_span_1mon_fills_them(splunk):
+def _named_span(said):
+    """The calendar span the warning's advice names."""
+    return re.search(r"rows give span=(\w+), else", said).group(1)
+
+
+def test_monthly_rows_with_no_span_are_told_span_1mon_and_it_fills_them(splunk):
     events = _events_on(("2026-01-10", 1), ("2026-02-10", 2), ("2026-04-10", 3))
     rows_spl = events + " | bin _time span=1mon | stats sum(v) as v by _time host"
     said, _ = _warned(splunk, rows_spl + " | fillcontinuous by host", "UTC")
     assert len(said) == 1 and said[0].endswith(
-        "Run bin _time span=31d before stats, or match the span to the bin."), said
-    said, rows = _warned(splunk, rows_spl + " | fillcontinuous span=1mon by host" + SHOWN, "UTC")
+        "For monthly rows give span=1mon, else run bin _time span=31d before stats."), said
+    said, rows = _warned(
+        splunk, rows_spl + " | fillcontinuous span=%s by host" % _named_span(said[0]) + SHOWN,
+        "UTC")
     assert said == [] and [r["v"] for r in rows] == ["1", "2", "0", "3"], (said, rows)
+
+
+@pytest.mark.parametrize("month,earliest,calendar", [
+    # 00:00 UTC on 1 January and 1 April 2022: bin's 12mon counts from the month
+    # the search's range begins in, so its years need not begin in January.
+    ("01", 1640995200, "1y"),
+    ("04", 1648771200, "12mon"),
+], ids=["january", "april"])
+def test_yearly_rows_with_no_span_are_told_a_span_that_fills_them(
+        splunk, month, earliest, calendar):
+    events = _events_on(("2022-%s-10" % month, 1), ("2023-%s-10" % month, 2),
+                        ("2025-%s-10" % month, 3))
+    rows_spl = events + " | bin _time span=12mon | stats sum(v) as v by _time host"
+    window = {"earliest": str(earliest), "latest": str(DEC_2026), "tz": "UTC"}
+
+    def run(options):
+        body = _run(splunk, rows_spl + " | fillcontinuous %s by host" % options + SHOWN, **window)
+        said = [m.get("text", "") for m in body.get("messages", [])
+                if m.get("type") in ("WARN", "ERROR", "FATAL")]
+        return said, body.get("results", [])
+
+    said, _ = run("")
+    assert len(said) == 1 and said[0].endswith(
+        "For yearly rows give span=%s, else run bin _time span=365d before stats."
+        % calendar), said
+    said, rows = run("span=" + _named_span(said[0]))
+    assert said == [], said
+    assert [(r["day"][:10], r["v"]) for r in rows] == [
+        ("2022-%s-01" % month, "1"), ("2023-%s-01" % month, "2"),
+        ("2024-%s-01" % month, "0"), ("2025-%s-01" % month, "3")], rows
+
+
+def test_quarterly_rows_from_february_with_no_span_are_told_span_1q_and_it_fills_them(splunk):
+    events = _events_on(("2022-02-10", 1), ("2022-05-10", 2), ("2022-11-10", 3))
+    rows_spl = events + " | bin _time span=1q | stats sum(v) as v by _time host"
+    # 00:00 UTC on 1 February 2022: bin counts quarters from the range's month.
+    window = {"earliest": "1643673600", "latest": str(DEC_2024), "tz": "UTC"}
+
+    def run(options):
+        body = _run(splunk, rows_spl + " | fillcontinuous %s by host" % options + SHOWN, **window)
+        said = [m.get("text", "") for m in body.get("messages", [])
+                if m.get("type") in ("WARN", "ERROR", "FATAL")]
+        return said, body.get("results", [])
+
+    said, _ = run("")
+    assert len(said) == 1 and said[0].endswith(
+        "For quarterly rows give span=1q, else run bin _time span=89d before stats."), said
+    said, rows = run("span=" + _named_span(said[0]))
+    assert said == [], said
+    assert [(r["day"][:10], r["v"]) for r in rows] == [
+        ("2022-02-01", "1"), ("2022-05-01", "2"), ("2022-08-01", "0"),
+        ("2022-11-01", "3")], rows
 
 
 def test_the_readmes_monthly_average_runs_as_written(splunk):

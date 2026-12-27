@@ -193,8 +193,15 @@ real average of 0; for a count, leave the option out.
 
 Type the span. A `span` you leave out is still worked out as a fixed width from
 the gaps between rows, such as 31 days for monthly rows, which does not fit the
-months. If the search then warns that rows are not a whole number of
-`span=31d (inferred)` apart, give `span=1mon`, the span they were binned at.
+months. If the search then warns that real rows are not a whole number of that
+span apart, give the calendar span the rows were binned at. From 1.1.34 the
+warning names it first where the width worked out is as long as a month (28 to
+31 days), a quarter (89 to 92) or a year (365 or 366). At 31 days it ends:
+`For monthly rows give span=1mon, else run bin _time span=31d before stats.`
+A quarter's width gets `span=1q`. A year's gets `span=1y` for rows that begin in
+January and `span=12mon` for rows that begin in another month, as `1y` begins on
+1 January (see below). The `bin _time` that follows is for rows that were never
+binned.
 
 - Buckets begin at local midnight on the 1st, in the timezone the search ran in.
   Where a clock change skips that midnight the row is at `01:00`, as `bin` puts
@@ -398,8 +405,10 @@ them too.
   event keeps its own second, so with no `span` the command infers one, and the
   warning says `(inferred)`), and a `span` that is not the one the data was binned
   at. Real rows closer together than the span are off the grid too. The fix is
-  `bin _time span=<span>` before `stats`, or a `span` that matches the bin. The
-  span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`, and
+  `bin _time span=<span>` before `stats`, or a `span` that matches the bin. From
+  1.1.34, when you left `span` out and the inferred one is as long as a month,
+  quarter or year, the warning names that calendar span first (see Months,
+  quarters and years). The span is written the way `bin` reads it (`1h`, `90m`, `2156s`, `250ms`, and
   `100us` for a span that is a whole number of microseconds but not of
   milliseconds, which an inferred span from rows with microsecond timestamps can
   be; `bin` refuses a decimal such as `0.0001s`). `bin` takes a part

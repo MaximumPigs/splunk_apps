@@ -684,6 +684,29 @@ def test_rows_that_begin_no_bucket_are_warned_about(command, tmp_path):
     assert "does not begin a 1mon bucket in this search's time zone," in warnings[0]
 
 
+# 1 January, 1 February and 1 April 2026, 00:00 UTC: monthly rows, March missing.
+_MONTHLY_ROWS = (1767225600, 1769904000, 1775001600)
+# What span=31d gives them: its one filled row is on 4 March.
+_FILLED_AT_31D = [(1767225600, "100"), (1769904000, "100"), (1772582400, "0"),
+                  (1775001600, "100")]
+_OFF_AT_31D = ("fillcontinuous: real rows at _time 1769904000 and 1775001600 are not a whole "
+               "number of span=31d%s apart (1 such gap), so filled rows miss them. ")
+
+
+def test_monthly_rows_with_no_span_are_warned_to_give_span_1mon(command):
+    assert _monthly(command, _MONTHLY_ROWS, span=None) == _FILLED_AT_31D
+    assert _messages(command, "WARN") == [
+        _OFF_AT_31D % " (inferred)"
+        + "For monthly rows give span=1mon, else run bin _time span=31d before stats."]
+    assert _messages(command, "ERROR") == []
+
+
+def test_the_same_rows_with_span_31d_typed_keep_the_general_advice(command):
+    assert _monthly(command, _MONTHLY_ROWS, span="31d") == _FILLED_AT_31D
+    assert _messages(command, "WARN") == [
+        _OFF_AT_31D % "" + "Run bin _time span=31d before stats, or match the span to the bin."]
+
+
 # ---------------------------------------------------------------------------
 # start=earliest and end=latest (item 270)
 # ---------------------------------------------------------------------------
