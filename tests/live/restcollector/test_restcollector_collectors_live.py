@@ -424,6 +424,15 @@ def test_a_template_splunk_refuses_is_a_400_naming_the_setting_and_nothing_is_cr
     assert entity(splunk, name) is None
 
 
+def test_a_parameter_that_parses_to_half_a_surrogate_pair_is_a_400_and_nothing_is_created(made, splunk):
+    # The escape is plain ASCII on the wire and becomes half a pair only when the list is parsed.
+    name = made.name()
+    status, text = refused(lambda: made(name, {"collect_params": r'[{"name": "q", "value": "\ud800"}]'}))
+    assert status == 400 and text == ("collect_params: entry 1: the value must not contain an unpaired "
+                                      "surrogate (a character that cannot be encoded)")
+    assert entity(splunk, name) is None
+
+
 def test_a_name_that_exists_in_any_case_is_409_and_a_bad_name_400(made, splunk):
     name, _ = made()
     status, text = refused(lambda: made(name.upper()))

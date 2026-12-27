@@ -382,6 +382,12 @@ so it is refused before the request: the run fails naming the setting and the po
 placeholder (for a discovered item, only that item fails). Inside a JSON string `|json` writes
 it as `\ud800` instead, so it is sent.
 
+A parameter or header whose own name or value holds one, for example as the escape `\ud800` in
+the JSON you type, is refused when the collector is saved: `collect_params: entry 1: the value
+must not contain an unpaired surrogate (a character that cannot be encoded)`. A paging
+parameter's name (`offset_field`, `limit_field`, `page_field`, `size_field` and their
+`discover_` copies) that holds one is refused too.
+
 The time filters need epoch seconds and fail the run with a clear message
 otherwise. A `strftime` pattern is at most 64 characters and may use only
 `%Y %y %m %d %j %H %I %M %S %f %p %a %A %b %B %z %Z %%`; others (`%s`, `%c`,
@@ -1742,6 +1748,13 @@ check the key and its `hmac_key_encoding`, `hmac_string_to_sign`, and this host'
 last-run record from the node that serves it; when they differ, the page cannot see it (see
 "Logging", Last run). Search `restcollector.log` instead.
 
+**"... holds a character that cannot be sent".** The run's failure line holds `a setting, a stored
+secret or a value from the API holds a character that cannot be sent, such as an unpaired
+surrogate ...`. Values are checked where they come in, with a message that says what is wrong; this
+line is the last resort for one that got through. Look for an unpaired surrogate (a JSON `\ud800`
+with no partner) in the collector's and the account's settings and stored secrets, and in the API's
+answer.
+
 **The pages show an error and a Retry button.** The first install registers the app's endpoints with
 splunkd, which takes a splunkd restart (see "Deployment").
 
@@ -1763,6 +1776,9 @@ change applies to runs that start after it is saved, without a restart. A value 
 the four, or a setting that cannot be read, leaves Info and writes one warning. The REST endpoints'
 audit lines (who enabled, cloned or deleted what) are always written at Info, whatever the level.
 Only `admin` and `sc_admin` can change it (`metadata/default.meta`).
+
+A character that has no UTF-8 form (an unpaired surrogate) is written to the log as `\ud800`, so
+the line that holds it is kept, in the input's lines and in the endpoints'.
 
 **Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
 page counts, or the reason it failed) in the input's checkpoint directory

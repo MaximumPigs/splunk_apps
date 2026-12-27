@@ -27,7 +27,6 @@ default/inputs.conf): no match statements, no "X | Y" annotations.
 """
 
 import logging
-import logging.handlers
 import math
 import os
 import re
@@ -47,6 +46,7 @@ import restcollector_auth_core as auth_core  # noqa: E402
 import restcollector_core as core  # noqa: E402
 import restcollector_discovercore as discovercore  # noqa: E402
 import restcollector_http as http  # noqa: E402
+import restcollector_log as app_log  # noqa: E402
 import restcollector_paginationcore as paging  # noqa: E402
 import restcollector_resultscore as resultscore  # noqa: E402
 import restcollector_retrycore as retry  # noqa: E402
@@ -59,8 +59,6 @@ import restcollector_statecore as statecore  # noqa: E402
 import restcollector_validation as validation  # noqa: E402
 
 LOGGER_NAME = "restcollector"
-LOG_FILE = "restcollector.log"
-LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 
 log = logging.getLogger(LOGGER_NAME)
 # Every secret and token of the run in progress. Cleared when a run starts and
@@ -85,17 +83,7 @@ def setup_logging(log_dir=None):
         handler.close()
     log.setLevel(logging.INFO)
     log.propagate = False
-    if log_dir is None:
-        log_dir = os.path.join(os.environ.get("SPLUNK_HOME", ""), "var", "log", "splunk")
-    try:
-        handler = logging.handlers.RotatingFileHandler(
-            os.path.join(log_dir, LOG_FILE), maxBytes=5 * 1024 * 1024, backupCount=2,
-            encoding="utf-8")
-    except OSError:
-        handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
-    handler.addFilter(auth_core.RedactingFilter(redactor))
-    log.addHandler(handler)
+    log.addHandler(app_log.make_handler(redactor, log_dir))
 
 
 # ------------------------------------------------------------- checkpoint
