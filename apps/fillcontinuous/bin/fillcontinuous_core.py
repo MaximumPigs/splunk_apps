@@ -34,6 +34,11 @@ stepped in whole local days, so they keep the local time of day of the real rows
 Without them, a gap of one span plus or minus the clock shift is counted by
 rounding: no bucket is ever added within the shift of a real one.
 
+Months, quarters and years (a CalendarSpan) are not numbers of seconds at all.
+Their buckets begin at local midnight on the 1st, counted in calendar months from
+the earliest row's month (January of its year for a span in years), and need the
+UTC offsets: there is nothing to fall back to without them.
+
 Nothing here imports splunklib, so the logic is unit testable without a Splunk
 install or the vendored SDK on sys.path.
 """
@@ -47,11 +52,13 @@ import math
 import re
 
 __all__ = [
+    "CalendarSpan",
     "DEFAULT_MAX_BUCKETS",
     "DEFAULT_MAX_ROWS",
     "FillContinuousError",
     "FillResult",
     "bare_field_tokens",
+    "build_calendar_grid",
     "build_grid",
     "check_marker",
     "check_range_bound",
@@ -110,8 +117,8 @@ _FIELD_CHARS = "letters, digits, _, . and -, not starting with a digit"
 
 _SPAN_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
 
-# Fixed-width units only. Splunk reads a bare "m" as minutes and "mon" as
-# months, so the two must not be conflated.
+# The fixed-width units; calendar ones are below. Splunk reads a bare "m" as
+# minutes and "mon" as months, so the two must not be conflated.
 _UNIT_SECONDS = {
     "": 1,
     # bin and timechart read us, and the off-grid warning writes a span that is
@@ -143,22 +150,34 @@ _DAY_SECONDS = 86400
 # rounding a gap to a whole number of spans is never ambiguous.
 _MAX_CLOCK_SHIFT = 7200
 
-# Rejected rather than approximated: a month and a year have no constant length,
-# so stepping them as a fixed number of seconds would drift out of alignment
-# with Splunk's own calendar binning and silently produce wrong buckets. Each
-# unit maps to the span the refusal advises binning by, never the typed one: bin
-# returns no rows and no message for spans such as 13mon or 5q.
+# A month and a year have no constant length, so these spans are counted in
+# calendar months and never turned into seconds.
 _CALENDAR_UNITS = {
-    "mon": "1mon", "month": "1mon", "months": "1mon",
-    "q": "1q", "qtr": "1q", "qtrs": "1q", "quarter": "1q", "quarters": "1q",
-    "y": "1y", "yr": "1y", "yrs": "1y", "year": "1y", "years": "1y",
+    "mon": "mon", "month": "mon", "months": "mon",
+    "q": "q", "qtr": "q", "qtrs": "q", "quarter": "q", "quarters": "q",
+    "y": "y", "yr": "y", "yrs": "y", "year": "y", "years": "y",
 }
+
+# The multiples bin makes, and the months in one unit. On the dev Splunk
+# (10.6.1) bin gave no rows for any other: 5mon, 7mon to 11mon, 13mon, 24mon,
+# 3q, 5q, 71y, 100y, 1.0mon.
+_CALENDAR_MULTIPLES = {
+    "mon": (1, (1, 2, 3, 4, 6, 12)),
+    "q": (3, (1, 2, 4)),
+    "y": (12, range(1, 71)),
+}
+
+# ``text`` is the span as bin reads it, for messages; ``years`` says buckets
+# begin in January (1y), not in the earliest row's month (12mon).
+CalendarSpan = collections.namedtuple("CalendarSpan", ["text", "months", "years"])
 
 FillResult = collections.namedtuple(
     "FillResult",
     ["records", "span", "bucket_count", "series_count", "filled_count", "skipped_count",
      "off_grid_count", "off_grid_pair"],
     # No off-grid gaps: the rows were already on the span's grid, as before.
+    # For a CalendarSpan the count is of real times that begin no bucket, and
+    # the pair holds only the first of them.
     defaults=(0, None),
 )
 
@@ -783,9 +802,10 @@ def check_marker(marker_field, group_fields):
 
 
 def parse_span(text):
-    """Return ``text`` as a span in seconds.
+    """Return ``text`` as a span in seconds, or a CalendarSpan for mon, q and y.
 
-    Raises FillContinuousError for calendar units and unparseable input.
+    Raises FillContinuousError for unparseable input and for a multiple of a
+    calendar unit that bin does not make.
     """
     if text is None:
         raise FillContinuousError("A span is required but none was given.")
@@ -800,17 +820,24 @@ def parse_span(text):
     magnitude, unit = match.group(1), match.group(2).lower()
 
     if unit in _CALENDAR_UNITS:
+        unit = _CALENDAR_UNITS[unit]
+        months, multiples = _CALENDAR_MULTIPLES[unit]
+        # Compared as text: bin takes ASCII digits only (01mon is 1mon), and
+        # int() refuses thousands of digits on newer Pythons.
+        digits = magnitude.lstrip("0")
+        for count in multiples:
+            if digits == str(count):
+                return CalendarSpan("%d%s" % (count, unit), count * months, unit == "y")
         raise FillContinuousError(
-            "Span '%s' uses a calendar unit, not a fixed width (us, ms, cs, ds, s, m, h, d, w). "
-            "For counts and sums, fill at span=1d, then add for example "
-            "| bin _time span=%s | stats sum(count) as count by _time host"
-            % (shown(text), _CALENDAR_UNITS[unit])
+            "Span '%s' is not a calendar span Splunk's bin makes. Use 1, 2, 3, 4, 6 "
+            "or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y, for example "
+            "span=1mon." % (shown(text),)
         )
 
     if unit not in _UNIT_SECONDS:
         raise FillContinuousError(
             "Unknown span unit '%s' in '%s'. Supported units are us, ms, cs, ds, s, "
-            "m (minutes), h, d and w." % (shown(unit), shown(text))
+            "m (minutes), h, d, w, mon, q and y." % (shown(unit), shown(text))
         )
 
     # Divided, not multiplied, for us: 100 * 0.000001 is 9.999999999999999e-05,
@@ -982,7 +1009,7 @@ _TZ_FLAGS = re.compile(r"[A-Z]{2}\Z")
 _TZ_HEX_BYTE = re.compile(r"[0-9A-Fa-f]{2}\Z")
 
 
-def parse_splunk_tz(text):
+def parse_splunk_tz(text, calendar=False):
     """Return a function from an epoch to the search's UTC offset, or None.
 
     ``text`` is the ``_tz`` value of the search's info.csv. The result gives the
@@ -992,9 +1019,16 @@ def parse_splunk_tz(text):
     string is checked first and anything that is not exactly the observed form
     gives None, so the caller falls back to placing buckets without a zone.
     Never raises.
+
+    ``calendar`` also reads the zones that no longer change: with no `F` the
+    last listed offset holds from then on (Sao Paulo since 2019), and a `C` zone
+    may list old transitions (Kolkata's is from 1945). A calendar span cannot be
+    placed without a zone, so it asks for them. Day and week spans do not: they
+    are right there without one, and a zone would change how rows binned in
+    another timezone are filled.
     """
     try:
-        return _parse_splunk_tz(text)
+        return _parse_splunk_tz(text, calendar)
     except Exception:
         return None
 
@@ -1005,7 +1039,7 @@ def _tz_int(token):
     return int(token)
 
 
-def _parse_splunk_tz(text):
+def _parse_splunk_tz(text, calendar):
     if not isinstance(text, str) or len(text) > _TZ_MAX_CHARS:
         return None
     if not text.startswith(_TZ_HEADER) or not text.endswith(";$"):
@@ -1022,8 +1056,8 @@ def _parse_splunk_tz(text):
             return None
         letter, rest = record[0], record[1:]
         if letter == "C":
-            # Seen only as `C0` ahead of the single type of UTC.
-            _tz_int(rest)
+            # The offset of a zone that no longer changes, ahead of its types.
+            fixed = _tz_int(rest)
             if seen_constant or offsets:
                 return None
             seen_constant = True
@@ -1065,8 +1099,10 @@ def _parse_splunk_tz(text):
             return None
         constant = offsets[0]
         return lambda moment: constant if _finite(moment) else None
-    if seen_constant:
+    if seen_constant and (not calendar or fixed != offsets[kinds[-1]] or seen_final):
         return None
+    # `F` says that the changes carry on past the last one listed.
+    holds = calendar and not seen_final
 
     def utc_offset(moment):
         if not _finite(moment):
@@ -1074,7 +1110,7 @@ def _parse_splunk_tz(text):
         position = bisect.bisect_right(times, moment) - 1
         # Before the first transition the string names no type, and after the
         # last it does not give the rule that carries on.
-        if position < 0 or position >= len(times) - 1:
+        if position < 0 or (position >= len(times) - 1 and not holds):
             return None
         return offsets[kinds[position]]
 
@@ -1239,6 +1275,79 @@ def _wall_clock_buckets(offset, row_wall, earlier, later, span, tolerance):
         if earlier + tolerance < moment < later - tolerance:
             yield moment
         step += 1
+
+
+def _first_day_of_month(index):
+    """Days from 1 January 1970 to the 1st of month ``index`` (year * 12 + month - 1).
+
+    Whole-number arithmetic on the Gregorian calendar, not datetime: a row's
+    time can lie outside the years 1 to 9999 datetime knows.
+    """
+    # The year is taken to begin in March, so a leap day is its last.
+    year, month = divmod(index - 2, 12)
+    return (365 * year + year // 4 - year // 100 + year // 400
+            + (153 * month + 2) // 5 - 719468)
+
+
+def _month_of_day(day):
+    """The index of the month that holds ``day`` (days since 1 January 1970)."""
+    # At most one month out: 146097 days are 4800 months.
+    index = (day + 719528) * 4800 // 146097
+    while _first_day_of_month(index) > day:
+        index -= 1
+    while _first_day_of_month(index + 1) <= day:
+        index += 1
+    return index
+
+
+class _Calendar(object):
+    """The buckets of a CalendarSpan, numbered from the one that holds ``first``.
+
+    Bucket 0 begins in the month of ``first``, the earliest row, or in January
+    of its year for a span in years. bin counts quarters (and other spans of
+    several months) from the month the search's time range begins in, January
+    1970 on All time, so they need not be the calendar's. Every row it labelled
+    is a whole number of buckets from there, so counting from a row gives the
+    same months whichever it was. bin's years begin on 1 January. ``offset`` is
+    a _checked zone function.
+    """
+
+    def __init__(self, span, offset, first, tolerance):
+        self._months = span.months
+        self._offset = offset
+        self._tolerance = tolerance
+        self._origin = 0
+        month = self._month(first)
+        self._origin = month - month % 12 if span.years else month
+        self._starts = {}
+
+    def _month(self, moment):
+        wall = _local(self._offset, moment) + self._tolerance
+        return _month_of_day(int(math.floor(wall / _DAY_SECONDS)))
+
+    def bucket(self, moment):
+        """The number of the bucket that holds ``moment``."""
+        return (self._month(moment) - self._origin) // self._months
+
+    def _wall(self, number):
+        return _first_day_of_month(self._origin + number * self._months) * _DAY_SECONDS
+
+    def start(self, number):
+        """The epoch at which bucket ``number`` begins, where bin labels it."""
+        if number not in self._starts:
+            wall = self._wall(number)
+            self._starts[number] = float(_epoch_of_local(self._offset, wall, wall))
+        return self._starts[number]
+
+    def length(self, number):
+        """The seconds bucket ``number`` covers, what timechart puts in _span."""
+        try:
+            return self.start(number + 1) - self.start(number)
+        except _NoOffset:
+            # The next bucket begins past the years the zone data covers, as a
+            # 40y one from 2025 does in London. That must not refuse a row the
+            # zone can place, so it is counted without a clock change.
+            return float(self._wall(number + 1) - self._wall(number))
 
 
 def _tolerance(span, moments):
@@ -1454,15 +1563,8 @@ def build_grid(times, span, range_start=None, range_end=None,
     tolerance = _tolerance(span, (first, last, range_start, range_end))
     grid = []
 
-    # The edges the refusal names: a row's time, or start= / end= when that
-    # option pushed the edge past it (the same tests that add the leading and
-    # trailing buckets, so the label says what built the grid).
-    earliest, earliest_option = (
-        (range_start, "start") if range_start is not None and range_start < first - tolerance
-        else (first, None))
-    latest, latest_option = (
-        (range_end, "end") if range_end is not None and range_end > last + tolerance
-        else (last, None))
+    earliest, earliest_option, latest, latest_option = _range_edges(
+        first, last, range_start, range_end, tolerance)
 
     def too_many():
         return FillContinuousError(too_many_buckets_message(
@@ -1595,6 +1697,104 @@ def build_grid(times, span, range_start=None, range_end=None,
         add(trailing_wall_clock() if offset is not None else None, trailing_fixed())
 
     return grid
+
+
+def build_calendar_grid(times, span, range_start=None, range_end=None,
+                        max_buckets=DEFAULT_MAX_BUCKETS, utc_offset=None):
+    """The buckets of a CalendarSpan covering ``times``, as ``(grid, lengths, off_grid)``.
+
+    ``grid`` is as build_grid gives it: every real time as it is, and the start
+    of each bucket that holds none. ``lengths`` maps each of them (_quantise) to
+    its bucket's length in seconds, what timechart puts in ``_span``.
+    ``off_grid`` lists the real times that are not where a bucket begins. A
+    bucket holding such a row is not missing, so none is added beside it.
+
+    There is no fallback without a zone: a month begins at a local midnight.
+    """
+    check_range_bound("start", range_start)
+    check_range_bound("end", range_end)
+    ordered = sorted(set(times))
+    if not ordered:
+        return [], {}, []
+    if max_buckets is None:
+        max_buckets = DEFAULT_MAX_BUCKETS
+    if utc_offset is None:
+        raise FillContinuousError(
+            "fillcontinuous span=%s needs the search's time zone, and Splunk gave none "
+            "it can read. For counts and sums, fill at span=1d, then add "
+            "| bin _time span=%s | stats sum(count) as count by _time host"
+            % (span.text, span.text)
+        )
+
+    first, last = ordered[0], ordered[-1]
+    # Of a day, not of the span: a millionth of 70 years is 37 minutes.
+    tolerance = _tolerance(_DAY_SECONDS, (first, last, range_start, range_end))
+    earliest, earliest_option, latest, latest_option = _range_edges(
+        first, last, range_start, range_end, tolerance)
+
+    def too_many():
+        return FillContinuousError(too_many_buckets_message(
+            span, max_buckets, False, earliest, latest, earliest_option, latest_option))
+
+    # As in build_grid, before any lookup or stepping. A month is up to a tenth
+    # longer than the 28 days it is counted at here.
+    if (latest - earliest) / (span.months * 28 * _DAY_SECONDS) > max_buckets * 1.1 + 1:
+        raise too_many()
+
+    try:
+        calendar = _Calendar(span, _checked(utc_offset), first, tolerance)
+        numbers = [calendar.bucket(moment) for moment in ordered]
+        low, high = numbers[0], numbers[-1]
+        if earliest_option:
+            low = min(low, calendar.bucket(range_start))
+        if latest_option:
+            beyond = calendar.bucket(range_end)
+            # range_end is exclusive, like a search's latest time.
+            if calendar.start(beyond) >= range_end - tolerance:
+                beyond -= 1
+            high = max(high, beyond)
+        held = set(numbers)
+        if high - low + 1 > max_buckets:
+            raise too_many()
+        if len(ordered) + (high - low + 1) - len(held) > max_buckets:
+            # The buckets alone fit, so a wider span or a narrower range is not
+            # the fix: the rows keep many times within a bucket.
+            raise FillContinuousError(
+                "fillcontinuous span=%s: the rows have more different times than the "
+                "limit of %d time buckets, so they are not binned by %s. Run "
+                "bin _time span=%s before stats."
+                % (span.text, max_buckets, span.text, span.text)
+            )
+        placed = list(zip(ordered, numbers))
+        placed.extend((calendar.start(number), number)
+                      for number in range(low, high + 1) if number not in held)
+        placed.sort()
+        lengths = {_quantise(moment): calendar.length(number) for moment, number in placed}
+        off_grid = [moment for moment, number in zip(ordered, numbers)
+                    if abs(moment - calendar.start(number)) > tolerance]
+    except _NoOffset:
+        raise FillContinuousError(
+            "fillcontinuous span=%s cannot place buckets from %s to %s: part of that is "
+            "outside the years Splunk's time zone data covers. Narrow the time range."
+            % (span.text, edge_time_text(earliest, earliest_option),
+               edge_time_text(latest, latest_option))
+        )
+    return [moment for moment, _ in placed], lengths, off_grid
+
+
+def _range_edges(first, last, range_start, range_end, tolerance):
+    """``(earliest, its option, latest, its option)``: the edges a refusal names.
+
+    A row's time and None, or start= / end= when that option pushed the edge
+    past the rows (the same tests that add the leading and trailing buckets, so
+    the label says what built the grid).
+    """
+    earliest = ((range_start, "start")
+                if range_start is not None and range_start < first - tolerance
+                else (first, None))
+    latest = ((range_end, "end") if range_end is not None and range_end > last + tolerance
+              else (last, None))
+    return earliest + latest
 
 
 def _single_quoted(name):
@@ -1774,9 +1974,12 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     dropped, so nothing is silently lost. A multivalue group value (a list) is
     one series made of its values in order, and filled rows carry the same list.
     ``marker_field`` must be a new field: one the rows already carry is refused
-    rather than overwritten. ``utc_offset`` is passed to ``build_grid``.
+    rather than overwritten. ``span`` is seconds, None to infer them, or a
+    CalendarSpan; ``utc_offset`` is passed to ``build_grid`` or, for a calendar
+    span, to ``build_calendar_grid``.
     """
-    if span is not None and span <= 0:
+    calendar = isinstance(span, CalendarSpan)
+    if span is not None and not calendar and span <= 0:
         raise FillContinuousError("Span must be greater than zero.")
     check_range_bound("start", range_start)
     check_range_bound("end", range_end)
@@ -1881,10 +2084,16 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
                 "explicitly, for example: fillcontinuous span=1h by host"
             )
 
-    grid = build_grid(
-        observed_times, span, range_start=range_start, range_end=range_end,
-        max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
-    )
+    if calendar:
+        grid, lengths, off_grid = build_calendar_grid(
+            observed_times, span, range_start=range_start, range_end=range_end,
+            max_buckets=max_buckets, utc_offset=utc_offset,
+        )
+    else:
+        grid = build_grid(
+            observed_times, span, range_start=range_start, range_end=range_end,
+            max_buckets=max_buckets, utc_offset=utc_offset, inferred=inferred,
+        )
 
     # Checked before anything is materialised. The grid on its own may be well
     # inside its limit while the product is not: a few hundred rows spread over
@@ -1895,9 +2104,12 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             span, len(grid), len(series_order), projected, max_rows, inferred))
 
     # After the grid and the row limit, so an error is the only thing said.
-    off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
+    if calendar:
+        off_grid_count, off_grid_pair = len(off_grid), tuple(off_grid[:1]) or None
+    else:
+        off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
+        span_value = _format_number(span)
 
-    span_value = _format_number(span)
     output = []
 
     # Built once per series, not per row: a multivalue of a thousand values
@@ -1934,7 +2146,8 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             for field in value_fields:
                 synthetic[field] = fillvalue
             if span_field_present:
-                synthetic["_span"] = span_value
+                synthetic["_span"] = (
+                    _format_number(lengths[_quantise(bucket)]) if calendar else span_value)
             if marker_field:
                 synthetic[marker_field] = "1"
             output.append((bucket, sort_key, synthetic))
@@ -2073,6 +2286,8 @@ def edge_time_text(moment, option=None, with_date=True):
 
 def _format_span(span):
     """Render a span for a message; a tiny one must not read as span=0.0."""
+    if isinstance(span, CalendarSpan):
+        return span.text
     text = _format_number(span)
     if float(text) == 0 and span:
         text = repr(float(span))
@@ -2087,10 +2302,10 @@ def _format_number(value):
 
 # Units `bin` reads for a span, largest first. Sub-second spans are written in
 # milliseconds, or microseconds when not whole milliseconds: on the dev Splunk
-# `bin` answered `span=0.001`, `span=1.5`, `span=0.5s` and `span=0.0005s` with no
-# rows and no message, so a bare fraction would be advice that fails silently,
+# `bin` refused `span=0.001`, `span=1.5`, `span=0.5s` and `span=0.0005s` as
+# invalid, so a bare fraction would be advice that fails,
 # while `span=100us` and `span=250us` binned. (`bin` is as strict about the
-# number: `3us` and `1500ms` also give no rows, so the text is the same span,
+# number: `3us` and `1500ms` are refused too, so the text is the same span,
 # not a promise that Splunk has a bin of that width; _bin_has_span says which.)
 _BIN_UNITS = (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 
@@ -2119,8 +2334,8 @@ def _bin_has_span(span):
 
     On the dev Splunk `bin` took whole seconds of any size (2156s) and a part of
     a second only when it divides one evenly (100us, 400us, 250ms, 2ms), and
-    returned no rows and no message for 1500us, 3000us, 1000ms, 1000001us and
-    2156123457us. Advice to run one of those would fail silently.
+    refused 1500us, 3000us, 1000ms, 1000001us and 2156123457us as invalid.
+    Advice to run one of those would fail.
     """
     if not math.isfinite(span) or span <= 0:
         return False
@@ -2173,6 +2388,14 @@ def off_grid_message(pair, count, span, inferred):
     splunkd cuts a message there and the advice is last, so what varies is
     bounded and the count is the first thing dropped when it would not fit.
     """
+    if isinstance(span, CalendarSpan):
+        return (
+            "fillcontinuous: the real row at _time %s does not begin a %s bucket in this "
+            "search's time zone%s, so filled rows miss it. Run bin _time span=%s before "
+            "stats, in this time zone."
+            % (edge_time_text(pair[0]), span.text,
+               # Times, not rows: several series can share one.
+               " (%d such times)" % count if count > 1 else "", span.text))
     earlier, later = (shown(_format_time(moment)) for moment in pair)
     text_span = "span=%s%s" % (span_text(span), " (inferred)" if inferred else "")
     advice = _off_grid_advice(span, span_text(span))

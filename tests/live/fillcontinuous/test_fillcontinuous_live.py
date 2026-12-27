@@ -618,75 +618,171 @@ def _command_message(text):
 
 
 # ---------------------------------------------------------------------------
-# Calendar spans: refused, with a search that gives the months (#429)
+# Calendar spans: months, quarters and years on local midnights (#435)
 # ---------------------------------------------------------------------------
+# Every search passes tz=, and the expected buckets are Splunk's own, from
+# bin or timechart in the same zone.
 
-def _events_at(*times):
-    """One event of host a at each epoch."""
-    cases = ", ".join("n==%d, %d" % (n, t) for n, t in enumerate(times, 1))
-    return (
-        "| makeresults count=%d | streamstats count as n "
-        "| eval _time=case(%s), host=\"a\" | table _time host" % (len(times), cases))
-
-
-# 12:00 UTC on 10 January, 12 April, 20 June and 15 October 2026.
-JAN_10, APR_12, JUN_20, OCT_15 = 1768046400, 1775995200, 1781956800, 1792065600
-AS_DATES = " | eval day=strftime(_time, \"%F %T\") | table day count"
+# 00:00 UTC on 1 December 2024, 1 January 2026 and 1 December 2026.
+DEC_2024, JAN_2026, DEC_2026 = 1733011200, 1767225600, 1796083200
+SHOWN = " | eval epoch=_time, width=_span, day=strftime(_time, \"%F %T\") | table day epoch width v"
 
 
-def _dated_counts(rows):
-    return [(row["day"], row["count"]) for row in rows]
+def _events_on(*dated):
+    """One event of host a at noon on each ``(day, v)``, in the search's zone."""
+    days = ", ".join("n==%d, \"%s 12:00\"" % (n, day) for n, (day, _) in enumerate(dated, 1))
+    values = ", ".join("n==%d, %d" % (n, v) for n, (_, v) in enumerate(dated, 1))
+    return ("| makeresults count=%d | streamstats count as n "
+            "| eval _time=strptime(case(%s), \"%%F %%H:%%M\"), v=case(%s), host=\"a\" "
+            "| table _time host v" % (len(dated), days, values))
 
 
-def _calendar_refusal(splunk, span):
+def _filled(events, span, options=""):
+    # stats leaves no _span to be seen, so one is set here: a filled row must
+    # then carry the length of its own bucket, and a real row keeps the 1.
+    return ("%s | bin _time span=%s | stats avg(v) as v by _time host | eval _span=1 "
+            "| fillcontinuous span=%s fillvalue=\"\" %s by host" % (events, span, span, options))
+
+
+def _same_buckets_as_timechart(rows, chart):
+    assert [(r["day"], float(r["epoch"])) for r in rows] == [
+        (r["day"], float(r["epoch"])) for r in chart], (rows, chart)
+    # timechart leaves _span out of some last buckets; where it gives one, the
+    # row we filled has the same.
+    assert all(int(float(r["width"])) == 1 for r in rows if r.get("v")), rows
+    widths = [(r["width"], c["width"]) for r, c in zip(rows, chart)
+              if not r.get("v") and c.get("width")]
+    assert widths and all(int(float(a)) == int(float(b)) for a, b in widths), widths
+
+
+def _values(rows):
+    return [float(r["v"]) if r.get("v") else None for r in rows]
+
+
+def test_monthly_averages_keep_their_value_and_missing_months_are_empty(splunk):
+    """London, over both clock changes: the case #429's by-day route got wrong."""
+    events = _events_on(("2026-01-10", 80), ("2026-01-20", 120), ("2026-02-05", 7),
+                        ("2026-04-06", 30), ("2026-11-09", 40))
+    window = {"earliest": str(JAN_2026), "latest": str(DEC_2026), "tz": "Europe/London"}
+    rows = splunk.oneshot(_filled(events, "1mon") + SHOWN, **window)
+    chart = splunk.oneshot(
+        events + " | timechart span=1mon avg(v) as v" + SHOWN, earliest=str(JAN_2026),
+        latest=str(1794182400 + 86400), tz="Europe/London")
+    _same_buckets_as_timechart(rows, chart)
+    assert [r["day"] for r in rows] == [
+        "2026-%02d-01 00:00:00" % month for month in range(1, 12)], rows
+    assert _values(rows) == [100, 7, None, 30, None, None, None, None, None, None, 40], rows
+
+
+@pytest.mark.parametrize("span", ["1q", "2mon", "12mon"])
+def test_quarters_in_a_range_that_begins_in_december_match_timechart(splunk, span):
+    events = _events_on(("2025-02-05", 1), ("2025-08-09", 2))
+    window = {"earliest": str(DEC_2024), "latest": str(JAN_2026), "tz": "Europe/London"}
+    rows = splunk.oneshot(
+        _filled(events, span, "start=earliest end=latest") + SHOWN, **window)
+    chart = splunk.oneshot(
+        events + " | timechart span=%s avg(v) as v" % span + SHOWN, **window)
+    _same_buckets_as_timechart(rows, chart)
+    if span == "1q":
+        assert [r["day"][:10] for r in rows] == [
+            "2024-12-01", "2025-03-01", "2025-06-01", "2025-09-01", "2025-12-01"], rows
+
+
+@pytest.mark.parametrize("zone,span,days,window", [
+    # India's clocks no longer change.
+    ("Asia/Kolkata", "1mon", ("2026-01-10", "2026-04-12"), (JAN_2026 - 86400, 1777507200)),
+    ("Europe/London", "2y", ("2019-03-10", "2025-06-12"), (1546300800, JAN_2026)),
+    # Paraguay's clocks went forward at midnight on 1 October 2023.
+    ("America/Asuncion", "1mon", ("2023-09-10", "2023-11-12"), (1693584000, 1700000000)),
+], ids=["kolkata", "two-years", "skipped-first"])
+def test_calendar_buckets_match_timechart(splunk, zone, span, days, window):
+    events = _events_on((days[0], 1), (days[1], 2))
+    times = {"earliest": str(window[0]), "latest": str(window[1]), "tz": zone}
+    rows = splunk.oneshot(_filled(events, span, "start=earliest end=latest") + SHOWN, **times)
+    chart = splunk.oneshot(
+        events + " | timechart span=%s avg(v) as v" % span + SHOWN, **times)
+    _same_buckets_as_timechart(rows, chart)
+    assert len(rows) > 2, rows
+    if zone == "America/Asuncion":
+        assert "2023-10-01 01:00:00" in [r["day"] for r in rows], rows
+
+
+@pytest.mark.parametrize("span", ["13mon", "3q", "9" * 400 + "y", "\u0663" * 60 + "mon"],
+                         ids=["13mon", "3q", "400-digits", "arabic-digits"])
+def test_a_calendar_span_bin_does_not_make_is_refused_whole(splunk, span):
     text, rows = _refusal(
-        splunk, _events_at(JAN_10, APR_12) + " | fillcontinuous span=%s by host" % span,
+        splunk, _events_on(("2026-01-10", 1)) + " | fillcontinuous span=%s by host" % span,
         tz="UTC")
     assert rows == [], rows
-    return _command_message(text)
+    text = _command_message(text).rstrip()
+    assert len(text.encode("utf-8")) < 256, (len(text), text)
+    assert "is not a calendar span Splunk's bin makes." in text, text
+    assert text.endswith("or 1 to 70 with y, for example span=1mon."), text
 
 
-@pytest.mark.parametrize("span,advised", [
-    ("1mon", "1mon"), ("13mon", "1mon"), ("1QTRS", "1q"),
-    ("9" * 400 + "years", "1y"), ("\u0663" * 60 + "mon", "1mon")],
-    ids=["1mon", "13mon", "1QTRS", "400-digits", "arabic-digits"])
-def test_a_calendar_span_refusal_is_whole_and_ends_with_the_search_to_add(
-        splunk, span, advised):
-    # splunkd showed this message cut in the middle of a sentence. It counts
-    # bytes: with Arabic digits (two each) the cut came at "| stats sum".
-    text = _calendar_refusal(splunk, span)
-    assert len(text) < 256, (len(text), text)
-    assert text.rstrip().endswith(
-        "| bin _time span=%s | stats sum(count) as count by _time host" % advised), text
+def _warned(splunk, spl, tz):
+    """(the command's warnings and errors, the result rows) of a search that runs."""
+    body = _run(splunk, spl, earliest="-24h", latest="now", tz=tz)
+    said = [m.get("text", "") for m in body.get("messages", [])
+            if m.get("type") in ("WARN", "ERROR", "FATAL")]
+    return said, body.get("results", [])
+
+
+def test_daily_rows_at_a_monthly_span_are_warned_about_and_not_moved(splunk):
+    events = _events_on(("2026-01-02", 1), ("2026-01-03", 2), ("2026-03-05", 3))
+    said, rows = _warned(
+        splunk, events + " | bin _time span=1d | stats sum(v) as v by _time host "
+        "| fillcontinuous span=1mon by host" + SHOWN, "UTC")
+    assert [(r["day"][:10], r["v"]) for r in rows] == [
+        ("2026-01-02", "1"), ("2026-01-03", "2"), ("2026-02-01", "0"), ("2026-03-05", "3")], rows
+    assert len(said) == 1, said
+    assert said[0].endswith(
+        "fillcontinuous: the real row at _time 1767312000 (2026-01-02 00:00:00 UTC) does "
+        "not begin a 1mon bucket in this search's time zone (3 such times), so filled rows "
+        "miss it. Run bin _time span=1mon before stats, in this time zone."), said
+
+
+def test_monthly_rows_with_no_span_keep_their_warning_and_span_1mon_fills_them(splunk):
+    events = _events_on(("2026-01-10", 1), ("2026-02-10", 2), ("2026-04-10", 3))
+    rows_spl = events + " | bin _time span=1mon | stats sum(v) as v by _time host"
+    said, _ = _warned(splunk, rows_spl + " | fillcontinuous by host", "UTC")
+    assert len(said) == 1 and said[0].endswith(
+        "Run bin _time span=31d before stats, or match the span to the bin."), said
+    said, rows = _warned(splunk, rows_spl + " | fillcontinuous span=1mon by host" + SHOWN, "UTC")
+    assert said == [] and [r["v"] for r in rows] == ["1", "2", "0", "3"], (said, rows)
+
+
+def test_the_readmes_monthly_average_runs_as_written(splunk):
+    readme = Path(__file__).resolve().parents[3] / "apps" / APP / "README.md"
+    section = readme.read_text(encoding="utf-8").split("### Months, quarters and years", 1)[1]
+    search_text = " ".join(section.split("```spl\n", 1)[1].split("```", 1)[0].split())
+    assert search_text.startswith("index=web | bin _time span=1mon"), search_text
+    events = _events_on(("2026-01-10", 100), ("2026-01-11", 100), ("2026-04-12", 60))
+    rows = splunk.oneshot(
+        events + " | rename v as bytes " + search_text[len("index=web "):]
+        + " | rename bytes as v" + SHOWN, tz="Europe/London")
+    assert [r["day"][:10] for r in rows] == [
+        "2026-0%d-01" % month for month in (1, 2, 3, 4)], rows
+    assert _values(rows) == [100, None, None, 60], rows
 
 
 @pytest.mark.parametrize("zone", ["UTC", "Europe/London"])
-def test_the_search_the_calendar_refusal_advises_gives_every_month(splunk, zone):
-    text = _calendar_refusal(splunk, "1mon")
-    assert "| bin _time" in text, text
-    advised = text[text.index("| bin _time"):].rstrip()
+def test_the_by_day_route_the_no_timezone_refusal_names_gives_every_month(splunk, zone):
+    # The refusal cannot be provoked live (Splunk always gives a zone); its
+    # advice is quoted in the README, pinned there to the code by a unit test.
+    readme = (Path(__file__).resolve().parents[3] / "apps" / APP / "README.md").read_text(
+        encoding="utf-8")
+    message = readme.split("`fillcontinuous span=1mon needs the search's time zone", 1)[1]
+    message = message.split("`", 1)[0]
+    advised = message[message.index("| bin _time"):]
     rows = splunk.oneshot(
-        _events_at(JAN_10, APR_12, JUN_20)
+        _events_on(("2026-01-10", 1), ("2026-04-12", 1), ("2026-06-20", 1))
         + " | bin _time span=1d | stats count by _time host "
-        "| fillcontinuous span=1d by host " + advised + AS_DATES, tz=zone)
-    assert _dated_counts(rows) == [
+        "| fillcontinuous span=1d by host " + advised
+        + " | eval day=strftime(_time, \"%F %T\") | table day count", tz=zone)
+    assert [(r["day"], r["count"]) for r in rows] == [
         ("2026-0%d-01 00:00:00" % month, count)
         for month, count in enumerate(["1", "0", "0", "1", "0", "1"], 1)], rows
-
-
-def test_the_readmes_calendar_search_gives_every_quarter(splunk):
-    """The README's own lines, from bin on, with 1q in the last bin as it says."""
-    readme = Path(__file__).resolve().parents[3] / "apps" / APP / "README.md"
-    section = readme.read_text(encoding="utf-8").split(
-        "### Calendar spans are rejected, not approximated", 1)[1]
-    search_text = " ".join(section.split("```spl\n", 1)[1].split("```", 1)[0].split())
-    assert search_text.startswith("index=web | bin _time") and "span=1mon" in search_text
-    pipeline = search_text[len("index=web "):].replace("span=1mon", "span=1q")
-    rows = splunk.oneshot(
-        _events_at(JAN_10, APR_12, OCT_15) + " " + pipeline + AS_DATES, tz="UTC")
-    assert _dated_counts(rows) == [
-        ("2026-%02d-01 00:00:00" % month, count)
-        for month, count in [(1, "1"), (4, "1"), (7, "0"), (10, "1")]], rows
 
 
 def test_bucket_limit_error_at_the_default_does_not_suggest_raising_maxbuckets(splunk):
@@ -1690,7 +1786,7 @@ def test_an_off_grid_warning_for_a_microsecond_span_writes_it_as_bin_reads_it(sp
     assert "Run bin _time span=100us before stats" in text, body
     assert "0.0001s" not in text, body
     # The advice itself is accepted by bin: it bins the rows rather than
-    # returning nothing (a bare fraction such as 0.0001s returns no rows).
+    # returning nothing (bin refuses a bare fraction such as 0.0001s).
     binned = _run(splunk, MICROSECOND_ROWS + " | bin _time span=100us | stats count by host")
     assert [r["count"] for r in binned.get("results", [])] == ["5"], binned
 
@@ -1730,7 +1826,7 @@ def test_an_off_grid_warning_never_advises_a_bin_span_that_bin_does_not_run(splu
     text = _texts(_run(splunk, ODD_MICROSECOND_ROWS + " | fillcontinuous by host"))
     assert "not a whole number of span=1500us (inferred) apart" in text, text
     assert text.endswith("Run bin _time span=2ms before stats; use span=2ms here."), text
-    # Why not 1500us: bin answers that span with no rows and no message.
+    # Why not 1500us: bin refuses that span, so there are no rows.
     silent = _run(splunk, ODD_MICROSECOND_ROWS + " | bin _time span=1500us | stats count by host")
     assert silent.get("results", []) == [], silent
     followed = _follow(splunk, ODD_MICROSECOND_ROWS, text)

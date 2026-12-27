@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.32.
+Last reviewed against app version 1.1.33.
 
 
 ===============================================================================
@@ -180,7 +180,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width. Fixed-width units only: us, ms, cs, ds, s, m (minutes), h, d, w. |
+| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). An inferred span is never a calendar one. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
@@ -248,15 +248,30 @@ where the search has no such window.
   those added by start and end, are placed in whole local days in that timezone,
   which the command reads from the search, so they line up with the real rows
   and a 25-hour day gets no extra row. When Splunk gives no timezone, the
-  command falls back to counting the gap by rounding: some filled rows (at most
+  command, for day and week spans, falls back to counting the gap by rounding: some filled rows (at most
   half of a run of missing days, rounded up) may then be an hour from local
   midnight. Rows binned in another timezone, such as a daily summary written in
   UTC, keep their own time of day: when they lie on both sides of the change,
   the rows filled between them are 24 hours apart, not on your local midnight.
-- **Calendar spans are rejected, not approximated.** `1mon`, `1q` and `1y`
-  raise a clear error, because months and years have no constant length and
-  stepping them as seconds would silently misalign the buckets. Troubleshooting
-  below gives the search for monthly, quarterly and yearly counts and sums.
+- **Months, quarters and years**, from 1.1.33: the calendar spans `bin` makes,
+  which are 1, 2, 3, 4, 6 or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y.
+  Any other, such as `5mon` or `3q`, is refused. Buckets begin at local midnight
+  on the 1st in the search's timezone (at 01:00 where a clock change skips that
+  midnight). Quarters and other spans of several months carry on from the months
+  the real rows are on; a span in years begins on 1 January. Real rows that do
+  not begin a bucket (daily rows, or months binned in another timezone) stay
+  where they are and a warning says so. Without the search's timezone, or for a
+  range outside the years Splunk's timezone data covers (for London, before late
+  1968 or after 2056), the search stops with an error. A span you leave out is
+  never a calendar one, so type it:
+
+```spl
+index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
+| fillcontinuous span=1mon fillvalue="" by host
+```
+
+  `fillvalue=""` leaves empty months blank; the default 0 would read as a real
+  average of 0. For a count, leave it out.
 - **Output is ordered by _time, then by the group-by values** as text, field by
   field, which is the order `stats by _time, ...` gives them: `10` comes before
   `2`, and upper case before lower case. Of two series that differ only in one
@@ -271,7 +286,8 @@ where the search has no such window.
 - From 1.1.21, real rows that are not a whole number of spans apart (events never
   binned, or a span that differs from the bin) get one warning with the span, the
   first two rows that are off it and the advice to run `bin _time span=<span>`
-  first. Rows are unchanged. A span finer than the bin is not detected.
+  first (with a calendar span, the first row that does not begin a bucket). Rows
+  are unchanged. A span finer than the bin is not detected.
 - From 1.1.22, when no span is given and the span the command works out from the
   gaps between rows needs too many buckets or rows, the error says the span was
   inferred and advises running `bin _time span=1h` first, or giving `span=`.
@@ -427,34 +443,23 @@ know which fields identify a series:
 | fillcontinuous span=1h by host, sourcetype
 ```
 
-**"Span '1mon' uses a calendar unit"**
+**"Span '5mon' is not a calendar span Splunk's bin makes"**
 
-Calendar spans are rejected rather than approximated, because months, quarters
-and years have no constant length. For counts and sums by month, bin by day,
-fill at span=1d, then bin by month and add up:
+`bin` does not take this many months, quarters or years, so the command refuses
+it too. Use 1, 2, 3, 4, 6 or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with
+y, in both `bin` and `span=`.
 
-```spl
-index=web | bin _time span=1d | stats count by _time, host
-| fillcontinuous span=1d by host
-| bin _time span=1mon | stats sum(count) as count by _time, host
-```
+**"fillcontinuous span=1mon needs the search's time zone"**
 
-Each host gets a row for every month from the first to the last in the results,
-with 0 where it had no events. For quarters or years, use `span=1q` or `span=1y`
-in the last `bin`.
+Splunk gave the command no timezone it can read, and a month begins at a local
+midnight. For counts and sums, bin by day, fill at `span=1d`, then add
+`| bin _time span=1mon | stats sum(count) as count by _time, host`.
 
-- An average or a distinct count cannot be rebuilt from daily values this way,
-  and the zeros in the added rows pull an average down.
-- Bin by day before filling, not by quarter: rows already binned by quarter can
-  land in the wrong quarter once `start=` is added.
-- Splunk counts quarters from the earliest row's month (an earliest row in
-  February gives quarters from 1 February and 1 May), so a `start=` can move
-  them.
-
-**"Could not read span '...'"**
+**"Could not read span '...'" or "Unknown span unit '...'"**
 
 The span was not a number followed by a supported unit. Valid examples: 30s,
-5m, 1h, 12h, 1d, 1w.
+5m, 1h, 12h, 1d, 1w, 1mon, 1q, 1y. Supported units are us, ms, cs, ds, s, m
+(minutes), h, d, w, mon, q and y.
 
 **"Filling N bucket(s) across M series would produce X rows, over the ... limit"**
 

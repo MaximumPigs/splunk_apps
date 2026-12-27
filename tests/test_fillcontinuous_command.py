@@ -226,24 +226,37 @@ def test_the_readme_quotes_the_time_warning_word_for_word(command):
     assert any("`%s`" % warnings[0] in line for line in lines), warnings[0]
 
 
-def test_prepare_rejects_a_calendar_span(command):
+def test_prepare_accepts_a_calendar_span(command):
     command.fieldnames = ["host"]
     command.span = "1mon"
+    command.prepare()
+    assert command._parsed_span.text == "1mon"
+    # The option still holds what was typed: splunklib keeps it in `_span`.
+    assert command.span == "1mon"
+    assert command.messages == []
+
+
+def test_a_run_without_a_span_needs_nothing_set_by_prepare(command):
+    assert command._parsed_span is None
+
+
+def test_prepare_refuses_a_calendar_span_bin_does_not_make(command):
+    command.fieldnames = ["host"]
+    command.span = "13mon"
 
     # error_exit writes the message and terminates the command.
     with pytest.raises(SystemExit):
         command.prepare()
     errors = [text for level, text in command.messages if level == "ERROR"]
     assert len(errors) == 1, command.messages
-    assert errors[0].endswith(
-        "| bin _time span=1mon | stats sum(count) as count by _time host"), errors
+    assert errors[0].endswith("for example span=1mon."), errors
 
 
 def test_prepare_accepts_a_fixed_width_span(command):
     command.fieldnames = ["host"]
     command.span = "1h"
     command.prepare()
-    assert command._span_seconds == 3600.0
+    assert command._parsed_span == 3600.0
 
 
 @pytest.mark.parametrize("option", ["start", "end"])
@@ -559,7 +572,7 @@ def _run_end_extension(command):
     command.span = "1d"
     command.end = float(LONDON_OCT[28])
     command._group_fields = ["host"]
-    command._span_seconds = 86400.0
+    command._parsed_span = 86400.0
     command._finished = True
     rows = [{"_time": str(LONDON_OCT[d]), "host": "a", "count": "1"} for d in (23, 24)]
     return [int(float(r["_time"])) for r in command.transform(iter(rows))]
@@ -607,11 +620,68 @@ def test_the_log_line_holds_neither_the_timezone_text_nor_the_session_token(comm
 def test_a_sub_day_span_does_not_read_the_timezone(command, tmp_path):
     # A usable zone in info.csv, so only the span check can make the answer None.
     _with_info_csv(command, tmp_path, _tz_fixture("london"))
-    command._span_seconds = 86400.0
+    command._parsed_span = 86400.0
     assert command._search_timezone() is not None
     command._search_results_info = None
-    command._span_seconds = 3600.0
+    command._parsed_span = 3600.0
     assert command._search_timezone() is None
+
+
+# ---------------------------------------------------------------------------
+# Calendar spans (#435)
+# ---------------------------------------------------------------------------
+
+# Local midnights on the 1st, January to April 2026.
+MONTHS_2026 = {"london": [1767225600, 1769904000, 1772323200, 1774998000],
+               "kolkata": [1767205800, 1769884200, 1772303400, 1774981800]}
+
+
+def _monthly(command, moments, span="1mon"):
+    command.fieldnames = ["host"]
+    command.span = span
+    command.prepare()
+    command._finished = True
+    rows = [{"_time": str(moment), "host": "a", "avg": "100"} for moment in moments]
+    return [(int(float(row["_time"])), row["avg"]) for row in command.transform(iter(rows))]
+
+
+def _messages(command, level):
+    return [text for name, text in command.messages if name == level]
+
+
+@pytest.mark.parametrize("zone", ["london", "kolkata"])
+def test_months_are_filled_in_the_searchs_timezone(command, tmp_path, zone):
+    _with_info_csv(command, tmp_path, _tz_fixture(zone))
+    jan, feb, mar, apr = MONTHS_2026[zone]
+    assert _monthly(command, [jan, apr]) == [
+        (jan, "100"), (feb, "0"), (mar, "0"), (apr, "100")]
+    assert _messages(command, "WARN") == [] and _messages(command, "ERROR") == []
+
+
+@pytest.mark.parametrize("tz", [None, "", "### SERIALIZED TIMEZONE FORMAT 1.0;oops"])
+def test_a_calendar_span_without_a_usable_timezone_is_one_error_and_no_rows(
+        command, tmp_path, tz, caplog):
+    import logging
+    _with_info_csv(command, tmp_path, tz)
+    command.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            assert _monthly(command, [1767225600, 1774998000]) == []
+    finally:
+        command.logger.removeHandler(caplog.handler)
+    errors = _messages(command, "ERROR")
+    assert len(errors) == 1 and "needs the search's time zone" in errors[0], command.messages
+    assert "could not read the search's timezone; span=1mon is refused" in caplog.text
+    assert "SECRET-SESSION-TOKEN" not in caplog.text and "oops" not in caplog.text
+
+
+def test_rows_that_begin_no_bucket_are_warned_about(command, tmp_path):
+    _with_info_csv(command, tmp_path, _tz_fixture("london"))
+    jan = MONTHS_2026["london"][0]
+    assert [moment for moment, _ in _monthly(command, [jan, jan + 86400])] == [jan, jan + 86400]
+    warnings = _messages(command, "WARN")
+    assert len(warnings) == 1, command.messages
+    assert "does not begin a 1mon bucket in this search's time zone," in warnings[0]
 
 
 # ---------------------------------------------------------------------------

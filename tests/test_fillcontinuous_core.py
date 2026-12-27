@@ -11,16 +11,21 @@ import itertools
 import random
 import re
 import signal
+import time
 
 import pytest
 
 from fillcontinuous_core import (
+    _CALENDAR_MULTIPLES,
     _CALENDAR_UNITS,
+    _first_day_of_month,
+    _month_of_day,
     DEFAULT_MAX_BUCKETS,
     DEFAULT_MAX_ROWS,
     FillContinuousError,
     all_time_note,
     bare_field_tokens,
+    build_calendar_grid,
     build_grid,
     check_group_fields_present,
     check_marker,
@@ -34,6 +39,7 @@ from fillcontinuous_core import (
     infer_span,
     is_search_bound,
     off_grid_gaps,
+    off_grid_message,
     parse_field_list,
     parse_field_name,
     parse_limit,
@@ -90,62 +96,59 @@ def test_parse_span_names_us_among_the_units_it_takes():
     with pytest.raises(FillContinuousError) as excinfo:
         parse_span("5ns")
     assert "Supported units are us, ms," in str(excinfo.value)
-    with pytest.raises(FillContinuousError) as excinfo:
-        parse_span("1mon")
-    assert "(us, ms, cs, ds, s, m, h, d, w)" in str(excinfo.value)
+    assert "h, d, w, mon, q and y." in str(excinfo.value)
 
 
-# What the refusal advises for each calendar unit (#429). bin returns no rows and
-# no message for spans such as 13mon or 5q, so the typed value is never repeated.
-_CALENDAR_ADVICE = {
-    "1mon": ["mon", "month", "months"],
-    "1q": ["q", "qtr", "qtrs", "quarter", "quarters"],
-    "1y": ["y", "yr", "yrs", "year", "years"],
-}
+# Calendar spans (#435). The multiples are those bin makes: on the dev Splunk it
+# gave no rows for any other.
+_BIN_MONTHS = (1, 2, 3, 4, 6, 12)
+_BIN_QUARTERS = (1, 2, 4)
+_CALENDAR_ENDING = (
+    "Use 1, 2, 3, 4, 6 or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y, "
+    "for example span=1mon.")
 
 
-def _advice(advised):
-    return "| bin _time span=%s | stats sum(count) as count by _time host" % advised
+# Written out, not read from the command, so a unit it lost would be noticed.
+_UNIT_SPELLINGS = {"mon": ["mon", "month", "months"],
+                   "q": ["q", "qtr", "qtrs", "quarter", "quarters"],
+                   "y": ["y", "year", "years", "yr", "yrs"]}
 
 
-def test_every_calendar_unit_the_command_knows_has_an_advised_span_here():
-    listed = [unit for units in _CALENDAR_ADVICE.values() for unit in units]
-    assert sorted(listed) == sorted(_CALENDAR_UNITS)
+def test_the_calendar_units_and_multiples_are_the_ones_bin_takes():
+    assert _CALENDAR_UNITS == {
+        unit: kind for kind, units in _UNIT_SPELLINGS.items() for unit in units}
+    assert {kind: list(multiples) for kind, (_, multiples) in _CALENDAR_MULTIPLES.items()} == {
+        "mon": list(_BIN_MONTHS), "q": list(_BIN_QUARTERS), "y": list(range(1, 71))}
 
 
-@pytest.mark.parametrize("advised,unit", [
-    (advised, unit) for advised, units in _CALENDAR_ADVICE.items() for unit in units])
-@pytest.mark.parametrize("magnitude", ["1", "0" * 300 + "1", "9" * 400],
-                         ids=["one", "300-zeros", "400-nines"])
-def test_a_calendar_refusal_is_whole_and_ends_with_the_search_to_add(
-        advised, unit, magnitude):
-    # splunkd shows about 255 characters of a command's error, so the advice,
-    # which is last, was the part that got cut.
-    for typed in (magnitude + unit, magnitude + unit.upper()):
-        text = _refusal(parse_span, typed)
-        assert len(text) < _SPLUNKD_MESSAGE_LIMIT, (len(text), text)
-        assert "calendar unit" in text and "(us, ms, cs, ds, s, m, h, d, w)" in text
-        assert "fill at span=1d" in text and "counts and sums" in text, text
-        assert text.endswith(_advice(advised)), text
+@pytest.mark.parametrize("kind,counts,months", [
+    ("mon", _BIN_MONTHS, 1), ("q", _BIN_QUARTERS, 3), ("y", range(1, 71), 12)])
+def test_parse_span_takes_every_calendar_span_bin_makes(kind, counts, months):
+    for unit in _UNIT_SPELLINGS[kind]:
+        for count in counts:
+            for typed in ("%d%s" % (count, unit), " 0%d %s " % (count, unit.upper())):
+                span = parse_span(typed)
+                assert span.text == "%d%s" % (count, kind), typed
+                assert span.months == count * months, typed
+                assert span.years == (kind == "y"), typed
 
 
-@pytest.mark.parametrize("typed,advised", [
-    ("13mon", "1mon"), ("1.5mon", "1mon"), ("5q", "1q"), ("100y", "1y")])
-def test_a_calendar_refusal_never_advises_a_span_bin_returns_nothing_for(typed, advised):
+@pytest.mark.parametrize("typed", [
+    "0mon", "000q", "5mon", "7mon", "11mon", "13mon", "24mon", "36month", "3q", "5quarters",
+    "8q", "71y", "100years", "1.5mon", "1.0mon", "1.0q", "2.5y",
+    "\u0661mon", "\u0660" + "1mon", "9" * 400 + "mon", "9" * 6000 + "q",
+    "\u0663" * 300 + "mon", "\U0001d7d7" * 300 + "y",
+], ids=lambda typed: ascii(typed[:8]))
+def test_parse_span_refuses_a_calendar_span_bin_does_not_make(typed):
     text = _refusal(parse_span, typed)
-    assert text.startswith("Span '%s' " % typed), text
-    assert text.endswith(_advice(advised)), text
+    assert text.startswith("Span '"), text
+    assert "is not a calendar span Splunk's bin makes." in text, text
+    assert text.endswith(_CALENDAR_ENDING), text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
 
 
 def test_parse_span_reads_bare_m_as_minutes_not_months():
     assert parse_span("1m") == 60.0
-
-
-@pytest.mark.parametrize("text", ["1mon", "3month", "1q", "2quarters", "1y", "5years"])
-def test_parse_span_rejects_calendar_units(text):
-    with pytest.raises(FillContinuousError) as excinfo:
-        parse_span(text)
-    assert "calendar unit" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("text", ["", "abc", "1x", "h", "-5m", "1.2.3h"])
@@ -1274,6 +1277,8 @@ def _captured_tz(name):
 
     London, Sydney and New York were users with tz=Europe/London, Australia/Sydney
     and America/New_York on a UTC server; utc was the admin user (tz unset).
+    kolkata, sao_paulo, havana and asuncion were captured on 2026-12-27 from
+    searches run with tz= set to that zone.
     """
     import json
     import os
@@ -1987,13 +1992,6 @@ def test_a_refusal_that_echoes_non_ascii_text_fits_in_bytes(wide, refuse, ending
     text = refuse(wide)
     assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
     assert text.rstrip().endswith(ending), text
-
-
-@pytest.mark.parametrize("digit", ["\u0663", "\U0001d7d7"], ids=["2-byte", "4-byte"])
-def test_a_calendar_refusal_with_non_ascii_digits_fits_in_bytes(digit):
-    text = _refusal(parse_span, digit * 300 + "mon")
-    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
-    assert text.endswith(_advice("1mon")), text
 
 
 def test_an_echoed_value_is_cut_between_characters_not_inside_one():
@@ -2831,8 +2829,8 @@ def test_bin_has_span_only_for_the_widths_bin_bins(span, has):
     (1.000001, "1000001us", "1s"), (3599.6, "3599600ms", "1h"),
 ])
 def test_off_grid_message_names_the_nearest_span_bin_runs(span, written, near):
-    # bin returns no rows and no message for these, so "Run bin _time span=1500us"
-    # would be advice that fails silently. The span in the search has no bin to
+    # bin refuses these as invalid, so "Run bin _time span=1500us" would be
+    # advice that fails. The span in the search has no bin to
     # match, so the advice names the new one for both places.
     from fillcontinuous_core import _bin_has_span, off_grid_message, parse_span
     text = off_grid_message((1767225600.123456, 1767231000.654321), 2, span, True)
@@ -3565,3 +3563,408 @@ def test_fill_with_an_empty_fillvalue_leaves_no_value_on_filled_rows():
 def test_fill_keeps_the_spaces_of_a_fillvalue():
     records = [{"_time": "0", "host": "a", "n": "1"}, {"_time": "7200", "host": "a", "n": "2"}]
     assert fill(records, ["host"], span=3600, fillvalue=" - ").records[1]["n"] == " - "
+
+
+# ---------------------------------------------------------------------------
+# Calendar spans: months, quarters and years on local midnights (#435)
+# ---------------------------------------------------------------------------
+
+def _calendar_zone(name):
+    """The zone function a calendar span gets, from the captured `_tz` string."""
+    return parse_splunk_tz(_captured_tz(name), calendar=True)
+
+
+_ZONE_NAMES = {"london": "Europe/London", "sydney": "Australia/Sydney",
+               "new_york": "America/New_York", "kolkata": "Asia/Kolkata",
+               "utc": "UTC"}
+
+
+def _at(zone, year, month, day=1, hour=0):
+    """The epoch of a local time, from the host's tz database."""
+    zoneinfo = pytest.importorskip("zoneinfo")
+    from datetime import datetime, timezone
+    if zone == "utc":
+        return int(datetime(year, month, day, hour, tzinfo=timezone.utc).timestamp())
+    try:
+        tz = zoneinfo.ZoneInfo(_ZONE_NAMES[zone])
+    except Exception:                       # no tz data on this host
+        pytest.skip("no tz database for %s" % zone)
+    return int(datetime(year, month, day, hour, tzinfo=tz).timestamp())
+
+
+def _months(zone, year, month, count, step=1):
+    """``count`` local midnights on the 1st, ``step`` months apart."""
+    out = []
+    for number in range(count):
+        years, index = divmod(month - 1 + number * step, 12)
+        out.append(_at(zone, year + years, index + 1))
+    return out
+
+
+def _calendar_fill(times, span, zone="london", hosts=None, **kwargs):
+    hosts = hosts or ["a"] * len(times)
+    rows = [{"_time": str(moment), "host": host, "avg": "100"}
+            for moment, host in zip(times, hosts)]
+    kwargs.setdefault("utc_offset", _calendar_zone(zone))
+    return fill(rows, ["host"], span=parse_span(span), **kwargs)
+
+
+def _times(result, host="a"):
+    return [float(row["_time"]) for row in result.records if row["host"] == host]
+
+
+@pytest.mark.parametrize("zone", ["london", "sydney", "new_york", "kolkata"])
+def test_monthly_fill_adds_every_missing_month_at_local_midnight(zone):
+    want = _months(zone, 2025, 1, 24)
+    real = [want[0], want[1], want[9], want[23]]
+    result = _calendar_fill(real, "1mon", zone)
+    assert _times(result) == want
+    assert result.off_grid_count == 0 and result.bucket_count == 24
+    # The real averages are left alone; the added months carry the fill value.
+    assert [row["avg"] for row in result.records] == [
+        "100" if moment in real else "0" for moment in want]
+
+
+def test_monthly_fill_gives_every_series_every_month():
+    want = _months("london", 2025, 1, 6)
+    result = _calendar_fill([want[0], want[5]], "1mon", hosts=["a", "b"])
+    assert _times(result, "a") == want and _times(result, "b") == want
+    assert result.filled_count == 10
+
+
+@pytest.mark.parametrize("first", [1, 2, 3, 5])
+@pytest.mark.parametrize("zone", ["london", "sydney"])
+def test_quarters_continue_the_real_rows_own_months(zone, first):
+    want = _months(zone, 2025, first, 6, step=3)
+    result = _calendar_fill([want[0], want[5]], "1q", zone)
+    assert _times(result) == want and result.off_grid_count == 0
+
+
+@pytest.mark.parametrize("span,step", [("2mon", 2), ("3mon", 3), ("4mon", 4), ("6mon", 6),
+                                       ("12mon", 12), ("2q", 6), ("4q", 12)])
+def test_a_multiple_of_months_keeps_the_phase_of_the_earliest_row(span, step):
+    want = _months("london", 2025, 2, 4, step=step)
+    result = _calendar_fill([want[0], want[3]], span)
+    assert _times(result) == want and result.off_grid_count == 0
+
+
+def test_spans_in_years_begin_in_january_and_12mon_does_not():
+    january = [_at("london", year, 1) for year in (2021, 2022, 2023, 2024)]
+    assert _times(_calendar_fill([january[0], january[3]], "1y")) == january
+    every_other = [_at("london", year, 1) for year in (2021, 2023, 2025)]
+    assert _times(_calendar_fill([every_other[0], every_other[2]], "2y")) == every_other
+
+    # The same rows in May: 12mon steps from May, 1y finds them off its grid.
+    may = [_at("london", year, 5) for year in (2021, 2022, 2023)]
+    assert _times(_calendar_fill([may[0], may[2]], "12mon")) == may
+    yearly = _calendar_fill([may[0], may[2]], "1y")
+    assert yearly.off_grid_count == 2
+    assert _times(yearly) == [may[0], _at("london", 2022, 1), may[2]]
+
+
+def test_a_leap_february_is_one_month_of_29_days():
+    want = _months("london", 2024, 1, 4)
+    rows = [{"_time": str(want[n]), "host": "a", "_span": "1"} for n in (0, 3)]
+    result = fill(rows, ["host"], span=parse_span("1mon"), utc_offset=_calendar_zone("london"))
+    assert _times(result) == want
+    assert result.records[1]["_span"] == str(29 * 86400)
+    # March has the clocks going forward: an hour short, as timechart has it.
+    assert result.records[2]["_span"] == str(31 * 86400 - 3600)
+
+
+@pytest.mark.parametrize("zone,real,skipped", [
+    # Asuncion, 1 October 2023: the clocks go forward at midnight, so the month
+    # begins at 01:00.
+    ("asuncion", (1693540800, 1698807600), 1696132800),
+    # Havana, 1 November 2020: midnight comes twice, and bin labels the second.
+    ("havana", (1601524800, 1606798800), 1604206800),
+])
+def test_a_month_whose_first_midnight_is_skipped_or_repeated(zone, real, skipped):
+    result = _calendar_fill(list(real), "1mon", zone)
+    assert _times(result) == [real[0], skipped, real[1]]
+    assert result.off_grid_count == 0
+
+
+def test_start_and_end_add_the_months_that_overlap_the_range():
+    months = _months("london", 2025, 1, 8)
+    real = [months[3]]
+    on = _calendar_fill(real, "1mon", range_start=months[1], range_end=months[6])
+    # A bucket starting at end= is not added.
+    assert _times(on) == months[1:6]
+    off = _calendar_fill(real, "1mon", range_start=months[1] + 86400 * 20,
+                         range_end=months[6] + 1)
+    assert _times(off) == months[1:7]
+    assert _times(_calendar_fill(real, "1mon", range_start=months[2] - 1)) == months[1:4]
+    assert _times(_calendar_fill(real, "1mon", range_end=months[5])) == months[3:5]
+    # Inside the first row's own month, or ending inside it: nothing to add.
+    inside = _calendar_fill(real, "1mon", range_start=real[0] + 5, range_end=real[0] + 10)
+    assert _times(inside) == real
+
+
+def test_start_does_not_move_the_real_rows_quarters():
+    want = _months("london", 2024, 11, 5, step=3)       # Nov, Feb, May, Aug, Nov
+    real = [want[2], want[3]]                             # May and August 2025
+    result = _calendar_fill(real, "1q", range_start=_at("london", 2025, 1, 15),
+                            range_end=_at("london", 2025, 12, 1))
+    # 15 January lies in the quarter begun in November; December in November's.
+    assert _times(result) == want and result.off_grid_count == 0
+
+
+def test_daily_rows_at_a_monthly_span_are_left_alone_and_warned_about():
+    real = [_at("london", 2025, 1, day) for day in (1, 2, 3)] + [_at("london", 2025, 3, 5)]
+    result = _calendar_fill(real, "1mon")
+    # February is the only month with no row; January and March hold some.
+    assert _times(result) == [real[0], real[1], real[2], _at("london", 2025, 2), real[3]]
+    assert result.off_grid_count == 3 and result.off_grid_pair == (real[1],)
+    text = off_grid_message(result.off_grid_pair, result.off_grid_count, result.span, False)
+    assert text == (
+        "fillcontinuous: the real row at _time %d (2025-01-02 00:00:00 UTC) does not begin "
+        "a 1mon bucket in this search's time zone (3 such times), so filled rows miss it. "
+        "Run bin _time span=1mon before stats, in this time zone." % real[1])
+
+
+def test_a_single_off_grid_time_is_counted_once_however_many_series_share_it():
+    real = [_at("london", 2025, 1), _at("london", 2025, 2, 15), _at("london", 2025, 2, 15)]
+    result = _calendar_fill(real, "1mon", hosts=["a", "a", "b"])
+    assert result.off_grid_count == 1
+    text = off_grid_message(result.off_grid_pair, 1, result.span, False)
+    assert "time zone, so filled rows miss it." in text and "such" not in text, text
+
+
+def test_months_binned_in_utc_are_off_grid_in_new_york_and_do_not_move():
+    real = [_at("utc", 2025, month) for month in (1, 2, 5)]
+    result = _calendar_fill(real, "1mon", "new_york")
+    assert result.off_grid_count == 3
+    assert [moment for moment in _times(result) if moment in real] == real
+    # In New York those are 31 December, 31 January and 30 April, so the months
+    # held are December, January and April; February and March are missing.
+    assert _times(result) == sorted(
+        real + [_at("new_york", 2025, 2), _at("new_york", 2025, 3)])
+
+
+def test_monthly_rows_at_a_quarterly_span_warn():
+    real = _months("london", 2025, 1, 2)
+    result = _calendar_fill(real, "1q")
+    assert _times(result) == real and result.off_grid_count == 1
+
+
+def test_a_calendar_span_without_a_time_zone_is_refused():
+    for span in ("1mon", "4q", "70y"):
+        text = _refusal(lambda: _calendar_fill([1767225600], span, utc_offset=None))
+        assert text == (
+            "fillcontinuous span=%s needs the search's time zone, and Splunk gave none it "
+            "can read. For counts and sums, fill at span=1d, then add | bin _time span=%s "
+            "| stats sum(count) as count by _time host" % (span, span))
+        assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT
+
+
+def test_a_calendar_span_with_no_timed_rows_needs_no_time_zone():
+    result = fill([{"host": "a"}], ["host"], span=parse_span("1mon"))
+    assert result.records == [{"host": "a"}] and result.bucket_count == 0
+
+
+@pytest.mark.parametrize("times,options", [
+    ([4102444800], {}),                                         # a row in 2100
+    ([1767225600, 4102444800], {}),
+    ([-2000000000], {}),                                        # before the data begins
+    ([1767225600], {"range_start": -1000000000}),
+    ([1767225600], {"range_end": 4102444800}),
+], ids=["row", "last-row", "early-row", "start", "end"])
+def test_a_time_outside_the_zone_data_is_refused_not_guessed(times, options):
+    text = _refusal(lambda: _calendar_fill(times, "12mon", **options))
+    assert text.startswith("fillcontinuous span=12mon cannot place buckets from "), text
+    assert text.endswith(
+        "part of that is outside the years Splunk's time zone data covers. "
+        "Narrow the time range."), text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+
+
+@pytest.mark.parametrize("span,year", [("40y", 2025), ("70y", 2025), ("10y", 2050)])
+def test_a_bucket_that_ends_past_the_zone_data_is_still_placed(span, year):
+    # The row is inside the years London's data covers (to 2056); its bucket's
+    # end is not, and only the bucket's length needs that.
+    january = _at("london", year, 1)
+    result = _calendar_fill([january], span)
+    assert _times(result) == [january] and result.off_grid_count == 0
+
+
+def test_the_length_of_a_bucket_ending_past_the_zone_data_is_counted_in_days():
+    january = _at("london", 2025, 1)
+    march = _at("london", 2025, 3, 5)
+    rows = [{"_time": str(march), "host": "a", "_span": "1"}]
+    result = fill(rows, ["host"], span=parse_span("40y"), range_end=march + 1,
+                  utc_offset=_calendar_zone("london"))
+    assert _times(result) == [march]
+    rows.append({"_time": str(january), "host": "b", "_span": "1"})
+    both = fill(rows, ["host"], span=parse_span("40y"), utc_offset=_calendar_zone("london"))
+    added = [row for row in both.records if row["host"] == "a" and row["_time"] == str(january)]
+    assert [row["_span"] for row in added] == [
+        str(int(_at("utc", 2065, 1) - _at("utc", 2025, 1)))]
+
+
+def test_a_filled_row_at_another_series_off_grid_time_has_its_months_length():
+    rows = [{"_time": str(_at("london", 2025, 1)), "host": "a", "_span": "7"},
+            {"_time": str(_at("london", 2025, 2, 15)), "host": "b", "_span": "7"}]
+    result = fill(rows, ["host"], span=parse_span("1mon"), utc_offset=_calendar_zone("london"))
+    added = {(row["host"], int(row["_time"])): row["_span"]
+             for row in result.records if row["_span"] != "7"}
+    assert added == {("a", _at("london", 2025, 2, 15)): str(28 * 86400),
+                     ("b", _at("london", 2025, 1)): str(31 * 86400)}
+
+
+@pytest.mark.parametrize("times,span,options", [
+    ([-1.7e308, 1.7e308], "1mon", {}),
+    ([1767225600, 1e300], "70y", {}),
+    ([1767225600], "1mon", {"range_end": 1e300}),
+    ([1767225600], "1mon", {"range_start": -1e300}),
+    ([1767225600, 1e15], "1mon", {}),
+    ([1767225600, 10000000000], "1mon", {"max_buckets": 5}),
+], ids=["both-ends", "far-row", "far-end", "far-start", "1e15", "lowered"])
+def test_an_absurd_range_at_a_calendar_span_is_refused_at_once(times, span, options):
+    started = time.process_time()
+    text = _refusal(lambda: _calendar_fill(times, span, "utc", **options))
+    assert time.process_time() - started < 2
+    assert "span=%s would need more than" % span in text, text
+    assert text.endswith(".") and "narrow the time range" in text.lower(), text
+    assert _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, (_bytes(text), text)
+
+
+def test_a_single_absurd_time_is_answered_not_crashed_on():
+    for moment in (1e300, -1e300, 1.7e308, -1.7e308):
+        assert _calendar_fill([moment], "1mon", "utc").filled_count == 0
+        text = _refusal(lambda: _calendar_fill([moment], "1mon", "london"))
+        assert "cannot place buckets" in text and _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_the_bucket_limit_counts_calendar_buckets_exactly():
+    want = _months("london", 2025, 1, 10)
+    assert _times(_calendar_fill([want[0], want[9]], "1mon", max_buckets=10)) == want
+    with pytest.raises(FillContinuousError, match="span=1mon would need more than 9 time"):
+        _calendar_fill([want[0], want[9]], "1mon", max_buckets=9)
+    with pytest.raises(FillContinuousError, match="more than 9 time buckets"):
+        _calendar_fill([want[0]], "1mon", max_buckets=9, range_end=want[9] + 1)
+
+
+def test_unbinned_rows_past_the_bucket_limit_say_to_bin_them():
+    want = [_at("london", 2025, 1, day) for day in range(1, 7)]
+    assert len(_times(_calendar_fill(want, "1mon", max_buckets=6))) == 6
+    text = _refusal(lambda: _calendar_fill(want, "1mon", max_buckets=5))
+    assert text == (
+        "fillcontinuous span=1mon: the rows have more different times than the limit of 5 "
+        "time buckets, so they are not binned by 1mon. Run bin _time span=1mon before stats.")
+
+
+def test_more_unbinned_rows_than_the_largest_limit_are_refused_quickly():
+    started = time.process_time()
+    many = [1767225600 + second for second in range(DEFAULT_MAX_BUCKETS + 1)]
+    text = _refusal(lambda: _calendar_fill(many, "70y", "utc"))
+    assert time.process_time() - started < 10
+    assert text.endswith("bin _time span=70y before stats.") and \
+        _bytes(text) < _SPLUNKD_MESSAGE_LIMIT, text
+
+
+def test_the_row_limit_names_the_calendar_span_and_not_a_number():
+    want = _months("london", 2025, 1, 4)
+    text = _refusal(lambda: _calendar_fill(
+        [want[0], want[3]], "1mon", hosts=["a", "b"], max_rows=7))
+    assert "4 bucket(s) across 2 series would produce 8 rows" in text, text
+
+
+@pytest.mark.parametrize("zone", ["kolkata", "sao_paulo"])
+def test_a_zone_that_stopped_changing_is_read_for_a_calendar_span_only(zone):
+    moment = 1767225600                      # January 2026
+    want = {"kolkata": 19800, "sao_paulo": -10800}[zone]
+    assert _calendar_zone(zone)(moment) == want
+    assert _calendar_zone(zone)(4102444800) == want      # the offset holds
+    # Day and week spans keep the answer they had.
+    plain = parse_splunk_tz(_captured_tz(zone))
+    assert plain is None or plain(moment) is None
+
+
+def test_reading_for_a_calendar_span_still_gives_no_answer_past_a_zone_that_changes():
+    london = _calendar_zone("london")
+    assert london(4102444800) is None and london(-1e12) is None
+    assert london(float("nan")) is None
+
+
+def test_a_constant_offset_that_disagrees_with_the_types_is_not_read():
+    good = "### SERIALIZED TIMEZONE FORMAT 1.0;C3600;Y3600 NW 42 53 54;Y0 NW 47 4D 54;@100 1;@200 0;$"
+    assert parse_splunk_tz(good, calendar=True)(1e9) == 3600
+    assert parse_splunk_tz(good) is None
+    assert parse_splunk_tz(good.replace("C3600", "C0"), calendar=True) is None
+    assert parse_splunk_tz(good.replace("@200 0;", "@200 0;F;"), calendar=True) is None
+
+
+def test_the_first_day_of_a_month_agrees_with_datetime():
+    from datetime import date
+    epoch = date(1970, 1, 1)
+    for year in itertools.chain(range(1, 12), range(1580, 2420), range(9990, 10000)):
+        for month in range(1, 13):
+            index = year * 12 + month - 1
+            day = (date(year, month, 1) - epoch).days
+            assert _first_day_of_month(index) == day, (year, month)
+            assert _month_of_day(day) == index and _month_of_day(day + 27) == index
+            assert _month_of_day(day - 1) == index - 1
+
+
+@pytest.mark.parametrize("step,width,binned", [
+    (1, "31d", "1mon"), (3, "92d", "1q"), (12, "365d", "1y"),
+], ids=["monthly", "quarterly", "yearly"])
+def test_calendar_rows_with_no_span_keep_their_warning_and_its_advice_works(
+        step, width, binned):
+    # A search with no span answers as it did before calendar spans: the span is
+    # the most common gap, and the warning is word for word the same.
+    want = _months("utc", 2022, 1, {1: 9, 3: 9, 12: 6}[step], step=step)
+    rows = [{"_time": str(moment), "host": "a"} for moment in want]
+    result = fill(rows, ["host"], utc_offset=_calendar_zone("utc"))
+    text = off_grid_message(result.off_grid_pair, result.off_grid_count, result.span, True)
+    assert result.off_grid_count and "span=%s (inferred) apart" % width in text, text
+    assert text.endswith(
+        "Run bin _time span=%s before stats, or match the span to the bin." % width), text
+    # "Match the span to the bin": these rows were binned by a calendar span.
+    matched = _calendar_fill([want[0], want[-1]], binned, "utc")
+    assert _times(matched) == want and matched.off_grid_count == 0
+
+
+@pytest.mark.parametrize("inferred", [True, False], ids=["inferred", "typed"])
+@pytest.mark.parametrize("days", [27, 28, 30, 31, 32, 88, 90, 92, 93, 364, 365, 366, 367])
+def test_a_fixed_span_as_long_as_a_month_or_a_year_keeps_the_general_advice(days, inferred):
+    text = off_grid_message((1767225600, 1767231000), 1, days * 86400.0, inferred)
+    assert text.endswith("before stats, or match the span to the bin."), text
+
+
+@pytest.mark.parametrize("option,bound", [("range_start", float("-inf")),
+                                          ("range_end", float("inf"))])
+def test_the_calendar_grid_refuses_a_range_that_is_not_finite_on_its_own(option, bound):
+    with pytest.raises(FillContinuousError, match="%s=" % option.split("_")[1]):
+        build_calendar_grid([1767225600], parse_span("1mon"),
+                            utc_offset=_calendar_zone("utc"), **{option: bound})
+
+
+def test_the_advice_for_a_month_long_span_survives_the_cut_of_hostile_times():
+    text = off_grid_message((1e300, 2e300), 10 ** 12, 31 * 86400.0, True)
+    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
+    assert "..." in text, text
+    assert text.endswith(
+        "Run bin _time span=31d before stats, or match the span to the bin."), text
+
+
+def test_the_calendar_grid_on_its_own_takes_no_times_and_no_limit():
+    span = parse_span("1mon")
+    assert build_calendar_grid([], span) == ([], {}, [])
+    grid, _, _ = build_calendar_grid(
+        [1767225600, 1772323200], span, max_buckets=None, utc_offset=_calendar_zone("utc"))
+    assert grid == [1767225600, 1769904000, 1772323200]
+
+
+def test_an_absurd_start_is_the_bucket_limit_in_a_zone_whose_data_ends():
+    # Measured before any lookup: London has no offset for -1e300, and the
+    # range, not the zone's data, is what is wrong with it.
+    text = _refusal(lambda: _calendar_fill([1767225600], "1mon", range_start=-1e300))
+    assert "would need more than 100000 time buckets from start=-1e300" in text, text
+
+
+@pytest.mark.parametrize("span", [0, -3600])
+def test_fill_refuses_a_span_of_zero_or_less(span):
+    text = _refusal(fill, [{"_time": "0", "host": "a"}], ["host"], span)
+    assert text == "Span must be greater than zero."
