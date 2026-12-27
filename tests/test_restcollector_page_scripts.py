@@ -490,6 +490,128 @@ def test_a_preference_that_cannot_be_read_still_loads_the_page(node, tmp_path, v
     assert "Loading" not in page["root_text"]
 
 
+# ---------------------------------------------------------------- "system default" (#393)
+
+APP_PATH = "/en-US/app/restcollector/"
+# What user-prefs holds for someone who never chose a theme.
+SYSTEM = {"theme": "default_system_theme"}
+# Splunk's app bar, as the page finds it: its own two views, the app title, and places elsewhere.
+BAR = [{"href": APP_PATH + "inputs"}, {"href": APP_PATH + "configuration"}, {"href": "/en-US/app/restcollector"},
+       {"href": "/en-US/app/search/search"}, {"href": "/en-US/manager/restcollector/x"}, {"href": "#accounts"}]
+BAR_LINKS = "#appbar a"
+
+
+def carried(theme):
+    """What the app bar's links read once they carry ``theme``: only this app's own pages change."""
+    return [APP_PATH + "inputs?theme=" + theme, APP_PATH + "configuration?theme=" + theme,
+            APP_PATH + "inputs?theme=" + theme, "/en-US/app/search/search", "/en-US/manager/restcollector/x",
+            "#accounts"]
+
+
+def reload_to(view, theme):
+    # Configuration names its open tab in the address before the preference has answered.
+    return "/en-US/app/restcollector/view?theme=%s%s" % (theme, "#accounts" if view == "configuration" else "")
+
+
+def as_splunk_wrote():
+    return [link["href"] for link in BAR]
+
+
+def hrefs(page):
+    return [p["attrs"]["href"] for p in probe(page, BAR_LINKS)]
+
+
+def themed_page(node, tmp_path, view, **overrides):
+    config = {"prefs": SYSTEM, "nav_links": BAR, "probe": [BAR_LINKS]}
+    config.update(overrides)
+    page = run_page(node, tmp_path, view, **config)
+    assert page["errors"] == [], failures(page)
+    return page
+
+
+@pytest.mark.parametrize("search", ["", "?theme=light"], ids=["no-parameter", "other-theme"])
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_system_default_on_a_dark_system_reloads_once_to_dark_before_loading_data(node, tmp_path, view, search):
+    page = themed_page(node, tmp_path, view, system_dark=True, background=LIGHT, search=search)
+    assert page["reloads"] == [reload_to(view, "dark")]
+    assert [r["url"] for r in page["requests"]] == [PREFS]
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_system_default_on_a_light_system_reloads_a_dark_address_to_light(node, tmp_path, view):
+    page = themed_page(node, tmp_path, view, system_dark=False, background=DARK, search="?theme=dark")
+    assert page["reloads"] == [reload_to(view, "light")]
+    assert [r["url"] for r in page["requests"]] == [PREFS]
+
+
+@pytest.mark.parametrize("dark", [True, False], ids=["dark", "light"])
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_system_default_already_drawn_in_its_theme_stays_and_the_links_carry_it(node, tmp_path, view, dark):
+    page = themed_page(node, tmp_path, view, system_dark=dark, background=DARK if dark else LIGHT)
+    assert page["reloads"] == []
+    assert len(page["requests"]) > 1
+    assert ("rc-dark" in page["root_classes"]) is dark
+    assert hrefs(page) == carried("dark" if dark else "light")
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_system_default_with_the_address_already_naming_the_theme_never_reloads(node, tmp_path, view):
+    # The loop guard: the page still looks light, and reloading again would do so for ever.
+    page = themed_page(node, tmp_path, view, system_dark=True, background=LIGHT, search="?theme=dark")
+    assert page["reloads"] == []
+    assert len(page["requests"]) > 1
+
+
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_saved_theme_wins_over_the_system_and_the_links_carry_it(node, tmp_path, view):
+    page = themed_page(node, tmp_path, view, prefs={"theme": "light"}, system_dark=True, background=LIGHT)
+    assert page["reloads"] == []
+    assert hrefs(page) == carried("light")
+
+
+@pytest.mark.parametrize("system_dark", ["throws", None, "absent"])
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_a_browser_that_cannot_say_leaves_the_page_and_its_links_as_before(node, tmp_path, view, system_dark):
+    extra = {} if system_dark == "absent" else {"system_dark": system_dark}
+    page = themed_page(node, tmp_path, view, background=LIGHT, **extra)
+    assert page["reloads"] == []
+    assert len(page["requests"]) > 1
+    assert hrefs(page) == as_splunk_wrote()
+
+
+@pytest.mark.parametrize("prefs", [{"theme": "default"}, None], ids=["another-value", "unreadable"])
+@pytest.mark.parametrize("view", sorted(PAGES))
+def test_no_preference_leaves_the_links_as_splunk_wrote_them(node, tmp_path, view, prefs):
+    page = themed_page(node, tmp_path, view, prefs=prefs, system_dark=True, background=LIGHT)
+    assert page["reloads"] == []
+    assert hrefs(page) == as_splunk_wrote()
+
+
+@pytest.mark.parametrize("action", ["hover", "focus", "mousedown", "click"])
+def test_a_link_splunk_draws_later_carries_the_theme_when_it_is_used(node, tmp_path, action):
+    later = {"href": APP_PATH + "configuration#logging", "text": "later"}
+    elsewhere = {"href": "/en-US/app/search/search", "text": "elsewhere"}
+    page = themed_page(node, tmp_path, "inputs", system_dark=True, background=DARK, nav_links=[],
+                       # The last step is on something that is no link, which must not raise.
+                       steps=[{"add_link": later}, {"add_link": elsewhere},
+                              {action: BAR_LINKS, "nth": 0}, {action: BAR_LINKS, "nth": 1},
+                              {action: "#restcollector-inputs"}])
+    assert hrefs(page) == [APP_PATH + "configuration?theme=dark#logging", "/en-US/app/search/search"]
+
+
+@pytest.mark.parametrize("kind", ["mouseover", "focusin", "mousedown", "click"])
+def test_an_event_aimed_at_the_document_itself_raises_nothing(node, tmp_path, kind):
+    # Page code may dispatch one there (to close a menu, say), and the document has no closest().
+    # themed_page asserts that the page raised no error.
+    page = themed_page(node, tmp_path, "inputs", system_dark=True, background=DARK, steps=[{"at_document": kind}])
+    assert hrefs(page) == carried("dark")
+
+
+def test_the_reload_keeps_the_fragment_that_opens_a_form(node, tmp_path):
+    page = themed_page(node, tmp_path, "inputs", system_dark=True, background=LIGHT, hash="#add")
+    assert page["reloads"] == ["/en-US/app/restcollector/view?theme=dark#add"]
+
+
 @pytest.mark.parametrize("view", sorted(PAGES))
 def test_a_script_that_fails_to_load_is_an_alert_not_loading_for_ever(node, tmp_path, view):
     scripts, _root, _loading = read_view(view)

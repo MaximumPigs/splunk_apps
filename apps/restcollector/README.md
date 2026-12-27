@@ -57,10 +57,27 @@ see "Troubleshooting".
 
 ## Pages
 
-The app has two pages, in this order in its navigation; **Inputs** is the default. Both follow
-your Splunk light or dark theme and can be used with the keyboard. A default or hint shown in an
-empty box is in the muted colour of the help text, so it does not read as something typed. They
-call the app's REST endpoints with your own session, so Splunk decides what you may do.
+The app has two pages, in this order in its navigation; **Inputs** is the default. Both can be
+used with the keyboard. A default or hint shown in an empty box is in the muted colour of the help
+text, so it does not read as something typed. They call the app's REST endpoints with your own
+session, so Splunk decides what you may do.
+
+Both pages follow the theme set in your Splunk account preferences: **Light**, **Dark** or
+**Default System Theme**. With **Default System Theme**, which is also what an account that has
+never chosen a theme has, they take the light or dark setting of your operating system or browser.
+Splunk does not do this for the app's pages by itself, so when it draws one in the other theme, the
+page reloads itself once with `?theme=light` or `?theme=dark` in the address, *before* it loads any
+data. If the operating system's setting changes while a page is open, the page keeps its theme, so
+that nothing you have typed is lost, and takes the new one when it is next loaded.
+
+The links between the app's own pages carry the same `?theme=`: the two pages in Splunk's app bar,
+the app title and **Add an account** on the collector form. Moving between pages therefore needs no
+reload (the first page you move to after the operating system's setting has changed reloads once).
+The first page you open from elsewhere, such as a bookmark without `?theme=`, can still show a
+light screen before it reloads in dark. A link is updated as the page loads and again when you
+point at it, focus it or click it. Links to other apps and to Splunk's own pages are left alone, and
+so are all links when the app cannot tell which theme you want: your preference cannot be read or
+holds some other value, or the browser does not say which setting to follow.
 
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,

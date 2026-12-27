@@ -619,7 +619,10 @@ def test_the_page_follows_the_users_theme_and_loads_its_data_once(open_view):
             return (await get(base + "/servicesNS/" + encodeURIComponent(user)
                               + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
         }""")
-    preference = str(stored or "").strip().lower()
+    preference = stored
+    if stored == "default_system_theme":  # the page asks the browser for this one
+        dark = page.evaluate("() => window.matchMedia('(prefers-color-scheme: dark)').matches")
+        preference = "dark" if dark else "light"
     if preference not in ("light", "dark"):
         pytest.skip("signed-in user has no light/dark theme preference")
     other = "light" if preference == "dark" else "dark"

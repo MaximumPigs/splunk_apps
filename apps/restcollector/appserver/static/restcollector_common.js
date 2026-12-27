@@ -23,9 +23,11 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
     // ---------------------------------------------------------------- theme
     //
     // Classic dashboards do not follow the user's theme preference on their own: the page reads
-    // the preference first (start) and reloads once with ?theme= when Splunk drew the other theme
-    // (matchSplunkTheme), before any data is fetched. The palette then follows what Splunk drew,
-    // measured from the background behind the panel (applyTheme).
+    // the preference first (start; preferredTheme says what it asks for) and reloads once with
+    // ?theme= when Splunk drew the other theme (matchSplunkTheme), before any data is fetched.
+    // The palette then follows what Splunk drew, measured from the background behind the panel
+    // (applyTheme). Links between the app's pages carry ?theme=, so moving between them needs no
+    // reload (carryTheme).
 
     // Relative luminance of an "rgb(...)"/"rgba(...)" colour, or null when it is transparent or
     // unreadable.
@@ -63,6 +65,24 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         }
     }
 
+    // The theme the saved preference asks for: 'light', 'dark' or null (none).
+    // 'default_system_theme' is what a user who never chose one has, and Splunk's own pages
+    // follow the operating system or browser setting for it, so this app's pages ask the
+    // browser too. It is asked once per page load: a setting changed while a page is open
+    // applies at the next load, because reloading then could lose unsaved changes.
+    function preferredTheme(saved) {
+        if (saved === 'light' || saved === 'dark') { return saved; }
+        if (saved !== 'default_system_theme') { return null; }
+        var dark;
+        try {
+            dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+        } catch (error) {
+            return null;  // no matchMedia, or one that cannot answer
+        }
+        if (typeof dark !== 'boolean') { return null; }
+        return dark ? 'dark' : 'light';
+    }
+
     // When the preference is light or dark and Splunk drew the other one, reload once with
     // ?theme=<preference>. Returns true when a reload is under way. Loop guard: when the URL
     // already asks for the preferred theme, never reload again, whatever the page looks like.
@@ -76,14 +96,91 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         return true;
     }
 
+    // ---- carrying the theme on the app's own links
+    //
+    // Splunk adds an app's stylesheet and scripts only after it has painted its own light page,
+    // so a page cannot hide that first screen. What does work is a URL that already says the
+    // theme: a page opened with ?theme= is drawn that way from the start. So once the preference
+    // is known, the links between the app's own pages carry it.
+    var APP_ROOT = splunkUtil.make_url('/app/restcollector');
+    // The nav's default view (default/data/ui/nav/default.xml, tied to it by a test). The app
+    // home redirects without the query string, so a link to it points at this view instead.
+    var DEFAULT_VIEW = 'inputs';
+    var VIEW_NAME = /^[A-Za-z0-9_]+$/;
+
+    // The href to use for a link so that it opens in `theme`, or null when the link must stay
+    // as it is: another theme value than light or dark, a link that is not to one of this app's
+    // own pages on this origin, an in-page #fragment, or an href that cannot be read.
+    function themedHref(href, theme, pageHref) {
+        if (theme !== 'light' && theme !== 'dark') { return null; }
+        if (typeof href !== 'string' || !href || href.charAt(0) === '#') { return null; }
+        var url;
+        var page;
+        try {
+            page = new URL(pageHref);
+            url = new URL(href, page);
+        } catch (error) {
+            return null;
+        }
+        if (url.origin !== page.origin || (url.protocol !== 'http:' && url.protocol !== 'https:')) {
+            return null;
+        }
+        var path = url.pathname;
+        if (path === APP_ROOT || path === APP_ROOT + '/') {
+            path = APP_ROOT + '/' + DEFAULT_VIEW;
+        } else if (path.indexOf(APP_ROOT + '/') !== 0 || !VIEW_NAME.test(path.slice(APP_ROOT.length + 1))) {
+            return null;
+        }
+        // The query is edited as text, not through URLSearchParams, which would rewrite every
+        // escape (%20 to +) and so change links this code has no business touching.
+        var kept = [];
+        var named = [];
+        url.search.replace(/^\?/, '').split('&').forEach(function (part) {
+            if (!part) { return; }
+            (part.split('=')[0] === 'theme' ? named : kept).push(part);
+        });
+        // Already names this theme, and only it: leave the link as Splunk or the page wrote it.
+        if (named.length === 1 && named[0] === 'theme=' + theme) {
+            return path === url.pathname ? null : path + url.search + url.hash;
+        }
+        kept.push('theme=' + theme);
+        return path + '?' + kept.join('&') + url.hash;
+    }
+
+    function carryOn(anchor, theme) {
+        var next = themedHref(anchor.getAttribute('href'), theme, window.location.href);
+        if (next !== null) { anchor.setAttribute('href', next); }
+    }
+
+    // Puts ?theme=<theme> on every link to one of the app's pages, now and when a link is used
+    // (Splunk redraws its app bar, and the page draws links of its own later). The listeners
+    // are in the capture phase because the app bar's own handlers may stop the click, and they
+    // never cancel anything. mouseover, focusin and mousedown come before a middle click, a
+    // context-menu "open in a new tab" and a keyboard Enter. start() calls this once per page.
+    // With no theme wanted (null), themedHref leaves every link as it is.
+    function carryTheme(theme) {
+        var links = document.querySelectorAll('a[href]');
+        var i;
+        for (i = 0; i < links.length; i += 1) { carryOn(links[i], theme); }
+        var onUse = function (event) {
+            // An event page code dispatches at the document itself has a target without closest().
+            var anchor = event.target.closest ? event.target.closest('a[href]') : null;
+            if (anchor) { carryOn(anchor, theme); }
+        };
+        ['mouseover', 'focusin', 'mousedown', 'click'].forEach(function (type) {
+            document.addEventListener(type, onUse, true);
+        });
+    }
+
     function applyTheme($root) {
         $root.toggleClass('rc-dark', splunkIsDark($root));
     }
 
     // Reads the theme preference first and reloads in that theme *before* any data is fetched,
-    // so the data is loaded once, not once per theme. A preference that cannot be read is not an
-    // error: the page stays in the theme Splunk drew and loads its data. begin() is what the page
-    // does first (draw "Loading..."), load() fetches the page's data.
+    // so the data is loaded once, not once per theme; then the app's links carry the theme. A
+    // preference that cannot be read is not an error: the page stays in the theme Splunk drew,
+    // leaves the links alone and loads its data. begin() is what the page does first (draw
+    // "Loading..."), load() fetches the page's data.
     function start($root, begin, load) {
         begin();
         $.ajax({
@@ -95,9 +192,11 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
             timeout: 5000
         }).done(function (prefs) {
             var entry = prefs && prefs.entry && prefs.entry[0];
-            if (matchSplunkTheme(entry && entry.content ? entry.content.theme : null, $root)) {
+            var theme = preferredTheme(entry && entry.content ? entry.content.theme : null);
+            if (matchSplunkTheme(theme, $root)) {
                 return;  // reloading in the right theme; no data is loaded yet
             }
+            carryTheme(theme);
             load();
         }).fail(function () {
             load();
@@ -318,6 +417,9 @@ define('restcollector_common', ['jquery', 'splunk.util'], function ($, splunkUti
         luminance: luminance,
         splunkIsDark: splunkIsDark,
         urlParam: urlParam,
+        preferredTheme: preferredTheme,
+        themedHref: themedHref,
+        DEFAULT_VIEW: DEFAULT_VIEW,
         matchSplunkTheme: matchSplunkTheme,
         applyTheme: applyTheme,
         start: start,

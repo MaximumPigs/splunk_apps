@@ -439,6 +439,17 @@ def test_the_account_is_chosen_by_name_with_its_type_a_link_to_add_one_and_a_rel
     assert texts(page, "#rc-f-account option")[-1] == "gone (not found)" and values(page, "#rc-f-account") == ["gone"]
 
 
+@pytest.mark.parametrize("theme", ["dark", "light"])
+def test_add_an_account_opens_in_the_users_theme_and_keeps_its_fragment(node, tmp_path, theme):
+    # The form draws the link after the page has put the theme on the links it found (#393).
+    page = form(node, tmp_path, prefs={"theme": "default_system_theme"}, system_dark=theme == "dark",
+                background="rgb(0, 0, 0)" if theme == "dark" else "rgb(255, 255, 255)",
+                steps=[{"hover": ".rc-add-account"}], probe=[".rc-add-account"])
+    assert page["errors"] == [], failures(page)
+    assert probe(page, ".rc-add-account")[0]["attrs"]["href"] == (
+        "/en-US/app/restcollector/configuration?theme=%s#accounts" % theme)
+
+
 def test_reload_refreshes_the_accounts_and_keeps_what_was_typed(node, tmp_path):
     more = accounts_answer()
     more["accounts"] = more["accounts"] + [dict(more["accounts"][0], name="new-one")]

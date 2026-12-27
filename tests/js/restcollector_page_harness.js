@@ -19,6 +19,13 @@
  *            panel's GET of one object's settings, as JSON; without it that GET gets the page data), get_answers (optional: {url path: {status, json, pending}}, the answer to a GET of another endpoint the page reads; any other GET is refused with HTTP 500), fetch (the answer to an export request: {status, headers, json, body, network_error}; default HTTP 500), endpoint (its URL path), endpoint_status (200 or
  *            an error status), prefs ({theme} or null to make the preference request fail),
  *            background (the colour the root's parent reports, an "rgb(...)" string),
+ *            system_dark (optional: whether the operating system asks for dark; defines window.matchMedia,
+ *            which answers for (prefers-color-scheme: dark) only, throwing on every other query, and on that
+ *            query when it is "throws"; absent, there is no window.matchMedia),
+ *            nav_links (optional): a list of {href, text}, drawn in a <nav id="appbar"> outside the page's
+ *            root, like Splunk's app bar; steps may also be {add_link: {href, text}} (a link Splunk draws
+ *            later), {mousedown: selector} or {at_document: type} (an event page code dispatches at the
+ *            document itself, which is no element),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
  *            selector}, {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
@@ -385,6 +392,10 @@ class Element {
     addEventListener() { unsupported('addEventListener (use jQuery .on())'); }
 }
 
+// Native listeners on the document, capture phase only (the one form the shared script uses, for
+// links Splunk draws and redraws). They run before any jQuery handler, as in a browser.
+var captureListeners = [];
+
 var documentListeners = new Map();
 
 var document = {
@@ -406,6 +417,10 @@ var document = {
     contains: function (node) {
         while (node) { if (node === document) { return true; } node = node.parentNode; }
         return false;
+    },
+    addEventListener: function (type, fn, capture) {
+        if (capture !== true) { unsupported('document.addEventListener without capture (use jQuery .on())'); }
+        captureListeners.push({ type: type, fn: fn });
     },
     execCommand: function () { return false; }
 };
@@ -442,6 +457,12 @@ function makeEvent(type, target, extra) {
 function dispatch(target, type, extra) {
     var event = makeEvent(type, target, extra);
     var node = target;
+    if (document.contains(target)) {
+        event.currentTarget = document;
+        captureListeners.slice().forEach(function (l) {
+            if (l.type === type && !event.propagationStopped) { l.fn.call(document, event); }
+        });
+    }
     while (node && !event.propagationStopped) {
         var list = (listeners.get(node) || []).slice();
         for (var i = 0; i < list.length; i += 1) {
@@ -978,10 +999,19 @@ var windowObject = {
     $: jq,
     jQuery: jq
 };
+if (config.system_dark !== undefined) {
+    windowObject.matchMedia = function (query) {
+        if (config.system_dark === 'throws' || query !== '(prefers-color-scheme: dark)') {
+            throw new Error('matchMedia refused ' + query);
+        }
+        return { matches: config.system_dark };
+    };
+}
 windowObject.window = windowObject;
 windowObject.self = windowObject;
 windowObject.define.amd = true;
-windowObject.location.href = windowObject.location.pathname;
+// Absolute, as in a browser: the shared script reads links against it.
+windowObject.location.href = 'http://splunk.test' + windowObject.location.pathname + windowObject.location.search;
 // Setting location.hash changes the address and, when it is a change, fires hashchange later.
 Object.defineProperty(windowObject.location, 'hash', {
     enumerable: true,
@@ -1018,6 +1048,19 @@ var root = document.createElement('div');
 root.setAttribute('id', config.root_id);
 root.textContent = config.loading_text;
 document.body.appendChild(root);
+
+// Splunk's own app bar, outside the page's root: links the page did not draw.
+function addLink(spec, parent) {
+    var a = document.createElement('a');
+    a.setAttribute('href', spec.href);
+    a.textContent = spec.text || spec.href;
+    parent.appendChild(a);
+    return a;
+}
+var appBar = document.createElement('nav');
+appBar.setAttribute('id', 'appbar');
+document.body.appendChild(appBar);
+(config.nav_links || []).forEach(function (spec) { addLink(spec, appBar); });
 
 function writeResult() {
     var roles = [];
@@ -1106,7 +1149,18 @@ var lastHover = null;   // the element the last hover step pointed at
             drain();
             return;
         }
-        var selector = step.click || step.check || step.uncheck || step.fill || step.toggle
+        if (step.add_link) {
+            // Splunk redraws its app bar, or draws a menu lazily: a link that was not there at load.
+            addLink(step.add_link, appBar);
+            drain();
+            return;
+        }
+        if (step.at_document) {
+            dispatch(document, step.at_document);
+            drain();
+            return;
+        }
+        var selector = step.mousedown || step.click || step.check || step.uncheck || step.fill || step.toggle
             || step.hover || step.focus;
         var target = document.querySelectorAll(selector)[step.nth || 0];
         if (!target) { throw new Error('step finds nothing for "' + selector + '"'); }
@@ -1117,6 +1171,7 @@ var lastHover = null;   // the element the last hover step pointed at
             dispatch(target, 'input');
             if (step.change) { dispatch(target, 'change'); }
         }
+        else if (step.mousedown) { dispatch(target, 'mousedown', { button: 0 }); }
         else if (step.hover) {
             // As the browser orders them: leave the old element (naming the new one), then enter.
             if (lastHover && lastHover !== target) { dispatch(lastHover, 'mouseout', { relatedTarget: target }); }
