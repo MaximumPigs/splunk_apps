@@ -50,6 +50,7 @@ from fillcontinuous_core import (
     is_bare_file_name,
     refused_options_message,
     shown,
+    span_text,
     split_field_token,
     too_many_buckets_message,
     unquoted,
@@ -3907,30 +3908,85 @@ def test_the_first_day_of_a_month_agrees_with_datetime():
             assert _month_of_day(day - 1) == index - 1
 
 
-@pytest.mark.parametrize("step,width,binned", [
-    (1, "31d", "1mon"), (3, "92d", "1q"), (12, "365d", "1y"),
-], ids=["monthly", "quarterly", "yearly"])
-def test_calendar_rows_with_no_span_keep_their_warning_and_its_advice_works(
-        step, width, binned):
-    # A search with no span answers as it did before calendar spans: the span is
-    # the most common gap, and the warning is word for word the same.
-    want = _months("utc", 2022, 1, {1: 9, 3: 9, 12: 6}[step], step=step)
+# The warning's own names for rows as far apart as months, quarters and years.
+_CALENDAR_ADVICE = re.compile(
+    r"For (monthly|quarterly|yearly) rows give span=(\w+), else run "
+    r"bin _time span=(\w+) before stats\.\Z")
+
+
+@pytest.mark.parametrize("step,month,width,kind,calendar", [
+    (1, 1, "31d", "monthly", "1mon"),
+    (3, 1, "92d", "quarterly", "1q"),
+    (3, 2, "92d", "quarterly", "1q"),
+    (3, 3, "92d", "quarterly", "1q"),
+    (12, 1, "365d", "yearly", "1y"),
+    (12, 4, "365d", "yearly", "12mon"),
+], ids=["monthly", "quarterly", "quarterly-from-february", "quarterly-from-march",
+        "yearly", "yearly-from-april"])
+def test_calendar_rows_with_no_span_are_told_the_calendar_span_that_fills_them(
+        step, month, width, kind, calendar):
+    want = _months("utc", 2022, month, {1: 9, 3: 9, 12: 6}[step], step=step)
     rows = [{"_time": str(moment), "host": "a"} for moment in want]
     result = fill(rows, ["host"], utc_offset=_calendar_zone("utc"))
     text = off_grid_message(result.off_grid_pair, result.off_grid_count, result.span, True)
     assert result.off_grid_count and "span=%s (inferred) apart" % width in text, text
-    assert text.endswith(
-        "Run bin _time span=%s before stats, or match the span to the bin." % width), text
-    # "Match the span to the bin": these rows were binned by a calendar span.
-    matched = _calendar_fill([want[0], want[-1]], binned, "utc")
-    assert _times(matched) == want and matched.off_grid_count == 0
+    said = _CALENDAR_ADVICE.search(text)
+    assert said and said.groups() == (kind, calendar, width), text
+    # The span the warning names, taken from the warning: it fills every gap
+    # and no real row is off it.
+    filled = _calendar_fill([want[0], want[-1]], said.group(2), "utc")
+    assert _times(filled) == want and filled.off_grid_count == 0
 
 
-@pytest.mark.parametrize("inferred", [True, False], ids=["inferred", "typed"])
+# 28.5 and 30 days and an hour are within a month's lengths but not whole days.
+def _general_warning(seconds, note):
+    """The whole off-grid warning as it read before calendar spans were named."""
+    written = span_text(seconds)
+    return ("fillcontinuous: real rows at _time 1767225600 and 1767231000 are not a whole "
+            "number of span=%s%s apart (1 such gap), so filled rows miss them. Run bin _time "
+            "span=%s before stats, or match the span to the bin." % (written, note, written))
+
+
+@pytest.mark.parametrize("days", [27, 28.5, 30 + 1.0 / 24, 31 + 1.0 / 24, 32, 61,
+                                  88, 93, 364, 367])
+def test_an_inferred_span_of_any_other_length_keeps_the_general_advice(days):
+    text = off_grid_message((1767225600, 1767231000), 1, days * 86400.0, True)
+    assert text == _general_warning(days * 86400.0, " (inferred)")
+
+
 @pytest.mark.parametrize("days", [27, 28, 30, 31, 32, 88, 90, 92, 93, 364, 365, 366, 367])
-def test_a_fixed_span_as_long_as_a_month_or_a_year_keeps_the_general_advice(days, inferred):
-    text = off_grid_message((1767225600, 1767231000), 1, days * 86400.0, inferred)
-    assert text.endswith("before stats, or match the span to the bin."), text
+def test_a_typed_span_as_long_as_a_month_or_a_year_keeps_the_general_advice(days):
+    text = off_grid_message((1767225600, 1767231000), 1, days * 86400.0, False)
+    assert text == _general_warning(days * 86400.0, "")
+
+
+@pytest.mark.parametrize("days,kind,calendar", [
+    (28, "monthly", "1mon"), (29, "monthly", "1mon"), (30, "monthly", "1mon"),
+    (31, "monthly", "1mon"), (89, "quarterly", "1q"), (90, "quarterly", "1q"),
+    (91, "quarterly", "1q"), (92, "quarterly", "1q"), (365, "yearly", "1y"),
+    (366, "yearly", "1y"),
+])
+def test_an_inferred_span_as_long_as_a_calendar_one_names_it_before_the_bin_advice(
+        days, kind, calendar):
+    # 1767225600 is 1 January 2026.
+    text = off_grid_message((1767225600, 1767231000), 1, days * 86400.0, True)
+    written = "%dw" % (days // 7) if days % 7 == 0 else "%dd" % days
+    assert text.endswith(
+        "apart (1 such gap), so filled rows miss them. For %s rows give span=%s, else "
+        "run bin _time span=%s before stats." % (kind, calendar, written)), text
+
+
+@pytest.mark.parametrize("day,month,calendar", [
+    # Local midnight on the 1st at the two ends of the world's offsets, and in
+    # UTC: day 20454 is 1 January 2026, 20788 is 1 December, 20485 is 1 February.
+    (20454, "January", "1y"), (20788, "December", "12mon"), (20485, "February", "12mon"),
+])
+@pytest.mark.parametrize("hours", [14, 0, -12])
+def test_yearly_rows_are_told_1y_only_when_they_begin_in_january(day, month, calendar, hours):
+    first = day * 86400 - hours * 3600
+    text = off_grid_message((first, first + 3600), 1, 365 * 86400.0, True)
+    said = _CALENDAR_ADVICE.search(text)
+    assert said and said.group(2) == calendar, (month, text)
 
 
 @pytest.mark.parametrize("option,bound", [("range_start", float("-inf")),
@@ -3941,12 +3997,18 @@ def test_the_calendar_grid_refuses_a_range_that_is_not_finite_on_its_own(option,
                             utc_offset=_calendar_zone("utc"), **{option: bound})
 
 
-def test_the_advice_for_a_month_long_span_survives_the_cut_of_hostile_times():
-    text = off_grid_message((1e300, 2e300), 10 ** 12, 31 * 86400.0, True)
-    assert len(text) < _SPLUNKD_MESSAGE_LIMIT, text
-    assert "..." in text, text
-    assert text.endswith(
-        "Run bin _time span=31d before stats, or match the span to the bin."), text
+@pytest.mark.parametrize("days", [28, 29, 30, 31, 89, 90, 91, 92, 365, 366])
+def test_the_advice_for_a_month_long_span_survives_the_cut_of_hostile_times(days):
+    for pair in ((1e300, 2e300), (-1e300, 1e300), (-1.7e308, 1.7e308),
+                 (1767225600.123456, 1767231000.654321), (-1e15 - 0.5, 5e-324)):
+        for count in (1, 10 ** 12):
+            text = off_grid_message(pair, count, days * 86400.0, True)
+            # splunkd counts bytes.
+            assert len(text.encode("utf-8")) < 256, (len(text), text)
+            said = _CALENDAR_ADVICE.search(text)
+            assert said, text
+            assert "(inferred) apart" in text, text
+    assert "..." in off_grid_message((1e300, 2e300), 10 ** 12, days * 86400.0, True)
 
 
 def test_the_calendar_grid_on_its_own_takes_no_times_and_no_limit():

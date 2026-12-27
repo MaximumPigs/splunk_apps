@@ -2368,9 +2368,44 @@ def _nearest_bin_span(span):
                 if per_second % width == 0) / per_second
 
 
-def _off_grid_advice(span, written):
-    """The fix for off-grid rows, naming only a span that `bin` has."""
+# Lengths in days of a month, a quarter and a year. No fixed span fills such
+# rows, so the warning for an inferred one names the calendar span first.
+_CALENDAR_LENGTHS = ((28, 31, "monthly", "1mon"), (89, 92, "quarterly", "1q"),
+                     (365, 366, "yearly", "1y"))
+
+# Local midnight is at most 14 hours before midnight UTC (Kiribati).
+_MAX_UTC_OFFSET = 14 * 3600
+
+
+def _calendar_alternative(span, moment):
+    """``(kind, calendar span)`` when ``span`` is as long as a month, quarter or year.
+
+    None for any other. ``moment`` is a real row's time, which says whether
+    yearly rows begin in January.
+    """
+    # Whole days only: infer_span has already counted out a clock change, and a
+    # longer span text (2682001s) would push the advice past the cut.
+    days = span / _DAY_SECONDS
+    for shortest, longest, kind, calendar in _CALENDAR_LENGTHS:
+        if days.is_integer() and shortest <= days <= longest:
+            if calendar == "1y":
+                # 1y begins in January; bin's 12mon and 4q rows need not.
+                day = int((moment + _MAX_UTC_OFFSET) // _DAY_SECONDS)
+                if _month_of_day(day) % 12:
+                    calendar = "12mon"
+            return kind, calendar
+    return None
+
+
+def _off_grid_advice(span, written, alternative=None):
+    """The fix for off-grid rows, naming only a span that `bin` has.
+
+    ``alternative`` is what _calendar_alternative gave for an inferred span.
+    """
     if _bin_has_span(span):
+        if alternative:
+            return "For %s rows give span=%s, else run bin _time span=%s before stats." % (
+                alternative + (written,))
         return "Run bin _time span=%s before stats, or match the span to the bin." % written
     near = _nearest_bin_span(span)
     if near is None:
@@ -2398,7 +2433,9 @@ def off_grid_message(pair, count, span, inferred):
                " (%d such times)" % count if count > 1 else "", span.text))
     earlier, later = (shown(_format_time(moment)) for moment in pair)
     text_span = "span=%s%s" % (span_text(span), " (inferred)" if inferred else "")
-    advice = _off_grid_advice(span, span_text(span))
+    # Only a span the person never typed: they may have meant 31d itself.
+    alternative = _calendar_alternative(span, pair[0]) if inferred else None
+    advice = _off_grid_advice(span, span_text(span), alternative)
     plural = "" if count == 1 else "s"
 
     def build(gaps):
@@ -2418,7 +2455,7 @@ def off_grid_message(pair, count, span, inferred):
         earlier, later = _cut(earlier), _cut(later)
         cut_span = _cut(span_text(span))
         text_span = "span=%s%s" % (cut_span, " (inferred)" if inferred else "")
-        advice = _off_grid_advice(span, cut_span)
+        advice = _off_grid_advice(span, cut_span, alternative)
         text = build("")
     return text
 
