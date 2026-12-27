@@ -16,8 +16,10 @@ Every app is selected when:
     the packager, this script, the CI workflow, .gitattributes or
     apps/.gitattributes (line endings), or an AppInspect waiver file.
 
-Otherwise an app is selected when any file under apps/<app>/ changed. An app
-deleted in the range is dropped, since there is nothing left to package.
+Otherwise an app is selected when any file under apps/<app>/ changed. A moved
+or renamed file counts at both its old and its new path, so the app it left is
+vetted too. An app deleted in the range is dropped, since there is nothing left
+to package.
 """
 
 import argparse
@@ -65,8 +67,8 @@ def discover_apps(apps_dir=APPS_DIR):
 def select_apps(changed_paths, all_apps):
     """Pure selection logic: map changed repo paths to the apps to vet.
 
-    Paths are repo-relative with forward slashes, as `git diff --name-only`
-    prints them on every platform.
+    Paths are repo-relative with forward slashes and unquoted, as
+    `git diff --name-only -z` prints them on every platform.
     """
     known = set(all_apps)
     selected = set()
@@ -91,13 +93,19 @@ def git_changed_paths(base, head, cwd=REPO_ROOT):
     Three dots diff against the merge base, so a PR reports only its own
     changes, not whatever landed on main since it branched.
     """
-    command = ["git", "diff", "--name-only", "%s...%s" % (base, head)]
+    # --no-renames: with git's rename detection only a moved file's new path is
+    # listed, and the app it left would not be vetted. -z: without it git quotes
+    # a non-ASCII name, and '"apps/...' belongs to no app.
+    command = ["git", "diff", "--name-only", "--no-renames", "-z", "%s...%s" % (base, head)]
     LOGGER.debug("Running %s", " ".join(command))
-    result = subprocess.run(
-        command, cwd=cwd, check=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-    )
-    return [line for line in result.stdout.splitlines() if line]
+    # Bytes, because neither a file name nor git's message need be valid UTF-8,
+    # and a decoding error here would escape resolve's fallback.
+    result = subprocess.run(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(
+            result.returncode, command, stderr=result.stderr.decode("utf-8", "replace")
+        )
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
 
 
 def resolve(base, head, run_all, all_apps, diff=git_changed_paths):
