@@ -5475,10 +5475,21 @@ def test_the_role_default_choice_keeps_splunks_report_for_a_user_without_an_app_
     assert first_choice(node, tmp_path, model, "alice") == "(role default: sales)"
 
 
-def test_the_role_default_choice_falls_back_to_splunks_report_when_a_role_is_not_listed(node, tmp_path):
-    # bob holds a role the list does not carry, so the roles cannot be worked out here.
-    model = role_default_model({"user": {}}, [("bob", ["ghost", "user"], "search", "search")])
-    assert first_choice(node, tmp_path, model, "bob") == "(role default: search)"
+def test_the_role_default_choice_is_not_known_when_a_role_is_not_listed(node, tmp_path):
+    # Both hold a role the list does not carry. Splunk's report is bob's own app, so it is not named
+    # as the roles'; alice has no app of their own, so the report is what their roles give (item 380).
+    model = role_default_model(
+        {"user": {}},
+        [("alice", ["ghost", "user"], "", "sales"), ("bob", ["ghost", "user"], "search", "search")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: not known)"
+    assert first_choice(node, tmp_path, model, "alice") == "(role default: sales)"
+
+
+def test_the_role_default_choice_is_not_known_when_splunk_reports_no_default_app(node, tmp_path):
+    # An account with edit_user but not admin_all_objects was given no report for another user, who
+    # may have an app of their own: "none" would be a guess.
+    model = role_default_model({"user": {}}, [("bob", ["user"], "", "")])
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: not known)"
 
 
 def test_the_role_default_choice_ignores_an_unlisted_role_the_users_roles_import(node, tmp_path):
@@ -5486,6 +5497,126 @@ def test_the_role_default_choice_ignores_an_unlisted_role_the_users_roles_import
     model = role_default_model({"user": {}, "power": {"defaultApp": "sales", "imported_roles": ["ghost"]}},
                                [("bob", ["power", "user"], "search", "search")])
     assert first_choice(node, tmp_path, model, "bob") == "(role default: sales)"
+
+
+def previous_endpoint(model):
+    """``model`` as the previous version of the app's handler sends it: no role access values."""
+    del model["limits"]
+    for role in model["roles"]:
+        del role["access"]
+    return model
+
+
+def test_nothing_is_worked_out_from_roles_the_previous_endpoint_sent_no_values_for(node, tmp_path):
+    # Merging roles with no values would name launcher for bob, whose role gives sales (item 380).
+    model = previous_endpoint(role_default_model(
+        {"user": {}, "power": {"defaultApp": "sales"}},
+        [("alice", ["power"], "", "sales"), ("bob", ["power"], "search", "search")]))
+    assert first_choice(node, tmp_path, model, "bob") == "(role default: not known)"
+    assert first_choice(node, tmp_path, model, "alice") == "(role default: sales)"
+    assert app_columns(node, tmp_path, model) == {"alice": ("", "sales"), "bob": ("search", "")}
+
+
+@pytest.mark.parametrize("undo", [
+    {"click": '.ea-setting-cell .ea-discard-one[data-user="alice"][data-field="defaultApp"]'},
+    {"click": ".ea-discard"}], ids=["cross", "discard-changes"])
+def test_the_not_known_choice_can_be_left_and_come_back_to(node, tmp_path, undo):
+    model = role_default_model({"user": {}}, [("alice", ["user"], "", "")])
+    picked = run_page(node, tmp_path, "user_management", model=model,
+                      steps=[SETTINGS, pick_app("alice", "search")])
+    assert picked["errors"] == [], failures(picked)
+    assert "Save 1 change(s)" in picked["root_text"], "the premise: a change is staged before it is undone"
+    page = run_page(node, tmp_path, "user_management", model=model, probe=[DEFAULT_APP_OPTION % "alice"],
+                    steps=[SETTINGS, pick_app("alice", "search"), undo])
+    assert page["errors"] == [], failures(page)
+    assert "Save changes" in page["root_text"]
+    assert names(page, DEFAULT_APP_OPTION % "alice")[0] == "(role default: not known)"
+
+
+def test_the_not_known_choice_is_staged_and_its_cross_brings_the_saved_app_back(node, tmp_path):
+    # bob's own app is "search", and a role of theirs is not listed: the choice clears that app.
+    chooser = 'select.ea-setting-input[data-user="bob"][data-field="defaultApp"]'
+    cross = '.ea-setting-cell .ea-discard-one[data-user="bob"][data-field="defaultApp"]'
+
+    def after(steps):
+        page = run_page(node, tmp_path, "user_management", model=ghost_model(), steps=[SETTINGS] + steps,
+                        probe=[chooser, cross, DEFAULT_APP_OPTION % "bob", ".ea-review-change"])
+        assert page["errors"] == [], failures(page)
+        assert names(page, DEFAULT_APP_OPTION % "bob")[0] == "(role default: not known)"
+        return page, page["probes"][chooser][0]["value"], len(page["probes"][cross])
+
+    page, value, crosses = after([pick_app("bob", "")])
+    assert (value, crosses) == ("", 1)
+    assert "Save 1 change(s)" in page["root_text"]
+    page, _value, _crosses = after([pick_app("bob", "")] + SAVE_ONLY)
+    assert names(page, ".ea-review-change") == ["search \u2192 (role default)"]
+    page, value, crosses = after([pick_app("bob", ""), {"click": cross}])
+    assert (value, crosses) == ("search", 0)
+    assert "Save changes" in page["root_text"]
+
+
+# ------------------------- the panel's Default app line when the app cannot be told (item 380)
+
+APP_NOT_KNOWN = "Not known: your account cannot see all that decides it"
+APP_LINE = ".ea-panel p.ea-access-item"
+
+
+def app_line(node, tmp_path, model, steps):
+    """The panel's whole Default app line, its "(unsaved; was ...)" part included."""
+    page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=[APP_LINE])
+    assert page["errors"] == [], failures(page)
+    lines = names(page, APP_LINE)
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def ghost_model():
+    """alice (no app of their own) and bob (own app "search") hold a role the list does not carry."""
+    return role_default_model(
+        {"user": {}, "power": {"defaultApp": "sales"}},
+        [("alice", ["ghost", "user"], "", "launcher"), ("bob", ["ghost", "user"], "search", "search")])
+
+
+def tick_power(user):
+    return {"check": '.ea-cell input[data-user="%s"][data-item="power"]' % user}
+
+
+def test_clearing_an_own_app_does_not_name_an_app_when_a_role_is_not_listed(node, tmp_path):
+    line = app_line(node, tmp_path, ghost_model(), OPEN_BOB + [SETTINGS, pick_app("bob", "")])
+    assert line == APP_NOT_KNOWN + " (unsaved; was search, set on the user (overrides the roles))"
+
+
+def test_a_role_tick_does_not_name_an_app_when_a_role_is_not_listed(node, tmp_path):
+    # Saved, Splunk's report is alice's; once a role changes the page would have to work it out.
+    assert app_line(node, tmp_path, ghost_model(), OPEN_ALICE) == "Splunk's default (launcher)"
+    line = app_line(node, tmp_path, ghost_model(), OPEN_ALICE + [tick_power("alice")])
+    assert line == APP_NOT_KNOWN + " (unsaved; was Splunk's default (launcher))"
+
+
+def test_an_own_app_is_still_named_when_a_role_is_not_listed(node, tmp_path):
+    # Passes without item 380 too: it holds the change back from hiding what is known.
+    saved = "search, set on the user (overrides the roles)"
+    assert app_line(node, tmp_path, ghost_model(), OPEN_BOB) == saved
+    assert app_line(node, tmp_path, ghost_model(), OPEN_BOB + [tick_power("bob")]) == saved
+    line = app_line(node, tmp_path, ghost_model(), OPEN_ALICE + [SETTINGS, pick_app("alice", "sales")])
+    assert line == "sales, set on the user (overrides the roles) (unsaved; was Splunk's default (launcher))"
+
+
+def test_an_unlisted_role_that_is_only_imported_does_not_hide_the_roles_app(node, tmp_path):
+    # Passes without item 380 too: defaultApp is not inherited.
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales", "imported_roles": ["ghost"]}},
+                               [("bob", ["power", "user"], "search", "search")])
+    line = app_line(node, tmp_path, model, OPEN_BOB + [SETTINGS, pick_app("bob", "")])
+    assert line == 'sales, from "power" (unsaved; was search, set on the user (overrides the roles))'
+
+
+def test_the_panel_names_no_app_when_splunk_reports_none(node, tmp_path):
+    model = role_default_model({"user": {}, "power": {"defaultApp": "sales"}}, [("bob", ["user"], "", "")])
+    assert app_line(node, tmp_path, model, OPEN_BOB) == APP_NOT_KNOWN
+    # A role change cannot tell it either: the user may have an app of their own, which would win.
+    assert app_line(node, tmp_path, model, OPEN_BOB + [tick_power("bob")]) == APP_NOT_KNOWN
+    staged = app_line(node, tmp_path, model, OPEN_BOB + [SETTINGS, pick_app("bob", "search")])
+    assert staged == "search, set on the user (overrides the roles) (unsaved; was %s)" % APP_NOT_KNOWN
 
 
 # ------------------------- the Settings CSV's "defaultApp (from roles)" (item 329)

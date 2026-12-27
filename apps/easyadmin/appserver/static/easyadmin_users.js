@@ -1425,24 +1425,29 @@ require([
         $input.attr({ 'aria-invalid': 'true', 'aria-describedby': $note.attr('id') });
     }
 
+    // Whether the page can work out the app these roles give. Not when one of them is not in the role
+    // list, nor when the endpoint sent the roles without values (the previous version, still running).
+    // Only the user's own roles count: defaultApp is not inherited, so an unlisted role they import
+    // changes nothing.
+    function rolesAppKnown(roleNames) {
+        if (!state.data.limits) { return false; }
+        // rolesByName is a prototype-free map, so a lookup cannot hit an inherited name.
+        return !$.grep(roleNames || [], function (role) { return !state.rolesByName[role]; }).length;
+    }
+
     // The app the user's saved roles give, or null when it cannot be worked out. Splunk's own report
     // is that app only for a user without an app of their own: for one with their own it reports that
-    // own app, so the roles are worked out here, as the access panel does. A role of the user's own
-    // the list does not hold (or a list not loaded) means they cannot be. Only the user's own roles
-    // count: defaultApp is not inherited, so an unlisted role they import changes nothing.
+    // own app, so the roles are worked out here, as the access panel does.
     function appFromRoles(user) {
         if (!user.defaultApp) { return user.defaultAppEffective; }
-        // rolesByName is a prototype-free map, so a lookup cannot hit an inherited name.
-        var unlisted = $.grep(user.roles || [], function (role) { return !state.rolesByName[role]; });
-        if (unlisted.length) { return null; }
+        if (!rolesAppKnown(user.roles)) { return null; }
         return common.effectiveAccess(user.roles, state.rolesByName, '').default_app.value;
     }
 
-    // What the first choice of Default app returns the user to. A choice has to name something, so
-    // where the roles cannot be worked out it keeps Splunk's report.
+    // What the first choice of Default app returns the user to. Where the roles cannot be worked out,
+    // or Splunk reported no app, it says so: naming the report would name the user's own app.
     function roleDefaultApp(user) {
-        var app = appFromRoles(user);
-        return (app === null ? user.defaultAppEffective : app) || 'none';
+        return appFromRoles(user) || 'not known';
     }
 
     function appSelect(user, canEdit) {
@@ -1831,7 +1836,6 @@ require([
     // one user's roles are merged. Same shape as App management's panel: non-modal, Close and
     // Escape, focus to the title and back.
 
-    var ACCESS_DEFAULT_APP = 'launcher';
     var ACCESS_HINT = 'Click a user\'s name to see what they can search and do through all their ' +
         'roles, including unsaved role and default app changes.';
 
@@ -1912,19 +1916,28 @@ require([
         return limit.value + ', ' + oneSource(limit.source.role, limit.source.via);
     }
 
-    function defaultAppInfo(user, access, changed) {
-        if (changed) { return access.default_app; }
+    // held is the roles access was merged from; only a changed state needs it.
+    function defaultAppInfo(user, access, changed, held) {
+        // Splunk reports no app where this account may not see it. The user may then have an app of
+        // their own, which would win over any role, so only one staged here can be named.
+        var reported = !!user.defaultAppEffective;
+        if (changed) {
+            var known = access.default_app.kind === 'user' || (reported && rolesAppKnown(held));
+            return known ? access.default_app : { kind: 'unknown' };
+        }
         // What Splunk reports for the roles as saved, not the page's own reading of them.
         if (user.defaultApp) { return { kind: 'user', value: user.defaultApp, source: null }; }
+        if (!reported) { return { kind: 'unknown' }; }
         if (user.defaultAppSource && user.defaultAppSource !== 'system') {
             return { kind: 'role', value: user.defaultAppEffective, source: user.defaultAppSource };
         }
-        return { kind: 'system', value: user.defaultAppEffective || ACCESS_DEFAULT_APP, source: null };
+        return { kind: 'system', value: user.defaultAppEffective, source: null };
     }
 
     function defaultAppText(info) {
         if (info.kind === 'user') { return info.value + ', set on the user (overrides the roles)'; }
         if (info.kind === 'role') { return info.value + ', from ' + quoted(info.source); }
+        if (info.kind === 'unknown') { return 'Not known: your account cannot see all that decides it'; }
         return 'Splunk\'s default (' + info.value + ')';
     }
 
@@ -2129,7 +2142,7 @@ require([
         }
 
         accessSection($panel, 'Default app');
-        var info = defaultAppInfo(user, now, changed || appChanged);
+        var info = defaultAppInfo(user, now, changed || appChanged, held);
         var $app = el('p', 'ea-access-item', defaultAppText(info));
         if ((changed || appChanged) &&
                 defaultAppText(info) !== defaultAppText(defaultAppInfo(user, saved, false))) {

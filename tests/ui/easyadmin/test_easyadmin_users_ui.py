@@ -1814,6 +1814,73 @@ def test_the_role_default_choice_names_the_apps_the_roles_give(open_view, sandbo
     assert _input(page, own, "defaultApp").input_value() == "easyadmin"
 
 
+NOT_KNOWN_LINE = "Not known: your account cannot see all that decides it"
+
+# Whether a closed select is wide enough to show its first choice whole: it is compared with a copy
+# that holds that choice alone and takes its natural width.
+_SHOWS_FIRST_CHOICE_JS = """(select) => {
+    const probe = select.cloneNode(false);
+    probe.appendChild(select.options[0].cloneNode(true));
+    probe.style.cssText = 'width: auto; min-width: 0; flex: none';
+    select.parentNode.appendChild(probe);
+    const needed = probe.getBoundingClientRect().width;
+    probe.remove();
+    return {shown: select.getBoundingClientRect().width, needed: needed};
+}"""
+
+
+@pytest.mark.parametrize("capabilities, theme, reported", [
+    (["edit_user", "admin_all_objects"], "light", "easyadmin"), (["edit_user"], "dark", "")],
+    ids=["all-objects", "edit-user"])
+def test_an_account_that_cannot_tell_a_users_default_app_is_shown_none(sandbox, splunk, web, shot, capabilities,
+                                                                       theme, reported):
+    """Item 380. The signed-in account is not listed one of the user's roles. With admin_all_objects
+    Splunk reports the user's own app as their default, which is not what the roles give; with
+    edit_user alone it reports none. Neither the list nor the panel may name an app as the roles'.
+    Nothing is saved."""
+    hidden = sandbox.create_role(label="easyadmin_uinh", imported_roles="user", defaultApp="search")
+    name, _ = sandbox.create_user(roles=[hidden, "user"], label="easyadmin_uin")
+    splunk.request("POST", "/services/authentication/users/%s" % name, {"defaultApp": "easyadmin"})
+    viewer = sandbox.create_role(label="easyadmin_uinv", imported_roles="user", capabilities=capabilities)
+    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_uinv")
+    write_user_prefs(sandbox.client, account, {"theme": theme})
+    # The premise, read as that account: the role is not listed, and this is what Splunk reports.
+    entry = "/services/authentication/users/%s" % name
+    client = splunk.as_user(account, password)
+    listed = client.request("GET", "/services/authorization/roles", {"count": "0"})["entry"]
+    assert hidden not in [r["name"] for r in listed]
+    assert (client.request("GET", entry)["entry"][0]["content"].get("defaultApp") or "") == reported
+    # The app is visible to admin and sc_admin only; open it to this role.
+    current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
+    readers = list((current.get("perms") or {}).get("read") or [])
+    sandbox.set_app_permissions(APP, read=readers + [viewer])
+    try:
+        page = web.new_user_page(account, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway account failed: %s" % exc)
+    _open_tab(page, "Settings")
+    _filter_users(page, name)
+    chooser = _input(page, name, "defaultApp")
+    expect(chooser.locator("option").first).to_have_text("(role default: not known)")
+    expect(chooser).to_have_value(reported)
+    line = page.locator(PANEL + " p.ea-access-item")
+    if reported:
+        chooser.select_option("")
+    widths = chooser.evaluate(_SHOWS_FIRST_CHOICE_JS)
+    assert widths["shown"] >= widths["needed"], "the closed list cuts its own words off: %s" % widths
+    # Before the panel opens over the list, so the closed list's own words can be looked at.
+    shot(page, "user_management-default-app-not-known-list-%s" % theme, full_page=False)
+    _name_button(page, name).click()
+    if reported:
+        expect(line).to_have_text(NOT_KNOWN_LINE + " (unsaved; was %s, set on the user (overrides the roles))"
+                                  % reported)
+    else:
+        expect(line).to_have_text(NOT_KNOWN_LINE)
+    line.scroll_into_view_if_needed()
+    shot(page, "user_management-default-app-not-known-%s" % theme, full_page=False)
+
+
 # ------------------------------------------------- copy a staged setting to selected users (item 284)
 #
 # Only sandbox users are ever ticked in a test that saves: the header box would reach the owner's

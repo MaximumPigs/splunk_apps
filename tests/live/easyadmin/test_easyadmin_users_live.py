@@ -267,6 +267,28 @@ def test_a_non_admin_editor_sees_and_grants_only_what_it_may(splunk, sandbox, ta
     assert _content(splunk, name)["realname"] == "Edited"
 
 
+@pytest.mark.parametrize("capabilities, reported", [
+    (["edit_user", "admin_all_objects"], "easyadmin"), (["edit_user"], "")], ids=["all-objects", "edit-user"])
+def test_what_an_account_that_is_not_a_full_admin_is_told_of_anothers_default_app(splunk, sandbox, capabilities,
+                                                                                reported):
+    """What "(role default: not known)" rests on (item 380). Observed on 10.6.1: neither account is
+    listed a role it may not grant, so the app that role gives cannot be worked out. With
+    admin_all_objects Splunk still reports the user's own app as their default; with edit_user
+    alone it reports none, although the user has one."""
+    hidden = sandbox.create_role(label="easyadmin_udh", imported_roles="user", defaultApp="search")
+    name, _password = sandbox.create_user(roles=[hidden, "user"], label="easyadmin_udh")
+    splunk.request("POST", "/services/authentication/users/%s" % name, {"defaultApp": "easyadmin"})
+    assert _row(_model(splunk), name)["defaultApp"] == "easyadmin"
+    viewer = sandbox.create_role(label="easyadmin_udv", imported_roles="user", capabilities=capabilities)
+    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_udv")
+
+    document = _model(splunk.as_user(account, password))
+    assert hidden not in [r["name"] for r in document["roles"]]
+    row = _row(document, name)
+    assert hidden in row["roles"]
+    assert (row["defaultApp"], row["defaultAppEffective"]) == (reported, reported)
+
+
 def test_a_user_without_edit_user_sees_only_themself_read_only(splunk, sandbox):
     plain, plain_password = sandbox.create_user(roles=["user"], label="easyadmin_pl")
     client = splunk.as_user(plain, plain_password)

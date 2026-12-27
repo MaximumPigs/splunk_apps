@@ -852,7 +852,13 @@ long for the column wraps inside it, and hovering over the name shows it in full
   `(role default: launcher)`. For a user with an app of their own, Splunk reports
   that app as the default, so the page works the app out from the user's saved
   roles, as the access panel does, and names `launcher` when none of them sets
-  one; if one of the user's own roles is not in the list, it shows Splunk's report), **Last sign-in**, **Locked
+  one. The choice reads `(role default: not known)`, naming no app, when the page
+  cannot tell it: for a user with an app of their own, if one of the user's own
+  roles is not in the role list the page was given or the previous version of the
+  app's endpoint is still running; and for any user Splunk reports no default app
+  for. An account whose role imports `user` and adds `edit_user`, without
+  `admin_all_objects`, was given no report for other users (Splunk 10.6.1), also
+  for one with an app of their own), **Last sign-in**, **Locked
   out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
   last signed in successfully, in your browser's time zone (`2026-12-14`), with the
   time and how long ago it was in its hover text. A native Splunk user who has
@@ -1037,6 +1043,12 @@ imported role that comes last by name, so a role that imports one role at 3600 a
 reports -1 when the second sorts last, yet a user holding it was held to 3600 seconds.
 With no unsaved role or default app change the default app shown is the one Splunk reports for the user.
 
+The line reads `Not known: your account cannot see all that decides it`, naming no app, when the
+page cannot tell which one the user gets: when Splunk reports no default app for the user (they may
+have one of their own), and after a change of roles or a cleared default app when one of the roles
+the user would hold is not in the role list the page was given. A default app set on the user, saved
+where Splunk reports it or chosen on the Settings tab, is still named.
+
 ### Exporting a users tab to CSV
 
 **Export CSV** saves the open tab as a CSV file with one row per user, named
@@ -1057,7 +1069,9 @@ the server, and read-only users can use it too.
   with an app of their own, Splunk reports that app as the default, so the page works
   this column out from the roles, naming `launcher` when none of them sets one. It is
   left blank when one of that user's roles is not in the role list the page was given,
-  because the roles' app cannot be worked out then. Before version 1.54.1 the column
+  or while the previous version of the app's endpoint is still running, because the
+  roles' app cannot be worked out then. For a user Splunk reports no default app for,
+  `defaultApp` and this column are both blank: the app they get is not known. Before version 1.54.1 the column
   held the user's own app for such users, so a script that reads it as the app a user
   gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
   does not report it.

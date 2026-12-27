@@ -274,8 +274,10 @@ filters, and is open to read-only users.
   (a UTC time, `never` or `not reported`) and `locked_out`. With
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
   user's saved roles give, also for a user with an app of their own (blank if one
-  of that user's roles is not in the page's role list). Before 1.54.1 it held the
-  user's own app for such users: a script that wants the app a user gets should
+  of that user's roles is not in the page's role list, or while Splunk still runs
+  the previous version of the app's endpoint). Both are blank for a user Splunk
+  reports no default app for. Before 1.54.1, `defaultApp (from roles)` held the
+  user's own app for users with one: a script that wants the app a user gets should
   read `defaultApp` first, and this column when `defaultApp` is blank.
 
 ## Index management

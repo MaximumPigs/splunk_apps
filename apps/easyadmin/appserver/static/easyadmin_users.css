@@ -601,6 +601,11 @@
     box-sizing: border-box;
 }
 
+/* Wide enough for "(role default: not known)" to be read whole in the closed list. */
+#easyadmin-users .ea-setting-cell select[data-field="defaultApp"] {
+    min-width: 200px;
+}
+
 #easyadmin-users .ea-setting-cell input:disabled,
 #easyadmin-users .ea-setting-cell select:disabled {
     opacity: 0.6;
