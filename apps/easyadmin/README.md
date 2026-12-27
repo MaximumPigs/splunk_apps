@@ -478,7 +478,11 @@ srchJobsQuota must be 0 or more.`, `... must be at most 9007199254740991.`,
 `... must be at least -9007199254740991.`): HTTP 400, nothing written, also not
 the other changes in the request. Before this, a negative limit reached
 splunkd, which refused that role's whole update after other roles were already
-written.
+written. The endpoint refuses a name or value holding half of a character that
+needs two parts, such as a cut-off emoji, the same way, the value the page
+loaded included (`Change 5: srchFilter for role power contains a character that
+is not valid text.`). In a search filter or a list the page does not mark it as
+you type, so you first see that message after **Save**.
 
 ### Copying a value to selected roles
 
@@ -1123,7 +1127,9 @@ the server, and read-only users can use it too.
   **x** beside it puts the saved value back, as does **Discard changes**;
   shortening the text to 1,023 characters or fewer stages it like any other
   edit. The endpoint refuses a longer value with HTTP 400, for the whole save,
-  before anything is written.
+  before anything is written. It refuses text holding half of a character that
+  needs two parts, such as a cut-off emoji, the same way (`Change 2: full name
+  for user bob contains a character that is not valid text.`).
 - A request that is malformed, or names something the app does not edit (a
   password, a theme, any other field), is rejected whole and changes nothing.
 
@@ -2050,6 +2056,10 @@ splunkd's defaults.
 - Each object is re-read just before it is changed. If it is no longer where
   the page saw it (someone moved, renamed or deleted it meanwhile), it is not
   touched, the page says so, and a reload shows where it is now.
+- A name or value in an Apply holding half of a character that needs two parts,
+  such as a cut-off emoji, refuses the whole Apply before anything is written, new apps
+  and app permissions included (`Change 1: the value of "definition" contains a
+  character that is not valid text.`).
 - A move keeps the object's owner and sharing. A private object stays private
   to its owner.
 - When one object is moved and re-permissioned, the move happens first and
@@ -2271,6 +2281,11 @@ index=_internal source=*easyadmin.log
 ## REST endpoints
 
 Each page is backed by one endpoint, which can also be scripted.
+
+A save in which a name or value holds half of a character that needs two parts (in JSON, `"\ud800"`
+with no second half) is refused with HTTP 400 and writes nothing, the `previous` values included.
+What an endpoint ignores is not checked: an unknown key in a change, or the `read` and `write` lists
+of a private object.
 
 An answer from splunkd that the app cannot read (an entry without a name or without its content, for
 example) counts as a failed request. The message is `splunkd returned an unexpected answer for
@@ -2531,7 +2546,8 @@ whose name already exists is reported as an error and not overwritten. `settings
 file has another; it can go with `move_to`, `copy_to` and `acl`, not with
 `delete`, and its names and values are validated (no `=`, `[`, `#`, `eai:` or
 secret names, values up to 65536 characters, control characters other than
-newline and tab refused). Each result also has `settings_applied`. `acl` always carries `sharing` and `owner`; `read` and `write` are ignored for
+newline and tab refused; half of a character that needs two parts is refused in both). Each result
+also has `settings_applied`. `acl` always carries `sharing` and `owner`; `read` and `write` are ignored for
 `"sharing": "user"`. An empty `write` list leaves no write roles. `disabled` is `true` to disable and
 `false` to enable (a real boolean: `1` and `"true"` are refused). It can go with `move_to`, `acl` and
 `settings`; it is refused with `delete`, `copy_to` and `clone_as`, and for a type that cannot be

@@ -9467,3 +9467,25 @@ def test_the_help_says_where_the_reason_shows(node, tmp_path, view):
     said = " ".join(texts(page, ".ea-help p"))
     assert "the line above the grid" in said
     assert "hover for the reason)" not in said
+
+
+@pytest.mark.parametrize("view, lead", [
+    ("role_management", "Nothing was saved. "), ("user_management", "Nothing was saved. "),
+    ("index_management", "Nothing was saved. "), ("app_management", "Nothing was applied. "),
+])
+def test_a_save_refused_with_400_shows_the_servers_sentence(node, tmp_path, view, lead):
+    """Item 383: the refusal of text that is not valid comes from the server, and each page shows it."""
+    text = "Change 1: srchFilter for role power contains a character that is not valid text."
+    steps = {
+        "role_management": lambda: NEW_ROLE_STEPS + SAVE,
+        "user_management": lambda: [SETTINGS, ALICE_LONDON] + SAVE,
+        "index_management": lambda: [type_value(WEB_HOT, "5")] + SAVE,
+        "app_management": lambda: [tick(node, tmp_path, "Errors per hour"), {"click": DISABLE}, {"click": APPLY}],
+    }[view]()
+    extra = {"model": toggle_model()} if view == "app_management" else {}
+    if view == "user_management":
+        extra["model"] = settings_model()
+    page = run_page(node, tmp_path, view, steps=steps, post_status=400, post_answer=core.error_payload(text), **extra)
+    assert page["errors"] == [], failures(page)
+    assert len(posted(page)) == 1, "the premise: the save was sent"
+    assert lead + text in page["root_text"]

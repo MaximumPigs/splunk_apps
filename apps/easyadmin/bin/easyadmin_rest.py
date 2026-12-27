@@ -42,11 +42,6 @@ import logging.handlers
 import os
 import sys
 
-try:  # Python 3
-    from urllib.parse import quote
-except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
-    from urllib import quote
-
 # splunkd starts persistent handlers with its own working directory, so the
 # app's bin/ is not reliably importable until it is added here.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -108,6 +103,11 @@ class SplunkdGateway(object):
                 method=method,
                 raiseAllErrors=False,
             )
+        except UnicodeEncodeError:
+            # Half a surrogate pair in a form value. What a person sends is refused before a save
+            # starts, so this came from splunkd's own answer (a clone's copied attributes, say).
+            raise core.GatewayError("a value holds a character that is not valid text, so it was "
+                                    "not sent to Splunk", status=400)
         except Exception as error:  # pylint: disable=broad-except
             # simpleRequest raises its own exception types for 401/403/404 and
             # others; they carry statusCode. Anything else is a transport fault.
@@ -210,7 +210,7 @@ class SplunkdGateway(object):
     def get_role(self, name):
         try:
             entries = self._entries(self._read(
-                "/services/authorization/roles/%s" % quote(name, safe="")))
+                "/services/authorization/roles/%s" % core.path_part(name)))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -235,7 +235,7 @@ class SplunkdGateway(object):
         return postargs
 
     def update_role(self, name, fields):
-        self._request("/services/authorization/roles/%s" % quote(name, safe=""),
+        self._request("/services/authorization/roles/%s" % core.path_part(name),
                       method="POST", postargs=self._postargs(fields))
 
     def list_role_prefs(self):
@@ -265,7 +265,7 @@ class SplunkdGateway(object):
     @staticmethod
     def _role_prefs_path(role):
         # One path segment, whatever the role's name holds.
-        return "/servicesNS/nobody/user-prefs/configs/conf-user-prefs/%s" % quote("role_" + role, safe="")
+        return "/servicesNS/nobody/user-prefs/configs/conf-user-prefs/%s" % core.path_part("role_" + role)
 
     def role_prefs(self, role):
         """One role's user-prefs stanza as ``{"acl": ..., "content": ...}``, or None when it has
@@ -298,7 +298,7 @@ class SplunkdGateway(object):
     def delete_role(self, name):
         # With the caller's own token, so splunkd's edit_roles check applies. The name is quoted
         # into one path segment; core has already refused "." and "..".
-        self._request("/services/authorization/roles/%s" % quote(name, safe=""), method="DELETE")
+        self._request("/services/authorization/roles/%s" % core.path_part(name), method="DELETE")
 
     def default_role_names(self):
         """The names of the roles a default authorize.conf defines (built-in roles).

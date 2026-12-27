@@ -292,6 +292,21 @@ def test_a_setting_over_4096_characters_is_refused_whole_and_4096_emoji_are_stor
     assert _text(splunk, scratch_role, "srchFilter") == emoji
 
 
+def test_half_a_surrogate_pair_is_refused_whole_before_anything_is_written(splunk, make_role):
+    """Item 383: splunkd hands the handler the escaped character, and the save is refused before the
+    valid change ahead of it is written. Sent as a JSON body, as the page sends it."""
+    first, second = make_role(), make_role()
+    before = _text(splunk, second, "srchFilter")
+    with pytest.raises(SplunkError) as caught:
+        splunk.request("POST", ENDPOINT, json_body={"changes": [
+            _grant(first, "_internal"), _setting(second, "srchFilter", "index=main" + chr(0xD800), before)]})
+    assert caught.value.status == 400
+    assert ("Change 2: srchFilter for role %s contains a character that is not valid text." % second
+            in str(caught.value))
+    assert _values(splunk, first) == {"main"}
+    assert _text(splunk, second, "srchFilter") == before
+
+
 def test_a_negative_limit_is_refused_whole_and_a_negative_time_is_written(splunk, scratch_role):
     """Item 173: splunkd refuses a negative job limit (even -0) for that role's whole update, so
     the endpoint refuses it first, before any write; a time field takes -1."""

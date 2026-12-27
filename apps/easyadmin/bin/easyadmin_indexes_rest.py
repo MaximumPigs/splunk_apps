@@ -33,11 +33,6 @@ import logging
 import os
 import sys
 
-try:  # Python 3
-    from urllib.parse import quote
-except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
-    from urllib import quote
-
 # splunkd starts persistent handlers with its own working directory, so the
 # app's bin/ is not reliably importable until it is added here.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -77,7 +72,7 @@ class IndexesGateway(roles_rest.SplunkdGateway):
     def get_index(self, name):
         try:
             entries = self._index_entries(self._read(
-                "/services/data/indexes/%s" % quote(name, safe="")))
+                "/services/data/indexes/%s" % core.path_part(name)))
         except core.GatewayError as error:
             if error.status != 404:
                 raise
@@ -95,7 +90,7 @@ class IndexesGateway(roles_rest.SplunkdGateway):
     def create_index(self, app, postargs):
         # The new index lives in the app in the path (its acl.app, observed). Quoted: an app name
         # cannot climb out of its segment. postargs is a plain dict, as simpleRequest wants.
-        self._request("/servicesNS/nobody/%s/data/indexes" % quote(app, safe=""),
+        self._request("/servicesNS/nobody/%s/data/indexes" % core.path_part(app),
                       method="POST", postargs=dict(postargs))
 
     def update_index(self, app, name, postargs):
@@ -103,7 +98,7 @@ class IndexesGateway(roles_rest.SplunkdGateway):
         # (404 "The sourceApp=... doesn't equal callerApp=...", observed), so the path names
         # that app. Both parts are quoted: neither can climb out of its segment.
         self._request(
-            "/servicesNS/nobody/%s/data/indexes/%s" % (quote(app, safe=""), quote(name, safe="")),
+            "/servicesNS/nobody/%s/data/indexes/%s" % (core.path_part(app), core.path_part(name)),
             method="POST", postargs=dict(postargs))
 
 

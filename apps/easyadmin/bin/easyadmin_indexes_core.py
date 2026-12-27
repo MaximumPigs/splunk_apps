@@ -346,6 +346,7 @@ def parse_changes(raw, known_indexes, allow_empty=False):
         previous = change.get("previous")
         if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
             raise EasyAdminError("Change %d: previous must be the value the page loaded." % position)
+        core.refuse_unencodable(previous, "Change %d: the previous value of %s" % (position, label))
         per_index = plan.setdefault(index, OrderedDict())
         if name in per_index:
             raise EasyAdminError("Change %d sets %s on index %s twice." % (position, name, index))

@@ -490,8 +490,8 @@ def parse_changes(raw, known_roles):
         if not isinstance(change, dict):
             raise EasyAdminError("Change %d is not an object." % position)
         user = core._clean_string(change.get("user"), "user", position)
-        # Never a path segment that climbs or cannot be quoted, nor a line break in the audit log.
-        if user in (".", "..") or CONTROL_RE.search(user) or not core.is_encodable(user):
+        # Never a path segment that climbs, nor a line break in the audit log.
+        if user in (".", "..") or CONTROL_RE.search(user):
             raise EasyAdminError("Change %d: %r is not a user name." % (position, user))
         field = change.get("field")
         if field is not None and not isinstance(field, str):
@@ -509,7 +509,7 @@ def parse_changes(raw, known_roles):
             if name not in per_user["actions"]:
                 per_user["actions"].append(name)
         elif field == ROLE_FIELD:
-            item = core._clean_string(change.get("item"), "item", position)
+            item = core._clean_string(change.get("item"), "item", position, of=" of roles for user %s" % user)
             grant = change.get("grant")
             if not isinstance(grant, bool):
                 raise EasyAdminError("Change %d: grant must be true or false." % position)
@@ -532,6 +532,8 @@ def parse_changes(raw, known_roles):
             if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
                 raise EasyAdminError("Change %d: previous must be the value the page loaded."
                                      % position)
+            core.refuse_unencodable(previous, "Change %d: the previous value of %s for user %s"
+                                    % (position, SETTING_LABELS[field], user))
             if field in per_user["settings"]:
                 raise EasyAdminError("Change %d sets %s on user %s twice." % (position, field, user))
             per_user["settings"][field] = (value, previous)

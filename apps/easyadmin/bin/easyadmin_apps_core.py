@@ -43,15 +43,16 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 try:  # Python 3
-    from urllib.parse import parse_qs, quote, unquote
+    from urllib.parse import parse_qs, unquote
 except ImportError:  # pragma: no cover - Splunk no longer ships Python 2
-    from urllib import quote, unquote
+    from urllib import unquote
     from urlparse import parse_qs
 
 import easyadmin_conf_core as conf_core
 import easyadmin_export_core as export_core
 from easyadmin_core import (MAX_REQUEST_BYTES, EasyAdminError, GatewayError, as_list, as_text,
-                            check_request_size, error_payload, is_encodable, request_size)
+                            check_request_size, error_payload, path_part,
+                            refuse_unencodable, request_size)
 
 logger = logging.getLogger("easyadmin")
 
@@ -213,8 +214,8 @@ def object_key(type_id, ns, app, name):
 
 def object_path(type_id, ns, app, name):
     """The splunkd path of one object. Every part is quoted, ``safe=""``."""
-    return "/servicesNS/%s/%s/%s/%s" % (quote(ns, safe=""), quote(app, safe=""),
-                                        TYPES[type_id]["endpoint"], quote(name, safe=""))
+    return "/servicesNS/%s/%s/%s/%s" % (path_part(ns), path_part(app),
+                                        TYPES[type_id]["endpoint"], path_part(name))
 
 
 def copy_block(type_id, sharing):
@@ -716,9 +717,8 @@ def _clean_name(value, what):
         raise EasyAdminError("%s is longer than %d characters." % (what, MAX_NAME_LENGTH))
     if CONTROL_RE.search(value):
         raise EasyAdminError("%s contains control characters." % what)
-    if not is_encodable(value):
-        # Refused before anything is written: it would fail part way through an Apply.
-        raise EasyAdminError("%s contains a character that is not valid text." % what)
+    # Refused before anything is written: it would fail part way through an Apply.
+    refuse_unencodable(value, what)
     # quote(safe="") encodes "/", but leaves a bare "." or ".." as is, which
     # would make it a relative path segment in the splunkd URL.
     if value.strip() in (".", ".."):
@@ -832,6 +832,7 @@ def _app_text(value, what, maximum, required=False):
         raise EasyAdminError("%s is longer than %d characters." % (what, maximum))
     if CONTROL_RE.search(value):
         raise EasyAdminError("%s contains control characters." % what)
+    refuse_unencodable(value, what)
     return value
 
 
@@ -949,6 +950,7 @@ def parse_settings(raw, type_id, where):
         if (CONTROL_RE.search(name) or "=" in name or name[0] in "[#" or name != name.strip()
                 or name.startswith("eai:")):
             raise EasyAdminError("%s: %r is not a name a setting can have." % (where, name))
+        refuse_unencodable(name, "%s: a setting's name" % where)
         if name in RESERVED_FORM_KEYS:
             # These are splunkd's own form parameters, not settings: sent in the
             # POST body they would change the request, not the object.
@@ -966,11 +968,13 @@ def parse_settings(raw, type_id, where):
                 where, name, MAX_SETTING_VALUE))
         if VALUE_CONTROL_RE.search(value):
             raise EasyAdminError('%s: the value of "%s" contains control characters.' % (where, name))
+        refuse_unencodable(value, '%s: the value of "%s"' % (where, name))
         if "previous" not in item:
             raise EasyAdminError('%s: "%s" needs the value it had when the page loaded ("previous").' % (where, name))
         previous = item.get("previous")
         if previous is not None and (not isinstance(previous, str) or len(previous) > MAX_SETTING_VALUE):
             raise EasyAdminError('%s: "previous" of "%s" must be text or null.' % (where, name))
+        refuse_unencodable(previous or "", '%s: the previous value of "%s"' % (where, name))
         settings.append({"name": name, "value": value, "previous": previous})
     return settings
 
@@ -1264,7 +1268,7 @@ def _make_copy(gateway, change, entry, user, target, new_name, action, past, nou
     full = get_in_app(gateway, type_id, ns, change["app"], name, full=True)
     mode = TYPES[type_id]["copy"]
     label = TYPES[type_id]["label"]
-    collection = "/servicesNS/%s/%s/%s" % (quote(ns, safe=""), quote(target, safe=""), TYPES[type_id]["endpoint"])
+    collection = "/servicesNS/%s/%s/%s" % (path_part(ns), path_part(target), TYPES[type_id]["endpoint"])
     if mode == "tags":
         # Unlike every other check, this one deliberately does not use
         # get_in_app: a tag for this field=value visible from the target at all
