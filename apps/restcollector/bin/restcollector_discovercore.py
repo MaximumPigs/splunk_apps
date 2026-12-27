@@ -270,16 +270,29 @@ def merge_fields(record, extra):
     return merged
 
 
-def item_label(item, number, total):
+def item_label(item, number, total, redact):
     """Names the item in a failure line: its number, and its id when that is a
-    plain value. Printable ASCII and short, so a response cannot fill the log."""
+    plain value. Printable ASCII and short, so a response cannot fill the log.
+    ``redact`` masks the run's secrets, and is given the id whole: cut or with its
+    characters replaced, a secret the API answered with would no longer be found."""
     label = "item %d of %d" % (number, total)
     value = item.get("id") if isinstance(item, dict) else item
     if value is None or isinstance(value, (dict, list)):
         return label
-    text = "".join(c if 32 <= ord(c) < 127 else "?" for c in template.to_text(value))
+    text = "".join(c if 32 <= ord(c) < 127 else "?" for c in redact(template.to_text(value)))
     text = text[:MAX_LABEL_LENGTH]
     return "%s (id %s)" % (label, text) if text else label
+
+
+class ItemLabel(object):
+    """``item_label`` of one item, worked out each time it is written: a run learns some spellings
+    of its secrets (a template's filters) only as it renders the item's request."""
+
+    def __init__(self, item, number, total, redact):
+        self._of = (item, number, total, redact)
+
+    def __str__(self):
+        return item_label(*self._of)
 
 
 # -------------------------------------------------------- parse settings

@@ -648,6 +648,13 @@ def test_a_shown_response_header_keeps_the_rule_for_headers():
     assert shown == [{"name": "Link", "value": link}]
 
 
+def test_a_header_name_holding_a_secret_is_masked_before_it_is_cut():
+    # A name is shown whole up to 100 characters: cut first, a longer secret would show its start.
+    secret = "Zq81-" + "k" * 120
+    shown, _ = tc.mask_headers([("X-" + secret, "v")], frozenset(), redactor(secret))
+    assert shown == [{"name": "X-" + MASK, "value": MASK}]
+
+
 # --------------------------------------------------------- secret values
 
 SECRETS = ['p@ss w/ord&1', 'quo"te\\back', 'caf\u00e9-\u2603', "x"]

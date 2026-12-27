@@ -421,6 +421,170 @@ def test_the_redactor_masks_the_base64_of_every_form_of_a_value(secret):
         assert r.redact("x " + urllib.parse.quote(encoded, safe="") + " y") == "x ******** y", spelling
 
 
+def test_the_redactor_masks_hex_base64_twice_and_lower_case_escapes_of_a_value():
+    r = auth.Redactor()
+    r.add("p&ss/w0rd")
+    raw = b"p&ss/w0rd"
+    for spelling in (raw.hex(), raw.hex().upper(), _b64(_b64("p&ss/w0rd")), "p%26ss%2fw0rd"):
+        assert r.redact("x " + spelling + " y") == "x ******** y", spelling
+
+
+@pytest.mark.parametrize("spelled", [
+    "p&amp;s&lt;w>r\"d'\u00e9", "p&amp;s&lt;w&gt;r\"d'\u00e9", "p&amp;s&lt;w&gt;r&quot;d'\u00e9",
+    "p&amp;s&lt;w&gt;r&quot;d&#x27;\u00e9", "p&amp;s&lt;w&gt;r&#34;d&#39;&#233;", "p&amp;s&lt;w>r&quot;d&apos;&#233;"])
+def test_the_redactor_masks_the_xml_forms_of_a_value_also_inside_json(spelled):
+    r = auth.Redactor()
+    r.add("p&s<w>r\"d'\u00e9")
+    assert r.redact("<a>%s</a>" % spelled) == "<a>********</a>"
+    for ensure_ascii in (True, False):
+        assert r.redact(json.dumps({"x": spelled}, ensure_ascii=ensure_ascii)) == '{"x": "********"}'
+    assert r.redact("p&amp;s and &lt;w&gt;") == "p&amp;s and &lt;w&gt;"
+
+
+@pytest.mark.parametrize("secret, spelled", [
+    ("it's-Secret9", ["it&#039;s-Secret9", "it&#X27;s-Secret9", "it&#x27;s-Secret9", "it&#0000000039;s-Secret9",
+                      "it&apos;s-Secret9"]),
+    ('it"s-Secret9', ["it&#x22;s-Secret9", "it&#034;s-Secret9", "it&quot;s-Secret9"]),
+    ("p&s-Secret9", ["p&#38;s-Secret9", "p&#038;s-Secret9", "p&#x26;s-Secret9", "p&amp;s-Secret9", "p&AMP;s-Secret9"]),
+    ("p<s>-Secret9", ["p&#60;s&#62;-Secret9", "p&#x3C;s&#x3E;-Secret9", "p&#x3c;s>-Secret9", "p&lt;s&#062;-Secret9"]),
+    ("p\u00e9-Secret9", ["p&#xE9;-Secret9", "p&#xe9;-Secret9", "p&#x00E9;-Secret9", "p&eacute;-Secret9",
+                         "p&#233;-Secret9"]),
+    # A writer may escape what XML does not ask for: base64 text and a URL's own marks among them.
+    ("a+b/c=-Secret9", ["a&#43;b&#x2F;c&#x3D;-Secret9", "a&#x2B;b&sol;c&equals;-Secret9"]),
+    ("\U0001f600-Secret9", ["&#128512;-Secret9", "&#x1F600;-Secret9"]),
+    ("p&lt;s-Secret9", ["p&amp;lt;s-Secret9", "p&#38;lt;s-Secret9"])])
+def test_the_redactor_masks_every_way_to_write_a_character_of_a_value_in_xml(secret, spelled):
+    r = auth.Redactor(1)
+    r.add(secret)
+    for one in spelled:
+        assert r.redact("<note>%s</note>" % one) == "<note>********</note>", one
+        # XML in a field of an event, and XML in a field of XML.
+        assert r.redact(json.dumps({"x": one})) == '{"x": "********"}', one
+        assert r.redact("<a>%s</a>" % one.replace("&", "&amp;")) == "<a>********</a>", one
+
+
+@pytest.mark.parametrize("spelled", [
+    r"Zq81\u0026/\u003c\"q\\z\u00e9!\ud83d\ude00", r"Zq81&\/<\"q\\z\u00E9!\uD83D\uDE00", r"Zq81\u0026\/<\u0022q\u005cz" "\u00e9!\U0001f600"])
+def test_the_redactor_masks_a_value_whichever_characters_json_escapes(spelled):
+    r = auth.Redactor()
+    r.add('Zq81&/<"q\\z\u00e9!\U0001f600')
+    assert r.redact('text {"n":"%s"}' % spelled) == 'text {"n":"********"}'
+    # The same document as a string of an event.
+    for ensure_ascii in (True, False):
+        nested = json.dumps({"data": '{"n":"%s"}' % spelled}, ensure_ascii=ensure_ascii)
+        assert r.redact(nested) == json.dumps({"data": '{"n":"********"}'})
+    # A backslash that is no part of the JSON does not hide the escape after it.
+    assert r.redact("DOMAIN\\" + "\\u0026" + "Zq81") == "DOMAIN\\\\u0026Zq81"
+
+
+def test_a_backslash_before_an_escaped_value_does_not_show_it():
+    r = auth.Redactor()
+    r.add('\u00e9+/="Zq81')
+    assert r.redact(r"C:\\u00e9+/=&#34;Zq81 end") == "C:\\******** end"
+
+
+@pytest.mark.parametrize("spelled", ["a!b*c'(d)%2F1+%C3%A9%F0%9F%98%80", "a!b*c%27(d)/1%20%c3%a9%f0%9f%98%80", "a%21b*c'(d)%2f1%20\u00e9\U0001f600"])
+def test_the_redactor_masks_a_value_whichever_characters_a_url_escapes(spelled):
+    r = auth.Redactor()
+    r.add("a!b*c'(d)/1 \u00e9\U0001f600")
+    assert r.redact("/x?key=" + spelled + "&page=2") == "/x?key=********&page=2"
+
+
+def test_a_percent_sign_before_an_escaped_value_does_not_show_it():
+    r = auth.Redactor()
+    r.add("0c{X/1=Zq81")
+    for spelled in ("0c%7BX%2F1%3DZq81", "0c%7bX%2f1%3dZq81"):
+        assert r.redact("100%" + spelled + " end") == "100%******** end", spelled
+
+
+def test_only_the_value_goes_from_a_text_full_of_escapes():
+    r = auth.Redactor()
+    r.add("p&s-Secret9")
+    before = "&eacute;&#0038;%C3%A9\\u00e9\\n&lt;b&gt;%2F "
+    after = " &amp;&#x26;%25\\\"\\\\ &p"
+    for spelled in ("p&s-Secret9", "p&amp;s-Secret9", "p%26s-Secret9", "p\\u0026s-Secret9", "p&amp;amp;s-Secret9"):
+        assert r.redact(before + spelled + after + spelled) == before + "********" + after + "********", spelled
+    # Two that touch stay two masks; one in part of an escape takes the whole of it.
+    assert r.redact("p&amp;s-Secret9p&#38;s-Secret9") == "****************"
+
+
+@pytest.mark.parametrize("text", [
+    "&#;", "&#x;", "&#0;", "&;", "&nosuch;", "&#x110000;", "&#9999999;", "&#99999999999;", "&#xD800;", "&amp", "%", "%ff%fe",
+    "%C3", "%E0%80%80", "%zz", "\\", "\\\\\\", "\\x41", "\\u12", "\\ud800", "\\ude00\\ud83d", ""])
+def test_a_text_with_a_malformed_escape_is_left_as_it_is_and_a_value_after_it_masked(text):
+    r = auth.Redactor()
+    r.add("p&s-Secret9")
+    assert r.redact(text) == text
+    assert r.redact(text + " p&amp;s-Secret9") == text + " ********"
+
+
+@pytest.mark.parametrize("hostile", [
+    "&amp;" * 60000, "&" + "amp;" * 75000, "&#" + "0" * 300000, "&#000" * 60000, "\\" * 300001, "%25" * 100000,
+    "\\u0026" * 50000, "&" * 300000], ids=lambda text: text[:12])
+def test_reading_the_escapes_of_a_hostile_answer_takes_linear_time(hostile):
+    r = auth.Redactor()
+    r.add("p&s-Secret9")
+    start = time.process_time()
+    assert r.redact(hostile + " p&#038;s-Secret9").endswith(" ********")
+    assert time.process_time() - start < 10
+
+
+def test_a_value_first_added_as_it_stands_is_looked_for_in_every_spelling_once_added_again():
+    r = auth.Redactor()
+    r.add("p&s-Secret9", respelled=False)
+    assert r.redact("p&amp;s-Secret9") == "p&amp;s-Secret9"
+    r.add("p&s-Secret9")
+    r.add("line/of/a/key", respelled=False)
+    assert r.redact("p&amp;s-Secret9 line/of/a/key") == "******** ********"
+    # A value with no bytes has no hex, so the second add brings no form the first had not.
+    r.add("t&\ud800-Secret901", respelled=False)
+    r.add("t&\ud800-Secret901")
+    assert r.redact("t&amp;\ud800-Secret901") == "********"
+    # The key's line is still looked for only as it stands.
+    assert r.redact("line&#47;of/a/key") == "line&#47;of/a/key"
+
+
+def test_a_value_added_after_a_redaction_is_masked_too():
+    # The pattern is built on first use: one added later must build it again.
+    r = auth.Redactor()
+    r.add("first-secret")
+    assert r.redact("first-secret later-secret") == "******** later-secret"
+    r.add("later-secret")
+    assert r.redact("first-secret later-secret") == "******** ********"
+    r.clear()
+    assert not r.active and r.redact("first-secret") == "first-secret"
+
+
+def test_the_pattern_is_built_once_for_the_values_that_were_added(monkeypatch):
+    # A service account's key is registered line by line: compiled at each add, that took seconds.
+    built = []
+    compile_pattern = auth.re.compile
+    r = auth.Redactor()
+    with monkeypatch.context() as patch:
+        patch.setattr(auth.re, "compile", lambda *args: built.append(args) or compile_pattern(*args))
+        for number in range(40):
+            r.add("line-of-a-key-%02d" % number)
+        assert built == []
+        assert r.redact("line-of-a-key-07") == r.redact("line-of-a-key-39") == "********"
+        assert len(built) == 1
+        # A run registers its secrets again for each request: what is known builds nothing.
+        r.add("line-of-a-key-07")
+        assert r.redact("line-of-a-key-07") == "********" and len(built) == 1
+        # A value looked for only as it stands has a pattern of its own, built once too.
+        for _again in range(2):
+            r.add("only-as-it-stands", respelled=False)
+            assert r.redact("only-as-it-stands") == "********"
+            assert len(built) == 3
+
+
+def test_a_value_not_respelled_keeps_the_forms_a_message_could_hold():
+    r = auth.Redactor()
+    r.add("p&ss/w0rd", respelled=False)
+    assert r.redact("x p&ss/w0rd " + _b64("p&ss/w0rd") + " p%26ss%2Fw0rd") == "x ******** ******** ********"
+    for spelling in (b"p&ss/w0rd".hex(), _b64(_b64("p&ss/w0rd")), "p%26ss%2fw0rd", "p&amp;ss/w0rd"):
+        assert r.redact(spelling) == spelling, spelling
+
+
 def test_the_redactor_does_not_raise_on_a_lone_surrogate_and_keeps_the_other_forms():
     r = auth.Redactor()
     r.add("ab\ud800cd")

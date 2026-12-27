@@ -310,7 +310,7 @@ class _Value:
     def render(self, context):
         value = self.operand.evaluate(context)
         # The resolver of a run takes each encoding of a secret (``encoded``), so an API that
-        # echoes ${secret:k|base64|base64} is masked: the redactor alone knows one level.
+        # echoes ${secret:k|base64|base64|base64} is masked: the redactor cannot guess a chain.
         report = None
         if self._holds_a_secret():
             try:

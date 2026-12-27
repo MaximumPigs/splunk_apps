@@ -463,14 +463,26 @@ def test_extra_fields_leave_out_the_removed_ones_and_the_record_keeps_its_own_va
 
 # ---------------------------------------------------------------- labels
 
+def plain_label(item, number, total):
+    """The label of a run with no secret to mask."""
+    return discover.item_label(item, number, total, lambda text: text)
+
+
 def test_the_item_label_is_the_id_made_printable_short_and_numbered():
-    assert discover.item_label("a-1", 2, 3) == "item 2 of 3 (id a-1)"
-    assert discover.item_label({"id": "o", "x": 1}, 1, 2) == "item 1 of 2 (id o)"
-    assert discover.item_label({"x": 1}, 1, 2) == "item 1 of 2"
-    assert discover.item_label({"id": ["l"]}, 1, 2) == "item 1 of 2"
-    assert discover.item_label("a\nb\x00c\u00e9", 1, 1) == "item 1 of 1 (id a?b?c?)"
-    label = discover.item_label("x" * 200, 1, 1)
+    assert plain_label("a-1", 2, 3) == "item 2 of 3 (id a-1)"
+    assert plain_label({"id": "o", "x": 1}, 1, 2) == "item 1 of 2 (id o)"
+    assert plain_label({"x": 1}, 1, 2) == "item 1 of 2"
+    assert plain_label({"id": ["l"]}, 1, 2) == "item 1 of 2"
+    assert plain_label("a\nb\x00c\u00e9", 1, 1) == "item 1 of 1 (id a?b?c?)"
+    label = plain_label("x" * 200, 1, 1)
     assert label == "item 1 of 1 (id %s)" % ("x" * 64)
+
+
+@pytest.mark.parametrize("secret", ["Zq81-" + "k" * 100, "Zq81 \u00e9 w0rd"])
+def test_the_item_label_is_masked_before_it_is_cut_or_made_printable(secret):
+    # Cut or with its characters replaced first, the secret would no longer be found whole.
+    label = discover.item_label(secret, 1, 1, lambda text: text.replace(secret, "********"))
+    assert label == "item 1 of 1 (id ********)"
 
 
 def test_the_text_of_an_element_with_attributes_or_children_is_not_kept():

@@ -552,7 +552,7 @@ def b64(text):
 
 def encoded_forms(secret, chains=False):
     """What an API could echo of ``secret``: base64 of each spelling, and that in a URL. ``chains``:
-    the secrets a template encodes twice (the run reports those; the others are known at one level)."""
+    the secrets a template encodes twice (the run reports those chains)."""
     out = set()
     for form in forms(secret):
         out |= {b64(form), urllib.parse.quote(b64(form), safe=""), urllib.parse.quote_plus(b64(form))}

@@ -685,6 +685,19 @@ def test_key_material_registered_by_the_session_is_masked_in_every_log_record():
     assert "tok-secret-9999" not in blob
 
 
+def test_the_lines_of_the_private_key_are_not_looked_for_in_hex():
+    # The key never leaves the app, so no API can answer with another spelling of its lines,
+    # and each spelling costs time on every record. The stored text is looked for in all of them.
+    text = parsed_key(2048)[1]
+    session, _, redactor, _ = make(reply("tok-secret-9999"), key_text=text)
+    session.start()
+    line = keys.pem(2048).splitlines()[3]
+    assert redactor.redact(line) == "********"
+    for part in (line, keys.pem(2048), keys.pem(2048).strip()):
+        assert redactor.redact(part.encode().hex()) == part.encode().hex()
+    assert redactor.redact(text.encode().hex()) == "********"
+
+
 def test_no_error_text_holds_key_jwt_or_token_material():
     text = parsed_key(2048)[1]
     messages = []
