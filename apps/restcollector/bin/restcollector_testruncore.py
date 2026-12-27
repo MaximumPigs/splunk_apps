@@ -32,6 +32,7 @@ account does not store.
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
+import bisect
 import json
 import re
 import urllib.parse
@@ -166,14 +167,27 @@ _PAIR = re.compile(r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
                    r'(?P<value>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''
                    r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+))')
 # ``<password>value</password>`` (any namespace prefix, any attributes) of an XML or HTML text; what
-# may stand between the two tags is in ``_mask_elements``.
-_ELEMENT_CLOSE = re.compile(r"</(?P<closes>[A-Za-z_][\w.:-]{0,199})\s*>")
-_ELEMENT_TAG = re.compile(r"<(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?>|" + _ELEMENT_CLOSE.pattern)
+# of such an element is hidden is in ``_element_spans``.
+# A name may begin with any letter, as a JSON field's may. A tag is read however long its attributes
+# are: a long ``password="..."`` in it is shortened to the mask, and what follows would then show
+# within ``MAX_TEXT``. A run of anything but ``<`` and ``>`` is read once, so that stays linear.
+_ELEMENT_NAME = r"[^\W\d][\w.:-]{0,199}"
+_ELEMENT_CLOSE = re.compile(r"</(?P<closes>" + _ELEMENT_NAME + r")\s*>")
+_ELEMENT_TAG = re.compile(r"<(?P<tag>" + _ELEMENT_NAME + r")(?:\s[^<>]*|/)?>|" + _ELEMENT_CLOSE.pattern)
 # An opening tag as the other rules leave it: ``<token:Value a="1">`` reads as a pair, and is
 # ``<token:********>`` by the time ``_mask_unended`` sees it.
 _ELEMENT_OPEN = re.compile(r"<(?:(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?"
                            r"|[A-Za-z_][\w.-]{0,199}:" + re.escape(MASK) + r"[^<>]{0,2000})>")
 _CDATA = "<![CDATA["
+# What the search for an element's own closing tag stops at: a CDATA section, comment or instruction,
+# whose end it then looks for, and a tag. An opening tag is only its name here: whatever its
+# attributes hold, it opens an element unless ``_ELEMENT_EMPTY`` says otherwise.
+_SKIPPED = {_CDATA: "]]>", "<!--": "-->", "<?": "?>"}
+_SKIP = re.compile("|".join(re.escape(opener) for opener in _SKIPPED))
+_ELEMENT_INNER = re.compile(r"(?P<skip>" + _SKIP.pattern + r")|<(?P<tag>" + _ELEMENT_NAME + r")(?=[\s/>])|"
+                            + _ELEMENT_CLOSE.pattern)
+# ``<token/>``, ``<token a="1>2" />``: a ``>`` or ``/>`` in quotes does not end the tag.
+_ELEMENT_EMPTY = re.compile("<" + _ELEMENT_NAME + r"""(?:\s(?:[^<>"']|"[^"<]*"|'[^'<]*'){0,2000})?/>""")
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
 # The start of a field of such a text whose value is in quotes, whatever its name is made of
 # (``a[token]``, ``pass%77ord``: no key of ``_PAIR``). The value is only looked at, so that a
@@ -314,50 +328,136 @@ def _sections_end(text, at):
     return at
 
 
-def _mask_elements(text):
-    """``text`` with the value of every XML element of a sensitive name replaced: plain text, CDATA
-    sections (which may hold a ``<``) or any mix of them. The text need not be well formed: a section
-    that is still open at the element's own closing tag ends there."""
-    parts = []
-    done = 0
-    # Where the last run of sections stopped, and the closing tag there. An element that begins
-    # inside a run ends with it, so no run is read twice, however many elements hostile text opens.
-    run, run_close = 0, None
-    # The last element whose sections did not lead to its own closing tag, as a missing or mistyped
-    # ``]]>`` does. Only one is kept, and it is looked at once, so the scan stays linear.
-    broken = None
-    for opened in _ELEMENT_TAG.finditer(text):
+def _element_close(text, opened):
+    """The closing tag of the element whose opening tag is the match ``opened``, elements of the same
+    name inside it counted, or None when the text has none."""
+    depth, at = 1, opened.end()
+    while True:
+        found = _ELEMENT_INNER.search(text, at)
+        if found is None:
+            return None
+        at = found.end()
+        if found.group("skip"):
+            # Tags in a CDATA section, a comment or an instruction are text.
+            at = text.find(_SKIPPED[found.group("skip")], at)
+            if at < 0:
+                return None
+        elif found.group("closes") == opened.group("tag"):
+            depth -= 1
+            if not depth:
+                return found
+        elif found.group("tag") == opened.group("tag") and not _ELEMENT_EMPTY.match(text, found.start()):
+            depth += 1
+
+
+def _skipped_parts(text):
+    """``(starts, ends, unclosed)``: where every CDATA section, comment and instruction of the text
+    begins and ends, up to the first that is never closed, and where that one begins (the end of the
+    text when there is none). All behind it stands inside it."""
+    starts, ends = [], []
+    at = 0
+    while True:
+        found = _SKIP.search(text, at)
+        if found is None:
+            return starts, ends, len(text)
+        end = text.find(_SKIPPED[found.group()], found.end())
+        if end < 0:
+            return starts, ends, found.start()
+        starts.append(found.start())
+        ends.append(end)
+        at = end
+
+
+def _add_span(spans, start, end):
+    """Add ``(start, end)``, which ends behind every span there is, joined with those it overlaps."""
+    while spans and spans[-1][1] > start:
+        start = min(start, spans.pop()[0])
+    spans.append((start, end))
+
+
+def _element_spans(text, form):
+    """``(start, end)`` of all that stands inside each XML element of a sensitive name, from its
+    opening tag to its own closing tag, or to the end of the text when it is never closed: that cannot
+    be told from an answer that was cut off. An opening tag is one wherever it stands, in a comment or
+    a CDATA section too. ``form``: the text was read as a form."""
+    spans = []
+    # ``<token/>`` holds nothing, but HTML reads ``<token />abc</token>`` as an element: where those of
+    # each name end, in order, until a closing tag that no opening tag accounts for. Well-formed XML has
+    # one only as text of a comment, a CDATA section or an instruction. There it ends one that stands in
+    # the same part (HTML embedded in a section), and none before that part.
+    empty = {}
+    skipped = None
+    first, last = len(text) - len(text.lstrip()), len(text.rstrip())
+    at = 0
+    while True:
+        # Each element is read once and the search goes on behind it, so the scan stays linear.
+        opened = _ELEMENT_TAG.search(text, at)
+        if opened is None:
+            return spans
+        at = start = opened.end()
         tag = opened.group("tag")
-        if opened.start() < done:
-            continue
         if tag is None:
-            if broken is not None and opened.group("closes") == broken.group("tag"):
-                start, end = broken.end(), opened.start()
-                # Sections that are all closed are no fault: the element holds other elements.
-                if text.rfind(_CDATA, start, end) > text.rfind("]]>", start, end):
-                    parts.extend((text[done:start], MASK))
-                    done = end
-                broken = None
+            begins = empty.get(opened.group("closes"))
+            if not begins:
+                continue
+            if skipped is None:
+                skipped = _skipped_parts(text)
+            starts, ends, unclosed = skipped
+            part = bisect.bisect_right(starts, opened.start()) - 1
+            first_open = 0
+            if part >= 0 and opened.start() < ends[part]:
+                first_open = bisect.bisect_right(begins, starts[part])
+                if first_open == len(begins):
+                    continue
+            begin = begins[first_open]
+            # Those behind it are hidden with it. In a part that is never closed this closing tag may be
+            # text, and a later one the element's own: hidden up to the last.
+            if opened.start() < unclosed:
+                del begins[first_open:]
+            if begin < opened.start():
+                _add_span(spans, begin, opened.start())
             continue
         if not sensitive(tag.rpartition(":")[2]):
             continue
-        end = text.find("<", opened.end())
-        if end < 0:
-            break
-        sections = text.startswith(_CDATA, end)
-        if sections:
-            if end >= run:
-                run = _sections_end(text, end)
-                run_close = _ELEMENT_CLOSE.match(text, run)
-            end, close = run, run_close
+        # A form that begins ``<token>=abc&page=2`` has had its value hidden.
+        if form and opened.start() == first and text.startswith("=", start):
+            continue
+        if _ELEMENT_EMPTY.match(text, opened.start()):
+            empty.setdefault(tag, []).append(start)
+            continue
+        closed = _element_close(text, opened)
+        if closed is not None:
+            end, at = closed.start(), closed.end()
         else:
-            close = _ELEMENT_CLOSE.match(text, end)
-        if close is not None and close.group("closes") == tag and end > opened.end():
-            parts.extend((text[done:opened.end()], MASK))
-            done = end
-            broken = None
-        elif sections:
-            broken = opened
+            end = at = len(text)
+            for other in _ELEMENT_CLOSE.finditer(text, start):
+                start = min([start] + empty.get(other.group("closes"), [])[:1])
+        # Only white space up to the end of the text is no value.
+        if end > start and start < last:
+            _add_span(spans, start, end)
+
+
+def _mask_elements(text, form=False):
+    """``text`` with all that stands inside an XML element of a sensitive name replaced, the tags in
+    it too. The text need not be well formed."""
+    spans = []
+    pair = _PAIR.search(text)
+    for start, end in _element_spans(text, form):
+        begin = start
+        # A quoted value the element stands in, and whose closing quote it takes, is hidden with it:
+        # without that quote the pair rule would show the value up to the element.
+        while pair is not None and pair.start() < start and pair.end() <= end:
+            if pair.end() > start and sensitive(_pair_key(pair)):
+                begin = min(begin, pair.start("value") + 1)
+            pair = _PAIR.search(text, pair.end())
+        if pair is not None and start <= pair.start() < end:
+            pair = _PAIR.search(text, end)
+        _add_span(spans, begin, end)
+    parts = []
+    done = 0
+    for start, end in spans:
+        parts.extend((text[done:start], MASK))
+        done = end
     parts.append(text[done:])
     return "".join(parts)
 
@@ -389,20 +489,23 @@ def _mask_unended(text):
     return text
 
 
-def _mask_loose(text):
-    """Text that is neither JSON nor a form: the value of every ``key: value`` / ``key=value`` pair
-    and of every XML element whose name is sensitive replaced, and of every such parameter of a
-    link; and everything after the opening tag of such an element that the text stops in."""
+def _pair_key(match):
+    return match.group("dkey") or match.group("skey") or match.group("bkey")
+
+
+def _mask_loose(text, form=False):
+    """Text that is neither JSON nor a form, and a form after ``_mask_pairs`` (``form``): the value of
+    every ``key: value`` / ``key=value`` pair whose name is sensitive replaced, and of every such
+    parameter of a link; and all that an XML element of such a name holds."""
     def pair(match):
-        key = match.group("dkey") or match.group("skey") or match.group("bkey")
-        if not sensitive(key):
+        if not sensitive(_pair_key(match)):
             return match.group(0)
         quote = match.group("value")[:1]
         return match.group("head") + (quote + MASK + quote if quote in ("\"", "'") else MASK)
-    # Links last: before the pairs, ``token='a b'`` would lose its opening quote and show ``b'``.
-    # An element that is cut off after those: hidden first, it would take the closing quote of a
-    # value it stands in, and the start of that value would show.
-    return _mask_unended(_mask_links(_PAIR.sub(pair, _mask_elements(text))))
+    # Links after the pairs: before them, ``token='a b'`` would lose its opening quote and show ``b'``.
+    # Last, what is cut off behind a tag the pairs rewrote: ``<token:Value>`` is no element by its
+    # name, ``Value``, and reads as a pair.
+    return _mask_unended(_mask_links(_PAIR.sub(pair, _mask_elements(text, form))))
 
 
 def _mask_string(text, redactor):
@@ -455,16 +558,19 @@ def _mask_structured(text, redactor, content_type):
         return redact_text(_mask_links(_mask_pairs(text)), redactor)
     # Only a guess, so the rules for loose text apply as well: ``token:YWJj==`` looks like a form too.
     # XML without a space does once it holds a ``=``, and is never one: its elements would be read as
-    # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. Nor is
-    # a link in brackets (``<https://h/x?token=abc>;rel="next"``) a form: it would lose its ``>``.
+    # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. An empty
+    # one is: ``<token/>a=5``. Nor is a link in brackets (``<https://h/x?token=abc>;rel="next"``) a form:
+    # it would lose its ``>``.
+    form = False
     stripped = text.strip()
-    pairs = first != "<" or ("</" not in text and _ELEMENT_TAG.match(stripped))
+    opening = _ELEMENT_TAG.match(stripped)
+    pairs = first != "<" or ("</" not in text and opening and not opening.group().endswith("/>"))
     if pairs and not re.search(r"\s", stripped):
         # Either way round: a quoted value may hold the text's only ``=``, or a ``&`` with none after it.
         quoted = _mask_quoted(text)
         if _FORM.fullmatch(stripped) or _FORM.fullmatch(quoted.strip()):
-            text = _mask_pairs(quoted)
-    return redact_text(_mask_loose(text), redactor)
+            text, form = _mask_pairs(quoted), True
+    return redact_text(_mask_loose(text, form), redactor)
 
 
 def mask_text(text, redactor, content_type=""):

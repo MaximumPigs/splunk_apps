@@ -337,24 +337,22 @@ def test_a_link_whose_sensitive_value_is_in_double_quotes_hides_it(text, shown):
     ('<s:password a="1"><![CDATA[p<w1]]></s:password >', '<s:password a="1">%s</s:password >'),
     # One sensitive element after another, and one inside a section of an element that never closes.
     ("<token><![CDATA[p<w1]]></token><token><![CDATA[<pw1]]></token>", "<token>%s</token><token>%s</token>"),
-    ("<token><![CDATA[<token>pw1</token> x]]><y>", "<token><![CDATA[<token>%s</token> x]]><y>"),
+    ("<token><![CDATA[<token>pw1</token> x]]><y>", "<token>%s"),
     ("<token><![CDATA[<x/><token><![CDATA[p<w1]]></token>", "<token>%s</token>"),
     # The value of a harmless element, and an empty one, stay as they are.
     ("<name><![CDATA[a<b]]></name><token></token>", "<name><![CDATA[a<b]]></name><token></token>"),
-    # Only the element's own closing tag ends its value: this one holds another element.
-    ("<token>5<b/></token><token><![CDATA[6]]></b>", "<token>5<b/></token><token><![CDATA[6]]></b>"),
-    # A section that is never closed, or not properly, ends at the element's own closing tag, also
-    # when it holds a "<" or another section's "]]>" follows.
-    ("<password><![CDATA[pw1</password><id>5</id>", "<password>%s</password><id>5</id>"),
-    ("<password><![CDATA[pw1]]</password><name><![CDATA[x]]></name>",
-     "<password>%s</password><name><![CDATA[x]]></name>"),
-    ("<password><![CDATA[p<w1</b></password><id>5</id>", "<password>%s</password><id>5</id>"),
-    ("<password><![CDATA[p<w1]]</password><name><![CDATA[x]]></name>",
-     "<password>%s</password><name><![CDATA[x]]></name>"),
-    ("<password><![CDATA[pw]]]]><![CDATA[>w1</password><id>5</id>", "<password>%s</password><id>5</id>"),
-    # A closing tag too many hides nothing twice, and closed sections beside an element are no fault.
-    ("<token><![CDATA[p<w1</token><id>5</id></token>", "<token>%s</token><id>5</id></token>"),
-    ("<token><![CDATA[6]]><b/>7</token>", "<token><![CDATA[6]]><b/>7</token>"),
+    # Only the element's own closing tag ends it: the second of these has none.
+    ("<token>5<b/></token><token><![CDATA[6]]></b>", "<token>%s</token><token>%s"),
+    # A section that is never closed hides to the end of the text, the closing tag it may hold
+    # included: that tag is text of the section, and the answer may have been cut off.
+    ("<password><![CDATA[pw1</password><id>5</id>", "<password>%s"),
+    ("<password><![CDATA[pw1]]</password><name><![CDATA[x]]></name>", "<password>%s"),
+    ("<password><![CDATA[p<w1</b></password><id>5</id>", "<password>%s"),
+    ("<password><![CDATA[p<w1]]</password><name><![CDATA[x]]></name>", "<password>%s"),
+    ("<password><![CDATA[pw]]]]><![CDATA[>w1</password><id>5</id>", "<password>%s"),
+    ("<token><![CDATA[p<w1</token><id>5</id></token>", "<token>%s"),
+    # Closed sections beside an element are no fault.
+    ("<token><![CDATA[6]]><b/>7</token>", "<token>%s</token>"),
 ])
 def test_a_sensitive_element_is_hidden_whole_however_its_cdata_is_written(text, shown):
     shown = shown.replace("%s", MASK)
@@ -371,6 +369,149 @@ def record_and_request_body(text):
     exchange = tc.Exchange("collect_url", None, 1, 0, "POST", "https://h.example/x",
                            [("Content-Type", "text/xml")], text.encode())
     return [result["records"][0]["text"], tc.public_exchange(exchange, frozenset(), NONE)["request"]["body"]]
+
+
+@pytest.mark.parametrize("text, shown", [
+    # Other elements, their attributes and all: as a JSON field of such a name is hidden.
+    ("<token><value>SEC1</value></token>", "<token>%s</token>"),
+    ("<r><user>bob</user><token><value>SEC1</value></token><id>5</id></r>",
+     "<r><user>bob</user><token>%s</token><id>5</id></r>"),
+    ("<r>\n <password>\n  <a>SEC1</a>\n  <b>SEC2</b>\n </password>\n <id>5</id>\n</r>",
+     "<r>\n <password>%s</password>\n <id>5</id>\n</r>"),
+    ('<token><v k="SEC1">SEC2</v><w k="SEC3"/></token>', "<token>%s</token>"),
+    ("<tokens><t>SEC1</t><t>SEC2</t></tokens><id>5</id>", "<tokens>%s</tokens><id>5</id>"),
+    ("<secret><password>SEC1</password><user>SEC2</user></secret><id>5</id>", "<secret>%s</secret><id>5</id>"),
+    ("<password>abc<id>5</id></password>", "<password>%s</password>"),
+    ('<s:Token a="1"><s:v>SEC1</s:v></s:Token ><id>5</id>', '<s:Token a="1">%s</s:Token ><id>5</id>'),
+    # An element of the same name inside it: hidden up to its own closing tag, not the first.
+    ("<password>a<password>b</password>SEC1</password><id>5</id>", "<password>%s</password><id>5</id>"),
+    ('<token><token a="x/>y">1</token>SEC1</token><id>5</id>', "<token>%s</token><id>5</id>"),
+    ("<token><token/>SEC1</token><id>5</id>", "<token>%s</token><id>5</id>"),
+    ('<token><token a="1>2" />SEC1</token><id>5</id>', "<token>%s</token><id>5</id>"),
+    # One of another sensitive name that is never closed ends with the element it stands in.
+    ("<token>a<password>SEC1</token><id>5</id>", "<token>%s</token><id>5</id>"),
+    # A closing tag in a comment, a CDATA section or an instruction does not end the element.
+    ("<password><!-- c -->SEC1</password><id>5</id>", "<password>%s</password><id>5</id>"),
+    ("<token><!-- </token> -->SEC1</token><id>5</id>", "<token>%s</token><id>5</id>"),
+    ("<token><v><![CDATA[a</token>SEC1]]></v></token><id>5</id>", "<token>%s</token><id>5</id>"),
+    ("<token><?x </token> ?>SEC1</token><id>5</id>", "<token>%s</token><id>5</id>"),
+    ("<token><!-- <token> --><v>SEC1</v></token><id>5</id>", "<token>%s</token><id>5</id>"),
+    # An element inside a section of a harmless one is read as before, its children now hidden too.
+    ("<r><![CDATA[<s><token><v>SEC1</v></token></s>]]><id>5</id></r>",
+     "<r><![CDATA[<s><token>%s</token></s>]]><id>5</id></r>"),
+    # HTML reads "<token />" as an opening tag: two such names whose closing tags cross become one mask.
+    ("<token /><secret />SEC1</token>SEC2</secret><id>5</id>", "<token />%s</secret><id>5</id>"),
+    # However long its opening tag is: the mask shortens this one, so that SEC1 would be in the part
+    # of the text that is shown. And whatever letter its name begins with.
+    ('<token password="' + "x" * 2100 + '"><v>SEC1</v></token><id>5</id>',
+     '<token password="%s">%s</token><id>5</id>'),
+    ("<\u8a8d\u8a3cToken><v>SEC1</v></\u8a8d\u8a3cToken><id>5</id>",
+     "<\u8a8d\u8a3cToken>%s</\u8a8d\u8a3cToken><id>5</id>"),
+    # HTML's "<token />" again: a closing tag in a comment is not its own, the one behind that is, and
+    # so is one in the comment it stands in itself, or in a comment that is never closed.
+    ("<token />SEC1<!-- </token> -->SEC2</token><id>5</id>", "<token />%s</token><id>5</id>"),
+    ("<!-- a --><!-- <token />SEC1</token> --><id>5</id>", "<!-- a --><!-- <token />%s</token> --><id>5</id>"),
+    ("<token />SEC1<!-- </token><id>5</id>", "<token />%s</token><id>5</id>"),
+    ("<token />SEC1<!-- a --></token><id>5</id>", "<token />%s</token><id>5</id>"),
+    # A comment in a section that is never closed is text of that section.
+    ("<token /><![CDATA[SEC1<!--</token>--><id>5</id>", "<token />%s</token>--><id>5</id>"),
+    # There the closing tag may be text too, so the last one ends the element.
+    ("<token /><![CDATA[SEC1<!--</token>SEC2--></token><id>5</id>", "<token />%s</token><id>5</id>"),
+    # In HTML embedded in a section, a comment or an instruction the closing tag is that of the empty
+    # one there, whatever empty ones of its name stand before that part, or in an earlier one.
+    ("<r><token /><id>5</id><html><![CDATA[<token />SEC1</token>]]></html></r>",
+     "<r><token /><id>5</id><html><![CDATA[<token />%s</token>]]></html></r>"),
+    ("<r><h><![CDATA[<token />a]]></h><h><![CDATA[<token />SEC2</token>]]></h></r>",
+     "<r><h><![CDATA[<token />a]]></h><h><![CDATA[<token />%s</token>]]></h></r>"),
+    ("<r><token /><id>5</id><!-- <token />SEC1</token> --><id>6</id></r>",
+     "<r><token /><id>5</id><!-- <token />%s</token> --><id>6</id></r>"),
+    ("<r><token /><id>5</id><?x <token />SEC1</token> ?><id>6</id></r>",
+     "<r><token /><id>5</id><?x <token />%s</token> ?><id>6</id></r>"),
+    # The same without the space before the slash.
+    ("<token/>SEC1</token><id>5</id>", "<token/>%s</token><id>5</id>"),
+    ("<r><token/><id>5</id><html><![CDATA[<s:token/>SEC1</s:token>]]></html></r>",
+     "<r><token/><id>5</id><html><![CDATA[<s:token/>%s</s:token>]]></html></r>"),
+    # The one before the part still waits for its own closing tag, and one closing tag ends all that
+    # are open where it stands.
+    ("<token />SEC1<!-- <token />SEC2</token> -->SEC3</token><id>5</id>", "<token />%s</token><id>5</id>"),
+    ("<token />SEC1<token />SEC2</token><id>5</id></token>", "<token />%s</token><id>5</id></token>"),
+    # An element that is never closed takes the first of them with it.
+    ("<token />SEC1<token />SEC2<secret>SEC3</token>", "<token />%s"),
+    # A quoted value that ends before an element does not stretch its mask back.
+    ('password:"SEC0" and <token><v>SEC1</v></token>', 'password:"%s" and <token>%s</token>'),
+    # A quote opened in one element and closed in the next: what stands between them stays.
+    ('<token>password:"</token> keep <token>"SEC1</token>', "<token>%s</token> keep <token>%s</token>"),
+])
+def test_a_sensitive_element_is_hidden_with_all_it_holds(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+@pytest.mark.parametrize("value", [
+    "SECRET", '"SECRET"', "'SECRET'", '"SECRET', "  SECRET  ", "\n SECRET\n",
+    "a<SECRET", "a>SECRET", "a&b;SECRET", "a=SECRET", "a, SECRET",
+    "%53ECRET%26SECRET", "&#83;ECRET&amp;SECRET", "U0VDUkVU==",
+])
+@pytest.mark.parametrize("where", [
+    "%s", "<v>%s</v>", '<v k="%s"/>', "<v k='%s'>x</v>", "<![CDATA[%s]]>", "<!-- %s -->", "<?x %s ?>",
+    "<v>password: %s</v>", "<v>user=%s</v>", "<v>/x?page=2&amp;sig=%s</v>", '<v>{"k": "%s"}</v>',
+    "<v>k=%s&p=1</v>", "<password>%s</password>",
+])
+def test_a_secret_anywhere_inside_a_sensitive_element_is_hidden_however_it_is_written(where, value):
+    inside = "<token>" + where.replace("%s", value)
+    assert record_and_request_body("<id>5</id>%s</token><id>6</id>" % inside) == \
+        ["<id>5</id><token>%s</token><id>6</id>" % MASK] * 2
+    # The same, never closed.
+    assert record_and_request_body("<id>5</id>" + inside) == ["<id>5</id><token>%s" % MASK] * 2
+
+
+@pytest.mark.parametrize("text", [
+    # An empty element holds nothing: what follows it reads as before, a later closing tag of the
+    # same name included.
+    "<token/><id>5</id><token></token><id>6</id>",
+    "<token /><id>5</id><token></token>",
+    '<token a="/>" /><id>5</id>',
+    # Also when its closing tag stands in a comment, a CDATA section or an instruction further on.
+    "<r><token /><id>5</id><!-- </token> --><id>6</id></r>",
+    '<r><token a="1"/><id>5</id><n><![CDATA[</token>]]></n><id>6</id></r>',
+    "<r><token /><id>5</id><?x </token> ?><!-- </token> --><id>6</id></r>",
+    "<r><token /><!--</token>--><id>5</id></r>",
+    "<r><token/><id>5</id><!-- </token> --><id>6</id></r>",
+    # Nor does it make a form of the text, whose first field would be named "<token/>a".
+    "<token/>a=5",
+    "<r><token /><id>5</id><token /><id>6</id><!-- </token> --><id>7</id></r>",
+    # Nothing stands between the two tags.
+    "<token /></token><id>5</id>",
+    # A harmless name, whatever it holds.
+    "<name><value>abc</value><!-- </name> --></name>",
+])
+def test_an_element_that_holds_nothing_sensitive_is_shown_as_it_is(text):
+    assert record_and_request_body(text) == [text] * 2
+
+
+def test_an_empty_element_with_a_long_attribute_hides_nothing_after_it():
+    text = '<token password="%s"/><id>5</id>'
+    assert record_and_request_body(text % ("x" * 2100)) == [text % MASK] * 2
+
+
+def test_a_closing_tag_that_ended_one_element_does_not_end_an_empty_one_before_it():
+    text = "<token /><id>5</id><token>SEC1</token><id>6</id>"
+    assert record_and_request_body(text) == ["<token /><id>5</id><token>%s</token><id>6</id>" % MASK] * 2
+
+
+@pytest.mark.parametrize("head, shown", [
+    # The value's closing quote stands in the element: hidden without it, the value would be shown
+    # from its start to the element. The quote before </token> is the pair rule's, which closes what
+    # it found open.
+    ('password:"', 'password:"%s"</token>'),
+    ('"password": "', '"password": "%s"</token>'),
+    ("'password'='", "'password'='%s'</token>"),
+    # A harmless name keeps its value: only the element is hidden.
+    ('note:"', 'note:"SEC0>SEC1<token>%s</token>'),
+])
+def test_a_quoted_value_whose_end_stands_in_a_sensitive_element_is_hidden_with_it(head, shown):
+    text = head + "SEC0>SEC1<token>SEC2<b/>" + head[-1] + "SEC3</token>"
+    # A leading word keeps the text from being read as JSON.
+    assert record_and_request_body("x " + text) == ["x " + shown.replace("%s", MASK)] * 2
 
 
 @pytest.mark.parametrize("text, shown", [
@@ -402,9 +543,23 @@ def record_and_request_body(text):
     ("<r><user>bob</user><password>p1</password><token>SEC1", "<r><user>bob</user><password>%s</password><token>%s"),
     ("HTTP said <secret>SEC1 and more", "HTTP said <secret>%s"),
     ("<r><password />x<token>SEC1", "<r><password />x<token>%s"),
-    # The open element stands in the quoted value of a pair: hidden before the pair rule it would
-    # take the closing quote, and SEC0 would show.
-    ('password:"SEC0>SEC1<token>SEC2</pass"SEC3', 'password:"%s"SEC3'),
+    # The open element stands in the quoted value of a pair, and takes its closing quote: the value
+    # is hidden from its start, or SEC0 would show.
+    ('password:"SEC0>SEC1<token>SEC2</pass"SEC3', 'password:"%s"'),
+    # Never closed, although other tags follow: it cannot be told from a cut-off answer.
+    ("<password>abc<id>5", "<password>%s"),
+    # Only a text read as a form, and the tag it begins with, has had a value after "=" hidden.
+    ("<password>=SEC1 <b/>", "<password>%s"),
+    ("a=1&x=<token>=SEC1<b/>", "a=1&x=<token>%s"),
+    ("<password>SEC1=x&k=<b/>", "<password>%s"),
+    ("<r><password>SEC1<id>5</id></r>", "<r><password>%s"),
+    ("send <token> in the <b>header</b>", "send <token>%s"),
+    ("<token>5<b/></b>", "<token>%s"),
+    ("<token><v>SEC1</v></Token><id>5</id>", "<token>%s"),
+    ("<password><![CDATA[a</password>SEC1", "<password>%s"),
+    ("<password><!-- </password><id>5</id>", "<password>%s"),
+    # Also when it is only named in a comment or a CDATA section: it is read as text there too.
+    ("<r><!-- send <token> here --><id>5</id></r>", "<r><!-- send <token>%s"),
 ])
 def test_a_sensitive_element_the_text_stops_in_is_hidden_to_the_end(text, shown):
     assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
@@ -437,6 +592,11 @@ def test_a_cut_off_element_is_hidden_however_its_value_is_written(opening, value
     "<a><![CDATA[n]]></a><password>=SECRETVALUE</password>",
     "HTTP said <token>SECRETVALUE</token> and more",
     '<token:Password a="1,2">SECRETVALUE</token:Password>',
+    "<r><token><value>SECRETVALUE</value></token><id>5</id></r>",
+    "<password>a<password>b</password>SECRETVALUE</password><id>5</id>",
+    "<password><!-- </password> -->SECRETVALUE</password>",
+    "<token><v><![CDATA[a</token>SECRETVALUE]]></v></token>",
+    "<tokens><t k='SECRETVALUE'/><t k='SECRETVALUE'/></tokens>",
 ])
 def test_a_document_cut_at_any_point_shows_no_part_of_its_secret(document):
     parts = [word[i:i + 3] for word in ("SECRET", "VALUE") for i in range(len(word) - 2)]
@@ -450,8 +610,6 @@ def test_a_document_cut_at_any_point_shows_no_part_of_its_secret(document):
     "<password>", "<password>\n", "<token />\n", "<r><password />x", "<a><token />done</a>",
     # A harmless name.
     "<name>abc",
-    # An element that holds other elements is left as it is, cut off or not.
-    "<password>abc<id>5", "<password>abc<id>5</id></password>",
 ])
 def test_text_with_nothing_cut_off_in_a_sensitive_element_is_shown_as_it_is(text):
     assert record_and_request_body(text) == [text] * 2
@@ -587,13 +745,40 @@ def test_half_a_surrogate_pair_in_a_link_does_not_break_the_answer():
     'a:"' + "&token:'" * 100000,
     '?token="a' * 100000 + '\\"',
     '?token=\\"a' * 100000,
-    # The search for an element the text stops in: many open before a long tail, in plain text and
-    # in a closing tag that never ends; and many inside one long run of sections that a tag follows,
-    # so that none of them ends the search.
+    # Elements the text stops in: many open before a long tail, in plain text and in a closing tag
+    # that never ends; and many inside one long run of sections that a tag follows.
     "<token>a<" * 60000 + " " * 500000,
     "<token><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000 + "<b/>",
     "<token>a</token" * 70000,
-], ids=range(31))
+    # The search for an element's own closing tag: many of one name inside each other, closed or one
+    # short; comments never closed; many empty names and a closing tag for one; and an element after
+    # which the pairs are looked at again.
+    "<token>" * 60000 + "</token>" * 60000,
+    "<token>" * 60000 + "</token>" * 59999,
+    "<token><!--" * 80000,
+    "".join("<token%d/>" % n for n in range(60000)) + "</token0>" * 60000,
+    "<token/><token>a</token>" * 40000 + "</token>" * 40000,
+    "<token>a</token>" * 80000 + "token='a",
+    'password:"a' + "<token>b</token>" * 60000 + '"',
+    "<token>" + "<token " + '""' * 400000 + ">",
+    "<token />" + "a" * 500000 + "<token />" * 50000,
+    # A prefix that is a sensitive word makes no element by its name, so only the search for what
+    # the text stops in reads these: many before a long tail, and many inside one run of sections.
+    "<token:Value>a<" * 60000 + " " * 500000,
+    "<token:Value><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000 + "<b/>",
+    # Empty elements whose closing tag stands in one of many comments, closed or not, and long tags.
+    "<token />" + "<!-- </token> -->" * 60000,
+    "<token />" + "<!-- </token>" * 80000,
+    "".join("<token%d />" % n for n in range(40000)) + "".join("<!-- </token%d> -->" % n for n in range(40000)),
+    "<token " + "a" * 1000000,
+    ("<token " + "a='1' " * 1500) * 100 + ">",
+    # Many empty elements of one name before many comments that each hold one with a closing tag; and
+    # before one that is never closed and many closing tags.
+    "<token />" * 60000 + "<!-- <token />a</token> -->" * 40000,
+    "<token />" * 60000 + "<secret>" + "</token>" * 60000,
+    # The same before a comment that is never closed and many closing tags.
+    "<token />" * 60000 + "<!--" + "a</token>" * 60000,
+], ids=range(50))
 def test_masking_links_in_hostile_text_takes_linear_time(text):
     # CPU time, not the clock: the longest of these needs a few seconds of work, and on a host
     # busy with other runs the wait for a core took it past the limit. A scan that is not

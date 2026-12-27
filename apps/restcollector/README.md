@@ -1099,16 +1099,30 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
-   space; a value in quotes, to its closing quote) and of an element
-   `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+   space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
    In such a pair a `,`, `;`, `&`, `}`, `]`, `<` or `>` in a value that is not in quotes can end it
    too, and what follows is then shown: all of a value that begins with one. A value on
    the line after its name is shown.
-   When the text stops before such an element is closed, as in an answer that was cut off, everything
-   after its opening tag is `********`, a half-written closing tag included. A sensitive name in angle
-   brackets in ordinary text is read the same way: `send <token> as a header` is shown as
-   `send <token>********` when no other tag follows. A text without spaces that begins with such a tag
-   and a `=`, as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden.
+
+   In text that is neither JSON nor a form, all that an XML element of a sensitive name holds is one
+   `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
+   field of that name hides all it holds. A namespace prefix is not part of the element's name
+   (`<s:Token>` is a `Token`). `<token><value>abc</value></token>` is shown as `<token>********</token>`, and a
+   list inside `<tokens>` is hidden whole. The element's own opening tag, attributes included, is
+   read as the rest of the text is, and `<token/>` and `<token></token>` hold nothing. The element
+   ends at its own closing tag: not at that of an element of the same name inside it, nor at one
+   written in a comment, a CDATA section or a `<?...?>` instruction. Where a text closes a `<token/>`
+   all the same, as HTML can, what stands between is hidden: `<token/>abc</token>` is shown as
+   `<token/>********</token>`.
+
+   An element of such a name that is never closed is hidden to the end of the text, also when other
+   tags follow it, since it cannot be told from an answer that was cut off. That includes one whose
+   closing tag is half written or in another case, or stands in a comment or CDATA section that is
+   never closed. The same goes for a sensitive name in angle brackets that nothing closes in ordinary
+   text, a comment or a CDATA section: `send <token> in the <b>header</b>` is shown as
+   `send <token>********`. A text without spaces or closing tags that begins with such a tag and a `=`,
+   as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
+   element inside another sensitive element ends with that one, and what follows is shown.
 
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
