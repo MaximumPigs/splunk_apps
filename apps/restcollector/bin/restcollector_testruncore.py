@@ -169,6 +169,10 @@ _PAIR = re.compile(r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
 # may stand between the two tags is in ``_mask_elements``.
 _ELEMENT_CLOSE = re.compile(r"</(?P<closes>[A-Za-z_][\w.:-]{0,199})\s*>")
 _ELEMENT_TAG = re.compile(r"<(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?>|" + _ELEMENT_CLOSE.pattern)
+# An opening tag as the other rules leave it: ``<token:Value a="1">`` reads as a pair, and is
+# ``<token:********>`` by the time ``_mask_unended`` sees it.
+_ELEMENT_OPEN = re.compile(r"<(?:(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?"
+                           r"|[A-Za-z_][\w.-]{0,199}:" + re.escape(MASK) + r"[^<>]{0,2000})>")
 _CDATA = "<![CDATA["
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
 # The start of a field of such a text whose value is in quotes, whatever its name is made of
@@ -358,10 +362,37 @@ def _mask_elements(text):
     return "".join(parts)
 
 
+def _mask_unended(text):
+    """``text`` with everything after the opening tag of a sensitive XML element replaced when the
+    text stops before the element's value does, as an answer that was cut off: in its plain text, in
+    a CDATA section, or inside the tag that follows them."""
+    # Where the value read last stops, and whether the text stops there too. An element that begins
+    # inside a value ends with it, so no part is read twice, however many elements hostile text opens.
+    end, cut = 0, False
+    # Only white space after the tag is no value: ``<token:Value/>`` and a line break is a whole text,
+    # and has lost its ``/`` to the pair rule.
+    first, last = len(text) - len(text.lstrip()), len(text.rstrip())
+    for opened in _ELEMENT_OPEN.finditer(text):
+        tag, start = opened.group("tag"), opened.end()
+        if tag is not None and not sensitive(tag.rpartition(":")[2]):
+            continue
+        # ``<token />`` holds nothing, and a text that is ``<token>=abc&page=2`` was a form: its value is
+        # hidden by now. After another tag it is XML, where a ``;`` or ``&`` is part of the value.
+        if text[start - 2] == "/" or (opened.start() == first and text.startswith("=" + MASK, start)):
+            continue
+        if start >= end:
+            end = text.find("<", start)
+            end = _sections_end(text, end) if end >= 0 else len(text)
+            cut = text.find(">", end) < 0
+        if cut and start < last:
+            return text[:start] + MASK
+    return text
+
+
 def _mask_loose(text):
     """Text that is neither JSON nor a form: the value of every ``key: value`` / ``key=value`` pair
     and of every XML element whose name is sensitive replaced, and of every such parameter of a
-    link."""
+    link; and everything after the opening tag of such an element that the text stops in."""
     def pair(match):
         key = match.group("dkey") or match.group("skey") or match.group("bkey")
         if not sensitive(key):
@@ -369,7 +400,9 @@ def _mask_loose(text):
         quote = match.group("value")[:1]
         return match.group("head") + (quote + MASK + quote if quote in ("\"", "'") else MASK)
     # Links last: before the pairs, ``token='a b'`` would lose its opening quote and show ``b'``.
-    return _mask_links(_PAIR.sub(pair, _mask_elements(text)))
+    # An element that is cut off after those: hidden first, it would take the closing quote of a
+    # value it stands in, and the start of that value would show.
+    return _mask_unended(_mask_links(_PAIR.sub(pair, _mask_elements(text))))
 
 
 def _mask_string(text, redactor):

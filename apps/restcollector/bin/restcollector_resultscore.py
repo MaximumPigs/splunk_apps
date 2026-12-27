@@ -93,7 +93,8 @@ def mask_headers(pairs, allowed, redactor):
     pairs = list(pairs or ())
     cut = len(pairs) > MAX_HEADERS_SHOWN
     for name, value in pairs[:MAX_HEADERS_SHOWN]:
-        name = redact_text(_printable(name), redactor)
+        # Masked before it is cut: the start of a longer secret would not be found.
+        name = _printable(redact_text(name, redactor))
         text = MASK
         if name.lower() in ALLOWED_HEADERS or name.lower() in allowed:
             text = redact_text(value if isinstance(value, str) else str(value), redactor)

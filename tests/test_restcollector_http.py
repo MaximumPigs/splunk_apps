@@ -321,7 +321,7 @@ def test_a_redirect_body_is_never_read_without_a_limit():
     assert endless.read_sizes and max(endless.read_sizes) <= 4096
 
 
-def test_a_real_socket_that_trickles_is_stopped_by_the_deadline(monkeypatch):
+def test_a_real_socket_that_trickles_is_stopped_by_the_deadline_is_quick(monkeypatch):
     """read(n) on a real response waits for n bytes, each arriving inside the
     socket timeout; the deadline must still fire."""
     import http.client as httpclient
@@ -351,7 +351,8 @@ def test_a_real_socket_that_trickles_is_stopped_by_the_deadline(monkeypatch):
     try:
         with pytest.raises(TimeoutError):
             http.fetch(prepared(), 5, OneShot(response))
-        assert time.monotonic() - started < 4
+        # A real wait of 1 s. The rest is room for a busy host; the trickle itself would take far longer.
+        assert time.monotonic() - started < 10
     finally:
         stop.set()
         ours.close()

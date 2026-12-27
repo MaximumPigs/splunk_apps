@@ -210,8 +210,9 @@ the next one would not pick up what a cancelled one had selected.
 ### Which apps get vetted
 
 Steps 3 to 5 run only for apps with a changed file under `apps/<app>/`, so one
-app's PR does not resubmit every other app to AppInspect. Every app is vetted
-instead when:
+app's PR does not resubmit every other app to AppInspect. A moved or renamed
+file counts at both its old and its new path, so the app it left is vetted too,
+as long as that app still exists. Every app is vetted instead when:
 
 - the run was started by hand (**Run workflow**, `workflow_dispatch`);
 - a shared file changed: `scripts/package_app.py`, `scripts/changed_apps.py`,

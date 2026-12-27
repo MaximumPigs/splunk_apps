@@ -1053,10 +1053,16 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    and every token, refresh token, Basic credential, assertion and signature the run learned is
    replaced by `********` wherever it appears: in the URL and query, headers (even a shown
    one), request body, response headers, sample records, notes and messages, including its
-   URL-encoded, JSON-escaped and base64 forms (the base64 also of the other two, and a chain of
+   URL-encoded, JSON-escaped, XML-escaped (`&amp;`, `&#38;`, `&#x26;`), base64 and hex forms. Whichever
+   characters the server escapes, each is read, also when one escape stands inside another (XML in
+   a JSON field, say), up to two deep. The base64 is also that of the
+   URL-encoded and JSON-escaped forms and of its own base64, and hex is found in lower or
+   upper case. So is a chain of
    `urlencode`, `base64` and `json` that a template applies to a secret, `${token}` or
-   `${password}`, as in `${secret:key|base64|base64}`). A secret of any length is hidden, even one to three
-   characters, so a test of an account with a very short secret may show a lot of `********`.
+   `${password}`, as in `${secret:key|base64|base64}`. The lines of a Google service account's
+   private key, which is never sent, are looked for only as they are, URL-encoded, JSON-escaped and
+   in base64. A secret of any length is
+   hidden, even one to three characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
    cannot show a value that holds a secret: step 1 still applies. `capture_response_headers` uses this
@@ -1066,8 +1072,17 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
-   `:`, the rest of the line, so `Authorization: Bearer abc` hides both words) and of an element
+   `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
+   space; a value in quotes, to its closing quote) and of an element
    `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+   In such a pair a `,`, `;`, `&`, `}`, `]`, `<` or `>` in a value that is not in quotes can end it
+   too, and what follows is then shown: all of a value that begins with one. A value on
+   the line after its name is shown.
+   When the text stops before such an element is closed, as in an answer that was cut off, everything
+   after its opening tag is `********`, a half-written closing tag included. A sensitive name in angle
+   brackets in ordinary text is read the same way: `send <token> as a header` is shown as
+   `send <token>********` when no other tag follows. A text without spaces that begins with such a tag
+   and a `=`, as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden.
 
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
@@ -1761,7 +1776,7 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   endpoint never returns one (an answer holds `password_set` and the names of the secrets). Secrets and tokens of four or more
   characters are replaced by `********` in every `restcollector.log` line and in
   every event's text before it is written, including their URL-encoded, JSON-escaped,
-  base64 and Basic-credential forms (also a chain of `urlencode`, `base64` and `json` that a
+  XML-escaped, base64, hex and Basic-credential forms (also base64 of their base64, and a chain of `urlencode`, `base64` and `json` that a
   template applies to a secret, `${token}` or `${password}`); a secret of one to three characters
   is not masked.
 * **Reading an account** is one request for that stanza's exact name, and **reading a secret** one

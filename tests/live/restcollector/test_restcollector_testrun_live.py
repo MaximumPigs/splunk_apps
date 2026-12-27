@@ -169,6 +169,23 @@ def test_a_token_in_a_link_of_a_record_is_hidden_and_the_rest_of_the_link_shown(
     assert marker not in json.dumps(answer)
 
 
+def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rccut")
+    shown = "<q><user>bob</user><password>%s" % MASK
+    # The mock echoes the body as a JSON string, and that string alone is the record: it is not
+    # JSON to the masking (it starts with a quote), so it is read as text, as a cut XML answer is.
+    # Its closing quote stands after the opening tag, so it is hidden with the value.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": "<q><user>bob</user><password>%s" % marker})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["body"] == shown, sent["request"]
+    assert [r["text"] for r in answer["records"]] == ['"' + shown], answer["records"]
+    assert marker not in json.dumps(answer)
+
+
 def test_a_range_is_taken_as_given(splunk, mock_url):
     answer = post_test(splunk, settings={"collect_url": "%s/records?total=2" % mock_url, "data_field": "items"},
                       earliest=1700000000, latest="1700003600")

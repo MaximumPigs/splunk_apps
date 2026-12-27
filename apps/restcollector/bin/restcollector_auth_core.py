@@ -31,8 +31,8 @@ Rules that run through the module:
 * Every error here has fixed text (``safe_text``). None holds a password, a
   token, a header value or any part of a response.
 * Every secret, token and credential header that is read or built is
-  registered with the ``Redactor``, which masks it (and its URL-encoded and JSON
-  forms, and the base64 of each) in each log record and each event.
+  registered with the ``Redactor``, which masks it (and its URL-encoded, JSON and
+  XML forms, its hex, and its base64) in each log record and each event.
 * The Google key's private key, the signed JWT and the access token are
   registered with the ``Redactor`` before anything is sent, and the signer is
   this module's own standard-library code (no third-party library).
@@ -42,8 +42,10 @@ Rules that run through the module:
 """
 
 import base64
+import bisect
 import hashlib
 import hmac
+import html.entities
 import json
 import logging
 import math
@@ -496,22 +498,98 @@ class AccountStoreError(AuthError):
 
 # --------------------------------------------------------------- redaction
 
+def _lower_escapes(text):
+    """``text`` with its percent escapes in lower case (``%2f``), which a server may answer with."""
+    return re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), text)
+
+
+# What an answer can write in place of a character. Which characters a server escapes, and which of
+# the spellings it takes, is its own choice, so a value is looked for in the text as these read it
+# too, and never by a list of spellings. Each pattern reads a character of the text once: any number
+# of leading zeros costs no more than its length.
+_XML_REFERENCE = re.compile(r"&(?:#0*([1-9][0-9]{0,6})|#[xX]0*([1-9a-fA-F][0-9a-fA-F]{0,5})|([A-Za-z][A-Za-z0-9]{1,31}));")
+_JSON_ESCAPE = re.compile(r'\\(?:u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|["\\/bfnrt])')
+# The same after a backslash that is no part of the JSON, which would else pair with the first of it.
+_JSON_AFTER_BACKSLASH = re.compile(r"(?<!\\)\\(?=\\(?:\\\\)*(?!\\))|" + _JSON_ESCAPE.pattern)
+_PERCENT_ESCAPE = re.compile(r"%[0-7][0-9a-fA-F]|%[c-fC-F][0-9a-fA-F](?:%[89abAB][0-9a-fA-F]){1,3}")
+
+
+def _referred(match):
+    """The character of an XML or HTML reference: ``&amp;``, ``&#38;``, ``&#038;``, ``&#x26;``."""
+    decimal, hexadecimal, name = match.groups()
+    if name:
+        return html.entities.html5.get(name + ";", match.group())
+    number = int(decimal) if decimal else int(hexadecimal, 16)
+    return chr(number) if number <= 0x10FFFF else match.group()
+
+
+# The lone backslash is the one before the JSON (_JSON_AFTER_BACKSLASH), and stays.
+_JSON_CHARACTERS = {"\\": "\\", "\\\\": "\\", '\\"': '"', "\\/": "/", "\\b": "\b", "\\f": "\f", "\\n": "\n", "\\r": "\r",
+                    "\\t": "\t"}
+
+
+def _json_escaped(match):
+    # Any other is a \u escape, or two that json joins into one character.
+    return _JSON_CHARACTERS.get(match.group()) or json.loads('"%s"' % match.group())
+
+
+def _percent_escaped(match):
+    try:
+        return bytes.fromhex(match.group().replace("%", "")).decode("utf-8")
+    except UnicodeDecodeError:
+        return match.group()
+
+
+_ESCAPES = ((_XML_REFERENCE, _referred), (_JSON_ESCAPE, _json_escaped),
+            (_JSON_AFTER_BACKSLASH, _json_escaped), (_PERCENT_ESCAPE, _percent_escaped))
+# How many escapes inside one another are read: an event is JSON text, so XML in a field of it, or
+# JSON in a string of it, is escaped twice.
+_ESCAPE_DEPTH = 2
+
+
+def _spans_before(text, pattern, read, spans):
+    """``spans`` of what ``pattern.sub(read, text)`` gave, as spans of ``text``. One that starts or
+    ends inside what an escape stands for takes the whole escape."""
+    starts, escapes, shift = [], [], 0
+    for match in pattern.finditer(text):
+        start = match.start() - shift
+        length = len(read(match))
+        starts.append(start)
+        escapes.append((start + length, match.start(), match.end()))
+        shift = match.end() - start - length
+
+    def place(at):
+        """Where the character at ``at`` comes from: (start, end)."""
+        index = bisect.bisect_right(starts, at) - 1
+        if index < 0:
+            return at, at + 1
+        read_end, start, end = escapes[index]
+        return (start, end) if at < read_end else (end + at - read_end, end + at - read_end + 1)
+    return [(place(start)[0], place(end - 1)[1]) for start, end in spans]
+
+
 class Redactor(object):
     """Masks registered values in text. ``add`` takes a value and registers
-    the forms it can take in a URL, in JSON and in base64 (of each of those)."""
+    the forms it can take in a URL, in JSON, in hex and in base64 (of itself, of
+    its URL and JSON forms, and of its own base64). ``redact`` finds each of them
+    also where the text holds it escaped as XML, JSON or a URL does."""
 
     def __init__(self, min_length=MIN_REDACT_LENGTH):
         # A log keeps the default (a 1-3 character value would mask half of every line); the
         # test run shows what a person reads and passes 1, so no secret of any length is shown.
         self._min = min_length
-        self._values = set()
-        self._pattern = None
+        self.clear()
 
     def clear(self):
         self._values = set()
-        self._pattern = None
+        self._respelled = set()  # those of the values that are looked for in escaped text too
+        self._pattern = self._respelled_pattern = None
 
-    def add(self, value):
+    def add(self, value, respelled=True):
+        """Register ``value``. ``respelled`` False leaves out its hex, its base64 twice and
+        the lower-case escapes, and looks for the rest only in the text as it stands: for the lines
+        of a private key, which never leaves the app, so no API can answer with another spelling of
+        them, and each costs time on every record."""
         if not isinstance(value, str) or len(value) < self._min:
             return
         forms = {
@@ -528,8 +606,9 @@ class Redactor(object):
             pass
         # The template's base64 filter, alone or after urlencode or json, and an API that echoes
         # what it was sent: base64 is trivially reversed, so each form is masked in base64 too, and
-        # in the percent-encoded spelling of that base64 (=, + and / in a URL). One level only: a
-        # deeper chain is reported by the template (SecretResolver.encoded).
+        # in the percent-encoded spelling of that base64 (=, + and / in a URL). A deeper chain is
+        # reported by the template (SecretResolver.encoded), but for the value's own base64 twice,
+        # and its hex, which an API can answer with whatever it was sent.
         for form in list(forms):
             try:
                 encoded = base64.b64encode(form.encode("utf-8")).decode("ascii")
@@ -539,28 +618,43 @@ class Redactor(object):
                 continue
             forms.add(encoded)
             forms.add(urllib.parse.quote(encoded, safe=""))
+        if respelled:
+            # A form's + for a space, where the server escapes fewer characters than quote_plus does.
+            forms.add(value.replace(" ", "+"))
+            try:
+                raw = value.encode("utf-8")
+            except UnicodeEncodeError:
+                pass  # as above: no bytes, so no hex and no base64 of them
+            else:
+                twice = base64.b64encode(base64.b64encode(raw)).decode("ascii")
+                forms.update((raw.hex(), raw.hex().upper(), twice, urllib.parse.quote(twice, safe="")))
+            # Read as an escape too, but not where a lone % before it takes its first characters.
+            forms |= {_lower_escapes(form) for form in forms}
         forms = {form for form in forms if len(form) >= self._min}
-        if forms <= self._values:
+        if forms <= (self._respelled if respelled else self._values):
             return
         self._values |= forms
-        # Longest first, so a header value is masked whole rather than leaving
-        # the scheme word of "Bearer <token>" half-masked.
-        self._pattern = re.compile("(?=(" + "|".join(
-            re.escape(form) for form in sorted(self._values, key=len, reverse=True)) + "))")
+        if respelled:
+            self._respelled |= forms
+        self._pattern = None
 
     @property
     def active(self):
-        return self._pattern is not None
+        return bool(self._values)
 
     def redact(self, text):
-        if self._pattern is None or not isinstance(text, str):
+        if not self._values or not isinstance(text, str):
             return text
-        # Every occurrence is found, also one that starts inside another (a lookahead does not
-        # consume the text), and the overlapping ones are masked as one: "abcd1234" and "1234wxyz"
-        # in "abcd1234wxyz" must not leave "wxyz" shown. Two that only touch stay two masks.
+        # Built on first use, not by each add: a service account's key is registered line by line,
+        # and compiling every value again for each took seconds of a run.
+        if self._pattern is None:
+            self._pattern = self._compiled(self._values)
+            self._respelled_pattern = (self._pattern if self._respelled == self._values
+                                       else self._compiled(self._respelled))
+        # Overlapping occurrences are masked as one: "abcd1234" and "1234wxyz" in "abcd1234wxyz"
+        # must not leave "wxyz" shown. Two that only touch stay two masks.
         spans = []
-        for match in self._pattern.finditer(text):
-            start, end = match.start(), match.start() + len(match.group(1))
+        for start, end in sorted(self._found(text)):
             if spans and start < spans[-1][1]:
                 if end > spans[-1][1]:
                     spans[-1][1] = end
@@ -576,11 +670,47 @@ class Redactor(object):
         out.append(text[at:])
         return "".join(out)
 
+    @staticmethod
+    def _compiled(forms):
+        """A pattern that finds each of ``forms``, or None when there is none."""
+        if not forms:
+            return None
+        # Longest first, so a header value is masked whole rather than leaving
+        # the scheme word of "Bearer <token>" half-masked.
+        return re.compile("(?=(" + "|".join(
+            re.escape(form) for form in sorted(forms, key=len, reverse=True)) + "))")
+
+    def _found(self, text):
+        """The (start, end) of every registered form in ``text``: as it stands, and as it reads
+        with its escapes replaced by the characters they stand for."""
+        found, seen = [], {text}
+        # (a reading of the text, the steps that led to it: the text before each, and its escape)
+        readings = [(text, ())]
+        for depth in range(_ESCAPE_DEPTH + 1):
+            deeper = []
+            for reading, steps in readings:
+                # A lookahead does not consume the text, so one that starts inside another is found.
+                pattern = self._respelled_pattern if steps else self._pattern
+                spans = [(match.start(), match.end(1)) for match in pattern.finditer(reading)]
+                if spans:
+                    for step in reversed(steps):
+                        spans = _spans_before(*step, spans)
+                    found.extend(spans)
+                if depth == _ESCAPE_DEPTH or self._respelled_pattern is None:
+                    continue
+                for escape, read in _ESCAPES:
+                    plain = escape.sub(read, reading)
+                    if plain not in seen:
+                        seen.add(plain)
+                        deeper.append((plain, steps + ((reading, escape, read),)))
+            readings = deeper
+        return found
+
 
 class SecretResolver(object):
     """What a template's ``${secret:<name>}`` calls: it returns the secret, and the template
     reports each encoding it applied to a secret, a token or a password (``encoded``), so a
-    chain such as ``|base64|base64`` is masked too, which the redactor's one level cannot see."""
+    chain such as ``|base64|base64|base64`` is masked too, which the redactor cannot guess."""
 
     def __init__(self, resolve, register):
         self._resolve = resolve
@@ -2086,12 +2216,9 @@ class AuthSession(object):
         except (ValueError, KeyError, TypeError, RecursionError):
             return
         if isinstance(pem, str):
-            self._redactor.add(pem)
-            self._redactor.add(pem.strip())
             lines = _pem_lines(pem)
-            for line in lines:
-                self._redactor.add(line)
-            self._redactor.add("".join(lines))
+            for part in [pem, pem.strip()] + lines + ["".join(lines)]:
+                self._redactor.add(part, respelled=False)
 
     def _google_start(self):
         # Read from the store each time (a replaced key is picked up) and checked

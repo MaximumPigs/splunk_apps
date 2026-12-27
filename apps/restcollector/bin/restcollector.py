@@ -603,7 +603,7 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
     failed = records = pages = 0
     method = "GET"
     for number, item in enumerate(items, 1):
-        label = discovercore.item_label(item, number, total)
+        label = discovercore.ItemLabel(item, number, total, (run.redactor or redactor).redact)
         progress.item = label
         try:
             missing = discovercore.missing_fields(item, list(discover.uses))
