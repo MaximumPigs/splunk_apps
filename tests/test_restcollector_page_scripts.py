@@ -228,6 +228,31 @@ def test_the_harness_names_what_it_lacks_and_the_file_to_add_it_to(node, tmp_pat
     assert "add it to tests/js/restcollector_page_harness.js" in named[0]
 
 
+@pytest.mark.parametrize("selector", ['a[href*="x"]', ".rc-table-wrap > table"], ids=["attribute", "child"])
+def test_the_harness_names_a_probe_selector_it_cannot_parse(node, tmp_path, selector):
+    # Probes are read on beforeExit, where an exception made Node fire it again for ever, so the
+    # run hung until the timeout instead of naming the gap (#390).
+    with pytest.raises(AssertionError, match="stub selector engine cannot parse") as failure:
+        run_page(node, tmp_path, "inputs", probe=[selector])
+    assert selector in str(failure.value)
+
+
+def test_the_harness_names_a_config_it_cannot_use(node, tmp_path):
+    # It exited 0 with no result and no message, so the test failed on a missing file instead.
+    with pytest.raises(AssertionError, match=r"(?s)the harness itself failed.*forEach is not a function"):
+        run_page(node, tmp_path, "inputs", steps="not a list")
+
+
+def test_the_harness_reports_an_error_in_a_promise_callback(node, tmp_path):
+    # The other side of the start-up check: an error in a page's promise callback is the page's, so
+    # it is listed in a result that is still written, not taken for the harness's own failure.
+    script = tmp_path / "late_error.js"
+    script.write_text("require(['jquery'], function () {"
+                      " Promise.resolve().then(function () { notDefinedAnywhere(); }); });", encoding="utf-8")
+    page = run_page(node, tmp_path, "inputs", scripts=[str(script)])
+    assert any("notDefinedAnywhere is not defined" in e for e in page["errors"]), page["errors"]
+
+
 def test_every_view_with_a_script_is_in_the_page_table():
     """A new view that runs script would otherwise go untested."""
     views = {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(VIEWS_DIR, "*.xml"))
