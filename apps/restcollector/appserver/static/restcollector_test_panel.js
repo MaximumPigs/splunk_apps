@@ -335,9 +335,9 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
     }
 
     // options: $host, $form (the form's element, to see where focus goes), schema, live, request() -> {body, account}
-    // | {refused: 'sentence'} (account is the collector's account name), fieldFor(setting, text) marks the form's
-    // field a 400 names, reveal(setting) opens the form's section that holds it. Returns {markChanged, destroy,
-    // isRunning}.
+    // | {refused: 'sentence', pointsAt: 'settings' | 'json'} (account is the collector's account name; pointsAt is what
+    // the sentence sends the person to), fieldFor(setting, text) marks the form's field a 400 names, reveal(setting)
+    // opens the form's section that holds it. Returns {markChanged, refusalMended, destroy, isRunning}.
     function attach(options) {
         var schema = options.schema;
         var live = options.live;
@@ -347,6 +347,7 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
         var changedWhileRunning = false;
         var movedAway = false;      // focus left the Test section while the test ran
         var lastAccount = '';
+        var pointsAt = '';          // what the shown refusal points at: 'times', 'settings', 'json' or ''
         var announced = false;      // the page's status line or alert holds what this section said
         var $section = el('fieldset', 'rc-section rc-test-section');
         $section.append(el('legend', 'rc-legend', 'Test run'), el('p', 'rc-section-help', HELP));
@@ -378,13 +379,20 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             inputs[which].$hint.text(text);
             inputs[which].$error.text('');
             inputs[which].$input.attr('aria-invalid', 'false');
+            if (!inputs.earliest.$error.text() && !inputs.latest.$error.text()) { dropRefusal('times'); }
         }
 
         $.each(['earliest', 'latest'], function (i, which) {
             inputs[which].$input.on('input', function () { showHint(which); });
         });
 
+        // A refusal that points at marked fields or a list goes with them; any other message stays.
+        function dropRefusal(kind) {
+            if (pointsAt === kind) { setError(''); }
+        }
+
         function setError(text, fix) {
+            pointsAt = '';
             $error.empty();
             if (text) {
                 $error.append(el('p', 'rc-test-error-text', text));
@@ -560,6 +568,7 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             setError('The test did not run: ' + (range.problems.earliest && range.problems.latest
                 ? 'Earliest and Latest need attention.' : (range.problems.earliest ? 'Earliest needs attention.'
                     : 'Latest needs attention.')));
+            pointsAt = 'times';
             inputs[first].$input.focus();
             return null;
         }
@@ -571,7 +580,11 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             var range = timesOrRefuse();
             if (!range) { return; }
             var asked = options.request();
-            if (asked.refused) { setError(asked.refused); return; }
+            if (asked.refused) {
+                setError(asked.refused);
+                pointsAt = asked.pointsAt || '';
+                return;
+            }
             var body = $.extend({}, asked.body, range);
             running = true;
             changedWhileRunning = false;
@@ -594,6 +607,8 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
                 if (running) { changedWhileRunning = true; }
                 if (shown) { $results.find('.rc-test-stale').text(STALE); }
             },
+            // What a refusal pointed at is gone: 'settings' (no setting a test asks for is marked) or 'json' (its list).
+            refusalMended: dropRefusal,
             // The form closed: an answer that arrives later draws nothing.
             destroy: function () {
                 // Nothing a test said ("Testing...", its outcome) is left above the list once its form is gone.

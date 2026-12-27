@@ -57,10 +57,27 @@ see "Troubleshooting".
 
 ## Pages
 
-The app has two pages, in this order in its navigation; **Inputs** is the default. Both follow
-your Splunk light or dark theme and can be used with the keyboard. A default or hint shown in an
-empty box is in the muted colour of the help text, so it does not read as something typed. They
-call the app's REST endpoints with your own session, so Splunk decides what you may do.
+The app has two pages, in this order in its navigation; **Inputs** is the default. Both can be
+used with the keyboard. A default or hint shown in an empty box is in the muted colour of the help
+text, so it does not read as something typed. They call the app's REST endpoints with your own
+session, so Splunk decides what you may do.
+
+Both pages follow the theme set in your Splunk account preferences: **Light**, **Dark** or
+**Default System Theme**. With **Default System Theme**, which is also what an account that has
+never chosen a theme has, they take the light or dark setting of your operating system or browser.
+Splunk does not do this for the app's pages by itself, so when it draws one in the other theme, the
+page reloads itself once with `?theme=light` or `?theme=dark` in the address, *before* it loads any
+data. If the operating system's setting changes while a page is open, the page keeps its theme, so
+that nothing you have typed is lost, and takes the new one when it is next loaded.
+
+The links between the app's own pages carry the same `?theme=`: the two pages in Splunk's app bar,
+the app title and **Add an account** on the collector form. Moving between pages therefore needs no
+reload (the first page you move to after the operating system's setting has changed reloads once).
+The first page you open from elsewhere, such as a bookmark without `?theme=`, can still show a
+light screen before it reloads in dark. A link is updated as the page loads and again when you
+point at it, focus it or click it. Links to other apps and to Splunk's own pages are left alone, and
+so are all links when the app cannot tell which theme you want: your preference cannot be read or
+holds some other value, or the browser does not say which setting to follow.
 
 **Inputs** (`/app/restcollector/inputs`) lists every `restcollector://` collector you can see, in
 any app: name, URL host, interval ("Every 5 minutes"), index, account, app, whether it is enabled,
@@ -109,6 +126,9 @@ table below and in messages) and its help text.
   unless the retry type is `disabled`, and the two state expressions when saved state is on.
   Settings you typed for a type you then switch away from come back if you switch back, but are
   not saved: a new collector is created without them, and a saved edit blanks them in the stanza.
+* The two verb lists have no default. While no verb is chosen they show **Choose a verb** (**Choose a
+  discover verb** for the discover request), and **Save** and **Test** ask for one before anything is
+  sent.
 * What you type is checked as you type, against the same settings file the input reads
   (`appserver/static/restcollector_collector_schema.json`), with the same words the server uses
   (`request_timeout: must be a whole number of seconds from 1 to 300`). Save with a problem sends
@@ -378,6 +398,12 @@ A value with an unpaired surrogate (a JSON `\ud800` with no partner) cannot be s
 so it is refused before the request: the run fails naming the setting and the position of the
 placeholder (for a discovered item, only that item fails). Inside a JSON string `|json` writes
 it as `\ud800` instead, so it is sent.
+
+A parameter or header whose own name or value holds one, for example as the escape `\ud800` in
+the JSON you type, is refused when the collector is saved: `collect_params: entry 1: the value
+must not contain an unpaired surrogate (a character that cannot be encoded)`. A paging
+parameter's name (`offset_field`, `limit_field`, `page_field`, `size_field` and their
+`discover_` copies) that holds one is refused too.
 
 The time filters need epoch seconds and fail the run with a clear message
 otherwise. A `strftime` pattern is at most 64 characters and may use only
@@ -1073,16 +1099,30 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
-   space; a value in quotes, to its closing quote) and of an element
-   `<name>value</name>`, its value being text, CDATA sections or both; a query string's `;` separates fields as `&` does.
+   space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
    In such a pair a `,`, `;`, `&`, `}`, `]`, `<` or `>` in a value that is not in quotes can end it
    too, and what follows is then shown: all of a value that begins with one. A value on
    the line after its name is shown.
-   When the text stops before such an element is closed, as in an answer that was cut off, everything
-   after its opening tag is `********`, a half-written closing tag included. A sensitive name in angle
-   brackets in ordinary text is read the same way: `send <token> as a header` is shown as
-   `send <token>********` when no other tag follows. A text without spaces that begins with such a tag
-   and a `=`, as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden.
+
+   In text that is neither JSON nor a form, all that an XML element of a sensitive name holds is one
+   `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
+   field of that name hides all it holds. A namespace prefix is not part of the element's name
+   (`<s:Token>` is a `Token`). `<token><value>abc</value></token>` is shown as `<token>********</token>`, and a
+   list inside `<tokens>` is hidden whole. The element's own opening tag, attributes included, is
+   read as the rest of the text is, and `<token/>` and `<token></token>` hold nothing. The element
+   ends at its own closing tag: not at that of an element of the same name inside it, nor at one
+   written in a comment, a CDATA section or a `<?...?>` instruction. Where a text closes a `<token/>`
+   all the same, as HTML can, what stands between is hidden: `<token/>abc</token>` is shown as
+   `<token/>********</token>`.
+
+   An element of such a name that is never closed is hidden to the end of the text, also when other
+   tags follow it, since it cannot be told from an answer that was cut off. That includes one whose
+   closing tag is half written or in another case, or stands in a comment or CDATA section that is
+   never closed. The same goes for a sensitive name in angle brackets that nothing closes in ordinary
+   text, a comment or a CDATA section: `send <token> in the <b>header</b>` is shown as
+   `send <token>********`. A text without spaces or closing tags that begins with such a tag and a `=`,
+   as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
+   element inside another sensitive element ends with that one, and what follows is shown.
 
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
@@ -1739,6 +1779,13 @@ check the key and its `hmac_key_encoding`, `hmac_string_to_sign`, and this host'
 last-run record from the node that serves it; when they differ, the page cannot see it (see
 "Logging", Last run). Search `restcollector.log` instead.
 
+**"... holds a character that cannot be sent".** The run's failure line holds `a setting, a stored
+secret or a value from the API holds a character that cannot be sent, such as an unpaired
+surrogate ...`. Values are checked where they come in, with a message that says what is wrong; this
+line is the last resort for one that got through. Look for an unpaired surrogate (a JSON `\ud800`
+with no partner) in the collector's and the account's settings and stored secrets, and in the API's
+answer.
+
 **The pages show an error and a Retry button.** The first install registers the app's endpoints with
 splunkd, which takes a splunkd restart (see "Deployment").
 
@@ -1760,6 +1807,9 @@ change applies to runs that start after it is saved, without a restart. A value 
 the four, or a setting that cannot be read, leaves Info and writes one warning. The REST endpoints'
 audit lines (who enabled, cloned or deleted what) are always written at Info, whatever the level.
 Only `admin` and `sc_admin` can change it (`metadata/default.meta`).
+
+A character that has no UTF-8 form (an unpaired surrogate) is written to the log as `\ud800`, so
+the line that holds it is kept, in the input's lines and in the endpoints'.
 
 **Last run.** Each run leaves a small record (when it finished, whether it worked, its record and
 page counts, or the reason it failed) in the input's checkpoint directory

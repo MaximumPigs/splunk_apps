@@ -1052,3 +1052,30 @@ def test_a_clock_that_is_not_a_number_is_not_running(now):
 @pytest.mark.parametrize("value", [None, 5, b"x", ["x"], {"a": 1}])
 def test_a_marker_that_is_not_text_is_not_running(value):
     assert core.decode_running(value, 1100) is False
+
+
+def test_a_value_that_cannot_be_encoded_is_described_in_plain_words_without_the_value():
+    value = "secret-7f3a" + chr(0xD800)
+    with pytest.raises(UnicodeEncodeError) as caught:
+        value.encode("utf-8")
+    text = core.describe_error(caught.value)
+    assert "a character that cannot be sent" in text and "settings and secrets" in text
+    assert "secret-7f3a" not in text and "UnicodeEncodeError" not in text
+
+
+# undefined raises UnicodeError itself, not the decode subclass; punycode does on Python 3.9.
+@pytest.mark.parametrize("charset", ["undefined", "punycode"])
+def test_a_character_set_that_cannot_decode_the_body_is_a_response_error(charset):
+    with pytest.raises(core.ResponseError) as caught:
+        core.decode_body(b"[1]", "application/json; charset=" + charset)
+    assert str(caught.value) == ("the response is not valid text in its character set "
+                                 "(the declared one)")
+
+
+@pytest.mark.parametrize("error, text", [
+    (OSError(), "a network error occurred (OSError)"),
+    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+     "an unexpected error occurred (UnicodeDecodeError)"),
+    (KeyError("x"), "an unexpected error occurred (KeyError)")])
+def test_only_an_encoding_failure_is_described_as_a_character_that_cannot_be_sent(error, text):
+    assert core.describe_error(error) == text

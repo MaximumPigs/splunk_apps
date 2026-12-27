@@ -144,6 +144,8 @@ def _field(raw, name, default):
     if len(text) > MAX_FIELD_NAME_LENGTH:
         raise SettingError(name, "must be at most %d characters" % MAX_FIELD_NAME_LENGTH)
     _check_chars(name, text)
+    if core.has_surrogate(text):
+        raise SettingError(name, core.UNPAIRED)
     return text
 
 

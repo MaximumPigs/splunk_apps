@@ -32,7 +32,6 @@ Must remain valid on Python 3.9 as well as 3.13.
 
 import json
 import logging
-import logging.handlers
 import os
 import sys
 
@@ -44,33 +43,13 @@ from splunk.persistconn.application import PersistentServerConnectionApplication
 
 import restcollector_accounts as account_store  # noqa: E402
 import restcollector_accountscore as accountscore  # noqa: E402
-import restcollector_auth_core as auth_core  # noqa: E402
+import restcollector_log as app_log  # noqa: E402
 import restcollector_statecore as statecore  # noqa: E402
 
 logger = logging.getLogger("restcollector.accounts_endpoint")
-LOG_FILE = "restcollector.log"
-LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 UNEXPECTED = ("The accounts endpoint hit an unexpected error. See restcollector.log on the "
               "search head.")
 PREFIX = "restcollector/accounts"
-
-
-def _configure_logging():
-    """Log to restcollector.log beside the input's own lines; idempotent."""
-    if logger.handlers:
-        return
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    log_dir = os.path.join(os.environ.get("SPLUNK_HOME", ""), "var", "log", "splunk")
-    try:
-        handler = logging.handlers.RotatingFileHandler(
-            os.path.join(log_dir, LOG_FILE), maxBytes=5 * 1024 * 1024, backupCount=2,
-            encoding="utf-8")
-    except OSError:
-        handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter(LOG_FORMAT))
-    handler.addFilter(auth_core.RedactingFilter(auth_core.Redactor()))
-    logger.addHandler(handler)
 
 
 def management_uri(request):
@@ -96,7 +75,7 @@ class AccountsHandler(PersistentServerConnectionApplication):
 
     def __init__(self, command_line, command_arg):
         PersistentServerConnectionApplication.__init__(self)
-        _configure_logging()
+        app_log.configure_endpoint(logger)
 
     def handle(self, in_string):
         try:

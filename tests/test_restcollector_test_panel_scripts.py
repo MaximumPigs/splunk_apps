@@ -15,8 +15,8 @@ import pytest
 import restcollector_testruncore as tc
 from test_restcollector_collector_form_scripts import (  # noqa: F401
     URL, answers, fill, form, one, shown)
-from test_restcollector_collector_json_scripts import TOGGLE, json_text, open_json, type_json
-from test_restcollector_page_scripts import PROXY, failures, node, posts, probe, texts
+from test_restcollector_collector_json_scripts import COLLECTORS, TOGGLE, doc, json_text, open_json, type_json
+from test_restcollector_page_scripts import PROXY, error, failures, node, posts, probe, texts
 from test_restcollector_testruncore import NONE, exchange, redactor
 
 TESTRUN = PROXY + "testrun"
@@ -416,6 +416,25 @@ def test_an_earliest_that_cannot_be_read_stops_the_test_and_the_field_says_why(n
     page = drive(node, tmp_path, [fill("#rc-test-earliest", text), TEST, fill("#rc-test-earliest", "-1h")])
     assert probe(page, "#rc-test-earliest")[0]["attrs"]["aria-invalid"] == "false"
     assert texts(page, ".rc-test-field-error")[0] == ""
+    assert texts(page, ".rc-test-error") == [""]
+    # With both wrong, the sentence stays until the second is mended too.
+    both = [fill("#rc-test-earliest", text), fill("#rc-test-latest", "y"), TEST, fill("#rc-test-earliest", "-1h")]
+    page = drive(node, tmp_path, both)
+    assert texts(page, ".rc-test-error") == ["The test did not run: Earliest and Latest need attention."]
+    page = drive(node, tmp_path, both + [fill("#rc-test-latest", "now")])
+    assert texts(page, ".rc-test-error") == [""]
+
+
+def test_mending_a_time_or_a_setting_leaves_the_failure_of_a_test_that_ran(node, tmp_path):
+    for mend in (fill("#rc-test-earliest", "-1h"), fill("#rc-f-request_timeout", "31")):
+        page = drive(node, tmp_path, [TEST, mend], post_answers={TESTRUN: error("The test could not start.", 500)})
+        assert texts(page, ".rc-test-error")[0].startswith("The test could not start.")
+    # Also when a refusal of the page's own came before it: what that one pointed at is not this one's.
+    for field, mended in (("#rc-test-earliest", "-1h"), ("#rc-f-request_timeout", "31")):
+        steps = [fill(field, "x"), TEST, fill(field, mended), TEST, fill(field, mended)]
+        page = drive(node, tmp_path, steps, post_answers={TESTRUN: error("The test could not start.", 500)})
+        assert len(sent_tests(page)) == 1
+        assert texts(page, ".rc-test-error")[0].startswith("The test could not start.")
 
 
 def test_an_earliest_not_before_latest_is_refused_and_both_bad_times_are_named(node, tmp_path):
@@ -454,6 +473,39 @@ def test_in_the_json_view_text_that_is_not_valid_sends_nothing_and_lists_the_pro
     bad = json.dumps({"name": "x", "settings": {"collect_url": "http://plain", "request_timeout": "999"}})
     page = drive(node, tmp_path, open_json(type_json(bad), TEST), fill_url=False, probe=[".rc-json-problems li"])
     assert sent_tests(page) == [] and len(probe(page, ".rc-json-problems li")) == 2
+
+
+# A refused test, then what a person does next: the sentence beside Test stays only while what it points at does.
+TO_FORM = {"click": "#rc-view-form"}
+SAVE = {"click": ".rc-save"}
+BAD, GOOD = (type_json(doc("n", {"interval": value})) for value in ("0", "60"))
+MARKED = "The test did not run: one field needs attention. Each is marked below."
+LISTED = "The test did not run: the JSON needs attention."
+REFUSED_IN_FORM = [fill("#rc-f-name", "n"), fill("#rc-f-interval", "0"), TEST]
+REFUSED_IN_JSON = [{"click": TOGGLE}, BAD, TEST]
+
+
+@pytest.mark.parametrize("steps,said,marked", [
+    (REFUSED_IN_FORM, MARKED, True),
+    (REFUSED_IN_FORM + [{"click": TOGGLE}, GOOD, TO_FORM], "", False),
+    (REFUSED_IN_FORM + [{"click": TOGGLE}, BAD, TO_FORM], MARKED, True),
+    # Only the name is wrong now, and a test does not ask for it.
+    (REFUSED_IN_FORM + [{"click": TOGGLE}, type_json(doc("-n", {"interval": "60"})), TO_FORM], "", False),
+    (REFUSED_IN_FORM + [{"click": TOGGLE}, GOOD, SAVE], "", False),
+    (REFUSED_IN_FORM + [{"click": TOGGLE}, BAD, SAVE], "", False),
+    (REFUSED_IN_JSON, LISTED, False),
+    (REFUSED_IN_JSON + [GOOD, TO_FORM], "", False),
+    (REFUSED_IN_JSON + [GOOD, SAVE], "", False),
+    (REFUSED_IN_JSON + [SAVE], "", False),
+], ids=["form", "form-json-mended", "form-json-still-bad", "form-json-bad-name", "form-json-save", "form-json-save-bad",
+        "json", "json-mended", "json-save", "json-save-bad"])
+def test_a_refused_tests_sentence_goes_when_the_marks_or_the_list_it_points_at_go(node, tmp_path, steps, said, marked):
+    page = drive(node, tmp_path, steps, post_answers={COLLECTORS: error("The server is busy.", 503)},
+                 probe=["#rc-f-interval-error"])
+    assert page["errors"] == [], failures(page)
+    assert sent_tests(page) == []
+    assert texts(page, ".rc-test-error") == [said]
+    assert bool(texts(page, "#rc-f-interval-error")[0]) is marked
 
 
 def test_in_the_json_view_a_name_problem_does_not_stop_a_test(node, tmp_path):

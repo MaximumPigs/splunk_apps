@@ -35,7 +35,7 @@ prose, wrap them in backticks so no renderer mistakes them for a tag.
 The listing claims only what apps/restcollector/README.md says: the same
 numbers and the same message text. Change both together.
 
-Last reviewed against app version 1.23.11.
+Last reviewed against app version 1.23.15.
 
 
 ===============================================================================
@@ -127,7 +127,10 @@ DETAILS  (Markdown)
 
 **MaximumPigs REST API Collector Add-on** collects data from an HTTPS REST API
 on a schedule and indexes it, one event per record. It adds the `restcollector`
-modular input and two pages, **Inputs** and **Configuration**.
+modular input and two pages, **Inputs** and **Configuration**. The pages follow the
+light or dark theme chosen in your Splunk account preferences; with Default
+System Theme, the choice an account that never picked a theme has, they follow
+the light or dark setting of your operating system or browser.
 
 ### Where data goes
 

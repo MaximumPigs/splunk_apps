@@ -307,7 +307,17 @@ def check_https_url(url, setting="collect_url"):
     return url
 
 
+UNPAIRED = "must not contain an unpaired surrogate (a character that cannot be encoded)"
+
+
+def has_surrogate(text):
+    """Half a surrogate pair: JSON and settings can hold one, and UTF-8 has no bytes for it."""
+    return any("\ud800" <= char <= "\udfff" for char in text)
+
+
 def _check_text_chars(setting, text, what):
+    if has_surrogate(text):
+        raise SettingError(setting, "%s %s" % (what, UNPAIRED))
     for char in text:
         if char in "\r\n\x00":
             raise SettingError(setting, "%s must not contain a line break or NUL character" % what)
@@ -566,9 +576,8 @@ def parse_settings(raw, item_fields=False, prefix="collect", authentication="non
     if "\x00" in body:
         raise SettingError(body_name, "must not contain a NUL character")
     # A lone surrogate passes every check above and then cannot be sent: UTF-8 has no bytes for it.
-    if any("\ud800" <= char <= "\udfff" for char in body):
-        raise SettingError(body_name, "must not contain an unpaired surrogate (a character that "
-                                      "cannot be encoded)")
+    if has_surrogate(body):
+        raise SettingError(body_name, UNPAIRED)
     compile_template(body, body_name, roots=roots, item_fields=item_fields)
 
     params = parse_pairs(_text(raw, params_name), params_name, roots, item_fields)
@@ -863,7 +872,7 @@ def decode_body(body, content_type):
         return body.decode(charset)
     except LookupError:
         raise ResponseError("the response declares a character set that is not known")
-    except UnicodeDecodeError:
+    except UnicodeError:  # not only UnicodeDecodeError: idna, punycode and undefined raise the base class
         raise ResponseError("the response is not valid text in its character set (%s)"
                             % ("UTF-8" if charset == "utf-8-sig" else "the declared one"))
 
@@ -1176,6 +1185,13 @@ def _describe(exc):
         return "the connection was closed before the response was complete"
     if isinstance(exc, http.client.HTTPException):
         return "the response was not valid HTTP"
+    if isinstance(exc, UnicodeEncodeError):
+        # The last resort: each value is meant to be refused by name where it enters. Fixed text:
+        # the exception holds the value, which can be a secret.
+        return ("a setting, a stored secret or a value from the API holds a character that cannot "
+                "be sent, such as an unpaired surrogate (a JSON \\ud800 with no partner); look for "
+                "it in the collector's and the account's settings and secrets, and in the API's "
+                "answer")
     if isinstance(exc, OSError):
         return "a network error occurred (%s)" % type(exc).__name__
     return "an unexpected error occurred (%s)" % type(exc).__name__

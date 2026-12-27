@@ -1754,7 +1754,7 @@ def extract_token(auth, response):
         raise AuthError("token_from_header: the sign-in response has no such header")
     try:
         text = response.body.decode(core._charset(response.content_type))
-    except (UnicodeDecodeError, LookupError):
+    except (UnicodeError, LookupError):  # undefined raises the base class, as in core.decode_body
         raise AuthError("the sign-in response is not valid text")
     if not auth.token_attribute:
         return _checked_token(text.strip())

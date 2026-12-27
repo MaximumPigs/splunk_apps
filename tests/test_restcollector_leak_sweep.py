@@ -452,7 +452,6 @@ NOT_IN_A_LINK = 'no link holds <, > or " unencoded: the link ends there'
 ONE_LINE = "after : the value is read on its own line, so one on the next line is shown (README, What is hidden)"
 ENDS_A_VALUE = ("in text that is neither JSON nor a form , ; & } ] < and > end a value, because another "
                 "field or tag may follow (README, What is hidden)")
-TAG_INSIDE = "only an element of text and CDATA is hidden; a raw < is not text (the same as a child element)"
 NOT_XML = "a double quote closes an attribute written in double quotes: what follows it is not XML"
 
 # (container, way of writing) -> (the places that show the value, why that is accepted)
@@ -480,7 +479,6 @@ for writing in ("starting with &", "holding &", "holding ;", "holding ,", "holdi
                 "with &amp;", "as character references"):
     for container in ("key: value", "key=value"):
         EXCEPTIONS[container, writing] = (TEXTS, ENDS_A_VALUE)
-EXCEPTIONS["XML text", "holding <"] = (TEXTS, TAG_INSIDE)
 for writing in ("double-quoted", "holding a double quote"):
     EXCEPTIONS["XML attribute", writing] = (TEXTS, NOT_XML)
 

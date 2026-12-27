@@ -186,6 +186,20 @@ def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_u
     assert marker not in json.dumps(answer)
 
 
+def test_xml_that_nests_a_secret_in_a_token_element_is_shown_with_all_it_holds_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcnest")
+    shown = "<q><user>bob</user><token>%s</token><id>5</id></q>" % MASK
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": "<q><user>bob</user><token><value>%s</value></token><id>5</id></q>" % marker})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["body"] == shown, sent["request"]
+    assert [r["text"] for r in answer["records"]] == ['"%s"' % shown], answer["records"]
+    assert marker not in json.dumps(answer)
+
+
 def test_a_range_is_taken_as_given(splunk, mock_url):
     answer = post_test(splunk, settings={"collect_url": "%s/records?total=2" % mock_url, "data_field": "items"},
                       earliest=1700000000, latest="1700003600")

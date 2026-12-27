@@ -18,7 +18,9 @@ import pytest
 from playwright.sync_api import expect
 
 import restcollector_sa_testkeys as sa_keys
-from splk.sandbox import modinput_name, new_name
+from splk import ui as splk_ui
+from splk import ux
+from splk.sandbox import modinput_name, new_name, write_user_prefs
 
 from restcollector_ui_helpers import APP, SCHEME, is_disabled
 
@@ -265,6 +267,61 @@ def test_the_headers_a_test_shows_sit_in_advanced_and_say_their_rule_beside_the_
     shot(page, "collector-form-safe-headers")
     _field(page, "safe_headers").fill("X-Request-Id, Retry-After")
     expect(page.locator("#rc-f-safe_headers-error")).to_have_text("")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_verb_not_yet_chosen_shows_as_none_and_get_is_picked_first_time(
+        web, sandbox, inputs, target, shot, page_log, theme):
+    """A real list: picking the word it already shows fires nothing, so it must not show one that is not held.
+
+    The page follows the signed-in user's saved theme, so a throwaway admin holds each one."""
+    name = _new_name(sandbox)
+    user, password = sandbox.create_user(roles=["admin"], label="rcui_verb_theme")
+    write_user_prefs(sandbox.client, user, {"theme": theme})
+    try:
+        page = web.new_user_page(user, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    assert ("rc-dark" in (page.locator(ROOT).get_attribute("class") or "").split()) == (theme == "dark")
+    page.locator(ROOT + " .rc-add").click()
+    _field(page, "name").fill(name)
+    _field(page, "collect_url").fill(URL)
+    _field(page, "index").fill(target.test_index)
+    _field(page, "interval").fill("3600")
+
+    # The discover request has a list of its own; it is looked at and put away again.
+    _field(page, "discover_type").select_option("http_request")
+    _field(page, "discover_method").select_option("other")
+    expect(_field(page, "discover_verb")).to_have_value("")
+    expect(_field(page, "discover_verb").locator("option:checked")).to_have_text("Choose a discover verb")
+    _field(page, "discover_type").select_option("none")
+
+    verb = _field(page, "collect_verb")
+    _field(page, "collect_method").select_option("other")
+    expect(verb).to_have_value("")
+    expect(verb.locator("option:checked")).to_have_text("Choose a verb")
+    verb.scroll_into_view_if_needed()
+    shot(page, "collector-form-verb-unchosen-%s" % theme)
+
+    page.locator(ROOT + " .rc-save").click()
+    refused = page.locator("#rc-f-collect_verb-error")
+    expect(refused).to_contain_text("collect_verb: is required when collect_method is other")
+    expect(verb).to_be_focused()
+    expect(verb).to_have_attribute("aria-invalid", "true")
+    expect(verb.locator("option:checked")).to_have_text("Choose a verb")
+    shot(page, "collector-form-verb-refused-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "collector-form-verb-refused-%s" % theme)
+    assert inputs(name) is None
+
+    verb.select_option("GET")
+    expect(refused).to_have_text("")
+    # The sentence above the form points at marked fields: it goes with the last of them.
+    expect(page.locator(ROOT + " .rc-form-error")).to_have_text("")
+    page.locator(ROOT + " .rc-save").click()
+    expect(_row(page, name)).to_have_count(1)
+    assert inputs(name)["collect_verb"] == "GET"
+    assert page_log(page).page_errors == []
 
 
 def test_cancel_asks_only_when_something_was_typed(open_view):

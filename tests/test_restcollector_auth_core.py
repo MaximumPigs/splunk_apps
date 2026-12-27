@@ -237,6 +237,15 @@ def test_extraction_failures_have_fixed_text(kind, body, words):
     assert body.decode("latin-1")[:12] not in info.value.safe_text or len(body) < 4
 
 
+# undefined raises UnicodeError itself, not the decode subclass; punycode does on Python 3.9.
+@pytest.mark.parametrize("charset", ["undefined", "punycode", "no-such-charset"])
+def test_a_sign_in_answer_its_character_set_cannot_decode_is_a_named_failure(charset):
+    with pytest.raises(auth.AuthError) as info:
+        auth.extract_token(parsed(**login()), response(
+            b"[1]", content_type="text/plain; charset=" + charset))
+    assert info.value.safe_text == "the sign-in response is not valid text"
+
+
 def test_a_missing_header_is_a_named_failure():
     a = parsed(**login(token_from_header="X-T"))
     with pytest.raises(auth.AuthError) as info:

@@ -618,6 +618,41 @@ def test_a_refusal_by_the_server_is_shown_above_save_and_the_json_is_kept(node, 
     assert probe(page, ".rc-save")[0]["disabled"] is False
 
 
+def test_json_put_back_after_a_refused_save_is_what_the_next_save_and_the_form_hold(node, tmp_path):
+    # The refused save had already put the edit into the form; the text first shown is then a change like any other.
+    first = values(form(node, tmp_path, "#edit=alpha-orders", steps=open_json(), probe=["#rc-json-text"]), "#rc-json-text")[0]
+    edited = json.loads(first)
+    was = edited["settings"]["interval"]
+    edited["settings"]["interval"] = "900"
+    steps = open_json(type_json(json.dumps(edited)), {"click": ".rc-save"}, type_json(first))
+    busy = {COLLECTORS: error("The server is busy.", 503)}
+    page = form(node, tmp_path, "#edit=alpha-orders", steps=steps + [{"click": ".rc-save"}], post_answers=busy)
+    assert page["errors"] == [], failures(page)
+    assert was != "900" and [body["settings"]["interval"] for body in sent(page)] == ["900", was]
+    page = form(node, tmp_path, "#edit=alpha-orders", steps=steps + [{"click": "#rc-view-form"}], post_answers=busy,
+                probe=["#rc-f-interval"])
+    assert values(page, "#rc-f-interval") == [was]
+
+
+@pytest.mark.parametrize("meanwhile", [[], [{"click": ".rc-save"}]], ids=["looked", "refused-save"])
+def test_json_that_was_not_edited_keeps_what_was_typed_for_a_type_not_chosen_now(node, tmp_path, meanwhile):
+    # The JSON does not list it, so reading the unedited text back into the form would blank it.
+    steps = [fill("#rc-f-name", "n"), fill("#rc-f-collect_url", URL), choose("#rc-f-pagination_type", "page_size"),
+             fill("#rc-f-size_field", "per_page"), choose("#rc-f-pagination_type", "none")]
+    page = form(node, tmp_path, steps=steps + open_json(*meanwhile, {"click": "#rc-view-form"}),
+                post_answers={COLLECTORS: error("The server is busy.", 503)}, probe=["#rc-f-size_field"])
+    assert page["errors"] == [], failures(page)
+    assert len(sent(page)) == len(meanwhile) and values(page, "#rc-f-size_field") == ["per_page"]
+
+
+def test_cancel_still_asks_after_a_refused_save_of_json_whose_text_alone_was_edited(node, tmp_path):
+    first = values(form(node, tmp_path, "#edit=alpha-orders", steps=open_json(), probe=["#rc-json-text"]), "#rc-json-text")[0]
+    page = form(node, tmp_path, "#edit=alpha-orders", confirm_result=False, probe=[".rc-form"],
+                steps=open_json(type_json(json.dumps(json.loads(first))), {"click": ".rc-save"}, {"click": ".rc-cancel"}),
+                post_answers={COLLECTORS: error("The server is busy.", 503)})
+    assert len(page["confirms"]) == 1 and len(probe(page, ".rc-form")) == 1
+
+
 def test_a_value_problem_in_a_json_that_reads_is_marked_at_its_field_in_the_form(node, tmp_path):
     page = form(node, tmp_path, steps=open_json(type_json(doc("n", {"interval": "0"})), {"click": "#rc-view-form"}),
                 probe=["#rc-f-interval-error", "#rc-f-interval", "#rc-json-error", ".rc-form-error"])
@@ -631,6 +666,10 @@ def test_a_value_problem_in_a_json_that_reads_is_marked_at_its_field_in_the_form
                                                 {"click": "#rc-view-form"}), probe=[".rc-form-error"])
     assert texts(page, ".rc-form-error") == [
         "The JSON is in the form but not saved: 2 fields need attention. Each is marked below."]
+    # Mended in the form, with nothing left marked, it goes.
+    page = form(node, tmp_path, steps=open_json(type_json(doc("n", {"interval": "0"})), {"click": "#rc-view-form"},
+                                                fill("#rc-f-interval", "60")), probe=[".rc-form-error"])
+    assert texts(page, ".rc-form-error") == [""]
     # A JSON that is fine says nothing, and a fixed one clears what was said.
     page = form(node, tmp_path, steps=open_json(type_json(doc("n", {"interval": "0"})), {"click": "#rc-view-form"},
                                                 {"click": TOGGLE}, type_json(doc("n", {"interval": "60"})),
@@ -679,3 +718,13 @@ def test_a_reader_has_no_json_view(node, tmp_path):
     page = form(node, tmp_path, "#edit=alpha-orders", answers_=answers(can_edit=False), probe=[".rc-tab", "#rc-json-text"])
     assert probe(page, ".rc-tab") == [] and probe(page, "#rc-json-text") == []
     assert "api.example.com/items" not in page["root_text"]
+
+
+def test_json_that_leaves_out_the_verb_comes_back_to_the_form_with_none_chosen_and_says_so(node, tmp_path):
+    text = doc("n", {"collect_method": "other"})
+    page = form(node, tmp_path, steps=open_json(type_json(text), {"click": "#rc-view-form"}),
+                probe=["#rc-f-collect_verb", "#rc-f-collect_verb option", "#rc-f-collect_verb-error"])
+    assert page["errors"] == [], failures(page)
+    assert values(page, "#rc-f-collect_verb") == [""]
+    assert texts(page, "#rc-f-collect_verb option")[0] == "Choose a verb"
+    assert texts(page, "#rc-f-collect_verb-error")[0].startswith("collect_verb: is required when collect_method is other")

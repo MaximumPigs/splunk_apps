@@ -34,7 +34,8 @@ def _row(page, stanza):
 
 
 def _theme_preference(page):
-    """The signed-in user's saved theme ("light", "dark" or None), read as the page's script reads it."""
+    """The theme the signed-in user's pages want ("light", "dark" or None), worked out as the page's
+    script does: "system default" asks the browser."""
     stored = page.evaluate(
         """async () => {
             const get = async (url) => {
@@ -49,8 +50,10 @@ def _theme_preference(page):
                               + "/user-prefs/data/user-prefs/general?output_mode=json")).theme;
         }"""
     )
-    text = str(stored or "").strip().lower()
-    return text if text in ("light", "dark") else None
+    if stored == "default_system_theme":
+        dark = page.evaluate("() => window.matchMedia('(prefers-color-scheme: dark)').matches")
+        return "dark" if dark else "light"
+    return stored if stored in ("light", "dark") else None
 
 
 # ------------------------------------------------------------------ the list
