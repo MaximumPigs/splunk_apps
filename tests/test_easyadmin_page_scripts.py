@@ -21,6 +21,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -5675,6 +5676,32 @@ def test_the_docs_name_every_column_of_the_settings_csv(node, tmp_path, path):
     bullets = [b for b in text.split("\n- ") if b.startswith("**Settings**: ")]
     assert len(bullets) == 1, len(bullets)
     assert [c for c in columns if "`%s`" % c not in bullets[0]] == []
+
+
+# The README's word for each button of App management's selection bar. Clear selection changes no object.
+BAR_VERBS = {"Move": "move", "Copy": "copy", "Edit permissions": "re-permission", "Disable": "disable",
+             "Enable": "enable", "Export...": "export", "Delete": "delete", "Clear selection": None}
+
+
+def test_the_readme_overview_lists_the_actions_of_the_selection_bar(node, tmp_path):
+    # Read from the drawn bar, so a button added or taken out cannot leave the overview behind unseen.
+    def bar_verbs(can_export):
+        model = apps_model()
+        model["can_export"] = can_export
+        page = run_page(node, tmp_path, "app_management", model=model,
+                        steps=[{"check": ".ea-object .ea-select"}], probe=[".ea-selection button"])
+        assert page["errors"] == [], failures(page)
+        return {BAR_VERBS[b["text"]] for b in page["probes"][".ea-selection button"]} - {None}
+
+    everyone = bar_verbs(False)
+    assert bar_verbs(True) - everyone == {"export"}, "export is the one action only some accounts get"
+    with io.open(os.path.join(REPO_ROOT, "apps", "easyadmin", "README.md"), encoding="utf-8") as handle:
+        bullets = [b for b in handle.read().split("\n- ") if b.startswith("**App management** shows")]
+    assert len(bullets) == 1, len(bullets)
+    bullet = " ".join(bullets[0].split())
+    listed = re.search(r"select several and (.+?) them", bullet).group(1)
+    assert set(re.split(r", | or ", listed)) == everyone
+    assert "`admin_all_objects` can also export" in bullet
 
 
 # ---------------------------------------------------------------- the theme on the app's own links

@@ -21,9 +21,11 @@ It has five pages:
   (or type one and copy it to the indexes you tick), review them, then save them all at once. It also creates and clones indexes. See
   [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
-  Drag objects between apps, or select several and move, copy, clone,
-  re-permission or delete them, then apply all the changes at once. Create a
-  new app, or clone one with copies of its objects, in the same way. A second tab,
+  Drag objects between apps, or select several and move, copy, re-permission,
+  disable, enable or delete them, then apply all the changes at once; not every
+  object allows every action. Create a new app, or clone one with copies of its
+  objects, in the same way. An account with `admin_all_objects` can also export
+  the objects it selects. A second tab,
   **Configuration precedence**, shows like btool which file every setting
   comes from and where apps set the same setting differently. See
   [App management](#app-management) and
