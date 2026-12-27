@@ -8349,10 +8349,14 @@ def imported_lines(page):
 
 
 def server_lines(model, tab_id):
-    """The lines and hover texts for what the endpoint itself answered."""
+    """The lines and hover texts for what the endpoint itself answered, under the roles that import
+    a role: what it reports for the others is inherited from nobody (item 376)."""
     tab = next(tab for tab in model["tabs"] if tab["id"] == tab_id)
+    importing = set(role["name"] for role in model["roles"] if role["imported_roles"])
     found = {}
     for role, fields in tab["values"].items():
+        if role not in importing:
+            continue
         for field, loaded in fields.items():
             imported = loaded["imported"]
             text = ", ".join(imported) if isinstance(imported, list) else imported
@@ -8410,22 +8414,19 @@ def test_an_import_staged_on_an_imported_role_reaches_its_importers(node, tmp_pa
         "*, prov_a, prov_b, prov_c", "*, prov_a")
 
 
-def test_unticking_a_roles_last_import_shows_what_a_role_that_imports_nothing_reports(node, tmp_path):
+def test_unticking_a_roles_last_import_takes_its_lines_away(node, tmp_path):
     steps = imports("lead", "analyst", on=False)
-    lines = imported_lines(imported_page(node, tmp_path, steps + [RESOURCES]))
-    assert of_role(lines, "lead") == {
-        "srchJobsQuota": after_save("0", "8"), "rtSrchJobsQuota": after_save("0", "12"),
-        "srchDiskQuota": after_save("0", "200"), "srchTimeWin": after_save("-1", "3600"),
-        "srchTimeEarliest": same("-1")}
-    for tab in (RESTRICTIONS, PROVIDERS):
-        assert not of_role(imported_lines(imported_page(node, tmp_path, steps + [tab])), "lead")
+    for tab in (RESOURCES, RESTRICTIONS, PROVIDERS):
+        lines = imported_lines(imported_page(node, tmp_path, steps + [tab]))
+        assert not of_role(lines, "lead") and of_role(lines, "power"), tab
 
 
 def test_a_staged_deletion_of_an_imported_role_shows_on_its_importers(node, tmp_path):
     stage = [open_delete("analyst"), STAGE_DELETE]
     answers = {"get_answers": {APPS_URL: apps_answer()}}
     lines = imported_lines(imported_page(node, tmp_path, stage + [RESOURCES], **answers))
-    assert of_role(lines, "lead")["srchJobsQuota"] == after_save("0", "8")
+    assert of_role(lines, "lead") == {}, "its only import is about to go"
+    assert of_role(lines, "power"), "and the other rows keep theirs"
     assert of_role(lines, "analyst") == {}, "the row that is about to go shows none"
     model = imported_model()
     page = imported_page(node, tmp_path, stage + [{"click": ".ea-discard-delete"}, RESOURCES],
@@ -8457,9 +8458,14 @@ def test_a_staged_clone_shows_what_its_imports_give(node, tmp_path):
 UNSENT = {"fill": setting_input("power", "rtSrchJobsQuota"), "value": "77"}
 
 
-def unsent_value(page):
+def setting_of(page, role, field):
+    """What the drawn box holds: "no line" means nothing until the row is there."""
     return next(box["value"] for box in page["probes"][SETTING_INPUTS]
-                if box["attrs"]["data-role"] == "power" and box["attrs"]["data-field"] == "rtSrchJobsQuota")
+                if box["attrs"]["data-role"] == role and box["attrs"]["data-field"] == field)
+
+
+def unsent_value(page):
+    return setting_of(page, "power", "rtSrchJobsQuota")
 
 
 def test_a_value_typed_on_an_imported_role_changes_its_importers_at_once(node, tmp_path):
@@ -8615,7 +8621,98 @@ def test_the_export_says_how_many_imported_values_differ_on_the_page(node, tmp_p
 def test_the_legend_says_the_imported_values_follow_unsaved_changes(node, tmp_path):
     page = imported_page(node, tmp_path, [RESOURCES, {"toggle": ".ea-legend details"}])
     assert '"imported" shows what its imported roles provide. It follows unsaved changes: it shows ' \
-        'what Splunk will report after Save.' in page["root_text"]
+        'what Splunk will report after Save. A role that imports no role has no such line.' \
+        in page["root_text"]
+
+
+# ---------------------------------------- no line under a role that imports nothing (item 376)
+
+class ImportlessGateway(ImportedGateway):
+    """"zero" holds real zeros for "imp0" to import; "blind" imports only a role that is not listed."""
+    SPEC = ImportedGateway.SPEC + [("zero", [], [], [], []), ("imp0", ["zero"], [], [], []),
+                                   ("blind", ["ghost"], [], [], [])]
+    VALUES = dict(ROLE_VALUES, zero={"srchJobsQuota": 0, "rtSrchJobsQuota": 0, "srchDiskQuota": 0})
+
+
+EXPORT = {"click": ".ea-export"}
+DIFFERENT = ' "(imported)" value(s) are different on the page'
+
+
+def importless_page(node, tmp_path, steps, **overrides):
+    return imported_page(node, tmp_path, steps, model=imported_model(ImportlessGateway), **overrides)
+
+
+def test_a_role_that_imports_nothing_has_no_line_but_an_imported_zero_keeps_its(node, tmp_path):
+    page = importless_page(node, tmp_path, [RESOURCES])
+    assert setting_of(page, "user", "srchJobsQuota") == "3", "the premise: the row is drawn"
+    lines = imported_lines(page)
+    for role in ("user", "rc", "site", "zero"):
+        assert of_role(lines, role) == {}, role
+    for role in ("imp0", "blind"):
+        assert of_role(lines, role)["srchJobsQuota"] == same("0"), role
+        assert of_role(lines, role)["srchTimeWin"] == same("-1"), role
+
+
+def test_a_further_import_that_gives_the_same_value_leaves_the_line_as_saved(node, tmp_path):
+    # imp0's 0 comes from "zero", and a 0 wins over the 3 of "user": nothing to call "after Save".
+    page = importless_page(node, tmp_path, imports("imp0", "user") + [RESOURCES])
+    assert of_role(imported_lines(page), "imp0")["srchJobsQuota"] == same("0")
+
+
+def test_a_first_import_does_not_give_a_saved_value(node, tmp_path):
+    page = importless_page(node, tmp_path, imports("rc", "user") + [RESOURCES])
+    assert of_role(imported_lines(page), "rc") == {
+        "srchJobsQuota": after_save("3"), "rtSrchJobsQuota": after_save("6"),
+        "srchDiskQuota": after_save("100"), "srchTimeWin": after_save("-1"),
+        "srchTimeEarliest": after_save("-1")}
+
+
+def test_a_first_import_that_cannot_be_worked_out_gives_no_saved_value(node, tmp_path):
+    lines = imported_lines(importless_page(node, tmp_path, imports("site", "blind") + [RESOURCES]))
+    assert of_role(lines, "site")["srchJobsQuota"] == ("imported: not known until you save", NOT_KNOWN)
+
+
+def test_unticking_a_first_import_again_leaves_no_line(node, tmp_path):
+    steps = imports("site", "user") + imports("site", "user", on=False) + [RESOURCES, EXPORT]
+    page = importless_page(node, tmp_path, steps)
+    assert setting_of(page, "site", "srchJobsQuota") == "3"
+    assert of_role(imported_lines(page), "site") == {}
+    assert DIFFERENT not in page["root_text"]
+
+
+def test_a_last_import_of_zeros_taken_away_is_counted_in_the_export_message(node, tmp_path):
+    page = importless_page(node, tmp_path, imports("imp0", "zero", on=False) + [RESOURCES, EXPORT])
+    assert setting_of(page, "imp0", "srchJobsQuota") == "3"
+    assert of_role(imported_lines(page), "imp0") == {}
+    assert "5" + DIFFERENT in page["root_text"], page["root_text"]
+
+
+def test_unticking_an_import_the_account_cannot_see_takes_the_lines_away(node, tmp_path):
+    page = importless_page(node, tmp_path, imports("blind", "ghost", on=False) + [RESOURCES])
+    assert setting_of(page, "blind", "srchJobsQuota") == "3"
+    assert of_role(imported_lines(page), "blind") == {}
+
+
+@pytest.mark.parametrize("value, count", [("user", 3), ("zero", 0)], ids=["other-values", "the-same"])
+def test_a_first_import_is_counted_only_where_the_page_differs_from_the_file(node, tmp_path, value, count):
+    # A role that imports nothing has 0 and -1 in the file, and keeps them there.
+    page = importless_page(node, tmp_path, imports("site", value) + [RESOURCES, EXPORT])
+    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
+    at = rows["role"].index("srchJobsQuota (imported)")
+    assert (rows["site"][at], rows["rc"][at]) == ("0", "0"), "the file keeps what Splunk reports"
+    assert of_role(imported_lines(page), "site")["srchJobsQuota"] == \
+        after_save("3" if value == "user" else "0")
+    if count:
+        assert "%d%s" % (count, DIFFERENT) in page["root_text"], page["root_text"]
+    else:
+        assert DIFFERENT not in page["root_text"], page["root_text"]
+
+
+def test_a_value_typed_on_an_imported_role_draws_nothing_under_the_role_itself(node, tmp_path):
+    page = importless_page(node, tmp_path, [RESOURCES, type_setting("user", "srchJobsQuota", "0")])
+    lines = imported_lines(page)
+    assert lines[("power", "srchJobsQuota")] == after_save("0", "3")
+    assert of_role(lines, "user") == {}
 
 
 def test_hostile_names_a_cycle_and_markup_draw_as_text(node, tmp_path):

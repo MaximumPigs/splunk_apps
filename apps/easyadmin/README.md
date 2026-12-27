@@ -217,10 +217,12 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `<attribute> (imported)` column holding what the imported roles provide.
-  A list, such as several providers, is written as one cell with the values
-  separated by commas. These columns hold the saved values too: when unsaved
-  changes make the page show other `imported` values, the message after the
-  export says how many.
+  For a role that imports no role the column still holds what Splunk reports
+  (`0` for the search and disk limits, `-1` for the two times), where the page
+  shows no line. A list, such as several providers, is written as one cell with
+  the values separated by commas. These columns hold the saved values too: when
+  unsaved changes make the page show other `imported` values, or take a line
+  away, the message after the export says how many.
 - Every tab has a `user count` column after `role`: how many users hold the role
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
@@ -362,15 +364,20 @@ checkbox tabs have no **x**: untick the box to undo it. The change is
 registered when you leave the field (Tab or a click elsewhere), so the **x**
 appears then, not on each keystroke.
 
-**Imported values.** With nothing unsaved, the `imported` line and its hover
-text are exactly what Splunk reports for the role. They follow unsaved changes:
-ticking or unticking an import (on this role or on one it imports), staging a
-deletion, **New role** or **Clone**, and typing a value on an imported role all
-change the line at once to what Splunk will report after **Save**, and hovering
-a changed line also gives the saved value, if there was one. A role staged for deletion shows none, and a new
-role shows none until it imports a role. A role that imports nothing reports
-`0` for the search and disk limits and `-1` for the two times, so that is what
-its lines read.
+**Imported values.** Only a role that imports a role has `imported` lines. With
+nothing unsaved, each line and its hover text are exactly what Splunk reports for
+the role. For a role that imports no role Splunk still reports `0` for the
+search and disk limits and `-1` for the two times, but those get no line: beside
+the note that a search job limit of `0` means no limit, one would read as if the
+role inherited unlimited searches. A `0` or `-1` under a role that does import
+one comes from the import. The lines follow unsaved changes: ticking or
+unticking an import (on this role or on one it imports), staging a deletion,
+**New role** or **Clone**, and typing a value on an imported role all change them
+at once to what Splunk will report after **Save**, and hovering a changed line
+also gives the value of the saved line, if there was one. Unticking a role's last
+import, or staging the deletion of the only role it imports, takes its lines
+away. A role staged for deletion shows none, and a new role shows none until it
+imports a role.
 
 What Splunk reports, over every role reached through imports at any depth and
 never the role itself (seen on Splunk 10.6.1):
@@ -387,11 +394,11 @@ never the role itself (seen on Splunk 10.6.1):
 Where unsaved changes affect a value that cannot be worked out, the page says so
 instead of guessing:
 `imported (may change on Save): 3`, where `3` is the saved value, or
-`imported: not known until you save` when there is none. That happens when the
-role imports a new role whose limits or providers Splunk will choose (its filter
-is known: it has none) or a role your account cannot see. Before using a rule
-the page also checks it against what Splunk reports for your saved roles; on a
-Splunk that combines that setting otherwise it says the same.
+`imported: not known until you save` when there is no saved line. That happens
+when the role imports a new role whose limits or providers Splunk will choose
+(its filter is known: it has none) or a role your account cannot see. Before
+using a rule the page also checks it against what Splunk reports for your saved
+roles; on a Splunk that combines that setting otherwise it says the same.
 
 **Default app.** On the Resources tab a role's **Default app** is a list, not free text:
 `(not set)`, then the apps your account can see, sorted ignoring case, disabled and hidden apps

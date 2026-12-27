@@ -1814,8 +1814,8 @@ require([
     // It never guesses: with a value it cannot know (a role not listed, a new role's value that
     // Splunk will choose, a Splunk that combines otherwise) the line says so instead.
     // Built once per draw or refresh. Answers, for one role and field, {line, title, differs}: the
-    // line under the field ('' for none), the cell's hover text, and whether what the page shows is
-    // other than what is saved.
+    // line under the field ('' for none; a role that imports nothing has none), the cell's hover
+    // text, and whether unsaved changes make the page show other than what the CSV export holds.
     function importedModel(tab) {
         var now = inheritanceModel('imported_roles');
         var saved = inheritanceModel('imported_roles', true);
@@ -1897,14 +1897,19 @@ require([
             if (state.deleteRoles[role]) { return NONE; }   // the row is about to go
             var isNew = !!state.newRoles[role];
             var reported = isNew ? null : tab.values[role][field.name].imported;
-            var before = reported === null || reported === undefined ? ''
+            var reached = now.reached(role);
+            // For a role that imports nothing Splunk still reports 0 or -1 (the CSV keeps them), which
+            // would read as an inherited "no limit". So it has no line, and nothing "saved now". Judged
+            // by the imports, not by the value: a 0 that comes from an import is a real one.
+            var importedBefore = !isNew && saved.reached(role).length > 0;
+            var before = !importedBefore || reported === null || reported === undefined ? ''
                 : String(displayValue(field, reported));
+            if (!reached.length) { return { line: '', title: '', differs: before !== '' }; }
             var asSaved = before === '' ? NONE
                 : { line: 'imported: ' + before, title: 'From imported roles: ' + before, differs: false };
-            var reached = now.reached(role);
             var ruled = common.importedSetting(field.name, []) !== null;
             if (isNew) {
-                if (!ruled || !reached.length) { return NONE; }
+                if (!ruled) { return NONE; }
             } else if (!ruled || !touched(role, field)) {
                 return asSaved;   // so with nothing staged the server's own value, no rule used
             }
@@ -1924,14 +1929,15 @@ require([
                     differs: true
                 };
             }
-            if (!isNew && matches(field, worked, reported)) { return asSaved; }
+            var same = !isNew && matches(field, worked, reported);   // the file and the page agree
+            if (same && importedBefore) { return asSaved; }
             var after = String(displayValue(field, worked));
             if (after === '') { return { line: '', title: '', differs: before !== '' }; }
             return {
                 line: 'imported: ' + after,
                 title: 'From imported roles after Save: ' + after + '.' +
                     (before === '' ? '' : ' Saved now: ' + before + '.'),
-                differs: true
+                differs: !same
             };
         };
     }
@@ -2522,7 +2528,7 @@ require([
         }
         return 'Each field is the value set on the role itself; "imported" shows what its ' +
             'imported roles provide. It follows unsaved changes: it shows what Splunk will report ' +
-            'after Save. ' +
+            'after Save. A role that imports no role has no such line. ' +
             (state.data.can_edit ? 'Tick the box beside a role to select it (the box in the header ' +
                 'selects every role shown, except those staged for deletion); the selection is the same ' +
                 'on Providers, Restrictions and Resources. A value you have staged then shows Copy to N ' +
