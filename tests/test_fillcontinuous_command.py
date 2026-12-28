@@ -1443,3 +1443,35 @@ def test_the_script_reads_a_multivalue_beside_an_empty_value(tmp_path):
     ], "span=1h", "by", "h")
     lines = "".join(replies).split("\r\n")
     assert lines[1:-1] == ['0,,"a\nb",$a$;$b$,v,']
+
+
+# ---------------------------------------------------------------------------
+# The command asks splunkd for its group-by fields (#457)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("arguments,raw_args,wanted", [
+    (("span=1h", "by", "host", "sourcetype"), None, ["_time", "host", "sourcetype"]),
+    (("span=1h", "by=host,sourcetype"), None, ["_time", "host", "sourcetype"]),
+    (("by", "_time,", "host"), None, ["_time", "host"]),
+    (("by=b", "a", "b", "a"), None, ["_time", "b", "a"]),
+    (("by", "Region, Zone"), ("by", '"Region, Zone"'), ["_time", "Region, Zone"]),
+    # Typed names now go out in the getinfo reply, so none may break it.
+    (("by", 'a"b}', "Gr\u00f6\u00dfe", "\ud800x"), None, ["_time", 'a"b}', "Gr\u00f6\u00dfe", "\ud800x"]),
+    (("by", "x" * 5000), None, ["_time", "x" * 5000]),
+])
+def test_the_script_asks_splunkd_for_time_and_its_group_by_fields(
+        tmp_path, arguments, raw_args, wanted):
+    """Without it, splunkd left a field no other command named off the events."""
+    import json
+
+    run, messages = _run_getinfo(tmp_path, *arguments, raw_args=raw_args)
+    assert not messages, messages
+    reply = run.stdout.decode("utf-8")
+    assert json.loads(reply[reply.index("{"):])["required_fields"] == wanted, reply
+
+
+def test_prepare_sets_the_required_fields_from_the_parsed_group_by_list(command):
+    command.by = "host"
+    command.fieldnames = ["sourcetype"]
+    command.prepare()
+    assert command.configuration.required_fields == ["_time", "host", "sourcetype"]

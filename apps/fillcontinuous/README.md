@@ -530,10 +530,19 @@ them too.
   typed (`"Region, Zon" (did you mean "Region, Zone"?)`).
   Earlier versions ran, merged every series into one and filled the real `host`
   column with the fill value; a search that relied on that now needs its field
-  name corrected. `stats ... by f` drops rows where `f` is null, so a real
-  group-by field is always on some row. Only rows with a numeric `_time` count,
-  as they are the rows that are filled, and input with none is passed through
-  as before.
+  name corrected. Only rows with a numeric `_time` count, as they are the rows
+  that are filled, and input with none is passed through as before.
+- **It works straight on events**, for example after only `bin`. Splunk can
+  leave a field of the events, such as `host` or one it extracts, off the rows
+  when no command in the search asks for it, so from 1.1.37 this command asks
+  for `_time` and its group-by fields. From 1.1.17 to 1.1.36,
+  `... | bin _time span=5m | fillcontinuous span=5m by component | tail 1`
+  could fail, refusing `component` as a field no row has, because no other
+  command named it. Over events, the errors above can name only fields Splunk
+  passed on (a suggestion, the list, or the name to put in double quotes), so a
+  misspelt name may get no suggestion there. The rows added between events hold
+  the fill value in fields such as `index` and `source` too, unless you group by
+  them.
 - **`_time` in the group-by list is ignored, with a warning.** `by _time, host`
   groups by `host` alone, wherever `_time` stands in the list, because `_time` is
   always the bucket axis. Grouping by it as well would make every row its own

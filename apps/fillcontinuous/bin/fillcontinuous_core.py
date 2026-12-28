@@ -1958,9 +1958,10 @@ def check_group_fields_present(group_fields, seen, candidates):
     otherwise get the fill value. A field on no such row cannot tell series
     apart: every row reads it as absent, so the series it should split merge,
     and the real field (the one the person meant) is filled as if it were a
-    count. ``stats ... by f`` drops rows where f is null, so a real group-by
-    field is always on some row and an absent one is almost always a
-    misspelling or the wrong case.
+    count. The command asks Splunk for its group-by fields (see prepare()), so
+    one on no row is on none of the events either, and is almost always a
+    misspelling or the wrong case. Over events the candidates are only the
+    fields Splunk passed on.
 
     Every missing field is named in the one message, each with its closest
     candidate. When one has none, the fields the rows do have are listed, as
