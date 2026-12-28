@@ -63,8 +63,8 @@ click = ['#easyadmin-roles input.ea-hide-disabled']
 ready = '#easyadmin-roles .ea-table-wrap[data-hide*="disabled"]'
 
 # Every role ticked on the Resources tab with the header box (item 353): the tick column and the header
-# box. The copy button needs a staged value, so tests/ui/easyadmin/test_easyadmin_roles_copy_ui.py
-# draws and scans it. Nothing is staged.
+# box. Its copy buttons need a staged value or a field with focus: the next state has the latter, and
+# tests/ui/easyadmin/test_easyadmin_roles_copy_ui.py draws and scans both. Nothing is staged.
 [[views.role_management.states]]
 name = "settings-rows-selected"
 click = [
@@ -72,6 +72,17 @@ click = [
     '#easyadmin-roles input.ea-select-all',
 ]
 ready = '#easyadmin-roles .ea-table-wrap:not([data-selected="0"])'
+
+# Every role ticked and a field with a saved value focused (item 409): "Copy to N selected" under it.
+# Every role has a standard role search limit. Nothing is staged.
+[[views.role_management.states]]
+name = "saved-value-copy"
+click = [
+    '#easyadmin-roles .ea-tab:text-is("Resources")',
+    '#easyadmin-roles input.ea-select-all',
+    '#easyadmin-roles input.ea-setting-input[data-field="cumulativeSrchJobsQuota"]',
+]
+ready = "#easyadmin-roles .ea-copy-selected:not([hidden])"
 
 # "How this page works" opened: the wording the key above the grid leaves out.
 [[views.role_management.states]]
@@ -124,8 +135,9 @@ click = ['#easyadmin-users .ea-legend summary']
 ready = "#easyadmin-users details.ea-help[open]"
 
 # Every user ticked on the Settings tab with the header box (item 284): the tick column, the header
-# box and the disabled boxes. The copy button needs a staged value and a second user who can be
-# changed, so tests/ui/easyadmin/test_easyadmin_users_ui.py draws and scans it. Nothing is staged.
+# box and the disabled boxes. The copy button needs a staged value, or a saved one in a field with
+# focus, and a second user who can be changed, so tests/ui/easyadmin/test_easyadmin_users_ui.py draws
+# and scans it. Nothing is staged.
 [[views.user_management.states]]
 name = "settings-rows-selected"
 click = [
@@ -256,12 +268,22 @@ click = ['#easyadmin-indexes input.ea-hide-read-only']
 ready = '#easyadmin-indexes .ea-table-wrap[data-hide*="readonly"]'
 
 # Every row ticked with the header box (item 280): the half-ticked and ticked boxes and the disabled
-# ones. The audit cannot type, so the copy button is looked at in the UI test's screenshots; the
-# clone below has staged values, so ticking everything shows a copy button on each of its cells.
+# ones. The audit cannot type, so a staged value's button is looked at on the clone below, whose
+# cells each show one once everything is ticked.
 [[views.index_management.states]]
 name = "rows-selected"
 click = ['#easyadmin-indexes input.ea-select-all']
 ready = '#easyadmin-indexes .ea-table-wrap:not([data-selected="0"])'
+
+# Every row ticked and a field with a saved value focused (item 409): "Copy to N selected" under it.
+# Every index has a retention time. Nothing is staged.
+[[views.index_management.states]]
+name = "saved-value-copy"
+click = [
+    '#easyadmin-indexes input.ea-select-all',
+    '#easyadmin-indexes input.ea-setting-input[data-field="frozenTimePeriodInSecs"]',
+]
+ready = '#easyadmin-indexes .ea-copy-selected:not([hidden])'
 
 [[views.index_management.states]]
 name = "staged-clone-selected"

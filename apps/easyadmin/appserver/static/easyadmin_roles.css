@@ -1135,8 +1135,9 @@
     cursor: not-allowed;
 }
 
-/* "Copy to N selected" under a staged value. Splunk styles .btn-link, so it takes its colours from
-   the palette; 24 px high is the smallest target WCAG 2.5.8 accepts. */
+/* "Copy to N selected" under a staged value, or under the saved one of the focused cell. Splunk styles
+   .btn-link, so it takes its colours from the palette; 24 px high is the smallest target WCAG 2.5.8
+   accepts. */
 #easyadmin-roles .ea-copy-selected {
     display: inline-block;
     min-height: 24px;
@@ -1152,6 +1153,11 @@
 
 #easyadmin-roles .ea-copy-selected[hidden] {
     display: none;
+}
+
+/* Nothing to copy any more, but its row must not shrink under the pointer yet (easyadmin_common.js). */
+#easyadmin-roles .ea-copy-selected.ea-copy-room {
+    visibility: hidden;
 }
 
 #easyadmin-roles .ea-copy-selected:hover:not(:disabled) {

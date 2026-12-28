@@ -252,6 +252,13 @@ def test_the_role_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox
     _stage_new_role(page, _prefix(source) + "new")
     _stage_deletion(page, doomed)
     page.locator(ROOT + " input.ea-select-all").check()
+    # A saved value's button, shown while its field has focus (item 409).
+    _setting(page, source, "srchJobsQuota").focus()
+    saved = _copy_button(page, source, "srchJobsQuota")
+    expect(saved).to_have_text("Copy to 3 selected")
+    assert saved.bounding_box()["height"] >= 24
+    shot(page, "role_management-copy-saved-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "role-copy-saved-" + theme)
     _setting(page, source, "defaultApp").select_option("search")
     button = _copy_button(page, source, "defaultApp")
     expect(button).to_have_text("Copy to 2 selected")   # other and the new one, not the locked one
@@ -311,3 +318,80 @@ def test_the_tick_column_does_not_narrow_the_role_column_at_1280_wide(sandbox, o
     }""", ROOT)
     without = head.bounding_box()["width"]
     assert with_ticks >= without - 1, "%s with the tick column, %s without" % (with_ticks, without)
+
+
+# ------------------------------------------------- a saved value, from the focused field (item 409)
+
+def test_a_saved_search_filter_is_copied_from_the_keyboard_and_saved(sandbox, open_view, shot):
+    source = _roles(sandbox, 1, srchFilter="sourcetype=splktest_saved")[0]
+    first, second = _roles(sandbox, 2)
+    splunk = sandbox.client
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Restrictions")
+    _filter_roles(page, _prefix(source))
+    _tick(page, first).check()
+    _tick(page, second).check()
+    button = _copy_button(page, source, "srchFilter")
+    expect(button).to_have_count(0)                     # nothing is staged and nothing has focus
+    _setting(page, source, "srchFilter").focus()
+    expect(button).to_have_text("Copy to 2 selected")
+    expect(button).to_have_attribute(
+        "aria-label", "Copy to 2 selected: Search filter sourcetype=splktest_saved to 2 selected roles")
+    shot(page, "role_management-copy-saved-focused")
+    page.keyboard.press("Tab")
+    expect(button).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(_setting(page, first, "srchFilter")).to_have_value("sourcetype=splktest_saved")
+    expect(_setting(page, second, "srchFilter")).to_have_value("sourcetype=splktest_saved")
+    expect(_message(page)).to_contain_text("Copied Search filter sourcetype=splktest_saved to 2 selected roles.")
+    expect(page.locator(ROOT + " .ea-save")).to_have_text("Save 2 change(s)")
+    expect(button).to_be_focused()
+    page.locator(ROOT + " .ea-role-filter").focus()
+    expect(button).to_have_count(0)                     # gone with the focus
+    assert "Apply 2 change(s) to 2 role(s)?" in _save(page)
+    for name in (source, first, second):
+        assert _role(splunk, name)["srchFilter"] == "sourcetype=splktest_saved", name
+
+
+def test_clicks_below_a_saved_values_button_land_where_they_are_aimed(sandbox, open_view, shot):
+    """The button goes as focus moves to a lower row. Its row must not shrink under the pointer: the
+    second click of a double-click would press a copy button."""
+    source = _roles(sandbox, 3, srchJobsQuota="4")[0]
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Resources")
+    _filter_roles(page, _prefix(source))
+    top, below, third = [n.strip() for n in page.locator(ROOT + " tbody .ea-role-name").all_inner_texts()]
+    _tick(page, third).check()
+    button = _copy_button(page, top, "srchJobsQuota")
+    row = _setting(page, top, "srchJobsQuota").locator("xpath=ancestor::tr[1]")
+    plain = row.bounding_box()["height"]
+    _setting(page, top, "srchJobsQuota").click()
+    expect(button).to_have_text("Copy to 1 selected")
+    held = row.bounding_box()["height"]
+    assert held > plain, "the premise: the button makes its row taller"
+
+    lower = _setting(page, below, "srchJobsQuota")
+    box = lower.bounding_box()
+    page.mouse.move(box["x"] + 8, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.up()
+    page.wait_for_timeout(200)      # a person's double-click: the page has time to redraw between
+    page.mouse.down(click_count=2)
+    page.mouse.up(click_count=2)
+    expect(lower).to_be_focused()
+    assert abs(lower.bounding_box()["y"] - box["y"]) <= 1, "the field moved under the pointer"
+    assert lower.evaluate("e => e.selectionEnd - e.selectionStart") > 0, "the double-click selects text"
+    expect(button).to_be_hidden()
+    assert row.bounding_box()["height"] == held, "the place is kept"
+    expect(page.locator(ROOT + " .ea-save")).to_be_disabled()
+    expect(_message(page)).to_have_count(0)
+    page.mouse.move(2, 2)           # off the field: the place is given up
+    expect(button).to_have_count(0)
+    assert row.bounding_box()["height"] < held
+    shot(page, "role_management-copy-saved-moved-on")
+
+    _setting(page, top, "srchJobsQuota").click()
+    expect(button).to_be_visible()
+    _tick(page, below).click()
+    expect(_tick(page, below)).to_be_checked()
+    expect(button).to_be_hidden()

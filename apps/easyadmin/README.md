@@ -7,18 +7,18 @@ It has five pages:
 
 - **Role management** shows every role's configuration in one place, split
   into tabs. Every tab lists the roles down the side. Change as many cells as
-  you like, on as many tabs as you like (or type a setting once and copy it to
-  the roles you tick), then save them all at once. Roles
-  can be created, cloned and deleted in the same way.
+  you like, on as many tabs as you like (or set a setting on one role, or pick a
+  role that already has it, and copy it to the roles you tick), then save them all
+  at once. Roles can be created, cloned and deleted in the same way.
 - **User management** shows every user against every role as checkboxes, and a
   table of their other settings (full name, email, time zone, default app),
   with an unlock and a require-a-new-password action for each user. Change
-  any number of cells (or type a setting once and copy it to the users you tick), then save them all
+  any number of cells (or copy one user's setting to the users you tick), then save them all
   at once. See [User management](#user-management).
 - **Index management** lists every index with its type, app, size, event count and
   event times, and lets you change six of its settings (retention, total, home and
   cold size limits, bucket size, hot buckets) in bulk: change any number of fields
-  (or type one and copy it to the indexes you tick), review them, then save them all at once. It also creates and clones indexes. See
+  (or copy one index's setting to the indexes you tick), review them, then save them all at once. It also creates and clones indexes. See
   [Index management](#index-management).
 - **App management** shows every app as a box holding its knowledge objects.
   Drag objects between apps, or select several and move, copy, re-permission,
@@ -488,20 +488,32 @@ you type, so you first see that message after **Save**.
 
 ### Copying a value to selected roles
 
-To give several roles the same setting on **Providers**, **Restrictions** or **Resources**, set it once
-and copy it. Tick the box at the left of each role that should get it (the box in the header ticks every
+To give several roles the same setting on **Providers**, **Restrictions** or **Resources**, copy it from
+one role. Tick the box at the left of each role that should get it (the box in the header ticks every
 role shown; it is half-ticked when only some are ticked, and ticking it when every one is ticked clears
 them). The three tabs share one selection, because their rows are the same roles. **Indexes**,
-**Capabilities** and **Inheritance** have no such boxes. Then set the value on one role and leave the
-field: under it a button reads **Copy to N selected**, where N is the number of ticked roles shown that
-the copy can reach, not counting the role you set it on. Press it and the same value is staged for each
-of them. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
+**Capabilities** and **Inheritance** have no such boxes.
+
+Then pick what to copy. Either way a button reading **Copy to N selected** shows under the field, where N
+is the number of ticked roles shown that the copy can reach, not counting the role it is under:
+
+- **A new value:** set it on one role and leave the field. The button stays under it.
+- **A value a role already has:** click into that field, or Tab to it. The button shows while the field or
+  the button has focus and goes when you move on. Tab from the field reaches it, and Enter presses it.
+  When it goes because you clicked something else, its row keeps its height until the pointer leaves
+  what you clicked, so nothing moves under it.
+
+Press it and the same value is staged for each of the ticked roles. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
 the review lists it. Nothing is sent until you press **Apply**.
 
-- The button appears only under a value that you have staged and the page accepts. A field showing
-  refused text, a field you have not changed (the values a clone starts with included) and a
-  **Default app** that is not an app your account can see have none, and there is none when no other
-  ticked role can get the value.
+- The button appears only under a value you have staged and the page accepts, or under the saved value of
+  the field that has focus. A field showing refused text and a **Default app** that is not an app your
+  account can see have none, and there is none when no other ticked role can get the value.
+- A field you have not changed offers nothing when there is no saved value to give (an empty field,
+  **(not set)**, a value shown only on the `imported` line, or the values a role staged with **Clone...**
+  starts with), when Easy Admin would refuse its value on another role (too long, or a number outside
+  the range it saves), when it is a **Default app** and Splunk did not list the apps, or when you cannot
+  edit it.
 - Only the value set on the role itself is copied, never what its `imported` line shows.
 - A role staged for deletion has a disabled box (hover it for why) and loses its tick; undoing the
   deletion does not bring the tick back. A role staged with **New role** or **Clone** can be ticked and
@@ -510,8 +522,8 @@ the review lists it. Nothing is sent until you press **Apply**.
   **Default app**, a role whose default app your account cannot change; and for an empty list of
   providers, a new role that is not a clone, because Splunk gives a new role every provider (`*`) and
   an empty field on it is not sent.
-- An empty **Search filter** and the **(not set)** choice of **Default app** are values like any other:
-  copying one clears that setting for each ticked role.
+- To clear a setting on several roles, empty the **Search filter** or choose **(not set)** for **Default
+  app** on one of them and copy that: once staged, it is a value like any other.
 - The message says what was done, for example "Copied Standard user search limit 5 to 2 selected roles."
   A role that already holds that value gets nothing staged, and the line says so ("1 already holds it, so
   nothing was staged for it."). A ticked role that **Filter roles** hides is not counted and not changed;
@@ -957,21 +969,29 @@ user's name, so a long name does not push them out of the column.
 
 ### Copying a setting to selected users
 
-To give several users the same **Full name**, **Email**, **Time zone** or **Default app**, set it once
-on the **Settings** tab and copy it. Tick the box at the left of each user who should get it (the box
+To give several users the same **Full name**, **Email**, **Time zone** or **Default app**, copy it from one
+user on the **Settings** tab. Tick the box at the left of each user who should get it (the box
 in the header ticks every user shown that you can change; it is half-ticked when only some are ticked,
-and ticking it when every one is ticked clears them). Then set the value on one user and leave the field:
-under it a button reads **Copy to N selected**, where N is the number of ticked users who are shown and
-that you can change, not counting the user you set it on. Press it and the same value is staged for each
-of them. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
+and ticking it when every one is ticked clears them).
+
+Then either set the value on one user and leave the field, or, to copy a value a user already has, click
+into that field (or Tab to it). A button reading **Copy to N selected** shows under the field, where N is
+the number of ticked users who are shown and that you can change, not counting the user it is under. Under
+a value you have staged it stays; under a saved one it shows only while the field or the button has focus,
+and when it goes because you clicked something else, its row keeps its height until the pointer leaves
+what you clicked. Tab from the field reaches the button, and Enter presses it. Press it and the same value
+is staged for each of the ticked users. Each is an ordinary unsaved change: its cell is outlined with its own x, **Save** counts it and
 the review lists it. Nothing is sent until you press **Apply**.
 
 - The box of a user you cannot change is disabled, and hovering it shows why. Without `edit_user` there
   are no boxes at all. The **Roles** tab has none: the box beside a name there ticks that user's roles.
-- The button appears only under a value that is staged and accepted. A field showing refused text, or a
-  field you have not changed, has none, and there is none when nothing else is ticked.
-- An emptied **Full name**, **Email** or **Time zone**, and the "role default" choice of **Default app**,
-  are values like any other: copying one clears that setting for each ticked user.
+- A field showing refused text has no button, and there is none when nothing else is ticked.
+- A field you have not changed offers nothing when it is empty or **(role default)**, when you cannot
+  change that user, when its value would be refused on another user (too long, a time zone or email
+  address that is not well formed, or a control character), or when its **Default app** is not in the
+  page's list of apps.
+- To clear a setting on several users, empty **Full name**, **Email** or **Time zone**, or choose the "role
+  default" of **Default app**, on one of them and copy that: once staged, it is a value like any other.
 - Pressing the button says what it did, for example "Copied Time zone Europe/London to 2 selected
   users." A user who already holds that saved value gets nothing staged, and the line says so ("1 already
   holds it, so nothing was staged for it."). A ticked user that the filters hide is not counted and not
@@ -1182,20 +1202,27 @@ frozen archive." The save is not blocked; the note is there so the cost is seen 
 
 ### Copying a value to selected indexes
 
-To give several indexes the same setting, type it once and copy it. Tick the box at the left of each
+To give several indexes the same setting, copy it from one index. Tick the box at the left of each
 index that should get it (the box in the header ticks every index shown that you can change; it is
-half-ticked when only some are ticked, and ticking it when every one is ticked clears them). Then type the value into one
-index's field and tab away: under the field, a button reads **Copy to N selected**, where N is the number of ticked
-indexes that are shown and that you can change, not counting the index you typed in. Press it and the
-same value is staged in the same setting of each of them. Each is an ordinary unsaved change: on a saved
+half-ticked when only some are ticked, and ticking it when every one is ticked clears them).
+
+Then either type the value into one index's field and leave it, or, to copy a value an index already has,
+click into that field (or Tab to it). A button reading **Copy to N selected** shows under the field, where N
+is the number of ticked indexes that are shown and that you can change, not counting the index it is under.
+Under a value you have staged it stays; under a saved one it shows only while the field or the button has
+focus, and when it goes because you clicked something else, its row keeps its height until the pointer
+leaves what you clicked. Tab from the field reaches the button, and Enter presses it. Press it and the same
+value is staged in the same setting of each ticked index. Each is an ordinary unsaved change: on a saved
 index its cell is outlined with its own x, and **Save** counts it and the review lists it, with the "Lower than now" note
 where a copied value lowers **Retention**, **Max total size** or **Max cold size**. Nothing is sent
 until you press **Apply**.
 
 - The box of an index you cannot change is disabled, and hovering it shows why (for example
   "Splunk does not let your account change this index."). Without `indexes_edit` there are no boxes at all.
-- The button appears only under a value that is staged and accepted. A field showing refused text, or a
-  field you have not changed, has none, and the button goes when the count would be 0 (nothing else is ticked).
+- A field showing refused text has no button, and the button goes when the count would be 0 (nothing
+  else is ticked).
+- A field you have not changed offers nothing when you cannot change that index, or when its saved value
+  is empty or one Easy Admin would refuse to save (outside the range in the table above, for example).
 - Pressing the button says what it did, for example "Copied Max hot buckets 5 to 2 selected indexes."
   An index that already holds that saved value gets nothing staged, and the line says so ("1 already holds
   it, so nothing was staged for it."; when every one of them does, "Nothing was staged: 2 selected indexes
@@ -1308,7 +1335,7 @@ page then shows Splunk's reason.
 The two pages share their controls and behave alike: the filters (**Filter roles** on both,
 **Filter users** and **Filter columns**), each applying after a short pause in typing; the hide
 boxes; the tick boxes in the headers; the tick boxes beside rows and **Copy to N selected** on the
-settings tabs; the x beside a staged change; **Export CSV**; **Reload**;
+settings tabs, under a staged value or the saved value of the field that has focus; the x beside a staged change; **Export CSV**; **Reload**;
 **Discard changes**; the **Save** count; and your Splunk theme. If either page cannot load, it shows
 Splunk's reason and a **Try again** button, and its messages are announced to a screen reader. The
 filters carry a hover text saying what they match.
@@ -2373,7 +2400,8 @@ caller), `roles` (every role the caller may see, with its `imported_roles`),
 `apps`, `fields` (the settings table's columns) and `users`. The `tz` and `email` fields carry
 `pattern`, a JavaScript regular expression for the shape `POST` requires, and `tz` also `names`, the
 time zone names the search head's Python knows (absent when it knows none, and then only the shape is
-required). The page checks a typed value against these; `POST` checks it again. Each user has
+required). The page checks a typed value against these, and a saved one before offering to copy it;
+`POST` checks it again. Each user has
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),

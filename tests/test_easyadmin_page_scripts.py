@@ -15,6 +15,7 @@ module skips, so a machine without Node can still run the suite; under CI (``CI`
 instead, so the check can never silently skip there.
 """
 
+import collections
 import csv
 import datetime
 import glob
@@ -9516,3 +9517,397 @@ def test_a_save_refused_with_400_shows_the_servers_sentence(node, tmp_path, view
     assert page["errors"] == [], failures(page)
     assert len(posted(page)) == 1, "the premise: the save was sent"
     assert lead + text in page["root_text"]
+
+
+# ------------------------------------------- copy a saved value from the focused cell (item 409)
+
+class SavedRolesGateway(CopyRolesGateway):
+    """CopyRolesGateway with a test's own saved content: {role: {attribute: value}}."""
+
+    saved = {}
+
+    def list_roles(self):
+        roles = super(SavedRolesGateway, self).list_roles()
+        for role in roles:
+            role["content"] = dict(role["content"], **self.saved.get(role["name"], {}))
+        return roles
+
+
+def with_saved(gateway, saved):
+    """``gateway`` holding these saved values too, on top of its own."""
+    merged = {name: dict(values) for name, values in gateway.saved.items()}
+    for name, values in saved.items():
+        merged.setdefault(name, {}).update(values)
+    return type("Saved" + gateway.__name__, (gateway,), {"saved": merged})
+
+
+def roles_on(tab):
+    def run(node, tmp_path, steps, gateway, **extra):
+        return copy_roles_page(node, tmp_path, steps, gateway=gateway, tab=tab, **extra)
+    return run
+
+
+def users_run(node, tmp_path, steps, gateway, **extra):
+    return settings_page(node, tmp_path, steps, gateway=gateway, **extra)
+
+
+def indexes_run(node, tmp_path, steps, gateway, **extra):
+    return copy_page(node, tmp_path, steps, gateway=gateway, **extra)
+
+
+# source: a cell with a saved value; second: another one; empty: a row that can receive it.
+SavedCase = collections.namedtuple(
+    "SavedCase", "run gateway source button second second_button tick other filter typed reload tabs label sent")
+FEDERATED = "srchFederatedProvidersAllowed"
+FEDERATED_DEFAULT = "srchFederatedProvidersDefault"
+ROLE_RELOAD = {"click": ".ea-actions .btn", "nth": 1}
+PAGE_RELOAD = {"click": ".ea-reload"}
+SAVED_CASES = {
+    "providers": SavedCase(
+        roles_on(ON_PROVIDERS),
+        with_saved(SavedRolesGateway, {"holder": {FEDERATED_DEFAULT: ["c"]}}),
+        role_field("holder", FEDERATED), role_copy("holder", FEDERATED),
+        role_field("holder", FEDERATED_DEFAULT), role_copy("holder", FEDERATED_DEFAULT),
+        tick_role("user"), 'input.ea-select-role[data-role="admin"]', ".ea-role-filter",
+        "zz", ROLE_RELOAD, [{"click": ".ea-tab", "nth": 4}],
+        "Copy to 1 selected: Included federated providers b, a to 1 selected role",
+        [("user", FEDERATED, ["b", "a"], [])]),
+    "restrictions": SavedCase(
+        roles_on(ON_RESTRICTIONS),
+        with_saved(SavedRolesGateway, {"analyst": {"srchFilter": "host=c"}}),
+        role_field("holder", "srchFilter"), role_copy("holder", "srchFilter"),
+        role_field("analyst", "srchFilter"), role_copy("analyst", "srchFilter"),
+        tick_role("user"), 'input.ea-select-role[data-role="admin"]', ".ea-role-filter",
+        "zz", ROLE_RELOAD, [{"click": ".ea-tab", "nth": 0}],
+        "Copy to 1 selected: Search filter host=a to 1 selected role",
+        [("user", "srchFilter", "host=a", "")]),
+    "resources": SavedCase(
+        roles_on(ON_RESOURCES),
+        with_saved(SavedRolesGateway, {"holder": {"rtSrchJobsQuota": 2}}),
+        role_field("holder"), role_copy("holder"),
+        role_field("holder", "rtSrchJobsQuota"), role_copy("holder", "rtSrchJobsQuota"),
+        tick_role("user"), 'input.ea-select-role[data-role="admin"]', ".ea-role-filter",
+        "9", ROLE_RELOAD, [{"click": ".ea-tab", "nth": 4}, {"click": ".ea-tab", "nth": 5}],
+        "Copy to 1 selected: Standard user search limit 7 to 1 selected role",
+        [("user", "srchJobsQuota", "7", "")]),
+    "users": SavedCase(
+        users_run,
+        with_saved(SettingsGateway, {"alice": {"tz": LONDON, "realname": "Alice"}}),
+        user_field("alice"), user_copy("alice"),
+        user_field("alice", "realname"), user_copy("alice", "realname"),
+        tick_user("carol"), 'input.ea-select-user[data-user="dan"]', ".ea-filter",
+        "Asia/Tokyo", PAGE_RELOAD, [{"click": ".ea-tab", "nth": 0}],
+        "Copy to 1 selected: Time zone Europe/London to 1 selected user",
+        [("carol", "tz", LONDON, "")]),
+    "indexes": SavedCase(
+        indexes_run, FwHoldsFiveGateway,
+        cell_input("fw"), copy_button("fw"),
+        cell_input("fw", "maxDataSize"), copy_button("fw", "maxDataSize"),
+        tick_row("app_logs"), 'input.ea-select-row[data-index="web"]', ".ea-filter",
+        "9", PAGE_RELOAD, [],
+        "Copy to 1 selected: Max hot buckets 5 to 1 selected index",
+        [("app_logs", "maxHotBuckets", "5", "3")]),
+}
+
+
+def own_app(name):
+    """A user with a default app of their own, as splunkd reports one."""
+    return {"defaultApp": name, "defaultAppIsUserOverride": True, "defaultAppSourceRole": "user"}
+
+
+def every_saved_case(test):
+    return pytest.mark.parametrize("case", list(SAVED_CASES.values()), ids=list(SAVED_CASES))(test)
+
+
+def shown(page, selector):
+    """The copy buttons a person can see: not hidden, and not one only keeping its place."""
+    return [e for e in visible(page, selector) if "ea-copy-room" not in e["attrs"].get("class", "")]
+
+
+def every_change(page):
+    return sorted((c.get("role") or c.get("user") or c.get("index"), c["field"], c["value"], c["previous"])
+                  for c in posted(page)[0]["changes"])
+
+
+@every_saved_case
+def test_a_focused_saved_value_is_copied_to_the_ticked_rows_from_the_keyboard(node, tmp_path, case):
+    def run(steps, **extra):
+        return case.run(node, tmp_path, steps, case.gateway, **extra)
+    nobody = run([{"focus": case.source}], probe=[case.button])
+    assert shown(nobody, case.button) == [], "no other row is ticked"
+    held = [case.tick, {"focus": case.source}]
+    button = shown(run(held, probe=[case.button]), case.button)
+    assert [e["text"] for e in button] == ["Copy to 1 selected"]
+    assert button[0]["attrs"]["aria-label"] == case.label
+    # Tab goes from the field to the button, which is still there; Enter on it is a click.
+    pressed = held + [{"key": "Tab"}, {"focus": case.button}, {"click": case.button}]
+    copied = run(pressed, probe=[".ea-save", ".ea-discard-one", case.button])
+    assert "ea-copy-selected" in copied["active"]["classes"]
+    assert len(shown(copied, case.button)) == 1
+    assert save_label(copied) == ["Save 1 change(s)"], "the source is not staged"
+    assert len(copied["probes"][".ea-discard-one"]) == 1
+    assert posted(copied) == [], "nothing is sent before Apply"
+    assert every_change(run(pressed + SAVE)) == case.sent
+
+
+@every_saved_case
+def test_the_saved_value_button_goes_when_focus_leaves_its_cell(node, tmp_path, case):
+    held = [case.tick, {"focus": case.source}]
+    for leave in ([{"focus": case.other}], [{"focus": case.filter}], [{"blur": True}]):
+        page = case.run(node, tmp_path, held + leave, case.gateway, probe=[case.button])
+        assert page["probes"][case.button] == [], leave
+    moved = case.run(node, tmp_path, held + [{"focus": case.second}], case.gateway,
+                     probe=[case.button, case.second_button, ".ea-copy-selected"])
+    assert moved["probes"][case.button] == []
+    assert len(shown(moved, case.second_button)) == 1
+    assert len(moved["probes"][".ea-copy-selected"]) == 1, "one unchanged value has a button at a time"
+
+
+@pytest.mark.parametrize("run, gateway, ticked, source", [
+    (roles_on(ON_RESOURCES), SavedRolesGateway, tick_role("user"), role_field("analyst")),
+    (roles_on(ON_RESOURCES), SavedRolesGateway, tick_role("user"), role_field("analyst", "defaultApp")),
+    (roles_on(ON_RESTRICTIONS), with_saved(SavedRolesGateway, {"analyst": {"imported_srchFilter": "host=user"}}),
+     tick_role("user"), role_field("analyst", "srchFilter")),
+    (roles_on(ON_RESTRICTIONS), with_saved(SavedRolesGateway, {"analyst": {"srchFilter": "  "}}),
+     tick_role("user"), role_field("analyst", "srchFilter")),
+    (roles_on(ON_PROVIDERS), SavedRolesGateway, tick_role("user"), role_field("analyst", FEDERATED)),
+    (roles_on(ON_PROVIDERS), with_saved(SavedRolesGateway, {"analyst": {FEDERATED: [" "]}}),
+     tick_role("user"), role_field("analyst", FEDERATED)),
+    (users_run, with_saved(SettingsGateway, {"alice": {"realname": ""}}), tick_user("carol"),
+     user_field("alice", "realname")),
+    (users_run, with_saved(SettingsGateway, {"alice": {"defaultApp": ""}}), tick_user("carol"),
+     user_field("alice", "defaultApp")),
+    (users_run, with_saved(SettingsGateway, {"alice": {"tz": None}}), tick_user("carol"), user_field("alice")),
+    (indexes_run, with_saved(CopyGateway, {"fw": {"maxHotBuckets": ""}}), tick_row("app_logs"), cell_input("fw")),
+], ids=["role-empty", "role-app-not-set", "role-imported-only", "role-blank-text", "role-empty-list",
+        "role-blank-list", "user-empty", "user-role-default", "user-not-reported", "index-empty"])
+def test_an_unchanged_field_with_no_value_of_its_own_has_no_copy_button(node, tmp_path, run, gateway, ticked, source):
+    page = run(node, tmp_path, [ticked, {"focus": source}], gateway, probe=[".ea-copy-selected"])
+    assert "ea-setting-input" in page["active"]["classes"], "the premise: the field has focus"
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+def test_a_staged_clones_starting_value_has_no_copy_button_until_it_is_changed(node, tmp_path):
+    clone = [{"click": '.ea-clone[data-role="holder"]'}, {"click": ".ea-new-role-stage"}]
+    steps = clone + [tick_role("user"), {"focus": role_field("holder_copy")}]
+    page = copy_roles_page(node, tmp_path, steps, probe=[role_copy("holder_copy")])
+    assert page["probes"][role_copy("holder_copy")] == []
+    assert page["active"]["attrs"]["data-role"] == "holder_copy", "the premise: the clone's field has focus"
+    typed = {"fill": role_field("holder_copy"), "value": "9", "change": True}
+    changed = copy_roles_page(node, tmp_path, steps + [typed], probe=[role_copy("holder_copy")])
+    assert [e["text"] for e in shown(changed, role_copy("holder_copy"))] == ["Copy to 1 selected"]
+
+
+def test_a_field_the_account_cannot_change_is_not_a_source(node, tmp_path):
+    page = settings_page(node, tmp_path, [tick_user("carol"), {"focus": user_field("sam")}],
+                         gateway=with_saved(SettingsGateway, {"sam": {"tz": LONDON}}),
+                         probe=[".ea-copy-selected", user_field("sam")])
+    assert page["probes"][user_field("sam")][0]["disabled"], "the premise"
+    assert page["probes"][".ea-copy-selected"] == []
+    # A cell of the settings class with no settings field in it: nothing to copy, and no error.
+    action = settings_page(node, tmp_path, [tick_user("carol"), {"focus": 'input.ea-action[data-user="alice"]'}],
+                           probe=[".ea-copy-selected"])
+    assert "ea-action" in action["active"]["classes"] and action["probes"][".ea-copy-selected"] == []
+
+
+ROLE_REFUSALS = [
+    ("srchFilter", "x" * 4097, ON_RESTRICTIONS),
+    ("srchJobsQuota", "-1", ON_RESOURCES),
+    ("srchJobsQuota", str(2 ** 53), ON_RESOURCES),
+    ("defaultApp", "gone_app", ON_RESOURCES),
+    (FEDERATED, ["a", "x" * 4097], ON_PROVIDERS),
+    (FEDERATED, ["p%d" % n for n in range(1001)], ON_PROVIDERS),
+]
+
+
+@pytest.mark.parametrize("field, value, tab", ROLE_REFUSALS,
+                         ids=["long-filter", "negative", "too-large", "unknown-app", "long-item", "too-many"])
+def test_a_saved_role_value_the_server_would_refuse_elsewhere_has_no_button(node, tmp_path, field, value, tab):
+    apps = copy_roles_model()["apps"]
+    with pytest.raises(core.EasyAdminError):
+        core.parse_changes([{"role": "user", "field": field, "value": value,
+                             "previous": [] if isinstance(value, list) else ""}], app_names=lambda: apps)
+    page = copy_roles_page(node, tmp_path, [tick_role("user"), {"focus": role_field("analyst", field)}], tab=tab,
+                           gateway=with_saved(SavedRolesGateway, {"analyst": {field: value}}),
+                           probe=[".ea-copy-selected"])
+    assert page["active"]["attrs"]["data-field"] == field, "the premise: the field has focus"
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+@pytest.mark.parametrize("field, value", [
+    ("realname", "x" * 1024), ("tz", "Europe/Lundon"), ("email", "nope"), ("realname", "a\tb"),
+    ("email", "a\x7f@b.example"),
+], ids=["long-name", "time-zone", "email", "tab", "delete-character"])
+def test_a_saved_user_value_the_server_would_refuse_elsewhere_has_no_button(node, tmp_path, field, value):
+    with pytest.raises(core.EasyAdminError):
+        users_core.parse_changes([{"user": "carol", "field": field, "value": value, "previous": ""}], ["user"])
+    page = settings_page(node, tmp_path, [tick_user("carol"), {"focus": user_field("alice", field)}],
+                         gateway=with_saved(SettingsGateway, {"alice": {field: value}}), probe=[".ea-copy-selected"])
+    assert page["active"]["attrs"]["data-field"] == field, "the premise: the field has focus"
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+def test_a_saved_default_app_the_page_does_not_list_has_no_button(node, tmp_path):
+    gateway = with_saved(SettingsGateway, {"alice": own_app("gone_app")})
+    model = settings_model(gateway)
+    assert model["users"][0]["defaultApp"] == "gone_app" and "gone_app" not in model["apps"], "the premise"
+    page = settings_page(node, tmp_path, [tick_user("carol"), {"focus": user_field("alice", "defaultApp")}],
+                         gateway=gateway, probe=[".ea-copy-selected"])
+    assert page["active"]["attrs"]["data-field"] == "defaultApp"
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+def test_a_saved_role_default_app_has_no_button_when_splunk_did_not_list_the_apps(node, tmp_path):
+    """Whether the account can see the app is not known, and a save that sets one is refused whole
+    while the apps cannot be listed. The role's other saved values are still offered."""
+    class NoAppsGateway(CopyRolesGateway):
+        def list_apps(self):
+            raise GatewayError("splunkd returned HTTP 503", status=503)
+
+    assert copy_roles_model(NoAppsGateway)["apps_shown"] is False, "the premise"
+    page = copy_roles_page(node, tmp_path, [tick_role("user"), {"focus": role_field("holder", "defaultApp")}],
+                           gateway=NoAppsGateway, probe=[".ea-copy-selected"])
+    assert page["active"]["attrs"]["data-field"] == "defaultApp", "the premise: the field has focus"
+    assert page["probes"][".ea-copy-selected"] == []
+    other = copy_roles_page(node, tmp_path, [tick_role("user"), {"focus": role_field("holder")}],
+                            gateway=NoAppsGateway, probe=[role_copy("holder")])
+    assert len(shown(other, role_copy("holder"))) == 1
+
+
+@pytest.mark.parametrize("field, value", [
+    ("maxHotBuckets", "0"), ("maxDataSize", "bogus"), ("frozenTimePeriodInSecs", str(2 ** 53)),
+])
+def test_a_saved_index_value_the_server_would_refuse_elsewhere_has_no_button(node, tmp_path, field, value):
+    with pytest.raises(core.EasyAdminError):
+        indexes_core.parse_changes([{"index": "app_logs", "field": field, "value": value, "previous": "1"}],
+                                   ["app_logs"])
+    page = copy_page(node, tmp_path, [tick_row("app_logs"), {"focus": cell_input("fw", field)}],
+                     gateway=with_saved(CopyGateway, {"fw": {field: value}}), probe=[".ea-copy-selected"])
+    assert page["active"]["attrs"]["data-field"] == field, "the premise: the field has focus"
+    assert page["probes"][".ea-copy-selected"] == []
+
+
+@pytest.mark.parametrize("run, gateway, ticked, source, button, sent", [
+    (roles_on(ON_RESTRICTIONS), with_saved(SavedRolesGateway, {"analyst": {"srchFilter": " host=c\nOR host=d "}}),
+     tick_role("user"), role_field("analyst", "srchFilter"), role_copy("analyst", "srchFilter"),
+     [("user", "srchFilter", "host=c\nOR host=d", "")]),
+    (roles_on(ON_PROVIDERS), with_saved(SavedRolesGateway, {"analyst": {FEDERATED: [" c ", " "]}}),
+     tick_role("user"), role_field("analyst", FEDERATED), role_copy("analyst", FEDERATED),
+     [("user", FEDERATED, ["c"], [])]),
+    (roles_on(ON_RESOURCES), SavedRolesGateway, tick_role("user"), role_field("holder", "defaultApp"),
+     role_copy("holder", "defaultApp"), [("user", "defaultApp", "search", "gone_app")]),
+    (users_run, with_saved(SettingsGateway, {"alice": {"tz": " Europe/London "}}),
+     tick_user("carol"), user_field("alice"), user_copy("alice"), [("carol", "tz", LONDON, "")]),
+    (users_run, with_saved(SettingsGateway, {"alice": own_app("search")}),
+     tick_user("carol"), user_field("alice", "defaultApp"), user_copy("alice", "defaultApp"),
+     [("carol", "defaultApp", "search", "")]),
+], ids=["role-filter-lines", "role-list", "role-app", "user-time-zone", "user-app"])
+def test_a_saved_value_is_copied_as_typing_it_would_send_it(node, tmp_path, run, gateway, ticked, source,
+                                                            button, sent):
+    page = run(node, tmp_path, [ticked, {"focus": source}, {"click": button}] + SAVE, gateway)
+    assert every_change(page) == sent
+
+
+@every_saved_case
+def test_a_staged_value_keeps_its_button_without_focus_and_the_x_brings_the_saved_one_back(node, tmp_path, case):
+    typed = {"fill": case.source, "value": case.typed, "change": True}
+    cell = case.source.split(".ea-setting-input")[1]
+    x = ".ea-discard-one" + cell
+    staged = [case.tick, {"focus": case.source}, typed]
+    away = case.run(node, tmp_path, staged + [{"blur": True}], case.gateway, probe=[case.button])
+    assert len(shown(away, case.button)) == 1, "a staged value's button stays"
+    for how, steps in (("with the field focused", staged), ("from elsewhere", staged + [{"blur": True}])):
+        page = case.run(node, tmp_path, steps + [{"click": x}], case.gateway, probe=[case.button])
+        assert [e["attrs"]["aria-label"] for e in shown(page, case.button)] == [case.label], how
+        assert 'data-field="%s"' % page["active"]["attrs"]["data-field"] in cell, how
+
+
+@every_saved_case
+def test_a_typed_value_is_what_the_pressed_button_copies_and_refused_text_copies_nothing(node, tmp_path, case):
+    def press(value):
+        # The order a browser sends: the button goes down, the field's change fires, then the click.
+        return [case.tick, {"focus": case.source}, {"fill": case.source, "value": value},
+                {"mousedown": case.button, "hold": True}, {"fill": case.source, "value": value, "change": True},
+                {"focus": case.button}, {"release": True}]
+    page = case.run(node, tmp_path, press(case.typed) + SAVE, case.gateway)
+    wanted = [case.typed] if isinstance(case.sent[0][2], list) else case.typed
+    assert [c[2] for c in every_change(page)] == [wanted, wanted]
+    refused = case.run(node, tmp_path, press("x" * 4097), case.gateway, probe=[case.button, ".ea-discard-one"])
+    assert shown(refused, case.button) == []
+    assert len(refused["probes"][".ea-discard-one"]) == 1, "only the source holds anything: its refused text"
+
+
+def press_below(case):
+    """Focus the source, then press on another row's field and let go: the order a browser sends it."""
+    return [case.tick, {"focus": case.source}, {"mousedown": case.other, "hold": True}, {"focus": case.other},
+            {"release": True}]
+
+
+@every_saved_case
+def test_the_button_keeps_its_place_while_the_pointer_is_on_what_was_pressed(node, tmp_path, case):
+    def run(steps):
+        return case.run(node, tmp_path, steps, case.gateway, probe=[case.button])
+    held = run(press_below(case))["probes"][case.button]
+    assert len(held) == 1 and "ea-copy-room" in held[0]["attrs"]["class"] and "hidden" not in held[0]["attrs"]
+    # Still there with the pointer on the pressed control; gone once it moves off.
+    assert len(run(press_below(case) + [{"hover": case.other}])["probes"][case.button]) == 1
+    assert run(press_below(case) + [{"hover": case.filter}])["probes"][case.button] == []
+    # Typing moves no focus and leaves the pointer where it is: moving it still ends the wait.
+    assert run(press_below(case) + [{"key": "a"}, {"hover": case.filter}])["probes"][case.button] == []
+    # After Tab there is no pointer to keep still for: gone at the next move of focus.
+    assert run(press_below(case) + [{"key": "Tab"}, {"focus": case.filter}])["probes"][case.button] == []
+    # A touch tap sends mouseover and mousedown together: nothing moves between them.
+    tap = press_below(case) + [{"hover": case.filter, "drain": False}, {"mousedown": case.filter, "hold": True}]
+    assert len(run(tap)["probes"][case.button]) == 1
+    assert run(tap + [{"release": True}, {"hover": case.source}])["probes"][case.button] == []
+    # Back on the field it shows again.
+    again = run(press_below(case) + [{"focus": case.source}])
+    assert len(shown(again, case.button)) == 1
+
+
+@every_saved_case
+def test_a_button_keeping_its_place_is_not_collapsed_by_a_tick(node, tmp_path, case):
+    steps = press_below(case) + [case.tick, case.tick]
+    page = case.run(node, tmp_path, steps, case.gateway, probe=[case.button])
+    held = page["probes"][case.button]
+    assert len(held) == 1 and "ea-copy-room" in held[0]["attrs"]["class"] and "hidden" not in held[0]["attrs"]
+
+
+@every_saved_case
+def test_no_saved_value_button_is_left_once_the_table_is_drawn_again(node, tmp_path, case):
+    held = [case.tick, {"focus": case.source}]
+    copy = [{"focus": case.button}, {"click": case.button}]
+    redraws = {
+        "filter": [{"focus": case.filter}, {"fill": case.filter, "value": ""}],
+        "reload": [case.reload],
+        "discard": copy + [{"focus": case.source}, {"click": ".ea-discard"}],
+        # A button that takes no focus when clicked, as in Safari: the focused field is drawn again
+        # with something still marked as pressed.
+        "discard by pointer": copy + [{"focus": case.source}, {"mousedown": case.filter, "hold": True},
+                                      {"release": True}, {"click": ".ea-discard"}],
+        "copy": copy + [{"blur": True}],
+        "save": copy + [{"focus": case.source}] + SAVE,
+    }
+    if case.tabs:
+        redraws["tab"] = case.tabs
+    for how, steps in redraws.items():
+        page = case.run(node, tmp_path, held + steps, case.gateway, probe=[case.button], post_answer=SAVED)
+        assert page["probes"][case.button] == [], how
+
+
+@every_saved_case
+def test_the_help_text_says_a_saved_value_offers_the_button_while_its_field_has_focus(node, tmp_path, case):
+    page = case.run(node, tmp_path, [], case.gateway)
+    assert "A staged value then shows Copy to N selected, and so does a saved one while its field has focus" in \
+        page["root_text"].replace("A value you have staged", "A staged value")
+
+
+def test_the_role_help_does_not_offer_copying_to_an_account_that_cannot_edit(node, tmp_path):
+    class ReadOnly(CopyRolesGateway):
+        def current_context(self):
+            return {"username": "bob", "capabilities": ["search"], "roles": ["user"]}
+
+    assert copy_roles_model(ReadOnly)["can_edit"] is False, "the premise"
+    page = copy_roles_page(node, tmp_path, gateway=ReadOnly)
+    assert "An outlined cell is an unsaved change." in page["root_text"], "the premise: the help is drawn"
+    assert "Copy to N selected" not in page["root_text"]

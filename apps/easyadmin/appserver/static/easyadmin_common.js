@@ -478,9 +478,10 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
 
     // ---------------------------------------------------------------- copy to selected rows
     //
-    // Index, User and Role management tick rows and copy one row's staged setting to them.
-    // The counting and the words live here so the pages cannot drift. A row is anything with a
-    // ``name``; the nouns ("selected index", "selected users") are each page's.
+    // Index, User and Role management tick rows and copy one row's setting to them: a staged one,
+    // or the saved one of the cell that has focus. The counting and the words live here so the pages
+    // cannot drift. A row is anything with a ``name``; the nouns ("selected index", "selected users")
+    // are each page's.
 
     function plural(count, one, many) {
         return count + ' ' + (count === 1 ? one : many);
@@ -544,6 +545,16 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
             plural(count, one, many) };
     }
 
+    // Shows a copy button with its words (copyLabel), or hides it when ``label`` is null. One only
+    // keeping its place (copyCell) is left as it is: emptying it would move the rows.
+    function showCopyButton($button, label) {
+        if (label) {
+            $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+        } else if (!$button.hasClass('ea-copy-room')) {
+            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
+        }
+    }
+
     // The lines of the message after a copy. told: copied, already (held it, so nothing staged),
     // hidden (selected but not on show), label, value, one, many.
     function copyOutcome(told) {
@@ -594,6 +605,76 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         });
         return function (redraw) {
             if (held) { waiting.push(redraw); } else { redraw(); }
+        };
+    }
+
+    // ---------------------------------------------------------------- the saved value's button
+
+    // "Copy to N selected" is always under a staged value, and under a saved one only while its cell
+    // has focus: a button under every value would bury the table. This keeps which settings cell
+    // that is. ``ownerAttr`` is the attribute naming a control's row ('data-role');
+    // page.offers(row, field) says whether the cell has something to copy now, and
+    // page.sync($settingRow, row, field) brings its button in line.
+    function copyCell($root, redrawAfterPress, ownerAttr, page) {
+        var doc = $root[0].ownerDocument;
+        var focused = null;
+        var pressed = null;   // the cell (or control) last pressed, while the pointer may still be on it
+
+        // Takes away the buttons with nothing to offer any more. Removing one shrinks its row, so a
+        // field being clicked in a row below would slide up from under the pointer, and the second
+        // click of a double-click would press a copy button. While something is pressed the button
+        // keeps its place instead, unseen and out of the tab order (ea-copy-room).
+        function sweep() {
+            $root.find('.ea-copy-selected').each(function () {
+                if (page.offers(this.getAttribute(ownerAttr), this.getAttribute('data-field'))) {
+                    $(this).removeClass('ea-copy-room');
+                } else if (pressed) {
+                    $(this).addClass('ea-copy-room');
+                } else {
+                    $(this).remove();
+                }
+            });
+        }
+
+        // Focus on the field, or on a button of its cell. Unlock and Require a new password are
+        // cells of the same class with no settings field.
+        function settle() {
+            var active = doc.activeElement;
+            var td = $root[0].contains(active) ? active.closest('td.ea-setting-cell') : null;
+            var input = td && td.querySelector('.ea-setting-input');
+            focused = input ? { row: input.getAttribute(ownerAttr), field: input.getAttribute('data-field') } : null;
+            sweep();
+            if (input) { page.sync($(input).closest('.ea-setting-row'), focused.row, focused.field); }
+        }
+
+        // Not at once: on "focusout" the next control does not have focus yet, so the button would
+        // go before Tab reached it; and a touch tap sends "mouseover" and "mousedown" together.
+        // Nor under a pressed mouse button.
+        function later(redraw) {
+            window.setTimeout(function () { redrawAfterPress(redraw); }, 0);
+        }
+
+        $root.on('focusin focusout', function () { later(settle); });
+        $(doc).on('mousedown', function (event) { pressed = event.target.closest('td') || event.target; });
+        // After Tab there is no pointer to keep still for. Typing does not count: the pointer may
+        // still be on the field typed into.
+        $(doc).on('keydown', function (event) {
+            if ((event.originalEvent || event).key === 'Tab') { pressed = null; }
+        });
+        $(doc).on('mouseover', function (event) {
+            if (!pressed || pressed.contains(event.target)) { return; }
+            pressed = null;
+            later(sweep);
+        });
+
+        return {
+            is: function (row, field) { return !!focused && focused.row === row && focused.field === field; },
+            // For a page that draws its table again: the focused control is gone, which a browser
+            // may not report, and the rows are new, so no place is kept.
+            recheck: function () {
+                pressed = null;
+                later(settle);
+            }
         };
     }
 
@@ -2011,6 +2092,8 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         targetCount: targetCount,
         setSelectAllBox: setSelectAllBox,
         copyLabel: copyLabel,
+        showCopyButton: showCopyButton,
+        copyCell: copyCell,
         copyOutcome: copyOutcome,
         afterPress: afterPress,
         csvCell: csvCell,
