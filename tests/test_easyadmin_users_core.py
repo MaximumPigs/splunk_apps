@@ -906,9 +906,10 @@ def test_fifty_roles_of_two_hundred_capabilities_merge_quickly():
                                       "srchJobsQuota": i, "imported_roles": ["role%03d" % (i + 1)]})
                     for i in range(500))
     lookup = roles_by_name(contents)
-    began = time.time()
+    # CPU time, not the clock: a busy host that keeps the test waiting for a core is not a slow merge.
+    began = time.process_time()
     got = users_core.effective_access(["role%03d" % i for i in range(0, 500, 10)], lookup)
-    assert time.time() - began < 1.0
+    assert time.process_time() - began < 1.0
     assert len(got["capabilities"]) == 200 and len(got["roles"]) == 500
 
 
