@@ -403,6 +403,13 @@ WRITINGS = {
     "spaced": (HEAD + " mid " + TAIL, HEAD, TAIL),
     "own line": ("\n  %s\n" % PLAIN, HEAD, TAIL),
     "starting with &": ("&" + PLAIN, HEAD, TAIL),
+    "starting with ;": (";" + PLAIN, HEAD, TAIL),
+    "starting with ,": ("," + PLAIN, HEAD, TAIL),
+    "starting with }": ("}" + PLAIN, HEAD, TAIL),
+    "starting with ]": ("]" + PLAIN, HEAD, TAIL),
+    "starting with <": ("<" + PLAIN, HEAD, TAIL),
+    "starting with >": (">" + PLAIN, HEAD, TAIL),
+    "looks like another field": (HEAD + "&user=" + TAIL, HEAD, TAIL),
     "holding &": (HEAD + "&" + TAIL, HEAD, TAIL),
     "holding ;": (HEAD + ";" + TAIL, HEAD, TAIL),
     "holding ,": (HEAD + "," + TAIL, HEAD, TAIL),
@@ -450,15 +457,20 @@ SPACE_ENDS = "no URL or key=value text holds a raw space or line break: the valu
 FRAGMENT = "# starts a link's fragment: what follows is not the parameter's value"
 NOT_IN_A_LINK = 'no link holds <, > or " unencoded: the link ends there'
 ONE_LINE = "after : the value is read on its own line, so one on the next line is shown (README, What is hidden)"
-ENDS_A_VALUE = ("in text that is neither JSON nor a form , ; & } ] < and > end a value, because another "
-                "field or tag may follow (README, What is hidden)")
+LOOKS_LIKE_A_FIELD = ("in text that is neither JSON nor a form a separator before what reads as another field "
+                      "ends a value: the two cannot be told apart (README, What is hidden)")
 NOT_XML = "a double quote closes an attribute written in double quotes: what follows it is not XML"
 
 # (container, way of writing) -> (the places that show the value, why that is accepted)
 EXCEPTIONS = {}
-for container in ("form", "query string", "link"):
-    for writing in ("starting with &", "holding &", "holding ;", "with &amp;", "as character references"):
+SEPARATED = ("starting with &", "starting with ;", "holding &", "holding ;", "looks like another field",
+             "with &amp;", "as character references")
+for writing in SEPARATED:
+    for container in ("query string", "link"):
         EXCEPTIONS[container, writing] = (CONTAINERS[container][3], SEPARATES)
+    # Only the body is declared a form: a sample record is read as loose text.
+    EXCEPTIONS["form", writing] = (("body",), SEPARATES)
+EXCEPTIONS["form", "looks like another field"] = (TEXTS, SEPARATES)
 # A body declared a form is split on & and ; alone, so there a space or a line break stays in the
 # value; a sample record has no content type and is read as loose text.
 EXCEPTIONS["form", "spaced"] = (("record",), SPACE_ENDS)
@@ -471,14 +483,12 @@ for writing in ("spaced", "own line"):
 EXCEPTIONS["query string", "holding #"] = (("url", "message"), FRAGMENT)
 EXCEPTIONS["link", "holding #"] = (CONTAINERS["link"][3], FRAGMENT)
 # Only in a message: the URL of a request is cut into its fields first, so there the value is whole.
-for writing in ("holding <", "holding >", "holding a double quote"):
+for writing in ("starting with <", "starting with >", "holding <", "holding >", "holding a double quote"):
     EXCEPTIONS["link", writing] = (CONTAINERS["link"][3], NOT_IN_A_LINK)
     EXCEPTIONS["query string", writing] = (("message",), NOT_IN_A_LINK)
 EXCEPTIONS["key: value", "own line"] = (TEXTS, ONE_LINE)
-for writing in ("starting with &", "holding &", "holding ;", "holding ,", "holding }", "holding ]", "holding <", "holding >",
-                "with &amp;", "as character references"):
-    for container in ("key: value", "key=value"):
-        EXCEPTIONS[container, writing] = (TEXTS, ENDS_A_VALUE)
+for container in ("key: value", "key=value"):
+    EXCEPTIONS[container, "looks like another field"] = (TEXTS, LOOKS_LIKE_A_FIELD)
 for writing in ("double-quoted", "holding a double quote"):
     EXCEPTIONS["XML attribute", writing] = (TEXTS, NOT_XML)
 

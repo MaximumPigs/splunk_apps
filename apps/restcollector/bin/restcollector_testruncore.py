@@ -159,14 +159,37 @@ def test_range(earliest, latest, previous, now, interval):
 # JSON or a query string (a near miss a template built, a plain-text or XML answer). The value is a
 # quoted string; or, after ``:``, the rest of the line up to the next separator, so ``Authorization:
 # Bearer abc`` hides both words; or, after ``=``, the run of characters up to the next space or
-# separator. Each quoted form stops at its own closing quote and a bare key cannot start inside a
-# word, so the scan stays linear on hostile text.
-_PAIR = re.compile(r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
-                   r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
-                   r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}))'
-                   r'\s*(?:(?P<colon>:)|=)[ \t]*)'
-                   r'(?P<value>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\''
-                   r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+))')
+# separator. A password may hold a separator too: ``_separator_spans`` hides what stands behind one.
+# Each quoted form stops at its own closing quote and a bare key cannot start inside a word, so the
+# scan stays linear on hostile text.
+_PAIR_HEAD = (r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
+              r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
+              r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}))'
+              r'\s*(?:(?P<colon>:)|=)[ \t]*)')
+_PAIR_VALUE = (r'(?P<quoted>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')'
+               r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+)')
+_PAIR = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + ")")
+# The same, and a pair with nothing before the separator: ``password=&abc``.
+_PAIR_OR_NONE = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))")
+# ``name:`` or ``name=``, the name in quotes or bare: after a separator it says that another field
+# begins. The name is at most 200 characters, as a key of ``_PAIR`` is.
+_NEXT_FIELD = r"""\s*(?:"(?:[^"\\]|\\.){1,200}"|'(?:[^'\\]|\\.){1,200}'|[A-Za-z_][\w.-]{0,199})\s*[:=]"""
+# A closing tag, or a line break of HTML. Other opening tags are not listed: a password may hold ``<``.
+_END_TAG = r"<(?:/[^\W\d][\w.:-]{0,199}\s*|[bB][rR]\s*/?)>"
+# Where a value may end besides a line break (or, after ``=``, white space): at a ``,``, ``;`` or
+# ``&`` (also as XML writes it) before another field, at such a tag, or in a ``run`` of closing
+# brackets, which ``_value_stop`` looks into. A run is one match, so ``}}}}`` is read once.
+_STOP = (r"[,;&](?=(?:(?<=&)(?:amp|#38|#[xX]26);)?" + _NEXT_FIELD + r")"
+         r"|(?=" + _END_TAG + r")<"
+         r"""|(?P<run>[}\]>][}\])"'>]*)""")
+_STOPS = {":": re.compile(r"[\r\n]|" + _STOP), None: re.compile(r"\s|" + _STOP)}
+# What follows the run of a ``}`` or ``]`` that closes something, rather than standing in a password.
+_AFTER_BRACKET = re.compile(r"[,;.]?(?:\s|\Z)|" + _END_TAG + r"|[,;&](?:[{\[]|" + _NEXT_FIELD + ")")
+# The brackets counted before a name. A ``<`` counts only where a tag can begin.
+_BRACKET = re.compile(r"[{}\[\]>]|<(?=[/?A-Za-z_])")
+_OPENER = {"}": "{", "]": "[", ">": "<"}
+# A word that makes a name sensitive, wherever ``sensitive`` would see one.
+_SENSITIVE_WORD = re.compile("(?=%s)" % "|".join(part.replace("_", "[_-]") for part in SENSITIVE_PARTS), re.IGNORECASE)
 # ``<password>value</password>`` (any namespace prefix, any attributes) of an XML or HTML text; what
 # of such an element is hidden is in ``_element_spans``.
 # A name may begin with any letter, as a JSON field's may. A tag is read however long its attributes
@@ -608,15 +631,71 @@ def _pair_spans(text):
     return spans
 
 
+def _value_stop(text, start, colon, opened):
+    """Where the value that goes on at ``start`` ends; ``colon`` is the pair's ``:`` (None after
+    ``=``) and ``opened`` how many brackets of each kind stand open before its name. Where it is
+    unclear whether a character belongs to the value or ends it, it belongs to it: a password shown
+    in part behind a mask looks hidden."""
+    for stop in _STOPS[colon].finditer(text, start):
+        run = stop.group("run")
+        if not run:
+            return stop.start()
+        closes = _AFTER_BRACKET.match(text, stop.end())
+        for place, mark in enumerate(run):
+            # Only a bracket with one of its kind open closes anything, and a ``}`` or ``]`` only
+            # when what follows the run can follow a closed object or list. A ``>`` ends the tag
+            # the name stands in, whatever follows.
+            if opened.get(_OPENER.get(mark)) and (mark == ">" or closes):
+                return stop.start() + place
+    return len(text)
+
+
+def _separator_spans(text):
+    """``(start, end)`` of the value of every pair of a sensitive name that is not in quotes, taken
+    past the separators it holds or begins with, at which ``_PAIR`` stops."""
+    spans = []
+    opened = {"{": 0, "[": 0, "<": 0}
+    at = 0  # up to here the brackets are counted, and the search for the next pair goes on
+    counted = 0
+    # Behind the last sensitive word there is no such pair, and hostile text full of quotes is slow to search.
+    last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
+    while at <= last:
+        match = _PAIR_OR_NONE.search(text, at)
+        if match is None:
+            break
+        at = match.end()
+        if match.group("quoted") is not None or not sensitive(_pair_key(match)):
+            continue
+        # Those inside the value of an earlier sensitive pair are part of a password, not counted.
+        for found in _BRACKET.finditer(text, counted, match.start() + 1):
+            mark = found.group()
+            if mark == ">":
+                # It ends the tag, however many ``<`` stand before it: those were text.
+                opened["<"] = 0
+            elif mark in opened:
+                opened[mark] += 1
+            else:
+                opened[_OPENER[mark]] = max(0, opened[_OPENER[mark]] - 1)
+        start = match.start("value")
+        # A quote that is never closed stays, as ``_pair_spans`` leaves it.
+        start += text[start] in "\"'"
+        end = _value_stop(text, match.end("value"), match.group("colon"), opened)
+        counted = at = end
+        if end > start:
+            spans.append((start, end))
+    return spans
+
+
 def _loose_spans(text, form=False):
     """What to hide of text that is neither JSON nor a form, and of a form after ``_mask_pairs``
     (``form``): all that an XML element of a sensitive name holds, and the value of every pair and of
     every parameter of a link of such a name."""
     spans = _element_spans_in_pairs(text, form)
     # Links after the pairs: before them, ``token='a b'`` would lose its opening quote and show ``b'``.
-    # Last, what is cut off behind a tag the pairs rewrote: ``<token:Value>`` is no element by its
-    # name, ``Value``, and reads as a pair.
-    for rule in (_pair_spans, _link_spans, _unended_spans):
+    # Then what is cut off behind a tag the pairs rewrote: ``<token:Value>`` is no element by its
+    # name, ``Value``, and reads as a pair. The values that hold a separator come last: a longer value
+    # hidden before that would take such a tag with it.
+    for rule in (_pair_spans, _link_spans, _unended_spans, _separator_spans):
         spans = _joined(spans + _carried(rule(_replaced(text, spans)), spans))
     return spans
 

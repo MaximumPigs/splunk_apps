@@ -1109,9 +1109,24 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
-   In such a pair a `,`, `;`, `&`, `}`, `]`, `<` or `>` in a value that is not in quotes can end it
-   too, and what follows is then shown: all of a value that begins with one. A value on
-   the line after its name is shown.
+   A password may hold `,`, `;`, `&`, `}`, `]`, `<` or `>`, so in a value that is not in quotes these
+   are hidden with it, also at its start. The value ends early only where what follows is clearly
+   something else:
+
+   - another field, a name with its `:` or `=`, after `,`, `;` or `&` (or `&amp;`, `&#38;`, `&#x26;`):
+     `{password: abc, user: x}` is shown as `{password: ********, user: x}`;
+   - a closing tag or `<br>`, as in `<b>password: abc</b>`;
+   - a `}` or `]` that closes a bracket opened before the name, followed by a space or the end of
+     the text (a `,`, `;` or `.` may come between), a closing tag, or another field or bracket, as in
+     `[password: abc] logged in`;
+   - the `>` of a tag the name stands in, as in `<r password=abc>`.
+
+   So a remark after the value on the same line is hidden with it (`password: abc, see the guide` is
+   shown as `password: ********`). A password that itself reads like one of the cases above is cut
+   there, and what follows is shown: of `password: ab&user=cd` the `&user=cd` stays. The same goes
+   for a password with a closing tag or `<br>` in it, and inside brackets for one with a `}` or `]`
+   in the places above (`{password: ab} cd}` is shown as `{password: ********} cd}`).
+   A value on the line after its name is shown.
 
    In text that is neither JSON nor a form (and in XML carried inside JSON, see below), all that an
    XML element of a sensitive name holds is one `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
@@ -1152,7 +1167,9 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
    link or what follows its `#`, also percent-encoded inside another parameter
    (`next=https%3A%2F%2F...`). Only the parameter's value is `********`, so
-   `/items?page=2&access_token=********` can still be read. The value ends at the next `&`, `;` or
+   `/items?page=2&access_token=********` can still be read. In plain text or XML the `name=value`
+   rule above can read the parameter as well and hide more: `GET /x?token=abc&flag` is shown as
+   `GET /x?token=********`. The link's value ends at the next `&`, `;` or
    `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
    that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
    with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing

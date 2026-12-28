@@ -139,8 +139,115 @@ def test_plain_text_and_xml_hide_the_value_of_a_sensitive_name(text, shown):
     assert tc.mask_text(text, NONE, "text/plain") == shown
 
 
+@pytest.mark.parametrize("separator", list(",;&}]<>"))
+@pytest.mark.parametrize("written, shown", [
+    # Where the value begins with one, the mask takes the space before it too.
+    ("password: %sSEC1", "password:" + MASK),
+    ("password=%sSEC1", "password=" + MASK),
+    ("password: SEC1%sSEC2", "password: " + MASK),
+    ("password=SEC1%sSEC2", "password=" + MASK),
+    # With a space the text cannot be taken for a form, which the rows above can.
+    ("got password=%sSEC1", "got password=" + MASK),
+    ("got password=SEC1%sSEC2", "got password=" + MASK),
+    ("user: bob\npassword: %sSEC1\nid: 5", "user: bob\npassword:" + MASK + "\nid: 5"),
+    ("user=bob password=SEC1%sSEC2 id=5", "user=bob password=" + MASK + " id=5"),
+])
+def test_a_value_that_begins_with_or_holds_a_separator_is_hidden_whole(separator, written, shown):
+    assert tc.mask_text(written % separator, NONE, "text/plain") == shown
+
+
+@pytest.mark.parametrize("text, shown", [
+    # The next field stays readable, however its name is written.
+    ("{password: abc, user: x}", "{password: %s, user: x}"),
+    ("password=abc;user=bob", "password=%s;user=bob"),
+    ("password=abc&user=bob", "password=%s&user=bob"),
+    ("token=a&amp;user=b", "token=%s&amp;user=b"),
+    ("token=a&#38;user=b", "token=%s&#38;user=b"),
+    ("token=a&#x26;user=b", "token=%s&#x26;user=b"),
+    ('password: abc, "user": "x"', 'password: %s, "user": "x"'),
+    ("password: abc, 'user': 'x'", "password: %s, 'user': 'x'"),
+    ('{"password": abc, "user": "x"}', '{"password": %s, "user": "x"}'),
+    ("password: , user: x", "password:%s, user: x"),
+    ("got password=&user=bob", "got password=&user=bob"),
+    # So do closing tags, line breaks of HTML and brackets opened before the name.
+    ("<b>password: abc</b>", "<b>password: %s</b>"),
+    ("<b>password: abc</b >", "<b>password: %s</b >"),
+    ("password: abc<br>user: bob", "password: %s<br>user: bob"),
+    ("password: abc<BR />user: bob", "password: %s<BR />user: bob"),
+    ("[password: ab] logged in", "[password: %s] logged in"),
+    ("{password: abc}", "{password: %s}"),
+    ("{password: abc}.", "{password: %s}."),
+    ("{x {password: abc}}, b", "{x {password: %s}}, b"),
+    ("x {password=abc} y", "x {password=%s} y"),
+    ("<r password=ab>x</r>", "<r password=%s>x</r>"),
+    ("<p>password: ab</p>", "<p>password: %s</p>"),
+    ("[{password: abc},{password: d&f}]", "[{password: %s},{password: %s}]"),
+    ("<n><![CDATA[password: a]b]]></n>", "<n><![CDATA[password: %s]]></n>"),
+    ("{password: a}b, user: x}", "{password: %s, user: x}"),
+    # A bracket that none before the name opened is part of the value; so is one that was closed again.
+    ("password: ab} cd", "password: %s"),
+    ("password: ab] cd", "password: %s"),
+    ("[1] password: ab] cd", "[1] password: %s"),
+    ("<a> password=x>yz", "<a> password=%s"),
+    ("if a < b password=x>yz", "if a < b password=%s"),
+    ("<a <b> password=x>yz", "<a <b> password=%s"),
+    # An opening tag may be part of a password, and so may a remark not be told from one.
+    ("password: abc<b>def", "password: %s"),
+    ("password: abc, see the guide", "password: %s"),
+    ("password: abc; then more\nid: 5", "password: %s\nid: 5"),
+    # A password that reads as another field cannot be told from two fields.
+    ("password: ab&user=cd", "password: %s&user=cd"),
+    ("password: ab,user: cd", "password: %s,user: cd"),
+    # A quote that is never closed does not make a quoted value.
+    ('got password="ab&cd', 'got password="%s'),
+    ("got password='ab;cd", "got password='%s"),
+    # A name is read in any case, and with a letter whose small form is an ASCII one (the Kelvin sign).
+    ("X-API-Key: &ab", "X-API-Key:%s"),
+    ("to\u212aen: ab&cd", "to\u212aen: %s"),
+])
+def test_a_separator_ends_a_value_only_before_what_is_clearly_something_else(text, shown):
+    assert tc.mask_text(text, NONE, "text/plain") == shown.replace("%s", MASK)
+
+
+def test_text_behind_the_last_sensitive_name_is_not_searched_for_pairs_again(monkeypatch):
+    # That second search nearly doubled the time of some hostile texts. Counted, not timed: a host can be busy.
+    pattern, searched = tc._PAIR_OR_NONE, []
+
+    class Counted:
+        def search(self, text, at):
+            searched.append(text[at:])
+            return pattern.search(text, at)
+    monkeypatch.setattr(tc, "_PAIR_OR_NONE", Counted())
+    assert tc.mask_text("id: 5\nname: x", NONE, "text/plain") == "id: 5\nname: x"
+    assert searched == []
+    shown = tc.mask_text("id: 5\ntoken: a&b\nname: x\nuser: y", NONE, "text/plain")
+    assert shown == "id: 5\ntoken: %s\nname: x\nuser: y" % MASK
+    assert searched and all("token" in text for text in searched)
+
+
+def test_nearly_json_hides_a_list_of_tokens_whole():
+    shown = tc.mask_text('{"tokens":["SEC1","SEC2"],"id":5}\n{"id":6}', NONE, "application/json")
+    assert shown == '{"tokens":%s,"id":5}\n{"id":6}' % MASK
+
+
+def test_a_declared_form_and_a_link_still_end_a_value_at_a_raw_separator():
+    form = "application/x-www-form-urlencoded"
+    assert tc.mask_text("a=1&password=Zq;xY&b=2", NONE, form) == "a=1&password=%s;xY&b=2" % MASK
+    assert tc.mask_text("password=&xY", NONE, form) == "password=%s&xY" % MASK
+    assert tc.mask_url("https://h.example/p?password=Zq;xY", NONE) == "https://h.example/p?password=%s;xY" % MASK
+    assert tc.mask_text('{"next": "/i?password=Zq&xY"}', NONE, "application/json") == \
+        '{"next": "/i?password=%s&xY"}' % MASK
+
+
 @pytest.mark.parametrize("text", ['"token":"' * 200000, "<token>" * 200000, "token='" * 200000,
-                                  "a:" * 500000, "token" + " " * 1000000 + "x", "token: x, " * 200000])
+                                  "a:" * 500000, "token" + " " * 1000000 + "x", "token: x, " * 200000,
+                                  # What may end a value, over and over behind one name.
+                                  "password: " + ",a" * 500000, "password: " + "}a" * 500000,
+                                  "password: " + "[}" * 500000, "{password: " + "}" * 1000000 + "x",
+                                  "password: " + ",'\"" * 300000, "password: " + "</a" * 300000,
+                                  "password: ,a" + " " * 1000000, "password: </a" + " " * 1000000,
+                                  # And over and over behind many names.
+                                  "{password=a}b " * 70000, "password=, " * 100000])
 def test_masking_hostile_text_takes_linear_time(text):
     # CPU time, not the clock: a busy host makes a test wait for a core.
     started = time.process_time()
@@ -536,7 +643,7 @@ def test_a_quoted_value_whose_end_stands_in_a_sensitive_element_is_hidden_with_i
     ("<r>\n <api_key >\n  SEC1\n", "<r>\n <api_key >%s"),
     ("<password>SEC1==", "<password>%s"),
     # A prefix that is itself a sensitive word reads as a pair first and takes the tag's name with it.
-    ('<token:Password a="1,2">SEC1', '<token:********,2">%s'),
+    ('<token:Password a="1,2">SEC1', '<token:********>%s'),
     ("<r><token:Value>SEC1</token:Val", "<r><token:********>%s"),
     # What stands before the open element stays readable.
     ("<r><user>bob</user><password>p1</password><token>SEC1", "<r><user>bob</user><password>%s</password><token>%s"),

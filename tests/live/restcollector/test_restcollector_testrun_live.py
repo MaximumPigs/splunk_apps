@@ -207,6 +207,21 @@ def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_u
     assert marker not in json.dumps(answer)
 
 
+def test_a_password_that_starts_with_and_holds_separators_is_hidden_whole(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcsep")
+    shown = "user=bob password=%s id=5" % MASK
+    # The mock echoes the body as a JSON string, so the record is read as text too.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": "user=bob password=&%s;<%sx id=5" % (marker, marker)})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["body"] == shown, sent["request"]
+    assert [r["text"] for r in answer["records"]] == ['"%s"' % shown], answer["records"]
+    assert marker not in json.dumps(answer)
+
+
 def test_xml_that_nests_a_secret_in_a_token_element_is_shown_with_all_it_holds_hidden(mock_url, splunk):
     from splk.sandbox import new_name
     marker = new_name("rcnest")
