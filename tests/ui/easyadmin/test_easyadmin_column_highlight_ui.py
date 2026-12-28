@@ -188,25 +188,34 @@ def test_a_settings_tab_and_a_redraw_never_keep_a_highlight(role_page, child):
     assert page.locator(ROOT + " .ea-col-hover").count() == 0
 
 
-def _big_roles(model, n_roles=500, n_cols=200):
-    """The real answer with the Indexes tab grown to n_roles x n_cols; a fifth of the cells shaded."""
-    indexes = next(t for t in model["tabs"] if t["id"] == "indexes")
-    template = indexes["columns"][0]
+def _big_roles(model, n_roles=500, n_cols=200, n_bases=5, shaded=True):
+    """The real answer with the Indexes tab grown to n_roles x n_cols; about a fifth of the cells
+    shaded, or none, with no box ticked, when ``shaded`` is false.
+
+    The page works the shading out from each role's own list and imports, not from "effective": the
+    first n_bases roles list every n_bases-th index each and every other role imports one of them.
+    It reads the imports from the Inheritance tab's cells, so they go there, not only in "roles".
+    """
+    model = json.loads(json.dumps(model))
+    tabs = {tab["id"]: tab for tab in model["tabs"]}
+    template = tabs["indexes"]["columns"][0]
     columns = [dict(template, name="perf_idx_%03d" % i, kind="known", internal=False, disabled=False)
                for i in range(n_cols)]
     names = ["perf_role_%03d" % i for i in range(n_roles)]
-    cells = {}
+    cells, imports = {}, {}
     for r, name in enumerate(names):
-        per_field = {}
-        for field in ("srchIndexesAllowed", "srchIndexesDefault"):
-            per_field[field] = {"explicit": [], "effective": {
-                c["name"]: "Inherited from an imported role" for i, c in enumerate(columns) if (i + r) % 5 == 0}}
-        cells[name] = per_field
-    model = json.loads(json.dumps(model))
-    indexes["columns"], indexes["cells"] = columns, cells
-    model["tabs"] = [indexes if t["id"] == "indexes" else t for t in model["tabs"]]
-    model["roles"] = [{"name": n, "imported_roles": []} for n in names]
-    # The other tabs and settings tabs list only the real roles; the page draws just the Indexes tab.
+        listed = [c["name"] for c in columns[r % n_bases::n_bases]] if shaded else []
+        base = r < n_bases or not shaded
+        imports[name] = [] if base else [names[r % n_bases]]
+        # A dict for each field: a caller changes one field's list and not the other's.
+        cells[name] = {field: {"explicit": listed if base else [],
+                               "effective": {} if base else dict.fromkeys(listed, "Inherited from an imported role")}
+                       for field in ("srchIndexesAllowed", "srchIndexesDefault")}
+    tabs["indexes"]["columns"], tabs["indexes"]["cells"] = columns, cells
+    tabs["inheritance"]["cells"] = {
+        name: {"imported_roles": {"explicit": imports[name], "effective": {}}} for name in names}
+    model["roles"] = [{"name": name, "imported_roles": imports[name]} for name in names]
+    # The other tabs list only the real roles; the page draws just the Indexes tab.
     return model
 
 
@@ -242,6 +251,10 @@ def test_moving_the_highlight_across_a_large_role_grid_stays_under_a_frame(open_
     page.route("**/services/easyadmin/roles?**", handle)
     open_view(APP, VIEW, ready=READY)      # no internal index among the stubbed columns: no hide box
     page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499")
+    # 495 importing roles x the 40 indexes of the base role each imports: the time below is only
+    # that of the page an administrator with inherited access sees if the grid really is shaded.
+    shaded = page.locator("%s %s tbody td.ea-effective" % (ROOT, GRID))
+    assert shaded.count() == 495 * 40, "premise: about a fifth of the 100,000 cells are shaded"
     seen = page.evaluate(TIME_MOVES, ROOT)
     times = sorted(seen["times"])
     median = times[len(times) // 2]
