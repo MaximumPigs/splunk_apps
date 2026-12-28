@@ -4619,33 +4619,73 @@ def test_a_csv_says_when_the_page_shades_cells_otherwise_because_of_a_change_on_
     assert "2 cell(s) are shaded differently" in page["root_text"], page["root_text"]
 
 
-def large_gateway(roles, columns):
+def large_gateway(side):
+    """``side`` roles and ``side`` capabilities: imports chained in tens, and each role holds a quarter of
+    the columns, so that a role's own and inherited lists grow with the grid as its rows and columns do."""
+    def held(number):
+        return ["cap%03d" % n for n in range(number % 2, side, 4)]
+
     class Large(RolesGateway):
         def list_roles(self):
             out = []
-            for number in range(roles):
+            for number in range(side):
                 imports = ["role%03d" % (number - 1)] if number % 10 else []
+                below = range(number - number % 10, number)
                 out.append({"name": "role%03d" % number, "content": {
-                    "imported_roles": imports,
-                    "capabilities": ["cap%03d" % (number % columns)],
-                    "imported_capabilities": ["cap%03d" % (n % columns) for n in range(number - number % 10, number)]}})
+                    "imported_roles": imports, "capabilities": held(number),
+                    "imported_capabilities": sorted(set(cap for other in below for cap in held(other)))}})
             return out
 
         def list_capabilities(self):
-            return ["cap%03d" % n for n in range(columns)]
+            return ["cap%03d" % n for n in range(side)]
 
         def default_role_names(self):
             return set()
     return Large()
 
 
-def test_a_click_on_a_large_grid_with_chained_imports_is_quick(node, tmp_path):
-    model = _ok(core.handle_request("GET", None, large_gateway(200, 200)))
-    steps = [TAB_CAPS] + [{"check": cellbox("role000", "cap%03d" % n)} for n in range(1, 21)]
-    began = time.time()
-    page = inherit_page(node, tmp_path, steps, model=model)
-    assert time.time() - began < 60
-    assert shading(page)[("role009", "cap020")] == "Inherited from an imported role"
+def blocks_run(node, tmp_path, monkeypatch, side, ticks):
+    """How much code ran while a ``side`` x ``side`` grid drew and was ticked: the blocks V8 counted in the
+    page scripts, and in the harness, whose stand-in does the DOM's work. Each tick is one box of role000,
+    whose row and nine importers are shaded again, and one column's header box, after which every row is."""
+    work = tmp_path / ("%d-%d" % (side, ticks))
+    work.mkdir()
+    monkeypatch.setenv("NODE_V8_COVERAGE", str(work / "coverage"))
+    model = _ok(core.handle_request("GET", None, large_gateway(side)))
+    # No role holds these columns as loaded (cap002, cap006... and cap003, cap007...).
+    steps = [TAB_CAPS]
+    for n in range(ticks):
+        steps += [{"check": cellbox("role000", "cap%03d" % (4 * n + 2))},
+                  {"check": 'input.ea-select-column[data-col-index="%d"]' % (4 * n + 3)}]
+    page = inherit_page(node, work, steps, model=model)
+    # The shade shows that role000's ticks reached an importing row, the count that the header's reached all rows.
+    assert shading(page).get(("role009", "cap002")) == ("Inherited from an imported role" if ticks else None)
+    column = [box["checked"] for box in page["probes"][GRID_INPUTS] if box["attrs"]["data-item"] == "cap003"]
+    assert column == [bool(ticks)] * side
+    blocks = collections.Counter()
+    for path in (work / "coverage").glob("*.json"):
+        for script in json.loads(path.read_text())["result"]:
+            name = script["url"].rsplit("/", 1)[-1]
+            if name.startswith("easyadmin_"):
+                who = "harness" if name == os.path.basename(HARNESS) else "page scripts"
+                blocks[who] += sum(part["count"] for function in script["functions"] for part in function["ranges"])
+    return blocks
+
+
+def test_a_large_grid_with_chained_imports_does_work_in_proportion_to_its_cells(node, tmp_path, monkeypatch):
+    # Counted, not timed: a time limit here went red on a busy host (#420), and the counts do not change
+    # with the load. Twice the side is four times the cells: work in proportion to them grows about
+    # fourfold (at most 4.4 when written), and a part that grows faster pushes that towards eight or
+    # sixteen. Quadratic slowdowns put into the page script gave 5.2 to 6.7, so keep the 5 close. A loop
+    # inside a built-in such as indexOf is not counted.
+    small, large = [[blocks_run(node, tmp_path, monkeypatch, side, ticks) for ticks in (0, 5)]
+                    for side in (40, 80)]
+    for who in ("page scripts", "harness"):
+        for what, before, after in (("drawing", small[0][who], large[0][who]),
+                                    ("ticking", small[1][who] - small[0][who], large[1][who] - large[0][who])):
+            assert before > 0, "premise: V8 counted the %s while %s" % (who, what)
+            assert after < 5 * before, "%s, %s: %.1f times the work for 4 times the cells" % (
+                who, what, after / before)
 
 
 # ---------------------------------------------------- index management (item 199)
