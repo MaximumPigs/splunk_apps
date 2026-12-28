@@ -11,9 +11,9 @@
  * them in one request. Save first opens a "Review changes" panel listing every staged change,
  * each with its own x; its Apply button sends the request. Nothing is sent before that.
  *
- * On the settings tabs a tick box beside each role selects it; a staged value then offers "Copy to N
- * selected", which stages the same value for those roles. The one selection serves all three tabs,
- * whose rows are the same roles.
+ * On the settings tabs a tick box beside each role selects it; a staged value, or a saved one while
+ * its field has focus, then offers "Copy to N selected", which stages the same value for those roles.
+ * The one selection serves all three tabs, whose rows are the same roles.
  *
  * Rendering only: what a cell means, validation and the writes themselves all
  * live server-side in bin/easyadmin_core.py, where they are unit tested.
@@ -64,6 +64,10 @@ require([
     var errorText = common.errorText;
     var fitColumnHeads = common.fitColumnHeads;
     var redrawAfterPress = common.afterPress($root);
+    var copyCell = common.copyCell($root, redrawAfterPress, 'data-role', {
+        offers: function (name, field) { return copySource(name, fieldNamed(field)) !== null; },
+        sync: function ($row, name, field) { syncCopyButton($row, name, field); }
+    });
     var rowCells = common.rowCells;
     var columnCells = common.columnCells;
     var explainCell = common.explainCell;
@@ -409,15 +413,34 @@ require([
         return common.reviewValueText(value, field.kind === 'app' ? '(not set)' : undefined);
     }
 
-    // What "Copy to N selected" on this cell would copy, or null when there is no such button: only
-    // a staged value the server would accept, on the role itself (never the "imported:" one, and not a
-    // clone's untouched starting values), and for a default app one the account can still see (the
-    // server refuses any other, and with it the whole save).
+    // What "Copy to N selected" on this cell would copy, or null when there is no such button: a
+    // staged value the server would accept, or, while the cell has focus, the role's saved one
+    // (savedSource). Never the "imported:" one, and for a default app only one the account can still
+    // see (the server refuses any other, and with it the whole save).
     function copySource(name, field) {
         var cellKey = key(name, field.name);
-        if (cellKey in state.settingsRefused || !(cellKey in state.settingsPending)) { return null; }
+        if (cellKey in state.settingsRefused) { return null; }
+        if (!(cellKey in state.settingsPending)) {
+            return copyCell.is(name, field.name) ? savedSource(name, field) : null;
+        }
         var value = state.settingsPending[cellKey].value;
         return field.kind === 'app' && value !== '' && !appKnown(value) ? null : value;
+    }
+
+    // The role's own saved value as typing it would send it, or null when there is none or the
+    // server would refuse it on another role (and with it the whole save). From the model, not the
+    // field: an input drops the line breaks of a search filter. A staged new role has no saved
+    // value, so a clone's untouched starting values give null.
+    function savedSource(name, field) {
+        var value = settingValue(name, field.name);
+        if (value === null) { return null; }
+        value = field.kind === 'list' ? $.map(value, function (item) { return item.trim() || null; }) : value.trim();
+        if (!value.length) { return null; }
+        // Not appKnown, which is true when Splunk did not list the apps: a save that sets one lists them
+        // again, and is refused whole when it cannot.
+        if (field.kind === 'app' && !Object.prototype.hasOwnProperty.call(knownApps(), value)) { return null; }
+        // Not problemWith: it accepts whatever Splunk already holds.
+        return common.settingProblem(String(value), field.kind, field) ? null : value;
     }
 
     // Why a copy of this field must leave a ticked role out, as the end of a sentence, or ''. A
@@ -464,12 +487,8 @@ require([
             var kept = keptNames(stats, field, value);
             count = common.targetCount(stats, name) - size(kept) + (kept[name] ? 1 : 0);
         }
-        if (!count) {
-            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
-            return;
-        }
-        var label = common.copyLabel(count, field.label, settingText(field, value), 'selected role', 'selected roles');
-        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+        common.showCopyButton($button, count ? common.copyLabel(count, field.label, settingText(field, value),
+            'selected role', 'selected roles') : null);
     }
 
     function copyButton(name, field) {
@@ -1702,7 +1721,7 @@ require([
                     var current = stack.pop();
                     if (seen[current]) { continue; }
                     seen[current] = true;
-                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + direct; }
+                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + quoted(direct); }
                     $.each(imports(current), function (j, next) { stack.push(next); });
                 }
             });
@@ -2250,6 +2269,7 @@ require([
         });
         state.grid = null;
         state.drawn = [];
+        copyCell.recheck();
         common.clearReason();
         if (!state.data.roles.length) {
             updateExportButton(tab);
@@ -2532,8 +2552,9 @@ require([
             (state.data.can_edit ? 'Tick the box beside a role to select it (the box in the header ' +
                 'selects every role shown, except those staged for deletion); the selection is the same ' +
                 'on Providers, Restrictions and Resources. A value you have staged then shows Copy to N ' +
-                'selected: it stages the same value for each selected role shown that can take it, and ' +
-                'each is an ordinary unsaved change you can review or discard. ' : '') +
+                'selected, and so does a saved one while its field has focus: it stages the same value ' +
+                'for each selected role shown that can take it, and each is an ordinary unsaved change ' +
+                'you can review or discard. ' : '') +
             'An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change. ' +
             'A value that cannot be saved is marked, with the reason, and not saved.' +
@@ -2779,7 +2800,7 @@ require([
         redrawAfterPress(refreshImported);
     });
 
-    // The button under a field follows what is now staged there. "change" fires as the mouse goes
+    // The button under a field follows what the field now has to copy. "change" fires as the mouse goes
     // down on the next control, and a button that comes, goes or hides (a new value can leave no
     // role it reaches) moves the rows below: all of it waits for that click.
     function syncCopyButton($row, name, fieldName) {
@@ -2838,7 +2859,7 @@ require([
         $input.val($input.attr('data-kind') === 'list' ? loaded.join(', ') : loaded);
         markProblem($input);
         $cell.removeClass('ea-changed');
-        $cell.find('.ea-copy-selected').remove();
+        syncCopyButton($cell.find('.ea-setting-row'), role, fieldName);
         $(this).remove();
         refreshTabCounts();
         redrawAfterPress(refreshImported);

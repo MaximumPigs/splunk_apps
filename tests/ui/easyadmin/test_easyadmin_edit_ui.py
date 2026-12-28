@@ -1995,7 +1995,7 @@ def test_ticking_an_import_shades_what_it_gives_without_a_save(open_view, sandbo
     # power imports user: the page works that out from the roles' own lists, before any save.
     shaded = _cell(_box(page, plain, "user", field="imported_roles"))
     assert "ea-effective" in _classes(shaded)
-    assert shaded.get_attribute("title") == "Inherited through power"
+    assert shaded.get_attribute("title") == 'Inherited through "power"'
     _open_tab(page, "Capabilities")
     assert _is_shaded(page, plain, "schedule_search", field="capabilities")
     _open_tab(page, "Inheritance")

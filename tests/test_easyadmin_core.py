@@ -269,7 +269,7 @@ def test_inheritance_tab_walks_the_import_chain():
     }), "inheritance")
     assert [c["name"] for c in t["columns"]] == ["admin", "power", "user"]
     assert t["cells"]["admin"]["imported_roles"] == {
-        "explicit": ["power"], "effective": {"user": "Inherited through power"}}
+        "explicit": ["power"], "effective": {"user": 'Inherited through "power"'}}
     assert t["cells"]["power"]["imported_roles"]["effective"] == {}
 
 

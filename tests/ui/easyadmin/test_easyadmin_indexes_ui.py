@@ -20,6 +20,7 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
+from splk import ux
 from splk.sandbox import new_name
 
 APP = "easyadmin"
@@ -461,3 +462,97 @@ def test_index_copy_pressed_straight_after_typing_copies_the_new_value(index_pag
     button.click()
     expect(message).to_contain_text("Copied Max hot buckets 9 to 1 selected index.")
     expect(_input(page, "maxHotBuckets", clone)).to_have_value("9")
+
+
+# ------------------------------------------------- a saved value, from the focused field (item 409)
+
+def _three_indexes(sandbox, label):
+    """Three throwaway indexes with a saved bucket count; returns the prefix they share. Only these
+    are ticked or saved to."""
+    names = [sandbox.create_index("search", label=label, maxHotBuckets="5") for _ in range(3)]
+    for name in names:
+        path = "/services/data/indexes/%s" % urllib.parse.quote(name, safe="")
+        assert str(sandbox.client.request("GET", path)["entry"][0]["content"]["maxHotBuckets"]) == "5", name
+    return names[0].rsplit("_", 1)[0] + "_"
+
+
+def _rows_of(page, prefix):
+    page.locator(ROOT + " .ea-filter").fill(prefix)
+    page.wait_for_selector('%s .ea-table-wrap[data-filter="%s"]' % (ROOT, prefix))
+    names = [n.strip() for n in page.locator(ROOT + " tbody th.ea-user .ea-user-name").all_inner_texts()]
+    assert len(names) == 3 and all(name.startswith(prefix) for name in names), names
+    return names
+
+
+def test_a_saved_bucket_count_is_copied_from_the_keyboard_and_saved(sandbox, open_view, shot):
+    source = sandbox.create_index("search", label="eaixsv", maxHotBuckets="5")
+    targets = [sandbox.create_index("search", label="eaixsv", maxHotBuckets="3") for _ in range(2)]
+    page = open_view(APP, VIEW, ready=READY)
+    prefix = source.rsplit("_", 1)[0] + "_"
+    _rows_of(page, prefix)      # waits: the filtered redraw, a moment later, would take the focus
+    for name in targets:
+        _tick(page, name).check()
+    button = _copy_button(page, source, "maxHotBuckets")
+    expect(button).to_have_count(0)
+    _input(page, "maxHotBuckets", source).focus()
+    expect(button).to_have_text("Copy to 2 selected")
+    for theme in ("light", "dark"):
+        _theme(page, theme)
+        colour = button.evaluate("el => getComputedStyle(el).color")
+        assert colour == ("rgb(26, 28, 32)" if theme == "light" else "rgb(230, 233, 237)")
+        assert button.bounding_box()["height"] >= 24
+        shot(page, "index_management-copy-saved-" + theme)
+        ux.assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
+    page.keyboard.press("Tab")
+    expect(button).to_be_focused()
+    page.keyboard.press("Enter")
+    for name in targets:
+        expect(_input(page, "maxHotBuckets", name)).to_have_value("5")
+    expect(_save_button(page)).to_have_text("Save 2 change(s)")
+    expect(button).to_be_focused()
+    _save_button(page).click()
+    page.wait_for_selector(ROOT + " .ea-review")
+    page.locator(ROOT + " .ea-review-apply").click()
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_text("Updated 2 index(es).")
+    for name in [source] + targets:
+        path = "/services/data/indexes/%s" % urllib.parse.quote(name, safe="")
+        assert str(sandbox.client.request("GET", path)["entry"][0]["content"]["maxHotBuckets"]) == "5", name
+
+
+def test_clicks_below_a_saved_values_button_land_where_they_are_aimed(sandbox, open_view):
+    """The button goes as focus moves to a lower row, whose field must not slide under the pointer.
+    Retention has a note under its field, so there the button makes the row taller than the index
+    name beside it already does."""
+    prefix = _three_indexes(sandbox, "eaixdc")
+    page = open_view(APP, VIEW, ready=READY)
+    top, below, third = _rows_of(page, prefix)
+    _tick(page, third).check()
+    button = _copy_button(page, top, "frozenTimePeriodInSecs")
+    row = _tick(page, top).locator("xpath=ancestor::tr[1]")
+    _input(page, "frozenTimePeriodInSecs", top).click()
+    expect(button).to_have_text("Copy to 1 selected")
+    held = row.bounding_box()["height"]
+
+    lower = _input(page, "frozenTimePeriodInSecs", below)
+    lower.scroll_into_view_if_needed()
+    box = lower.bounding_box()
+    page.mouse.move(box["x"] + 8, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.up()
+    page.wait_for_timeout(200)      # a person's double-click: the page has time to redraw between
+    page.mouse.down(click_count=2)
+    page.mouse.up(click_count=2)
+    expect(lower).to_be_focused()
+    assert abs(lower.bounding_box()["y"] - box["y"]) <= 1, "the field moved under the pointer"
+    assert lower.evaluate("e => e.selectionEnd - e.selectionStart") > 0, "the double-click selects text"
+    expect(button).to_be_hidden()
+    assert row.bounding_box()["height"] == held, "the place is kept"
+    expect(_save_button(page)).to_be_disabled()
+    page.mouse.move(2, 2)
+    expect(button).to_have_count(0)
+    assert row.bounding_box()["height"] < held, "the premise: the button made its row taller"
+
+    _input(page, "frozenTimePeriodInSecs", top).click()
+    expect(button).to_be_visible()
+    _tick(page, below).click()
+    expect(_tick(page, below)).to_be_checked()

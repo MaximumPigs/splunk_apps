@@ -196,7 +196,7 @@ def test_inheritance_through_three_levels(splunk, sandbox):
                                 imported_roles=parent)
     cell = ea.tab(ea.model(splunk), "inheritance")["cells"][child]["imported_roles"]
     assert cell == {"explicit": [parent],
-                    "effective": {grandparent: "Inherited through %s" % parent}}
+                    "effective": {grandparent: 'Inherited through "%s"' % parent}}
     roles = {r["name"]: r["imported_roles"] for r in ea.model(splunk)["roles"]}
     assert roles[child] == [parent]
 

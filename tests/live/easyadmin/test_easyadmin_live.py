@@ -162,7 +162,7 @@ def test_inheritance_tab_shows_the_import_chain(splunk, make_role):
 
     tab = _tab(splunk.request("GET", ENDPOINT), "inheritance")
     assert tab["cells"][top]["imported_roles"] == {
-        "explicit": [middle], "effective": {"user": "Inherited through %s" % middle}}
+        "explicit": [middle], "effective": {"user": 'Inherited through "%s"' % middle}}
     assert {c["name"] for c in tab["columns"]} >= {top, middle, "user", "admin"}
 
 

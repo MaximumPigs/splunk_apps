@@ -24,7 +24,7 @@
  *            query when it is "throws"; absent, there is no window.matchMedia),
  *            search (the page's query string, e.g. "?ea_max_request_bytes=600"), steps (what a
  *            person does once the page has drawn: a list of {click: selector}, {check:
- *            selector}, {tick: selector, shift: bool} (a person's click on a tick box: it flips and click, with shiftKey, input and change follow), {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (focusout on the focused element, then focus and focusin), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
+ *            selector}, {tick: selector, shift: bool} (a person's click on a tick box: it flips and click, with shiftKey, input and change follow), {toggle: selector} (opens or closes a <details> and fires its toggle event), {hover: selector} (the pointer moves onto it: mouseout on the last one, then mouseover), {leave: true} (the pointer leaves the page), {focus: selector} (as element.focus(): focusout on the focused element, then focusin; nothing on a disabled one), {blur: true} (focus goes to the body), {fill: selector, value: text} (sets the value, fires input, and change when change is true) or {key: "Escape", shift: bool, ctrl: bool} (a key press on the focused element), each acting on the first match (or the one at index nth) and followed by a drain (not when drain is false, except for a key press); a selector with
  *            no match is an error, so a renamed control cannot make a test pass by doing nothing).
  *            nav_links (optional): a list of {href, text}, drawn in a <nav id="appbar"> outside the page's root, like Splunk's
  *            app bar; steps may also be {add_link: {href, text}} (a link Splunk draws later) or {mousedown: selector} (with hold: true, a later {release: true} clicks that same element, unless it was removed meanwhile).
@@ -364,8 +364,16 @@ class Element {
         return descendants(this, []).filter(function (el) { return matchesSelector(el, selector); });
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
-    focus() { this.ownerDocument.activeElement = this; }
-    blur() { if (this.ownerDocument.activeElement === this) { this.ownerDocument.activeElement = this.ownerDocument.body; } }
+    // Focus as a browser moves it: a disabled control takes none, and whoever had it gets focusout,
+    // with the body as the active element, before the new one gets it and focusin.
+    focus() {
+        var was = this.ownerDocument.activeElement;
+        if (was === this || this.disabled) { return; }
+        if (was && was !== this.ownerDocument.body) { loseFocus(was, this); }
+        this.ownerDocument.activeElement = this;
+        dispatch(this, 'focusin', { relatedTarget: was === this.ownerDocument.body ? null : was });
+    }
+    blur() { if (this.ownerDocument.activeElement === this) { loseFocus(this, null); } }
     select() {}
     setSelectionRange() {}
     // Tables, as the shared helpers read them.
@@ -479,6 +487,11 @@ function dispatch(target, type, extra) {
         node = node === windowObject ? null : (node.parentNode || (node === document ? windowObject : null));
     }
     return event;
+}
+
+function loseFocus(element, next) {
+    element.ownerDocument.activeElement = element.ownerDocument.body;
+    dispatch(element, 'focusout', { relatedTarget: next });
 }
 
 function isNode(x) { return x instanceof Element || x instanceof Text; }
@@ -1069,11 +1082,7 @@ var lastHover = null;   // the element the last hover step pointed at
                 dispatch(lastHover, 'mouseout', { relatedTarget: document.body });
                 lastHover = null;
             }
-            if (step.blur) {
-                var was = document.activeElement;
-                if (was && was !== document.body) { dispatch(was, 'focusout', { relatedTarget: null }); }
-                document.body.focus();
-            }
+            if (step.blur && document.activeElement !== document.body) { document.activeElement.blur(); }
             drain();
             return;
         }
@@ -1134,14 +1143,7 @@ var lastHover = null;   // the element the last hover step pointed at
             lastHover = target;
             dispatch(target, 'mouseover', { relatedTarget: null });
         }
-        else if (step.focus) {
-            var current = document.activeElement;
-            if (current && current !== document.body && current !== target) {
-                dispatch(current, 'focusout', { relatedTarget: target });
-            }
-            target.focus();
-            dispatch(target, 'focusin', { relatedTarget: null });
-        }
+        else if (step.focus) { target.focus(); }
         else if (step.toggle) {
             // A <details> opened or closed as the browser does it: the open attribute flips and
             // toggle (which does not bubble) fires on the element. Clicking its summary does not.

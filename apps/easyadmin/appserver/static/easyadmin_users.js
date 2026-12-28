@@ -12,9 +12,9 @@
  * signing in (those who never have included); the Settings tab's Last sign-in column and its CSV
  * column come from the same model. All of it is read-only: nothing about it is ever sent back.
  *
- * On Settings a tick box beside each user selects them; a staged setting then offers "Copy to N
- * selected", which stages the same value in the same setting for every selected user shown (each an
- * ordinary unsaved change).
+ * On Settings a tick box beside each user selects them; a staged setting, or a saved one while its
+ * field has focus, then offers "Copy to N selected", which stages the same value in the same setting
+ * for every selected user shown (each an ordinary unsaved change).
  *
  * Clicking a user's name opens a read-only panel with what the user ends up with through all
  * their roles (see "effective access panel" below); it follows the unsaved role ticks.
@@ -49,6 +49,10 @@ require([
 
     var $root = $('#easyadmin-users');
     var redrawAfterPress = common.afterPress($root);
+    var copyCell = common.copyCell($root, redrawAfterPress, 'data-user', {
+        offers: function (name, field) { return copySource(name, field) !== null; },
+        sync: function ($row, name, field) { syncCopyButton($row, name, field); }
+    });
 
     // ---------------------------------------------------------------- shared helpers
     //
@@ -307,12 +311,28 @@ require([
         }
     }
 
-    // The value a cell would copy: the staged one, never refused text. An empty one is a value (it
-    // clears the setting, and for Default app means "(role default)"), so only null is "nothing".
+    // The value a cell would copy: the staged one, never refused text, or, while the cell has focus,
+    // the user's saved one (savedSource). A staged empty one is a value (it clears the setting, and
+    // for Default app means "(role default)"), so only null is "nothing".
     function copySource(name, field) {
         var cellKey = key(name, field);
         if (cellKey in state.settingRefused) { return null; }
-        return cellKey in state.settingPending ? state.settingPending[cellKey].value : null;
+        if (cellKey in state.settingPending) { return state.settingPending[cellKey].value; }
+        return copyCell.is(name, field) ? savedSource(name, field) : null;
+    }
+
+    // Control characters, as the server's CONTROL_RE: it refuses them in every setting.
+    var CONTROL_CHARS = /[\x00-\x1f\x7f]/;
+
+    // The user's saved value as typing it would send it, or null when there is none or the server
+    // would refuse it on another user (and with it the whole save). A default app the page does not
+    // list is not offered either: it could give users an app that is gone or hidden.
+    function savedSource(name, field) {
+        var value = trimmed(loadedSetting(name, field) || '');
+        if (!value || CONTROL_CHARS.test(value) || lengthProblem(field, value) || formatProblem(field, value)) {
+            return null;
+        }
+        return field === 'defaultApp' && $.inArray(value, state.data.apps) === -1 ? null : value;
     }
 
     // Names are compared as attribute values, never built into a selector.
@@ -329,13 +349,8 @@ require([
         var field = $button.attr('data-field');
         var count = common.targetCount(stats, name);
         var value = copySource(name, field);
-        if (!count || value === null) {
-            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
-            return;
-        }
-        var label = common.copyLabel(count, fieldLabel(field), settingText(field, value),
-            'selected user', 'selected users');
-        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+        common.showCopyButton($button, count && value !== null ? common.copyLabel(count, fieldLabel(field),
+            settingText(field, value), 'selected user', 'selected users') : null);
     }
 
     function copyButton(name, field) {
@@ -1369,21 +1384,32 @@ require([
     // True when the field still says what Splunk holds, so there is nothing to stage or judge.
     function unchanged(raw, loaded) { return raw === loaded || trimmed(raw) === loaded; }
 
+    // Why the server would refuse this (trimmed) text for its length, or "".
+    function lengthProblem(field, text) {
+        var limit = fieldLimit(field);
+        if (!common.tooLong(text, limit)) { return ''; }
+        return 'Too long to save: ' + common.grouped(common.valueLength(text)) +
+            ' characters. Splunk stores at most ' + common.grouped(limit) + '.';
+    }
+
+    // Why the server would refuse this (trimmed) text as a time zone or email, or "". An empty one
+    // clears the setting, and other fields have no format.
+    function formatProblem(field, text) {
+        var format = state.formats[field];
+        if (!format || !text) { return ''; }
+        return format.shape.test(text) && (!format.names || format.names[text]) ? '' : FORMAT_NOTES[field];
+    }
+
     // Why the server would refuse this text, or "". Length first, as the server does. A format is
     // judged only for a value the person changed (an empty one clears the setting), and not while it
     // is first being typed: every time zone and email is wrong until it is nearly complete. Once
     // refused (the cell is in state.settingRefused) it is judged at every keystroke.
     function settingProblem(userName, field, raw, typing) {
         var text = trimmed(raw);
-        var limit = fieldLimit(field);
-        if (common.tooLong(text, limit)) {
-            return 'Too long to save: ' + common.grouped(common.valueLength(text)) +
-                ' characters. Splunk stores at most ' + common.grouped(limit) + '.';
-        }
-        var format = state.formats[field];
-        if (!format || !text || unchanged(raw, loadedSetting(userName, field))) { return ''; }
+        var long = lengthProblem(field, text);
+        if (long || unchanged(raw, loadedSetting(userName, field))) { return long; }
         if (typing && !(key(userName, field) in state.settingRefused)) { return ''; }
-        return format.shape.test(text) && (!format.names || format.names[text]) ? '' : FORMAT_NOTES[field];
+        return formatProblem(field, text);
     }
 
     // Stages what a text field or list now holds. A value the server would refuse (one refuses the
@@ -1613,6 +1639,7 @@ require([
     // (or anything watching) can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
+        copyCell.recheck();
         var inactive = inactiveFilter();
         $wrap.attr({ 'data-filter': state.filter, 'data-role-filter': state.roleFilter,
             'data-inactive': inactive.on ? String(inactive.days) : '', 'data-selected': '0' });
@@ -2215,8 +2242,8 @@ require([
             'Hide read-only users hides the users tagged read-only, on both tabs; ' +
             'a user with an unsaved change stays. ' +
             'Tick the box beside a user to select them (the box in the header selects every user shown ' +
-            'that you can change). A staged value then shows Copy to N selected: it stages the same value ' +
-            'for each selected user shown, and each is an ordinary unsaved change you can review or discard. ' +
+            'that you can change). A staged value then shows Copy to N selected, and so does a saved one ' +
+            'while its field has focus: it stages the same value for each selected user shown, and each is an ordinary unsaved change you can review or discard. ' +
             'Each field is the value set on the user itself. An empty default app means the ' +
             'user takes the default of their roles. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
@@ -2491,7 +2518,7 @@ require([
         $input.val(loaded === null || loaded === undefined ? '' : loaded);
         markProblem($input, false);
         $cell.removeClass('ea-changed');
-        $cell.find('.ea-copy-selected').remove();
+        syncCopyButton($cell.find('.ea-setting-row'), userName, field);
         $(this).remove();
         refreshTabCounts();
         if (field === 'defaultApp') { refreshPanel(userName); }

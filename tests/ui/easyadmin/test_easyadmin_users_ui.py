@@ -191,11 +191,11 @@ def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, ope
     page = open_view(APP, VIEW, ready=READY)
     cell = _cell(_box(page, name, "user"))
     assert "ea-effective" in _classes(cell)
-    assert cell.get_attribute("title") == "Inherited through %s" % outer
+    assert cell.get_attribute("title") == 'Inherited through "%s"' % outer
     box = _box(page, name, "user")
     assert not box.is_checked()
     # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
-    expect(box).to_have_accessible_description("Inherited through %s" % outer)
+    expect(box).to_have_accessible_description('Inherited through "%s"' % outer)
     hidden = cell.locator(".ea-cell-why")
     assert hidden.bounding_box()["width"] <= 1
     assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
@@ -1959,6 +1959,8 @@ def test_the_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox, web
     """The page follows the signed-in user's saved theme, so a throwaway admin holds each one; the
     axe scan of the UX audit is run while the button and then the message show. Nothing is saved."""
     source, first, second = _two_to_copy(sandbox, "easyadmin_uui_ct")
+    sandbox.client.request("POST", "/services/authentication/users/%s" % source, {"email": "saved@example.com"})
+    assert _content(sandbox.client, source)["email"] == "saved@example.com"
     name, password = sandbox.create_user(roles=["admin"], label="easyadmin_uui_theme")
     write_user_prefs(sandbox.client, name, {"theme": theme})
     try:
@@ -1970,6 +1972,19 @@ def test_the_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox, web
                                              else re.compile(r"^(?!.*\bea-dark\b)"))
     _open_tab(page, "Settings")
     _filter_users(page, _prefix(source))
+    # A saved value's button, shown while its field has focus (item 409).
+    _tick(page, first).check()
+    _tick(page, second).check()
+    _input(page, source, "email").focus()
+    saved = _copy_button(page, source, "email")
+    expect(saved).to_have_text("Copy to 2 selected")
+    assert saved.bounding_box()["height"] >= 24
+    shot(page, "user_management-copy-saved-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
+    # Unticked again, so the ticks below are real clicks: they give the Save button's fade time to
+    # finish before the next scan reads its colours.
+    _tick(page, first).uncheck()
+    _tick(page, second).uncheck()
     _type_and_leave(page, source, "realname", "A full name long enough to be cut in the button's name " * 2)
     _type_and_leave(page, source, "tz", "Europe/London")
     _tick(page, first).check()
@@ -2227,3 +2242,78 @@ def test_a_save_that_could_not_be_checked_is_shown_saved_with_its_note(splunk, u
     _row_box(page, user).click()
     expect(page.locator(ROOT + " .ea-save")).to_be_enabled()
     expect(lines).to_have_text(said)
+
+
+# ------------------------------------------------- a saved value, from the focused field (item 409)
+
+def _three_in_london(sandbox, label):
+    """Three users whose time zone is saved, read back before any page opens."""
+    names = [sandbox.create_user(roles=["user"], label=label, tz="Europe/London")[0] for _ in range(3)]
+    for name in names:
+        assert _content(sandbox.client, name)["tz"] == "Europe/London", name
+    return names
+
+
+def test_a_saved_time_zone_is_copied_from_the_keyboard_and_saved(sandbox, open_view, splunk, shot):
+    source = sandbox.create_user(roles=["user"], label="easyadmin_uui_sv", tz="Europe/London")[0]
+    first, second = [sandbox.create_user(roles=["user"], label="easyadmin_uui_sv")[0] for _ in range(2)]
+    assert _content(splunk, source)["tz"] == "Europe/London"
+    assert not _content(splunk, first).get("tz")
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    _tick(page, first).check()
+    _tick(page, second).check()
+    button = _copy_button(page, source, "tz")
+    expect(button).to_have_count(0)
+    _input(page, source, "tz").focus()
+    expect(button).to_have_text("Copy to 2 selected")
+    page.keyboard.press("Tab")
+    expect(button).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(_input(page, first, "tz")).to_have_value("Europe/London")
+    expect(_input(page, second, "tz")).to_have_value("Europe/London")
+    expect(page.locator(ROOT + " .ea-save")).to_have_text("Save 2 change(s)")
+    expect(button).to_be_focused()
+    shot(page, "user_management-copied-saved")
+    assert _save(page) == "Apply 2 change(s) to 2 user(s)?"
+    for name in (source, first, second):
+        assert _content(splunk, name)["tz"] == "Europe/London", name
+
+
+def test_clicks_below_a_saved_values_button_land_where_they_are_aimed(sandbox, open_view):
+    """The button goes as focus moves to a lower row, whose field must not slide under the pointer."""
+    source = _three_in_london(sandbox, "easyadmin_uui_dc")[0]
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Settings")
+    _filter_users(page, _prefix(source))
+    top, below, third = [n.strip() for n in page.locator(ROOT + " tbody .ea-user-name").all_inner_texts()]
+    _tick(page, third).check()
+    button = _copy_button(page, top, "tz")
+    row = _tick(page, top).locator("xpath=ancestor::tr[1]")
+    _input(page, top, "tz").click()
+    expect(button).to_have_text("Copy to 1 selected")
+    held = row.bounding_box()["height"]
+
+    lower = _input(page, below, "tz")
+    box = lower.bounding_box()
+    page.mouse.move(box["x"] + 20, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.up()
+    page.wait_for_timeout(200)      # a person's double-click: the page has time to redraw between
+    page.mouse.down(click_count=2)
+    page.mouse.up(click_count=2)
+    expect(lower).to_be_focused()
+    assert abs(lower.bounding_box()["y"] - box["y"]) <= 1, "the field moved under the pointer"
+    assert lower.evaluate("e => e.selectionEnd - e.selectionStart") > 0, "the double-click selects text"
+    expect(button).to_be_hidden()
+    assert row.bounding_box()["height"] == held, "the place is kept"
+    expect(page.locator(ROOT + " .ea-save")).to_be_disabled()
+    page.mouse.move(2, 2)
+    expect(button).to_have_count(0)
+    assert row.bounding_box()["height"] < held, "the premise: the button made its row taller"
+
+    _input(page, top, "tz").click()
+    expect(button).to_be_visible()
+    _tick(page, below).click()
+    expect(_tick(page, below)).to_be_checked()

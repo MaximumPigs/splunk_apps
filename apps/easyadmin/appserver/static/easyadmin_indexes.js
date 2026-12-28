@@ -11,9 +11,10 @@
  * button sends the request. Nothing is sent before that. The table can also be exported to CSV,
  * built in the page from the saved state.
  *
- * A tick box beside each index selects it; a staged value then offers "Copy to N selected", which
- * stages the same value in the same setting on every selected index shown (each an ordinary
- * unsaved change). The selection is kept for the visit and never stored.
+ * A tick box beside each index selects it; a staged value, or a saved one while its field has
+ * focus, then offers "Copy to N selected", which stages the same value in the same setting on every
+ * selected index shown (each an ordinary unsaved change). The selection is kept for the visit and
+ * never stored.
  *
  * New index and Clone... stage a new row (the name checked as it is typed, the type and app chosen);
  * Save creates it, in the same review and Apply as the edits.
@@ -48,6 +49,10 @@ require([
 
     var $root = $('#easyadmin-indexes');
     var redrawAfterPress = common.afterPress($root);
+    var copyCell = common.copyCell($root, redrawAfterPress, 'data-index', {
+        offers: function (name, field) { return copySource(name, field) !== null; },
+        sync: function ($row, name, field) { syncCopyButton($row, name, field); }
+    });
 
     var key = common.key;
     var newMap = common.newMap;
@@ -344,13 +349,22 @@ require([
     }
 
     // The value a cell would copy: the staged one, never refused text and never a staged new
-    // index's empty setting (Splunk's default). null when there is nothing to copy.
+    // index's empty setting (Splunk's default), or, while the cell has focus, the saved one. null
+    // when there is nothing to copy.
     function copySource(name, field) {
         var cellKey = key(name, field);
         if (cellKey in state.invalid) { return null; }
         var fresh = state.newIndexes[name];
         if (fresh) { return fresh.values[field] !== '' ? fresh.values[field] : null; }
-        return cellKey in state.pending ? state.pending[cellKey].value : null;
+        if (cellKey in state.pending) { return state.pending[cellKey].value; }
+        return copyCell.is(name, field) ? savedSource(name, field) : null;
+    }
+
+    // The index's saved value, or null when another index could not be given it: an empty one, or
+    // one the server would refuse (and with it the whole save).
+    function savedSource(name, field) {
+        var value = loadedValue(name, field);
+        return valueProblem(state.fields[field], value) ? null : value;
     }
 
     function copyButtonFor(name, field) {
@@ -366,12 +380,8 @@ require([
         var field = $button.attr('data-field');
         var count = common.targetCount(stats, name);
         var value = copySource(name, field);
-        if (!count || value === null) {
-            $button.attr('hidden', 'hidden').text('').removeAttr('aria-label');
-            return;
-        }
-        var label = common.copyLabel(count, state.fields[field].label, value, 'selected index', 'selected indexes');
-        $button.removeAttr('hidden').text(label.text).attr('aria-label', label.name);
+        common.showCopyButton($button, count && value !== null ? common.copyLabel(count, state.fields[field].label,
+            value, 'selected index', 'selected indexes') : null);
     }
 
     function copyButton(name, field) {
@@ -1146,6 +1156,7 @@ require([
     // can tell the debounced redraw has happened.
     function renderBody() {
         var $wrap = $root.find('.ea-table-wrap').empty();
+        copyCell.recheck();
         $wrap.attr({ 'data-filter': state.filter, 'data-hide': hideStamp(), 'data-selected': '0' });
         var sorted = sortRows();
         $root.find('.ea-hidden-note').text(hiddenNote(sorted));
@@ -1520,8 +1531,8 @@ require([
         'and app, and it is created when you save. Its paths are Splunk\'s defaults for the new name, and ' +
         'a setting left empty uses Splunk\'s default. A staged index is outlined and badged "new"; its \u00d7 ' +
         'discards it. Tick the box beside an index to select it (the box in the header selects every ' +
-        'index shown that you can change). A staged value then shows Copy to N selected: it stages the same value on ' +
-        'each selected index shown, and each is an ordinary unsaved change you can review or discard. This page does not delete, disable or move an index; use Settings > Indexes for those.';
+        'index shown that you can change). A staged value then shows Copy to N selected, and so does a saved one ' +
+        'while its field has focus: it stages the same value on each selected index shown, and each is an ordinary unsaved change you can review or discard. This page does not delete, disable or move an index; use Settings > Indexes for those.';
 
     function renderLegend() {
         return el('div', 'ea-legend').append(common.helpDisclosure(state.helpOpen, function (open) {
@@ -1682,7 +1693,7 @@ require([
         $input.val(loadedValue(name, field) || '');
         markProblem($input);
         $cell.removeClass('ea-changed');
-        $cell.find('.ea-copy-selected').remove();
+        syncCopyButton($cell.find('.ea-setting-row'), name, field);
         $(this).remove();
         refreshCounts();
         $input.trigger('focus');

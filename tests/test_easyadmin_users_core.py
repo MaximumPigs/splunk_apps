@@ -126,11 +126,11 @@ def test_model_names_the_roles_a_user_reaches_through_imports():
     roles = {"user": {}, "power": {"imported_roles": ["user"]},
              "admin": {"imported_roles": "power"}}
     m = model({"u": user_content(roles=["admin"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": "Inherited through admin",
-                                        "user": "Inherited through admin"}
+    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"',
+                                        "user": 'Inherited through "admin"'}
     # A role the user holds directly is not shown as inherited.
     m = model({"u": user_content(roles=["admin", "user"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": "Inherited through admin"}
+    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"'}
 
 
 def test_model_lists_apps_fields_and_the_caller():
@@ -906,9 +906,10 @@ def test_fifty_roles_of_two_hundred_capabilities_merge_quickly():
                                       "srchJobsQuota": i, "imported_roles": ["role%03d" % (i + 1)]})
                     for i in range(500))
     lookup = roles_by_name(contents)
-    began = time.time()
+    # CPU time, not the clock: a busy host that keeps the test waiting for a core is not a slow merge.
+    began = time.process_time()
     got = users_core.effective_access(["role%03d" % i for i in range(0, 500, 10)], lookup)
-    assert time.time() - began < 1.0
+    assert time.process_time() - began < 1.0
     assert len(got["capabilities"]) == 200 and len(got["roles"]) == 500
 
 
