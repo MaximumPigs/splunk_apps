@@ -450,6 +450,12 @@ CONTAINERS = {
                   lambda n, v: "user=bob %s=%s" % (n, v), TEXTS),
     "link": ("application/json", lambda n, v: json.dumps({"next": "/items?page=2&%s=%s&b=2" % (n, v)}),
              lambda n, v: '{"next": "/items?page=2&%s=%s' % (n, v), TEXTS + ("message",)),
+    # A string of a JSON document that holds JSON text, or lines of a log.
+    "JSON in a JSON string": ("application/json", lambda n, v: json.dumps({"p": json.dumps({n: v, "id": 5})}),
+                              lambda n, v: json.dumps({"p": json.dumps({n: v})[:-2]})[:-2], TEXTS),
+    "key: value in a JSON string": (
+        "application/json", lambda n, v: json.dumps({"p": "user: bob\n%s: %s\nid: 5" % (n, v)}),
+        lambda n, v: json.dumps({"p": "user: bob\n%s: %s" % (n, v)})[:-2], TEXTS),
 }
 
 SEPARATES = "a raw & or ; ends a field of a form, a query string or a link, as a server reads it"
@@ -487,7 +493,8 @@ for writing in ("starting with <", "starting with >", "holding <", "holding >", 
     EXCEPTIONS["link", writing] = (CONTAINERS["link"][3], NOT_IN_A_LINK)
     EXCEPTIONS["query string", writing] = (("message",), NOT_IN_A_LINK)
 EXCEPTIONS["key: value", "own line"] = (TEXTS, ONE_LINE)
-for container in ("key: value", "key=value"):
+EXCEPTIONS["key: value in a JSON string", "own line"] = (TEXTS, ONE_LINE)
+for container in ("key: value", "key=value", "key: value in a JSON string"):
     EXCEPTIONS[container, "looks like another field"] = (TEXTS, LOOKS_LIKE_A_FIELD)
 for writing in ("double-quoted", "holding a double quote"):
     EXCEPTIONS["XML attribute", writing] = (TEXTS, NOT_XML)

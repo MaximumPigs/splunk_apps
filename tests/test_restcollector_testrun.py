@@ -784,6 +784,23 @@ def test_xml_in_a_json_string_shows_no_secret_in_its_sample_or_the_request_body(
     assert "SECRET-" not in json.dumps(result)
 
 
+def test_json_and_pairs_in_a_json_string_show_no_secret_in_its_sample_or_the_request_body(env):
+    inner = json.dumps({"password": "SECRET-inner, two", "tokens": ["SECRET-list"], "id": 5})
+    answer = [{"payload": inner, "log": "login failed for bob password=SECRET-pair id=5",
+               "twice": json.dumps({"m": '{"client_secret": "SECRET-twice"}'}), "id": 7}]
+    body = json.dumps({"payload": inner, "note": "Error: password: SECRET-note"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    shown = json.dumps({"password": MASK, "tokens": "%s", "id": 5}).replace('"%s"', MASK)
+    assert json.loads(result["records"][0]["text"]) == {
+        "payload": shown, "log": "login failed for bob password=%s id=5" % MASK,
+        "twice": json.dumps({"m": '{"client_secret": "%s"}' % MASK}), "id": 7}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "payload": shown, "note": "Error: password: %s" % MASK}
+    assert "SECRET-" not in json.dumps(result)
+
+
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
     error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
     result = go(Transport(error), {"retry_type": "disabled"})

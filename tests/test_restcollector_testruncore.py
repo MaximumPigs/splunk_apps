@@ -211,13 +211,20 @@ def test_a_separator_ends_a_value_only_before_what_is_clearly_something_else(tex
 
 def test_text_behind_the_last_sensitive_name_is_not_searched_for_pairs_again(monkeypatch):
     # That second search nearly doubled the time of some hostile texts. Counted, not timed: a host can be busy.
-    pattern, searched = tc._PAIR_OR_NONE, []
+    searched = []
 
     class Counted:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
         def search(self, text, at):
             searched.append(text[at:])
-            return pattern.search(text, at)
-    monkeypatch.setattr(tc, "_PAIR_OR_NONE", Counted())
+            return self.pattern.search(text, at)
+
+        def match(self, text, at):
+            return self.pattern.match(text, at)
+    for name in ("_PAIR_OR_NONE", "_NAME"):
+        monkeypatch.setattr(tc, name, Counted(getattr(tc, name)))
     assert tc.mask_text("id: 5\nname: x", NONE, "text/plain") == "id: 5\nname: x"
     assert searched == []
     shown = tc.mask_text("id: 5\ntoken: a&b\nname: x\nuser: y", NONE, "text/plain")
@@ -866,11 +873,10 @@ def test_a_link_in_a_string_of_a_text_that_is_no_document_is_hidden_as_one_of_a_
     # A namespace is no secret.
     '<r xmlns:token="urn:x"/>',
     "a < b and c > d",
-    "if a <b then password: abc",
-    "password: abc",
     '<a href="/x?page=2" title="token">n</a>',
-    # The quoted value of a harmless attribute holds no attributes of the tag.
-    '<r title="set password=abc, then go" id="5"/>',
+    # A word, not a name with a value.
+    "the token has expired",
+    '[1, "password"]',
 ])
 def test_harmless_text_in_a_json_string_is_shown_as_it_was(value):
     for shape, text, expected in in_json(value, value):
@@ -901,6 +907,356 @@ def test_xml_in_a_json_string_cut_at_any_point_shows_no_part_of_its_secret(docum
         for shape, text, _expected in in_json(document[:cut], ""):
             shown = tc.mask_text(text, NONE)
             assert not [part for part in parts if part in shown], (shape, document[:cut], shown)
+
+
+# ----------------------------------------------- JSON and "name: value" pairs inside a JSON string
+
+def _packed(value, times):
+    """``value`` as JSON text in a string of JSON text, and so on, ``times`` strings deep."""
+    for _ in range(times):
+        value = json.dumps({"m": value})
+    return value
+
+
+# What a string of a JSON document may hold, and what of it is shown. "%s" is the mask.
+_INSIDE = [
+    # A field of a sensitive name, whatever its value is.
+    ('{"password": "SEC1", "id": 7}', '{"password": "%s", "id": 7}'),
+    ('{"password": 123456, "u": null}', '{"password": %s, "u": null}'),
+    ('{"password": null, "note": ""}', '{"password": %s, "note": ""}'),
+    ('{"api_key": ["SEC1", "SEC2"], "u": "bob"}', '{"api_key": %s, "u": "bob"}'),
+    ('{"tokens": {"x": "SEC1"}, "user": "bob"}', '{"tokens": %s, "user": "bob"}'),
+    ('{"a": {"tokens": [{"x": "SEC1"}]}, "user": "bob"}', '{"a": {"tokens": %s}, "user": "bob"}'),
+    (json.dumps({"password": "SEC1", "n": 1}, indent=2), json.dumps({"password": "%s", "n": 1}, indent=2)),
+    # A name written with escapes, and a value that holds quotes, brackets and separators.
+    ('{"pass\\u0077ord": "SEC1", "u": "bob"}', '{"pass\\u0077ord": "%s", "u": "bob"}'),
+    ('{"client\\"secret": "SEC1"}', '{"client\\"secret": "%s"}'),
+    ('{"password": "SEC1 \\"SEC2\\" y, z}]&; SEC3", "n": 1}', '{"password": "%s", "n": 1}'),
+    # Two and three strings deep.
+    (json.dumps({"m": '{"password": "SEC1", "u": "bob"}'}), json.dumps({"m": '{"password": "%s", "u": "bob"}'})),
+    (_packed('[{"api_key": ["SEC1", "SEC2"], "u": "bob"}]', 2), _packed('[{"api_key": %s, "u": "bob"}]', 2)),
+    # A pair alone, after words, after another name and on the second line.
+    ("password: SEC1", "password: %s"),
+    ("login failed: password: SEC1", "login failed: password: %s"),
+    ("2026-12-28 12:30:01 ERROR: login failed for bob password=SEC1 id=5",
+     "2026-12-28 12:30:01 ERROR: login failed for bob password=%s id=5"),
+    ("Error: password: SEC1", "Error: password: %s"),
+    ("user: bob\npassword: SEC1\nid: 5", "user: bob\npassword: %s\nid: 5"),
+    ("Server=h;Password=SEC&SEC2;Database=d", "Server=h;Password=%s;Database=d"),
+    ("password: SEC1\nuser: bob", "password: %s\nuser: bob"),
+    # A link keeps its own rule: the parameters beside a sensitive one stay readable.
+    ("/x?page=2&token=SEC1&b=2", "/x?page=2&token=%s&b=2"),
+    ("(see /x?token=SEC1) ok", "(see /x?token=%s) ok"),
+    # Words around the JSON.
+    ('got {"password": "SEC1", "id": 7} from bob', 'got {"password": "%s", "id": 7} from bob'),
+    # What these hid before, in XML in a string: the value after a name, also in another's value.
+    ("if a <b then password: SEC1", "if a <b then password: %s"),
+    ("password: SEC1 and more", "password: %s"),
+    # (The comma is part of the value, as in plain text: what follows it names no field.)
+    ('<r title="set password=SEC1, then go" id="5"/>', '<r title="set password=%s then go" id="5"/>'),
+    ('<v note="password: SEC1"/>', '<v note="password: %s"/>'),
+    # Brackets in the strings of a list or an object, and lists inside lists, do not end the value early or late.
+    ('{"api_key": ["a]", "SEC2"], "u": "bob"}', '{"api_key": %s, "u": "bob"}'),
+    ('{"api_key": ["[a", "SEC2"], "u": "bob"}', '{"api_key": %s, "u": "bob"}'),
+    ('{"tokens": {"a": "}", "b": "SEC2"}, "u": "bob"}', '{"tokens": %s, "u": "bob"}'),
+    ('{"tokens": {"a": "{", "b": "SEC2"}, "u": "bob"}', '{"tokens": %s, "u": "bob"}'),
+    ('{"api_key": [["SEC1"], "SEC2"], "u": "bob"}', '{"api_key": %s, "u": "bob"}'),
+    # A pair at the very start of a string that ends like the start of a link's query.
+    ("password = SEC1 why?", "password = %s why?"),
+    # A bare query string in inner JSON whose name is percent-encoded: no word is written out.
+    ('{"u": "pass%77ord=SEC1&b=2"}', '{"u": "pass%77ord=%s&b=2"}'),
+    # An empty value in quotes after another name is masked, as one at the start of a line is.
+    ('Error: password: ""', 'Error: password: "%s"'),
+    # An object as Python and JavaScript write it, and fields as Ruby, Perl and PHP print them.
+    ("{'token': {'a': 'SEC1', 'b': 'SEC2'}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'tokens': {'a': \"it's SEC1\", 'b': '}SEC2'}, 'u': 'bob'}", "{'tokens': %s, 'u': 'bob'}"),
+    ('{token: {"a": "SEC1", "b": "SEC2"}, u: "bob"}', '{token: %s, u: "bob"}'),
+    ('got token = {"a": "SEC1", "b": "SEC2"} from bob', "got token = %s from bob"),
+    ('{"password"=>"SEC1 SEC2", "u"=>"bob"}', '{"password"=%s, "u"=>"bob"}'),
+    ("{'token' => {'a' => 'SEC1', 'b' => 'SEC2'}, 'u' => 'bob'}", "{'token' =%s, 'u' => 'bob'}"),
+    ("password => SEC1 SEC2\nu => bob", "password =%s\nu => bob"),
+    # Strings with the prefix Python prints, whose first and last characters decide where they begin and end.
+    ("{'token': {'a': b'SEC1}', 'b': b'SEC2'}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': {'a': u'}SEC1', 'b': u'SEC2'}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': [rb'SEC1]', Br'SEC2'], 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': {'a': b'YWJj='}, 'u': 'bob', 'id': 5, 'password': 'SEC1'}",
+     "{'token': %s, 'u': 'bob', 'id': 5, 'password': '%s'}"),
+    ("{'token': b'SEC1}, SEC2', 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': u\"it's SEC1, x: SEC2\", 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    # A tuple, and an object as Python prints it.
+    ("{'token': ('SEC1', {'a': 'SEC2', 'b': 'SEC3'}), 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': (Tok(a='SEC1', b='SEC2'), 5), 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("Session(token=app.Token(5, b='SEC2)', c='SEC3'), u='bob')", "Session(token=%s, u='bob')"),
+    # And as Java prints one.
+    ("Session[token=Token[id=5, key=SEC1], u=bob]", "Session[token=%s, u=bob]"),
+    ("Session{token=Token{id=5, key='SEC1'}, u='bob'}", "Session{token=%s, u='bob'}"),
+    ("Session(token=App$Tok(id={a=SEC1, b=SEC2}), u=bob)", "Session(token=%s, u=bob)"),
+    # A remark in brackets behind a value and a space is no part of an object.
+    ("login failed: token=SEC1 (code=401, retry=3) for bob", "login failed: token=%s (code=401, retry=3) for bob"),
+    ("token=SEC1 [code=401, retry=3] for bob", "token=%s [code=401, retry=3] for bob"),
+    ("token=SEC1 (code=401\nu: bob", "token=%s (code=401\nu: bob"),
+    ("password: SEC1 (u=bob, code=401)\nid: 5", "password: %s, code=401)\nid: 5"),
+    ("password: SEC1 (u=bob\nid: 5\nu: x", "password: %s\nid: 5\nu: x"),
+    # What PHP prints: print_r, var_dump and var_export, whose strings may hold the brackets that end a list.
+    ("Array\n(\n    [password] => SEC1, x=SEC2\n    [u] => bob\n)\n", "Array\n(\n    [password] => %s\n    [u] => bob\n)\n"),
+    ("Array\n(\n    [token] => Array\n        (\n            [a] => SEC1)\n            [b] => SEC2\n        )\n\n"
+     "    [u] => bob\n)\n", "Array\n(\n    [token] => %s\n\n    [u] => bob\n)\n"),
+    ("App\\User Object\n(\n    [token] => App\\Tok Object\n        (\n            [a:protected] => SEC1\n        )\n\n"
+     "    [id:App\\Tok:private] => 5\n)\n",
+     "App\\User Object\n(\n    [token] => %s\n\n    [id:App\\Tok:private] => 5\n)\n"),
+    ('array(2) {\n  ["password"]=>\n  string(12) "SEC1", x="SEC2"\n  ["u"]=>\n  string(3) "bob"\n}\n',
+     'array(2) {\n  ["password"]=>\n  %s\n  ["u"]=>\n  string(3) "bob"\n}\n'),
+    ('array(2) {\n  ["token"]=>\n  array(2) {\n    ["a"]=>\n    string(5) "SEC1}"\n    ["b"]=>\n    int(5)\n  }\n'
+     '  ["u"]=>\n  string(3) "bob"\n}\n', 'array(2) {\n  ["token"]=>\n  %s\n  ["u"]=>\n  string(3) "bob"\n}\n'),
+    # The same when the field is a reference.
+    ('array(2) {\n  ["password"]=>\n  &string(12) "SEC1", x="SEC2"\n  ["u"]=>\n  &string(3) "bob"\n}\n',
+     'array(2) {\n  ["password"]=>\n  %s\n  ["u"]=>\n  &string(3) "bob"\n}\n'),
+    ('array(2) {\n  ["password"]=>\n  &string(9) "SEC1\nSEC2"\n  ["u"]=>\n  int(5)\n}\n',
+     'array(2) {\n  ["password"]=>\n  %s\n  ["u"]=>\n  int(5)\n}\n'),
+    ('array(2) {\n  ["token"]=>\n  &array(1) {\n    ["a"]=>\n    string(4) "SEC1"\n  }\n  ["u"]=>\n  int(5)\n}\n',
+     'array(2) {\n  ["token"]=>\n  %s\n  ["u"]=>\n  int(5)\n}\n'),
+    ('array(2) {\n  ["token"]=>\n  &object(App\\Tok)#3 (1) {\n    ["a":protected]=>\n    &string(4) "SEC1"\n  }\n'
+     '  ["u"]=>\n  int(5)\n}\n', 'array(2) {\n  ["token"]=>\n  %s\n  ["u"]=>\n  int(5)\n}\n'),
+    ("array (\n  'token' => \n  array (\n    'a' => 'SEC1',\n    'b' => 'SEC2',\n  ),\n  'u' => 'bob',\n)",
+     "array (\n  'token' =%s,\n  'u' => 'bob',\n)"),
+    ("$x = array('token' => array('a' => 'SEC1', 'b' => 'SEC2'), 'u' => 'bob');", "$x = array('token' =%s, 'u' => 'bob');"),
+    # Its lists may have a space before the bracket, and no "=>" in them.
+    ("$token = array ('SEC1', 'SEC2'); $u = 5", "$token = %s; $u = 5"),
+]
+
+
+@pytest.mark.parametrize("value, shown", _INSIDE)
+def test_a_sensitive_field_or_pair_inside_a_json_string_is_hidden(value, shown):
+    for shape, text, expected in in_json(value, shown.replace("%s", MASK)):
+        for found in record_and_request_body(text):
+            assert "SEC" not in found and MASK in found, (shape, found)
+            # A document is shown written again, so what is beside the secret is as it was. In text that
+            # is no document the rules for its loose pairs see the same characters and may hide more.
+            if shape in ("field", "nested", "name"):
+                assert found == expected, shape
+
+
+@pytest.mark.parametrize("value", [
+    '{"next_page": 5, "title": "a <b> c"}',
+    '{"user": "bob", "note": "ok", "tags": ["a", "b"]}',
+    '{"a": "{\\"b\\": 1}", "c": "x=y; d: e"}',
+    '<r xmlns:token="urn:x"/>',
+    "[1, 2, \"password\"]",
+    "the token has expired",
+])
+def test_harmless_json_and_pairs_in_a_json_string_are_shown_as_they_were(value):
+    for shape, text, expected in in_json(value, value):
+        assert record_and_request_body(text) == [expected] * 2, shape
+
+
+def test_a_name_and_colon_at_the_end_of_a_string_of_json_in_a_string_are_no_pair_with_what_follows():
+    for document in ('["enter password:", "bob"]', '{"hint": "enter password:", "user": "bob"}'):
+        text = json.dumps({"p": document, "id": 5})
+        assert record_and_request_body(text) == [text] * 2
+
+
+# JSON and lines of text a server may wrap in a string, broken in each way the reader can meet.
+_BROKEN = [
+    '{"user": "bob", "password": "SECRETVALUE", "id": 5}',
+    '{"password": {"a": "SECRET", "b": ["VALUE"]}}',
+    json.dumps({"user": "bob", "password": "SECRETVALUE"}, indent=2),
+    json.dumps({"m": json.dumps({"token": "SECRETVALUE", "n": 1})}),
+    '{"password": "SECRETVALUE",}',
+    '{"a": "C:\\d", "password": "SECRETVALUE"}',
+    '{"a": "say "hi" now", "password": "SECRETVALUE"}',
+    'a " quote {"password": "SECRETVALUE"}',
+    '{"a": 1}{"password": "SECRETVALUE"}',
+    '{password: SECRETVALUE, user: bob}',
+    "{'token': 'SECRETVALUE', 'u': 'bob'}",
+    "login failed: password: SECRETVALUE",
+    "{'token': {'a': 'SECRET', 'b': 'VALUE'}, 'u': 'bob'}",
+    '{token: {"a": "SECRET", "b": ["VALUE"]}, u: "bob"}',
+    '{"password"=>"SECRET VALUE", "u"=>"bob"}',
+    "{'token' => {'a' => 'SECRET', 'b' => 'VALUE'}}",
+    'response was {"password": "SECRETVALUE"} at 12:00',
+    "{'token': {'a': b'SECRET}', 'b': u'VALUE'}, 'u': 'bob'}",
+    "{'token': 'SECRET} VALUE', 'u': 'bob'}",
+    "{'token': Tok(a='SECRET', b=('VALUE',)), 'u': 'bob'}",
+    "Array\n(\n    [token] => Array\n        (\n            [a] => SECRET\n            [b] => VALUE\n        )\n\n)\n",
+    'array(1) {\n  ["token"]=>\n  string(15) "SECRET", x="VALUE"\n}\n',
+]
+
+
+@pytest.mark.parametrize("document", _BROKEN)
+def test_json_or_a_pair_in_a_json_string_cut_at_any_point_shows_no_part_of_its_secret(document):
+    parts = [word[i:i + 3] for word in ("SECRET", "VALUE") for i in range(len(word) - 2)]
+    for cut in range(len(document) + 1):
+        for shape, text, _expected in in_json(document[:cut], ""):
+            shown = tc.mask_text(text, NONE)
+            assert not [part for part in parts if part in shown], (shape, document[:cut], shown)
+
+
+@pytest.mark.parametrize("times", [1, 2, 7, 8, 12, 20])
+def test_json_packed_in_strings_is_read_to_eight_deep_and_hidden_whole_below_that(times):
+    inner = '{"password": "SECRETVALUE", "done": "100% of it", "user": "bob"}'
+    # The outer document is the first of the strings.
+    text = json.dumps({"p": _packed(inner, times - 1), "id": 5})
+    # Not the record as the answer shows it: that is cut to MAX_TEXT, before the end of the longer ones.
+    shown = tc.mask_text(text, NONE)
+    assert "SECRET" not in shown and '"id": 5' in shown, shown
+    # Up to eight strings deep the field beside it stays readable; below that the string is hidden whole.
+    assert ("bob" in shown) == ("100% of it" in shown) == (times <= tc.MAX_STRINGS_DEEP), shown
+
+
+@pytest.mark.parametrize("value, shown", [
+    # Only "name=" after "?", "&" or "#" is the parameter of a link; "name:" there is a pair like any other.
+    ("note: R&password: SEC1", "note: R&password: %s"),
+    ("Error: #token: SEC1", "Error: #token: %s"),
+])
+def test_a_pair_after_the_mark_of_a_link_parameter_is_hidden_when_it_is_no_parameter(value, shown):
+    assert tc.mask_text(json.dumps({"p": value}), NONE) == json.dumps({"p": shown % MASK})
+    assert tc.mask_text(value, NONE, "text/plain") == shown % MASK
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("{'token': {'a': 'SEC1', 'b': 'SEC2'}}", "{'token': %s}"),
+    ('{"token"=>{"a"=>"SEC1", "b"=>"SEC2"}, "u"=>"bob"}', '{"token"=%s, "u"=>"bob"}'),
+    # The quote of a value in quotes ends it on a later line, and none hides all that follows.
+    ("'password' => 'SEC1\nSEC2', 'u' => 'bob'", "'password' =%s, 'u' => 'bob'"),
+    ("'password' => 'SEC1\\\nSEC2', 'u' => 'bob'", "'password' =%s, 'u' => 'bob'"),
+    ("'password' => 'SEC1\nSEC2", "'password' =%s"),
+    # The apostrophe of a word opens no string.
+    ("{token: {a: it's SEC1, b: SEC2}, u: bob}", "{token: %s, u: bob}"),
+    # A quote of the other kind in a string opens none, and one behind the letter of a Python string does.
+    ("{'token': {'a': 'SEC1 \" '}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{'token': {'a': b\"}SEC1\", 'b': 'SEC2'}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    # Only "=>" is an arrow: the next line after ":" and ">" is another field.
+    ("password: >\nuser: bob\na => b", "password:%s\nuser: bob\na => b"),
+    # A sensitive name in the value of another one.
+    ("Authorization: token = {'a': 'SEC1', 'b': 'SEC2'}", "Authorization: %s"),
+    # The apostrophe of a word ends no string either.
+    ("{'token': {'a': 'it's }', 'b': 'SEC2'}, 'u': 'bob'}", "{'token': %s, 'u': 'bob'}"),
+    ("{\"token\": {a: 'tis, b: {c: don't}, d: SEC1}, u: bob}", '{"token": %s'),
+    # One in quotes that is never closed: all behind it is hidden when the name is in quotes, else its line.
+    ("{'token': 'SEC1} SEC2, x: SEC3", "{'token': '%s"),
+    ("token: 'tis\nuser: bob", "token: '%s\nuser: bob"),
+    # A bracket in a password begins no object.
+    ("password: SEC1(c\nuser: bob", "password: %s\nuser: bob"),
+    ("password: SEC1[c\nuser: bob", "password: %s\nuser: bob"),
+    ("password: SEC1{c, d\nuser: bob", "password: %s\nuser: bob"),
+    # What looks like the prefix of a string, or like an object, does not end the value early.
+    ("token => u'SEC1'SEC2: 'SEC3\nuser: bob", "token =%s\nuser: bob"),
+    ("token => array (SEC1) SEC2\nuser: bob", "token =%s\nuser: bob"),
+    # A name inside an object that is not well formed is still read.
+    ("'token': (\"token\":[)SEC1\n', 'SEC2", "'token': %s"),
+    ("got token=Tok(a='SEC1', b='SEC2') from bob", "got token=%s from bob"),
+    # Only behind "=>" does a value go on to the end of its line.
+    ("got token=Tok('SEC1') from bob", "got token=%s from bob"),
+    ("got token=b'SEC1' from bob", "got token=%s from bob"),
+    ('{"password"=>"SEC1"}', '{"password"=%s}'),
+    # The quote that ends a string can begin the next name.
+    ("'token': b'a=\"'token': {SEC1, x: SEC2", "'token': %s"),
+    # A list PHP printed behind a colon. A line of a value that only begins like its last one does not end it, and one
+    # set in too far to look for is hidden with all that follows.
+    ("token: Array\n(\n    [a] => SEC1\n    [b] => SEC2\n)\nuser: bob", "token: %s\nuser: bob"),
+    ("[token] => Array\n(\n    [a] => SEC1\n)SEC2\n)\n[user] => bob", "[token] => %s\n[user] => bob"),
+    ("[token] => Array\n%s(\n%s)\n[user] => SEC1" % (" " * 401, " " * 401), "[token] => %s"),
+    # PHP: no value, a value of several lines, an object cut off, and one whose bracket is on the line of its name.
+    ("[password] => \n[user] => bob", "[password] => \n[user] => bob"),
+    ("[password:protected] => SEC1\n[user] => bob", "[password:%s] => %s\n[user] => bob"),
+    ('["token"]=>\n  string(9) "SEC1\nSEC2"\n["user"]=>\n  string(3) "bob"',
+     '["token"]=>\n  %s\n["user"]=>\n  string(3) "bob"'),
+    ("[token] => Array\n(\n    [a] => SEC1\n    [b] => SEC2\n", "[token] => %s"),
+    ("[token] => Array ( [a] => SEC1 ) SEC2\n[user] => bob", "[token] => %s\n[user] => bob"),
+    ("[token] => Array\r\n(\r\n    [a] => SEC1\r\n)\r\n[user] => bob", "[token] => %s\r\n[user] => bob"),
+    # A text without a space, which is read as a form.
+    ('payload={"token":{"a":"SEC1","b":"SEC2"}}', 'payload={"token":%s}'),
+    # What follows a harmless name is shown, and so is the rest of a link.
+    ("{'user': {'a': 'x', 'b': 'y'}, 'u' => 'bob'}", "{'user': {'a': 'x', 'b': 'y'}, 'u' => 'bob'}"),
+    ("the token has {expired}, u => bob", "the token has {expired}, u => bob"),
+    ("see /x?token={SEC1&page=2 and more", "see /x?token=%s&page=2 and more"),
+    ("see R&token: {'a': 'SEC1', 'b': 'SEC2'} and more", "see R&token: %s and more"),
+])
+def test_an_object_of_another_language_is_hidden_whole_in_plain_text(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+@pytest.mark.parametrize("text", ['{"password":}', '{"password":\n, "id": 5}\n{}', '{"id": 5, "password":'])
+def test_a_field_without_a_value_gets_no_mask(text):
+    # A mask there would say that a secret was sent.
+    assert record_and_request_body(text) == [text] * 2
+
+
+def test_the_text_behind_a_hidden_value_is_still_read():
+    # The stretch up to the next quote starts inside the hidden 12 and goes on behind it.
+    text = '{"a" "password": 12\n/x?\\u0074oken=SEC1", "id": 5}'
+    assert tc.mask_text(text, NONE) == '{"a" "password": %s\n/x?\\u0074oken=%s", "id": 5}' % (MASK, MASK)
+
+
+def test_a_quoted_value_and_the_next_field_after_a_pair_are_shown_as_they_were():
+    # A harmless value in quotes may hold a quote; a pair's unquoted value ends where the next field is named.
+    text = json.dumps({"note": 'it\'s 5" {"password": "SEC1"}', "id": 5})
+    assert record_and_request_body(text) == \
+        [json.dumps({"note": 'it\'s 5" {"password": "%s"}' % MASK, "id": 5})] * 2
+    shown = tc.mask_text('{"a": 1}\n{"b": "password: abc, \\"user\\": \\"x\\""}', NONE)
+    assert shown == '{"a": 1}\n{"b": "password: %s, \\"user\\": \\"x\\""}' % MASK
+    # Also where the pair has no value: the comma is no part of one.
+    shown = tc.mask_text('{"p": "password: , \\"user\\": \\"x\\""}\n{}', NONE)
+    assert shown == '{"p": "password: %s, \\"user\\": \\"x\\""}\n{}' % MASK
+    shown = tc.mask_text('password: abc, "user": "x"', NONE, "text/plain")
+    assert shown == 'password: %s, "user": "x"' % MASK
+
+
+@pytest.mark.parametrize("text, shown", [
+    # A name after another name on the same line.
+    ("Error: password: abc", "Error: password: %s"),
+    ("2026-12-28 ERROR: login failed for bob password=abc", "2026-12-28 ERROR: login failed for bob password=%s"),
+    # A sensitive field nested in another, in several lines of JSON and in nearly valid JSON.
+    ('{"a": 1}\n{"b":{"password":"abc"}}', '{"a": 1}\n{"b":{"password":"%s"}}'),
+    ('{"a":{"password": "abc"}, "b": 2,}', '{"a":{"password": "%s"}, "b": 2,}'),
+    # An attribute of a sensitive name with a namespace prefix, and one the text stops in, in plain XML.
+    ('<wsse:User wsse:Password="S x"/>', '<wsse:User wsse:Password="%s"/>'),
+    ('<r password="a SECRET', '<r password="%s'),
+    # An answer that starts partway, after the quote that opened a name.
+    ('password": "abc", "id": 5}', 'password": "%s", "id": 5}'),
+    ('<wsse:User wsse:Password="a SECRET', '<wsse:User wsse:Password="%s'),
+    # A name written with a JSON escape, in a text without a quote.
+    ("see /x?\\u0074oken=abc and more", "see /x?\\u0074oken=%s and more"),
+    # An empty value in quotes is masked like any other, so that nothing tells it was empty.
+    ('id="password":""', 'id="password":"%s"'),
+    ('<wsse:User xmlns:token="urn:x" wsse:Password="S x"/>',
+     '<wsse:User xmlns:token="urn:x" wsse:Password="%s"/>'),
+])
+def test_a_name_after_another_or_with_a_prefix_is_hidden_in_plain_text(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+def test_the_pairs_of_a_record_that_is_one_json_string_end_at_its_line_breaks():
+    # Its line breaks are escapes: read as raw text, a value would run on to the next fields.
+    text = json.dumps("user: bob\npassword: abc\nid: 5")
+    assert tc.mask_text(text, NONE) == json.dumps("user: bob\npassword: %s\nid: 5" % MASK)
+    text = json.dumps("password => abc\nid: 5")
+    assert tc.mask_text(text, NONE) == json.dumps("password =%s\nid: 5" % MASK)
+
+
+@pytest.mark.parametrize("text", [
+    '{"a":' * 100000, '{"token":{' * 100000, '{"token":[' * 100000 + '"', '"token":"x",' * 80000,
+    "a: b: token: x " * 60000, "a:'token:" * 100000, '\\"' * 150000, '\\\\"' * 100000, '"\\' * 150000,
+    ("\\" * 255 + '"') * 4000, '["' + "\\u005c" * 100000 + 'u0022"]',
+    json.dumps(json.dumps(json.dumps('"token":"x",' * 10000))), _packed('{"password":"S"}', 10),
+    '"token":' + "{" * 500000 + "}" * 500000, 'token: {' * 100000, '"token"' + " " * 1000000,
+    ('"token"' + " " * 50) * 20000, '[[["token":' * 80000, '"token":{"a":[}' * 60000, '"token":"' * 100000,
+    '"token":"\\' * 80000, '{"s":"\\"' * 80000, "token: 'a\" " * 80000,
+    "token => " * 60000, "token=>'" * 70000, "'token': {'" * 60000, "token: {} " * 60000, "&token={" * 70000,
+    "'token': {'a': 'b'}, " * 30000, "token: {'a " * 60000, "token: [" + "' " * 300000,
+    "token: b' " * 60000, "token: Foo(a=" * 50000, "token: (" + "(" * 300000 + ")" * 300000,
+    "token: Foo(" * 40000 + ")" * 40000, "[token] => Array\n(\n" * 40000, "[token] => Array\n(\n" + "\n)x" * 200000,
+    "[token] => Array\n" + " " * 390 + "(\n" + ("\n" + " " * 389 + ")") * 2000,
+    '["token"]=>\n string(9) "' + '"   ' * 200000, "'token': {a: 'tis, " * 40000, "[token]" + " " * 600000,
+    "token=Tok[a=" * 50000, "token=" + "Tok{a=" * 80000 + "}" * 80000, '["token"]=>\n  &array(1) {\n' * 30000,
+    "token: array" + " " * 600000,
+], ids=range(45))
+def test_masking_hostile_json_in_a_string_takes_linear_time(text):
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    for body in (text, json.dumps({"v": text}), json.dumps({"v": text}) + "\n{}", '"' + text):
+        started = time.process_time()
+        tc.mask_text(body, NONE)
+        assert time.process_time() - started < 10
 
 
 def test_a_discovered_item_that_is_a_link_is_hidden_in_labels_and_messages():

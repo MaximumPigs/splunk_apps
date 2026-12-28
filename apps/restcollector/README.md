@@ -1109,6 +1109,25 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
+   Every such name counts, also one that follows another on the same line (`Error: password: abc` is
+   shown as `Error: password: ********`), and one nested in another in several lines of JSON or in
+   JSON that is not quite valid. In a tag, so does an attribute of such a name, with a namespace
+   prefix or without one, to the end of the text when its quote is never closed
+   (`<wsse:User wsse:Password="abc"/>` is shown as `<wsse:User wsse:Password="********"/>`);
+   `xmlns:token="urn:x"`, which names a namespace, is shown.
+
+   A list or an object behind such a name is hidden whole, also as Python, JavaScript or Java writes one:
+   `{'token': {'a': b'x', 'b': 'y'}, 'user': 'bob'}` is shown as `{'token': ********, 'user': 'bob'}`,
+   and `Session(token=Token(id=5, key='x'), user='bob')` as `Session(token=********, user='bob')`.
+   When its bracket is never closed, all that follows is hidden, since that cannot be told from an
+   answer that was cut off; so it is when a name and its value are both in quotes and the value's never
+   end. After `=`, brackets behind a value and a space are not part of it: `token=abc (code=401)` is
+   shown as `token=******** (code=401)`. A value after `=>`, as Ruby, Perl and PHP print it, is hidden too:
+   `"password" => "abc"` is shown as `"password" =********`. So is one behind a name in square
+   brackets, as PHP's `print_r` and `var_dump` print it: `[password] => abc` is shown as
+   `[password] => ********`, to the end of the line, and a list or an object there whole. Of a
+   `print_r` value of several lines only the first is hidden.
+
    A password may hold `,`, `;`, `&`, `}`, `]`, `<` or `>`, so in a value that is not in quotes these
    are hidden with it, also at its start. The value ends early only where what follows is clearly
    something else:
@@ -1126,7 +1145,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    there, and what follows is shown: of `password: ab&user=cd` the `&user=cd` stays. The same goes
    for a password with a closing tag or `<br>` in it, and inside brackets for one with a `}` or `]`
    in the places above (`{password: ab} cd}` is shown as `{password: ********} cd}`).
-   A value on the line after its name is shown.
+   A value on the line after its name is shown, unless the name is in double quotes and followed by
+   `:`, as in JSON, or is followed by `=>` (for a name in square brackets, only as `var_dump` prints it).
 
    In text that is neither JSON nor a form (and in XML carried inside JSON, see below), all that an
    XML element of a sensitive name holds is one `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
@@ -1148,20 +1168,31 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
    element inside another sensitive element ends with that one, and what follows is shown.
 
-   XML carried in a string of a JSON body or sample record (a value or a field's name, as an API that
-   wraps XML or SOAP in JSON sends it) is read for the same names. All that a sensitive element holds
-   is `********`, by the rules above, and so is the value of a sensitive attribute of any tag:
-   `{"payload":"<r password=\"abc\"><token>def</token></r>"}` is shown as
-   `{"payload": "<r password=\"********\"><token>********</token></r>"}`. The attribute's value may
-   be in double quotes, single quotes or none. A namespace prefix is not part of its name, and
-   `xmlns:token="urn:x"`, which names a namespace, is shown. An element that is never closed, or an
-   attribute whose quote is never closed, is hidden to the end of that string, and the document's
-   other fields stay readable. So `send <token> as a header` in such a string is shown as
-   `send <token>********`, and in `<token>=abc&page=2` all that follows the tag is hidden. A
-   `password: value` line or JSON text inside a string of a JSON document is not looked for, and XML
-   written with `&lt;` and `&gt;` is not read as XML. A body that is not one JSON document (several
-   lines of JSON, or nearly valid JSON) is read by the rules for plain text as well, so an element
-   or an attribute's quote that is never closed there can hide all the rest of the body.
+   A string of a JSON body or sample record (a value or a field's name) is read for the same names,
+   since APIs often wrap JSON, XML or a log line in one:
+
+   - **JSON text** in the string: the whole value of a field of such a name is `********`, whether it
+     is text, a number, a list or an object. `{"payload":"{\"password\":\"abc\",\"id\":5}"}` is shown as
+     `{"payload": "{\"password\":\"********\",\"id\":5}"}`. JSON packed into further strings is read
+     up to eight strings deep; below that, a string that holds more escaped text is hidden whole.
+   - **A `name: value` or `name=value` pair**, by the rules above: `{"note":"Error: password: abc"}`
+     is shown as `{"note": "Error: password: ********"}`. Words after such a name cannot be told from
+     a value, so `{"error":"Invalid token: expired"}` is shown as
+     `{"error": "Invalid token: ********"}`. A link keeps its own rule (below), so
+     `?token=abc&page=2` still shows `page=2`.
+   - **XML**, as an API that wraps XML or SOAP in JSON sends it. All that a sensitive element holds
+     is `********`, and so is the value of a sensitive attribute of any tag:
+     `{"payload":"<r password=\"abc\"><token>def</token></r>"}` is shown as
+     `{"payload": "<r password=\"********\"><token>********</token></r>"}`. The attribute's value may
+     be in double quotes, single quotes or none. An element that is never closed, or an attribute
+     whose quote is never closed, is hidden to the end of that string, and the document's other
+     fields stay readable. So `send <token> as a header` in such a string is shown as
+     `send <token>********`, and in `<token>=abc&page=2` all that follows the tag is hidden.
+
+   XML written with `&lt;` and `&gt;` is not read as XML, and JSON inside a percent-encoded form value
+   is not read as JSON. A body that is not one JSON document (several lines of JSON, or nearly valid
+   JSON) is read by the rules for plain text as well, so an element or an attribute's quote that is
+   never closed there can hide all the rest of the body.
 
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
