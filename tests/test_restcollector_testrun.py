@@ -768,6 +768,22 @@ def test_an_xml_answer_that_nests_a_secret_shows_none_of_it_in_its_sample_or_the
     assert "SECRET-" not in json.dumps(result)
 
 
+def test_xml_in_a_json_string_shows_no_secret_in_its_sample_or_the_request_body(env):
+    answer = [{"payload": "<r><password>SECRET-element</password><id>5</id></r>",
+               "envelope": '<r password="SECRET-attribute, two" n="2"/>', "cut": "<r><token>SECRET-cut", "id": 7}]
+    body = json.dumps({"payload": "<q><client_secret>SECRET-in-body</client_secret></q>",
+                       "envelope": "<q token='SECRET-body-attribute'/>"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {
+        "payload": "<r><password>%s</password><id>5</id></r>" % MASK,
+        "envelope": '<r password="%s" n="2"/>' % MASK, "cut": "<r><token>%s" % MASK, "id": 7}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "payload": "<q><client_secret>%s</client_secret></q>" % MASK, "envelope": "<q token='%s'/>" % MASK}
+    assert "SECRET-" not in json.dumps(result)
+
+
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
     error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
     result = go(Transport(error), {"retry_type": "disabled"})

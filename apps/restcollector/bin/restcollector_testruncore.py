@@ -27,7 +27,8 @@ the values of the account's secrets are replaced first, then the fields whose *n
 a secret, then the text is cut to ``MAX_TEXT`` characters. In that order, so a secret that straddles
 the cut can never be shown in part. In all but a header value the names include those of the
 parameters of a link held in the text: a third party's token in a next-page URL is a secret the
-account does not store.
+account does not store. In a request body and a sample record they are also those of XML elements,
+and of the attributes of XML carried in a string of a JSON text.
 
 Must remain valid on Python 3.9 as well as 3.13.
 """
@@ -175,7 +176,7 @@ _ELEMENT_NAME = r"[^\W\d][\w.:-]{0,199}"
 _ELEMENT_CLOSE = re.compile(r"</(?P<closes>" + _ELEMENT_NAME + r")\s*>")
 _ELEMENT_TAG = re.compile(r"<(?P<tag>" + _ELEMENT_NAME + r")(?:\s[^<>]*|/)?>|" + _ELEMENT_CLOSE.pattern)
 # An opening tag as the other rules leave it: ``<token:Value a="1">`` reads as a pair, and is
-# ``<token:********>`` by the time ``_mask_unended`` sees it.
+# ``<token:********>`` by the time ``_unended_spans`` sees it.
 _ELEMENT_OPEN = re.compile(r"<(?:(?P<tag>[A-Za-z_][\w.:-]{0,199})(?:\s[^<>]{0,2000})?"
                            r"|[A-Za-z_][\w.-]{0,199}:" + re.escape(MASK) + r"[^<>]{0,2000})>")
 _CDATA = "<![CDATA["
@@ -188,6 +189,20 @@ _ELEMENT_INNER = re.compile(r"(?P<skip>" + _SKIP.pattern + r")|<(?P<tag>" + _ELE
                             + _ELEMENT_CLOSE.pattern)
 # ``<token/>``, ``<token a="1>2" />``: a ``>`` or ``/>`` in quotes does not end the tag.
 _ELEMENT_EMPTY = re.compile("<" + _ELEMENT_NAME + r"""(?:\s(?:[^<>"']|"[^"<]*"|'[^'<]*'){0,2000})?/>""")
+# A tag that can have attributes. White space must follow the name: ``<https://h/x?token=abc>`` is a link.
+_TAG = re.compile(r"<\??" + _ELEMENT_NAME + r"(?=\s)")
+_TAG_PART = re.compile(r"""[^<>"']+|"[^"]*"|'[^']*'""")
+_TAG_END = re.compile(r"[<>]|\Z")
+_ATTRIBUTE = re.compile(r"""(?<![^\s"'])(?P<name>[^\s=<>"'/?&#;]+)\s*=\s*"""
+                        r"""(?:(?P<quote>["'])|(?P<bare>[^\s<>"'][^\s<>]*))""")
+# What ends a JSON string, or starts an escape in it.
+_JSON_STOP = re.compile(r'["\\]')
+# One character of a JSON string that is written as several.
+_JSON_ESCAPE = re.compile(r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.")
+# The escapes of two characters that do not stand for the second of them.
+_JSON_SHORT = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+# A quote behind a backslash does not end a value, as in ``_PAIR``.
+_ATTRIBUTE_END = {'"': re.compile(r'(?<!\\)"'), "'": re.compile(r"(?<!\\)'")}
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
 # The start of a field of such a text whose value is in quotes, whatever its name is made of
 # (``a[token]``, ``pass%77ord``: no key of ``_PAIR``). The value is only looked at, so that a
@@ -285,15 +300,58 @@ def _value_end(text, start, level):
     return len(text)
 
 
-def _mask_links(text):
-    """``text`` with the value of every parameter of a sensitive name replaced, wherever in the
-    text a link holds one; the rest of each link stays readable."""
+def _replaced(text, spans):
+    """``text`` with each ``(start, end)`` of ``spans``, which are in order, replaced by the mask."""
     parts = []
-    done = at = 0
+    done = 0
+    for start, end in spans:
+        parts.extend((text[done:start], MASK))
+        done = end
+    parts.append(text[done:])
+    return "".join(parts)
+
+
+def _joined(spans):
+    """``spans`` in order, those that touch or overlap made one."""
+    joined = []
+    for start, end in sorted(spans):
+        if joined and start <= joined[-1][1]:
+            start, end = joined[-1][0], max(end, joined.pop()[1])
+        joined.append((start, end))
+    return joined
+
+
+def _carried(spans, earlier):
+    """``spans`` of a text in which each of ``earlier`` had become the mask, as they stand in the text
+    before that. A place inside a mask is given as where what it stands for begins: the caller joins
+    these spans with ``earlier``, which hides the rest of it."""
+    width = len(MASK)
+    places = []
+    gone = 0
+    for start, end in earlier:
+        places.append(start - gone)
+        gone += end - start - width
+
+    def before(position):
+        index = bisect.bisect_right(places, position) - 1
+        if index < 0:
+            return position
+        inside = position - places[index]
+        if inside < width:
+            return earlier[index][0]
+        return earlier[index][1] + inside - width
+    return [(before(start), before(end)) for start, end in spans]
+
+
+def _link_spans(text):
+    """``(start, end)`` of the value of every parameter of a sensitive name, wherever in the text a
+    link holds one."""
+    spans = []
+    at = 0
     while True:
         head = _LINK_HEAD.search(text, at)
         if head is None:
-            break
+            return spans
         # A harmless name keeps its value unread: that may be a link with a token of its own.
         at = head.end()
         if not sensitive(_decoded(head.group("name"))):
@@ -311,10 +369,14 @@ def _mask_links(text):
                 start, end = quoted.end("open"), quoted.end() - len(quoted.group("open"))
         # An empty value hides nothing, and ``token="a b"`` must not gain a mask before its quote.
         if end > start:
-            parts.extend((text[done:start], MASK))
-            done = at = end
-    parts.append(text[done:])
-    return "".join(parts)
+            spans.append((start, end))
+            at = end
+
+
+def _mask_links(text):
+    """``text`` with the value of every parameter of a sensitive name replaced, wherever in the
+    text a link holds one; the rest of each link stays readable."""
+    return _replaced(text, _link_spans(text))
 
 
 def _sections_end(text, at):
@@ -437,9 +499,8 @@ def _element_spans(text, form):
             _add_span(spans, start, end)
 
 
-def _mask_elements(text, form=False):
-    """``text`` with all that stands inside an XML element of a sensitive name replaced, the tags in
-    it too. The text need not be well formed."""
+def _element_spans_in_pairs(text, form):
+    """``_element_spans`` of a text whose pairs are hidden as well. The text need not be well formed."""
     spans = []
     pair = _PAIR.search(text)
     for start, end in _element_spans(text, form):
@@ -453,18 +514,58 @@ def _mask_elements(text, form=False):
         if pair is not None and start <= pair.start() < end:
             pair = _PAIR.search(text, end)
         _add_span(spans, begin, end)
-    parts = []
-    done = 0
-    for start, end in spans:
-        parts.extend((text[done:start], MASK))
-        done = end
-    parts.append(text[done:])
-    return "".join(parts)
+    return spans
 
 
-def _mask_unended(text):
-    """``text`` with everything after the opening tag of a sensitive XML element replaced when the
-    text stops before the element's value does, as an answer that was cut off: in its plain text, in
+def _tag_areas(text):
+    """``(start, end)`` of where the attributes of each tag stand, read in two ways: up to the next ``<``
+    or ``>``, and past those in quotes (``<r a="1>2" password="x">``). Text that is not well formed can
+    fit only the first: a quote never closed would take the next tag with it. A tag the text stops in is
+    read too."""
+    for tag in _TAG.finditer(text):
+        yield tag.end(), _TAG_END.search(text, tag.end()).start()
+    tag = _TAG.search(text)
+    while tag:
+        # Part by part, not one pattern: that would keep state for each quoted value.
+        at = tag.end()
+        part = _TAG_PART.match(text, at)
+        while part:
+            at = part.end()
+            part = _TAG_PART.match(text, at)
+        # The quote that is never closed belongs to it.
+        yield tag.end(), at + 1
+        tag = _TAG.search(text, at)
+
+
+def _attribute_spans(text):
+    """``(start, end)`` of the value of every attribute of a sensitive name in an XML or HTML tag, to
+    the end of the text when its quote is never closed. In no order, and some may be there twice."""
+    spans = []
+    for at, stop in _tag_areas(text):
+        while True:
+            found = _ATTRIBUTE.search(text, at, stop)
+            if found is None:
+                break
+            at = found.end()
+            prefix, _colon, name = found.group("name").rpartition(":")
+            quote = found.group("quote")
+            # ``xmlns:token="urn:x"`` names a namespace.
+            if sensitive(name) and prefix != "xmlns":
+                start, end = found.span("bare")
+                if quote:
+                    closed = _ATTRIBUTE_END[quote].search(text, at)
+                    start, end = at, closed.start() if closed else len(text)
+                    at = end + 1
+                spans.append((start, end))
+            elif quote:
+                # Never closed in this tag, its text is read like the rest of the tag.
+                at = text.find(quote, at, stop) + 1 or at
+    return spans
+
+
+def _unended_spans(text):
+    """``(start, end)`` of everything after the opening tag of a sensitive XML element when the text
+    stops before the element's value does, as an answer that was cut off: in its plain text, in
     a CDATA section, or inside the tag that follows them."""
     # Where the value read last stops, and whether the text stops there too. An element that begins
     # inside a value ends with it, so no part is read twice, however many elements hostile text opens.
@@ -485,39 +586,62 @@ def _mask_unended(text):
             end = _sections_end(text, end) if end >= 0 else len(text)
             cut = text.find(">", end) < 0
         if cut and start < last:
-            return text[:start] + MASK
-    return text
+            return [(start, len(text))]
+    return []
 
 
 def _pair_key(match):
     return match.group("dkey") or match.group("skey") or match.group("bkey")
 
 
-def _mask_loose(text, form=False):
-    """Text that is neither JSON nor a form, and a form after ``_mask_pairs`` (``form``): the value of
-    every ``key: value`` / ``key=value`` pair whose name is sensitive replaced, and of every such
-    parameter of a link; and all that an XML element of such a name holds."""
-    def pair(match):
-        if not sensitive(_pair_key(match)):
-            return match.group(0)
-        quote = match.group("value")[:1]
-        return match.group("head") + (quote + MASK + quote if quote in ("\"", "'") else MASK)
+def _pair_spans(text):
+    """``(start, end)`` of the value of every ``key: value`` / ``key=value`` pair of a sensitive name."""
+    spans = []
+    for match in _PAIR.finditer(text):
+        if sensitive(_pair_key(match)):
+            start, end = match.span("value")
+            if text[start] in "\"'":
+                # Without a closing quote, all behind the opening one is the value.
+                end -= end - start > 1 and text[end - 1] == text[start]
+                start += 1
+            spans.append((start, end))
+    return spans
+
+
+def _loose_spans(text, form=False):
+    """What to hide of text that is neither JSON nor a form, and of a form after ``_mask_pairs``
+    (``form``): all that an XML element of a sensitive name holds, and the value of every pair and of
+    every parameter of a link of such a name."""
+    spans = _element_spans_in_pairs(text, form)
     # Links after the pairs: before them, ``token='a b'`` would lose its opening quote and show ``b'``.
     # Last, what is cut off behind a tag the pairs rewrote: ``<token:Value>`` is no element by its
     # name, ``Value``, and reads as a pair.
-    return _mask_unended(_mask_links(_PAIR.sub(pair, _mask_elements(text, form))))
+    for rule in (_pair_spans, _link_spans, _unended_spans):
+        spans = _joined(spans + _carried(rule(_replaced(text, spans)), spans))
+    return spans
+
+
+def _string_spans(text):
+    """What to hide of a string of a JSON document: the sensitive parameters of its links, and what the
+    sensitive elements and attributes of XML in it hold."""
+    if "<" not in text:
+        return _link_spans(text)
+    # Each rule reads the text as it came, not what another left of it: so none can hide the quote or
+    # the tag by which another would have found its end.
+    return _joined(_link_spans(text) + _element_spans(text, False) + _attribute_spans(text))
 
 
 def _mask_string(text, redactor):
-    """A string of a JSON document with the sensitive parameters of its links hidden."""
+    """A string of a JSON document, a field's name included, ready to show."""
     # The secrets first: a link's value is cut at a space or a ``&``, and a secret that holds one
     # would no longer be found whole, so the rest of it would show.
-    return _mask_links(redact_text(text, redactor))
+    text = redact_text(text, redactor)
+    return _replaced(text, _string_spans(text))
 
 
 def _mask_json(value, redactor):
-    """A parsed JSON value with the value of every sensitive field replaced, and the parameters of
-    every link in a string or a field's name."""
+    """A parsed JSON value with the value of every sensitive field replaced, and in every string and
+    field's name the parameters of its links and what XML in it keeps under a sensitive name."""
     if isinstance(value, dict):
         shown = {}
         numbers = {}  # the next number for a name, so many equal names stay linear
@@ -537,6 +661,69 @@ def _mask_json(value, redactor):
     return value
 
 
+def _json_strings(text):
+    """``(start, end)`` of what stands between the quotes of each JSON string of the text, also of one
+    the text stops in: a quote that nothing closes is then read once, not again from each quote behind
+    it."""
+    opened = text.find('"')
+    while opened >= 0:
+        # Escape by escape, not one pattern for the string: that would keep state for each of them.
+        at = opened + 1
+        while True:
+            found = _JSON_STOP.search(text, at)
+            if found is None or found.group() == '"':
+                break
+            at = found.end() + 1
+        end = found.start() if found else len(text)
+        yield opened + 1, end
+        opened = text.find('"', end + 1)
+
+
+def _unescaped(written):
+    """What ``written`` stands for as the text of a JSON string, also when it is none: an escape JSON does
+    not have (``\\d``) or that is cut off (``\\u00``) is read as the character behind its backslash, one
+    character as ``_as_written`` counts it."""
+    def character(escape):
+        # Without the JSON parser for the short ones: a long text can be nearly all escapes.
+        code = escape.group()
+        return _JSON_SHORT.get(code[1], code[1]) if len(code) == 2 else json.loads('"%s"' % code)
+    try:
+        return json.loads('"%s"' % written, strict=False)
+    except ValueError:
+        return _JSON_ESCAPE.sub(character, written)
+
+
+def _as_written(spans, written):
+    """``spans``, in order, of the string that ``written`` stands for between its quotes, as they stand
+    in ``written``."""
+    escapes = _JSON_ESCAPE.finditer(written)
+    escape = next(escapes, None)
+    longer = 0  # how much longer the escapes read so far are than the characters they stand for
+    places = []
+    for position in (place for span in spans for place in span):
+        # One at a time, not a list of them: a long string can be nearly all escapes.
+        while escape and escape.start() - longer < position:
+            longer += len(escape.group()) - 1
+            escape = next(escapes, None)
+        places.append(position + longer)
+    return zip(places[::2], places[1::2])
+
+
+def _json_string_spans(text):
+    """What to hide of the JSON strings in a text that is no JSON object or list: several documents one
+    after the other, a near miss, or one string alone. The rules for loose text read such a string as
+    the value of its field, or stop at its ``\\"``."""
+    # The XML in the text as a whole too: in a near miss its quotes may stand unescaped
+    # (``{"p": "<r password="a b"/>"}``), or one too many before it, and it is then in none of the strings.
+    plain = _unescaped(text)
+    spans = list(_as_written(_joined(_element_spans(plain, False) + _attribute_spans(plain)), text))
+    for begin, end in _json_strings(text):
+        written = text[begin:end]
+        spans.extend((start + begin, stop + begin)
+                     for start, stop in _as_written(_string_spans(_unescaped(written)), written))
+    return spans
+
+
 def _mask_structured(text, redactor, content_type):
     first = text.lstrip()[:1]
     if first in ("{", "["):
@@ -552,7 +739,8 @@ def _mask_structured(text, redactor, content_type):
             if shown is not None:
                 return redact_text(shown, redactor)
         # Not valid JSON (a template can build a near miss): the same rule on its text.
-        return redact_text(_mask_loose(redact_text(text, redactor)), redactor)
+        text = redact_text(text, redactor)
+        return redact_text(_replaced(text, _joined(_loose_spans(text) + _json_string_spans(text))), redactor)
     text = redact_text(text, redactor)
     if "x-www-form-urlencoded" in (content_type or "").lower():
         return redact_text(_mask_links(_mask_pairs(text)), redactor)
@@ -570,13 +758,17 @@ def _mask_structured(text, redactor, content_type):
         quoted = _mask_quoted(text)
         if _FORM.fullmatch(stripped) or _FORM.fullmatch(quoted.strip()):
             text, form = _mask_pairs(quoted), True
-    return redact_text(_mask_loose(text, form), redactor)
+    spans = _loose_spans(text, form)
+    if first == '"':
+        spans = _joined(spans + _json_string_spans(text))
+    return redact_text(_replaced(text, spans), redactor)
 
 
 def mask_text(text, redactor, content_type=""):
     """A request body or a sample record, ready to show (not yet cut): secrets replaced; the value
-    of every JSON or form field, and of every parameter of a link held in one, with a sensitive
-    name replaced. Text nested too deeply to be walked is not shown at all."""
+    of every JSON or form field, of every parameter of a link held in one, and what an XML element
+    or an attribute in a JSON string holds, with a sensitive name replaced. Text nested too deeply
+    to be walked is not shown at all."""
     try:
         return _mask_structured(_clean(text), redactor, content_type)
     except RecursionError:

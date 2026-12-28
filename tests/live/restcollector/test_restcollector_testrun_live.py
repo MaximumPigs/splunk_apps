@@ -169,6 +169,27 @@ def test_a_token_in_a_link_of_a_record_is_hidden_and_the_rest_of_the_link_shown(
     assert marker not in json.dumps(answer)
 
 
+def test_xml_carried_in_a_json_string_is_shown_with_its_secrets_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcxml")
+    xml = '<r id="5" password="%s two"><token>%s</token></r>' % (marker, marker)
+    shown = '<r id="5" password="%s"><token>%s</token></r>' % (MASK, MASK)
+    # The mock echoes the request headers as a JSON object: with them as the record, the XML of a
+    # header is a string inside JSON, and so it is in the JSON body that is sent.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Doc", "value": xml},
+                                       {"name": "X-Cut", "value": "<r><password>%s" % marker}]),
+        "collect_body": json.dumps({"payload": xml, "help": "send <token> as a header", "id": 7})})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert json.loads(sent["request"]["body"]) == \
+        {"payload": shown, "help": "send <token>%s" % MASK, "id": 7}, sent["request"]
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-doc"] == shown and record["x-cut"] == "<r><password>%s" % MASK, record
+    assert marker not in json.dumps(answer)
+
+
 def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_url, splunk):
     from splk.sandbox import new_name
     marker = new_name("rccut")
