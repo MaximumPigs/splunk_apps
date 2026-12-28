@@ -1861,6 +1861,17 @@ require([
 
     // ------------------------------------------------- the "imported:" values of a settings tab
 
+    // What the saved role gets from its imports, as text: what Splunk reports for it, or '' for a
+    // role that imports none. Splunk reports 0 or -1 for that one too, which would read as an
+    // inherited "no limit". Judged by the saved imports, not by the value: a 0 that comes from an
+    // import is a real one. `saved` is inheritanceModel('imported_roles', true). The "(imported)"
+    // cell of the CSV and the line's "saved now" both come through here.
+    function savedImported(tab, saved, role, field) {
+        var reported = tab.values[role][field.name].imported;
+        if (!saved.reached(role).length || reported === null) { return ''; }
+        return String(displayValue(field, reported));
+    }
+
     // tab.values[role][field].imported is what Splunk reports for what is saved. Where a staged
     // import, deletion, clone, new role or typed value changes what an importing role will be told,
     // the value is worked out here by the rules splunkd was seen to follow (common.importedSetting).
@@ -1951,12 +1962,8 @@ require([
             var isNew = !!state.newRoles[role];
             var reported = isNew ? null : tab.values[role][field.name].imported;
             var reached = now.reached(role);
-            // For a role that imports nothing Splunk still reports 0 or -1 (the CSV keeps them), which
-            // would read as an inherited "no limit". So it has no line, and nothing "saved now". Judged
-            // by the imports, not by the value: a 0 that comes from an import is a real one.
             var importedBefore = !isNew && saved.reached(role).length > 0;
-            var before = !importedBefore || reported === null || reported === undefined ? ''
-                : String(displayValue(field, reported));
+            var before = isNew ? '' : savedImported(tab, saved, role, field);
             if (!reached.length) { return { line: '', title: '', differs: before !== '' }; }
             var asSaved = before === '' ? NONE
                 : { line: 'imported: ' + before, title: 'From imported roles: ' + before, differs: false };
@@ -1982,15 +1989,14 @@ require([
                     differs: true
                 };
             }
-            var same = !isNew && matches(field, worked, reported);   // the file and the page agree
-            if (same && importedBefore) { return asSaved; }
+            if (importedBefore && matches(field, worked, reported)) { return asSaved; }
             var after = String(displayValue(field, worked));
             if (after === '') { return { line: '', title: '', differs: before !== '' }; }
             return {
                 line: 'imported: ' + after,
                 title: 'From imported roles after Save: ' + after + '.' +
                     (before === '' ? '' : ' Saved now: ' + before + '.'),
-                differs: !same
+                differs: true   // the file holds another value, or an empty cell
             };
         };
     }
@@ -2407,14 +2413,14 @@ require([
             if (state.exportInheritance) { head.push(field.name + ' (imported)'); }
         });
         var rows = [head];
+        var saved = inheritanceModel('imported_roles', true);
         $.each(exportRoles(tab), function (i, role) {
             var row = [role.name, userCountText(role)];
             $.each(tab.fields, function (j, field) {
                 var loaded = tab.values[role.name][field.name];
                 row.push(displayValue(field, loaded.value));
                 if (state.exportInheritance) {
-                    row.push(loaded.imported === null || loaded.imported === undefined ?
-                        '' : displayValue(field, loaded.imported));
+                    row.push(savedImported(tab, saved, role.name, field));
                 }
             });
             rows.push(row);

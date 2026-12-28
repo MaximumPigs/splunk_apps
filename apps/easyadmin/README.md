@@ -219,12 +219,13 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `<attribute> (imported)` column holding what the imported roles provide.
-  For a role that imports no role the column still holds what Splunk reports
-  (`0` for the search and disk limits, `-1` for the two times), where the page
-  shows no line. A list, such as several providers, is written as one cell with
-  the values separated by commas. These columns hold the saved values too: when
-  unsaved changes make the page show other `imported` values, or take a line
-  away, the message after the export says how many.
+  For a role that, as saved, imports no role the cell is empty, so a `0` or
+  `-1` in that column comes from an imported role. A list, such as several
+  providers, is written as one cell with the values separated by commas. These
+  columns hold the saved values too: when unsaved changes make an `imported`
+  line differ from the file, or take a line away, the message after the export
+  says how many. A role's first import counts even where its line shows `0` or
+  `-1`, because the cell is still empty.
 - Every tab has a `user count` column after `role`: how many users hold the role
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page

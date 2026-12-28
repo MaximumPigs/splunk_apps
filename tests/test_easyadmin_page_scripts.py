@@ -9056,6 +9056,12 @@ def importless_page(node, tmp_path, steps, **overrides):
     return imported_page(node, tmp_path, steps, model=imported_model(ImportlessGateway), **overrides)
 
 
+def exported(page):
+    """{role: {column: cell}} of the one file the page downloaded."""
+    rows = csv_rows(page["downloads"][0])
+    return dict((row[0], dict(zip(rows[0], row))) for row in rows[1:])
+
+
 def test_a_role_that_imports_nothing_has_no_line_but_an_imported_zero_keeps_its(node, tmp_path):
     page = importless_page(node, tmp_path, [RESOURCES])
     assert setting_of(page, "user", "srchJobsQuota") == "3", "the premise: the row is drawn"
@@ -9098,6 +9104,7 @@ def test_a_last_import_of_zeros_taken_away_is_counted_in_the_export_message(node
     page = importless_page(node, tmp_path, imports("imp0", "zero", on=False) + [RESOURCES, EXPORT])
     assert setting_of(page, "imp0", "srchJobsQuota") == "3"
     assert of_role(imported_lines(page), "imp0") == {}
+    assert exported(page)["imp0"]["srchJobsQuota (imported)"] == "0", "the import is still saved"
     assert "5" + DIFFERENT in page["root_text"], page["root_text"]
 
 
@@ -9107,19 +9114,49 @@ def test_unticking_an_import_the_account_cannot_see_takes_the_lines_away(node, t
     assert of_role(imported_lines(page), "blind") == {}
 
 
-@pytest.mark.parametrize("value, count", [("user", 3), ("zero", 0)], ids=["other-values", "the-same"])
-def test_a_first_import_is_counted_only_where_the_page_differs_from_the_file(node, tmp_path, value, count):
-    # A role that imports nothing has 0 and -1 in the file, and keeps them there.
+@pytest.mark.parametrize("tab_id", SETTINGS_IDS)
+def test_the_csv_leaves_imported_cells_empty_only_for_a_role_that_imports_nothing(node, tmp_path, tab_id):
+    # "zero" gives "imp0" real zeros, and "blind" imports only a role that is not listed.
+    model = imported_model(ImportlessGateway)
+    page = imported_page(node, tmp_path, [open_settings(tab_id), EXPORT], model=model)
+    rows = exported(page)
+    tab = next(tab for tab in model["tabs"] if tab["id"] == tab_id)
+    importing = set(role["name"] for role in model["roles"] if role["imported_roles"])
+    assert {"imp0", "blind"} <= importing and not importing & {"user", "rc", "site", "zero"}
+    expected = {}
+    for role, fields in tab["values"].items():
+        for field, loaded in fields.items():
+            value = loaded["imported"]
+            value = ", ".join(value) if isinstance(value, list) else value
+            expected[(role, field)] = str(value) if role in importing and value is not None else ""
+    assert dict(((role, column[:-len(" (imported)")]), cell) for role, row in rows.items()
+                for column, cell in row.items() if column.endswith(" (imported)")) == expected
+    if tab_id == "resources":
+        # Not by the value: the 0 and -1 an import gives stay.
+        for role in ("imp0", "blind"):
+            assert (rows[role]["srchJobsQuota (imported)"], rows[role]["srchTimeWin (imported)"]) == ("0", "-1")
+        for role in ("user", "zero"):
+            assert (rows[role]["srchJobsQuota (imported)"], rows[role]["srchTimeWin (imported)"]) == ("", "")
+
+
+@pytest.mark.parametrize("value", ["user", "zero"], ids=["other-values", "the-same-as-reported"])
+def test_a_first_import_is_counted_for_every_line_the_empty_cells_lack(node, tmp_path, value):
+    # The import is not saved, so the file's cells stay empty under all five lines the page draws,
+    # also where the value equals the 0 or -1 Splunk reports for the role that imports nothing.
     page = importless_page(node, tmp_path, imports("site", value) + [RESOURCES, EXPORT])
-    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
-    at = rows["role"].index("srchJobsQuota (imported)")
-    assert (rows["site"][at], rows["rc"][at]) == ("0", "0"), "the file keeps what Splunk reports"
+    assert exported(page)["site"]["srchJobsQuota (imported)"] == ""
+    assert len(of_role(imported_lines(page), "site")) == 5
     assert of_role(imported_lines(page), "site")["srchJobsQuota"] == \
         after_save("3" if value == "user" else "0")
-    if count:
-        assert "%d%s" % (count, DIFFERENT) in page["root_text"], page["root_text"]
-    else:
-        assert DIFFERENT not in page["root_text"], page["root_text"]
+    assert "5" + DIFFERENT in page["root_text"], page["root_text"]
+
+
+def test_a_first_import_with_nothing_to_show_is_not_counted(node, tmp_path):
+    # "zero" has no filter: no line under "site", and its cell is as empty as the page.
+    page = importless_page(node, tmp_path, imports("site", "zero") + [RESTRICTIONS, EXPORT])
+    assert exported(page)["site"]["srchFilter (imported)"] == ""
+    assert of_role(imported_lines(page), "site") == {}
+    assert DIFFERENT not in page["root_text"], page["root_text"]
 
 
 def test_a_value_typed_on_an_imported_role_draws_nothing_under_the_role_itself(node, tmp_path):

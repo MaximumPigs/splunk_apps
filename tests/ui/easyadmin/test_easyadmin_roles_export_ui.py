@@ -10,9 +10,10 @@ import csv
 import re
 
 import pytest
+from playwright.sync_api import expect
 
-from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _column_filter, _columns, _hide, _open_tab,
-                                    _prefix, _role_filter, _setting, _show_internal)
+from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _column_filter, _columns, _hide, _imported_lines,
+                                    _open_tab, _prefix, _role_filter, _setting, _show_internal)
 
 EXPORT = ROOT + " button.ea-export"
 INHERIT = ROOT + " input.ea-export-inherit"
@@ -165,6 +166,38 @@ def test_settings_csv_has_imported_columns(open_view, sandbox, shot):
     _open_tab(page, "Providers")
     _, rows = _export(page)
     assert _cell_of(rows, child, "srchFederatedProvidersAllowed") == "a, b"
+
+
+def test_the_csv_leaves_imported_cells_empty_for_a_role_that_imports_nothing(open_view, sandbox, shot):
+    """Splunk answers 0 for a role that imports nothing as well; only an imported 0 is in the file."""
+    zero = sandbox.create_role(label="easyadmin_exp_z", srchJobsQuota="0", srchTimeWin="-1")
+    child = sandbox.create_role(label="easyadmin_exp_i", imported_roles=zero)
+    model = sandbox.client.request("GET", "/services/easyadmin/roles")
+    values = next(tab for tab in model["tabs"] if tab["id"] == "resources")["values"]
+    assert [values[role]["srchJobsQuota"]["imported"] for role in (zero, child)] == ["0", "0"]
+
+    page = open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Resources")
+    _, rows = _export(page)
+    for column in ("srchJobsQuota (imported)", "srchTimeWin (imported)"):
+        assert _cell_of(rows, zero, column) == "", column
+    assert _cell_of(rows, child, "srchJobsQuota (imported)") == "0"
+    assert _cell_of(rows, child, "srchTimeWin (imported)") == "-1"
+    assert "(imported)" not in _message(page)
+
+    # A first import, ticked and not saved: the page draws its lines, the file's cells stay empty.
+    _role_filter(page, zero)
+    _open_tab(page, "Inheritance")
+    _box(page, zero, "user", field="imported_roles").check()
+    _open_tab(page, "Resources")
+    expect(page.locator(ROOT + " table.ea-settings .ea-imported").first).to_be_visible()
+    lines = _imported_lines(page, zero)
+    assert (zero, "srchJobsQuota") in lines, lines
+    _, rows = _export(page)
+    assert _cell_of(rows, zero, "srchJobsQuota (imported)") == ""
+    expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text(
+        '%d "(imported)" value(s) are different on the page' % len(lines))
+    shot(page, "export-imported-empty")
 
 
 def test_values_with_commas_and_quotes_round_trip(open_view, sandbox):
