@@ -332,12 +332,34 @@ def test_transform_treats_a_missing_finished_flag_as_final(command):
 
 def test_transform_reports_a_bad_span_as_an_error_not_a_crash(command):
     command.fieldnames = ["host"]
+    command.start = "0"
     command.prepare()
 
-    # A single bucket gives nothing to infer a span from.
+    # A single bucket gives nothing to infer a span from, and start= needs one.
     command._finished = True
     assert list(command.transform(iter([{"_time": "0", "host": "A"}]))) == []
     assert any(level == "ERROR" for level, _ in command.messages)
+
+
+@pytest.mark.parametrize("span,rows,expected", [
+    (None, [{"_time": "0", "host": "A", "count": "1"}], "one bucket"),
+    ("1h", [{"_time": "0", "host": "A", "count": "1"}],
+     ["fillcontinuous added 0 row(s) across 1 bucket(s) and 1 series."]),
+    (None, [{"host": "A", "count": "1"}], []),
+])
+def test_one_bucket_without_a_span_returns_the_rows_and_says_why_once(command, span, rows,
+                                                                      expected):
+    command.fieldnames = ["host"]
+    command.span = span
+    command.prepare()
+
+    command._finished = True
+    assert list(command.transform(iter([dict(row) for row in rows]))) == rows
+    infos = [text for level, text in command.messages if level == "INFO"]
+    if expected == "one bucket":
+        expected = [fillcontinuous.one_bucket_note()]
+    assert infos == expected
+    assert [m for m in command.messages if m[0] == "ERROR"] == []
 
 
 def test_summary_message_interpolates_its_counts(command):
@@ -751,6 +773,27 @@ def test_start_earliest_and_end_latest_cover_the_searchs_window(command, tmp_pat
     assert _window(command) == (float(T0), float(T0 + 86400))
     assert _epochs(command, [T0 + 7200]) == [T0 + 3600 * i for i in range(24)]
     assert [m for m in command.messages if m[0] != "INFO"] == []
+
+
+def test_an_all_time_search_of_one_bucket_asks_for_epoch_seconds(command, tmp_path):
+    # earliest and latest were just tried and gave nothing, so the advice must
+    # not send the person back to them.
+    _windowed(command, tmp_path, "earliest", "latest", None, None, span=None)
+    assert _epochs(command, [T0]) == [T0]
+    assert command.messages == [
+        ("INFO", fillcontinuous.all_time_note("start")),
+        ("INFO", fillcontinuous.all_time_note("end")),
+        ("INFO", fillcontinuous.one_bucket_note(True)),
+    ]
+
+
+def test_one_bucket_with_the_searchs_earliest_in_force_is_still_refused(command, tmp_path):
+    _windowed(command, tmp_path, "earliest", "latest", "1767225600.000000000", None, span=None)
+    command._finished = True
+    assert list(command.transform(iter([{"_time": str(T0), "host": "a"}]))) == []
+    errors = [text for level, text in command.messages if level == "ERROR"]
+    assert len(errors) == 1 and errors[0].startswith(
+        "Cannot infer a span from a single time bucket"), errors
 
 
 def test_an_unaligned_window_includes_the_bucket_that_holds_start(command, tmp_path):

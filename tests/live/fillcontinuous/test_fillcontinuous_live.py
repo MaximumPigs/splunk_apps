@@ -1286,12 +1286,53 @@ def test_a_fill_exactly_at_maxrows_still_runs(search):
     assert len(rows) == 6, rows
 
 
-def test_a_single_time_bucket_without_a_span_is_refused_with_the_example_and_no_rows(splunk):
-    text, rows = _refusal(splunk, SPARSE + " | head 1 | fillcontinuous by host")
+ONE_BUCKET_NOTE = (
+    "fillcontinuous added no rows: all rows with a numeric _time are in one time bucket, "
+    "so no span could be worked out. To add buckets before or after it, give span= with "
+    "start= or end=")
+
+
+def test_a_single_time_bucket_without_a_span_comes_back_with_a_message(splunk):
+    # SPARSE's first two rows are web01 and web02, both at T0.
+    body = _run(splunk, SPARSE + " | head 2 | fillcontinuous marker=was_filled by host"
+                " | eval epoch=_time | table epoch host count was_filled",
+                earliest="-24h", latest="now")
+    rows = body.get("results", [])
+    assert [(int(float(r["epoch"])), r["host"], r["count"], r["was_filled"]) for r in rows] \
+        == [(T0, "web01", "10", "0"), (T0, "web02", "20", "0")], body
+    said = [(m.get("type"), m.get("text", "")) for m in body.get("messages", [])]
+    assert [kind for kind, text in said if ONE_BUCKET_NOTE + "." in text] == ["INFO"], said
+    assert "row(s) across" not in _texts(body), said
+    assert not [kind for kind, _ in said if kind in ("ERROR", "FATAL")], said
+
+
+@pytest.mark.parametrize("option", ["start=%d" % (T0 - 600), "end=%d" % (T0 + 600)])
+def test_a_single_time_bucket_with_a_bound_and_no_span_is_refused_and_returns_no_rows(
+        splunk, option):
+    text, rows = _refusal(splunk, SPARSE + " | head 1 | fillcontinuous %s by host" % option)
     assert "Cannot infer a span from a single time bucket" in text, text
     assert "fillcontinuous span=1h by host" in text, text
     assert len(text) < 256, (len(text), text)
     assert rows == [], rows
+
+
+@pytest.mark.parametrize("option,offsets", [
+    ("start=%d" % (T0 - 600), [-600, -300, 0]),
+    ("end=%d" % (T0 + 600), [0, 300]),
+])
+def test_the_one_bucket_messages_advice_adds_buckets(search, option, offsets):
+    rows = search(SPARSE + " | head 1 | fillcontinuous span=5m %s by host"
+                  " | eval epoch=_time | table epoch host count" % option)
+    assert _epochs(rows) == [T0 + offset for offset in offsets], rows
+
+
+def test_an_all_time_search_of_one_bucket_keeps_its_row_and_asks_for_epoch_seconds(splunk):
+    body = _run(splunk, SPARSE + " | head 1 | fillcontinuous start=earliest end=latest by host"
+                " | eval epoch=_time | table epoch host count")
+    assert _epochs(body.get("results", [])) == [T0], body
+    texts = _texts(body)
+    assert "start=earliest: the search has no earliest time (All time)" in texts, body
+    assert ONE_BUCKET_NOTE + " in epoch seconds." in texts, body
 
 
 def test_a_single_time_bucket_with_a_span_is_not_refused(search):

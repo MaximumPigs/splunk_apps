@@ -292,6 +292,16 @@ def test_the_readme_quotes_the_monthly_ending_of_the_off_grid_warning():
     assert "`%s`" % ending in _flat(_CALENDAR_DOCS[0]), ending
 
 
+def test_the_readme_quotes_the_one_bucket_message_as_the_command_writes_it():
+    from fillcontinuous_core import one_bucket_note
+    assert "`%s`" % one_bucket_note() in _flat(_CALENDAR_DOCS[0])
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS)
+def test_the_published_texts_say_one_bucket_without_a_span_returns_the_rows(path):
+    assert "one time bucket" in _flat(path), path
+
+
 def test_the_troubleshooting_entry_quotes_the_refusal():
     listing = _flat(_CALENDAR_DOCS[1])
     assert "is not a calendar span Splunk's bin makes" in listing

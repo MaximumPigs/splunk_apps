@@ -60,6 +60,7 @@ from fillcontinuous_core import (  # noqa: E402
     is_search_bound,
     mark_empty_values,
     off_grid_message,
+    one_bucket_note,
     parse_field_list,
     parse_field_name,
     parse_limit,
@@ -109,7 +110,9 @@ class FillContinuousCommand(EventingCommand):
         or 4 with q, 1 to 70 with y). When omitted it is inferred from the gaps
         between buckets: the smallest one where every other is a whole multiple
         of it and it is over a second (within limits, see the README), else the
-        most common one. It is never a calendar span.""",
+        most common one. It is never a calendar span. When all rows are in one
+        time bucket and start= and end= are not in force, the rows come back
+        as they are, with a message.""",
         require=False,
     )
 
@@ -468,7 +471,9 @@ class FillContinuousCommand(EventingCommand):
                 result.off_grid_pair, result.off_grid_count, result.span,
                 self._parsed_span is None))
 
-        if result.bucket_count:
+        if result.bucket_count and result.span is None:
+            self.write_info("{}", one_bucket_note(bool(self._all_time)))
+        elif result.bucket_count:
             self.write_info(
                 "fillcontinuous added {} row(s) across {} bucket(s) and {} series.",
                 result.filled_count,

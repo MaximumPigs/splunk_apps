@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.37.
+Last reviewed against app version 1.1.38.
 
 
 ===============================================================================
@@ -180,7 +180,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
+| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one, and rows all in one time bucket need none. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows when span is the one the search binned the rows at. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
@@ -332,6 +332,13 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   off-grid warning may then name a wider span than your bin. Give `span=` then,
   and for rows binned at a second or less that have gaps in them, or rows whose
   gaps never include the bin itself.
+- From 1.1.38, rows that are all in one time bucket, with no `span`, `start` or
+  `end` given, come back with their values unchanged and an INFO message that no
+  rows were added (with `marker`, each row with a numeric `_time` has 0).
+  Earlier versions stopped with an error. `start` or `end` asks for buckets
+  beyond the data, so `span` is still needed with them. On an All time search
+  `start=earliest` and `end=latest` count as not given, and the message asks for
+  epoch seconds.
 - From 1.1.25, where the clocks change at midnight itself (Egypt, Chile, the
   Azores), filled day rows are where `bin` puts that day. A real row on a day
   whose midnight was skipped (it reads 01:00) no longer pushes the days filled
@@ -372,7 +379,9 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   data: the bound with no time to read falls back to the first or last bucket
   with data, and an info message says so.
 - Every run over rows with a numeric `_time` that does not end in an error
-  reports how many rows it added, across how many buckets and series.
+  reports how many rows it added, across how many buckets and series. The one
+  exception is rows all in one time bucket with no `span`, where the message
+  says that no rows were added and why.
 - From 1.1.26, with `span=` given, a `_time` far beyond any real date (such as
   `1e300`) among other rows stops the search at once with the bucket limit's
   message.
@@ -467,6 +476,17 @@ adds buckets outside them, only a series missing from one of the two gets a
 row. Pass `span` explicitly. Also confirm the results really are sparse - if
 every series already has a row in every bucket, there is nothing to add.
 
+With only one distinct time there is no gap to take a span from. The rows come
+back and a message says they are all in one time bucket: to add buckets before
+or after it, give `span=` with `start=` or `end=`. `span=` alone adds nothing
+there.
+
+**"Cannot infer a span from a single time bucket"**
+
+All the rows are in one time bucket and `start=` or `end=` asks for buckets
+beyond it, which only a span can place. Give `span=`. Before 1.1.38 the command
+also stopped this way without `start=` and `end=`.
+
 **"fillcontinuous needs at least one group-by field"**
 
 The command was run without a by clause. It fills per series, so it needs to
@@ -544,4 +564,5 @@ Errors appear in the job inspector and in
 `$SPLUNK_HOME/var/log/splunk/splunkd.log`. Every run over rows with a numeric
 `_time` that does not end in an error writes an INFO message saying how many
 rows were added, across how many buckets and series - a quick way to confirm the
-command did what you expected.
+command did what you expected. For rows all in one time bucket with no `span`
+it says that no rows were added, and why.

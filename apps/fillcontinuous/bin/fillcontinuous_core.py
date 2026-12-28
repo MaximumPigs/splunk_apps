@@ -536,6 +536,16 @@ def all_time_note(name):
     )
 
 
+def one_bucket_note(all_time=False):
+    """The message for a span left out over rows that all share one time."""
+    return (
+        "fillcontinuous added no rows: all rows with a numeric _time are in one "
+        "time bucket, so no span could be worked out. To add buckets before or "
+        "after it, give span= with start= or end=%s."
+        % (" in epoch seconds" if all_time else "")
+    )
+
+
 def search_bound(name, value):
     """The search's earliest or latest as float epoch seconds, or None.
 
@@ -904,12 +914,20 @@ def _inferred_spans(times, utc_offset=None):
     a whole multiple of the smallest, that is the width, and the most common gap
     follows it for a fill that would pass maxbuckets or maxrows at the smaller
     one. Otherwise the most common gap alone. Empty when there are fewer than two
-    distinct timestamps to compare. A day or week across a clock change is not a
-    whole number of 24 hours, so such a gap is first counted in days: in local
-    wall-clock time with ``utc_offset`` (a function from an epoch to the search
-    user's UTC offset), else by the size of a clock shift.
+    distinct timestamps to compare, or all are less than a microsecond apart. A
+    day or week across a clock change is not a whole number of 24 hours, so such
+    a gap is first counted in days: in local wall-clock time with ``utc_offset``
+    (a function from an epoch to the search user's UTC offset), else by the size
+    of a clock shift.
     """
     ordered = sorted(set(times))
+    # No bin is finer than a microsecond, so rows closer than one share a bucket.
+    # Rounding alone would make two of 0.7 us. At today's dates a float steps by
+    # 0.24 us, so real 1us rows can differ by 0.95 us: a step is allowed for that.
+    if ordered and ordered[-1] - ordered[0] < 1e-6 - math.ulp(
+            max(abs(ordered[0]), abs(ordered[-1]))):
+        return []
+
     gaps = []
     for earlier, later in zip(ordered, ordered[1:]):
         delta = round(later - earlier, 6)
@@ -2045,8 +2063,11 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     rather than overwritten. ``span`` is seconds, None to infer them (the
     widths of _inferred_spans, the first that fits both limits), or a
     CalendarSpan. parse_span's ClockSpan says the seconds were typed in a unit
-    bin does not take on the local clock. ``utc_offset`` is passed to
-    ``build_grid`` or, for a calendar span, to ``build_calendar_grid``.
+    bin does not take on the local clock. Rows all in one time bucket, with no
+    ``span`` and no ``range_start`` or ``range_end``, come back with no row
+    added: ``bucket_count`` is then 1 and the result's ``span`` is None.
+    ``utc_offset`` is passed to ``build_grid`` or, for a calendar span, to
+    ``build_calendar_grid``.
     """
     calendar = isinstance(span, CalendarSpan)
     if span is not None and not calendar and span <= 0:
@@ -2149,13 +2170,17 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
                 "measure. Pass span explicitly, for example: fillcontinuous "
                 "span=1h by host"
             )
-        if not widths:
+        # Rows in one bucket need no span, as every series has its row there; a
+        # start= or end= asks for buckets beyond it, which only a span can place.
+        if not widths and (range_start is not None or range_end is not None):
             raise FillContinuousError(
                 "Cannot infer a span from a single time bucket. Pass span "
                 "explicitly, for example: fillcontinuous span=1h by host"
             )
 
-    if calendar:
+    if not widths:
+        grid = []
+    elif calendar:
         grid, lengths, off_grid = build_calendar_grid(
             observed_times, span, range_start=range_start, range_end=range_end,
             max_buckets=max_buckets, utc_offset=utc_offset,
@@ -2192,7 +2217,9 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             span, len(grid), len(series_order), projected, max_rows, inferred))
 
     # After the grid and the row limit, so an error is the only thing said.
-    if calendar:
+    if not widths:
+        off_grid_count, off_grid_pair = 0, None
+    elif calendar:
         off_grid_count, off_grid_pair = len(off_grid), tuple(off_grid[:1]) or None
     else:
         off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
@@ -2251,7 +2278,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     return FillResult(
         records=ordered_records,
         span=span,
-        bucket_count=len(grid),
+        bucket_count=len(grid) if widths else 1,
         series_count=len(series_order),
         filled_count=filled_count,
         skipped_count=len(passthrough),

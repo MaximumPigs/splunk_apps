@@ -90,7 +90,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
+| `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
 | `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
@@ -104,7 +104,9 @@ Output is `buckets × series`, and the series count comes from your data, so
 bounding the grid alone does not bound the result: a few hundred rows spread
 over a few hundred high-cardinality values amplifies into millions. The command
 therefore checks the product before materialising anything, and refuses with a
-message naming both factors.
+message naming both factors. Rows all in one time bucket, with `span=`, `start=`
+and `end=` left out, are not checked, as none is added (see When `span` is left
+out).
 
 Both ceilings are capped at their defaults and can only be lowered. On a shared
 search head a limit one search can switch off is not a limit.
@@ -365,6 +367,22 @@ rows were binned at: give `span=`. Give it too for rows binned at a second or
 less with gaps in them, and for rows whose gaps never include the bin itself,
 such as 1h bins that are only ever two or three hours apart: the results cannot
 show the bin.
+
+Rows that are all in one time bucket (one time, or times less than a
+microsecond apart, as far as the stored `_time` can show it: at today's dates
+0.9 microseconds reads as a whole one) need no span to be complete, as every
+series already has its row there.
+From 1.1.38, with `span=` left out and no `start=` or `end=`, they come back
+with their values unchanged and no row added, `marker` set to `0` on each row
+with a numeric `_time`, and this info message:
+`fillcontinuous added no rows: all rows with a numeric _time are in one time bucket, so no span could be worked out. To add buckets before or after it, give span= with start= or end=.`
+Neither `maxbuckets` nor `maxrows` refuses them, as nothing is added. Earlier
+versions stopped with an error when the rows were all at one time. `start=` or
+`end=` asks for buckets beyond the data, so the span is still needed there, and
+without it the search stops with
+`Cannot infer a span from a single time bucket`. On an All time search
+`start=earliest` and `end=latest` have no time to read and count as not given:
+the rows come back, and the message ends `start= or end= in epoch seconds.`
 
 ## Examples
 

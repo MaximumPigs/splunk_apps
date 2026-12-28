@@ -614,10 +614,23 @@ def test_rows_too_far_apart_to_measure_a_gap_are_refused_not_crashed():
     assert str(excinfo.value).endswith("fillcontinuous span=1h by host")
 
 
-def test_times_under_a_microsecond_apart_still_read_as_a_single_bucket():
-    with pytest.raises(FillContinuousError) as excinfo:
-        fill([{"_time": "0", "host": "a"}, {"_time": "0.0000001", "host": "a"}], ["host"])
-    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+@pytest.mark.parametrize("first,second", [
+    ("0", "0.0000001"),
+    # Either side of a microsecond step, so the two round to different buckets:
+    # a grid of one time would add a row for each series here.
+    ("1.0000004", "1.0000006"),
+    # Over half a microsecond, which rounds to a whole one: read as span=1us, these
+    # got a filled row for each series and advice to bin at 1us.
+    ("0", "0.0000006"),
+    ("0", "0.00000099"),
+    ("-0.0000004", "0.0000004"),
+    ("1767225600", "1767225600.0000007"),
+])
+def test_times_under_a_microsecond_apart_still_read_as_a_single_bucket(first, second):
+    rows = [{"_time": first, "host": "a"}, {"_time": second, "host": "b"}]
+    result = fill(rows, ["host"])
+    assert result.records == rows
+    assert result.filled_count == 0 and result.bucket_count == 1
 
 
 @pytest.mark.parametrize("span", [1e300, 0.0004, 123456.789])
@@ -761,10 +774,93 @@ def test_fill_infers_the_span_when_it_is_omitted():
     assert result.filled_count == 2          # 200 and 300
 
 
-def test_fill_refuses_to_guess_a_span_from_one_bucket():
+@pytest.mark.parametrize("window", [
+    {"range_start": 0.0}, {"range_start": 50.0}, {"range_end": 500.0},
+    {"range_start": 50.0, "range_end": 500.0},
+])
+def test_fill_refuses_to_guess_a_span_from_one_bucket(window):
+    # A start= or end= asks for buckets beyond the data, which only a span can place.
     with pytest.raises(FillContinuousError) as excinfo:
-        fill([_record(100, "A", "x", 1)], ["host"])
-    assert "span" in str(excinfo.value)
+        fill([_record(100, "A", "x", 1)], ["host"], **window)
+    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+
+
+def test_one_bucket_without_a_span_comes_back_as_it_is():
+    rows = [
+        {"_time": "100", "host": "b", "bytes": "5", "_raw": "one", "_span": "300"},
+        {"_time": "100", "host": "a", "bytes": "", "_raw": "two", "_span": "300"},
+        {"_time": "100", "host": "a", "bytes": "7", "_raw": "three", "_span": "300"},
+        {"host": "a", "note": "no timestamp"},
+    ]
+    given = [dict(row) for row in rows]
+    result = fill(rows, ["host"])
+    # Duplicates kept, in the command's order, the row without a time last.
+    assert result.records == [given[1], given[2], given[0], given[3]]
+    assert rows == given
+    assert result.span is None
+    assert (result.bucket_count, result.series_count) == (1, 2)
+    assert (result.filled_count, result.skipped_count) == (0, 1)
+    assert (result.off_grid_count, result.off_grid_pair) == (0, None)
+
+
+def test_one_bucket_without_a_span_marks_every_timed_row_as_real():
+    rows = [_record(100, "A", "x", 1), _record(100, "B", "x", 2), {"host": "A"}]
+    result = fill(rows, ["host"], marker_field="was_filled")
+    assert [row.get("was_filled") for row in result.records] == ["0", "0", None]
+    assert "was_filled" not in result.records[2]
+
+
+def test_a_lowered_maxrows_does_not_refuse_one_bucket_as_no_row_is_added():
+    rows = [_record(100, "A", "x", 1), _record(100, "B", "x", 2)]
+    assert fill(rows, ["host"], max_rows=1, max_buckets=1).records == rows
+
+
+def test_one_row_at_the_far_end_of_time_comes_back():
+    rows = [{"_time": "1.7e308", "host": "a"}]
+    assert fill(rows, ["host"]).records == rows
+
+
+@pytest.mark.parametrize("rows,keywords,words", [
+    ([{"_time": "100", "host": "a", "was": "1"}], {"marker_field": "was"}, "already have"),
+    ([{"_time": "100", "hots": "a"}], {}, "with a _time has that field"),
+    ([{"_time": "-1.7e308", "host": "a"}, {"_time": "1.7e308", "host": "a"}], {},
+     "too far apart to measure"),
+])
+def test_one_bucket_does_not_hide_a_mistake(rows, keywords, words):
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], **keywords)
+    assert words in str(excinfo.value), str(excinfo.value)
+
+
+@pytest.mark.parametrize("base", [0, 1, 1767225600, -1767225600])
+def test_times_a_whole_microsecond_apart_are_still_two_buckets(base):
+    # At today's dates floats step by 0.24 us, so 1us rows can read 0.95 us apart.
+    # Every microsecond of a stretch is tried, as the error differs between them.
+    for step in range(200):
+        times = ["%d.%06d" % (base, step), "%d.%06d" % (base, step + 1)]
+        result = fill([{"_time": times[0], "host": "a"}, {"_time": times[1], "host": "b"}],
+                      ["host"])
+        assert (result.span, result.bucket_count, result.filled_count) == (1e-6, 2, 2), times
+
+
+def test_times_under_a_microsecond_apart_with_a_start_are_refused_as_one_bucket():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([{"_time": "0", "host": "a"}, {"_time": "0.0000007", "host": "a"}], ["host"],
+             range_start=-1.0)
+    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+
+
+@pytest.mark.parametrize("all_time,ending", [
+    (False, "give span= with start= or end=."),
+    (True, "give span= with start= or end= in epoch seconds."),
+])
+def test_the_one_bucket_note_ends_with_the_advice_and_is_not_cut(all_time, ending):
+    from fillcontinuous_core import one_bucket_note
+    text = one_bucket_note(all_time)
+    assert text.startswith("fillcontinuous added no rows: all rows with a numeric _time "
+                           "are in one time bucket, so no span could be worked out.")
+    assert text.endswith(ending), text
+    assert len(text.encode("utf-8")) < 256, len(text)
 
 
 def test_fill_passes_through_rows_without_a_usable_time():
