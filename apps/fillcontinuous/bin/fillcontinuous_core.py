@@ -34,6 +34,10 @@ stepped in whole local days, so they keep the local time of day of the real rows
 Without them, a gap of one span plus or minus the clock shift is counted by
 rounding: no bucket is ever added within the shift of a real one.
 
+A day typed in hours or a smaller unit (a ClockSpan: 24h, 1440m) is another
+bin: Splunk puts it on whole multiples of the span from the epoch in every zone.
+Rows that are all on that grid are stepped in fixed seconds.
+
 Months, quarters and years (a CalendarSpan) are not numbers of seconds at all.
 Their buckets begin at local midnight on the 1st, counted in calendar months from
 the earliest row's month (January of its year for a span in years), and need the
@@ -53,6 +57,7 @@ import re
 
 __all__ = [
     "CalendarSpan",
+    "ClockSpan",
     "DEFAULT_MAX_BUCKETS",
     "DEFAULT_MAX_ROWS",
     "FillContinuousError",
@@ -139,9 +144,10 @@ _UNIT_SECONDS = {
 # 2 because the division landed on 2.9999999996.
 _QUOTIENT_EPSILON = 1e-9
 
-# Splunk bins day and week spans (and multiples) in the local midnight of the
-# user's timezone; shorter spans stay on fixed epoch boundaries (observed on the
-# dev Splunk: 1h to 12h buckets kept exactly their span across a clock change).
+# Splunk bins d and w spans (and multiples) on the local midnight of the user's
+# timezone; spans typed in h or less stay on fixed epoch boundaries, 24h and more
+# included (observed on the dev Splunk: 1h to 12h kept exactly their span across a
+# clock change, and 24h, 48h and 168h began on multiples of it from the epoch).
 # So only spans of a day or more can meet a day that is not 24 hours long.
 _DAY_SECONDS = 86400
 
@@ -170,6 +176,17 @@ _CALENDAR_MULTIPLES = {
 # ``text`` is the span as bin reads it, for messages; ``years`` says buckets
 # begin in January (1y), not in the earliest row's month (12mon).
 CalendarSpan = collections.namedtuple("CalendarSpan", ["text", "months", "years"])
+
+
+class ClockSpan(float):
+    """A span's seconds, typed in hours or a smaller unit, or in no unit.
+
+    bin steps these from the epoch in every timezone, even at 24h and more,
+    where 1d and 1w follow local midnight. A float, so it counts and compares as
+    one; a plain float (an inferred span) names no unit.
+    """
+
+    __slots__ = ()
 
 FillResult = collections.namedtuple(
     "FillResult",
@@ -804,6 +821,9 @@ def check_marker(marker_field, group_fields):
 def parse_span(text):
     """Return ``text`` as a span in seconds, or a CalendarSpan for mon, q and y.
 
+    The seconds of a span typed in a unit shorter than a day, or in none, are a
+    ClockSpan.
+
     Raises FillContinuousError for unparseable input and for a multiple of a
     calendar unit that bin does not make.
     """
@@ -853,7 +873,7 @@ def parse_span(text):
             "Span '%s' is too large. Use a number followed by a unit, for "
             "example 30s, 5m, 1h or 1d." % (shown(text),)
         )
-    return seconds
+    return seconds if _UNIT_SECONDS[unit] >= _DAY_SECONDS else ClockSpan(seconds)
 
 
 # A smallest gap of this or less is taken for chance, not the bin: busy
@@ -1161,9 +1181,9 @@ def _finite(moment):
 def _whole_days(span):
     """Return ``span`` as a whole number of days (at least one), else None.
 
-    Only these spans are binned on the user's local midnight. 36h and the like
-    are left on the fixed-seconds rules: how Splunk aligns them has not been
-    observed.
+    Only such a span can have been binned on the user's local midnight (1d, 1w;
+    one typed as 24h was not, see _day_zone). 36h and the like are left on the
+    fixed-seconds rules.
     """
     if span < _DAY_SECONDS * (1 - 1e-9):
         return None
@@ -1404,10 +1424,19 @@ def _tolerance(span, moments):
 def _day_zone(utc_offset, ordered, span, tolerance):
     """The checked zone function that places whole-day buckets, and the rows' _row_clock.
 
-    Both None without a zone, for a span that is not a whole number of days, and when
-    the real rows show they were binned in fixed 24-hour days across a change.
+    Both None without a zone, for a span that is not a whole number of days, when
+    a ClockSpan's real rows are all on its fixed grid, and when the real rows show
+    they were binned in fixed 24-hour days across a change.
+
+    The unit alone does not decide: rows binned at 1d and filled with span=24h
+    are off the fixed grid wherever local midnight is not midnight UTC, and keep
+    local days. Where the two coincide (London in winter) the rows cannot show
+    which bin it was, and the typed unit is taken.
     """
     if utc_offset is None or _whole_days(span) is None:
+        return None, None
+    if isinstance(span, ClockSpan) and all(
+            abs(math.remainder(moment, span)) <= tolerance for moment in ordered):
         return None, None
     offset = _checked(utc_offset)
     row_wall = _row_clock(offset, ordered)
@@ -1428,8 +1457,8 @@ def off_grid_gaps(times, span, utc_offset=None):
     told from data with missing buckets, and is not reported.
 
     A span of a day or more allows the clock-change shift (23 or 25 hours, 167 or
-    169 for a week) as the grid does: in whole local days with ``utc_offset``,
-    else within ``_MAX_CLOCK_SHIFT``. Pure and never raises on finite input.
+    169 for a week) as the grid does: in whole local days where _day_zone gives a
+    zone, else within ``_MAX_CLOCK_SHIFT``. Pure and never raises on finite input.
     """
     ordered = sorted(set(moment for moment in times if _finite(moment)))
     if len(ordered) < 2 or not _finite(span) or span <= 0:
@@ -1570,8 +1599,9 @@ def build_grid(times, span, range_start=None, range_end=None,
     in seconds (None when it cannot say). With it, buckets of a whole number of
     days are placed in whole local days, so they sit on the same local time as
     the real rows across a daylight-saving change. Without it, for any other
-    span, or when the real rows themselves were binned in fixed 24-hour days
-    across a change of this zone, buckets are placed in fixed seconds as before.
+    span, for a ClockSpan whose real rows are all on its fixed grid, or when the
+    real rows themselves were binned in fixed 24-hour days across a change of
+    this zone, buckets are placed in fixed seconds as before.
 
     ``inferred`` says ``span`` was worked out from the rows rather than given,
     which changes only the wording of the bucket-limit refusal.
@@ -2013,8 +2043,9 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     ``marker_field`` must be a new field: one the rows already carry is refused
     rather than overwritten. ``span`` is seconds, None to infer them (the
     widths of _inferred_spans, the first that fits both limits), or a
-    CalendarSpan; ``utc_offset`` is passed to ``build_grid`` or, for a calendar
-    span, to ``build_calendar_grid``.
+    CalendarSpan. parse_span's ClockSpan says the seconds were typed in a unit
+    bin does not take on the local clock. ``utc_offset`` is passed to
+    ``build_grid`` or, for a calendar span, to ``build_calendar_grid``.
     """
     calendar = isinstance(span, CalendarSpan)
     if span is not None and not calendar and span <= 0:
@@ -2367,10 +2398,16 @@ _BIN_UNITS = (("w", 604800), ("d", 86400), ("h", 3600), ("m", 60), ("s", 1))
 
 
 def span_text(span):
-    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms, 0.0004 400us."""
+    """``span`` (seconds) as ``bin`` reads it: 3600 is 1h, 5400 90m, 0.25 250ms, 0.0004 400us.
+
+    A ClockSpan is never written in days or weeks: bin puts 1d and 24h buckets
+    in different places.
+    """
     if float(span).is_integer() and span > 0:
         whole = int(span)
         for unit, seconds in _BIN_UNITS:
+            if isinstance(span, ClockSpan) and seconds >= _DAY_SECONDS:
+                continue
             if whole % seconds == 0:
                 return shown("%d%s" % (whole // seconds, unit))
     milliseconds = span * 1000

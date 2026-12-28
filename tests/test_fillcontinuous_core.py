@@ -4173,3 +4173,174 @@ def test_an_absurd_start_is_the_bucket_limit_in_a_zone_whose_data_ends():
 def test_fill_refuses_a_span_of_zero_or_less(span):
     text = _refusal(fill, [{"_time": "0", "host": "a"}], ["host"], span)
     assert text == "Span must be greater than zero."
+
+
+# ---------------------------------------------------------------------------
+# A day typed in hours is bin's fixed grid, not local days (#454)
+# ---------------------------------------------------------------------------
+# On the dev Splunk bin and timechart put 24h, 48h, 1440m, 86400s, 86400 and 168h
+# on whole multiples of the span from the epoch in every zone, and 1d and 1w on
+# local midnights.
+
+_CLOCK_SPANS = [("24h", 86400), ("48h", 172800), ("1440m", 86400), ("86400s", 86400),
+                ("86400", 86400), ("168h", 604800)]
+# 15 February to 15 April and 1 October to 30 November 2026: each holds that
+# season's change in London and in New York.
+_SPRING = (1771113600, 1776211200)
+_AUTUMN = (1790812800, 1795996800)
+
+
+def _multiples(span, window):
+    first, last = window
+    return [i * span for i in range(first // span, last // span + 1)]
+
+
+@pytest.mark.parametrize("zone", ["london", "new_york"])
+@pytest.mark.parametrize("window", [_SPRING, _AUTUMN], ids=["spring", "autumn"])
+@pytest.mark.parametrize("option", ["end", "start"])
+@pytest.mark.parametrize("typed,seconds", _CLOCK_SPANS)
+def test_buckets_added_past_a_clock_change_are_on_bins_fixed_grid(
+        typed, seconds, option, window, zone):
+    """The rows are all on one side of the change, so they cannot show the grid."""
+    offset = parse_splunk_tz(_captured_tz(zone))
+    expected = _multiples(seconds, window)
+    if option == "end":
+        times, bounds = expected[:2], {"range_end": expected[-1] + 3600}
+    else:
+        times, bounds = expected[-2:], {"range_start": expected[0] + 3600}
+    grid = build_grid(times, parse_span(typed), utc_offset=offset, **bounds)
+    assert grid == expected
+
+
+@pytest.mark.parametrize("zone", ["london", "new_york"])
+def test_one_gap_over_both_clock_changes_is_filled_on_bins_fixed_grid(zone):
+    """28 February and 10 November: the local gap is whole days too."""
+    times = [1772236800, 1794268800]
+    grid = build_grid(times, parse_span("24h"),
+                      utc_offset=parse_splunk_tz(_captured_tz(zone)))
+    assert grid == list(range(times[0], times[1] + 1, 86400))
+
+
+@pytest.mark.parametrize("zone", ["london", "new_york"])
+def test_a_left_out_span_fills_a_gap_over_both_changes_in_local_days(zone):
+    """The documented limit: 24h rows on 27 and 28 February and 10 November."""
+    offset = parse_splunk_tz(_captured_tz(zone))
+    times = [1772150400, 1772236800, 1794268800]
+    records = [{"_time": str(moment), "host": "a"} for moment in times]
+    result = fill(records, ["host"], utc_offset=offset)
+    filled = [float(record["_time"]) for record in result.records]
+    assert result.span == 86400
+    assert {(moment + offset(moment)) % 86400 for moment in filled} == {
+        (times[0] + offset(times[0])) % 86400}
+    assert {moment % 86400 for moment in filled} == {0, 82800}
+
+
+# 1 November 2026 00:00 UTC, which in London is also its local midnight.
+_LONDON_WINTER_ROW = 1793491200
+
+
+def test_where_both_grids_coincide_the_typed_unit_decides():
+    offset = parse_splunk_tz(_captured_tz("london"))
+    start = 1792700000          # 22 October, in summer time
+    fixed = list(range(start - start % 86400, _LONDON_WINTER_ROW + 1, 86400))
+    hours = build_grid([_LONDON_WINTER_ROW], parse_span("24h"), range_start=start,
+                       utc_offset=offset)
+    assert hours == fixed
+    days = build_grid([_LONDON_WINTER_ROW], parse_span("1d"), range_start=start,
+                      utc_offset=offset)
+    assert days == [1792623600, 1792710000, 1792796400, 1792882800] + fixed[4:]
+    # A plain number, the inferred span, names no unit and keeps local days.
+    assert build_grid([_LONDON_WINTER_ROW], 86400.0, range_start=start,
+                      utc_offset=offset) == days
+
+
+@pytest.mark.parametrize("zone,midnights", [
+    # 28 and 29 October, then 30 and 31 March for London; New York likewise.
+    ("new_york", [1793160000, 1793246400]),
+    ("london", [1774825200, 1774911600]),
+])
+def test_rows_binned_at_1d_and_filled_with_24h_keep_local_midnight(zone, midnights):
+    """Guard: outside UTC their midnights are off the fixed grid, which shows it."""
+    offset = parse_splunk_tz(_captured_tz(zone))
+    bounds = {"range_start": midnights[0] - 20 * 86400,
+              "range_end": midnights[-1] + 20 * 86400, "utc_offset": offset}
+    days = build_grid(midnights, parse_span("1d"), **bounds)
+    assert build_grid(midnights, parse_span("24h"), **bounds) == days
+    assert {(moment + offset(moment)) % 86400 for moment in days} == {0}
+
+
+def test_one_row_off_the_fixed_grid_keeps_local_days():
+    """Guard: 1d rows of a London winter are on the grid, a summer one is not."""
+    offset = parse_splunk_tz(_captured_tz("london"))
+    times = [1792796400, _LONDON_WINTER_ROW]       # 24 October and 1 November
+    bounds = {"range_end": times[-1] + 3 * 86400, "utc_offset": offset}
+    assert build_grid(times, parse_span("24h"), **bounds) == build_grid(
+        times, parse_span("1d"), **bounds)
+
+
+@pytest.mark.parametrize("typed", ["24h", "48h", "168h"])
+def test_a_clock_span_without_a_zone_is_the_fixed_grid_as_before(typed):
+    seconds = parse_span(typed)
+    expected = _multiples(int(seconds), _AUTUMN)
+    assert build_grid(expected[:2], seconds, range_end=expected[-1] + 1) == expected
+
+
+def test_clock_span_rows_on_both_sides_of_a_change_are_on_the_grid():
+    offset = parse_splunk_tz(_captured_tz("new_york"))
+    times = _multiples(86400, _AUTUMN)[::7]
+    assert off_grid_gaps(times, parse_span("24h"), offset) == (0, None)
+
+
+@pytest.mark.parametrize("typed", ["24h", "1440m", "86400s", "86400", "168h", "1h", "90s",
+                                   "250ms", "100us", "36h"])
+def test_a_span_typed_in_hours_or_less_says_so(typed):
+    from fillcontinuous_core import ClockSpan
+    assert isinstance(parse_span(typed), ClockSpan)
+
+
+@pytest.mark.parametrize("typed", ["1d", "2days", "1w", "2weeks", "1mon", "1q", "1y"])
+def test_a_span_typed_in_days_or_longer_units_is_not_a_clock_span(typed):
+    from fillcontinuous_core import ClockSpan
+    assert not isinstance(parse_span(typed), ClockSpan)
+
+
+@pytest.mark.parametrize("typed,said", [
+    ("24h", "24h"), ("1440m", "24h"), ("86400", "24h"), ("48h", "48h"), ("168h", "168h"),
+    ("36h", "36h"), ("90m", "90m"), ("1d", "1d"), ("7d", "1w"), ("2w", "2w"),
+])
+def test_span_text_keeps_a_day_typed_in_hours_in_hours(typed, said):
+    span = parse_span(typed)
+    assert span_text(span) == said
+    again = parse_span(span_text(span))
+    assert (again, type(again)) == (span, type(span))
+
+
+@pytest.mark.parametrize("typed,said,other", [("24h", "24h", "1d"), ("1d", "1d", "24h")])
+def test_the_off_grid_warning_names_the_bin_that_was_typed(typed, said, other):
+    result = fill([{"_time": str(T), "host": "a"} for T in (1793232000, 1793361600)],
+                  ["host"], span=parse_span(typed))
+    message = off_grid_message(result.off_grid_pair, result.off_grid_count,
+                               result.span, False)
+    assert "of span=%s apart" % said in message
+    assert message.endswith("Run bin _time span=%s before stats, or match the span to the bin."
+                            % said)
+    assert "span=%s" % other not in message
+
+
+def test_the_warning_for_a_huge_clock_span_stays_under_the_cut():
+    span = parse_span("9" * 300 + "h")
+    message = off_grid_message((-1.7e308, 1.7e308), 10 ** 9, span, False)
+    assert len(message.encode("utf-8")) < 256, message
+    assert message.endswith("or match the span to the bin."), message
+
+
+def test_a_1w_span_still_follows_local_weeks_where_168h_is_fixed():
+    """1 January 2026, a Thursday midnight in London too, is on both grids."""
+    offset = parse_splunk_tz(_captured_tz("london"))
+    row, week = 1767225600, 7 * 86400
+    bounds = {"range_end": row + 20 * week, "utc_offset": offset}
+    local = build_grid([row], parse_span("1w"), **bounds)
+    assert {(moment + offset(moment)) % 86400 for moment in local} == {0}
+    assert local[-1] % week != 0          # the clocks went forward on the way
+    fixed = build_grid([row], parse_span("168h"), **bounds)
+    assert fixed == [row + i * week for i in range(20)]
