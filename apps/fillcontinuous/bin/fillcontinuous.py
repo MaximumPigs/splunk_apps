@@ -354,6 +354,15 @@ class FillContinuousCommand(EventingCommand):
         except FillContinuousError as error:
             self._fail(str(error))
 
+        # Splunk leaves a field of the events themselves (an extracted one, or
+        # host) off the rows when no command in the search asks for it. Without
+        # this, such a group-by field that only this command names is refused as
+        # on no row. Set here, not in @Configuration(): the names are known after
+        # parsing. The SDK sends no clear_required_fields under this protocol, so
+        # that the list only adds to what later commands ask for rests on the
+        # live tests, which check that the other fields still arrive.
+        self.configuration.required_fields = ["_time"] + self._group_fields
+
     def _resolve_window(self):
         """The window to fill, as ``(start, end)`` epoch seconds or None.
 

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.36.
+Last reviewed against app version 1.1.37.
 
 
 ===============================================================================
@@ -343,6 +343,12 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   or the wrong case) is refused with an error that suggests the closest real
   field, or lists the fields the rows have, instead of merging every series into
   one.
+- From 1.1.37 the command works straight on events, for example after only bin:
+  it asks Splunk for its group-by fields, so no other command has to name them.
+  Over events, that error can suggest and list only the fields Splunk passed
+  on, so a misspelt name may get no suggestion there. The rows added between
+  events hold the fill value in fields such as index and source too, unless you
+  group by them.
 - A group-by field absent from some real rows stays absent on added rows for that
   series, rather than being invented as an empty string. A series whose value is
   an empty string gets the empty string.

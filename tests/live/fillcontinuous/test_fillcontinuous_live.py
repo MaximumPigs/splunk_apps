@@ -2269,3 +2269,90 @@ def test_the_off_grid_warning_repeats_a_span_typed_as_24h(splunk):
     text = _texts(body)
     assert "of span=24h apart" in text, body
     assert "Run bin _time span=24h before stats" in text, body
+
+
+# ---------------------------------------------------------------------------
+# A group-by field that only fillcontinuous names, over events (#457)
+# ---------------------------------------------------------------------------
+# Splunk leaves an extracted field off the rows when no command asks for it (one
+# made by eval arrives unasked). `extract` over an eval-made _raw shows that with
+# no index: T0 and T0+2h, so a 1h grid is three buckets per series.
+
+def _events(raw='"widget=w".n." size=4"'):
+    return (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), _raw=%s "
+        "| fields _time _raw | extract pairdelim=\" \" kvdelim=\"=\"" % (T0, raw))
+
+
+@pytest.mark.parametrize("command", [
+    "fillcontinuous span=1h by widget", "fillgaps span=1h by=widget"])
+def test_an_extracted_group_by_field_no_other_command_names_is_filled(search, command):
+    """It was refused as a field no row has (up to 1.1.36)."""
+    rows = search(_events() + " | %s | stats count" % command)
+    assert [row["count"] for row in rows] == ["6"], rows
+
+
+def test_every_group_by_field_arrives_when_a_later_command_names_only_one(search):
+    rows = search(
+        _events('"widget=w".n." colour=c".n." size=4"')
+        + " | fillcontinuous span=1h by widget, colour | stats count by widget")
+    assert {r["widget"]: r["count"] for r in rows} == {"w1": "3", "w2": "3"}, rows
+
+
+def test_an_extracted_group_by_field_arrives_before_a_non_reporting_command(search):
+    """Index events: the makeresults ones above are not refused before `tail`."""
+    rows = search(
+        "search index=_internal sourcetype=splunkd earliest=-1h@h latest=@h "
+        "| head 500 | bin _time span=5m | fillcontinuous span=5m by component | tail 1")
+    assert len(rows) == 1 and rows[0].get("component"), rows
+
+
+def test_indexed_events_are_grouped_by_host_when_no_other_command_names_it(search):
+    """host is a default field, not an extracted one; it was left off as well."""
+    rows = search(
+        "search index=_internal sourcetype=splunkd earliest=-1h@h latest=@h "
+        "| head 500 | bin _time span=5m | fillcontinuous span=5m by host | stats count")
+    # At least: a quiet five minutes among the 500 events would add a row.
+    assert len(rows) == 1 and int(rows[0]["count"]) >= 500, rows
+
+
+def test_a_field_only_a_later_command_names_still_arrives_with_its_values(search):
+    rows = search(
+        _events() + " | fillcontinuous span=1h by widget | stats count sum(size) as total")
+    assert [(r["count"], r["total"]) for r in rows] == [("6", "8")], rows
+
+
+def test_as_the_last_command_the_real_events_keep_their_other_fields(search):
+    rows = search(_events() + " | fillcontinuous span=1h by widget")
+    assert len(rows) == 6, rows
+    real = [r for r in rows if "_raw" in r]
+    assert sorted((r["_raw"], r["widget"], r["size"]) for r in real) == [
+        ("widget=w1 size=4", "w1", "4"), ("widget=w2 size=4", "w2", "4")], rows
+
+
+def test_aggregates_and_span_are_kept_after_bin_and_stats(search):
+    # stats leaves no _span to be seen, so one is set here.
+    spl = (
+        "| makeresults count=3 | streamstats count as n "
+        "| eval _time=%d + if(n==3, 7200, 0), host=if(n==2, \"b\", \"a\"), v=n "
+        "| bin _time span=1h | stats count avg(v) as mean by _time host "
+        "| eval _span=3600 | fillcontinuous span=1h by host" % T0)
+    last = search(spl)
+    assert len(last) == 6, last
+    assert sorted((r["count"], r["mean"]) for r in last) == [
+        ("0", "0")] * 3 + [("1", "1"), ("1", "2"), ("1", "3")], last
+    assert [r.get("_span") for r in last] == ["3600"] * 6, last
+
+
+def test_a_group_by_field_no_event_has_is_still_refused_by_name(splunk):
+    text = _error_text(splunk, _events() + " | fillcontinuous span=1h by zzzz | stats count")
+    assert "cannot group by zzzz" in text, text
+    assert "no row with a _time has that field" in text, text
+
+
+def test_a_quoted_name_with_a_comma_is_asked_for_as_one_field(search):
+    rows = search(
+        _events() + " | rename widget as \"Region, Zone\" "
+        "| fillcontinuous span=1h by \"Region, Zone\" | stats count")
+    assert [row["count"] for row in rows] == ["6"], rows
