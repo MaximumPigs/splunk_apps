@@ -318,3 +318,24 @@ def test_the_option_help_states_how_a_left_out_span_is_worked_out():
     assert ("the smallest one where every other is a whole multiple of it and it is over a "
             "second (within limits, see the README), else the most common one") in text
     assert "Inferred from the most common gap" not in text
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS, ids=["readme", "listing", "searchbnf"])
+def test_the_published_texts_tell_a_day_typed_in_hours_from_a_d_span(path):
+    """Item 454: 24h is bin's fixed grid, and the texts say so from the parser."""
+    from fillcontinuous_core import ClockSpan, parse_span, span_text
+    assert isinstance(parse_span("24h"), ClockSpan) and span_text(parse_span("24h")) == "24h"
+    text = _flat(path).replace("`", "").replace("\\ ", "")
+    assert "24h" in text
+    assert ("is a fixed length" in text if path[-1] != "README.md"
+            else "A span typed in h or a shorter unit" in text), path
+    assert "1 January 1970" in text, path
+    if path[-1] != "searchbnf.conf":
+        # Hours, minutes and seconds alike are not a d span.
+        assert all(typed in text for typed in ("24h", "1440m", "86400s")), path
+        # How the case the rows cannot settle is decided, and the two limits.
+        assert "London in winter" in text and "decides" in text, path
+        assert "A span you leave out names no unit" in text, path
+        assert "span=24h" in text and "aligntime=" in text, path
+        # The rows cannot show their bin across both changes of a year either.
+        assert "a gap that holds both changes of a year" in text, path

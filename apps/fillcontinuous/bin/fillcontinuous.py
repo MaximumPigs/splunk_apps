@@ -103,7 +103,8 @@ class FillContinuousCommand(EventingCommand):
 
     span = Option(
         doc="""**Syntax:** **span=***<span>*
-        **Description:** Bucket width: us, ms, cs, ds, s, m for minutes, h, d, w,
+        **Description:** Bucket width: us, ms, cs, ds, s, m for minutes, h, d, w
+        (24h is a fixed length, not the local day that 1d is, as in bin),
         or a calendar span Splunk's bin makes (1, 2, 3, 4, 6 or 12 with mon, 1, 2
         or 4 with q, 1 to 70 with y). When omitted it is inferred from the gaps
         between buckets: the smallest one where every other is a whole multiple
@@ -485,7 +486,7 @@ class FillContinuousCommand(EventingCommand):
     def _search_timezone(self):
         """The search user's UTC offset as a function of the epoch, or None.
 
-        Splunk bins day and week spans in the timezone the search runs in, and
+        Splunk bins d and w spans in the timezone the search runs in, and
         writes it into the search's info.csv. Read from there, it needs no
         timezone database in Splunk's Python and no extra call to splunkd. When
         it is missing or not in the form this command understands the answer is
@@ -497,6 +498,8 @@ class FillContinuousCommand(EventingCommand):
         Only ``tz`` is read: the same file holds the search's auth token.
         """
         calendar = isinstance(self._parsed_span, CalendarSpan)
+        # Read for 24h too: bin does not use the zone for it, but the rows may
+        # have been binned at 1d, which only the zone shows.
         if self._parsed_span is not None and not calendar and self._parsed_span < 86400:
             return None            # sub-day buckets are placed in fixed seconds
         try:

@@ -2185,3 +2185,87 @@ def test_splunk_turns_a_carriage_return_and_line_feed_into_a_line_feed(search):
     show = " | eval v_len=len(v) | table v_len"
     assert search(rows + show)[0]["v_len"] == "4"
     assert search(rows + " | fillcontinuous span=1h by h" + show)[0]["v_len"] == "3"
+
+
+# ---------------------------------------------------------------------------
+# A day typed in hours is bin's fixed grid, not local days (#454)
+# ---------------------------------------------------------------------------
+
+# 29 September to 9 November 2026: the clocks go back inside it in London
+# (25 October, 01:00 UTC) and in New York (1 November, 06:00 UTC).
+HOURS_WINDOW = (1790700000, 1794200000)
+CLOCKS_BACK = {"Europe/London": 1792890000, "America/New_York": 1793512800}
+
+
+def _noon_rows(first, count, every=86400):
+    """SPL: ``count`` `web01` rows, ``every`` seconds apart from ``first``."""
+    return ("| makeresults count=%d | streamstats count as n "
+            "| eval _time=%d + %d*(n-1), host=\"web01\" " % (count, first, every))
+
+
+def _epochs_of(splunk, spl, tz, window=None):
+    earliest, latest = (str(window[0]), str(window[1])) if window else (None, None)
+    body = _run(splunk, spl + " | eval epoch=_time | table epoch",
+                earliest=earliest, latest=latest, tz=tz)
+    return [int(float(row["epoch"])) for row in body.get("results", [])]
+
+
+@pytest.mark.parametrize("zone", sorted(CLOCKS_BACK))
+def test_a_24h_span_gives_timecharts_buckets_past_a_clock_change(splunk, zone):
+    """The data is all before the change: the added rows were an hour off after it."""
+    rows = _noon_rows(1790800000, 3)
+    timechart = _epochs_of(splunk, rows + "| timechart span=24h count", zone, HOURS_WINDOW)
+    filled = _epochs_of(
+        splunk, rows + "| bin _time span=24h | stats count by _time host "
+        "| fillcontinuous span=24h start=earliest end=latest by host", zone, HOURS_WINDOW)
+    assert min(timechart) < CLOCKS_BACK[zone] < max(timechart), timechart
+    assert filled == timechart
+
+
+def test_a_48h_span_extended_by_end_is_on_bins_buckets(splunk):
+    """New York: bin over every day says where the buckets are."""
+    first, end = 1793203200, 1793966400         # 28 October to 6 November 2026
+    zone = "America/New_York"
+    binned = _epochs_of(
+        splunk, _noon_rows(first, (end - first) // 43200, 43200)
+        + "| bin _time span=48h | stats count by _time", zone)
+    filled = _epochs_of(
+        splunk, _noon_rows(first, 3) + "| bin _time span=48h | stats count by _time host "
+        "| fillcontinuous span=48h end=%d by host" % end, zone)
+    assert binned[0] < CLOCKS_BACK[zone] < binned[-1], binned
+    assert filled == binned
+
+
+def test_rows_binned_at_1d_and_filled_with_24h_stay_on_local_midnight(splunk):
+    zone = "America/New_York"
+    found = []
+    for span in ("24h", "1d"):
+        body = _run(splunk, _noon_rows(1793203200, 3)
+                    + "| bin _time span=1d | stats count by _time host "
+                    "| fillcontinuous span=%s end=1793966400 by host "
+                    "| eval epoch=_time, local=strftime(_time, \"%%H:%%M\") "
+                    "| table epoch local" % span, tz=zone)
+        found.append([(int(float(r["epoch"])), r["local"]) for r in body.get("results", [])])
+    assert found[0] == found[1], found
+    assert found[0][0][0] < CLOCKS_BACK[zone] < found[0][-1][0], found
+    assert {local for _, local in found[0]} == {"00:00"}, found
+
+
+def test_a_london_winter_day_filled_with_24h_is_extended_at_the_typed_unit(splunk):
+    """Local midnight is midnight UTC there, so the row cannot show which bin."""
+    row = "| makeresults | eval _time=1793534400, host=\"web01\" "    # 1 November, noon
+    spl = (row + "| bin _time span=1d | stats count by _time host "
+           "| fillcontinuous span=24h start=1792700000 by host "
+           "| eval epoch=_time, local=strftime(_time, \"%H:%M\") | table epoch local")
+    body = _run(splunk, spl, tz="Europe/London")
+    rows = [(int(float(r["epoch"])), r["local"]) for r in body.get("results", [])]
+    assert [epoch for epoch, _ in rows] == list(range(1792627200, 1793491200 + 1, 86400)), rows
+    assert rows[0][1] == "01:00" and rows[-1][1] == "00:00", rows
+
+
+def test_the_off_grid_warning_repeats_a_span_typed_as_24h(splunk):
+    body = _run(splunk, _noon_rows(1793232000, 2, 129600)
+                + "| stats count by _time host | fillcontinuous span=24h by host")
+    text = _texts(body)
+    assert "of span=24h apart" in text, body
+    assert "Run bin _time span=24h before stats" in text, body

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.35.
+Last reviewed against app version 1.1.36.
 
 
 ===============================================================================
@@ -180,10 +180,10 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one. |
+| `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
 | `fillvalue` | `0` | Value given to every aggregate field on an added row. |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
-| `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
+| `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows when span is the one the search binned the rows at. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. A whole number from 1 to 100000: can be lowered, not raised. |
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
 
@@ -244,8 +244,8 @@ where the search has no such window.
 - **Day and week buckets stay on local midnight across a daylight-saving
   change** (for clocks that change at midnight itself, see 1.1.25 below). Splunk
   bins d and w spans in the timezone of the user running the search, so the day
-  containing a transition is 23 or 25 hours, not 24. Filled buckets, including
-  those added by start and end, are placed in whole local days in that timezone,
+  containing a transition is 23 or 25 hours, not 24. Filled d and w buckets,
+  including those added by start and end, are placed in whole local days in that timezone,
   which the command reads from the search, so they line up with the real rows
   and a 25-hour day gets no extra row. When Splunk gives no timezone, the
   command, for day and week spans, falls back to counting the gap by rounding: some filled rows (at most
@@ -253,6 +253,19 @@ where the search has no such window.
   midnight. Rows binned in another timezone, such as a daily summary written in
   UTC, keep their own time of day: when they lie on both sides of the change,
   the rows filled between them are 24 hours apart, not on your local midnight.
+- **A day typed in hours is a fixed length**, not a local day. `bin` and
+  `timechart` count `24h`, `48h`, `168h`, `1440m`, `86400s` or `86400` from
+  1 January 1970 00:00 UTC in every timezone. From 1.1.36 the command fills them
+  there too, when every real row is on that grid; earlier versions could put
+  added buckets an hour off after a clock change. Rows binned at `1d` and filled
+  with `span=24h` keep their local midnight where that is not 00:00 UTC. When
+  every row is at a local midnight that is also 00:00 UTC (London in winter), the
+  results cannot show which bin was used, and the unit you type decides, so type
+  the span you binned at. A span you leave out names no
+  unit: `24h` rows all on one side of a clock change are then extended in local
+  days, and a gap that holds both changes of a year is filled in them, so give
+  `span=24h`. The same happens to rows binned with `aligntime=` on a time off
+  that grid.
 - **Months, quarters and years**, from 1.1.33: the calendar spans `bin` makes,
   which are 1, 2, 3, 4, 6 or 12 with mon, 1, 2 or 4 with q, or 1 to 70 with y.
   Any other, such as `5mon` or `3q`, is refused. Buckets begin at local midnight
