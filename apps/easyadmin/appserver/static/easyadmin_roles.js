@@ -1641,9 +1641,11 @@ require([
     // the browser from the saved lists and the staged ticks. It reads each role's own list only:
     // splunkd's imported_* lists were seen equal to the union of those lists over the roles reached
     // through imported_roles (the UI test test_the_page_shades_what_the_server_says_when_nothing_is_staged
-    // holds the shading to it on a real Splunk), and the reasons are the server's words
-    // (easyadmin_core._effective_by_import and _inherited_roles, which it mirrors) so, with nothing
-    // staged, the page and the CSV export agree (shadingLeftOutCount says when they do not). A role the page does not list contributes nothing.
+    // holds the shading to it on a real Splunk), and the reasons are the server's words, naming the
+    // same role (easyadmin_core._imported_sources, _effective_by_import and _inherited_roles, which it
+    // mirrors) so, with nothing staged, the page and the server agree. The CSV export holds what is
+    // saved (shadingLeftOutCount says when its marks differ from the page). A role the page does not
+    // list contributes nothing, and is neither named nor counted.
     // The "imported:" lines of the settings tabs walk the same staged imports (importedModel).
 
     // The attributes that take * wildcards (MATRIX_TABS "wildcards" on the server).
@@ -1668,9 +1670,11 @@ require([
         var deleting = asSaved ? newMap() : state.deleteRoles;
         var staged = newMap();      // role -> attribute -> item -> true / false, as staged
         var lists = newMap();       // role -> attribute -> the role's own entries as they will be
-        var reaches = newMap();     // role -> {role reached: the directly imported role it comes through}
+        var reaches = newMap();     // role -> what chain(role) found
         var contexts = newMap();    // role -> what its cells need, for one attribute
         var everyReach = newMap();  // role -> the names of every role it reaches
+        var reported = newMap();    // role -> what listedAfterSave(role) found
+        var anyStaged = false;
         var name;
 
         for (name in pending) {
@@ -1679,6 +1683,7 @@ require([
             staged[parts[0]] = staged[parts[0]] || newMap();
             staged[parts[0]][parts[1]] = staged[parts[0]][parts[1]] || newMap();
             staged[parts[0]][parts[1]][parts[2]] = pending[name];
+            anyStaged = true;
         }
 
         function own(role, attribute) {
@@ -1697,6 +1702,9 @@ require([
                     list.push(stagedItem);
                 }
             }
+            // splunkd keeps a role's lists in name order, so after Save the staged entries are not last:
+            // the order decides which role and route a reason names.
+            if (staged[role] && staged[role][attribute]) { list.sort(common.byCodePoint); }
             byRole[attribute] = list;
             return list;
         }
@@ -1707,11 +1715,12 @@ require([
             return $.grep(own(role, 'imported_roles'), function (item) { return !deleting[item]; });
         }
 
-        // _inherited_roles: the roles reached through imports of imports, each with the direct import
-        // it comes through (the first, in the order imported), and cycle-safe.
+        // _chain: the roles reached through imports of imports, each with the direct import it comes
+        // through (the first, in the order imported), and cycle-safe. `order` is the walk's order: an
+        // array, because an object's keys put names such as "10" first.
         function chain(role) {
             if (reaches[role]) { return reaches[role]; }
-            var reasons = newMap();
+            var found = { via: newMap(), order: [] };
             $.each(imports(role), function (i, direct) {
                 var stack = imports(direct).slice();
                 var seen = newMap();
@@ -1721,12 +1730,12 @@ require([
                     var current = stack.pop();
                     if (seen[current]) { continue; }
                     seen[current] = true;
-                    if (!(current in reasons)) { reasons[current] = 'Inherited through ' + quoted(direct); }
+                    if (!(current in found.via)) { found.via[current] = direct; found.order.push(current); }
                     $.each(imports(current), function (j, next) { stack.push(next); });
                 }
             });
-            reaches[role] = reasons;
-            return reasons;
+            reaches[role] = found;
+            return found;
         }
 
         // Every role reached through the role's imports, at any depth, never the role itself.
@@ -1738,12 +1747,29 @@ require([
                 if (other !== role && !found[other]) { found[other] = true; names.push(other); }
             }
             $.each(imports(role), function (i, direct) { add(direct); });
-            var via;
-            for (via in chain(role)) { add(via); }
+            chain(role).order.forEach(add);
             everyReach[role] = names;
             return names;
         }
 
+        // The entries of a reached role that splunkd will list on it. It lists a capability that a role
+        // also gets from an imported role under the imported role only, so a staged tick or import can
+        // take one off this list, and a reason must not name or count the role for it. With nothing
+        // staged the saved lists have that already. Two roles that import each other both keep theirs.
+        function listedAfterSave(role) {
+            if (field !== 'capabilities' || !anyStaged) { return own(role, field); }
+            if (reported[role]) { return reported[role]; }
+            var given = newMap();
+            $.each(reached(role), function (i, other) {
+                if (reached(other).indexOf(role) >= 0) { return; }
+                $.each(own(other, field), function (j, item) { given[item] = true; });
+            });
+            reported[role] = $.grep(own(role, field), function (item) { return !given[item]; });
+            return reported[role];
+        }
+
+        // _imported_sources: for each inherited item, the first of the reached roles that lists it, the
+        // direct import that role comes through ('' when it is one) and how many list it.
         function context(role) {
             if (contexts[role]) { return contexts[role]; }
             var ctx = { ticked: newMap(), inherited: newMap(), ownPatterns: [], importedPatterns: [] };
@@ -1751,15 +1777,23 @@ require([
                 ctx.ticked[item] = true;
                 if (wild && item.indexOf('*') >= 0) { ctx.ownPatterns.push(item); }
             });
+            var direct = newMap();
+            $.each(imports(role), function (i, name) { direct[name] = true; });
             $.each(reached(role), function (i, other) {
-                $.each(own(other, field), function (j, item) {
-                    if (ctx.inherited[item]) { return; }
-                    ctx.inherited[item] = true;
+                $.each(listedAfterSave(other), function (j, item) {
+                    if (ctx.inherited[item]) { ctx.inherited[item].count += 1; return; }
+                    ctx.inherited[item] = { role: other, via: direct[other] ? '' : chain(role).via[other], count: 1 };
                     if (wild && item.indexOf('*') >= 0) { ctx.importedPatterns.push(item); }
                 });
             });
             contexts[role] = ctx;
             return ctx;
+        }
+
+        // _from_imported: only a role the page lists can be found, so there is always one to name.
+        function fromImported(source) {
+            return 'from imported role ' + source.role + (source.via ? ' (through ' + source.via + ')' : '') +
+                (source.count > 1 ? ' and ' + plural(source.count - 1, 'other') : '');
         }
 
         function firstMatch(patterns, item) {
@@ -1776,22 +1810,22 @@ require([
             reason: function (role, item) {
                 if (deleting[role]) { return ''; }
                 if (field === 'imported_roles') {
-                    var through = chain(role);
-                    return !context(role).ticked[item] && item in through ? through[item] : '';
+                    var through = chain(role).via;
+                    return !context(role).ticked[item] && item in through ? 'Inherited through ' + quoted(through[item]) : '';
                 }
                 var ctx = context(role);
                 if (ctx.ticked[item]) { return ''; }
-                if (ctx.inherited[item]) { return 'Inherited from an imported role'; }
+                if (ctx.inherited[item]) { return 'Inherited ' + fromImported(ctx.inherited[item]); }
                 if (!wild || item.indexOf('*') >= 0) { return ''; }   // a wildcard column is only effective when listed
                 var match = firstMatch(ctx.ownPatterns, item);
                 if (match) { return 'Matched by wildcard ' + match + ' on this role'; }
                 match = firstMatch(ctx.importedPatterns, item);
-                return match ? 'Matched by wildcard ' + match + ' inherited from an imported role' : '';
+                return match ? 'Matched by wildcard ' + match + ' inherited ' + fromImported(ctx.inherited[match]) : '';
             },
             // Does a change to `changed` (a map of role names) alter what `role` will have?
             reaches: function (role, changed) {
                 if (changed[role]) { return true; }
-                var through = chain(role);
+                var through = chain(role).via;
                 var other;
                 for (other in through) {
                     if (changed[other]) { return true; }
@@ -2530,8 +2564,9 @@ require([
     function legend(tab) {
         if (tab.type === 'matrix') {
             return 'A tick means the item is listed on the role itself. A shaded cell is already ' +
-                'effective through an imported role or a wildcard. Hover the cell for the reason; the line ' +
-                'above the grid says it when you click or tap in the cell beside its box' +
+                'effective through an imported role or a wildcard. Hover the cell for the reason, which ' +
+                'names any imported role it comes from; the line ' +
+                'above the grid shows the reason when you click or tap in the cell beside its box' +
                 (state.data.can_edit ? ' or move to the box with the arrow keys' : '') + '. ' +
                 'Shading follows unsaved changes: it shows what the role will have after Save. ' +
                 'An outlined cell is an unsaved change. A highlighted column was added here and is ' +

@@ -235,23 +235,147 @@ def test_index_tab_explains_wildcard_and_inherited_access():
             "imported_srchIndexesAllowed": ["main", "_*"],
             "imported_roles": ["user"],
         },
+        "user": {"srchIndexesAllowed": ["main", "_*"]},
     }, ["main", "web_prod", "_internal", "secure"]), "indexes")
     assert t["cells"]["analyst"]["srchIndexesAllowed"]["effective"] == {
-        "main": "Inherited from an imported role",
-        "_*": "Inherited from an imported role",
+        "main": "Inherited from imported role user",
+        "_*": "Inherited from imported role user",
         "web_prod": "Matched by wildcard web* on this role",
-        "_internal": "Matched by wildcard _* inherited from an imported role",
+        "_internal": "Matched by wildcard _* inherited from imported role user",
     }
+
+
+def reasons(roles, role, field="capabilities", indexes=(), capabilities=()):
+    """The reasons one role's cells give, on the tab that holds ``field``."""
+    name = "capabilities" if field == "capabilities" else "indexes"
+    return tab(model(roles, list(indexes), capabilities=list(capabilities)), name)["cells"][role][field]["effective"]
+
+
+def test_the_reason_names_the_listing_role_and_the_import_it_comes_through():
+    """admin -> power -> can_delete: can_delete is where the capability is taken away."""
+    roles = {
+        "admin": {"imported_roles": ["power"], "imported_capabilities": ["delete_by_keyword"]},
+        "power": {"imported_roles": "can_delete", "imported_capabilities": ["delete_by_keyword"]},
+        "can_delete": {"capabilities": ["delete_by_keyword"]},
+    }
+    assert reasons(roles, "admin") == {
+        "delete_by_keyword": "Inherited from imported role can_delete (through power)"}
+    assert reasons(roles, "power") == {"delete_by_keyword": "Inherited from imported role can_delete"}
+
+
+def test_a_direct_import_is_named_without_a_route_although_another_import_reaches_it_too():
+    roles = {
+        "a": {"imported_roles": ["b", "c"], "imported_capabilities": ["x"]},
+        "b": {"imported_roles": ["c"], "imported_capabilities": ["x"]},
+        "c": {"capabilities": ["x"]},
+    }
+    assert reasons(roles, "a") == {"x": "Inherited from imported role c"}
+
+
+def test_several_listing_roles_are_counted_and_direct_imports_come_first():
+    # aa is further up and sorts first: the direct imports are still named before it.
+    roles = {
+        "r": {"imported_roles": ["c", "d", "e"],
+              "imported_capabilities": ["one", "two", "three"]},
+        "c": {"imported_roles": ["aa"], "capabilities": ["two"]},
+        "d": {"capabilities": ["two", "three"]},
+        "e": {"capabilities": ["three"]},
+        "aa": {"capabilities": ["one", "two", "three"]},
+    }
+    assert reasons(roles, "r") == {
+        "one": "Inherited from imported role aa (through c)",
+        "two": "Inherited from imported role c and 2 others",
+        "three": "Inherited from imported role d and 2 others",
+    }
+    del roles["aa"]["capabilities"][1]  # aa no longer lists "two"
+    assert reasons(roles, "r")["two"] == "Inherited from imported role c and 1 other"
+
+
+def test_the_first_import_listed_gives_the_route():
+    roles = {
+        "r": {"imported_roles": ["b", "c"], "imported_capabilities": ["x"]},
+        "b": {"imported_roles": ["deep"]},
+        "c": {"imported_roles": ["deep"]},
+        "deep": {"capabilities": ["x"]},
+    }
+    assert reasons(roles, "r") == {"x": "Inherited from imported role deep (through b)"}
+
+
+def test_a_wildcard_reason_counts_only_the_roles_that_list_that_wildcard():
+    roles = {
+        "a": {"imported_roles": ["b", "c", "d"], "imported_srchIndexesAllowed": ["w*", "web*"]},
+        "b": {"srchIndexesAllowed": ["web*"]},
+        "c": {"srchIndexesAllowed": ["web*"]},
+        "d": {"srchIndexesAllowed": ["w*"]},
+    }
+    got = reasons(roles, "a", "srchIndexesAllowed", indexes=["web_prod"])
+    # web* is b's, the first import: it is tried before w*, which splunkd lists first.
+    assert got["web_prod"] == "Matched by wildcard web* inherited from imported role b and 1 other"
+    assert got["w*"] == "Inherited from imported role d"
+
+
+def test_a_role_listed_or_imported_twice_is_counted_once():
+    roles = {
+        "a": {"imported_roles": ["b", "b"], "imported_capabilities": ["x"]},
+        "b": {"capabilities": ["x", "x"]},
+    }
+    assert reasons(roles, "a") == {"x": "Inherited from imported role b"}
+
+
+def test_a_cycle_back_to_the_role_does_not_count_the_role_itself():
+    roles = {
+        "a": {"imported_roles": ["b"], "imported_capabilities": ["x", "y"]},
+        "b": {"imported_roles": ["a"], "capabilities": ["y"]},
+    }
+    roles["a"]["capabilities"] = []
+    assert reasons(roles, "a", capabilities=["x"]) == {
+        "x": "Inherited from an imported role", "y": "Inherited from imported role b"}
+
+
+def test_a_role_that_imports_itself_is_not_named_as_the_imported_role():
+    roles = {"a": {"imported_roles": ["a"], "imported_capabilities": ["x"], "capabilities": []}}
+    assert reasons(roles, "a", capabilities=["x"]) == {"x": "Inherited from an imported role"}
+
+
+def test_an_inherited_entry_no_listed_role_holds_names_no_role():
+    """splunkd reports it, but the role that lists it is not one this account is given."""
+    roles = {"analyst": {"imported_roles": ["hidden"], "imported_srchIndexesAllowed": ["main", "web*"]}}
+    assert reasons(roles, "analyst", "srchIndexesAllowed", indexes=["main", "web_prod"]) == {
+        "main": "Inherited from an imported role",
+        "web*": "Inherited from an imported role",
+        "web_prod": "Matched by wildcard web* inherited from an imported role",
+    }
+
+
+def test_only_what_splunk_reports_as_imported_shades_a_cell():
+    # b lists web*, but splunkd does not report it on a: nothing of a's is shaded by it.
+    roles = {
+        "a": {"imported_roles": ["b"], "imported_srchIndexesAllowed": []},
+        "b": {"srchIndexesAllowed": ["web*"]},
+    }
+    assert reasons(roles, "a", "srchIndexesAllowed", indexes=["web_prod"]) == {}
+
+
+def test_a_wildcard_with_a_listing_role_is_tried_before_one_no_listed_role_holds():
+    roles = {
+        "a": {"imported_roles": ["b", "hidden"], "imported_srchIndexesAllowed": ["*", "web*"]},
+        "b": {"srchIndexesAllowed": ["web*"]},
+    }
+    got = reasons(roles, "a", "srchIndexesAllowed", indexes=["web_prod", "main"])
+    assert got["web_prod"] == "Matched by wildcard web* inherited from imported role b"
+    assert got["main"] == "Matched by wildcard * inherited from an imported role"
 
 
 def test_capabilities_tab_lists_every_capability_and_marks_imported_ones():
     t = tab(model({"power": {"capabilities": ["schedule_search"],
-                             "imported_capabilities": ["search"]}},
+                             "imported_roles": ["user"],
+                             "imported_capabilities": ["search"]},
+                   "user": {"capabilities": ["search"]}},
                   capabilities=["search", "schedule_search", "edit_roles"]), "capabilities")
     assert [c["name"] for c in t["columns"]] == ["edit_roles", "schedule_search", "search"]
     cell = t["cells"]["power"]["capabilities"]
     assert cell["explicit"] == ["schedule_search"]
-    assert cell["effective"] == {"search": "Inherited from an imported role"}
+    assert cell["effective"] == {"search": "Inherited from imported role user"}
 
 
 def test_capabilities_tab_does_not_treat_names_as_wildcards():

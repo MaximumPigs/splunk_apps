@@ -169,12 +169,10 @@ def test_inherited_wildcard_is_explained(splunk, sandbox):
                                 imported_roles=parent)
     cell = ea.tab(ea.model(splunk), "indexes")["cells"][child]["srchIndexesAllowed"]
     assert cell["explicit"] == ["main"]
-    # summary is a stock, non-internal index the child does not list itself.
-    # splunkd may expand the parent's * into imported_srchIndexesAllowed or
-    # pass the pattern through; either way the cell must say why it is shaded.
-    assert cell["effective"].get("summary") in (
-        "Inherited from an imported role",
-        "Matched by wildcard * inherited from an imported role")
+    # summary is a stock, non-internal index the child does not list itself, and splunkd passes
+    # the parent's * through to imported_srchIndexesAllowed rather than expanding it.
+    assert cell["effective"].get("summary") == \
+        "Matched by wildcard * inherited from imported role %s" % parent
     assert "_internal" not in cell["effective"]
 
 
@@ -184,7 +182,62 @@ def test_inherited_capability_is_shaded_not_ticked(splunk, sandbox):
                                 imported_roles="user")
     cell = ea.tab(ea.model(splunk), "capabilities")["cells"][child]["capabilities"]
     assert "change_own_password" not in cell["explicit"]
-    assert cell["effective"]["change_own_password"] == "Inherited from an imported role"
+    assert cell["effective"]["change_own_password"] == "Inherited from imported role user"
+
+
+def test_a_reason_names_the_listing_role_its_route_and_the_others(splunk, sandbox):
+    """Two direct imports and a grandparent, each cell naming where to take the item away."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    grand = sandbox.create_role(label="easyadmin_eag", srchIndexesAllowed=["main", "summary", "_intern*"],
+                                capabilities="edit_tcp")
+    first = sandbox.create_role(label="easyadmin_eapa", srchIndexesAllowed=["history", "_intern*"],
+                                capabilities="edit_tcp", imported_roles=grand)
+    second = sandbox.create_role(label="easyadmin_eapb", srchIndexesAllowed="summary")
+    child = sandbox.create_role(label="easyadmin_eac", imported_roles=[second, first])
+    kept = ea.role_content(splunk, child)
+    assert kept["imported_roles"] == [first, second], "premise: kept in name order, as sent reversed"
+    assert {"main", "summary", "history", "_intern*"} <= ea.as_set(kept["imported_srchIndexesAllowed"]), \
+        "premise: the union over every role reached, the wildcard not expanded"
+    assert "edit_tcp" not in ea.as_set(ea.role_content(splunk, first).get("capabilities")), \
+        "premise: splunkd lists it under the grandparent only"
+
+    document = ea.model(splunk)
+    cell = ea.tab(document, "indexes")["cells"][child]["srchIndexesAllowed"]["effective"]
+    assert cell["history"] == "Inherited from imported role %s" % first
+    assert cell["main"] == "Inherited from imported role %s (through %s)" % (grand, first)
+    assert cell["summary"] == "Inherited from imported role %s and 1 other" % second
+    assert cell["_intern*"] == "Inherited from imported role %s and 1 other" % first
+    assert cell["_internal"] == \
+        "Matched by wildcard _intern* inherited from imported role %s and 1 other" % first
+    capability = ea.tab(document, "capabilities")["cells"][child]["capabilities"]["effective"]["edit_tcp"]
+    assert capability == "Inherited from imported role %s (through %s)" % (grand, first)
+
+
+@pytest.mark.parametrize("held_first", [True, False], ids=["held-before-the-import", "ticked-when-inherited"])
+def test_a_capability_taken_from_the_named_role_returns_only_where_it_was_held_before(splunk, sandbox, held_first):
+    """README, Reading a checkbox: what Splunk keeps of a capability set on the role in between."""
+    grand = sandbox.create_role(label="easyadmin_ebg", capabilities="edit_tcp")
+    middle = sandbox.create_role(label="easyadmin_ebm", capabilities="edit_tcp" if held_first else "")
+    child = sandbox.create_role(label="easyadmin_ebc", imported_roles=middle)
+
+    def apply(*changes):
+        for change in changes:
+            result = ea.submit(splunk, [change])
+            assert [entry["status"] for entry in result["results"]] == ["updated"], result
+
+    def why(role):
+        cells = ea.tab(ea.model(splunk), "capabilities")["cells"]
+        return cells[role]["capabilities"]["effective"].get("edit_tcp")
+
+    apply(ea.grant(middle, grand, field="imported_roles"))
+    if not held_first:
+        apply(ea.grant(middle, "edit_tcp", field="capabilities"))
+    assert why(middle) == "Inherited from imported role %s" % grand, "listed on the imported role only"
+    assert why(child) == "Inherited from imported role %s (through %s)" % (grand, middle)
+    apply(ea.grant(grand, "edit_tcp", on=False, field="capabilities"))
+    listed = "edit_tcp" in ea.as_set(ea.role_content(splunk, middle).get("capabilities"))
+    assert listed == held_first
+    assert why(child) == ("Inherited from imported role %s" % middle if held_first else None)
 
 
 def test_inheritance_through_three_levels(splunk, sandbox):

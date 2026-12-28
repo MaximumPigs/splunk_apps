@@ -502,7 +502,7 @@ def test_inherited_capability_is_shaded_with_its_reason(open_view, sandbox):
     cell = _cell(box)
     assert not box.is_checked()
     assert "ea-effective" in _classes(cell)
-    assert cell.get_attribute("title") == "Inherited from an imported role"
+    assert cell.get_attribute("title") == "Inherited from imported role user"
 
 
 def test_imported_value_is_shown_under_a_setting(open_view, sandbox, shot):
@@ -1950,7 +1950,7 @@ def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(open
     assert not box.is_checked()
     assert "ea-changed" in _classes(cell)
     assert "ea-effective" in _classes(cell)
-    assert cell.get_attribute("title") == "Inherited from an imported role"
+    assert cell.get_attribute("title") == "Inherited from imported role %s" % parent
     shot(page, "role_management-unticked-but-inherited")
     box.check()
     assert "ea-changed" not in _classes(cell) and "ea-effective" not in _classes(cell)
@@ -1963,7 +1963,7 @@ def test_a_shaded_or_locked_box_is_described_with_the_cells_reason(open_view, sa
     child = sandbox.create_role(label="easyadmin_ui_dk", imported_roles=parent)
     page = _show_internal(open_view(APP, VIEW, ready=READY))
     box = _box(page, child, "main")
-    inherited = "Inherited from an imported role"
+    inherited = "Inherited from imported role %s" % parent
     expect(box).to_have_accessible_description(inherited)
     # The words are for a screen reader only: they take no room, and they sit inside the grid's own
     # scroll box, so those of the far rows and columns cannot stretch the page.
@@ -2004,20 +2004,22 @@ def test_ticking_an_import_shades_what_it_gives_without_a_save(open_view, sandbo
 
 
 def test_the_page_shades_what_the_server_says_when_nothing_is_staged(open_view, sandbox):
-    """On real splunkd, every drawn cell is shaded exactly as the server's own inheritance map says."""
+    """On real splunkd, every drawn cell is shaded, and says why, exactly as the server's own map does."""
+    grand = sandbox.create_role(label="easyadmin_ui_pg", srchIndexesAllowed=["summary", "_intern*"])
     parent = sandbox.create_role(label="easyadmin_ui_pp", srchIndexesAllowed="main", srchIndexesDefault="main",
-                                 capabilities="search")
-    sandbox.create_role(label="easyadmin_ui_pc", srchIndexesAllowed="main,web*", imported_roles=parent)
+                                 capabilities="search", imported_roles=grand)
+    other = sandbox.create_role(label="easyadmin_ui_pq", srchIndexesAllowed=["main", "_intern*"])
+    child = sandbox.create_role(label="easyadmin_ui_pc", srchIndexesAllowed="web*",
+                                imported_roles=[parent, other])
     model = sandbox.client.request("GET", "/services/easyadmin/roles")
+    indexes = next(tab for tab in model["tabs"] if tab["id"] == "indexes")
+    said = indexes["cells"][child]["srchIndexesAllowed"]["effective"]
+    # The graph gives a route, a count and a wildcard, so the comparison below covers them.
+    assert said["summary"] == "Inherited from imported role %s (through %s)" % (grand, parent)
+    assert said["main"] == "Inherited from imported role %s and 1 other" % parent
+    assert said["_internal"] == \
+        "Matched by wildcard _intern* inherited from imported role %s and 1 other" % other
     page = _show_internal(open_view(APP, VIEW, ready=READY))
-    imported_family = ("Inherited from an imported role",)
-
-    def same_reason(drawn, expected):
-        # splunkd may expand an imported wildcard into names, so the page names the wildcard
-        # where the server says "Inherited from an imported role": the same shading either way.
-        family = lambda text: text in imported_family or (
-            text.startswith("Matched by wildcard ") and text.endswith(" inherited from an imported role"))
-        return drawn == expected or (family(drawn) and family(expected))
 
     for tab in model["tabs"]:
         if tab["type"] != "matrix":
@@ -2035,7 +2037,37 @@ def test_the_page_shades_what_the_server_says_when_nothing_is_staged(open_view, 
                 expected = tab["cells"].get(role, {}).get(field["name"], {}).get("effective", {}).get(item)
                 assert shaded == bool(expected), (tab["id"], field["name"], role, item, title, expected)
                 if expected:
-                    assert same_reason(title, expected), (role, item, title, expected)
+                    assert title == expected, (role, item)
+
+
+def test_a_reason_with_an_import_staged_is_the_one_shown_after_the_save(open_view, sandbox):
+    """The role in between has the capability set too: Splunk will list it on the imported role only."""
+    low = sandbox.create_role(label="easyadmin_ui_sl", srchIndexesAllowed="main", capabilities="edit_tcp")
+    middle = sandbox.create_role(label="easyadmin_ui_sm", srchIndexesAllowed="main", capabilities="edit_tcp")
+    child = sandbox.create_role(label="easyadmin_ui_sc", imported_roles=middle)
+    page = _show_internal(open_view(APP, VIEW, ready=READY))
+
+    def reasons():
+        found = []
+        for label, field, item in (("Capabilities", "capabilities", "edit_tcp"),
+                                   ("Indexes", "srchIndexesAllowed", "main")):
+            _open_tab(page, label)
+            # A new role lists main itself: untick it, so that the cell says what the imports give.
+            box = _box(page, child, item, field=field)
+            if box.is_checked():
+                box.uncheck()
+            found.append(_cell(box).get_attribute("title"))
+        return found
+
+    assert reasons() == ["Inherited from imported role %s" % middle] * 2, "premise: as saved"
+    _open_tab(page, "Inheritance")
+    _box(page, middle, low, field="imported_roles").check()
+    staged = reasons()
+    assert staged == ["Inherited from imported role %s (through %s)" % (low, middle),
+                      "Inherited from imported role %s and 1 other" % middle]
+    _save(page)
+    assert _as_set(_role(sandbox.client, middle).get("imported_roles")) == {low}, "premise: saved"
+    assert reasons() == staged
 
 
 # ------------------------------------------- "imported:" values follow what is staged (item 313)

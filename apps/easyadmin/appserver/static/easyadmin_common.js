@@ -2135,6 +2135,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         settingProblem: settingProblem,
         globMatch: globMatch,
         effectiveAccess: effectiveAccess,
+        byCodePoint: byCodePoint,
         importedSetting: importedSetting
     };
 });

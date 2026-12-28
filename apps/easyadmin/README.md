@@ -253,13 +253,31 @@ closes again on the next visit. The text below says the same in full.
 
 - **Ticked** means the item is listed on the role itself. This is the only
   thing a save changes.
-- **Shaded** means the role already has the item without listing it. It may
-  come from an imported role (including roles further up the inheritance
-  chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. A shaded box, and a locked one (see
-  below), also has the cell's hover text as its accessible description, for
-  screen readers. Unticking cannot remove inherited access: change the role it
-  comes from.
+- **Shaded** means the role already has the item without listing it. It comes
+  from an imported role, at any depth of the inheritance chain, or from a
+  wildcard (on the Indexes tab). Hover over the cell for the reason. A shaded
+  box, and a locked one (see below), also has the cell's hover text as its
+  accessible description, for screen readers. Unticking cannot remove inherited
+  access: change the role it comes from, or what the role imports.
+- **Which imported role the reason names.** On the Indexes and Capabilities
+  tabs it names a role that lists the item itself, which is where to take it
+  away:
+  - `Inherited from imported role power`: the role imports `power`, which lists
+    the item.
+  - `Inherited from imported role can_delete (through admin)`: the role does not
+    import `can_delete` itself; it gets it by importing `admin`.
+  - `Inherited from imported role power and 2 others`: two more roles it
+    reaches through its imports list the item too, so taking it from `power`
+    alone leaves it. A role imported directly is named before one further up,
+    and of the direct imports the first by name.
+  - `Matched by wildcard web* inherited from imported role power`, with the same
+    route and count. The count is of the roles that list `web*`; another
+    wildcard may cover the index too, and is named once `web*` is gone.
+
+  Roles your account cannot see are neither named nor counted. The Inheritance
+  tab, and the boxes on User management, show roles rather than what they list,
+  so their reason names only the import a role comes through:
+  `Inherited through "power"`.
 - **The reason on screen.** A line above each checkbox grid gives a shaded or
   locked cell's reason as `role / column: reason`, in the words of its hover
   text, for the box the keyboard is on and for a cell you click or tap. On a page
@@ -275,10 +293,12 @@ closes again on the next visit. The text below says the same in full.
   keeps it. Tick or untick an import, a capability or an index on a role, and
   every row that imports it (through any number of roles) is shaded again at
   once; stage a role's deletion, and the rows that imported it stop shading
-  what came through it. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
+  what came through it. The reason changes with it: it names the role that will
+  give the item after Save. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
   as on the Inheritance tab and in User management.
 - **Outlined** means an unsaved change.
-- **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself.
+- **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself
+  (except capabilities, see below).
 - **Highlighted column** (amber, with an `added here` badge) is a column you
   added by name that no role has yet. It stays highlighted, across **Reload**
   and across a save that does not give it to a role, until a save ticks it for
@@ -286,7 +306,15 @@ closes again on the next visit. The text below says the same in full.
 
 Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
-even if it was set on the role too.
+even if it was set on the role too. The same goes along a chain of imports: the
+reason names the role Splunk lists the capability under, not one in between that
+had it set as well. Two things follow, both seen on Splunk 10.6.1:
+
+- A role that held the capability before it imported the named role still has it
+  set, out of sight. Take it away from the named role, and after the save Splunk
+  lists it on the role that held it before: check that role too.
+- Ticking a capability the role already inherits has no lasting effect: Splunk
+  does not store it, and the cell is shaded again after the save.
 
 **The column under the pointer.** On a checkbox tab, pointing at a box lights
 its whole column as well as its row, so a box far down a long grid can be
@@ -2338,7 +2366,15 @@ entry of `roles` has `users`: `{"count": n, "names": [...]}` with the exact coun
 50 names, or `null` when the counts are not shown (`users_shown` is then false, and
 `users_note` holds the reason when Splunk refused to list the users). A checkbox tab
 (`"type": "matrix"`) has `fields`, `columns` and, per role and attribute,
-`explicit` entries and an `effective` map of other items to the reason. A
+`explicit` entries and an `effective` map of other items to the reason. On the
+index and capability attributes the reason is `Inherited from imported role
+<name>` or `Matched by wildcard <entry> inherited from imported role <name>`,
+where `<name>` may be followed by `(through <direct import>)`, `and <n>
+other(s)` or both (see [Reading a checkbox](#reading-a-checkbox)); where Splunk
+reports an entry as inherited and no role in the answer lists it, both end `from
+an imported role` instead. A wildcard entry on the role itself gives `Matched by
+wildcard <entry> on this role`, and `imported_roles` gives `Inherited through
+"<direct import>"`. A
 settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `text` or `list`; an `int` field also has the `minimum` and `maximum` the
 endpoint accepts: 0 for the five limits, -9007199254740991 for the two time

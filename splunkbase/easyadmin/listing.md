@@ -222,8 +222,11 @@ is exported.
 - **Shaded** - the role already has the item without listing it, through an
   imported role, a chain of imported roles, or an index wildcard. Hover for the
   reason; a line above the grid also shows it for the box the keyboard is on, or
-  for a cell you click or tap beside its box. Unticking cannot remove inherited
-  access; change the role it comes from.
+  for a cell you click or tap beside its box. On Indexes and Capabilities the
+  reason names the imported role that lists the item, the direct import it
+  comes through, and how many more list it, for example
+  `Inherited from imported role can_delete (through admin) and 1 other`.
+  Unticking cannot remove inherited access; change the role it comes from.
 - **Outlined** - an unsaved change.
 
 ### Columns that are not known items
@@ -472,7 +475,7 @@ that role was written. Reload, check the new value, and make your change again.
 
 The cell is shaded: the item comes from an imported role or an index wildcard,
 not from an entry on the role itself. Hover over the cell, or click in it
-beside the box, to see which.
+beside the box, to see which role or wildcard.
 
 **A capability shows as shaded rather than ticked**
 

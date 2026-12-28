@@ -20,6 +20,7 @@ from test_easyadmin_edit_ui import APP, READY, ROOT, VIEW, _box, _cell, _draw_pa
 import test_easyadmin_users_ui as users_ui
 
 LAST_ROLE = "A user must keep at least one role."
+FROM_USER = "Inherited from imported role user"
 USERS = users_ui.ROOT
 
 
@@ -130,7 +131,7 @@ def test_the_keyboard_shows_a_shaded_cells_reason_and_the_grid_does_not_move(cap
     page = caps
     box = _search(page, child)
     assert not box.is_checked(), "premise: inherited, not listed"
-    why = "Inherited from an imported role"
+    why = FROM_USER
     assert _cell(box).get_attribute("title") == why
     _empty(page)
     top = _grid_top(page)
@@ -158,7 +159,7 @@ def test_a_redraw_with_focus_in_the_grid_leaves_the_line_in_step(caps, child):
     page = caps
     box = _search(page, child)
     box.focus()
-    _says(page, box, "Inherited from an imported role")
+    _says(page, box, FROM_USER)
     # The filter redraws after a pause; by then the person can be back in the grid. The focused box
     # is taken off the page and the page puts focus on its replacement.
     filtered = """([root, text]) => {
@@ -169,7 +170,7 @@ def test_a_redraw_with_focus_in_the_grid_leaves_the_line_in_step(caps, child):
     page.evaluate(filtered, [ROOT, child])
     page.wait_for_selector('%s .ea-table-wrap[data-role-filter="%s"]' % (ROOT, child))
     assert _focused(box), "premise: focus came back to the same cell"
-    _says(page, box, "Inherited from an imported role")
+    _says(page, box, FROM_USER)
     page.evaluate(filtered, [ROOT, "zzz_no_such_role"])
     page.wait_for_selector(ROOT + ' .ea-table-wrap[data-role-filter="zzz_no_such_role"]')
     _empty(page)
@@ -209,7 +210,7 @@ def test_a_shaded_cells_reason_reads_in_both_themes(caps, child, shot):
     page = caps
     box = _search(page, child)
     box.focus()
-    _says(page, box, "Inherited from an imported role")
+    _says(page, box, FROM_USER)
     for theme in ("light", "dark"):
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
@@ -224,7 +225,7 @@ def test_a_tap_on_a_disabled_box_of_a_read_only_page_shows_the_reason(open_view,
     box = _search(page, child)
     assert box.evaluate("node => node.disabled"), "premise: nobody can change this page"
     _mouse_click(page, box)
-    _says(page, box, "Inherited from an imported role")
+    _says(page, box, FROM_USER)
     page.locator(ROOT + " .ea-legend").click(position={"x": 3, "y": 3})
     _empty(page)
 
@@ -276,6 +277,50 @@ def test_a_very_long_name_is_cut_and_the_line_keeps_its_height(open_view, page, 
     assert _grid_top(page) == narrow_top
     assert why.evaluate("node => node.scrollWidth <= node.clientWidth")
     shot(page, "role_management-cell-reason-narrow", full_page=False)
+
+
+def test_a_routed_and_counted_reason_is_on_hover_in_the_line_and_read_out(open_view, page, sandbox, shot):
+    """The longest form of the reason (item 426): the role that lists the item, the import it comes
+    through and how many more list it, in both themes and in a narrow window."""
+    grand = sandbox.create_role(label="easyadmin_why_ga", srchIndexesAllowed="main", capabilities="edit_tcp")
+    first = sandbox.create_role(label="easyadmin_why_pa", srchIndexesAllowed="main", imported_roles=grand)
+    second = sandbox.create_role(label="easyadmin_why_pb", srchIndexesAllowed="main", capabilities="edit_udp")
+    third = sandbox.create_role(label="easyadmin_why_pc", srchIndexesAllowed="main", capabilities="edit_tcp")
+    fourth = sandbox.create_role(label="easyadmin_why_pd", srchIndexesAllowed="main", capabilities="edit_tcp")
+    kid = sandbox.create_role(label="easyadmin_why_k", srchIndexesAllowed="main",
+                              imported_roles=[first, second, third])
+    top = sandbox.create_role(label="easyadmin_why_t", srchIndexesAllowed="main", imported_roles=kid)
+    others = sandbox.create_role(label="easyadmin_why_o", srchIndexesAllowed="main",
+                                 imported_roles=[third, fourth, first])
+    open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Capabilities")
+    cases = (
+        (top, "edit_udp", "Inherited from imported role %s (through %s)" % (second, kid)),
+        (others, "edit_tcp", "Inherited from imported role %s and 2 others" % third),
+        (top, "edit_tcp", "Inherited from imported role %s (through %s) and 1 other" % (third, kid)),
+    )
+    for role, item, why in cases:
+        box = _box(page, role, item, field="capabilities")
+        assert _cell(box).get_attribute("title") == why
+        expect(box).to_have_accessible_description(why)
+        box.focus()
+        _says(page, box, why)
+    box = _box(page, others, "edit_tcp", field="capabilities")
+    box.focus()
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        page.mouse.move(0, 0)
+        shot(page, "role_management-cell-reason-routed-%s" % theme)
+        ux.assert_accessible(page, APP, VIEW, "cell-reason-routed-%s" % theme)
+    # A narrow window gives the reason a row of its own; whatever is cut there, the hover text and
+    # the description still say it whole.
+    page.set_viewport_size({"width": 640, "height": 800})
+    box = _box(page, top, "edit_tcp", field="capabilities")
+    box.focus()
+    why = "Inherited from imported role %s (through %s) and 1 other" % (third, kid)
+    _says(page, box, why)
+    assert _cell(box).get_attribute("title") == why
+    shot(page, "role_management-cell-reason-routed-narrow", full_page=False)
 
 
 # ---------------------------------------------------------------- user management
