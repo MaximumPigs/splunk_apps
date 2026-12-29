@@ -13,7 +13,7 @@ import os
 
 import pytest
 
-from test_easyadmin_column_highlight_ui import _big_roles
+from test_easyadmin_column_highlight_ui import _big_roles, _time_moves
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _cell, _classes, _draw_palette,
                                     _open_tab, _role_filter, _show_internal)
 import test_easyadmin_users_ui as users_ui
@@ -444,11 +444,11 @@ def test_space_on_a_users_name_opens_the_panel_and_escape_returns_to_it(users, u
 
 # ---------------------------------------------------------------- a large grid
 
-TIME_KEYS = """async (root) => {
-  const first = document.querySelector(root + ' table.ea-table tbody tr td.ea-cell input');
-  first.focus();
+FOCUS_FIRST = "root => document.querySelector(root + ' table.ea-table tbody tr td.ea-cell input').focus()"
+
+TIME_KEYS = """([root, first, count]) => {
   const times = [];
-  for (let i = 0; i < 40; i += 1) {
+  for (let i = first; i < first + count; i += 1) {
     const before = document.activeElement;
     const key = i % 2 ? 'ArrowDown' : 'ArrowRight';
     const start = performance.now();
@@ -457,9 +457,12 @@ TIME_KEYS = """async (root) => {
         .backgroundColor;      // forces the style recalculation the move (and its highlight) causes
     if (document.activeElement === before) { throw new Error('the key did not move focus: ' + key); }
     times.push(performance.now() - start);
-    await new Promise(r => setTimeout(r, 0));
   }
-  return {times, rows: document.querySelectorAll(root + ' table.ea-table tbody tr').length,
+  return times;
+}"""
+
+GRID_SIZE = """(root) => {
+  return {rows: document.querySelectorAll(root + ' table.ea-table tbody tr').length,
           cols: document.querySelectorAll(root + ' table.ea-table colgroup col').length,
           stops: Array.from(document.querySelectorAll(root + ' table.ea-table input')).filter(
               e => e.getAttribute('tabindex') === '0').length};
@@ -483,12 +486,13 @@ def test_a_key_move_across_a_large_role_grid_stays_under_two_frames(open_view, p
     open_view(APP, VIEW, ready=READY)
     page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499")
     assert page.locator(GRID + " tbody td.ea-effective").count() == 0, "premise: no cell is shaded"
-    seen = page.evaluate(TIME_KEYS, ROOT)
-    times = sorted(seen["times"])
-    median = times[len(times) // 2]
+    page.evaluate(FOCUS_FIRST, ROOT)
+    median, batches, clock = _time_moves(page, TIME_KEYS, ROOT)
+    seen = page.evaluate(GRID_SIZE, ROOT)
+    times = sorted(clock)
     with open(os.path.join(artifacts, "grid-keys-perf.json"), "w") as handle_:
-        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "median_ms": median,
-                   "p90_ms": times[int(len(times) * 0.9)], "max_ms": times[-1], "times_ms": seen["times"]},
-                  handle_, indent=2)
+        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "cpu_median_ms": median,
+                   "cpu_batches_ms": batches, "clock_median_ms": times[len(times) // 2],
+                   "clock_max_ms": times[-1], "clock_times_ms": clock}, handle_, indent=2)
     assert seen["cols"] - 1 == 200 and seen["rows"] >= 500 and seen["stops"] == 1
-    assert median < 33, "an arrow key took %.1f ms (median), more than two frames" % median
+    assert median < 33, "an arrow key took %.1f ms of CPU (median), more than two frames" % median
