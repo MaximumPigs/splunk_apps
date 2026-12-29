@@ -188,9 +188,14 @@ def test_a_settings_tab_and_a_redraw_never_keep_a_highlight(role_page, child):
     assert page.locator(ROOT + " .ea-col-hover").count() == 0
 
 
-def _big_roles(model, n_roles=500, n_cols=200, n_bases=5, shaded=True):
+# How long the large grid may take to appear. The tests that load it time what happens on it, not
+# the load, which on a shaded grid in the dark theme has taken over the usual 30 s.
+BIG_GRID_LOAD_MS = 120000
+
+
+def _big_roles(model, n_roles=500, n_cols=200, n_bases=5):
     """The real answer with the Indexes tab grown to n_roles x n_cols; about a fifth of the cells
-    shaded, or none, with no box ticked, when ``shaded`` is false.
+    shaded.
 
     The page works the shading out from each role's own list and imports, not from "effective": the
     first n_bases roles list every n_bases-th index each and every other role imports one of them.
@@ -204,8 +209,8 @@ def _big_roles(model, n_roles=500, n_cols=200, n_bases=5, shaded=True):
     names = ["perf_role_%03d" % i for i in range(n_roles)]
     cells, imports = {}, {}
     for r, name in enumerate(names):
-        listed = [c["name"] for c in columns[r % n_bases::n_bases]] if shaded else []
-        base = r < n_bases or not shaded
+        listed = [c["name"] for c in columns[r % n_bases::n_bases]]
+        base = r < n_bases
         imports[name] = [] if base else [names[r % n_bases]]
         # A dict for each field: a caller changes one field's list and not the other's.
         cells[name] = {field: {"explicit": listed if base else [],
@@ -219,7 +224,7 @@ def _big_roles(model, n_roles=500, n_cols=200, n_bases=5, shaded=True):
     return model
 
 
-def _time_moves(page, moves, root, count=40, batch=10):
+def _time_moves(page, moves, root, count=40, batch=10, extra=()):
     """Runs ``moves`` in batches and times them by the page's own CPU time, not by the clock.
 
     The clock also counts the time the browser waits for a CPU: on a busy host an arrow key took about
@@ -238,7 +243,7 @@ def _time_moves(page, moves, root, count=40, batch=10):
     per_move, clock = [], []
     for first in range(0, count, batch):
         before = cpu_seconds()
-        clock += page.evaluate(moves, [root, first, batch])
+        clock += page.evaluate(moves, [root, first, batch, *extra])
         per_move.append((cpu_seconds() - before) * 1000 / batch)
     cdp.detach()
     return sorted(per_move)[len(per_move) // 2], per_move, clock
@@ -278,8 +283,8 @@ def test_moving_the_highlight_across_a_large_role_grid_stays_under_a_frame(open_
         route.fulfill(response=response, body=json.dumps(_big_roles(response.json())),
                       headers={**response.headers, "content-type": "application/json"})
     page.route("**/services/easyadmin/roles?**", handle)
-    open_view(APP, VIEW, ready=READY)      # no internal index among the stubbed columns: no hide box
-    page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499")
+    open_view(APP, VIEW)      # no internal index among the stubbed columns: no hide box
+    page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499", timeout=BIG_GRID_LOAD_MS)
     # 495 importing roles x the 40 indexes of the base role each imports: the time below is only
     # that of the page an administrator with inherited access sees if the grid really is shaded.
     shaded = page.locator("%s %s tbody td.ea-effective" % (ROOT, GRID))

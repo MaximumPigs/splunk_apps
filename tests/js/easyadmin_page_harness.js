@@ -33,7 +33,9 @@
  *            text of a file it built from strings), reloads, root_text,
  *            active (the focused element: tag, classes, attrs), root_classes, roles, buttons ({text, title, disabled}), probes ({selector: [{text, attrs, disabled, checked, indeterminate, value}]}
  *            for every element the selector matches, in document order, so a test can read aria-sort,
- *            aria-pressed or the order of rows; a selector that matches nothing gives []). It goes to a file, not
+ *            aria-pressed or the order of rows; a selector that matches nothing gives []), table_searches (how
+ *            often a key step's handlers ran querySelectorAll on a TABLE: on a large grid that tests every box).
+ *            It goes to a file, not
  *            stdout, because page code may log.
  *
  * Extending it: a page that starts using a jQuery method, selector form or DOM method the stub
@@ -67,6 +69,9 @@ var downloads = [];
 // made from a fetched Blob (the app exports) has none: only its file name is noted.
 var blobText = new WeakMap();
 var objectText = {};
+// While a key step is dispatched, each search of a whole table is counted (querySelector included).
+var keyDown = false;
+var tableSearches = 0;
 class PageBlob extends Blob {
     constructor(parts, options) {
         super(parts, options);
@@ -361,6 +366,7 @@ class Element {
         return null;
     }
     querySelectorAll(selector) {
+        if (keyDown && this.tagName.toLowerCase() === 'table') { tableSearches += 1; }
         return descendants(this, []).filter(function (el) { return matchesSelector(el, selector); });
     }
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
@@ -1044,6 +1050,7 @@ function writeResult() {
         roles: roles,
         buttons: buttons,
         probes: probes,
+        table_searches: tableSearches,
         active: document.activeElement ? {
             tag: document.activeElement.tagName.toLowerCase(),
             classes: document.activeElement.classList.names(),
@@ -1071,8 +1078,10 @@ var lastHover = null;   // the element the last hover step pointed at
             // A key press on whatever has focus; it bubbles to the document like the browser's.
             // A focused element a redraw has since removed no longer holds focus: the key goes to the body.
             var focused = document.activeElement;
+            keyDown = true;
             dispatch(focused && document.contains(focused) ? focused : document.body, 'keydown',
                 { key: step.key, which: step.key === 'Escape' ? 27 : 0, shiftKey: !!step.shift, ctrlKey: !!step.ctrl });
+            keyDown = false;
             drain();
             return;
         }

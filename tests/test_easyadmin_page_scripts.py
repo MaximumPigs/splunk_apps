@@ -3014,14 +3014,19 @@ def test_a_drawn_grid_is_one_tab_stop_on_its_first_cell(node, tmp_path, view):
     assert all(e["attrs"].get("tabindex") in ("0", "-1") for e in page["probes"][ALL_CONTROLS]), "all set"
 
 
-def test_a_read_only_grid_draws_with_no_tab_stop_on_a_box_that_cannot_be_used(node, tmp_path):
+@pytest.mark.parametrize("counted", [True, False])
+def test_a_read_only_grid_draws_with_no_tab_stop_on_a_box_that_cannot_be_used(node, tmp_path, counted):
     """Without edit rights every box is disabled (a browser cannot focus one) and there is no Clone...:
-    the grid draws, no box is made the tab stop, and the keys have nothing to act on."""
-    model = roles_model()
+    the grid draws and no box is made the tab stop. The user counts are links, so the first one is; an
+    account that is not shown the counts has no control to stop on at all."""
+    model = roles_model() if counted else _ok(core.handle_request("GET", None, NoListGateway()))
     model["can_edit"] = False
-    page = key_page(node, tmp_path, "role_management", [], model=model)
+    links = ".ea-table a"
+    page = key_page(node, tmp_path, "role_management", [], probe=[links], model=model)
     assert not [e for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
     assert all(e["attrs"].get("tabindex") == "-1" for e in page["probes"][BOXES])
+    drawn = [e["attrs"]["tabindex"] for e in page["probes"][links]]
+    assert drawn == (["0"] + ["-1"] * (len(drawn) - 1) if counted else [])
 
 
 @pytest.mark.parametrize("view", MATRIX_VIEWS)
@@ -3105,6 +3110,64 @@ def test_a_settings_table_keeps_its_own_tab_order_and_keys(node, tmp_path, view)
     assert "role" not in page["probes"][".ea-table.ea-settings"][0]["attrs"]
     first = run_page(node, tmp_path, view, steps=steps[:2], probe=[])
     assert page["active"] == first["active"]
+
+
+def tab_stops(page):
+    return [e["attrs"]["aria-label"] for e in page["probes"][ALL_CONTROLS] if e["attrs"].get("tabindex") == "0"]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_key_move_searches_no_whole_table(node, tmp_path, view):
+    """A search of the table tests every box of the grid: on 500 roles x 200 indexes, with inherited
+    (shaded) cells, that made one arrow key take twice two frames (item 466). The clock is left to
+    the UI test; this counts the searches."""
+    page = key_page(node, tmp_path, view,
+                    [focus(0), press("ArrowRight"), press("ArrowDown"), press("ArrowLeft"), press("End"),
+                     press("Home"), press("End", ctrl=True)])
+    assert page["table_searches"] == 0
+    # The keys did move, and left one tab stop, on the control that has focus.
+    assert active_label(page) != label_of(page, 0)
+    assert tab_stops(page) == [active_label(page)]
+
+
+def disabling_page(node, tmp_path, view, disable, steps):
+    """A grid with a script of the test's own that disables controls when a cell is clicked: no page
+    disables one of a drawn grid today, and the shared script still has to cope when one does."""
+    script = tmp_path / "disables.js"
+    script.write_text("require(['jquery'], function ($) { $('body').on('click', 'td.ea-cell', function () {"
+                      " %s.prop('disabled', true); }); });" % disable, encoding="utf-8")
+    return key_page(node, tmp_path, view, steps, scripts=[str(script), *read_view(view)[0]])
+
+
+# A change that no handler of the page's answers, so nothing sets a control's disabled state back.
+A_CHANGE = {"check": "th.ea-corner"}
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_the_tab_stop_leaves_a_disabled_box_and_is_still_the_only_one(node, tmp_path, view):
+    steps = [focus(0), {"click": "td.ea-cell", "nth": 0}, A_CHANGE]
+    page = disabling_page(node, tmp_path, view, "$(this).find('input')", steps)
+    assert tab_stops(page) == [label_of(page, 1)]
+    # The new stop is the one the grid remembers: the next move takes tabindex 0 from it.
+    page = disabling_page(node, tmp_path, view, "$(this).find('input')", steps + [focus(2)])
+    assert tab_stops(page) == [label_of(page, 2)]
+
+
+@pytest.mark.parametrize("view", MATRIX_VIEWS)
+def test_a_grid_with_every_control_disabled_keeps_no_tab_stop(node, tmp_path, view):
+    steps = [focus(0), {"click": "td.ea-cell", "nth": 0}, A_CHANGE]
+    page = disabling_page(node, tmp_path, view, "$(this).closest('table').find('input, button, a')", steps)
+    assert tab_stops(page) == []
+
+
+@pytest.mark.parametrize("view, narrow, value", [("role_management", ".ea-role-filter", "power"),
+                                                 ("user_management", ".ea-filter", "bob")])
+def test_focus_lost_to_a_redraw_goes_back_to_the_grids_tab_stop(node, tmp_path, view, narrow, value):
+    # As a browser leaves it when a redraw removes the focused box: focus on the body.
+    page = key_page(node, tmp_path, view, [focus(0), press("ArrowRight"), {"blur": True},
+                                           {"fill": narrow, "value": value, "change": True}])
+    assert page["active"]["tag"] == "input"
+    assert tab_stops(page) == [active_label(page)]
 
 
 def test_a_redraw_keeps_the_place_when_the_role_is_still_shown(node, tmp_path):
