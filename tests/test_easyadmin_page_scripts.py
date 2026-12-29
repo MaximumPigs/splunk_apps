@@ -10203,3 +10203,215 @@ def test_the_role_help_does_not_offer_copying_to_an_account_that_cannot_edit(nod
     page = copy_roles_page(node, tmp_path, gateway=ReadOnly)
     assert "An outlined cell is an unsaved change." in page["root_text"], "the premise: the help is drawn"
     assert "Copy to N selected" not in page["root_text"]
+
+
+# ---- Settings Splunk does not report to the account (item 441)
+
+class WithheldGateway(SettingsGateway):
+    """The account is alice's, with edit_user only: Splunk leaves the time zone and default app of
+    ``withheld`` out. sam, one of them, signs in through SAML and cannot be changed."""
+
+    withheld = ("bob", "carol", "sam")
+    capabilities = ("edit_user",)
+
+    def current_context(self):
+        return {"username": "alice", "capabilities": list(self.capabilities), "roles": ["user"]}
+
+    def list_users(self):
+        listed = super(WithheldGateway, self).list_users()
+        for entry in listed:
+            if entry["name"] in self.withheld:
+                for key in ("tz", "defaultApp", "defaultAppIsUserOverride", "defaultAppSourceRole"):
+                    del entry["content"][key]
+        return listed
+
+
+class AllOthersWithheldGateway(WithheldGateway):
+    withheld = ("bob", "carol", "dan", "sam")
+
+
+class ViewerGateway(WithheldGateway):
+    capabilities = ()
+
+
+class NothingWithheldGateway(WithheldGateway):
+    withheld = ()
+
+
+NOT_REPORTED_SPAN = "td.ea-setting-cell span.ea-none"
+TZ_UNREPORTED = "Splunk does not report this user's time zone to your account."
+APP_UNREPORTED = "Splunk does not report this user's default app to your account."
+NEEDS_CAPABILITY = " It cannot be changed here: that needs the admin_all_objects capability too."
+NOT_CHANGED_ONE = "1 selected user was not changed: Splunk does not report this setting to your account."
+NOT_CHANGED_TWO = "2 selected users were not changed: Splunk does not report this setting to your account."
+
+
+def unreported_cells(page):
+    """(text, title) of each settings cell that says Splunk does not report the setting."""
+    return [(e["text"], e["attrs"]["title"]) for e in page["probes"][NOT_REPORTED_SPAN]
+            if e["attrs"].get("title", "").startswith("Splunk does not report this user's")]
+
+
+def test_a_setting_splunk_does_not_report_is_words_with_nothing_to_change(node, tmp_path):
+    controls = [user_field(n, f) for n in ("bob", "carol", "sam") for f in ("tz", "defaultApp")]
+    copies = [user_copy(n, f) for n in ("bob", "carol", "sam") for f in ("tz", "defaultApp")]
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway,
+                         probe=[NOT_REPORTED_SPAN, DEFAULT_APP_OPTION % "bob"] + controls + copies)
+    cells = unreported_cells(page)
+    assert [text for text, _title in cells] == ["not reported"] * 6
+    for selector in controls + copies + [DEFAULT_APP_OPTION % "bob"]:
+        assert page["probes"][selector] == [], selector
+    assert "not known" not in page["root_text"]
+
+
+def test_a_setting_reported_empty_still_has_its_box_and_role_default_choice(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway,
+                         probe=[user_field("alice"), DEFAULT_APP_OPTION % "alice"])
+    assert page["probes"][user_field("alice")][0]["value"] == ""
+    assert names(page, DEFAULT_APP_OPTION % "alice")[0] == "(role default: launcher)"
+
+
+def test_the_hover_text_names_the_capability_only_where_the_user_could_otherwise_be_edited(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway, probe=[NOT_REPORTED_SPAN])
+    # bob and carol can be edited; sam (SAML) cannot, so another capability would not help.
+    assert [title for _text, title in unreported_cells(page)] == [
+        TZ_UNREPORTED + NEEDS_CAPABILITY, APP_UNREPORTED + NEEDS_CAPABILITY] * 2 + [TZ_UNREPORTED, APP_UNREPORTED]
+    viewer = settings_page(node, tmp_path, [], gateway=ViewerGateway, probe=[NOT_REPORTED_SPAN])
+    assert [title for _text, title in unreported_cells(viewer)] == [TZ_UNREPORTED, APP_UNREPORTED] * 3
+
+
+def test_full_name_and_email_of_a_user_with_unreported_settings_can_still_be_saved(node, tmp_path):
+    steps = [type_value(user_field("bob", "realname"), "Bob"), type_value(user_field("bob", "email"), "b@c.d")]
+    page = settings_page(node, tmp_path, steps + SAVE, gateway=WithheldGateway, post_answer=SAVED)
+    assert sorted((c["user"], c["field"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("bob", "email", "b@c.d"), ("bob", "realname", "Bob")]
+
+
+def test_the_settings_csv_says_not_reported_and_leaves_a_reported_empty_value_blank(node, tmp_path):
+    page = settings_page(node, tmp_path, [{"click": "button.ea-export"}], gateway=WithheldGateway)
+    rows = csv_rows(page["downloads"][0])
+    at = [rows[0].index(h) for h in ("tz", "defaultApp", "defaultApp (from roles)")]
+    got = dict((row[0], tuple(row[i] for i in at)) for row in rows[1:])
+    assert got["bob"] == got["carol"] == got["sam"] == ("not reported", "not reported", "")
+    assert got["alice"] == got["dan"] == ("", "", "launcher")
+
+
+@pytest.mark.parametrize("field,value,words", [("tz", LONDON, "Time zone Europe/London"),
+                                               ("defaultApp", "search", "Default app search")])
+def test_a_copy_leaves_out_the_users_whose_setting_is_not_reported_and_says_how_many(
+        node, tmp_path, field, value, words):
+    staged = [type_value(user_field("alice", field), value), tick_user("bob"), tick_user("dan")]
+    one = settings_page(node, tmp_path, staged, gateway=WithheldGateway, probe=[user_copy("alice", field)])
+    assert [e["text"] for e in visible(one, user_copy("alice", field))] == ["Copy to 1 selected"]
+    steps = staged + [tick_user("carol"), {"click": user_copy("alice", field)}]
+    page = settings_page(node, tmp_path, steps, gateway=WithheldGateway, probe=[".ea-save"])
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert "Copied %s to 1 selected user." % words in page["root_text"]
+    assert NOT_CHANGED_TWO in page["root_text"] and NOT_CHANGED_ONE not in page["root_text"]
+    done = settings_page(node, tmp_path, steps + SAVE, gateway=WithheldGateway, post_answer=SAVED)
+    assert sorted(c["user"] for c in posted(done)[0]["changes"]) == ["alice", "dan"]
+    single = settings_page(node, tmp_path, staged + [{"click": user_copy("alice", field)}],
+                           gateway=WithheldGateway)
+    assert NOT_CHANGED_ONE in single["root_text"]
+
+
+def test_a_copy_with_nothing_left_out_says_nothing_of_it(node, tmp_path):
+    page = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("dan"), ALICE_COPY], gateway=WithheldGateway)
+    assert "Copied Time zone Europe/London to 1 selected user." in page["root_text"]
+    assert "not changed" not in page["root_text"]
+
+
+def test_there_is_no_copy_button_when_no_selected_user_reports_the_setting(node, tmp_path):
+    steps = [ALICE_LONDON, tick_user("bob"), tick_user("carol")]
+    page = settings_page(node, tmp_path, steps, gateway=AllOthersWithheldGateway, probe=[user_copy("alice")])
+    assert visible(page, user_copy("alice")) == []
+    # Full name is reported for them, so it can be copied to them.
+    name = settings_page(node, tmp_path, [type_value(user_field("alice", "realname"), "Ops"),
+                                          tick_user("bob"), tick_user("carol")],
+                         gateway=AllOthersWithheldGateway, probe=[user_copy("alice", "realname")])
+    assert [e["text"] for e in visible(name, user_copy("alice", "realname"))] == ["Copy to 2 selected"]
+
+
+DROPPED_ONE = ("This setting was dropped, because Splunk does not report it to your account and it cannot be "
+               "changed here: ")
+DROPPED_MANY = ("These settings were dropped, because Splunk does not report them to your account and they "
+                "cannot be changed here: ")
+USERS_RELOAD = {"click": ".ea-reload"}
+
+
+def withheld_on_reload(node, tmp_path, steps, **extra):
+    """A page that loads every setting and, from the second read on, is not told bob's or carol's."""
+    return settings_page(node, tmp_path, steps, model=settings_model(NothingWithheldGateway),
+                         later_models=[settings_model(WithheldGateway)], **extra)
+
+
+def test_a_reload_with_nothing_staged_says_nothing_was_dropped(node, tmp_path):
+    page = withheld_on_reload(node, tmp_path, [USERS_RELOAD], probe=[".ea-messages", user_field("bob")])
+    assert page["probes"][user_field("bob")] == [], "the premise: the second read reports less"
+    assert names(page, ".ea-messages") == [""]
+
+
+def test_a_reload_that_no_longer_reports_a_staged_setting_drops_it_and_says_why(node, tmp_path):
+    steps = [type_value(user_field("bob"), LONDON.replace("London", "Paris")),
+             type_value(user_field("bob", "realname"), "Bob"), USERS_RELOAD]
+    cross = '.ea-discard-one[data-user="bob"][data-field="tz"]'
+    before = withheld_on_reload(node, tmp_path, steps[:-1], probe=[cross, user_copy("bob"), tick_user("bob")["tick"]])
+    assert before["probes"][cross] and before["probes"][user_copy("bob")], "the premise: an x and a copy button"
+    page = withheld_on_reload(node, tmp_path, steps, probe=[".ea-save", cross, user_copy("bob")])
+    assert page["probes"][cross] == [] and page["probes"][user_copy("bob")] == []
+    assert DROPPED_ONE + "bob / Time zone." in page["root_text"]
+    assert "changed in Splunk since you staged them" not in page["root_text"]
+    assert save_label(page) == ["Save 1 change(s)"]
+    done = withheld_on_reload(node, tmp_path, steps + SAVE, post_answer=SAVED)
+    assert [(c["user"], c["field"]) for c in posted(done)[0]["changes"]] == [("bob", "realname")]
+
+
+def test_a_reload_that_no_longer_reports_a_setting_drops_the_text_it_refused_too(node, tmp_path):
+    steps = [type_value(user_field("carol"), "Nowhere"), pick_app("bob", ""),
+             type_value(user_field("alice", "realname"), "Al"), USERS_RELOAD]
+    page = withheld_on_reload(node, tmp_path, steps + SAVE_ONLY, probe=[".ea-save"])
+    assert DROPPED_MANY + "bob / Default app, carol / Time zone." in page["root_text"]
+    # Nothing is left of the refused text: no field shows it, so nothing could clear it.
+    assert "cannot be saved as typed" not in page["root_text"]
+    assert save_label(page) == ["Save 1 change(s)"]
+    alone = withheld_on_reload(node, tmp_path, [type_value(user_field("carol"), "Nowhere"), USERS_RELOAD],
+                               probe=[".ea-discard"])
+    assert DROPPED_ONE + "carol / Time zone." in alone["root_text"]
+    assert alone["probes"][".ea-discard"][0]["disabled"]
+
+
+BOB_REFUSED = {"results": [{"user": "bob", "status": "error", "message": "Refused."}],
+               "updated": 0, "unchanged": 0, "failed": 1}
+
+
+@pytest.mark.parametrize("extra,still", [([], False),
+                                         ([type_value(user_field("bob", "realname"), "Bob")], True)],
+                         ids=["nothing-left", "another-change-left"])
+def test_a_failed_save_says_still_unsaved_only_while_something_is(node, tmp_path, extra, still):
+    steps = [type_value(user_field("bob"), "Europe/Paris")] + extra + SAVE
+    page = withheld_on_reload(node, tmp_path, steps, post_answer=BOB_REFUSED)
+    assert DROPPED_ONE + "bob / Time zone." in page["root_text"]
+    assert ("could not be updated and still show as unsaved:" in page["root_text"]) is still
+    assert "Updated 0 user(s); 1 could not be updated" in page["root_text"]
+
+
+def test_a_failed_save_whose_change_was_made_elsewhere_does_not_say_still_unsaved(node, tmp_path):
+    steps = [type_value(user_field("carol"), "Europe/Paris")] + SAVE
+    refused = dict(BOB_REFUSED, results=[dict(BOB_REFUSED["results"][0], user="carol")])
+    page = settings_page(node, tmp_path, steps, model=settings_model(),
+                         later_models=[settings_model(CarolHoldsLondonGateway)], post_answer=refused)
+    assert "changed in Splunk since you staged them" in page["root_text"]
+    assert "still show as unsaved" not in page["root_text"]
+
+
+def test_the_panel_does_not_name_a_default_app_splunk_does_not_report(node, tmp_path):
+    page = settings_page(node, tmp_path, OPEN_BOB, gateway=WithheldGateway)
+    panel = panel_of(page, "bob")
+    assert "Not known: your account cannot see all that decides it" in panel
+    assert "unsaved" not in panel.split("Default app")[-1]
+
+
+def test_how_this_page_works_says_what_not_reported_means(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway)
+    assert ("A time zone or default app that reads not reported is one Splunk does not tell your account: "
+            "it is not the same as empty, and cannot be changed here.") in page["root_text"]

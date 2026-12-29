@@ -1008,3 +1008,102 @@ def test_the_sign_in_time_is_never_written_back(monkeypatch):
     assert result["updated"] == 1
     with pytest.raises(core.EasyAdminError, match="is not a user attribute this app edits"):
         users_core.parse_changes([setting("u", "last_successful_login", "1", "")], {"user"})
+
+
+# ------------------------------------------- settings Splunk does not report
+
+def withheld_content(**extra):
+    """Another user's record as an account without admin_all_objects was given it (10.6.1): no time
+    zone, default app, override flag or source role, whatever the user has set."""
+    content = user_content(**extra)
+    for key in ("tz", "defaultApp", "defaultAppIsUserOverride", "defaultAppSourceRole"):
+        del content[key]
+    return content
+
+
+def test_a_time_zone_and_default_app_splunk_does_not_report_are_null_and_an_empty_one_is_not():
+    m = model({"own": user_content(tz="", defaultApp="search", defaultAppIsUserOverride=True),
+               "unset": user_content(), "hidden": withheld_content()})
+    assert (row(m, "hidden")["tz"], row(m, "hidden")["defaultApp"]) == (None, None)
+    assert (row(m, "hidden")["defaultAppEffective"], row(m, "hidden")["defaultAppSource"]) == ("", "")
+    assert (row(m, "unset")["tz"], row(m, "unset")["defaultApp"]) == ("", "")
+    assert (row(m, "own")["tz"], row(m, "own")["defaultApp"]) == ("", "search")
+
+
+@pytest.mark.parametrize("sent", [("tz",), ("defaultApp",), ("defaultAppIsUserOverride",),
+                                  ("defaultApp", "defaultAppIsUserOverride")],
+                         ids=["only-tz", "only-default-app", "only-the-flag", "no-time-zone"])
+def test_one_missing_key_does_not_make_a_setting_unreported(sent):
+    # The three go together when Splunk withholds them; a version that merely leaves out an unset
+    # time zone must not lock the fields for a full admin.
+    content = withheld_content()
+    values = {"tz": "", "defaultApp": "launcher", "defaultAppIsUserOverride": False}
+    content.update((key, values[key]) for key in sent)
+    m = model({"u": content})
+    assert (row(m, "u")["tz"], row(m, "u")["defaultApp"]) == ("", "")
+
+
+@pytest.mark.parametrize("field", ["tz", "defaultApp"])
+def test_a_change_may_be_based_on_a_setting_that_was_not_reported(field):
+    plan = users_core.parse_changes([setting("u", field, "", None)], KNOWN)
+    assert plan["u"]["settings"][field] == ("", None)
+
+
+@pytest.mark.parametrize("field", ["realname", "email"])
+def test_only_the_time_zone_and_default_app_can_have_been_unreported(field):
+    refused([setting("u", field, "", None)], "previous")
+
+
+@pytest.mark.parametrize("field", ["tz", "defaultApp"])
+def test_leaving_previous_out_is_not_saying_the_setting_was_unreported(field):
+    refused([{"user": "u", "field": field, "value": ""}], "previous")
+
+
+@pytest.mark.parametrize("field,now", [("tz", ""), ("tz", "Europe/London"), ("defaultApp", ""),
+                                       ("defaultApp", "search")])
+def test_a_change_based_on_unreported_is_refused_once_splunk_reports_the_setting(field, now):
+    extra = {field: now, "defaultAppIsUserOverride": bool(field == "defaultApp" and now)}
+    gateway = FakeGateway({"u": user_content(**extra), "v": user_content()})
+    result = users_core.submit_changes(gateway, [
+        setting("u", field, "UTC" if field == "tz" else "launcher", None), setting("u", "realname", "Una", ""),
+        setting("v", "realname", "Vee", "")])
+    assert gateway.writes == [("v", {"realname": "Vee"})]
+    assert result["results"][0] == {"user": "u", "status": "error", "message":
+                                    "Changed elsewhere since the page loaded: %s. Reload and try again." % field}
+
+
+@pytest.mark.parametrize("fields,words", [
+    (("tz",), "time zone"), (("defaultApp",), "default app"), (("defaultApp", "tz"), "default app and time zone")])
+def test_a_change_based_on_a_value_splunk_no_longer_reports_saves_nothing_for_that_user(fields, words):
+    gateway = FakeGateway({"u": withheld_content(), "v": user_content()})
+    # "" is what the page loaded for an unset setting: without the refusal Splunk's own error answers.
+    changes = [setting("u", field, "UTC" if field == "tz" else "search", "") for field in fields]
+    result = users_core.submit_changes(gateway, changes + [
+        role_change("u", "power"), setting("u", "realname", "Una", ""), setting("v", "realname", "Vee", "")])
+    assert gateway.writes == [("v", {"realname": "Vee"})]
+    assert result["results"][0] == {
+        "user": "u", "status": "error", "message":
+        "Nothing was saved for this user: Splunk no longer reports their %s to your account." % words}
+    assert (result["updated"], result["failed"]) == (1, 1)
+
+
+@pytest.mark.parametrize("field,value", [("tz", "UTC"), ("tz", ""), ("defaultApp", "search"),
+                                         ("defaultApp", "")])
+def test_a_change_based_on_unreported_goes_to_splunk_while_it_is_still_unreported(field, value):
+    # There is nothing to compare with, so it is never "unchanged", an empty value included.
+    gateway = FakeGateway({"u": withheld_content()})
+    result = users_core.submit_changes(gateway, [setting("u", field, value, None),
+                                                 setting("u", "realname", "Una", "")])
+    assert gateway.writes == [("u", {field: value, "realname": "Una"})]
+    assert (result["updated"], result["unchanged"]) == (1, 0)
+
+
+def test_splunks_refusal_of_an_unreported_setting_is_the_users_result():
+    class NoSuchArgument(FakeGateway):
+        def update_user(self, name, postargs):
+            raise core.GatewayError('Argument "tz" is not supported by this handler.', status=400)
+
+    result = users_core.submit_changes(NoSuchArgument({"u": withheld_content()}),
+                                       [setting("u", "tz", "UTC", None)])
+    assert result["results"][0]["message"] == 'Argument "tz" is not supported by this handler.'
+    assert result["failed"] == 1

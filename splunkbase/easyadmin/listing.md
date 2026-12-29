@@ -258,7 +258,9 @@ has each user's full name, email, time zone, default app and last sign-in, an
 **Unlock** box on locked-out users and a **Require a new password** box. A value
 can be copied from one user, newly typed or already saved, to the users you
 tick; a badly formed time
-zone or email address is marked at the field and is not saved or copied. A filter keeps the
+zone or email address is marked at the field and is not saved or copied. Where Splunk does not tell
+your account a user's time zone and default app (seen for an account with `edit_user` but not
+`admin_all_objects`, on 10.6.1), those two cells read `not reported` and cannot be changed. A filter keeps the
 users who have not signed in for a number of days. Everything staged is saved at
 once. It needs the `edit_user` capability to save, cannot create or delete users
 or set passwords, and lists any user that is not a native Splunk user read-only.
@@ -278,8 +280,10 @@ filters, and is open to read-only users.
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
   user's saved roles give, also for a user with an app of their own (blank if one
   of that user's roles is not in the page's role list, or while Splunk still runs
-  the previous version of the app's endpoint). Both are blank for a user Splunk
-  reports no default app for. Before 1.54.1, `defaultApp (from roles)` held the
+  the previous version of the app's endpoint). Where Splunk does not report a
+  user's time zone and default app to your account, `tz` and `defaultApp` read
+  `not reported` (they were blank before 1.61.0) and
+  `defaultApp (from roles)` is blank: the app they get is not known. Before 1.54.1, `defaultApp (from roles)` held the
   user's own app for users with one: a script that wants the app a user gets should
   read `defaultApp` first, and this column when `defaultApp` is blank.
 
