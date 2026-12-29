@@ -601,6 +601,11 @@ failure lasts. A window may be repeated but is never lost. The end-of-run line g
 * A response that is not JSON (or holds an integer of more than 4300 digits, which
   Python 3.11 and later refuse to parse) is indexed as one raw event, even when
   `data_field` is set.
+* An answer that was cut off (fewer bytes than its `Content-Length`, or a
+  chunked one without its end) is not indexed, not even the part that arrived:
+  it fails as a closed connection does (see "Retries"). An answer that declares
+  no length and is not chunked ends where the server closes the connection, so
+  a cut in one cannot be seen.
 * The event time is the time the run ended (`${latest}`). Time fields inside a
   record are not read.
 * The source is `restcollector://<name>`; the sourcetype is `restcollector`
@@ -830,9 +835,10 @@ checked when the input is saved (a message that names the setting) and on every 
 
 * **What is retried.** An answer whose status is in `retry_codes` (`429` and `503` by
   default), a request that timed out (once, whatever `retry_limit` is), and a connection that
-  was closed or reset before the response was complete. A 2xx answer is never retried, and
-  a 2xx code in `retry_codes` is refused when the input is saved. Every other status (a 400,
-  401, 404 or 500, for example) is an error at once.
+  was closed or reset before the response was complete (a cut-off answer, see "Results",
+  included). A 2xx answer that arrived whole is never retried, and a 2xx code in `retry_codes`
+  is refused when the input is saved. Every other status (a 400, 401, 404 or 500, for example)
+  is an error at once.
 * **What is never retried**: a TLS or certificate error (retrying cannot fix it, and it may
   mean someone is intercepting the connection), a host name that does not resolve, a refused
   connection, a redirect that is refused, and a response over the size limit.
@@ -859,8 +865,9 @@ checked when the input is saved (a message that names the setting) and on every 
   HTTP 503; retry 1 of 5 in 1.0 s` (or `timed out`, or `lost its connection`; the request is
   `discover_url` or `login_url` for those). A run that succeeded after retries says so in its
   summary line (`GET 3 records, 2 retries in 5.1 s`).
-* **A reset POST may be sent twice**, because the input cannot know whether the server saw the
-  first one. Set `retry_connection_reset = false` for an API that cannot take that.
+* **A POST may be sent twice** when its connection is lost: the server may have acted on the
+  first one (after a cut-off answer it has at least received it). Set
+  `retry_connection_reset = false` for an API that cannot take that.
 * **Stopping.** When the input process receives SIGTERM it stops: a wait ends at once, a request
   that is on the wire is abandoned, no further request is made and the page being written is
   finished. The run logs one WARNING (`stopped: Splunk asked the input to stop; the time range was
@@ -1024,6 +1031,8 @@ endpoint refuses them too, with HTTP 403).
 * What is shown is what the server hid secrets in (see below), drawn as text. How to fix names the
   section of the form to look at: the one holding the setting a message names, the account on the
   Configuration page for a failed sign-in, Retries for a busy API, Pagination from the second page on.
+  For a connection that closed before the whole answer arrived it names no section: it says to check
+  the API, and any proxy or load balancer between it and Splunk.
 * When a setting changes after a result is shown, a note over the result says it is out of date.
 
 
@@ -1068,7 +1077,7 @@ The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or wh
 `collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
-`response` (`status`, `elapsed_ms` and `headers`; none when no answer came) and an `error` in the
+`response` (`status`, `elapsed_ms` and `headers`; none when no whole answer came) and an `error` in the
 same fixed words as the log, except for a request the test's limit ended (see Time). A 4xx or 5xx
 answer has both its response and an error.
 
@@ -1100,12 +1109,47 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
-   In such a pair a `,`, `;`, `&`, `}`, `]`, `<` or `>` in a value that is not in quotes can end it
-   too, and what follows is then shown: all of a value that begins with one. A value on
-   the line after its name is shown.
+   Every such name counts, also one that follows another on the same line (`Error: password: abc` is
+   shown as `Error: password: ********`), and one nested in another in several lines of JSON or in
+   JSON that is not quite valid. In a tag, so does an attribute of such a name, with a namespace
+   prefix or without one, to the end of the text when its quote is never closed
+   (`<wsse:User wsse:Password="abc"/>` is shown as `<wsse:User wsse:Password="********"/>`);
+   `xmlns:token="urn:x"`, which names a namespace, is shown.
 
-   In text that is neither JSON nor a form, all that an XML element of a sensitive name holds is one
-   `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
+   A list or an object behind such a name is hidden whole, also as Python, JavaScript or Java writes one:
+   `{'token': {'a': b'x', 'b': 'y'}, 'user': 'bob'}` is shown as `{'token': ********, 'user': 'bob'}`,
+   and `Session(token=Token(id=5, key='x'), user='bob')` as `Session(token=********, user='bob')`.
+   When its bracket is never closed, all that follows is hidden, since that cannot be told from an
+   answer that was cut off; so it is when a name and its value are both in quotes and the value's never
+   end. After `=`, brackets behind a value and a space are not part of it: `token=abc (code=401)` is
+   shown as `token=******** (code=401)`. A value after `=>`, as Ruby, Perl and PHP print it, is hidden too:
+   `"password" => "abc"` is shown as `"password" =********`. So is one behind a name in square
+   brackets, as PHP's `print_r` and `var_dump` print it: `[password] => abc` is shown as
+   `[password] => ********`, to the end of the line, and a list or an object there whole. Of a
+   `print_r` value of several lines only the first is hidden.
+
+   A password may hold `,`, `;`, `&`, `}`, `]`, `<` or `>`, so in a value that is not in quotes these
+   are hidden with it, also at its start. The value ends early only where what follows is clearly
+   something else:
+
+   - another field, a name with its `:` or `=`, after `,`, `;` or `&` (or `&amp;`, `&#38;`, `&#x26;`):
+     `{password: abc, user: x}` is shown as `{password: ********, user: x}`;
+   - a closing tag or `<br>`, as in `<b>password: abc</b>`;
+   - a `}` or `]` that closes a bracket opened before the name, followed by a space or the end of
+     the text (a `,`, `;` or `.` may come between), a closing tag, or another field or bracket, as in
+     `[password: abc] logged in`;
+   - the `>` of a tag the name stands in, as in `<r password=abc>`.
+
+   So a remark after the value on the same line is hidden with it (`password: abc, see the guide` is
+   shown as `password: ********`). A password that itself reads like one of the cases above is cut
+   there, and what follows is shown: of `password: ab&user=cd` the `&user=cd` stays. The same goes
+   for a password with a closing tag or `<br>` in it, and inside brackets for one with a `}` or `]`
+   in the places above (`{password: ab} cd}` is shown as `{password: ********} cd}`).
+   A value on the line after its name is shown, unless the name is in double quotes and followed by
+   `:`, as in JSON, or is followed by `=>` (for a name in square brackets, only as `var_dump` prints it).
+
+   In text that is neither JSON nor a form (and in XML carried inside JSON, see below), all that an
+   XML element of a sensitive name holds is one `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
    field of that name hides all it holds. A namespace prefix is not part of the element's name
    (`<s:Token>` is a `Token`). `<token><value>abc</value></token>` is shown as `<token>********</token>`, and a
    list inside `<tokens>` is hidden whole. The element's own opening tag, attributes included, is
@@ -1124,11 +1168,39 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
    element inside another sensitive element ends with that one, and what follows is shown.
 
+   A string of a JSON body or sample record (a value or a field's name) is read for the same names,
+   since APIs often wrap JSON, XML or a log line in one:
+
+   - **JSON text** in the string: the whole value of a field of such a name is `********`, whether it
+     is text, a number, a list or an object. `{"payload":"{\"password\":\"abc\",\"id\":5}"}` is shown as
+     `{"payload": "{\"password\":\"********\",\"id\":5}"}`. JSON packed into further strings is read
+     up to eight strings deep; below that, a string that holds more escaped text is hidden whole.
+   - **A `name: value` or `name=value` pair**, by the rules above: `{"note":"Error: password: abc"}`
+     is shown as `{"note": "Error: password: ********"}`. Words after such a name cannot be told from
+     a value, so `{"error":"Invalid token: expired"}` is shown as
+     `{"error": "Invalid token: ********"}`. A link keeps its own rule (below), so
+     `?token=abc&page=2` still shows `page=2`.
+   - **XML**, as an API that wraps XML or SOAP in JSON sends it. All that a sensitive element holds
+     is `********`, and so is the value of a sensitive attribute of any tag:
+     `{"payload":"<r password=\"abc\"><token>def</token></r>"}` is shown as
+     `{"payload": "<r password=\"********\"><token>********</token></r>"}`. The attribute's value may
+     be in double quotes, single quotes or none. An element that is never closed, or an attribute
+     whose quote is never closed, is hidden to the end of that string, and the document's other
+     fields stay readable. So `send <token> as a header` in such a string is shown as
+     `send <token>********`, and in `<token>=abc&page=2` all that follows the tag is hidden.
+
+   XML written with `&lt;` and `&gt;` is not read as XML, and JSON inside a percent-encoded form value
+   is not read as JSON. A body that is not one JSON document (several lines of JSON, or nearly valid
+   JSON) is read by the rules for plain text as well, so an element or an attribute's quote that is
+   never closed there can hide all the rest of the body.
+
    The same names are looked for in the parameters of a link held in a URL, a request body, a
    sample record, or a message or note (which can name a discovered item that is a link): in a JSON value or field name, a form value, XML or plain text, a full or relative
    link or what follows its `#`, also percent-encoded inside another parameter
    (`next=https%3A%2F%2F...`). Only the parameter's value is `********`, so
-   `/items?page=2&access_token=********` can still be read. The value ends at the next `&`, `;` or
+   `/items?page=2&access_token=********` can still be read. In plain text or XML the `name=value`
+   rule above can read the parameter as well and hide more: `GET /x?token=abc&flag` is shown as
+   `GET /x?token=********`. The link's value ends at the next `&`, `;` or
    `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
    that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
    with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing
@@ -1752,6 +1824,15 @@ objects, so event_fields and response_headers were not added to them` (the API a
 with an array of plain values): neither setting changes such an event. Or it logged `event_fields:
 <field> was left out of N event(s): position P: <reason>`: that template failed for those events.
 Check it with **Test**, which shows the same lines under its messages, or turn the setting off.
+
+**"the connection was closed before the response was complete".** The API, or something between
+it and Splunk such as a proxy or load balancer, closed the connection early: the answer had fewer
+bytes than its `Content-Length`, a chunked answer had no end, or no answer came at all. Nothing of
+that answer is indexed. It is retried (`retry_connection_reset`), and when the retries are used up
+the run fails and the time range does not move, so the next run covers it again; pages already
+indexed stay indexed. If it happens on every run, look at the API's side: an API that declares a
+longer `Content-Length` than it sends fails this way every time, and no setting accepts such an
+answer.
 
 **Certificate errors.** The line is `collector orders: failed: the TLS connection failed or the
 server's certificate was not trusted; check the certificate chain and the host name`. It is never

@@ -169,6 +169,47 @@ def test_a_token_in_a_link_of_a_record_is_hidden_and_the_rest_of_the_link_shown(
     assert marker not in json.dumps(answer)
 
 
+def test_xml_carried_in_a_json_string_is_shown_with_its_secrets_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcxml")
+    xml = '<r id="5" password="%s two"><token>%s</token></r>' % (marker, marker)
+    shown = '<r id="5" password="%s"><token>%s</token></r>' % (MASK, MASK)
+    # The mock echoes the request headers as a JSON object: with them as the record, the XML of a
+    # header is a string inside JSON, and so it is in the JSON body that is sent.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Doc", "value": xml},
+                                       {"name": "X-Cut", "value": "<r><password>%s" % marker}]),
+        "collect_body": json.dumps({"payload": xml, "help": "send <token> as a header", "id": 7})})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert json.loads(sent["request"]["body"]) == \
+        {"payload": shown, "help": "send <token>%s" % MASK, "id": 7}, sent["request"]
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-doc"] == shown and record["x-cut"] == "<r><password>%s" % MASK, record
+    assert marker not in json.dumps(answer)
+
+
+def test_json_and_pairs_carried_in_a_json_string_are_shown_with_their_secrets_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcjson")
+    doc = json.dumps({"password": "%s two" % marker, "id": 5})
+    note = "login failed: password: %s" % marker
+    shown = {"doc": '{"password": "%s", "id": 5}' % MASK, "note": "login failed: password: %s" % MASK}
+    # The mock echoes the request headers as a JSON object: with them as the record, the text of a
+    # header is a string inside JSON, and so it is in the JSON body that is sent.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Doc", "value": doc}, {"name": "X-Note", "value": note}]),
+        "collect_body": json.dumps({"doc": doc, "note": note, "id": 7})})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert json.loads(sent["request"]["body"]) == dict(shown, id=7), sent["request"]
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-doc"] == shown["doc"] and record["x-note"] == shown["note"], record
+    assert marker not in json.dumps(answer)
+
+
 def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_url, splunk):
     from splk.sandbox import new_name
     marker = new_name("rccut")
@@ -183,6 +224,21 @@ def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_u
     [sent] = answer["exchanges"]
     assert sent["request"]["body"] == shown, sent["request"]
     assert [r["text"] for r in answer["records"]] == ['"' + shown], answer["records"]
+    assert marker not in json.dumps(answer)
+
+
+def test_a_password_that_starts_with_and_holds_separators_is_hidden_whole(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcsep")
+    shown = "user=bob password=%s id=5" % MASK
+    # The mock echoes the body as a JSON string, so the record is read as text too.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": "user=bob password=&%s;<%sx id=5" % (marker, marker)})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["body"] == shown, sent["request"]
+    assert [r["text"] for r in answer["records"]] == ['"%s"' % shown], answer["records"]
     assert marker not in json.dumps(answer)
 
 

@@ -22,7 +22,7 @@ import restcollector_statecore as sc
 import restcollector_testrun as tr
 import restcollector_testruncore as tc
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
-    API, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, env, page_reply)
+    API, CUT_OFF, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, cut_off, env, page_reply)
 
 STANZA = "restcollector://tested"
 MASK = tc.MASK
@@ -249,6 +249,31 @@ def test_a_401_signs_in_again_and_both_sign_ins_show(env):
 def test_a_missing_secret_is_a_failed_test_with_the_fixed_text(env):
     result = go(Transport(), secrets={}, account={"authentication": "basic", "username": "alice"})
     assert result["ok"] is False and "no password stored" in result["message"]
+
+
+def test_a_test_says_an_answer_was_cut_off_and_marks_the_retry(env):
+    result = go(Transport(cut_off(b"order 1 shi", "text/plain"), records(1)))
+    assert result["ok"] is True and result["records_total"] == 1
+    assert reasons(result) == [("collect", 1, 0, None), ("collect", 1, 1, 200)]
+    assert result["exchanges"][0]["error"] == CUT_OFF
+
+
+def test_a_test_of_an_answer_cut_off_fails_and_shows_no_record_of_it(env):
+    result = go(Transport(cut_off(b"order 1 shi", "text/plain")), {"retry_type": "disabled"})
+    assert result["ok"] is False and result["message"] == CUT_OFF
+    assert result["records"] == [] and result["records_total"] == 0
+    assert "order 1" not in json.dumps(result)
+
+
+def test_a_cut_off_sign_in_answer_is_asked_for_again_and_its_token_never_shown(env):
+    token = "tok-Zq81xYv"
+    transport = Transport(cut_off(b'{"data": {"token": "tok-Zq81', "application/json"),
+                          Reply(json.dumps({"data": {"token": token}}).encode()), records(1))
+    result = go(transport, secrets={"password": "p4ss-w0rd/9z"}, account=LOGGED)
+    assert result["ok"] is True, result["message"]
+    assert [(e["stage"], e["retry"], e["error"]) for e in result["exchanges"]] == [
+        ("authentication", 0, CUT_OFF), ("authentication", 1, None), ("collect", 0, None)]
+    assert "tok-Zq81" not in json.dumps(result)
 
 
 # ----------------------------------------------------------- time limit
@@ -740,6 +765,39 @@ def test_an_xml_answer_that_nests_a_secret_shows_none_of_it_in_its_sample_or_the
                 {"collect_method": "post_with_body", "collect_body": body})
     assert result["records"][0]["text"] == "<r><token>%s</token><id>5</id></r>" % MASK
     assert result["exchanges"][0]["request"]["body"] == "<q><client_secret>%s</client_secret><id>5</id></q>" % MASK
+    assert "SECRET-" not in json.dumps(result)
+
+
+def test_xml_in_a_json_string_shows_no_secret_in_its_sample_or_the_request_body(env):
+    answer = [{"payload": "<r><password>SECRET-element</password><id>5</id></r>",
+               "envelope": '<r password="SECRET-attribute, two" n="2"/>', "cut": "<r><token>SECRET-cut", "id": 7}]
+    body = json.dumps({"payload": "<q><client_secret>SECRET-in-body</client_secret></q>",
+                       "envelope": "<q token='SECRET-body-attribute'/>"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {
+        "payload": "<r><password>%s</password><id>5</id></r>" % MASK,
+        "envelope": '<r password="%s" n="2"/>' % MASK, "cut": "<r><token>%s" % MASK, "id": 7}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "payload": "<q><client_secret>%s</client_secret></q>" % MASK, "envelope": "<q token='%s'/>" % MASK}
+    assert "SECRET-" not in json.dumps(result)
+
+
+def test_json_and_pairs_in_a_json_string_show_no_secret_in_its_sample_or_the_request_body(env):
+    inner = json.dumps({"password": "SECRET-inner, two", "tokens": ["SECRET-list"], "id": 5})
+    answer = [{"payload": inner, "log": "login failed for bob password=SECRET-pair id=5",
+               "twice": json.dumps({"m": '{"client_secret": "SECRET-twice"}'}), "id": 7}]
+    body = json.dumps({"payload": inner, "note": "Error: password: SECRET-note"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    shown = json.dumps({"password": MASK, "tokens": "%s", "id": 5}).replace('"%s"', MASK)
+    assert json.loads(result["records"][0]["text"]) == {
+        "payload": shown, "log": "login failed for bob password=%s id=5" % MASK,
+        "twice": json.dumps({"m": '{"client_secret": "%s"}' % MASK}), "id": 7}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "payload": shown, "note": "Error: password: %s" % MASK}
     assert "SECRET-" not in json.dumps(result)
 
 

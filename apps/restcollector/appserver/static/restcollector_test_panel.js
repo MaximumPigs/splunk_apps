@@ -50,6 +50,9 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
     // The server's sentence when the 25-second limit ended a run (testruncore.LIMIT_NOTE); a unit test holds
     // this copy to the server's.
     var LIMIT_PATTERN = /^The test stopped at its [0-9]+-second limit\.$/;
+    // A request's error when the connection closed before the whole answer (core.describe_error); a unit
+    // test holds this copy to the server's too.
+    var CLOSED_EARLY = 'the connection was closed before the response was complete';
     var STAGE_LABELS = { authentication: 'Authentication', discover: 'Discover', collect: 'Collect' };
 
     // ---------------------------------------------------------------- times (pure)
@@ -265,6 +268,11 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
                 'Latest, or check that the API answers quickly.';
         }
         var exchange = lastFailing(answer);
+        // Before the rest: the server was reached and no credential was judged, so neither is what to check.
+        if (exchange && exchange.error === CLOSED_EARLY) {
+            return 'The connection closed before the whole answer arrived. Test again; if it keeps happening, ' +
+                'check the API, and any proxy or load balancer between it and Splunk.';
+        }
         if (exchange && exchange.stage === 'authentication') {
             return 'Check the account ' + (account ? '"' + account + '" ' : '') + 'on the Configuration page: its ' +
                 'credentials and sign-in URL.';

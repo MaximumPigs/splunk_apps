@@ -188,9 +188,9 @@ stop_on_empty_results = <boolean>
 # ----------------------------------------------------------------- retries
 #
 # One retry policy serves every request of a collector: collect, discover and the
-# sign-in. A 2xx answer is never retried. TLS and certificate errors, an unknown
-# host and a refused connection are never retried. Each setting is checked when the
-# input is saved and on every run.
+# sign-in. A 2xx answer that arrived whole is never retried. TLS and certificate
+# errors, an unknown host and a refused connection are never retried. Each setting is
+# checked when the input is saved and on every run.
 
 retry_type = backoff | static | disabled
 * backoff: the wait before retry n is retry_interval_ms times retry_multiplier to
@@ -231,7 +231,9 @@ retry_connection_timeout = <boolean>
 
 retry_connection_reset = <boolean>
 * A connection closed or reset before the response was complete is retried, up
-* to retry_limit. A POST that was reset may be sent twice. Default: true.
+* to retry_limit. An answer with fewer bytes than its Content-Length, or a
+* chunked one without its end, is such a connection. A POST may then be sent
+* twice. Default: true.
 
 # ------------------------------------------------------------- saved state
 #

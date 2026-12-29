@@ -5,11 +5,13 @@ import ssl
 import urllib.error
 import urllib.request
 import urllib.response
+from http.client import HTTPResponse, IncompleteRead
 
 import pytest
 
 import restcollector_core as core
 import restcollector_http as http
+import restcollector_retrycore as retry
 
 
 def prepared(url="https://a.example.test/x", method="GET", headers=(("X-Key", "secret-key"),), body=None):
@@ -197,6 +199,85 @@ def test_a_server_that_trickles_is_stopped_by_the_overall_deadline():
     stream = Stream([b"x"] * 50)
     with pytest.raises(TimeoutError):
         http.fetch(prepared(), 5, OneShot(stream), clock=lambda: next(ticks))
+
+
+# ------------------------------------------------------- a cut-off answer
+
+class _Wire:
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, *_args):
+        return io.BytesIO(self.data)
+
+
+def wire_reply(body=b"", headers=("Content-Length: 500",), status="200 OK", method="GET"):
+    """A real ``http.client.HTTPResponse`` read from these bytes and then a closed connection, as
+    urllib hands one to ``fetch``. A scripted stream has no count of the bytes still to come."""
+    head = "".join("%s\r\n" % line for line in ("HTTP/1.1 " + status,) + tuple(headers))
+    response = HTTPResponse(_Wire(head.encode("latin-1") + b"\r\n" + body), method=method)
+    response.begin()
+    return response
+
+
+@pytest.mark.parametrize("body, length, missing", [
+    (b'{"token": "tok-Zq81', 500, 481),  # part of the body
+    (b"", 500, 500),                     # the headers only
+    (b"abc", 4, 1),                      # one byte short
+])
+def test_an_answer_shorter_than_its_content_length_is_a_closed_connection(body, length, missing):
+    response = wire_reply(body, ["Content-Length: %d" % length])
+    with pytest.raises(IncompleteRead) as caught:
+        http.fetch(prepared(), 5, OneShot(response))
+    assert response.isclosed()
+    # Nothing of the answer travels with the error: it may hold a token no mask knows yet.
+    assert (caught.value.partial, caught.value.expected) == (b"", missing)
+    assert core.describe_error(caught.value) == "the connection was closed before the response was complete"
+    assert retry.classify(caught.value) == "reset"
+
+
+@pytest.mark.parametrize("body", [
+    b"",                           # the headers only
+    b"5\r\nab",                    # inside a chunk
+    b"3\r\nabc\r\n",               # between two chunks
+    b"3\r\nabc\r\n5",              # inside the size of the next one
+])
+def test_a_chunked_answer_without_its_end_is_a_closed_connection(body):
+    response = wire_reply(body, ["Transfer-Encoding: chunked"])
+    with pytest.raises(IncompleteRead) as caught:
+        http.fetch(prepared(), 5, OneShot(response))
+    assert response.isclosed() and retry.classify(caught.value) == "reset"
+
+
+@pytest.mark.parametrize("length", ["9" * 5000, "0" * 5000 + "101"], ids=["nines", "zeros first"])
+def test_a_declared_length_too_long_to_convert_is_over_the_cap(length):
+    """int() refuses more than 4300 digits on Python 3.11 and later (and on patched older ones)."""
+    with pytest.raises(core.ResponseTooLarge):
+        http.fetch(prepared(), 5, OneShot(wire_reply(b"abc", ["Content-Length: " + length])), cap=100)
+
+
+@pytest.mark.parametrize("answer, body", [
+    (dict(body=b"ok", headers=["Content-Length: 2"]), b"ok"),
+    (dict(body=b"", headers=["Content-Length: 0"]), b""),
+    (dict(body=b"okay", headers=["Content-Length: 2"]), b"ok"),  # what was declared, as before
+    (dict(body=b"until the close", headers=[]), b"until the close"),
+    (dict(body=b"", headers=[]), b""),
+    # A length that is no number declares nothing: there is nothing to hold the body to.
+    (dict(body=b"abc", headers=["Content-Length: 500, 500"]), b"abc"),
+    (dict(body=b"abc", headers=["Content-Length: -5"]), b"abc"),
+    (dict(body=b"abc", headers=["Content-Length: \u00b2"]), b"abc"),  # a digit to isdigit(), not to int()
+    (dict(body=b"abc", headers=["Content-Length: " + "0" * 5000 + "3"]), b"abc"),
+    (dict(body=b"3\r\nabc\r\n0\r\n\r\n", headers=["Transfer-Encoding: chunked"]), b"abc"),
+    # Chunked framing decides, whatever a Content-Length beside it says.
+    (dict(body=b"3\r\nabc\r\n0\r\n\r\n", headers=["Transfer-Encoding: chunked", "Content-Length: 500"]),
+     b"abc"),
+    # Answers that have no body, whatever length they declare.
+    (dict(method="HEAD"), b""),
+    (dict(status="204 No Content"), b""),
+    (dict(status="304 Not Modified"), b""),
+])
+def test_an_answer_that_is_not_short_of_a_declared_length_is_accepted(answer, body):
+    assert http.fetch(prepared(), 5, OneShot(wire_reply(**answer))).body == body
 
 
 # ------------------------------------------------------------- redirects

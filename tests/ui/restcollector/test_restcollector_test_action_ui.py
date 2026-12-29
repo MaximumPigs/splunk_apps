@@ -10,6 +10,7 @@ axe scan of the UX audit is run on it, since ``ux.toml`` states can only click a
 Everything made is a ``splktest_`` object. The only request that leaves Splunk is to the mock API.
 """
 
+import json
 import os
 import secrets
 
@@ -43,6 +44,11 @@ def add_paged_collector(page, mock, marker):
     page.locator(ROOT + " .rc-add").click()
     expect(page.locator(ROOT + " .rc-form-title")).to_have_text("Add a collector")
     page.locator("#rc-f-collect_url").fill("%s/records?total=70&limit=30&m=%s" % (mock, marker))
+    follow_next_url(page)
+
+
+def follow_next_url(page):
+    """In the open form: the records under ``items``, the next page from ``next_url``."""
     page.locator("#rc-f-data_field").fill("items")
     page.locator("#rc-f-pagination_type").select_option("response_body")
     page.locator("#rc-f-response_attribute").fill("next_url")
@@ -116,23 +122,29 @@ def test_a_failing_collector_shows_each_retry_what_failed_and_how_to_fix_it(coll
 
 def test_an_api_slower_than_the_test_is_cut_at_25_seconds_and_splunk_web_passes_on_why(open_view, mock, shot,
                                                                                        page_log):
-    """The mock answers after 25 s and ``request_timeout`` allows 300. The page must show the test's own
-    answer, not an error of Splunk Web, which gives up on a call to splunkd after about 30 s."""
+    """Each page takes the mock 15 s and ``request_timeout`` allows 300: page 1 answers and page 2 gets only
+    the time left, 5 s short of what it needs (one request as long as the limit would pass or be cut by
+    chance). The page must show the test's own answer, not an error of Splunk Web, which gives up on a call
+    to splunkd after about 30 s."""
     page = open_view(APP, VIEW, ready=READY)
     page.locator(ROOT + " .rc-add").click()
-    page.locator("#rc-f-collect_url").fill("%s/delay/25?total=2" % mock)
+    page.locator("#rc-f-collect_url").fill("%s/delay/15?total=10&limit=3" % mock)
+    follow_next_url(page)
     page.locator("#rc-f-request_timeout").fill("300")
     page.locator(SECTION + " .rc-test").click()
     expect(page.locator(SECTION + " .rc-test-banner")).to_have_text(BANNER, timeout=40000)
     shot(page, "test-run-time-limit")
     expect(page.locator(SECTION + " .rc-test-cut-title")).to_have_text("The test was cut short:")
     expect(page.locator(SECTION + " .rc-test-cuts li")).to_have_text(["The test stopped at its 25-second limit."])
-    failure = "The test failed: the server did not answer before the test's 25-second limit"
+    failure = "The test failed: page 2: the server did not answer before the test's 25-second limit"
     expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text(failure)
     expect(page.locator(SECTION + " .rc-test-fix")).to_have_text(
         "How to fix: The API did not finish within the test's 25 seconds. Test a shorter range with Earliest "
         "and Latest, or check that the API answers quickly.")
     expect(page.locator(ROOT + " .rc-alert.rc-on .rc-alert-text")).to_have_text(failure)
+    # Page 1 answered and is kept; page 2 is the request the limit ended.
+    expect(page.locator(SECTION + " .rc-exchange")).to_have_count(2)
+    expect(page.locator(SECTION + " .rc-test-heading").nth(1)).to_have_text("Records that would be indexed: 3 of 3 shown")
     expect(page.locator(SECTION + " .rc-test-error")).to_have_text("")
     expect(page.locator(SECTION + " .rc-test")).to_be_enabled()
     page.once("dialog", lambda dialog: dialog.accept())
@@ -190,6 +202,28 @@ def test_the_keyboard_runs_a_test_and_opens_a_request(open_view, mock):
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(0)
     page.keyboard.press("Enter")
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(1)
+
+
+def test_an_answer_that_was_cut_off_says_to_check_the_api_not_the_urls_host(open_view, mock, shot):
+    """The mock cannot close a connection part way, so the test endpoint's reply is scripted here, in the
+    words a test run of a cut-off answer gives (tests/test_restcollector_testrun.py)."""
+    closed = "the connection was closed before the response was complete"
+    sent = {"method": "GET", "url": mock + "/records", "headers": [], "body": None, "truncated": []}
+    reply = {"ok": False, "message": closed, "range": {"earliest": 1700000000, "latest": 1700000060},
+             "exchanges": [{"stage": "collect", "setting": "collect_url", "item": None, "page": 1, "retry": 0,
+                            "request": sent, "response": None, "error": closed}],
+             "records": [], "records_total": 0, "notes": [], "cut_short": [], "messages": []}
+    page = open_view(APP, VIEW, ready=READY)
+    page.route("**/services/restcollector/testrun*",
+               lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(reply)))
+    add_paged_collector(page, mock, "mk" + secrets.token_hex(4))
+    run_test(page)
+    shot(page, "test-run-cut-off")
+    expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text("The test failed: " + closed)
+    expect(page.locator(SECTION + " .rc-test-fix")).to_have_text(
+        "How to fix: The connection closed before the whole answer arrived. Test again; if it keeps happening, "
+        "check the API, and any proxy or load balancer between it and Splunk.")
+    expect(page.locator(SECTION + " .rc-exchange-error")).to_have_text(closed)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])

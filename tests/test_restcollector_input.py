@@ -17,6 +17,7 @@ import restcollector_core as core
 import restcollector_discovercore as discovercore
 import restcollector_paginationcore as pagination
 import restcollector_retrycore as retry
+from test_restcollector_http import wire_reply
 
 STANZA = "restcollector://my_collector"
 HOST = "secret-host.example.test"
@@ -2239,3 +2240,49 @@ def test_stream_events_reads_each_collectors_secrets_from_its_own_accounts_realm
     # input's own session
     uri = "https://127.0.0.1:8089"
     assert built == [("secret", uri, "sk", "a1"), ("account", uri, "sk"), ("secret", uri, "sk", "a2")]
+
+
+# ------------------------------------------------------- a cut-off answer
+
+CUT_OFF = "the connection was closed before the response was complete"
+
+
+def cut_off(body, content_type):
+    """An answer whose connection closed after ``body``, short of the 500 bytes it declared."""
+    return wire_reply(body, ["Content-Type: %s" % content_type, "Content-Length: 500"])
+
+
+@pytest.mark.parametrize("content_type, part, whole", [
+    ("text/plain", b"order 1 shipped\norder 2 shi", b"order 1 shipped\norder 2 shipped"),
+    ("application/xml", b"<orders><order>1</order><order>", b"<orders><order>1</order></orders>"),
+])
+def test_an_answer_cut_off_is_asked_for_again_and_only_the_whole_one_is_indexed(env, content_type, part, whole):
+    transport = Transport(cut_off(part, content_type), Reply(whole, content_type=content_type))
+    ok, writer = run(env, transport)
+    assert ok and len(transport.requests) == 2
+    assert [e.data for e in writer.events] == [whole.decode()]
+    assert "the collect_url request lost its connection; retry 1 of 5" in log_text(env)
+
+
+@pytest.mark.parametrize("params", [{"retry_connection_reset": "false"}, {"retry_limit": "0"},
+                                    {"retry_type": "disabled"}])
+def test_an_answer_cut_off_with_no_retry_indexes_nothing_and_keeps_the_range(env, params):
+    run(env, Transport(Reply()), now=NOW)
+    transport = Transport(cut_off(b"order 1 shi", "text/plain"))
+    ok, writer = run(env, transport, params, now=NOW + 60)
+    assert not ok and writer.events == [] and len(transport.requests) == 1
+    assert core.decode_state(open(state_file(env)).read()) == NOW
+    text = log_text(env)
+    assert "collector my_collector: failed: %s" % CUT_OFF in text and "order 1" not in text
+
+
+def test_a_cut_off_list_of_items_is_asked_for_again_not_collected_in_part(env):
+    transport = Transport(cut_off(b"alpha\nbra", "text/plain"), Reply(b"alpha\nbravo\n", content_type="text/plain"),
+                          Reply(b"[1]"), Reply(b"[2]"))
+    ok, writer = run(env, transport, {
+        "discover_type": "http_request", "discover_url": "https://%s/items" % HOST,
+        "discover_response_format": "text", "collect_url": "https://%s/records/${id}" % HOST})
+    assert ok and [e.data for e in writer.events] == ["1", "2"]
+    assert [request.full_url.rsplit("/", 1)[1] for request, _ in transport.requests] == [
+        "items", "items", "alpha", "bravo"]
+    assert "the discover_url request lost its connection; retry 1 of 5" in log_text(env)

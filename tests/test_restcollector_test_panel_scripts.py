@@ -286,6 +286,16 @@ def test_a_failed_test_says_what_failed_and_how_to_fix_it_and_still_shows_what_w
     assert page["active"]["classes"] == ["rc-test-title"]
 
 
+def test_an_answer_that_was_cut_off_points_at_the_connection_not_the_url(node, tmp_path):
+    closed = "the connection was closed before the response was complete"
+    failed = answer([exchange(status=None, error=closed)], ok=False, message=closed)
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": failed}})
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-test-fix") == [
+        "How to fix: The connection closed before the whole answer arrived. Test again; if it keeps happening, "
+        "check the API, and any proxy or load balancer between it and Splunk."]
+
+
 def test_a_new_test_clears_the_last_failure_and_closing_the_form_clears_what_a_test_said(node, tmp_path):
     failed = answer(ok=False, message="the server answered HTTP 503 to the collect_url request")
     page = drive(node, tmp_path, [TEST, TEST], post_answers={TESTRUN: [{"json": failed}, {"json": answer()}]})
