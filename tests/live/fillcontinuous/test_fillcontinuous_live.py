@@ -6,6 +6,7 @@ Input is synthesised with makeresults, so no index or seed data is needed.
 """
 
 import re
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -2397,3 +2398,93 @@ def test_a_quoted_name_with_a_comma_is_asked_for_as_one_field(search):
         _events() + " | rename widget as \"Region, Zone\" "
         "| fillcontinuous span=1h by \"Region, Zone\" | stats count")
     assert [row["count"] for row in rows] == ["6"], rows
+
+
+# ---------------------------------------------------------------------------
+# Rows added between events leave Splunk's own event fields empty (#459)
+# ---------------------------------------------------------------------------
+# Real events, one in every third minute of half an hour, so that at span=1m the
+# command adds the two minutes between each pair. The window is fixed when the
+# module is read and ends two minutes back, so two searches see the same events.
+
+_END = int(time.time()) // 60 * 60 - 120
+_SPARSE_EVENTS = (
+    "search index=_internal sourcetype=splunkd_access earliest=%d latest=%d "
+    "| eval minute=floor(_time/60) | where minute%%3=0 | dedup minute "
+    "| bin _time span=1m | fields - minute" % (_END - 1800, _END))
+
+
+def _real_and_added(search, spl):
+    """The two rows of a `stats ... by filled`, so that rows were added."""
+    rows = {row["filled"]: row for row in search(spl)}
+    assert set(rows) == {"0", "1"}, rows
+    return rows["0"], rows["1"]
+
+
+def test_rows_added_between_events_have_no_value_in_splunks_own_fields(search):
+    fields = ("source", "sourcetype", "index", "splunk_server", "punct", "linecount",
+              "date_minute")
+    real, added = _real_and_added(search, _SPARSE_EVENTS + (
+        " | fillcontinuous span=1m marker=filled by host | stats count %s "
+        "count(status) as status values(status) as statuses by filled"
+        % " ".join("count(%s) as %s" % (name, name) for name in fields)))
+    # The real events come back with all of them.
+    assert [real[name] for name in fields] == [real["count"]] * len(fields), real
+    assert [added.get(name) for name in fields] == ["0"] * len(fields), added
+    # A field extracted from the event's text is filled as before.
+    assert (added["status"], added["statuses"]) == (added["count"], "0"), added
+
+
+@pytest.mark.parametrize("field", ["source", "index"])
+def test_stats_by_an_event_field_counts_only_the_real_events(search, field):
+    """It reported a source and an index called 0 (up to 1.1.38)."""
+    events = search(_SPARSE_EVENTS + " | stats count by %s" % field)
+    filled = search(_SPARSE_EVENTS
+                    + " | fillcontinuous span=1m by host | stats count by %s" % field)
+    assert events and filled == events, filled
+
+
+def test_a_grouped_event_field_is_carried_onto_the_added_rows(search):
+    _, added = _real_and_added(search, _SPARSE_EVENTS + (
+        " | fillcontinuous span=1m marker=filled by source "
+        "| stats count count(source) as source count(index) as index by filled"))
+    assert (added["source"], added["index"]) == (added["count"], "0"), added
+
+
+def test_a_typed_fillvalue_does_not_bring_the_event_fields_back(search):
+    _, added = _real_and_added(search, _SPARSE_EVENTS + (
+        ' | fillcontinuous span=1m fillvalue="none" marker=filled by host '
+        "| stats count count(source) as source values(status) as status by filled"))
+    assert (added["source"], added["status"]) == ("0", "none"), added
+
+
+def test_fillnull_after_the_command_gives_an_event_field_a_value(search):
+    """The README's way to put one there."""
+    _, added = _real_and_added(search, _SPARSE_EVENTS + (
+        " | fillcontinuous span=1m marker=filled by host | fillnull value=0 source "
+        "| stats values(source) as source by filled"))
+    assert added["source"] == "0", added
+
+
+@pytest.mark.parametrize("before", [
+    "stats dc(source) as source by _time, host",
+    "table _time source host",
+    "fields - _raw _cd _indextime _bkt _serial _si _sourcetype",
+])
+def test_results_keep_the_fill_value_in_a_field_named_source(search, before):
+    _, added = _real_and_added(search, _SPARSE_EVENTS + (
+        " | %s | fillcontinuous span=1m marker=filled by host "
+        "| stats values(source) as source by filled" % before))
+    assert added["source"] == "0", added
+
+
+@pytest.mark.parametrize("before", [
+    "stats values(_raw) as _raw dc(source) as source by _time, host",
+    "table _time *",
+])
+def test_rows_that_still_carry_a_hidden_field_count_as_events(search, before):
+    """Unlike a table of named fields, table with * keeps the hidden ones."""
+    _, added = _real_and_added(search, _SPARSE_EVENTS + (
+        " | %s | fillcontinuous span=1m marker=filled by host "
+        "| stats count count(source) as source by filled" % before))
+    assert added["source"] == "0" and added["count"] != "0", added

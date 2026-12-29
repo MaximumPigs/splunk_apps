@@ -349,3 +349,26 @@ def test_the_published_texts_tell_a_day_typed_in_hours_from_a_d_span(path):
         assert "span=24h" in text and "aligntime=" in text, path
         # The rows cannot show their bin across both changes of a year either.
         assert "a gap that holds both changes of a year" in text, path
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS[:2], ids=["readme", "listing"])
+def test_the_published_texts_name_the_event_fields_left_empty(path):
+    """Item 459: the list is read from the code, so a name added there is owed here."""
+    from fillcontinuous_core import _EVENT_FIELDS
+    text = _flat(path)
+    for name in _EVENT_FIELDS:
+        said = "`date_*`" if name.startswith("date_") else "`%s`" % name
+        assert said in text, (path, name)
+    # table drops the hidden fields only when its fields are named.
+    for said in ("`tag::`", "`_raw`", "| fillnull value=0 source", "1.1.39",
+                 "`table` with the fields named", "`table _time *`"):
+        assert said in text, (path, said)
+
+
+@pytest.mark.parametrize("path", _CALENDAR_DOCS + [("apps", "fillcontinuous", "bin",
+                                                   "fillcontinuous.py")],
+                         ids=["readme", "listing", "searchbnf", "option help"])
+def test_the_published_texts_say_added_rows_between_events_leave_those_fields_empty(path):
+    text = _flat(path).replace("`", "")
+    assert "Splunk's own event fields" in text, path
+    assert "hold the fill value in fields such as index and source" not in text, path

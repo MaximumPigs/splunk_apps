@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.38.
+Last reviewed against app version 1.1.39.
 
 
 ===============================================================================
@@ -181,7 +181,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | Option | Default | Description |
 | --- | --- | --- |
 | `span` | inferred | Bucket width: us, ms, cs, ds, s, m (minutes), h, d, w, or a calendar span with mon, q or y (see How it works). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see Things worth knowing). An inferred span is never a calendar one, and rows all in one time bucket need none. A span typed in h or a shorter unit, or as a bare number, is a fixed length however long: 24h is not 1d. |
-| `fillvalue` | `0` | Value given to every aggregate field on an added row. |
+| `fillvalue` | `0` | Value given to every aggregate field on an added row. Over events, Splunk's own event fields are left empty instead (see Things worth knowing). |
 | `marker` | none | Field to add, set to 1 on added rows and 0 on real ones. Useful for auditing what the command did. Must be a new field, named with letters, digits, _, . and -, not starting with a digit: a name the results already use is refused. |
 | `start`, `end` | none | Finite epoch seconds, or the words earliest (for start) and latest (for end) for the search's own time range. Extend the grid beyond the observed data, for leading or trailing buckets containing no events at all. end is exclusive, like the search's latest time, and the bucket that holds start is included, so start=earliest end=latest give the buckets timechart shows when span is the one the search binned the rows at. On an All time search there is no earliest or latest, so the grid begins and ends at the first and last bucket with data, and an info message says so. end must be later than start. Other relative times such as -24h@h, infinity, nan and values such as 1e400 are rejected. |
 | `maxbuckets` | `100000` | Ceiling on time buckets. A whole number from 1 to 100000: can be lowered, not raised. |
@@ -353,9 +353,24 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
 - From 1.1.37 the command works straight on events, for example after only bin:
   it asks Splunk for its group-by fields, so no other command has to name them.
   Over events, that error can suggest and list only the fields Splunk passed
-  on, so a misspelt name may get no suggestion there. The rows added between
-  events hold the fill value in fields such as index and source too, unless you
-  group by them.
+  on, so a misspelt name may get no suggestion there.
+- From 1.1.39 rows added between events leave Splunk's own event fields empty:
+  `host`, `index`, `source`, `sourcetype`, `splunk_server`,
+  `splunk_server_group`, `linecount`, `punct`, `eventtype`, `tag`,
+  `timestartpos`, `timeendpos`, any `tag::` field and the `date_*` fields Splunk
+  sets (`date_hour`, `date_mday`, `date_minute`, `date_month`, `date_second`,
+  `date_wday`, `date_year` and `date_zone`). A field you group by still carries
+  its value, and other fields, such as `status` extracted from the event, get the
+  fill value. So `stats count by source` no longer reports a source called 0.
+  `fillvalue` does not change this; to put a value there, add
+  `| fillnull value=0 source` after the command.
+- Events are recognised by the hidden fields Splunk puts on them (`_raw`,
+  `_cd`, `_indextime`, `_bkt`, `_serial`, `_si`, `_sourcetype`), and one such
+  row is enough. After `stats`, or `table` with the fields named, which leave
+  them off, or once all seven are removed with `fields -`, added rows are filled
+  as results, `source` included. `table *` and `table _time *` keep the hidden
+  fields, so their rows count as events, as do those of a search that carries
+  `_raw` through `stats`.
 - A group-by field absent from some real rows stays absent on added rows for that
   series, rather than being invented as an empty string. A series whose value is
   an empty string gets the empty string.
@@ -374,7 +389,8 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
   `eval host=mvsort(host)` first to treat them as one.
 - Aggregate fields are collected across all rows, so a field present on only
   some rows is still given the fill value on every added row and the columns
-  stay consistent. A real row that lacks it is not given one.
+  stay consistent. A real row that lacks it is not given one. Over events,
+  Splunk's own event fields are the exception (above).
 - start=earliest and end=latest on an All time search fill nothing outside the
   data: the bound with no time to read falls back to the first or last bucket
   with data, and an info message says so.

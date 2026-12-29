@@ -455,6 +455,35 @@ def test_real_rows_keep_internal_fields_when_a_filled_row_comes_first(command):
     assert all(r["_raw"] == "" and r["_extra"] == "" for r in synthesised)
 
 
+def test_rows_added_between_events_leave_splunks_fields_empty_on_the_wire(command):
+    command.fieldnames = ["host"]
+    command.span = "1h"
+    command.prepare()
+
+    # host b at 0 and host a at 7200, so the first row out is a synthesised one
+    # and decides the order of the columns.
+    command._finished = True
+    command._record_writer.write_records(command.transform(iter([
+        {"_time": "0", "host": "b", "index": "main", "source": "s1", "bytes": "5",
+         "_raw": "event 1"},
+        {"_time": "7200", "host": "a", "index": "main", "source": "s2", "bytes": "7",
+         "_raw": "event 2"},
+    ])))
+    text = command._record_writer._buffer.getvalue()
+    reader = csv.DictReader(io.StringIO(text))
+    rows = list(reader)
+
+    added = [(r["index"], r["source"], r["bytes"]) for r in rows if not r["_raw"]]
+    assert added == [("", "", "0")] * 4
+    # Unquoted: "" would reach Splunk as an empty string, which stats by keeps.
+    assert '""' not in text
+    assert sorted((r["index"], r["source"]) for r in rows if r["_raw"]) == [
+        ("main", "s1"), ("main", "s2")]
+    # The columns stand as before, though the first row has nothing in two of them.
+    assert [name for name in reader.fieldnames if not name.startswith("__mv_")] == [
+        "_time", "host", "index", "source", "bytes", "_raw"]
+
+
 def test_a_multivalue_group_value_reaches_the_wire_as_multivalue(command):
     command.fieldnames = ["host"]
     command.span = "1h"

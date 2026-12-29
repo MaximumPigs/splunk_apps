@@ -106,6 +106,24 @@ DEFAULT_MAX_BUCKETS = 100000
 # switch off is not a ceiling.
 DEFAULT_MAX_ROWS = 1000000
 
+# Hidden fields that show a row is still an event: Splunk puts them on events,
+# and stats, timechart, tstats and a table of named fields leave them off (table *
+# keeps them). Several, because a later reporting command makes splunkd leave out
+# _cd, _bkt and _si, and `fields - _raw` leaves the rest (all observed on the dev
+# Splunk).
+_EVENT_MARKS = ("_raw", "_cd", "_indextime", "_bkt", "_serial", "_si", "_sourcetype")
+
+# What Splunk itself says about an event, with the tag:: fields of
+# _is_event_field. A fill value there would be a source or an index that does not
+# exist. The date_ names are listed, not matched by prefix, as date_of_birth is
+# somebody's own field.
+_EVENT_FIELDS = frozenset((
+    "host", "index", "source", "sourcetype", "splunk_server", "splunk_server_group",
+    "linecount", "punct", "eventtype", "tag", "timestartpos", "timeendpos",
+    "date_hour", "date_mday", "date_minute", "date_month", "date_second",
+    "date_wday", "date_year", "date_zone",
+))
+
 # What the SDK's Fieldname validator accepted, except that it ends with "$",
 # which lets a trailing newline through; \Z does not.
 _FIELD_NAME = re.compile(r"[_.a-zA-Z-][_.a-zA-Z0-9-]*\Z")
@@ -197,6 +215,20 @@ FillResult = collections.namedtuple(
     # the pair holds only the first of them.
     defaults=(0, None),
 )
+
+
+def _is_event(record):
+    """Whether a row is still an event, not a result made from events.
+
+    By value, not key: a chunk's rows share their columns, so a stats row beside
+    an event has a _raw too, with None in it.
+    """
+    return any(record.get(name) is not None for name in _EVENT_MARKS)
+
+
+def _is_event_field(name):
+    """Whether Splunk itself sets ``name`` on an event (tag::host is a tag too)."""
+    return name in _EVENT_FIELDS or name.startswith("tag::")
 
 
 def field_names(records):
@@ -1972,14 +2004,13 @@ def check_group_fields_present(group_fields, seen, candidates):
     """Refuse the group-by fields that are on no timed row, naming the closest real ones.
 
     ``seen`` is the group-by fields at least one row with a numeric ``_time``
-    carries; ``candidates`` the other fields those rows have, the ones that would
-    otherwise get the fill value. A field on no such row cannot tell series
-    apart: every row reads it as absent, so the series it should split merge,
-    and the real field (the one the person meant) is filled as if it were a
-    count. The command asks Splunk for its group-by fields (see prepare()), so
-    one on no row is on none of the events either, and is almost always a
-    misspelling or the wrong case. Over events the candidates are only the
-    fields Splunk passed on.
+    carries; ``candidates`` the other fields those rows have, the ones that are
+    not grouped by. A field on no such row cannot tell series apart: every row
+    reads it as absent, so the series it should split merge, and the real field
+    (the one the person meant) is treated as one more value column. The command
+    asks Splunk for its group-by fields (see prepare()), so one on no row is on
+    none of the events either, and is almost always a misspelling or the wrong
+    case. Over events the candidates are only the fields Splunk passed on.
 
     Every missing field is named in the one message, each with its closest
     candidate. When one has none, the fields the rows do have are listed, as
@@ -2067,7 +2098,9 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     ``span`` and no ``range_start`` or ``range_end``, come back with no row
     added: ``bucket_count`` is then 1 and the result's ``span`` is None.
     ``utc_offset`` is passed to ``build_grid`` or, for a calendar span, to
-    ``build_calendar_grid``.
+    ``build_calendar_grid``. When any row with a numeric ``_time`` is an event
+    (_is_event), Splunk's own event fields have no value on the added rows,
+    whatever ``fillvalue`` is, unless they are grouped by.
     """
     calendar = isinstance(span, CalendarSpan)
     if span is not None and not calendar and span <= 0:
@@ -2108,6 +2141,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     group_seen = set()
 
     marker_in_use = False
+    events = False
 
     for record in records:
         # Key presence, not truthiness: an empty value is still the user's
@@ -2128,6 +2162,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         observed_times.add(moment)
         occupied.add((key, _quantise(moment)))
         originals.append((moment, key, record))
+        events = events or _is_event(record)
 
         for field in record:
             if field == "_span":
@@ -2227,6 +2262,13 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
 
     output = []
 
+    # None, not a missing key: it is written as no value all the same, and the
+    # column keeps its place when an added row is the first one written.
+    filled_values = {
+        name: None if events and _is_event_field(name) else fillvalue
+        for name in value_fields
+    }
+
     # Built once per series, not per row: a multivalue of a thousand values
     # filled across many buckets would otherwise copy its list and its joined
     # sort string into every synthetic row (hundreds of MB from two input rows).
@@ -2258,8 +2300,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
                 continue
             synthetic = {"_time": _format_time(bucket)}
             synthetic.update(group_values)
-            for field in value_fields:
-                synthetic[field] = fillvalue
+            synthetic.update(filled_values)
             if span_field_present:
                 synthetic["_span"] = (
                     _format_number(lengths[_quantise(bucket)]) if calendar else span_value)

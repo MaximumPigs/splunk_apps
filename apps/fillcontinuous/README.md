@@ -91,7 +91,7 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `span` | inferred | Bucket width: `us`, `ms`, `cs`, `ds`, `s`, `m` (minutes), `h`, `d`, `w`, or a calendar span with `mon`, `q` or `y` (see Months, quarters and years). When omitted, it is the smallest gap between buckets where every other gap is a whole multiple of it, else the most common gap (see When `span` is left out); that is never a calendar span, and rows all in one time bucket need none. A span typed in `h` or a shorter unit, or as a bare number, is a fixed length however long: `24h` is not `1d` (see How the bucket grid is built). |
-| `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. |
+| `fillvalue` | `0` | Value given to every aggregate field on a synthesised row. Over events, Splunk's own event fields are left empty instead (see Behaviour worth knowing). |
 | `marker` | none | Name of a field to add, set to `1` on synthesised rows and `0` on real ones. Letters, digits, `_`, `.` and `-`, not starting with a digit. A name the results already use (an aggregate such as `count`, `_raw`), a group-by field, `_time`, `_span` or a name starting with `__mv_` (Splunk's multivalue encoding) is refused with an error rather than overwritten. |
 | `start` | none | Finite epoch seconds, or the word `earliest` for the search's own earliest time (see Examples). Extends the grid backwards, for leading buckets with no events at all. The bucket that holds `start` is included, even when `start` is not on a bucket boundary. `d` and `w` buckets stay on local midnight, `24h` buckets on `bin`'s fixed grid, and calendar buckets begin on the 1st (see below). Other relative times such as `-24h@h` are refused with an error that shows how to convert one (see Examples), and so are `inf`, `nan` and values too large to represent, such as `1e400`. |
 | `end` | none | Finite epoch seconds, or the word `latest` for the search's own latest time. Extends the grid forwards, with `d` and `w` buckets on local midnight, `24h` buckets on `bin`'s fixed grid and calendar buckets on the 1st. Exclusive, like a search's latest time: a bucket that starts at `end` is not added. Must be later than `start`; an `end` equal to or before it is refused, because the range would cover no time. Rejected in the same way as `start` otherwise. |
@@ -558,9 +558,30 @@ them too.
   could fail, refusing `component` as a field no row has, because no other
   command named it. Over events, the errors above can name only fields Splunk
   passed on (a suggestion, the list, or the name to put in double quotes), so a
-  misspelt name may get no suggestion there. The rows added between events hold
-  the fill value in fields such as `index` and `source` too, unless you group by
-  them.
+  misspelt name may get no suggestion there.
+- **Rows added between events leave Splunk's own event fields empty.** From
+  1.1.39, when the input is events, an added row has no value in `host`, `index`,
+  `source`, `sourcetype`, `splunk_server`, `splunk_server_group`, `linecount`,
+  `punct`, `eventtype`, `tag`, `timestartpos`, `timeendpos`, a `tag::` field, or
+  the eight `date_*` fields Splunk sets (`date_hour`, `date_mday`,
+  `date_minute`, `date_month`, `date_second`, `date_wday`, `date_year` and
+  `date_zone`; a field of your own such as `date_of_birth` is not one of them).
+  A field you group by still carries its series' value. So
+  `| stats count by source` skips the added rows, where earlier versions
+  counted them under a source called `0`. `fillvalue=` does not change this: to
+  put a value there, follow the command with `| fillnull value=0 source`, naming
+  the fields you want. Other fields, such as one extracted from the event's text
+  or made by `eval`, get the fill value.
+- **Events are told from results by their hidden fields**: `_raw`, `_cd`,
+  `_indextime`, `_bkt`, `_serial`, `_si` and `_sourcetype`. When any row with a
+  numeric `_time` has one of them, the event fields are left empty on every added
+  row, also where `append` mixes events with results. `stats`, and `table` with
+  the fields named, leave the hidden fields off, so after
+  `stats dc(source) as source by _time, host`, or after
+  `table _time source host`, added rows get the fill value in `source`. So do
+  they once all seven are removed with `fields -`. Rows that still carry a hidden
+  field count as events: `table *` and `table _time *` keep them all, and
+  `stats values(_raw) as _raw` carries `_raw` on.
 - **`_time` in the group-by list is ignored, with a warning.** `by _time, host`
   groups by `host` alone, wherever `_time` stands in the list, because `_time` is
   always the bucket axis. Grouping by it as well would make every row its own
@@ -574,7 +595,8 @@ them too.
   A series whose value is an empty string gets the empty string.
 - **Aggregate fields are collected across all rows**, so a field that only
   appears on some rows is still given the fill value on every added row and the
-  columns stay consistent. A real row that lacks it is not given one.
+  columns stay consistent. A real row that lacks it is not given one. Over
+  events, Splunk's own event fields are the exception (above).
 - **`_span` is carried through** with the span in seconds when the input had it
   (for a calendar span, the length of that row's own bucket).
   Other internal (`_`-prefixed) fields are omitted from synthesised rows, since

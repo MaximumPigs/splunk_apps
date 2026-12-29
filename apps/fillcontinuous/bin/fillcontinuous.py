@@ -119,7 +119,8 @@ class FillContinuousCommand(EventingCommand):
     fillvalue = Option(
         doc="""**Syntax:** **fillvalue=***<string>*
         **Description:** Value given to every aggregate field on a synthesised
-        row. Defaults to 0.""",
+        row. Defaults to 0. Over events, Splunk's own event fields (source,
+        index and the like) are left empty there unless grouped by.""",
         require=False,
         default="0",
     )

@@ -4440,3 +4440,102 @@ def test_a_1w_span_still_follows_local_weeks_where_168h_is_fixed():
     assert local[-1] % week != 0          # the clocks went forward on the way
     fixed = build_grid([row], parse_span("168h"), **bounds)
     assert fixed == [row + i * week for i in range(20)]
+
+
+# ---------------------------------------------------------------------------
+# Rows added between events leave Splunk's own event fields empty (#459)
+# ---------------------------------------------------------------------------
+# Typed out here, not imported: this is what holds the code to the decided list.
+_SPLUNKS_OWN = (
+    "host", "index", "source", "sourcetype", "splunk_server", "splunk_server_group",
+    "linecount", "punct", "eventtype", "tag", "tag::eventtype", "timestartpos",
+    "timeendpos", "date_hour", "date_mday", "date_minute", "date_month",
+    "date_second", "date_wday", "date_year", "date_zone",
+)
+
+
+def _event(moment, **fields):
+    return dict({"_time": str(moment), "app": "a", "_raw": "line"}, **fields)
+
+
+def _added_rows(records, group=("app",), **options):
+    result = fill(records, list(group), span=HOUR, marker_field="added", **options)
+    return [row for row in result.records if row.get("added") == "1"]
+
+
+@pytest.mark.parametrize("name", _SPLUNKS_OWN)
+def test_a_row_added_between_events_has_no_value_in_splunks_own_field(name):
+    rows = _added_rows([_event(0, **{name: "x"}), _event(7200, **{name: "y"})])
+    assert [row.get(name) for row in rows] == [None]
+
+
+@pytest.mark.parametrize("mark", [
+    "_raw", "_cd", "_indextime", "_bkt", "_serial", "_si", "_sourcetype"])
+def test_any_one_hidden_field_shows_the_rows_are_events(mark):
+    records = [{"_time": str(moment), "app": "a", "source": "s", mark: "1"}
+               for moment in (0, 7200)]
+    assert [row.get("source") for row in _added_rows(records)] == [None]
+
+
+@pytest.mark.parametrize("fillvalue,said", [("none", "none"), ("", None), (None, "0")])
+def test_no_fillvalue_brings_splunks_fields_back(fillvalue, said):
+    rows = _added_rows([_event(0, source="s", bytes="1"), _event(7200, source="s", bytes="2")],
+                       fillvalue=fillvalue)
+    assert [(row.get("source"), row["bytes"]) for row in rows] == [(None, said)]
+
+
+def test_a_grouped_event_field_carries_its_series_value():
+    records = [_event(0, source="s1", index="main"), _event(7200, source="s1", index="main"),
+               _event(0, source="s2", index="main")]
+    rows = _added_rows(records, group=("source",))
+    assert sorted(row["source"] for row in rows) == ["s1", "s2", "s2"]
+    assert [row.get("index") for row in rows] == [None, None, None]
+
+
+@pytest.mark.parametrize("event_at", [0, 2], ids=["first", "last"])
+def test_one_event_among_results_leaves_the_fields_empty_on_every_added_row(event_at):
+    records = [{"_time": str(moment), "app": "a", "source": "s", "count": "1"}
+               for moment in (0, 7200, 14400)]
+    records[event_at]["_raw"] = "line"
+    rows = _added_rows(records)
+    assert [(row.get("source"), row["count"]) for row in rows] == [(None, "0")] * 2
+
+
+def test_an_event_that_is_passed_through_does_not_make_results_events():
+    """It has no numeric _time, so nothing is filled beside it."""
+    records = [{"_time": "0", "app": "a", "source": "s"},
+               {"_time": "7200", "app": "a", "source": "s"},
+               {"app": "a", "source": "s", "_raw": "line"}]
+    assert [row["source"] for row in _added_rows(records)] == ["0"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"_raw": None, "_cd": None}],
+                         ids=["no hidden field", "a column with no value"])
+def test_results_keep_the_fill_value_in_a_field_named_as_splunks_own(extra):
+    """After stats a column named source is a number. One chunk's rows share
+    their columns, so such a row can have a _raw key with nothing in it."""
+    records = [dict({"_time": str(moment), "app": "a", "source": "3"}, **extra)
+               for moment in (0, 7200)]
+    assert [row["source"] for row in _added_rows(records)] == ["0"]
+
+
+@pytest.mark.parametrize("name", [
+    "bytes", "status", "date_of_birth", "Source", "tags", "source_type"])
+def test_a_field_of_the_events_own_keeps_the_fill_value(name):
+    rows = _added_rows([_event(0, **{name: "1"}), _event(7200, **{name: "2"})])
+    assert [row[name] for row in rows] == ["0"]
+
+
+def test_real_events_come_back_unchanged():
+    records = [_event(0, source="s", index="main", _cd="1:2"),
+               _event(7200, source="t", index="main", _cd="1:3")]
+    given = [dict(record) for record in records]
+    result = fill(records, ["app"], span=HOUR)
+    assert [result.records[0], result.records[2]] == given
+    assert records == given
+
+
+def test_a_misspelt_group_by_field_over_events_is_still_offered_splunks_field():
+    with pytest.raises(FillContinuousError) as refused:
+        fill([_event(0, source="s")], ["sourc"], span=HOUR)
+    assert "sourc (did you mean source?)" in str(refused.value)
