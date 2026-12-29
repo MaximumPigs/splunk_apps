@@ -2,7 +2,10 @@
 import base64
 import json
 import logging
+import random
+import re
 import time
+import urllib.parse
 
 import pytest
 
@@ -416,7 +419,15 @@ def _b64(text):
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
-@pytest.mark.parametrize("secret", ["ak-9f8e7d6c5b4a", 'p&ss "w0rd"/\u00e9 +x', "a/b+c=d e"])
+def b64_spellings(value):
+    """The base64 of ``value`` (text or bytes) as encoders write it: either alphabet, with padding
+    and without."""
+    raw = value.encode("utf-8") if isinstance(value, str) else value
+    padded = [base64.b64encode(raw).decode("ascii"), base64.urlsafe_b64encode(raw).decode("ascii")]
+    return [one for text in padded for one in (text, text.rstrip("="))]
+
+
+@pytest.mark.parametrize("secret", ["ak-9f8e7d6c5b4a", 'p&ss "w0rd"/\u00e9 +x', "a/b+c=d e", "Zq?>~81xYv9-ab"])
 def test_the_redactor_masks_the_base64_of_every_form_of_a_value(secret):
     import urllib.parse
     r = auth.Redactor()
@@ -424,10 +435,13 @@ def test_the_redactor_masks_the_base64_of_every_form_of_a_value(secret):
     spellings = [secret, urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret),
                  json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]]
     for spelling in spellings:
-        encoded = _b64(spelling)
-        assert r.redact("x " + encoded + " y") == "x ******** y", spelling
-        # The base64 text itself put in a URL: = + / are percent-encoded.
-        assert r.redact("x " + urllib.parse.quote(encoded, safe="") + " y") == "x ******** y", spelling
+        for encoded in b64_spellings(spelling):
+            # One mask, with no = left behind it; and the text put in a URL, where = + / are
+            # percent-encoded, in upper or lower case.
+            quoted = urllib.parse.quote(encoded, safe="")
+            lower = re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), quoted)
+            for one in (encoded, quoted, lower):
+                assert r.redact("x " + one + " y") == "x ******** y", (spelling, one)
 
 
 def test_the_redactor_masks_hex_base64_twice_and_lower_case_escapes_of_a_value():
@@ -436,6 +450,61 @@ def test_the_redactor_masks_hex_base64_twice_and_lower_case_escapes_of_a_value()
     raw = b"p&ss/w0rd"
     for spelling in (raw.hex(), raw.hex().upper(), _b64(_b64("p&ss/w0rd")), "p%26ss%2fw0rd"):
         assert r.redact("x " + spelling + " y") == "x ******** y", spelling
+
+
+def test_the_issues_secret_is_masked_in_the_four_spellings_of_its_base64():
+    secret = "Zq?>~81xYv9-ab"
+    spelled = b64_spellings(secret)
+    assert len(set(spelled)) == 4  # else one spelling would prove another
+    r = auth.Redactor(1)
+    r.add(secret)
+    for one in spelled:
+        assert r.redact("x " + one + " y") == "x ******** y", one
+
+
+def test_the_redactor_masks_base64_twice_with_either_alphabet_at_each_step():
+    secret = "Zq?>~81xYv9-ab"
+    twice = [again for once in b64_spellings(secret) for again in b64_spellings(once)]
+    assert len(set(twice)) > 4
+    r = auth.Redactor()
+    r.add(secret)
+    for one in twice:
+        assert r.redact("x " + one + " y") == "x ******** y", one
+
+
+# Bytes that are no text, whose base64 holds a +, a / and padding.
+NOT_TEXT = bytes([0xfb, 0xff, 0xfe, 0xfa, 0x3f, 0x81, 0x9c])
+
+
+def test_a_value_that_is_base64_is_masked_in_its_other_spellings_and_encoded_again():
+    # The bytes of an HMAC key, a Basic credential or a template's chain reach the redactor encoded.
+    spelled = b64_spellings(NOT_TEXT)
+    assert len(set(spelled)) == 4
+    r = auth.Redactor()
+    r.add(spelled[0])
+    for one in spelled + [again for once in spelled for again in b64_spellings(once)]:
+        assert r.redact("x " + one + " y") == "x ******** y", one
+
+
+def test_the_pattern_finds_what_a_longest_first_alternation_finds():
+    # Forms that begin with one another share an alternative; what is found must not change.
+    chosen = random.Random(440)
+    letters = "ab=.*|(?"
+    for _trial in range(3000):
+        forms = set()
+        for _form in range(chosen.randint(1, 8)):
+            start = chosen.choice(sorted(forms)) if forms and chosen.random() < 0.6 else ""
+            forms.add(start + "".join(chosen.choice(letters) for _ in range(chosen.randint(1, 3))))
+        text = "".join(chosen.choice(letters) for _ in range(30)) + "".join(sorted(forms))
+        plain = re.compile("(?=(" + "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True)) + "))")
+        found = [(m.start(), m.end(1)) for m in auth.Redactor._compiled(forms).finditer(text)]
+        assert found == [(m.start(), m.end(1)) for m in plain.finditer(text)], (forms, text)
+
+
+def test_a_form_that_begins_with_another_adds_no_alternative():
+    # base64 is looked for without its padding and with it; each alternative costs time on every record.
+    assert auth.Redactor._compiled({"Zq81xT", "Zq81xT=", "Zq81xT%3D", "other"}).pattern.count("Zq81xT") == 1
+    assert auth.Redactor._compiled(set()) is None
 
 
 @pytest.mark.parametrize("spelled", [
@@ -592,6 +661,11 @@ def test_a_value_not_respelled_keeps_the_forms_a_message_could_hold():
     assert r.redact("x p&ss/w0rd " + _b64("p&ss/w0rd") + " p%26ss%2Fw0rd") == "x ******** ******** ********"
     for spelling in (b"p&ss/w0rd".hex(), _b64(_b64("p&ss/w0rd")), "p%26ss%2fw0rd", "p&amp;ss/w0rd"):
         assert r.redact(spelling) == spelling, spelling
+    # Its base64 is a message's too, however the encoder writes it; not that base64 encoded again.
+    r.add("Zq?>~81xYv9-ab", respelled=False)
+    for spelling in b64_spellings("Zq?>~81xYv9-ab"):
+        assert r.redact(spelling) == "********", spelling
+        assert r.redact(_b64(spelling)) == _b64(spelling), spelling
 
 
 def test_the_redactor_does_not_raise_on_a_lone_surrogate_and_keeps_the_other_forms():
@@ -609,6 +683,11 @@ def test_a_short_value_registers_no_base64_form_in_a_log_and_all_of_it_in_a_test
     shown = auth.Redactor(min_length=1)
     shown.add("q")
     assert shown.redact("x cQ== y") == "x ******** y"
+    assert shown.redact("x cQ y") == "x ******** y"
+    # A log's redactor takes no spelling of a three character value either.
+    r.add("q~?")
+    for spelling in b64_spellings("q~?"):
+        assert r.redact(spelling) == spelling, spelling
 
 
 def test_two_values_that_overlap_in_the_text_are_masked_whole():

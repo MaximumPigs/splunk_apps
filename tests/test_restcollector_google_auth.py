@@ -693,6 +693,9 @@ def test_the_lines_of_the_private_key_are_not_looked_for_in_hex():
     session.start()
     line = keys.pem(2048).splitlines()[3]
     assert redactor.redact(line) == "********"
+    # Its base64 as an encoder that leaves the padding off writes it.
+    unpadded = base64.urlsafe_b64encode(line.encode()).decode().rstrip("=")
+    assert redactor.redact("x " + unpadded + " y") == "x ******** y"
     for part in (line, keys.pem(2048), keys.pem(2048).strip()):
         assert redactor.redact(part.encode().hex()) == part.encode().hex()
     assert redactor.redact(text.encode().hex()) == "********"

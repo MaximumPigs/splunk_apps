@@ -3,7 +3,8 @@
 The mock's /echo answers with the headers it received, so ``X-K: ${secret:k|base64}`` comes back
 as the base64 text of the secret. The app must index ``********`` for it, keep it out of its log,
 and show ``********`` in a test run's request and records. A header typed as the hex of the secret
-stands for an API that answers with a spelling it was never sent. Collectors and accounts are
+stands for an API that answers with a spelling it was never sent, and so does its base64 without
+the padding or in the URL-safe alphabet. Collectors and accounts are
 sandbox (``splktest_``) objects."""
 import base64
 import json
@@ -61,13 +62,23 @@ def test_a_test_run_shows_the_mask_for_the_request_and_the_echoed_records(accoun
     assert answer["records_total"] == 1 and MASK in answer["records"][0]["text"]
 
 
+def other_base64(text):
+    """The base64 of ``text`` without its padding, in the URL-safe alphabet, and both."""
+    url_safe = base64.urlsafe_b64encode(text.encode()).decode()
+    return [b64(text).rstrip("="), url_safe, url_safe.rstrip("=")]
+
+
 def test_the_hex_and_other_spellings_of_a_secret_an_api_answers_with_are_masked(
         collector, events, account, mock_url, splunk):
     from splk.sandbox import new_name
     marker = new_name("rchex")
-    key = "ak-hex+/=live-" + marker
+    # After three characters, so its base64 holds a + and a /; and of a length that needs padding.
+    key = "ak-~~~???+/=live-" + marker
+    key += "" if len(key) % 3 else "x"
+    other = other_base64(key)
+    assert len(set(other + [b64(key)])) == 4, "the spellings must differ, or they prove nothing"
     percent = re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), urllib.parse.quote(key, safe=""))
-    spelled = [key.encode().hex(), key.encode().hex().upper(), b64(b64(key)), percent]
+    spelled = [key.encode().hex(), key.encode().hex().upper(), b64(b64(key)), percent] + other
     name, _ = account.create(authentication="none", secrets={"k": key})
     settings = {
         "collect_url": "%s/echo?marker=%s" % (mock_url, marker), "account": name, "data_field": "headers",

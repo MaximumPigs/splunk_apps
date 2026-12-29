@@ -385,7 +385,9 @@ ordinary text.
 | `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
 
 A secret, `${token}` or `${password}` sent through `base64` (or `urlencode` or `json`, in any chain)
-is masked in logs, events and the test run like the secret itself: base64 hides nothing.
+is masked in logs, events and the test run like the secret itself: base64 hides nothing. So is
+that base64 written back without its `=` padding, or in the URL-safe alphabet (`-` and `_` for
+`+` and `/`).
 The time filters, and `default` when it gives its own text, make other text, so what follows them is not masked.
 
 `json` is for a value placed inside a JSON string in `login_body` or `collect_body`: it
@@ -1090,13 +1092,16 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    one), request body, response headers, sample records, notes and messages, including its
    URL-encoded, JSON-escaped, XML-escaped (`&amp;`, `&#38;`, `&#x26;`), base64 and hex forms. Whichever
    characters the server escapes, each is read, also when one escape stands inside another (XML in
-   a JSON field, say), up to two deep. The base64 is also that of the
+   a JSON field, say), up to two deep. Base64 is found with its `=` padding or without it, in the
+   standard alphabet (`+` and `/`) or the URL-safe one (`-` and `_`). The base64 is also that of the
    URL-encoded and JSON-escaped forms and of its own base64, and hex is found in lower or
    upper case. So is a chain of
    `urlencode`, `base64` and `json` that a template applies to a secret, `${token}` or
    `${password}`, as in `${secret:key|base64|base64}`. The lines of a Google service account's
-   private key, which is never sent, are looked for only as they are, URL-encoded, JSON-escaped and
-   in base64. A secret of any length is
+   private key, which is never sent, are looked for only as they are (in either alphabet, as each
+   line is itself base64), URL-encoded, JSON-escaped and in base64. Not looked for: base64 that is
+   broken over several lines, and, other than a Basic credential, the base64 of a longer text that
+   holds a secret (a whole request body, say). A secret of any length is
    hidden, even one to three characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
@@ -1696,7 +1701,7 @@ already holds it (saved by an earlier version, or its account was changed to thi
 fails its next run with the same message, before any request. A redirect is not signed again: the
 first request's headers go to the same host and port, as every configured header does, and are dropped when the redirect leaves them, so a redirected request
 carries a signature made for the original URL. The signature header is a credential for one request:
-the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
+the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 (in either alphabet, padded or not) of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
 
 The account's clock matters: the timestamp is this host's, and an API with a time window refuses a
 request when the clocks differ by more than the window.
@@ -1909,7 +1914,9 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   every event's text before it is written, including their URL-encoded, JSON-escaped,
   XML-escaped, base64, hex and Basic-credential forms (also base64 of their base64, and a chain of `urlencode`, `base64` and `json` that a
   template applies to a secret, `${token}` or `${password}`); a secret of one to three characters
-  is not masked.
+  is not masked. Base64 is found with or without its `=` padding, in the standard or the URL-safe
+  alphabet. It is not looked for when it is broken over several lines, or, other than a Basic
+  credential, when it encodes a longer text that holds the secret.
 * **Reading an account** is one request for that stanza's exact name, and **reading a secret** one
   request for that entry's exact name in the account's realm, to splunkd's
   management port, made through the bundled Splunk SDK with the input's own

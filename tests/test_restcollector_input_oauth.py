@@ -13,6 +13,7 @@ import pytest
 import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
+from test_restcollector_auth_core import b64_spellings
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
     FakeWriter, Reply, Transport, env, log_text, run, sent, state_file)
 
@@ -470,6 +471,17 @@ def test_a_401_mid_run_sends_the_client_secret_as_it_is_now(env):
     assert sent(transport, 2)[2]["authorization"] == "Basic " + credential("replaced-secret-Z9")
     text = log_text(env)
     assert "replaced-secret-Z9" not in text and credential("replaced-secret-Z9") not in text
+
+
+def test_the_credential_is_masked_in_every_spelling_of_its_base64(env):
+    secret = "Cs~??~~?-Zq81"
+    spelled = b64_spellings("cid-1:%s" % urllib.parse.quote_plus(secret))
+    assert len(set(spelled)) == 4
+    echo = {"bare": spelled, "header": ["Basic " + one for one in spelled]}
+    ok, writer, _, _ = go(env, [token_reply(), Reply(json.dumps(echo).encode())], BASIC_CLIENT,
+                          Store(client_secret=secret))
+    assert ok and len(writer.events) == 1
+    assert json.loads(writer.events[0].data) == {"bare": ["********"] * 4, "header": ["Basic ********"] * 4}
 
 
 def test_a_basic_refusal_names_the_account_and_the_client_id(env):

@@ -21,6 +21,7 @@ import restcollector_core as core
 import restcollector_statecore as sc
 import restcollector_testrun as tr
 import restcollector_testruncore as tc
+from test_restcollector_auth_core import b64_spellings
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
     API, CUT_OFF, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, cut_off, env, page_reply)
 
@@ -683,6 +684,22 @@ def test_the_sweep_bites_when_the_redactor_masks_nothing(env, monkeypatch):
 def test_a_one_character_secret_is_masked_in_a_test(env):
     result = go(Transport(Reply(b'[{"v": "zzq"}]')), secrets={"password": "q"})
     assert "q" not in json.dumps(result["records"]).replace("records", "")
+
+
+@pytest.mark.parametrize("secret", ["q", "~?", "q~?"])
+def test_a_one_to_three_character_secret_is_masked_in_every_spelling_of_its_base64(env, secret):
+    spelled = b64_spellings(secret)
+    spelled += [again for once in spelled for again in b64_spellings(once)]
+    spelled = list(dict.fromkeys(spelled + [urllib.parse.quote(one, safe="") for one in spelled]))
+    # One record: a test shows only the first few. The secret is one the run never sends.
+    result = go(Transport(Reply(json.dumps([{"echo": spelled}]).encode())),
+                secrets={"password": PASSWORD, "spare": secret})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {"echo": [MASK] * len(spelled)}
+    # A log and an event leave them: a value this short would blank ordinary text.
+    log = auth_core.Redactor()
+    log.add(secret)
+    assert [log.redact(one) for one in spelled] == spelled
 
 
 def test_the_hmac_signature_and_key_never_show(env):

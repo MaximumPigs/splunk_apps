@@ -100,6 +100,12 @@ def b64(text):
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+def base64_spellings(text):
+    """The base64 of ``text`` as encoders write it: either alphabet, with padding and without."""
+    url_safe = base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+    return [b64(text), b64(text).rstrip("="), url_safe, url_safe.rstrip("=")]
+
+
 def lower_escapes(text):
     return re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), text)
 
@@ -139,9 +145,9 @@ XML_WRITERS = {
 def spellings(value):
     """Every way an answer could write ``value``."""
     hexed = value.encode("utf-8").hex()
-    percent = [urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value),
-               urllib.parse.quote(b64(value), safe="")]
-    return ([value, hexed, hexed.upper(), b64(value), b64(b64(value))] + percent
+    encoded = base64_spellings(value) + [twice for once in base64_spellings(value) for twice in base64_spellings(once)]
+    percent = [urllib.parse.quote(one, safe="") for one in [value] + encoded] + [urllib.parse.quote_plus(value)]
+    return ([value, hexed, hexed.upper()] + encoded + percent
             + [lower_escapes(p) for p in percent] + [write(value) for write in XML_WRITERS.values()])
 
 
@@ -381,6 +387,44 @@ def test_a_secret_in_json_that_is_a_string_or_plain_text_is_masked(env, monkeypa
     assert ok and result["ok"]
     assert [event.data for event in writer_.events] == [hidden]
     assert [r["text"].replace('": "', '":"') for r in result["records"]] == [hidden]
+
+
+# ------------------------------------------- base64 wherever it stands, however it is written
+
+STANDS = {
+    "JSON": '{"k": "%s"}', "form": "a=1&k=%s&z=2", "query string": "https://h.test/p?k=%s&z=2",
+    "XML text": "<r><k>%s</k></r>", "XML attribute": '<r k="%s"/>', "CDATA": "<r><![CDATA[%s]]></r>",
+    "key: value": "k: %s", "key=value": "k=%s", "in a link": "see https://h.test/%s/x",
+}
+# way of writing -> (what stands around it, how its characters are written)
+WRITTEN = {
+    "plain": ("%s", str),
+    "double quoted": ('"%s"', str),
+    "single quoted": ("'%s'", str),
+    "on its own line": ("\n  %s\n", str),
+    "never closed": ('"%s', str),
+    "percent-encoded": ("%s", lambda value: urllib.parse.quote(value, safe="")),
+    "percent-encoded in lower case": ("%s", lambda value: lower_escapes(urllib.parse.quote(value, safe=""))),
+    "character references": ("%s", lambda value: "".join("&#%d;" % ord(c) for c in value)),
+    "marks as references": ("%s", refer("[^A-Za-z0-9]", "&#x%X;".__mod__)),
+    "slashes escaped": ("%s", lambda value: value.replace("/", "\\/")),
+}
+
+
+@pytest.mark.parametrize("written", sorted(WRITTEN))
+@pytest.mark.parametrize("stands", sorted(STANDS))
+def test_each_base64_of_a_secret_is_masked_wherever_it_stands_however_written(stands, written):
+    # Its base64 holds a /, which is a mark in a link, a =, which is one in a form, and both
+    # alphabets and both paddings differ.
+    secret = "Zq?>~81xYv9-ab"
+    spelled = base64_spellings(secret)
+    spelled += [again for once in spelled for again in base64_spellings(once)]
+    redactor = auth_core.Redactor()
+    redactor.add(secret)
+    around, write = WRITTEN[written]
+    for one in dict.fromkeys(spelled):
+        text = STANDS[stands] % (around % write(one))
+        assert redactor.redact(text) == STANDS[stands] % (around % MASK), text
 
 
 # ------------------------------------------------- fields hidden by their name

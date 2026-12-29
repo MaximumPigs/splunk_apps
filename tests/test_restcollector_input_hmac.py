@@ -13,6 +13,7 @@ import pytest
 
 import restcollector_auth_core as auth_core
 import restcollector_core as core
+from test_restcollector_auth_core import NOT_TEXT, b64_spellings
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
     NOW, FakeTime, Reply, Transport, env, log_text, run, sent, state_file)
 
@@ -315,6 +316,30 @@ def test_an_encoded_key_is_masked_however_an_answer_writes_it(env, encoding):
     seen = json.loads(writer.events[0].data)
     assert {name: seen[name] for name in forms} == dict.fromkeys(forms, "********")
     assert seen["plain"] == "the key was accepted"
+
+
+@pytest.mark.parametrize("encoding", ["base64", "hex"])
+def test_the_bytes_of_a_key_that_is_no_text_are_masked_in_every_spelling_of_their_base64(env, encoding):
+    stored = {"base64": base64.b64encode(NOT_TEXT).decode(), "hex": NOT_TEXT.hex()}[encoding]
+    spelled = b64_spellings(NOT_TEXT)
+    spelled += [again for once in spelled for again in b64_spellings(once)]
+    echo = json.dumps([{"seen": spelled, "plain": "the key was accepted"}]).encode()
+    ok, writer, _ = go(env, [Reply(echo)], {"hmac_key_encoding": encoding}, secrets={"hmac_key": stored})
+    assert ok and len(writer.events) == 1
+    seen = json.loads(writer.events[0].data)
+    assert seen == {"seen": ["********"] * len(spelled), "plain": "the key was accepted"}
+
+
+def test_the_result_of_three_base64_filters_is_masked_in_every_spelling(env):
+    secret = "Zq?>~81xYv9-ab"
+    twice = base64.b64encode(base64.b64encode(secret.encode())).decode()
+    spelled = b64_spellings(twice)  # of the third encoding
+    assert len(set(spelled)) > 1
+    echo = json.dumps([{"seen": spelled}]).encode()
+    headers = json.dumps([{"name": "X-K", "value": "${secret:k|base64|base64|base64}"}])
+    ok, writer, _ = go(env, [Reply(echo)], {"collect_headers": headers}, secrets={"hmac_key": KEY, "k": secret})
+    assert ok and len(writer.events) == 1
+    assert json.loads(writer.events[0].data) == {"seen": ["********"] * len(spelled)}
 
 
 def test_the_discover_and_collect_requests_are_signed_with_the_decoded_key(env):
