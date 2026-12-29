@@ -614,10 +614,23 @@ def test_rows_too_far_apart_to_measure_a_gap_are_refused_not_crashed():
     assert str(excinfo.value).endswith("fillcontinuous span=1h by host")
 
 
-def test_times_under_a_microsecond_apart_still_read_as_a_single_bucket():
-    with pytest.raises(FillContinuousError) as excinfo:
-        fill([{"_time": "0", "host": "a"}, {"_time": "0.0000001", "host": "a"}], ["host"])
-    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+@pytest.mark.parametrize("first,second", [
+    ("0", "0.0000001"),
+    # Either side of a microsecond step, so the two round to different buckets:
+    # a grid of one time would add a row for each series here.
+    ("1.0000004", "1.0000006"),
+    # Over half a microsecond, which rounds to a whole one: read as span=1us, these
+    # got a filled row for each series and advice to bin at 1us.
+    ("0", "0.0000006"),
+    ("0", "0.00000099"),
+    ("-0.0000004", "0.0000004"),
+    ("1767225600", "1767225600.0000007"),
+])
+def test_times_under_a_microsecond_apart_still_read_as_a_single_bucket(first, second):
+    rows = [{"_time": first, "host": "a"}, {"_time": second, "host": "b"}]
+    result = fill(rows, ["host"])
+    assert result.records == rows
+    assert result.filled_count == 0 and result.bucket_count == 1
 
 
 @pytest.mark.parametrize("span", [1e300, 0.0004, 123456.789])
@@ -761,10 +774,93 @@ def test_fill_infers_the_span_when_it_is_omitted():
     assert result.filled_count == 2          # 200 and 300
 
 
-def test_fill_refuses_to_guess_a_span_from_one_bucket():
+@pytest.mark.parametrize("window", [
+    {"range_start": 0.0}, {"range_start": 50.0}, {"range_end": 500.0},
+    {"range_start": 50.0, "range_end": 500.0},
+])
+def test_fill_refuses_to_guess_a_span_from_one_bucket(window):
+    # A start= or end= asks for buckets beyond the data, which only a span can place.
     with pytest.raises(FillContinuousError) as excinfo:
-        fill([_record(100, "A", "x", 1)], ["host"])
-    assert "span" in str(excinfo.value)
+        fill([_record(100, "A", "x", 1)], ["host"], **window)
+    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+
+
+def test_one_bucket_without_a_span_comes_back_as_it_is():
+    rows = [
+        {"_time": "100", "host": "b", "bytes": "5", "_raw": "one", "_span": "300"},
+        {"_time": "100", "host": "a", "bytes": "", "_raw": "two", "_span": "300"},
+        {"_time": "100", "host": "a", "bytes": "7", "_raw": "three", "_span": "300"},
+        {"host": "a", "note": "no timestamp"},
+    ]
+    given = [dict(row) for row in rows]
+    result = fill(rows, ["host"])
+    # Duplicates kept, in the command's order, the row without a time last.
+    assert result.records == [given[1], given[2], given[0], given[3]]
+    assert rows == given
+    assert result.span is None
+    assert (result.bucket_count, result.series_count) == (1, 2)
+    assert (result.filled_count, result.skipped_count) == (0, 1)
+    assert (result.off_grid_count, result.off_grid_pair) == (0, None)
+
+
+def test_one_bucket_without_a_span_marks_every_timed_row_as_real():
+    rows = [_record(100, "A", "x", 1), _record(100, "B", "x", 2), {"host": "A"}]
+    result = fill(rows, ["host"], marker_field="was_filled")
+    assert [row.get("was_filled") for row in result.records] == ["0", "0", None]
+    assert "was_filled" not in result.records[2]
+
+
+def test_a_lowered_maxrows_does_not_refuse_one_bucket_as_no_row_is_added():
+    rows = [_record(100, "A", "x", 1), _record(100, "B", "x", 2)]
+    assert fill(rows, ["host"], max_rows=1, max_buckets=1).records == rows
+
+
+def test_one_row_at_the_far_end_of_time_comes_back():
+    rows = [{"_time": "1.7e308", "host": "a"}]
+    assert fill(rows, ["host"]).records == rows
+
+
+@pytest.mark.parametrize("rows,keywords,words", [
+    ([{"_time": "100", "host": "a", "was": "1"}], {"marker_field": "was"}, "already have"),
+    ([{"_time": "100", "hots": "a"}], {}, "with a _time has that field"),
+    ([{"_time": "-1.7e308", "host": "a"}, {"_time": "1.7e308", "host": "a"}], {},
+     "too far apart to measure"),
+])
+def test_one_bucket_does_not_hide_a_mistake(rows, keywords, words):
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill(rows, ["host"], **keywords)
+    assert words in str(excinfo.value), str(excinfo.value)
+
+
+@pytest.mark.parametrize("base", [0, 1, 1767225600, -1767225600])
+def test_times_a_whole_microsecond_apart_are_still_two_buckets(base):
+    # At today's dates floats step by 0.24 us, so 1us rows can read 0.95 us apart.
+    # Every microsecond of a stretch is tried, as the error differs between them.
+    for step in range(200):
+        times = ["%d.%06d" % (base, step), "%d.%06d" % (base, step + 1)]
+        result = fill([{"_time": times[0], "host": "a"}, {"_time": times[1], "host": "b"}],
+                      ["host"])
+        assert (result.span, result.bucket_count, result.filled_count) == (1e-6, 2, 2), times
+
+
+def test_times_under_a_microsecond_apart_with_a_start_are_refused_as_one_bucket():
+    with pytest.raises(FillContinuousError) as excinfo:
+        fill([{"_time": "0", "host": "a"}, {"_time": "0.0000007", "host": "a"}], ["host"],
+             range_start=-1.0)
+    assert str(excinfo.value).startswith("Cannot infer a span from a single time bucket")
+
+
+@pytest.mark.parametrize("all_time,ending", [
+    (False, "give span= with start= or end=."),
+    (True, "give span= with start= or end= in epoch seconds."),
+])
+def test_the_one_bucket_note_ends_with_the_advice_and_is_not_cut(all_time, ending):
+    from fillcontinuous_core import one_bucket_note
+    text = one_bucket_note(all_time)
+    assert text.startswith("fillcontinuous added no rows: all rows with a numeric _time "
+                           "are in one time bucket, so no span could be worked out.")
+    assert text.endswith(ending), text
+    assert len(text.encode("utf-8")) < 256, len(text)
 
 
 def test_fill_passes_through_rows_without_a_usable_time():
@@ -4344,3 +4440,102 @@ def test_a_1w_span_still_follows_local_weeks_where_168h_is_fixed():
     assert local[-1] % week != 0          # the clocks went forward on the way
     fixed = build_grid([row], parse_span("168h"), **bounds)
     assert fixed == [row + i * week for i in range(20)]
+
+
+# ---------------------------------------------------------------------------
+# Rows added between events leave Splunk's own event fields empty (#459)
+# ---------------------------------------------------------------------------
+# Typed out here, not imported: this is what holds the code to the decided list.
+_SPLUNKS_OWN = (
+    "host", "index", "source", "sourcetype", "splunk_server", "splunk_server_group",
+    "linecount", "punct", "eventtype", "tag", "tag::eventtype", "timestartpos",
+    "timeendpos", "date_hour", "date_mday", "date_minute", "date_month",
+    "date_second", "date_wday", "date_year", "date_zone",
+)
+
+
+def _event(moment, **fields):
+    return dict({"_time": str(moment), "app": "a", "_raw": "line"}, **fields)
+
+
+def _added_rows(records, group=("app",), **options):
+    result = fill(records, list(group), span=HOUR, marker_field="added", **options)
+    return [row for row in result.records if row.get("added") == "1"]
+
+
+@pytest.mark.parametrize("name", _SPLUNKS_OWN)
+def test_a_row_added_between_events_has_no_value_in_splunks_own_field(name):
+    rows = _added_rows([_event(0, **{name: "x"}), _event(7200, **{name: "y"})])
+    assert [row.get(name) for row in rows] == [None]
+
+
+@pytest.mark.parametrize("mark", [
+    "_raw", "_cd", "_indextime", "_bkt", "_serial", "_si", "_sourcetype"])
+def test_any_one_hidden_field_shows_the_rows_are_events(mark):
+    records = [{"_time": str(moment), "app": "a", "source": "s", mark: "1"}
+               for moment in (0, 7200)]
+    assert [row.get("source") for row in _added_rows(records)] == [None]
+
+
+@pytest.mark.parametrize("fillvalue,said", [("none", "none"), ("", None), (None, "0")])
+def test_no_fillvalue_brings_splunks_fields_back(fillvalue, said):
+    rows = _added_rows([_event(0, source="s", bytes="1"), _event(7200, source="s", bytes="2")],
+                       fillvalue=fillvalue)
+    assert [(row.get("source"), row["bytes"]) for row in rows] == [(None, said)]
+
+
+def test_a_grouped_event_field_carries_its_series_value():
+    records = [_event(0, source="s1", index="main"), _event(7200, source="s1", index="main"),
+               _event(0, source="s2", index="main")]
+    rows = _added_rows(records, group=("source",))
+    assert sorted(row["source"] for row in rows) == ["s1", "s2", "s2"]
+    assert [row.get("index") for row in rows] == [None, None, None]
+
+
+@pytest.mark.parametrize("event_at", [0, 2], ids=["first", "last"])
+def test_one_event_among_results_leaves_the_fields_empty_on_every_added_row(event_at):
+    records = [{"_time": str(moment), "app": "a", "source": "s", "count": "1"}
+               for moment in (0, 7200, 14400)]
+    records[event_at]["_raw"] = "line"
+    rows = _added_rows(records)
+    assert [(row.get("source"), row["count"]) for row in rows] == [(None, "0")] * 2
+
+
+def test_an_event_that_is_passed_through_does_not_make_results_events():
+    """It has no numeric _time, so nothing is filled beside it."""
+    records = [{"_time": "0", "app": "a", "source": "s"},
+               {"_time": "7200", "app": "a", "source": "s"},
+               {"app": "a", "source": "s", "_raw": "line"}]
+    assert [row["source"] for row in _added_rows(records)] == ["0"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"_raw": None, "_cd": None}],
+                         ids=["no hidden field", "a column with no value"])
+def test_results_keep_the_fill_value_in_a_field_named_as_splunks_own(extra):
+    """After stats a column named source is a number. One chunk's rows share
+    their columns, so such a row can have a _raw key with nothing in it."""
+    records = [dict({"_time": str(moment), "app": "a", "source": "3"}, **extra)
+               for moment in (0, 7200)]
+    assert [row["source"] for row in _added_rows(records)] == ["0"]
+
+
+@pytest.mark.parametrize("name", [
+    "bytes", "status", "date_of_birth", "Source", "tags", "source_type"])
+def test_a_field_of_the_events_own_keeps_the_fill_value(name):
+    rows = _added_rows([_event(0, **{name: "1"}), _event(7200, **{name: "2"})])
+    assert [row[name] for row in rows] == ["0"]
+
+
+def test_real_events_come_back_unchanged():
+    records = [_event(0, source="s", index="main", _cd="1:2"),
+               _event(7200, source="t", index="main", _cd="1:3")]
+    given = [dict(record) for record in records]
+    result = fill(records, ["app"], span=HOUR)
+    assert [result.records[0], result.records[2]] == given
+    assert records == given
+
+
+def test_a_misspelt_group_by_field_over_events_is_still_offered_splunks_field():
+    with pytest.raises(FillContinuousError) as refused:
+        fill([_event(0, source="s")], ["sourc"], span=HOUR)
+    assert "sourc (did you mean source?)" in str(refused.value)

@@ -106,6 +106,24 @@ DEFAULT_MAX_BUCKETS = 100000
 # switch off is not a ceiling.
 DEFAULT_MAX_ROWS = 1000000
 
+# Hidden fields that show a row is still an event: Splunk puts them on events,
+# and stats, timechart, tstats and a table of named fields leave them off (table *
+# keeps them). Several, because a later reporting command makes splunkd leave out
+# _cd, _bkt and _si, and `fields - _raw` leaves the rest (all observed on the dev
+# Splunk).
+_EVENT_MARKS = ("_raw", "_cd", "_indextime", "_bkt", "_serial", "_si", "_sourcetype")
+
+# What Splunk itself says about an event, with the tag:: fields of
+# _is_event_field. A fill value there would be a source or an index that does not
+# exist. The date_ names are listed, not matched by prefix, as date_of_birth is
+# somebody's own field.
+_EVENT_FIELDS = frozenset((
+    "host", "index", "source", "sourcetype", "splunk_server", "splunk_server_group",
+    "linecount", "punct", "eventtype", "tag", "timestartpos", "timeendpos",
+    "date_hour", "date_mday", "date_minute", "date_month", "date_second",
+    "date_wday", "date_year", "date_zone",
+))
+
 # What the SDK's Fieldname validator accepted, except that it ends with "$",
 # which lets a trailing newline through; \Z does not.
 _FIELD_NAME = re.compile(r"[_.a-zA-Z-][_.a-zA-Z0-9-]*\Z")
@@ -197,6 +215,20 @@ FillResult = collections.namedtuple(
     # the pair holds only the first of them.
     defaults=(0, None),
 )
+
+
+def _is_event(record):
+    """Whether a row is still an event, not a result made from events.
+
+    By value, not key: a chunk's rows share their columns, so a stats row beside
+    an event has a _raw too, with None in it.
+    """
+    return any(record.get(name) is not None for name in _EVENT_MARKS)
+
+
+def _is_event_field(name):
+    """Whether Splunk itself sets ``name`` on an event (tag::host is a tag too)."""
+    return name in _EVENT_FIELDS or name.startswith("tag::")
 
 
 def field_names(records):
@@ -533,6 +565,16 @@ def all_time_note(name):
     return (
         "fillcontinuous end=latest: the search has no latest time "
         "(All time), so filling ends at the last bucket with data."
+    )
+
+
+def one_bucket_note(all_time=False):
+    """The message for a span left out over rows that all share one time."""
+    return (
+        "fillcontinuous added no rows: all rows with a numeric _time are in one "
+        "time bucket, so no span could be worked out. To add buckets before or "
+        "after it, give span= with start= or end=%s."
+        % (" in epoch seconds" if all_time else "")
     )
 
 
@@ -904,12 +946,20 @@ def _inferred_spans(times, utc_offset=None):
     a whole multiple of the smallest, that is the width, and the most common gap
     follows it for a fill that would pass maxbuckets or maxrows at the smaller
     one. Otherwise the most common gap alone. Empty when there are fewer than two
-    distinct timestamps to compare. A day or week across a clock change is not a
-    whole number of 24 hours, so such a gap is first counted in days: in local
-    wall-clock time with ``utc_offset`` (a function from an epoch to the search
-    user's UTC offset), else by the size of a clock shift.
+    distinct timestamps to compare, or all are less than a microsecond apart. A
+    day or week across a clock change is not a whole number of 24 hours, so such
+    a gap is first counted in days: in local wall-clock time with ``utc_offset``
+    (a function from an epoch to the search user's UTC offset), else by the size
+    of a clock shift.
     """
     ordered = sorted(set(times))
+    # No bin is finer than a microsecond, so rows closer than one share a bucket.
+    # Rounding alone would make two of 0.7 us. At today's dates a float steps by
+    # 0.24 us, so real 1us rows can differ by 0.95 us: a step is allowed for that.
+    if ordered and ordered[-1] - ordered[0] < 1e-6 - math.ulp(
+            max(abs(ordered[0]), abs(ordered[-1]))):
+        return []
+
     gaps = []
     for earlier, later in zip(ordered, ordered[1:]):
         delta = round(later - earlier, 6)
@@ -1954,14 +2004,13 @@ def check_group_fields_present(group_fields, seen, candidates):
     """Refuse the group-by fields that are on no timed row, naming the closest real ones.
 
     ``seen`` is the group-by fields at least one row with a numeric ``_time``
-    carries; ``candidates`` the other fields those rows have, the ones that would
-    otherwise get the fill value. A field on no such row cannot tell series
-    apart: every row reads it as absent, so the series it should split merge,
-    and the real field (the one the person meant) is filled as if it were a
-    count. The command asks Splunk for its group-by fields (see prepare()), so
-    one on no row is on none of the events either, and is almost always a
-    misspelling or the wrong case. Over events the candidates are only the
-    fields Splunk passed on.
+    carries; ``candidates`` the other fields those rows have, the ones that are
+    not grouped by. A field on no such row cannot tell series apart: every row
+    reads it as absent, so the series it should split merge, and the real field
+    (the one the person meant) is treated as one more value column. The command
+    asks Splunk for its group-by fields (see prepare()), so one on no row is on
+    none of the events either, and is almost always a misspelling or the wrong
+    case. Over events the candidates are only the fields Splunk passed on.
 
     Every missing field is named in the one message, each with its closest
     candidate. When one has none, the fields the rows do have are listed, as
@@ -2045,8 +2094,13 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     rather than overwritten. ``span`` is seconds, None to infer them (the
     widths of _inferred_spans, the first that fits both limits), or a
     CalendarSpan. parse_span's ClockSpan says the seconds were typed in a unit
-    bin does not take on the local clock. ``utc_offset`` is passed to
-    ``build_grid`` or, for a calendar span, to ``build_calendar_grid``.
+    bin does not take on the local clock. Rows all in one time bucket, with no
+    ``span`` and no ``range_start`` or ``range_end``, come back with no row
+    added: ``bucket_count`` is then 1 and the result's ``span`` is None.
+    ``utc_offset`` is passed to ``build_grid`` or, for a calendar span, to
+    ``build_calendar_grid``. When any row with a numeric ``_time`` is an event
+    (_is_event), Splunk's own event fields have no value on the added rows,
+    whatever ``fillvalue`` is, unless they are grouped by.
     """
     calendar = isinstance(span, CalendarSpan)
     if span is not None and not calendar and span <= 0:
@@ -2087,6 +2141,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     group_seen = set()
 
     marker_in_use = False
+    events = False
 
     for record in records:
         # Key presence, not truthiness: an empty value is still the user's
@@ -2107,6 +2162,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
         observed_times.add(moment)
         occupied.add((key, _quantise(moment)))
         originals.append((moment, key, record))
+        events = events or _is_event(record)
 
         for field in record:
             if field == "_span":
@@ -2149,13 +2205,17 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
                 "measure. Pass span explicitly, for example: fillcontinuous "
                 "span=1h by host"
             )
-        if not widths:
+        # Rows in one bucket need no span, as every series has its row there; a
+        # start= or end= asks for buckets beyond it, which only a span can place.
+        if not widths and (range_start is not None or range_end is not None):
             raise FillContinuousError(
                 "Cannot infer a span from a single time bucket. Pass span "
                 "explicitly, for example: fillcontinuous span=1h by host"
             )
 
-    if calendar:
+    if not widths:
+        grid = []
+    elif calendar:
         grid, lengths, off_grid = build_calendar_grid(
             observed_times, span, range_start=range_start, range_end=range_end,
             max_buckets=max_buckets, utc_offset=utc_offset,
@@ -2192,13 +2252,22 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
             span, len(grid), len(series_order), projected, max_rows, inferred))
 
     # After the grid and the row limit, so an error is the only thing said.
-    if calendar:
+    if not widths:
+        off_grid_count, off_grid_pair = 0, None
+    elif calendar:
         off_grid_count, off_grid_pair = len(off_grid), tuple(off_grid[:1]) or None
     else:
         off_grid_count, off_grid_pair = off_grid_gaps(observed_times, span, utc_offset)
         span_value = _format_number(span)
 
     output = []
+
+    # None, not a missing key: it is written as no value all the same, and the
+    # column keeps its place when an added row is the first one written.
+    filled_values = {
+        name: None if events and _is_event_field(name) else fillvalue
+        for name in value_fields
+    }
 
     # Built once per series, not per row: a multivalue of a thousand values
     # filled across many buckets would otherwise copy its list and its joined
@@ -2231,8 +2300,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
                 continue
             synthetic = {"_time": _format_time(bucket)}
             synthetic.update(group_values)
-            for field in value_fields:
-                synthetic[field] = fillvalue
+            synthetic.update(filled_values)
             if span_field_present:
                 synthetic["_span"] = (
                     _format_number(lengths[_quantise(bucket)]) if calendar else span_value)
@@ -2251,7 +2319,7 @@ def fill(records, group_fields, span=None, fillvalue="0", range_start=None,
     return FillResult(
         records=ordered_records,
         span=span,
-        bucket_count=len(grid),
+        bucket_count=len(grid) if widths else 1,
         series_count=len(series_order),
         filled_count=filled_count,
         skipped_count=len(passthrough),
