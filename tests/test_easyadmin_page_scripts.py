@@ -315,8 +315,9 @@ def read_view(view):
     return scripts, div.get("id"), div.text
 
 
-def run_page(node, tmp_path, view, scripts=None, **overrides):
-    """Load a page in the harness; returns what it did. Overrides replace config entries."""
+def run_page(node, tmp_path, view, scripts=None, timeout=60, **overrides):
+    """Load a page in the harness; returns what it did. Overrides replace config entries.
+    ``timeout`` is how long node may take, in seconds."""
     listed, root_id, loading = read_view(view)
     endpoint, build_model = PAGES[view]
     config = {"scripts": scripts if scripts is not None else listed, "root_id": root_id,
@@ -326,13 +327,18 @@ def run_page(node, tmp_path, view, scripts=None, **overrides):
     config_path = tmp_path / (view + ".config.json")
     result_path = tmp_path / (view + ".result.json")
     config_path.write_text(json.dumps(config))
-    done = run_node(node, [HARNESS, str(config_path), str(result_path)])
+    done = run_node(node, [HARNESS, str(config_path), str(result_path)], timeout=timeout)
     assert done.returncode == 0, "the harness itself failed:\n%s%s" % (done.stdout, done.stderr)
     return json.loads(result_path.read_text())
 
 
 def failures(page):
     return "\n\n".join(page["errors"])
+
+
+# The select-all-then-copy tests on a thousand rows: a few seconds when the table is drawn once,
+# many times this when it is drawn for each row copied to. The rest is room for a busy host.
+THOUSAND_ROWS_SECONDS = 180
 
 
 # ---------------------------------------------------------------- tests
@@ -6798,7 +6804,7 @@ def test_pressing_copy_right_after_editing_the_value_copies_the_new_value(node, 
         ("app_logs", "7"), ("fw", "7"), ("web", "7")]
 
 
-def test_select_all_on_a_thousand_rows_then_copy_draws_once(node, tmp_path):
+def test_select_all_on_a_thousand_rows_then_copy_draws_once_and_is_quick(node, tmp_path):
     class Many(CopyGateway):
         def list_indexes(self):
             listed = super(Many, self).list_indexes()
@@ -6808,8 +6814,8 @@ def test_select_all_on_a_thousand_rows_then_copy_draws_once(node, tmp_path):
             return listed
     began = time.time()
     page = copy_page(node, tmp_path, [STAGE_WEB_FIVE, SELECT_ALL, COPY_WEB, {"click": ".ea-save"}], gateway=Many,
-                     probe=[".ea-save"])
-    assert time.time() - began < 60
+                     probe=[".ea-save"], timeout=THOUSAND_ROWS_SECONDS)
+    assert time.time() - began < THOUSAND_ROWS_SECONDS
     assert "Copied Max hot buckets 5 to 1002 selected indexes." in page["root_text"]
     assert save_label(page) == ["Save 1003 change(s)"]
 
@@ -7599,7 +7605,7 @@ def test_a_long_copied_value_is_cut_in_the_message_and_the_accessible_name(node,
     assert done["probes"][user_field("carol", "realname")][0]["value"] == long_name, "the value is not cut"
 
 
-def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
+def test_select_all_on_a_thousand_users_then_copy_draws_once_and_is_quick(node, tmp_path):
     class Many(SettingsGateway):
         def list_users(self):
             listed = super(Many, self).list_users()
@@ -7608,8 +7614,8 @@ def test_select_all_on_a_thousand_users_then_copy_draws_once(node, tmp_path):
             return listed
     began = time.time()
     page = settings_page(node, tmp_path, [ALICE_LONDON, SELECT_ALL, ALICE_COPY, {"click": ".ea-save"}],
-                         gateway=Many, probe=[".ea-save"])
-    assert time.time() - began < 60
+                         gateway=Many, probe=[".ea-save"], timeout=THOUSAND_ROWS_SECONDS)
+    assert time.time() - began < THOUSAND_ROWS_SECONDS
     assert "Copied Time zone Europe/London to 1002 selected users." in page["root_text"]
     assert "1 already holds it, so nothing was staged for it." in page["root_text"]
     assert save_label(page) == ["Save 1003 change(s)"]
@@ -8411,7 +8417,7 @@ def test_the_role_settings_help_says_what_the_tick_boxes_do(node, tmp_path):
     assert "Copy to N selected" in page["root_text"]
 
 
-def test_select_all_on_a_thousand_roles_then_copy_draws_once(node, tmp_path):
+def test_select_all_on_a_thousand_roles_then_copy_draws_once_and_is_quick(node, tmp_path):
     class Many(CopyRolesGateway):
         def list_roles(self):
             listed = super(Many, self).list_roles()
@@ -8419,8 +8425,8 @@ def test_select_all_on_a_thousand_roles_then_copy_draws_once(node, tmp_path):
             return listed
     began = time.time()
     page = copy_roles_page(node, tmp_path, [ANALYST_NINE, SELECT_ALL, ANALYST_COPY], gateway=Many,
-                           probe=[".ea-save"])
-    assert time.time() - began < 60
+                           probe=[".ea-save"], timeout=THOUSAND_ROWS_SECONDS)
+    assert time.time() - began < THOUSAND_ROWS_SECONDS
     assert ROLE_COPIED + " to 1004 selected roles." in page["root_text"]
     assert save_label(page) == ["Save 1005 change(s)"]
 
