@@ -78,3 +78,100 @@ def test_named_live_and_ui_files_are_skipped_without_switch(tmp_path):
     for path in named:
         switch = "SPLK_LIVE=1" if path.startswith("tests/live/") else "SPLK_UI=1"
         assert "%s: " % path in out and switch in out, path
+
+
+# A stand-in for the run's browser in a pytest of its own: the fixture under test is the real one, from
+# tests/ui/conftest.py, and only ``web`` is faked. ``contexts`` answers a copy, as Playwright's does.
+_FAKE_BROWSER_CONFTEST = """
+import runpy
+
+import pytest
+
+_close_other_users = runpy.run_path(%r)["_close_other_users"]
+STARTED = []
+
+
+class Context:
+    def __init__(self, browser):
+        self.browser = browser
+
+    def close(self):
+        self.browser.open.remove(self)
+
+
+class Browser:
+    def __init__(self):
+        self.open = []
+
+    @property
+    def contexts(self):
+        return list(self.open)
+
+
+class Web:
+    def __init__(self):
+        self.browser = Browser()
+        self.context = self.new_context()
+
+    def new_context(self):
+        context = Context(self.browser)
+        self.browser.open.append(context)
+        return context
+
+
+@pytest.fixture(scope="session")
+def web():
+    STARTED.append(Web())
+    return STARTED[0]
+
+
+@pytest.fixture
+def started():
+    return STARTED
+"""
+
+# The tabs are looked at by a test that does not use ``web``: closed only when the next user of the
+# browser started, they would still be open there.
+_FAKE_BROWSER_TESTS = """
+def test_1_without_a_browser(started):
+    assert not started, "a browser was started for a test that does not use one"
+
+
+def test_2_opens_tabs_as_other_users(web):
+    web.new_context()
+    web.new_context()
+    assert len(web.browser.contexts) == 3
+
+
+def test_3_finds_only_the_owners(started):
+    assert started[0].browser.contexts == [started[0].context]
+
+
+def test_4_fails_with_a_tab_open(web):
+    web.new_context()
+    raise AssertionError("fails on purpose")
+
+
+def test_5_finds_only_the_owners(started):
+    assert started[0].browser.contexts == [started[0].context]
+"""
+
+
+def test_ui_tabs_opened_as_other_users_are_closed_when_their_test_ends(tmp_path):
+    """A UI test's tabs for other users are closed after it, passed or failed, and the owner's is kept.
+
+    The browser lasts for the whole run, so without this each such tab held its memory until the end.
+    """
+    shared = os.path.join(REPO_ROOT, "tests", "ui", "conftest.py")
+    (tmp_path / "conftest.py").write_text(_FAKE_BROWSER_CONFTEST % shared, encoding="utf-8")
+    (tmp_path / "test_tabs.py").write_text(_FAKE_BROWSER_TESTS, encoding="utf-8")
+    env = dict(os.environ)
+    for name in ("SPLK_LIVE", "SPLK_UI", "SPLK_UI_HEADED", "PYTHONPATH", "PYTEST_ADDOPTS"):
+        env.pop(name, None)
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(tmp_path)],
+        cwd=str(tmp_path), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        universal_newlines=True, timeout=300)
+    out = result.stdout + result.stderr
+    assert "1 failed, 4 passed" in out, out
+    assert "fails on purpose" in out, out

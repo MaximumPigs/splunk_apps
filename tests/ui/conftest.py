@@ -96,6 +96,29 @@ def web(target):
         pytest.fail(str(exc))
 
 
+def close_other_users(web):
+    """Close every browser context of the run but the owner's, which the next test uses again."""
+    for context in web.context.browser.contexts:
+        if context != web.context:
+            context.close()
+
+
+@pytest.fixture(autouse=True)
+def _close_other_users(request):
+    """Close the tabs a test opened as other users (``web.new_user_page``) when it ends.
+
+    ``web`` lasts for the whole run and would keep each of them open until then, each holding
+    memory (about 350 MB for one page of easyadmin) on a host that other runs share. Never set up
+    ``web`` here for a test that does not use it: it starts a browser.
+    """
+    if "web" not in request.fixturenames:
+        yield
+        return
+    web = request.getfixturevalue("web")
+    yield
+    close_other_users(web)
+
+
 @pytest.fixture
 def artifacts(request):
     """Directory for this test's screenshots and traces: build/reports/ui/<app>/."""
