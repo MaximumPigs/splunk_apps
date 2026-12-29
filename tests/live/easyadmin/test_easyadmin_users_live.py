@@ -268,25 +268,115 @@ def test_a_non_admin_editor_sees_and_grants_only_what_it_may(splunk, sandbox, ta
 
 
 @pytest.mark.parametrize("capabilities, reported", [
-    (["edit_user", "admin_all_objects"], "easyadmin"), (["edit_user"], "")], ids=["all-objects", "edit-user"])
+    (["edit_user", "admin_all_objects"], "easyadmin"), (["edit_user"], None)], ids=["all-objects", "edit-user"])
 def test_what_an_account_that_is_not_a_full_admin_is_told_of_anothers_default_app(splunk, sandbox, capabilities,
                                                                                 reported):
-    """What "(role default: not known)" rests on (item 380). Observed on 10.6.1: neither account is
-    listed a role it may not grant, so the app that role gives cannot be worked out. With
-    admin_all_objects Splunk still reports the user's own app as their default; with edit_user
-    alone it reports none, although the user has one."""
+    """Observed on 10.6.1: neither account is listed a role it may not grant, so the app that role
+    gives cannot be worked out. With admin_all_objects Splunk still reports the user's own app as
+    their default; with edit_user alone it leaves the key out, although the user has one, and the
+    model says null (item 441), which the empty text an unset value has is not."""
     hidden = sandbox.create_role(label="easyadmin_udh", imported_roles="user", defaultApp="search")
     name, _password = sandbox.create_user(roles=[hidden, "user"], label="easyadmin_udh")
     splunk.request("POST", "/services/authentication/users/%s" % name, {"defaultApp": "easyadmin"})
-    assert _row(_model(splunk), name)["defaultApp"] == "easyadmin"
-    viewer = sandbox.create_role(label="easyadmin_udv", imported_roles="user", capabilities=capabilities)
-    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_udv")
+    admins = _row(_model(splunk), name)
+    assert (admins["defaultApp"], admins["tz"]) == ("easyadmin", "")
 
-    document = _model(splunk.as_user(account, password))
+    document = _model(_viewer(splunk, sandbox, capabilities))
     assert hidden not in [r["name"] for r in document["roles"]]
     row = _row(document, name)
     assert hidden in row["roles"]
-    assert (row["defaultApp"], row["defaultAppEffective"]) == (reported, reported)
+    assert (row["defaultApp"], row["defaultAppEffective"]) == (reported, reported or "")
+    assert row["tz"] == ("" if reported else None)
+
+
+def _viewer(splunk, sandbox, capabilities):
+    """A client signed in as a throwaway account whose role imports user and adds ``capabilities``."""
+    role = sandbox.create_role(label="easyadmin_udv", imported_roles="user", capabilities=capabilities)
+    account, password = sandbox.create_user(roles=[role], label="easyadmin_udv")
+    return splunk.as_user(account, password)
+
+
+def _user_with_settings(splunk, sandbox):
+    """A throwaway user with a time zone and a default app of their own, read back."""
+    name, _password = sandbox.create_user(roles=["user"], label="easyadmin_wh")
+    splunk.request("POST", "/services/authentication/users/%s" % name,
+                   {"tz": "Australia/Sydney", "defaultApp": "search"})
+    content = _content(splunk, name)
+    assert (content["tz"], content["defaultApp"], content["defaultAppIsUserOverride"]) == (
+        "Australia/Sydney", "search", True)
+    return name
+
+
+ALL_BUT_ALL_OBJECTS = "all-but-admin_all_objects"
+
+
+@pytest.mark.parametrize("capabilities", [
+    ["edit_user"], ["edit_user", "edit_roles"], ["edit_user", "list_all_users", "list_all_roles"],
+    ["edit_user", "edit_roles_grantable"], ALL_BUT_ALL_OBJECTS],
+    ids=["edit-user", "edit-roles", "list-all", "edit-roles-grantable", ALL_BUT_ALL_OBJECTS])
+def test_splunk_neither_reports_nor_accepts_anothers_time_zone_and_default_app_without_all_objects(
+        splunk, sandbox, capabilities):
+    """Why the page locks what it is not told (item 441). Should an account here be refused neither
+    write although the keys are missing, the lock takes something from it and is wrong."""
+    name = _user_with_settings(splunk, sandbox)
+    if capabilities == ALL_BUT_ALL_OBJECTS:
+        defined = splunk.request("GET", "/services/authorization/capabilities")
+        capabilities = [c for c in defined["entry"][0]["content"]["capabilities"] if c != "admin_all_objects"]
+        assert "edit_user" in capabilities and len(capabilities) > 20
+    client = _viewer(splunk, sandbox, capabilities)
+
+    one = _content(client, name)
+    listed = client.request("GET", "/services/authentication/users", {"count": 0})["entry"]
+    in_list = next(e["content"] for e in listed if e["name"] == name)
+    for content in (one, in_list):
+        assert [k for k in ("tz", "defaultApp", "defaultAppIsUserOverride", "defaultAppSourceRole")
+                if k in content] == []
+        assert "realname" in content and "email" in content
+
+    path = "/services/authentication/users/%s" % urllib.parse.quote(name, safe="")
+    for argument, value in (("tz", "Europe/London"), ("tz", ""), ("defaultApp", "easyadmin"), ("defaultApp", "")):
+        with pytest.raises(SplunkError) as refused:
+            client.request("POST", path, {argument: value})
+        assert refused.value.status == 400
+        assert 'Argument "%s" is not supported by this handler.' % argument in str(refused.value)
+    content = _content(splunk, name)
+    assert (content["tz"], content["defaultApp"]) == ("Australia/Sydney", "search")
+
+
+def test_an_account_without_all_objects_saves_name_and_email_and_not_a_setting_it_was_not_told(splunk, sandbox):
+    name = _user_with_settings(splunk, sandbox)
+    client = _viewer(splunk, sandbox, ["edit_user"])
+    row = _row(_model(client), name)
+    assert (row["tz"], row["defaultApp"], row["realname"]) == (None, None, "")
+
+    summary = _submit(client, [_setting(name, "realname", "Edited", ""),
+                               _setting(name, "email", "edited@example.com", "")])
+    assert summary["updated"] == 1, summary
+    # A change based on a value, from a page loaded while Splunk still reported it: nothing is written.
+    summary = _submit(client, [_setting(name, "email", "a@example.com", "edited@example.com"),
+                               _setting(name, "tz", "Europe/London", "Australia/Sydney")])
+    assert summary["results"][0]["message"] == (
+        "Nothing was saved for this user: Splunk no longer reports their time zone to your account.")
+    # A direct caller's change based on "not reported" goes to Splunk, which refuses it, the name
+    # sent with it too.
+    summary = _submit(client, [_setting(name, "realname", "Again", "Edited"),
+                               _setting(name, "tz", "Europe/London", None)])
+    assert summary["failed"] == 1, summary
+    assert 'Argument "tz" is not supported by this handler.' in summary["results"][0]["message"]
+    content = _content(splunk, name)
+    assert (content["realname"], content["email"], content["tz"], content["defaultApp"]) == (
+        "Edited", "edited@example.com", "Australia/Sydney", "search")
+
+
+@pytest.mark.parametrize("field, value", [("tz", "Europe/London"), ("defaultApp", "easyadmin")])
+def test_a_change_based_on_not_reported_is_refused_where_splunk_reports_the_setting(splunk, sandbox, field, value):
+    name = _user_with_settings(splunk, sandbox)
+    summary = _submit(splunk, [_setting(name, field, value, None)])
+    assert summary["failed"] == 1, summary
+    assert summary["results"][0]["message"] == (
+        "Changed elsewhere since the page loaded: %s. Reload and try again." % field)
+    content = _content(splunk, name)
+    assert (content["tz"], content["defaultApp"]) == ("Australia/Sydney", "search")
 
 
 def test_a_user_without_edit_user_sees_only_themself_read_only(splunk, sandbox):

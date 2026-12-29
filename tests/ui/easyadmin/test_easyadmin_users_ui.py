@@ -1829,27 +1829,8 @@ _SHOWS_FIRST_CHOICE_JS = """(select) => {
 }"""
 
 
-@pytest.mark.parametrize("capabilities, theme, reported", [
-    (["edit_user", "admin_all_objects"], "light", "easyadmin"), (["edit_user"], "dark", "")],
-    ids=["all-objects", "edit-user"])
-def test_an_account_that_cannot_tell_a_users_default_app_is_shown_none(sandbox, splunk, web, shot, capabilities,
-                                                                       theme, reported):
-    """Item 380. The signed-in account is not listed one of the user's roles. With admin_all_objects
-    Splunk reports the user's own app as their default, which is not what the roles give; with
-    edit_user alone it reports none. Neither the list nor the panel may name an app as the roles'.
-    Nothing is saved."""
-    hidden = sandbox.create_role(label="easyadmin_uinh", imported_roles="user", defaultApp="search")
-    name, _ = sandbox.create_user(roles=[hidden, "user"], label="easyadmin_uin")
-    splunk.request("POST", "/services/authentication/users/%s" % name, {"defaultApp": "easyadmin"})
-    viewer = sandbox.create_role(label="easyadmin_uinv", imported_roles="user", capabilities=capabilities)
-    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_uinv")
-    write_user_prefs(sandbox.client, account, {"theme": theme})
-    # The premise, read as that account: the role is not listed, and this is what Splunk reports.
-    entry = "/services/authentication/users/%s" % name
-    client = splunk.as_user(account, password)
-    listed = client.request("GET", "/services/authorization/roles", {"count": "0"})["entry"]
-    assert hidden not in [r["name"] for r in listed]
-    assert (client.request("GET", entry)["entry"][0]["content"].get("defaultApp") or "") == reported
+def _open_as(sandbox, web, account, password, viewer):
+    """User management signed in as a throwaway account whose role is ``viewer``."""
     # The app is visible to admin and sc_admin only; open it to this role.
     current = sandbox.client.request("GET", "/services/apps/local/%s" % APP)["entry"][0]["acl"]
     readers = list((current.get("perms") or {}).get("read") or [])
@@ -1859,26 +1840,92 @@ def test_an_account_that_cannot_tell_a_users_default_app_is_shown_none(sandbox, 
         web.open_view(page, APP, VIEW, ready_selector=READY)
     except splk_ui.UiError as exc:
         pytest.fail("Session as the throwaway account failed: %s" % exc)
+    return page
+
+
+def test_an_account_that_cannot_tell_a_users_default_app_is_shown_none(sandbox, splunk, web, shot):
+    """Item 380. The signed-in account is not listed one of the user's roles. With admin_all_objects
+    Splunk reports the user's own app as their default, which is not what the roles give. Neither the
+    list nor the panel may name an app as the roles'. Nothing is saved."""
+    hidden = sandbox.create_role(label="easyadmin_uinh", imported_roles="user", defaultApp="search")
+    name, _ = sandbox.create_user(roles=[hidden, "user"], label="easyadmin_uin")
+    splunk.request("POST", "/services/authentication/users/%s" % name, {"defaultApp": "easyadmin"})
+    viewer = sandbox.create_role(label="easyadmin_uinv", imported_roles="user",
+                                 capabilities=["edit_user", "admin_all_objects"])
+    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_uinv")
+    write_user_prefs(sandbox.client, account, {"theme": "light"})
+    # The premise, read as that account: the role is not listed, and this is what Splunk reports.
+    entry = "/services/authentication/users/%s" % name
+    client = splunk.as_user(account, password)
+    listed = client.request("GET", "/services/authorization/roles", {"count": "0"})["entry"]
+    assert hidden not in [r["name"] for r in listed]
+    assert client.request("GET", entry)["entry"][0]["content"].get("defaultApp") == "easyadmin"
+    page = _open_as(sandbox, web, account, password, viewer)
     _open_tab(page, "Settings")
     _filter_users(page, name)
     chooser = _input(page, name, "defaultApp")
     expect(chooser.locator("option").first).to_have_text("(role default: not known)")
-    expect(chooser).to_have_value(reported)
+    expect(chooser).to_have_value("easyadmin")
     line = page.locator(PANEL + " p.ea-access-item")
-    if reported:
-        chooser.select_option("")
+    chooser.select_option("")
     widths = chooser.evaluate(_SHOWS_FIRST_CHOICE_JS)
     assert widths["shown"] >= widths["needed"], "the closed list cuts its own words off: %s" % widths
     # Before the panel opens over the list, so the closed list's own words can be looked at.
-    shot(page, "user_management-default-app-not-known-list-%s" % theme, full_page=False)
+    shot(page, "user_management-default-app-not-known-list-light", full_page=False)
     _name_button(page, name).click()
-    if reported:
-        expect(line).to_have_text(NOT_KNOWN_LINE + " (unsaved; was %s, set on the user (overrides the roles))"
-                                  % reported)
-    else:
-        expect(line).to_have_text(NOT_KNOWN_LINE)
+    expect(line).to_have_text(NOT_KNOWN_LINE + " (unsaved; was easyadmin, set on the user (overrides the roles))")
     line.scroll_into_view_if_needed()
-    shot(page, "user_management-default-app-not-known-%s" % theme, full_page=False)
+    shot(page, "user_management-default-app-not-known-light", full_page=False)
+
+
+# What stands in a settings cell Splunk gave the account no value for (not the Last sign-in cell).
+NOT_REPORTED = '.ea-setting-cell span.ea-none[title^="Splunk does not report this user\'s"]'
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_a_time_zone_and_default_app_the_account_is_not_told_read_not_reported(
+        sandbox, splunk, web, shot, theme):
+    """Item 441. The user has both set; an account with edit_user alone is told neither. Their cells
+    say so and hold nothing to change, and the rest of the row can still be saved."""
+    name, _ = sandbox.create_user(roles=["user"], label="easyadmin_uinr")
+    entry = "/services/authentication/users/%s" % name
+    splunk.request("POST", entry, {"tz": "Australia/Sydney", "defaultApp": "easyadmin"})
+    viewer = sandbox.create_role(label="easyadmin_uinv", imported_roles="user", capabilities=["edit_user"])
+    account, password = sandbox.create_user(roles=[viewer], label="easyadmin_uinv")
+    write_user_prefs(sandbox.client, account, {"theme": theme})
+    seen = splunk.as_user(account, password).request("GET", entry)["entry"][0]["content"]
+    assert "tz" not in seen and "defaultApp" not in seen
+    page = _open_as(sandbox, web, account, password, viewer)
+    assert ("ea-dark" in _classes(page.locator(ROOT))) == (theme == "dark")
+    _open_tab(page, "Settings")
+    # Both sandbox users: the account's own row is reported, the other is not.
+    _filter_users(page, "splktest_easyadminui")
+    row = page.locator(ROOT + " tr").filter(has=page.locator('th.ea-user .ea-user-name:text-is("%s")' % name))
+    cells = row.locator(NOT_REPORTED)
+    expect(cells).to_have_text(["not reported", "not reported"])
+    expect(cells.first).to_have_attribute(
+        "title", "Splunk does not report this user's time zone to your account. It cannot be changed "
+                 "here: that needs the admin_all_objects capability too.")
+    for field in ("tz", "defaultApp"):
+        expect(_input(page, name, field)).to_have_count(0)
+        expect(_input(page, account, field)).to_have_count(1)
+    shot(page, "user_management-settings-not-reported-" + theme)
+    ux.assert_accessible(page, APP, VIEW, "not-reported-" + theme)
+
+    realname = _input(page, name, "realname")
+    realname.fill("Not Reported")
+    realname.press("Tab")
+    _save(page)
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_contain_text("Updated 1 user(s).")
+    content = splunk.request("GET", entry)["entry"][0]["content"]
+    assert (content["realname"], content["tz"], content["defaultApp"]) == (
+        "Not Reported", "Australia/Sydney", "easyadmin")
+
+    _name_button(page, name).click()
+    line = page.locator(PANEL + " p.ea-access-item")
+    expect(line).to_have_text(NOT_KNOWN_LINE)
+    line.scroll_into_view_if_needed()
+    shot(page, "user_management-default-app-not-known-" + theme, full_page=False)
 
 
 # ------------------------------------------------- copy a staged setting to selected users (item 284)

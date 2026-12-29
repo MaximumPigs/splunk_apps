@@ -219,12 +219,13 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `<attribute> (imported)` column holding what the imported roles provide.
-  For a role that imports no role the column still holds what Splunk reports
-  (`0` for the search and disk limits, `-1` for the two times), where the page
-  shows no line. A list, such as several providers, is written as one cell with
-  the values separated by commas. These columns hold the saved values too: when
-  unsaved changes make the page show other `imported` values, or take a line
-  away, the message after the export says how many.
+  For a role that, as saved, imports no role the cell is empty, so a `0` or
+  `-1` in that column comes from an imported role. A list, such as several
+  providers, is written as one cell with the values separated by commas. These
+  columns hold the saved values too: when unsaved changes make an `imported`
+  line differ from the file, or take a line away, the message after the export
+  says how many. A role's first import counts even where its line shows `0` or
+  `-1`, because the cell is still empty.
 - Every tab has a `user count` column after `role`: how many users hold the role
   directly, or `not shown` when your account cannot list users.
 - The file holds the **saved** state. Unsaved changes are left out and the page
@@ -253,13 +254,31 @@ closes again on the next visit. The text below says the same in full.
 
 - **Ticked** means the item is listed on the role itself. This is the only
   thing a save changes.
-- **Shaded** means the role already has the item without listing it. It may
-  come from an imported role (including roles further up the inheritance
-  chain, on the Inheritance tab) or from a wildcard (on the Indexes tab).
-  Hover over the cell for the reason. A shaded box, and a locked one (see
-  below), also has the cell's hover text as its accessible description, for
-  screen readers. Unticking cannot remove inherited access: change the role it
-  comes from.
+- **Shaded** means the role already has the item without listing it. It comes
+  from an imported role, at any depth of the inheritance chain, or from a
+  wildcard (on the Indexes tab). Hover over the cell for the reason. A shaded
+  box, and a locked one (see below), also has the cell's hover text as its
+  accessible description, for screen readers. Unticking cannot remove inherited
+  access: change the role it comes from, or what the role imports.
+- **Which imported role the reason names.** On the Indexes and Capabilities
+  tabs it names a role that lists the item itself, which is where to take it
+  away:
+  - `Inherited from imported role power`: the role imports `power`, which lists
+    the item.
+  - `Inherited from imported role can_delete (through admin)`: the role does not
+    import `can_delete` itself; it gets it by importing `admin`.
+  - `Inherited from imported role power and 2 others`: two more roles it
+    reaches through its imports list the item too, so taking it from `power`
+    alone leaves it. A role imported directly is named before one further up,
+    and of the direct imports the first by name.
+  - `Matched by wildcard web* inherited from imported role power`, with the same
+    route and count. The count is of the roles that list `web*`; another
+    wildcard may cover the index too, and is named once `web*` is gone.
+
+  Roles your account cannot see are neither named nor counted. The Inheritance
+  tab, and the boxes on User management, show roles rather than what they list,
+  so their reason names only the import a role comes through:
+  `Inherited through "power"`.
 - **The reason on screen.** A line above each checkbox grid gives a shaded or
   locked cell's reason as `role / column: reason`, in the words of its hover
   text, for the box the keyboard is on and for a cell you click or tap. On a page
@@ -275,10 +294,12 @@ closes again on the next visit. The text below says the same in full.
   keeps it. Tick or untick an import, a capability or an index on a role, and
   every row that imports it (through any number of roles) is shaded again at
   once; stage a role's deletion, and the rows that imported it stop shading
-  what came through it. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
+  what came through it. The reason changes with it: it names the role that will
+  give the item after Save. A ticked box is never shaded. A role the account cannot see adds nothing to the shading,
   as on the Inheritance tab and in User management.
 - **Outlined** means an unsaved change.
-- **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself.
+- **Shaded cells in a bulk tick.** A header box ticks shaded cells like any other, which lists them on the role itself
+  (except capabilities, see below).
 - **Highlighted column** (amber, with an `added here` badge) is a column you
   added by name that no role has yet. It stays highlighted, across **Reload**
   and across a save that does not give it to a role, until a save ticks it for
@@ -286,7 +307,15 @@ closes again on the next visit. The text below says the same in full.
 
 Splunk lists a capability a role also gets from an imported role only under
 the imported role, so such a capability shows as shaded rather than ticked,
-even if it was set on the role too.
+even if it was set on the role too. The same goes along a chain of imports: the
+reason names the role Splunk lists the capability under, not one in between that
+had it set as well. Two things follow, both seen on Splunk 10.6.1:
+
+- A role that held the capability before it imported the named role still has it
+  set, out of sight. Take it away from the named role, and after the save Splunk
+  lists it on the role that held it before: check that role too.
+- Ticking a capability the role already inherits has no lasting effect: Splunk
+  does not store it, and the cell is shaded again after the save.
 
 **The column under the pointer.** On a checkbox tab, pointing at a box lights
 its whole column as well as its row, so a box far down a long grid can be
@@ -873,10 +902,8 @@ long for the column wraps inside it, and hovering over the name shows it in full
   one. The choice reads `(role default: not known)`, naming no app, when the page
   cannot tell it: for a user with an app of their own, if one of the user's own
   roles is not in the role list the page was given or the previous version of the
-  app's endpoint is still running; and for any user Splunk reports no default app
-  for. An account whose role imports `user` and adds `edit_user`, without
-  `admin_all_objects`, was given no report for other users (Splunk 10.6.1), also
-  for one with an app of their own), **Last sign-in**, **Locked
+  app's endpoint is still running; and for a user Splunk reports an empty default
+  app for), **Last sign-in**, **Locked
   out** and **Next sign-in**. **Last sign-in** is read-only: the date the user
   last signed in successfully, in your browser's time zone (`2026-12-14`), with the
   time and how long ago it was in its hover text. A native Splunk user who has
@@ -885,6 +912,18 @@ long for the column wraps inside it, and hovering over the name shows it in full
   LDAP) and has none, for a value that is not a time, and for every user when
   Splunk reports no sign-in time for anyone. Splunk's attribute is
   `last_successful_login`; the page never writes it.
+
+**A time zone or default app your account is not told reads `not reported`.** An account whose role
+imports `user` and adds `edit_user`, without `admin_all_objects`, was not given another user's time
+zone or default app at all, and Splunk refused its changes to them. An account holding every
+capability but `admin_all_objects` was treated the same (Splunk 10.6.1). For such a user both
+**Settings** cells hold the words `not reported`, with no box, list, x or copy button. The hover text
+says that Splunk does not report the setting to your account and, for a user you could otherwise
+change, that changing it needs `admin_all_objects` too. Their **Full name** and **Email** can still be
+changed. A value Splunk reports as empty is different, and looks like any other: an empty **Time
+zone** box, and the "role default" choice. If Splunk stops reporting a setting between loading the
+page and saving, nothing is saved for that user and the message says why; the page then drops your
+change to that setting, naming it, and keeps your other changes.
 
 **Not signed in for [ ] days**, next to **Filter users** on both tabs, keeps only the users
 who have gone at least that many days without signing in; users who never have are
@@ -913,7 +952,7 @@ What the page can change, and what it deliberately cannot:
 | --- | --- | --- |
 | *(tick box on Settings)* | Nothing by itself | Selects the user for **Copy to N selected** (see [below](#copying-a-setting-to-selected-users)). The box in the header selects every user shown that you can change. Only with `edit_user`: without it the column is not drawn. |
 | Role checkboxes | `roles` | The whole list is written, built from the user's roles read again just before the write, so a role granted elsewhere in the meantime is kept. |
-| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. An email must look like `name@host`, and a time zone must be a name such as `Europe/London`, capitals included (Splunk accepts anything in both, so the app checks them: see [Time zone and email](#time-zone-and-email)). |
+| Full name, Email, Time zone, Default app | `realname`, `email`, `tz`, `defaultApp` | Written only if the user still has the value the page loaded. Time zone and Default app cannot be changed where they read `not reported` (see above). An email must look like `name@host`, and a time zone must be a name such as `Europe/London`, capitals included (Splunk accepts anything in both, so the app checks them: see [Time zone and email](#time-zone-and-email)). |
 | **Unlock** (shown only on a locked-out user) | `locked-out=0` | Splunk cannot be told to lock an account, so only unlocking is offered. |
 | **Require a new password** | `force-change-pass=1` | A REST sign-in as the user is then refused with Splunk's message that a password change has been requested (Splunk Web's own change-password screen was not looked at). Splunk does not report that this is pending, so the box is clear again after a save. |
 
@@ -976,7 +1015,8 @@ and ticking it when every one is ticked clears them).
 
 Then either set the value on one user and leave the field, or, to copy a value a user already has, click
 into that field (or Tab to it). A button reading **Copy to N selected** shows under the field, where N is
-the number of ticked users who are shown and that you can change, not counting the user it is under. Under
+the number of ticked users who are shown and that you can change, not counting the user it is under and,
+for **Time zone** and **Default app**, those whose setting reads `not reported`. Under
 a value you have staged it stays; under a saved one it shows only while the field or the button has focus,
 and when it goes because you clicked something else, its row keeps its height until the pointer leaves
 what you clicked. Tab from the field reaches the button, and Enter presses it. Press it and the same value
@@ -985,7 +1025,8 @@ the review lists it. Nothing is sent until you press **Apply**.
 
 - The box of a user you cannot change is disabled, and hovering it shows why. Without `edit_user` there
   are no boxes at all. The **Roles** tab has none: the box beside a name there ticks that user's roles.
-- A field showing refused text has no button, and there is none when nothing else is ticked.
+- A field showing refused text has no button, and there is none when nothing else is ticked, or when
+  the setting reads `not reported` for every other ticked user.
 - A field you have not changed offers nothing when it is empty or **(role default)**, when you cannot
   change that user, when its value would be refused on another user (too long, a time zone or email
   address that is not well formed, or a control character), or when its **Default app** is not in the
@@ -995,7 +1036,8 @@ the review lists it. Nothing is sent until you press **Apply**.
 - Pressing the button says what it did, for example "Copied Time zone Europe/London to 2 selected
   users." A user who already holds that saved value gets nothing staged, and the line says so ("1 already
   holds it, so nothing was staged for it."). A ticked user that the filters hide is not counted and not
-  changed; the line says how many. The line goes as soon as you change what
+  changed; the line says how many. So is one whose setting reads `not reported` ("1 selected user was
+  not changed: Splunk does not report this setting to your account."). The line goes as soon as you change what
   is staged. A value longer than 60 characters is cut with an ellipsis in that line.
 - If a ticked user already had a different staged value or refused text in that field, the copied value
   replaces it.
@@ -1086,18 +1128,21 @@ the server, and read-only users can use it too.
   page is open), a shaded cell says `I` (inherited). Anything else is blank.
 - **Settings**: one column each for `realname`, `email`, `tz` and `defaultApp`
   (the value set on the user itself, blank when the user takes their roles'
-  default), `last_successful_login` (the time of the last successful sign-in as ISO 8601
+  default; both read `not reported` for a user whose time zone and default app Splunk does not
+  report to your account), `last_successful_login` (the time of the last successful sign-in as ISO 8601
   UTC to the second, such as `2026-12-14T10:26:21Z`, or `never`, or `not reported`) and
   `locked_out` (`Yes` or `No`). With **Show inheritance in CSV**
   on, `defaultApp (from roles)` follows `defaultApp` and holds the app the user's
   saved roles give, also for a user who has set one of their own. So the app a user
-  gets is `defaultApp` where that is filled in, and this column otherwise. For a user
+  gets is `defaultApp` where that is filled in, and this column when it is blank. For a user
   with an app of their own, Splunk reports that app as the default, so the page works
   this column out from the roles, naming `launcher` when none of them sets one. It is
   left blank when one of that user's roles is not in the role list the page was given,
   or while the previous version of the app's endpoint is still running, because the
-  roles' app cannot be worked out then. For a user Splunk reports no default app for,
-  `defaultApp` and this column are both blank: the app they get is not known. Before version 1.54.1 the column
+  roles' app cannot be worked out then. Where `defaultApp` reads `not reported`, the app the user
+  gets is not known, and this column is blank. Before version 1.61.0, `tz` and `defaultApp` were
+  blank for such users, so a script that reads either column must now expect the words
+  `not reported`. Before version 1.54.1 the column
   held the user's own app for such users, so a script that reads it as the app a user
   gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
   does not report it.
@@ -2338,7 +2383,15 @@ entry of `roles` has `users`: `{"count": n, "names": [...]}` with the exact coun
 50 names, or `null` when the counts are not shown (`users_shown` is then false, and
 `users_note` holds the reason when Splunk refused to list the users). A checkbox tab
 (`"type": "matrix"`) has `fields`, `columns` and, per role and attribute,
-`explicit` entries and an `effective` map of other items to the reason. A
+`explicit` entries and an `effective` map of other items to the reason. On the
+index and capability attributes the reason is `Inherited from imported role
+<name>` or `Matched by wildcard <entry> inherited from imported role <name>`,
+where `<name>` may be followed by `(through <direct import>)`, `and <n>
+other(s)` or both (see [Reading a checkbox](#reading-a-checkbox)); where Splunk
+reports an entry as inherited and no role in the answer lists it, both end `from
+an imported role` instead. A wildcard entry on the role itself gives `Matched by
+wildcard <entry> on this role`, and `imported_roles` gives `Inherited through
+"<direct import>"`. A
 settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `text` or `list`; an `int` field also has the `minimum` and `maximum` the
 endpoint accepts: 0 for the five limits, -9007199254740991 for the two time
@@ -2405,7 +2458,9 @@ required). The page checks a typed value against these, and a saved one before o
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
 (other roles reached through them, with the reason), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
-`defaultAppEffective`, `defaultAppSource`, `locked_out`, `last_login` (epoch seconds of the
+`defaultAppEffective`, `defaultAppSource` (`tz` and `defaultApp` are both null, and these two empty,
+when Splunk did not report the user's time zone and default app to the caller; before version 1.61.0
+they were all empty then), `locked_out`, `last_login` (epoch seconds of the
 last successful sign-in, or null), `last_login_status` (`signed_in`, `never` or
 `not_reported`) and `last_login_days` (whole days before `server_time`, or null). The top
 level also has `last_login_reported` (whether Splunk gave a sign-in time for any listed
@@ -2431,7 +2486,10 @@ seven with their label and whether the page combines them across roles (`combine
 
 `field` is `roles` (with `item` and `grant`) or one of `realname`, `email`,
 `tz` and `defaultApp` (with `value` and the `previous` value the change was
-based on); an `action` is `unlock` or `force_password_change`. The response has
+based on). `previous` is null for a `tz` or `defaultApp` the model gave as null: such a change is
+refused if Splunk now reports the setting, and is otherwise sent to Splunk, whose answer is that
+user's result. A change based on a value that Splunk no longer reports is refused, and nothing is
+written for that user. An `action` is `unlock` or `force_password_change`. The response has
 one result per user with `status` of `updated`, `unchanged` or `error`, plus
 `updated`, `unchanged` and `failed` counts. The `message` of an `updated` result
 is empty unless Splunk took the write but could not then be asked for the user's roles. At most 5000 changes per request, at most
@@ -2655,6 +2713,10 @@ before anything is written. `GET` gives each app `sharing`, `owner`, `read`,
   read `never`), and the time after a successful one, a sign-in through the REST API
   included. It was not observed for SAML or LDAP users, on Splunk 9.3 or on Splunk Cloud
   Platform; there the page says `not reported` wherever Splunk gives no time.
+- That Splunk keeps another user's time zone and default app from an account without
+  `admin_all_objects`, and refuses its changes to them, was observed on Splunk Enterprise 10.6.1
+  only. Wherever Splunk reports none of a user's time zone, default app and its override flag, the
+  page offers no change of them, even if that version of Splunk would accept one.
 - Users whose type is not `Splunk` are read-only. The `type` values Splunk
   reports for LDAP and SAML users were not observed, so that is a guess made
   safe by refusing everything else.

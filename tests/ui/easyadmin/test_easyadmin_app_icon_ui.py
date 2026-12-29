@@ -9,6 +9,7 @@ the owner approves the look from. Read-only: nothing is saved.
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from splk import ui as splk_ui
 from splk.sandbox import write_user_prefs
@@ -36,10 +37,22 @@ def _is_packaged_icon(page, icon):
     return bytes(page.evaluate(BYTES, icon["src"])) == (STATIC / name).read_bytes()
 
 
-def _icons(page):
-    # The sidebar and launcher render after the load event, so poll for the image.
-    page.wait_for_function("(js) => (%s)().length > 0" % ICONS.strip(), timeout=15000)
-    return page.evaluate(ICONS)
+def _icons(page, name=""):
+    """The app's icons on the page (only the file ``name``, if given), once the browser has loaded them.
+
+    The sidebar, the Apps menu and the launcher render after the load event, and an ``<img>`` is in
+    the page before its file has arrived (its width is 0 until then), so both are waited for. A file
+    that cannot be shown ends the wait too, with width 0, and fails the caller's size check.
+    The answer that ended the wait is returned: a second read could find an icon drawn since then.
+    """
+    wanted = "(%s)().filter(i => i.src.endsWith(name))" % ICONS.strip()
+    try:
+        return page.wait_for_function(
+            "(name) => { const found = %s; return found.length > 0 && found.every(i => i.done) && found; }"
+            % wanted, arg=name).json_value()
+    except PlaywrightTimeout:
+        pytest.fail("Splunk drew no loaded easyadmin icon%s on %s: %s"
+                    % (name and " " + name, page.url, page.evaluate(ICONS)))
 
 
 def test_sidebar_draws_the_app_icon(open_view, shot, page_log):
@@ -65,19 +78,30 @@ def test_launcher_lists_the_app_with_its_icon(open_view, shot):
     assert all(_is_packaged_icon(page, i) for i in icons), "the launcher drew Splunk's placeholder"
 
 
-# True when the shell behind the app bar is dark: the first opaque background up from the body
-# (relative luminance below 0.2, the same rule the UX audit uses to tell which theme was drawn).
-_DARK_JS = """() => {
+# The theme of the shell behind the app bar, "dark" or "light", from the first opaque background up
+# from the body (relative luminance below 0.2, the same rule the UX audit uses to tell which theme
+# was drawn). Null while there is none: the launcher has no background at all until its script has
+# read the user's theme, seconds after the load event on a busy host, and that is not "light".
+_THEME_JS = """() => {
     const lin = (v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
     const body = document.querySelector('.dashboard-body') || document.body;
     for (let n = body; n && n.nodeType === 1; n = n.parentNode) {
         const m = /rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,\\s/]+([\\d.]+%?))?/.exec(getComputedStyle(n).backgroundColor);
         if (m && !(m[4] !== undefined && parseFloat(m[4]) === 0)) {
-            return 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]) < 0.2;
+            return 0.2126 * lin(m[1]) + 0.7152 * lin(m[2]) + 0.0722 * lin(m[3]) < 0.2 ? 'dark' : 'light';
         }
     }
-    return false;
+    return null;
 }"""
+
+
+def _assert_drawn_in(page, theme, what):
+    """``what`` is in ``theme``, asked once the page has a background and never of a page not drawn yet."""
+    try:
+        drawn = page.wait_for_function(_THEME_JS).json_value()
+    except PlaywrightTimeout:
+        pytest.fail("%s was never drawn: no background on %s" % (what, page.url))
+    assert drawn == theme, "%s was drawn in the %s theme, not %s" % (what, drawn, theme)
 
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
@@ -97,7 +121,7 @@ def test_icon_is_drawn_in_both_themes(sandbox, web, shot, theme):
         web.open_view(page, APP, "role_management", ready_selector=READY, settle_ms=1000)
     except splk_ui.UiError as exc:
         pytest.fail("Session as the throwaway admin failed: %s" % exc)
-    assert page.evaluate(_DARK_JS) == (theme == "dark"), "the page was not drawn in the %s theme" % theme
+    _assert_drawn_in(page, theme, "the page")
     icons = _icons(page)
     shot(page, "app_icon_sidebar_%s" % theme)
     assert icons and (icons[0]["width"], icons[0]["height"]) == (36, 36)
@@ -107,10 +131,9 @@ def test_icon_is_drawn_in_both_themes(sandbox, web, shot, theme):
     # both themes, though that menu is white in the light theme; the dark tile is what keeps it
     # readable there. The sidebar and the launcher draw appIcon.png in both.
     page.locator('[data-test="apps-dropdown"]').first.click()
-    page.wait_for_function("(js) => (%s)().some(i => /appIconAlt\\.png$/.test(i.src))" % ICONS.strip(),
-                           timeout=15000)
-    alt = [i for i in page.evaluate(ICONS) if i["src"].endswith("/appIconAlt.png")]
+    _icons(page, "/appIconAlt.png")
     page.wait_for_timeout(1000)  # the menu fades in; the shot is for a person to judge
+    alt = _icons(page, "/appIconAlt.png")
     shot(page, "app_icon_apps_menu_%s" % theme)
     assert alt and all(i["done"] and i["shown"] and (i["width"], i["height"]) == (36, 36) for i in alt)
     assert all(_is_packaged_icon(page, i) for i in alt), "the %s Apps menu drew Splunk's placeholder" % theme
@@ -119,7 +142,7 @@ def test_icon_is_drawn_in_both_themes(sandbox, web, shot, theme):
         web.open_view(page, "launcher", "home", settle_ms=2000)
     except splk_ui.UiError as exc:
         pytest.fail("Opening the launcher as the throwaway admin failed: %s" % exc)
-    assert page.evaluate(_DARK_JS) == (theme == "dark"), "the launcher was not drawn in the %s theme" % theme
+    _assert_drawn_in(page, theme, "the launcher")
     icons = _icons(page)
     shot(page, "app_icon_launcher_%s" % theme)
     assert icons and all(i["done"] and (i["width"], i["height"]) == (36, 36) for i in icons)

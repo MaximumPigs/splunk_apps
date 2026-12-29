@@ -50,6 +50,12 @@ What splunkd does with each field was observed on 10.6.1 (see the README):
   seconds (an int in JSON, a string through ``| rest``) after a sign-in, REST ones included. A SAML
   or LDAP user and Splunk 9.3 could not be observed, so nothing is inferred for them.
 
+* ``tz``, ``defaultApp``, ``defaultAppIsUserOverride`` and ``defaultAppSourceRole`` are left out,
+  together, of another user's record for an account with ``edit_user`` but not
+  ``admin_all_objects``, whatever the user has set; for an administrator an unset ``tz`` is
+  there as ``""``. The account's own record has them. Such an account's writes of ``tz`` or
+  ``defaultApp`` were refused with HTTP 400 ``Argument "tz" is not supported by this handler.``
+
 Must remain valid on Python 3.9 as well as 3.13: no match statements, no
 "X | Y" annotations.
 """
@@ -89,6 +95,9 @@ SETTING_LABELS = dict((name, label.lower() if name != "defaultApp" else "default
 # before anything is written, and sent to the page with each field so it can refuse first. Under
 # easyadmin_core.MAX_VALUE_LENGTH, which still bounds every string the endpoint reads.
 SETTING_MAX_LENGTH = 1023
+# Settings splunkd can leave out of another user's record (see the module docstring): the model
+# gives them as null, and a change may say it was based on that.
+WITHHELD_FIELDS = ("tz", "defaultApp")
 
 ROLE_FIELD = "roles"
 ACTIONS = ("unlock", "force_password_change")
@@ -363,8 +372,6 @@ def _user_row(entry, imports, reported=True, now=0):
     with_user = dict(imports)
     with_user[""] = roles
     reached = core._inherited_roles("", with_user)
-    own_value = (as_text(content.get("defaultApp"))
-                 if core._is_true(content.get("defaultAppIsUserOverride")) else "")
     return {
         "name": entry["name"],
         "type": as_text(content.get("type")) or "Splunk",
@@ -375,8 +382,8 @@ def _user_row(entry, imports, reported=True, now=0):
                                  if role not in roles),
         "realname": as_text(content.get("realname")),
         "email": as_text(content.get("email")),
-        "tz": as_text(content.get("tz")),
-        "defaultApp": own_value,
+        "tz": _current_setting(content, "tz"),
+        "defaultApp": _current_setting(content, "defaultApp"),
         "defaultAppEffective": as_text(content.get("defaultApp")),
         "defaultAppSource": as_text(content.get("defaultAppSourceRole")),
         "locked_out": core._is_true(content.get("locked-out")),
@@ -467,7 +474,8 @@ def parse_changes(raw, known_roles):
 
     * role cell: ``{"user", "field": "roles", "item": role, "grant": bool}``
     * setting:   ``{"user", "field", "value", "previous"}``, where ``previous``
-      is the value the page showed when it loaded
+      is the value the page showed when it loaded, or null for a time zone or default app that
+      Splunk did not report
     * action:    ``{"user", "action": "unlock" | "force_password_change"}``
 
     Returns ``OrderedDict(user -> {"roles": {"grant": [...], "revoke": [...]},
@@ -529,11 +537,14 @@ def parse_changes(raw, known_roles):
         elif field in SETTING_KINDS:
             value = _clean_value(field, change.get("value"), position, user)
             previous = change.get("previous")
-            if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
-                raise EasyAdminError("Change %d: previous must be the value the page loaded."
-                                     % position)
-            core.refuse_unencodable(previous, "Change %d: the previous value of %s for user %s"
-                                    % (position, SETTING_LABELS[field], user))
+            # A null says the setting was not reported, so it must be said, not left out.
+            unreported = previous is None and "previous" in change and field in WITHHELD_FIELDS
+            if not unreported:
+                if not isinstance(previous, str) or len(previous) > MAX_VALUE_LENGTH:
+                    raise EasyAdminError("Change %d: previous must be the value the page loaded."
+                                         % position)
+                core.refuse_unencodable(previous, "Change %d: the previous value of %s for user %s"
+                                        % (position, SETTING_LABELS[field], user))
             if field in per_user["settings"]:
                 raise EasyAdminError("Change %d sets %s on user %s twice." % (position, field, user))
             per_user["settings"][field] = (value, previous)
@@ -547,7 +558,19 @@ def parse_changes(raw, known_roles):
         or entry["actions"])
 
 
+def _withheld(content):
+    """True when splunkd left this user's time zone and default app out for this account.
+
+    All three keys must be missing, as was observed: a Splunk version that merely omits an unset
+    ``tz`` must not lock the field for a full administrator. Presence, not value.
+    """
+    return not any(key in content for key in ("tz", "defaultApp", "defaultAppIsUserOverride"))
+
+
 def _current_setting(content, field):
+    """The user's own value of a setting as text, or None when Splunk did not report it."""
+    if field in WITHHELD_FIELDS and _withheld(content):
+        return None
     if field == "defaultApp":
         # Only the user's own value; otherwise the page showed "" (inherited).
         if core._is_true(content.get("defaultAppIsUserOverride")):
@@ -559,9 +582,10 @@ def _current_setting(content, field):
 def _plan_user_update(content, entry):
     """Work out what to write for one user.
 
-    Returns ``(postargs, conflicts, roles_wanted)``: ``postargs`` maps each
-    field to its new value (only those that change), ``conflicts`` lists
-    settings changed by someone else since the page loaded, and
+    Returns ``(postargs, conflicts, withheld, roles_wanted)``: ``postargs`` maps
+    each field to its new value (only those that change), ``conflicts`` lists
+    settings changed by someone else since the page loaded, ``withheld`` those
+    the page loaded a value of that Splunk no longer reports, and
     ``roles_wanted`` is the role list being written, or None.
     """
     postargs = OrderedDict()
@@ -575,9 +599,12 @@ def _plan_user_update(content, entry):
             roles_wanted = wanted
 
     conflicts = []
+    withheld = []
     for field, (value, previous) in entry["settings"].items():
         current = _current_setting(content, field)
-        if current != previous:
+        if current is None and previous is not None:
+            withheld.append(field)
+        elif current != previous:
             conflicts.append(field)
         elif value != current:
             postargs[field] = value
@@ -587,7 +614,7 @@ def _plan_user_update(content, entry):
             postargs["locked-out"] = "0"
         elif name == "force_password_change":
             postargs["force-change-pass"] = "1"
-    return postargs, conflicts, roles_wanted
+    return postargs, conflicts, withheld, roles_wanted
 
 
 def _audit_summary(postargs):
@@ -608,7 +635,12 @@ def _submit_one(gateway, user, entry, caller):
         if reason:
             logger.warning("user=%s target=%s refused: %s", caller, user, reason)
             return {"user": user, "status": "error", "message": reason}
-        postargs, conflicts, roles_wanted = _plan_user_update(content, entry)
+        postargs, conflicts, withheld, roles_wanted = _plan_user_update(content, entry)
+        if withheld:
+            # Splunk would answer the write with "not supported by this handler".
+            return {"user": user, "status": "error", "message":
+                    "Nothing was saved for this user: Splunk no longer reports their %s to your "
+                    "account." % " and ".join(SETTING_LABELS[f] for f in withheld)}
         if conflicts:
             return {"user": user, "status": "error", "message":
                     "Changed elsewhere since the page loaded: %s. Reload and try again."

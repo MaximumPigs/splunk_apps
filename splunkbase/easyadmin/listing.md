@@ -200,9 +200,7 @@ is exported.
   attribute, holding the value set on the role itself. With **Show
   inheritance in CSV** on, each attribute is followed by an
   `(imported)` column holding what the imported roles provide.
-  For a role that imports no role the column still holds what Splunk reports
-  (`0` for the search and disk limits, `-1` for the two times), where the page
-  shows no line.
+  For a role that, as saved, imports no role the cell is empty.
   A list, such as several providers, is written as one cell with the values
   separated by commas.
 - Every tab has a `user count` column after `role`: how many users hold the role
@@ -222,8 +220,11 @@ is exported.
 - **Shaded** - the role already has the item without listing it, through an
   imported role, a chain of imported roles, or an index wildcard. Hover for the
   reason; a line above the grid also shows it for the box the keyboard is on, or
-  for a cell you click or tap beside its box. Unticking cannot remove inherited
-  access; change the role it comes from.
+  for a cell you click or tap beside its box. On Indexes and Capabilities the
+  reason names the imported role that lists the item, the direct import it
+  comes through, and how many more list it, for example
+  `Inherited from imported role can_delete (through admin) and 1 other`.
+  Unticking cannot remove inherited access; change the role it comes from.
 - **Outlined** - an unsaved change.
 
 ### Columns that are not known items
@@ -257,7 +258,9 @@ has each user's full name, email, time zone, default app and last sign-in, an
 **Unlock** box on locked-out users and a **Require a new password** box. A value
 can be copied from one user, newly typed or already saved, to the users you
 tick; a badly formed time
-zone or email address is marked at the field and is not saved or copied. A filter keeps the
+zone or email address is marked at the field and is not saved or copied. Where Splunk does not tell
+your account a user's time zone and default app (seen for an account with `edit_user` but not
+`admin_all_objects`, on 10.6.1), those two cells read `not reported` and cannot be changed. A filter keeps the
 users who have not signed in for a number of days. Everything staged is saved at
 once. It needs the `edit_user` capability to save, cannot create or delete users
 or set passwords, and lists any user that is not a native Splunk user read-only.
@@ -277,8 +280,10 @@ filters, and is open to read-only users.
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
   user's saved roles give, also for a user with an app of their own (blank if one
   of that user's roles is not in the page's role list, or while Splunk still runs
-  the previous version of the app's endpoint). Both are blank for a user Splunk
-  reports no default app for. Before 1.54.1, `defaultApp (from roles)` held the
+  the previous version of the app's endpoint). Where Splunk does not report a
+  user's time zone and default app to your account, `tz` and `defaultApp` read
+  `not reported` (they were blank before 1.61.0) and
+  `defaultApp (from roles)` is blank: the app they get is not known. Before 1.54.1, `defaultApp (from roles)` held the
   user's own app for users with one: a script that wants the app a user gets should
   read `defaultApp` first, and this column when `defaultApp` is blank.
 
@@ -472,7 +477,7 @@ that role was written. Reload, check the new value, and make your change again.
 
 The cell is shaded: the item comes from an imported role or an index wildcard,
 not from an entry on the role itself. Hover over the cell, or click in it
-beside the box, to see which.
+beside the box, to see which role or wildcard.
 
 **A capability shows as shaded rather than ticked**
 

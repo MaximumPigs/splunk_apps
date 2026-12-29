@@ -188,44 +188,82 @@ def test_a_settings_tab_and_a_redraw_never_keep_a_highlight(role_page, child):
     assert page.locator(ROOT + " .ea-col-hover").count() == 0
 
 
-def _big_roles(model, n_roles=500, n_cols=200):
-    """The real answer with the Indexes tab grown to n_roles x n_cols; a fifth of the cells shaded."""
-    indexes = next(t for t in model["tabs"] if t["id"] == "indexes")
-    template = indexes["columns"][0]
+def _big_roles(model, n_roles=500, n_cols=200, n_bases=5, shaded=True):
+    """The real answer with the Indexes tab grown to n_roles x n_cols; about a fifth of the cells
+    shaded, or none, with no box ticked, when ``shaded`` is false.
+
+    The page works the shading out from each role's own list and imports, not from "effective": the
+    first n_bases roles list every n_bases-th index each and every other role imports one of them.
+    It reads the imports from the Inheritance tab's cells, so they go there, not only in "roles".
+    """
+    model = json.loads(json.dumps(model))
+    tabs = {tab["id"]: tab for tab in model["tabs"]}
+    template = tabs["indexes"]["columns"][0]
     columns = [dict(template, name="perf_idx_%03d" % i, kind="known", internal=False, disabled=False)
                for i in range(n_cols)]
     names = ["perf_role_%03d" % i for i in range(n_roles)]
-    cells = {}
+    cells, imports = {}, {}
     for r, name in enumerate(names):
-        per_field = {}
-        for field in ("srchIndexesAllowed", "srchIndexesDefault"):
-            per_field[field] = {"explicit": [], "effective": {
-                c["name"]: "Inherited from an imported role" for i, c in enumerate(columns) if (i + r) % 5 == 0}}
-        cells[name] = per_field
-    model = json.loads(json.dumps(model))
-    indexes["columns"], indexes["cells"] = columns, cells
-    model["tabs"] = [indexes if t["id"] == "indexes" else t for t in model["tabs"]]
-    model["roles"] = [{"name": n, "imported_roles": []} for n in names]
-    # The other tabs and settings tabs list only the real roles; the page draws just the Indexes tab.
+        listed = [c["name"] for c in columns[r % n_bases::n_bases]] if shaded else []
+        base = r < n_bases or not shaded
+        imports[name] = [] if base else [names[r % n_bases]]
+        # A dict for each field: a caller changes one field's list and not the other's.
+        cells[name] = {field: {"explicit": listed if base else [],
+                               "effective": {} if base else dict.fromkeys(listed, "Inherited from an imported role")}
+                       for field in ("srchIndexesAllowed", "srchIndexesDefault")}
+    tabs["indexes"]["columns"], tabs["indexes"]["cells"] = columns, cells
+    tabs["inheritance"]["cells"] = {
+        name: {"imported_roles": {"explicit": imports[name], "effective": {}}} for name in names}
+    model["roles"] = [{"name": name, "imported_roles": imports[name]} for name in names]
+    # The other tabs list only the real roles; the page draws just the Indexes tab.
     return model
 
 
-TIME_MOVES = """async (root) => {
+def _time_moves(page, moves, root, count=40, batch=10):
+    """Runs ``moves`` in batches and times them by the page's own CPU time, not by the clock.
+
+    The clock also counts the time the browser waits for a CPU: on a busy host an arrow key took about
+    twice as long as alone (41.7 ms against 20.4), and a limit on that measures the host. The time
+    counted is the script's and that of the style and layout work it causes. Not ``TaskDuration``: on
+    these grids it read some 0.8 s in each second of doing nothing. Returns the median batch's CPU time
+    per move, each batch's, and each move's time by the clock (for the report).
+    """
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Performance.enable", {"timeDomain": "threadTicks"})
+
+    def cpu_seconds():
+        values = {m["name"]: m["value"] for m in cdp.send("Performance.getMetrics")["metrics"]}
+        return values["ScriptDuration"] + values["RecalcStyleDuration"] + values["LayoutDuration"]
+
+    per_move, clock = [], []
+    for first in range(0, count, batch):
+        before = cpu_seconds()
+        clock += page.evaluate(moves, [root, first, batch])
+        per_move.append((cpu_seconds() - before) * 1000 / batch)
+    cdp.detach()
+    return sorted(per_move)[len(per_move) // 2], per_move, clock
+
+
+TIME_MOVES = """([root, first, count]) => {
   const boxes = Array.from(document.querySelectorAll(root + ' table.ea-table:not(.ea-settings) tbody tr:nth-child(250) td.ea-cell input'));
   const probe = document.querySelector(root + ' table.ea-table:not(.ea-settings) tbody tr:nth-child(1) td:nth-child(3)');
   const times = [];
-  for (let i = 0; i < 40; i += 1) {
+  for (let i = first; i < first + count; i += 1) {
     const box = boxes[i * 3];
     const start = performance.now();
     box.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
     getComputedStyle(probe).backgroundColor;      // forces the style recalculation the move causes
     times.push(performance.now() - start);
-    await new Promise(r => setTimeout(r, 0));
   }
+  return times;
+}"""
+
+MOVED_TO = """(root) => {
+  const boxes = Array.from(document.querySelectorAll(root + ' table.ea-table:not(.ea-settings) tbody tr:nth-child(250) td.ea-cell input'));
   const last = boxes[39 * 3].closest('td').cellIndex;
   const lit = Array.from(document.querySelectorAll(root + ' col.ea-col-hover')).map(
       c => Array.from(c.parentNode.children).indexOf(c));
-  return {times, last, lit, rows: document.querySelectorAll(root + ' table.ea-table tbody tr').length,
+  return {last, lit, rows: document.querySelectorAll(root + ' table.ea-table tbody tr').length,
           cols: document.querySelectorAll(root + ' table.ea-table colgroup col').length};
 }"""
 
@@ -242,17 +280,21 @@ def test_moving_the_highlight_across_a_large_role_grid_stays_under_a_frame(open_
     page.route("**/services/easyadmin/roles?**", handle)
     open_view(APP, VIEW, ready=READY)      # no internal index among the stubbed columns: no hide box
     page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499")
-    seen = page.evaluate(TIME_MOVES, ROOT)
-    times = sorted(seen["times"])
-    median = times[len(times) // 2]
+    # 495 importing roles x the 40 indexes of the base role each imports: the time below is only
+    # that of the page an administrator with inherited access sees if the grid really is shaded.
+    shaded = page.locator("%s %s tbody td.ea-effective" % (ROOT, GRID))
+    assert shaded.count() == 495 * 40, "premise: about a fifth of the 100,000 cells are shaded"
+    median, batches, clock = _time_moves(page, TIME_MOVES, ROOT)
+    seen = page.evaluate(MOVED_TO, ROOT)
+    times = sorted(clock)
     report = os.path.join(artifacts, "column-highlight-perf.json")
     with open(report, "w") as handle_:
-        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "median_ms": median,
-                   "p90_ms": times[int(len(times) * 0.9)], "max_ms": times[-1], "times_ms": seen["times"]},
-                  handle_, indent=2)
+        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "cpu_median_ms": median,
+                   "cpu_batches_ms": batches, "clock_median_ms": times[len(times) // 2],
+                   "clock_max_ms": times[-1], "clock_times_ms": clock}, handle_, indent=2)
     assert seen["cols"] - 1 == 200 and seen["rows"] >= 500
     assert seen["lit"] == [seen["last"]], "the 40th column is the one lit"
-    assert median < 16, "moving the highlight took %.1f ms (median), more than a frame" % median
+    assert median < 16, "moving the highlight took %.1f ms of CPU (median), more than a frame" % median
 
 
 # ---------------------------------------------------------------- user management

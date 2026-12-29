@@ -395,7 +395,45 @@ def _column_sort_key(column):
     return (order, column["name"].lower())
 
 
-def _effective_by_import(explicit, imported, columns, wildcards):
+def _imported_sources(role_name, field, imports, owns):
+    """Which roles reached through the role's imports list each entry of ``field`` themselves.
+
+    ``owns`` maps each listed role to its own entries. Returns
+    {entry: [first role listing it, the direct import that role is reached
+    through (None when it is a direct import itself), how many roles list it]}.
+    Direct imports come first, in the order imported, then the roles further up;
+    the entries are in that order too. The page script mirrors this order.
+    """
+    route = OrderedDict((name, None) for name in imports.get(role_name, []))
+    for name, direct in _chain(role_name, imports).items():
+        route.setdefault(name, direct)
+    found = OrderedDict()
+    for name, via in route.items():
+        for item in OrderedDict.fromkeys(owns.get(name, {}).get(field, [])):
+            if item in found:
+                found[item][2] += 1
+            else:
+                found[item] = [name, via, 1]
+    return found
+
+
+def _from_imported(source):
+    """The end of an inherited entry's reason, from what _imported_sources found for it.
+
+    None: splunkd reports the entry but no listed role holds it, so none is named.
+    """
+    if source is None:
+        return "from an imported role"
+    name, via, count = source
+    text = "from imported role %s" % name
+    if via is not None:
+        text += " (through %s)" % via
+    if count > 1:
+        text += " and %d other%s" % (count - 1, "" if count == 2 else "s")
+    return text
+
+
+def _effective_by_import(explicit, imported, columns, wildcards, sources):
     """Explain why a role reaches columns it does not list explicitly.
 
     Returns {column name: reason}. The page ticks only explicit entries,
@@ -405,13 +443,16 @@ def _effective_by_import(explicit, imported, columns, wildcards):
     explicit_set = set(explicit)
     imported_set = set(imported)
     explicit_patterns = [name for name in explicit if is_wildcard(name)] if wildcards else []
-    imported_patterns = [name for name in imported if is_wildcard(name)] if wildcards else []
+    # Which wildcard a reason names: the first in the order of the roles listing them, as the page
+    # script has it (splunkd's list is in name order), then any that no listed role holds.
+    ordered = [name for name in sources if name in imported_set] + list(imported)
+    imported_patterns = [name for name in ordered if is_wildcard(name)] if wildcards else []
     reasons = {}
     for name in columns:
         if name in explicit_set:
             continue
         if name in imported_set:
-            reasons[name] = "Inherited from an imported role"
+            reasons[name] = "Inherited " + _from_imported(sources.get(name))
             continue
         if not wildcards or is_wildcard(name):
             # A wildcard column is only "effective" when listed verbatim.
@@ -422,15 +463,21 @@ def _effective_by_import(explicit, imported, columns, wildcards):
             continue
         match = next((p for p in imported_patterns if pattern_matches(p, name)), None)
         if match is not None:
-            reasons[name] = "Matched by wildcard %s inherited from an imported role" % match
+            reasons[name] = "Matched by wildcard %s inherited %s" % (match, _from_imported(sources.get(match)))
     return reasons
 
 
 def _inherited_roles(role_name, imports):
+    """{role: the sentence the pages show} for the roles reached through imports of imports."""
+    return dict((name, 'Inherited through "%s"' % direct)
+                for name, direct in _chain(role_name, imports).items())
+
+
+def _chain(role_name, imports):
     """Roles reached through imported roles of imported roles.
 
-    Returns {role: the sentence the pages show, naming the directly imported
-    role it comes through}. splunkd reports only the direct list in
+    Returns {role: the directly imported role it comes through}, in the order
+    the walk reaches them. splunkd reports only the direct list in
     imported_roles, so the chain is walked here. Guards against cycles,
     which splunkd should refuse but which would otherwise loop forever.
     """
@@ -443,7 +490,7 @@ def _inherited_roles(role_name, imports):
             if current in seen:
                 continue
             seen.add(current)
-            reasons.setdefault(current, 'Inherited through "%s"' % direct)
+            reasons.setdefault(current, direct)
             stack.extend(imports.get(current, []))
     return reasons
 
@@ -468,6 +515,10 @@ def _matrix_tab(tab, roles, known_columns):
     column_names = [column["name"] for column in ordered]
 
     imports = dict((role["name"], as_list(role["content"].get("imported_roles"))) for role in roles)
+    # Each role's own entries, to name the one an inherited entry comes from. The Inheritance tab
+    # has no use for them: its reasons come from the import chain alone.
+    owns = dict((role["name"], dict((field, as_list(role["content"].get(field))) for field in field_names))
+                for role in roles)
     cells = OrderedDict()
     for role in roles:
         content = role["content"]
@@ -482,7 +533,8 @@ def _matrix_tab(tab, roles, known_columns):
             else:
                 effective = _effective_by_import(
                     explicit, as_list(content.get("imported_" + field)),
-                    column_names, tab["wildcards"])
+                    column_names, tab["wildcards"],
+                    _imported_sources(role["name"], field, imports, owns))
             per_field[field] = {"explicit": explicit, "effective": effective}
         cells[role["name"]] = per_field
 

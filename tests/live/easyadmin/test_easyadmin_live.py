@@ -152,7 +152,7 @@ def test_capabilities_tab_has_every_capability_splunkd_defines(splunk):
     assert set(tab["cells"]["user"]["capabilities"]["explicit"]) == _values(splunk, "user", "capabilities")
     # power imports user, so user's capabilities show as effective on power.
     assert tab["cells"]["power"]["capabilities"]["effective"].get("change_own_password") == \
-        "Inherited from an imported role"
+        "Inherited from imported role user"
 
 
 def test_inheritance_tab_shows_the_import_chain(splunk, make_role):

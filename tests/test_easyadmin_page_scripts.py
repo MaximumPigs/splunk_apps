@@ -4250,7 +4250,8 @@ def test_a_staged_clone_stops_shading_what_an_import_it_no_longer_has_gave(node,
 
 class InheritGateway(RolesGateway):
     """Roles whose imported_* lists are what splunkd reports: the union of what the roles reached
-    through imported_roles list themselves (observed on 9 roles of the dev Splunk, README)."""
+    through imported_roles list themselves (observed on 9 roles of the dev Splunk, README). A capability
+    a role also gets from an imported role is listed on the imported role only, however it was set."""
 
     # name -> (imports, capabilities, srchIndexesAllowed, srchIndexesDefault)
     SPEC = [
@@ -4288,6 +4289,7 @@ class InheritGateway(RolesGateway):
                 for other in reached:
                     inherited.extend(i for i in own.get(other, {}).get(field, []) if i not in inherited)
                 content["imported_" + field] = inherited
+            content["capabilities"] = [c for c in content["capabilities"] if c not in content["imported_capabilities"]]
             roles.append({"name": name, "content": content})
         return roles
 
@@ -4410,7 +4412,7 @@ def test_the_description_follows_the_boxs_own_tick(node, tmp_path):
     # power lists main and also gets it through user: unticked it is shaded, ticked it is not.
     steps = [TAB_INDEXES, {"uncheck": cellbox("power", "main")}]
     page = described_page(node, tmp_path, steps)
-    assert described(page)[("power", "main")] == "Inherited from an imported role"
+    assert described(page)[("power", "main")] == "Inherited from imported role user"
     page = described_page(node, tmp_path, steps + [{"check": cellbox("power", "main")}])
     assert ("power", "main") not in described(page)
 
@@ -4429,7 +4431,7 @@ def test_the_description_follows_a_row_header_box(node, tmp_path):
     ticked = described(described_page(node, tmp_path, steps))
     assert not [key for key in ticked if key[0] == "user"]
     # admin's row is re-shaded by the change to the role it imports through power.
-    assert ticked[("admin", "spare_cap")] == "Inherited from an imported role"
+    assert ticked[("admin", "spare_cap")] == "Inherited from imported role user (through power)"
     page = described_page(node, tmp_path, steps + [{"uncheck": 'tr[data-row="user"] .ea-select-row'}])
     assert ("admin", "spare_cap") not in described(page)
 
@@ -4482,7 +4484,7 @@ def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(no
 def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(node, tmp_path):
     # power lists main and imports user, which lists it too: unticking it changes nothing.
     page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("power", "main")}])
-    assert shading(page)[("power", "main")] == "Inherited from an imported role"
+    assert shading(page)[("power", "main")] == "Inherited from imported role user"
     assert ("power", "main") in changed(page)
     page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("power", "main")},
                                          {"check": cellbox("power", "main")}])
@@ -4492,12 +4494,12 @@ def test_an_entry_a_role_lists_and_also_inherits_stays_shaded_when_unticked(node
 
 def test_unticking_a_wildcard_the_role_also_inherits_shades_it(node, tmp_path):
     page = inherit_page(node, tmp_path, [TAB_INDEXES, {"uncheck": cellbox("admin", "*")}])
-    assert shading(page)[("admin", "*")] == "Inherited from an imported role"
+    assert shading(page)[("admin", "*")] == "Inherited from imported role power"
 
 
 def test_the_default_attribute_follows_unticks_too(node, tmp_path):
     page = inherit_page(node, tmp_path, [TAB_INDEXES, SHOW_DEFAULT, {"uncheck": cellbox("admin", "main")}])
-    assert shading(page)[("admin", "main")] == "Inherited from an imported role"
+    assert shading(page)[("admin", "main")] == "Inherited from imported role user (through power)"
 
 
 def test_an_import_a_role_also_gets_through_another_stays_shaded_when_unticked(node, tmp_path):
@@ -4513,7 +4515,8 @@ def test_ticking_an_import_shades_what_it_gives_at_once_and_on_the_other_tabs(no
     assert ("site", "power") not in shading(page), "a ticked box is not shaded"
     page = inherit_page(node, tmp_path, steps + [TAB_CAPS])
     caps = dict((item, reason) for (role, item), reason in shading(page).items() if role == "site")
-    assert caps == {"schedule_search": "Inherited from an imported role", "search": "Inherited from an imported role"}
+    assert caps == {"schedule_search": "Inherited from imported role power",
+                    "search": "Inherited from imported role user (through power)"}
     page = inherit_page(node, tmp_path, steps + [{"uncheck": cellbox("site", "power")}])
     assert not [k for k in shading(page) if k[0] == "site"]
 
@@ -4524,13 +4527,13 @@ def test_a_staged_new_role_shades_what_its_staged_import_gives(node, tmp_path):
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}])
     assert shading(page)[("splktest_x", "user")] == 'Inherited through "power"'
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}, TAB_CAPS])
-    assert shading(page)[("splktest_x", "search")] == "Inherited from an imported role"
+    assert shading(page)[("splktest_x", "search")] == "Inherited from imported role user (through power)"
 
 
 def test_ticking_a_capability_on_an_imported_role_shades_it_for_the_importers(node, tmp_path):
     page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("user", "spare_cap")}])
-    assert shading(page)[("power", "spare_cap")] == "Inherited from an imported role"
-    assert shading(page)[("admin", "spare_cap")] == "Inherited from an imported role"
+    assert shading(page)[("power", "spare_cap")] == "Inherited from imported role user"
+    assert shading(page)[("admin", "spare_cap")] == "Inherited from imported role user (through power)"
     assert ("user", "spare_cap") not in shading(page)
     page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("user", "spare_cap")},
                                          {"uncheck": cellbox("user", "spare_cap")}])
@@ -4543,7 +4546,7 @@ def test_a_wildcard_ticked_on_a_role_shades_what_it_matches_there(node, tmp_path
     assert shading(page)[("user", "web")] == own and shading(page)[("user", "webapp")] == own
     assert ("user", "web*") not in shading(page)
     # lead imports analyst, which imports user: web comes through the imported wildcard.
-    assert shading(page)[("lead", "web")] == "Matched by wildcard web* inherited from an imported role"
+    assert shading(page)[("lead", "web")] == "Matched by wildcard web* inherited from imported role user (through analyst)"
 
 
 def test_a_row_box_ticking_a_whole_role_shades_the_importers_once(node, tmp_path):
@@ -4589,8 +4592,8 @@ def test_role_and_column_names_that_are_object_keys_do_not_poison_the_shading(no
     model = _ok(core.handle_request("GET", None, Hostile()))
     page = inherit_page(node, tmp_path, [TAB_CAPS, {"uncheck": cellbox("constructor", "hasOwnProperty")},
                                          {"check": cellbox("__proto__", "toString")}], model=model)
-    assert shading(page)[("constructor", "toString")] == "Inherited from an imported role"
-    assert shading(page)[("constructor", "search")] == "Inherited from an imported role"
+    assert shading(page)[("constructor", "toString")] == "Inherited from imported role __proto__"
+    assert shading(page)[("constructor", "search")] == "Inherited from imported role __proto__"
     assert ("constructor", "hasOwnProperty") not in shading(page), "its own list never held it"
     assert ("constructor", "__proto__") not in shading(page)
 
@@ -4659,7 +4662,8 @@ def blocks_run(node, tmp_path, monkeypatch, side, ticks):
                   {"check": 'input.ea-select-column[data-col-index="%d"]' % (4 * n + 3)}]
     page = inherit_page(node, work, steps, model=model)
     # The shade shows that role000's ticks reached an importing row, the count that the header's reached all rows.
-    assert shading(page).get(("role009", "cap002")) == ("Inherited from an imported role" if ticks else None)
+    named = "Inherited from imported role role000 (through role008)"
+    assert shading(page).get(("role009", "cap002")) == (named if ticks else None)
     column = [box["checked"] for box in page["probes"][GRID_INPUTS] if box["attrs"]["data-item"] == "cap003"]
     assert column == [bool(ticks)] * side
     blocks = collections.Counter()
@@ -4686,6 +4690,217 @@ def test_a_large_grid_with_chained_imports_does_work_in_proportion_to_its_cells(
             assert before > 0, "premise: V8 counted the %s while %s" % (who, what)
             assert after < 5 * before, "%s, %s: %.1f times the work for 4 times the cells" % (
                 who, what, after / before)
+
+
+# ---------------------------------------- the imported role a reason names (item 426)
+
+class NamingGateway(InheritGateway):
+    """Import graphs where the order matters: several roles list an entry, one is reached two ways,
+    the names are digits (which a JavaScript object's keys would put first) and the lists are not in
+    name order as sent."""
+
+    SPEC = [
+        ("top", ["mid", "10"], [], [], []),
+        ("mid", ["7", "zed"], [], [], []),
+        ("10", ["2"], [], [], []),
+        ("zed", [], ["rc_cap"], ["web*"], []),
+        ("7", [], ["rc_cap", "search"], ["web*", "main"], []),
+        ("2", [], ["rc_cap", "search"], ["w*"], ["main"]),
+        ("extra", [], ["search", "spare_cap"], ["*"], []),
+        ("lone", [], [], [], []),
+        # No role imports it as loaded. Its name sorts before the others, so an import of it staged on
+        # the page is not last once saved.
+        ("1", ["7"], ["search"], ["main", "web*"], []),
+    ]
+
+
+def server_shading(model, tab_index, field, page):
+    """{(role, item): reason} the server gives for the cells the page draws."""
+    shown = set(box["attrs"]["data-item"] for box in page["probes"][GRID_INPUTS])
+    cells = model["tabs"][tab_index]["cells"]
+    return dict(((role, item), why) for role, fields in cells.items()
+                for item, why in fields[field]["effective"].items() if item in shown)
+
+
+def naming_model(spec=None):
+    gateway = type("Naming", (NamingGateway,), {"SPEC": spec or NamingGateway.SPEC})
+    return _ok(core.handle_request("GET", None, gateway()))
+
+
+@pytest.mark.parametrize("tab_index,field", [(0, "srchIndexesAllowed"), (0, "srchIndexesDefault"),
+                                             (1, "capabilities")])
+def test_the_page_names_the_role_the_server_names_when_nothing_is_staged(node, tmp_path, tab_index, field):
+    model = naming_model()
+    steps = [{"click": ".ea-tab", "nth": tab_index}]
+    if field == "srchIndexesDefault":
+        steps.append(SHOW_DEFAULT)
+    page = inherit_page(node, tmp_path, steps, model=model)
+    expected = server_shading(model, tab_index, field, page)
+    assert expected, "premise: something is shaded"
+    assert shading(page) == expected
+
+
+def test_the_names_chosen_over_a_graph_with_several_routes(node, tmp_path):
+    # What the parity test above compares, spelled out: direct imports first, then the walk's order
+    # (last import first), whatever the role names look like.
+    page = inherit_page(node, tmp_path, [TAB_CAPS], model=naming_model())
+    got = shading(page)
+    assert got[("top", "rc_cap")] == "Inherited from imported role zed (through mid) and 2 others"
+    assert got[("top", "search")] == "Inherited from imported role 7 (through mid) and 1 other"
+    assert got[("mid", "rc_cap")] == "Inherited from imported role 7 and 1 other"
+
+
+@pytest.mark.parametrize("who,added", [("top", "extra"), ("top", "1"), ("mid", "1"), ("10", "1"),
+                                       ("lone", "top")])
+@pytest.mark.parametrize("tab_index,field", [(0, "srchIndexesAllowed"), (1, "capabilities")])
+def test_a_staged_import_names_what_the_server_names_after_save(node, tmp_path, who, added, tab_index, field):
+    # Saved, splunkd holds the role's imports in name order: the added one need not be last in it.
+    def stored(extra):
+        return naming_model([(name, sorted(imports + extra.get(name, [])), caps, allowed, default)
+                             for name, imports, caps, allowed, default in NamingGateway.SPEC])
+
+    saved, after = stored({}), stored({who: [added]})
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox(who, added)},
+                                         {"click": ".ea-tab", "nth": tab_index}], model=saved)
+    expected = server_shading(after, tab_index, field, page)
+    assert any(role == who for role, _item in expected), "premise: the import gives the role something"
+    assert shading(page) == expected
+
+
+def test_a_staged_tick_and_untick_change_the_role_and_count_named(node, tmp_path):
+    model = naming_model()
+    before = shading(inherit_page(node, tmp_path, [TAB_CAPS], model=model))
+    assert before[("10", "search")] == "Inherited from imported role 2", "premise"
+    assert before[("top", "search")] == "Inherited from imported role 7 (through mid) and 1 other", "premise"
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"uncheck": cellbox("7", "search")}], model=model)
+    assert shading(page)[("top", "search")] == "Inherited from imported role 2 (through 10)"
+    assert ("mid", "search") not in shading(page)
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("zed", "search")}], model=model)
+    assert shading(page)[("top", "search")] == "Inherited from imported role zed (through mid) and 2 others"
+    assert shading(page)[("mid", "search")] == "Inherited from imported role 7 and 1 other"
+
+
+@pytest.mark.parametrize("role,caps,steps", [
+    ("zed", ["rc_cap", "search"], [{"check": cellbox("zed", "search")}]),
+    ("7", ["rc_cap"], [{"uncheck": cellbox("7", "search")}]),
+    ("7", None, [{"click": '.ea-delete[data-role="7"]'}, STAGE_DELETE]),
+], ids=["tick", "untick", "deletion"])
+def test_a_staged_tick_or_deletion_names_what_the_server_names_after_save(node, tmp_path, role, caps, steps):
+    # Saved: the role holds `caps`, or is gone, from the roles' imports too.
+    after = naming_model([(name, [other for other in imports if caps is not None or other != role],
+                           caps if name == role else held, allowed, default)
+                          for name, imports, held, allowed, default in NamingGateway.SPEC
+                          if caps is not None or name != role])
+    page = inherit_page(node, tmp_path, [TAB_CAPS] + steps + [TAB_CAPS], model=naming_model(),
+                        get_answers={APPS_URL: apps_answer()})
+    expected = server_shading(after, 1, "capabilities", page)
+    assert expected, "premise: something is shaded"
+    drawn = shading(page)
+    if caps is None:
+        drawn = dict((key, why) for key, why in drawn.items() if key[0] != role)  # its row is still shown
+    assert drawn == expected
+
+
+@pytest.mark.parametrize("imports,held,steps,why", [
+    ([], ["search"], [TAB_ROLES, {"check": cellbox("mid", "low")}], "low (through mid)"),
+    (["low"], [], [{"check": cellbox("mid", "search")}], "low (through mid)"),
+], ids=["import", "tick"])
+def test_a_capability_the_middle_role_will_also_import_is_named_on_the_imported_role(
+        node, tmp_path, imports, held, steps, why):
+    # Saved, splunkd lists the capability on low alone, though mid has it set as well.
+    def spec(mid_imports, mid_caps):
+        return [("top", ["mid"], [], [], []), ("mid", mid_imports, mid_caps, ["main"], []),
+                ("low", [], ["search"], ["main"], [])]
+
+    after = naming_model(spec(["low"], ["search"]))
+    page = inherit_page(node, tmp_path, [TAB_CAPS] + steps + [TAB_CAPS], model=naming_model(spec(imports, held)))
+    assert shading(page)[("top", "search")] == "Inherited from imported role " + why
+    assert after["tabs"][1]["cells"]["top"]["capabilities"]["effective"]["search"] == shading(page)[("top", "search")]
+
+
+def test_with_nothing_staged_the_page_does_not_apply_the_listing_rule_to_what_the_server_sent(node, tmp_path):
+    # A Splunk that listed the capability on both roles: the page says the server's words, count included.
+    class Both(RolesGateway):
+        def list_roles(self):
+            rows = [("top", ["mid"], [], ["search"]), ("mid", ["low"], ["search"], ["search"]),
+                    ("low", [], ["search"], [])]
+            return [{"name": name, "content": {"imported_roles": imports, "capabilities": held,
+                                               "imported_capabilities": inherited}}
+                    for name, imports, held, inherited in rows]
+
+    model = _ok(core.handle_request("GET", None, Both()))
+    page = inherit_page(node, tmp_path, [TAB_CAPS], model=model)
+    assert shading(page)[("top", "search")] == "Inherited from imported role mid and 1 other"
+    assert shading(page) == server_shading(model, 1, "capabilities", page)
+
+
+def test_an_index_the_middle_role_also_imports_is_still_counted_on_both(node, tmp_path):
+    # Unlike a capability, splunkd lists an index entry on every role that has it.
+    spec = [("top", ["mid"], [], [], []), ("mid", [], [], ["main"], []), ("low", [], [], ["main"], [])]
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("mid", "low")}, TAB_INDEXES],
+                        model=naming_model(spec))
+    assert shading(page)[("top", "main")] == "Inherited from imported role mid and 1 other"
+
+
+def test_a_staged_import_cycle_does_not_unshade_what_both_roles_list(node, tmp_path):
+    spec = [("top", ["mid"], [], [], []), ("mid", ["low"], ["search"], [], []), ("low", [], [], [], [])]
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("low", "mid")}, TAB_CAPS,
+                                         {"check": cellbox("low", "search")}], model=naming_model(spec))
+    assert shading(page)[("top", "search")] == "Inherited from imported role mid and 1 other"
+
+
+def test_a_staged_import_is_placed_by_code_point_as_splunk_will_keep_it(node, tmp_path):
+    # JavaScript's own order, by UTF-16 unit, would put the second name first.
+    wide, beyond = "\uff41", "\U0001d41a"
+    spec = [("top", [beyond], [], [], []), (wide, [], ["search"], [], []), (beyond, [], ["search"], [], [])]
+    page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("top", wide)}, TAB_CAPS],
+                        model=naming_model(spec))
+    assert shading(page)[("top", "search")] == "Inherited from imported role %s and 1 other" % wide
+
+
+def test_a_list_with_nothing_staged_keeps_the_order_the_server_sent(node, tmp_path):
+    # top's imports are sent as mid, 10: a tick of one of its capabilities does not re-order them.
+    model = naming_model()
+    before = shading(inherit_page(node, tmp_path, [TAB_CAPS], model=model))
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"check": cellbox("top", "spare_cap")}], model=model)
+    drawn = shading(page)
+    assert drawn[("top", "rc_cap")] == before[("top", "rc_cap")]
+    assert drawn[("top", "search")] == before[("top", "search")]
+
+
+def test_how_this_page_works_says_a_reason_names_the_imported_role(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_CAPS])
+    assert "Hover the cell for the reason, which names any imported role it comes from;" in page["root_text"]
+
+
+def test_a_staged_new_role_names_the_role_its_import_gets_it_from(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [TAB_ROLES, {"check": cellbox("splktest_x", "mid")}, TAB_CAPS]
+    page = inherit_page(node, tmp_path, steps, model=naming_model())
+    assert shading(page)[("splktest_x", "search")] == "Inherited from imported role 7 (through mid)"
+
+
+def test_a_staged_deletion_changes_the_role_and_count_named(node, tmp_path):
+    stage = [{"click": '.ea-delete[data-role="7"]'}, STAGE_DELETE, TAB_CAPS]
+    page = inherit_page(node, tmp_path, stage, model=naming_model(),
+                        get_answers={APPS_URL: apps_answer()})
+    assert shading(page)[("top", "search")] == "Inherited from imported role 2 (through 10)"
+    assert shading(page)[("top", "rc_cap")] == "Inherited from imported role zed (through mid) and 1 other"
+
+
+def test_a_routed_and_counted_reason_is_the_same_on_hover_above_the_grid_and_to_a_screen_reader(node, tmp_path):
+    box = cellbox("top", "rc_cap")
+    page = run_page(node, tmp_path, "role_management", model=naming_model(), steps=[TAB_CAPS, {"focus": box}],
+                    probe=DESCRIBED_PROBES + REASON_PROBES)
+    assert page["errors"] == [], failures(page)
+    why = "Inherited from imported role zed (through mid) and 2 others"
+    assert described(page)[("top", "rc_cap")] == why == shading(page)[("top", "rc_cap")]
+    assert reason_line(page) == ("top / rc_cap:", why)
+
+
+def test_the_csv_still_marks_an_inherited_cell_with_i_alone(node, tmp_path):
+    page = inherit_page(node, tmp_path, [TAB_CAPS, {"click": ".ea-export"}], model=naming_model())
+    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
+    assert rows["top"][rows["role"].index("rc_cap")] == "I"
 
 
 # ---------------------------------------------------- index management (item 199)
@@ -8841,6 +9056,12 @@ def importless_page(node, tmp_path, steps, **overrides):
     return imported_page(node, tmp_path, steps, model=imported_model(ImportlessGateway), **overrides)
 
 
+def exported(page):
+    """{role: {column: cell}} of the one file the page downloaded."""
+    rows = csv_rows(page["downloads"][0])
+    return dict((row[0], dict(zip(rows[0], row))) for row in rows[1:])
+
+
 def test_a_role_that_imports_nothing_has_no_line_but_an_imported_zero_keeps_its(node, tmp_path):
     page = importless_page(node, tmp_path, [RESOURCES])
     assert setting_of(page, "user", "srchJobsQuota") == "3", "the premise: the row is drawn"
@@ -8883,6 +9104,7 @@ def test_a_last_import_of_zeros_taken_away_is_counted_in_the_export_message(node
     page = importless_page(node, tmp_path, imports("imp0", "zero", on=False) + [RESOURCES, EXPORT])
     assert setting_of(page, "imp0", "srchJobsQuota") == "3"
     assert of_role(imported_lines(page), "imp0") == {}
+    assert exported(page)["imp0"]["srchJobsQuota (imported)"] == "0", "the import is still saved"
     assert "5" + DIFFERENT in page["root_text"], page["root_text"]
 
 
@@ -8892,19 +9114,49 @@ def test_unticking_an_import_the_account_cannot_see_takes_the_lines_away(node, t
     assert of_role(imported_lines(page), "blind") == {}
 
 
-@pytest.mark.parametrize("value, count", [("user", 3), ("zero", 0)], ids=["other-values", "the-same"])
-def test_a_first_import_is_counted_only_where_the_page_differs_from_the_file(node, tmp_path, value, count):
-    # A role that imports nothing has 0 and -1 in the file, and keeps them there.
+@pytest.mark.parametrize("tab_id", SETTINGS_IDS)
+def test_the_csv_leaves_imported_cells_empty_only_for_a_role_that_imports_nothing(node, tmp_path, tab_id):
+    # "zero" gives "imp0" real zeros, and "blind" imports only a role that is not listed.
+    model = imported_model(ImportlessGateway)
+    page = imported_page(node, tmp_path, [open_settings(tab_id), EXPORT], model=model)
+    rows = exported(page)
+    tab = next(tab for tab in model["tabs"] if tab["id"] == tab_id)
+    importing = set(role["name"] for role in model["roles"] if role["imported_roles"])
+    assert {"imp0", "blind"} <= importing and not importing & {"user", "rc", "site", "zero"}
+    expected = {}
+    for role, fields in tab["values"].items():
+        for field, loaded in fields.items():
+            value = loaded["imported"]
+            value = ", ".join(value) if isinstance(value, list) else value
+            expected[(role, field)] = str(value) if role in importing and value is not None else ""
+    assert dict(((role, column[:-len(" (imported)")]), cell) for role, row in rows.items()
+                for column, cell in row.items() if column.endswith(" (imported)")) == expected
+    if tab_id == "resources":
+        # Not by the value: the 0 and -1 an import gives stay.
+        for role in ("imp0", "blind"):
+            assert (rows[role]["srchJobsQuota (imported)"], rows[role]["srchTimeWin (imported)"]) == ("0", "-1")
+        for role in ("user", "zero"):
+            assert (rows[role]["srchJobsQuota (imported)"], rows[role]["srchTimeWin (imported)"]) == ("", "")
+
+
+@pytest.mark.parametrize("value", ["user", "zero"], ids=["other-values", "the-same-as-reported"])
+def test_a_first_import_is_counted_for_every_line_the_empty_cells_lack(node, tmp_path, value):
+    # The import is not saved, so the file's cells stay empty under all five lines the page draws,
+    # also where the value equals the 0 or -1 Splunk reports for the role that imports nothing.
     page = importless_page(node, tmp_path, imports("site", value) + [RESOURCES, EXPORT])
-    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
-    at = rows["role"].index("srchJobsQuota (imported)")
-    assert (rows["site"][at], rows["rc"][at]) == ("0", "0"), "the file keeps what Splunk reports"
+    assert exported(page)["site"]["srchJobsQuota (imported)"] == ""
+    assert len(of_role(imported_lines(page), "site")) == 5
     assert of_role(imported_lines(page), "site")["srchJobsQuota"] == \
         after_save("3" if value == "user" else "0")
-    if count:
-        assert "%d%s" % (count, DIFFERENT) in page["root_text"], page["root_text"]
-    else:
-        assert DIFFERENT not in page["root_text"], page["root_text"]
+    assert "5" + DIFFERENT in page["root_text"], page["root_text"]
+
+
+def test_a_first_import_with_nothing_to_show_is_not_counted(node, tmp_path):
+    # "zero" has no filter: no line under "site", and its cell is as empty as the page.
+    page = importless_page(node, tmp_path, imports("site", "zero") + [RESTRICTIONS, EXPORT])
+    assert exported(page)["site"]["srchFilter (imported)"] == ""
+    assert of_role(imported_lines(page), "site") == {}
+    assert DIFFERENT not in page["root_text"], page["root_text"]
 
 
 def test_a_value_typed_on_an_imported_role_draws_nothing_under_the_role_itself(node, tmp_path):
@@ -9290,7 +9542,7 @@ def test_the_line_follows_the_focused_boxs_own_tick(node, tmp_path):
     main = cellbox("power", "main")   # listed by power and also got through user
     steps = [TAB_INDEXES, {"focus": main}, {"uncheck": main}]
     page = reason_page(node, tmp_path, steps)
-    assert reason_line(page) == ("power / main:", "Inherited from an imported role")
+    assert reason_line(page) == ("power / main:", "Inherited from imported role user")
     assert reason_line(reason_page(node, tmp_path, steps + [{"check": main}])) is None
 
 
@@ -9951,3 +10203,215 @@ def test_the_role_help_does_not_offer_copying_to_an_account_that_cannot_edit(nod
     page = copy_roles_page(node, tmp_path, gateway=ReadOnly)
     assert "An outlined cell is an unsaved change." in page["root_text"], "the premise: the help is drawn"
     assert "Copy to N selected" not in page["root_text"]
+
+
+# ---- Settings Splunk does not report to the account (item 441)
+
+class WithheldGateway(SettingsGateway):
+    """The account is alice's, with edit_user only: Splunk leaves the time zone and default app of
+    ``withheld`` out. sam, one of them, signs in through SAML and cannot be changed."""
+
+    withheld = ("bob", "carol", "sam")
+    capabilities = ("edit_user",)
+
+    def current_context(self):
+        return {"username": "alice", "capabilities": list(self.capabilities), "roles": ["user"]}
+
+    def list_users(self):
+        listed = super(WithheldGateway, self).list_users()
+        for entry in listed:
+            if entry["name"] in self.withheld:
+                for key in ("tz", "defaultApp", "defaultAppIsUserOverride", "defaultAppSourceRole"):
+                    del entry["content"][key]
+        return listed
+
+
+class AllOthersWithheldGateway(WithheldGateway):
+    withheld = ("bob", "carol", "dan", "sam")
+
+
+class ViewerGateway(WithheldGateway):
+    capabilities = ()
+
+
+class NothingWithheldGateway(WithheldGateway):
+    withheld = ()
+
+
+NOT_REPORTED_SPAN = "td.ea-setting-cell span.ea-none"
+TZ_UNREPORTED = "Splunk does not report this user's time zone to your account."
+APP_UNREPORTED = "Splunk does not report this user's default app to your account."
+NEEDS_CAPABILITY = " It cannot be changed here: that needs the admin_all_objects capability too."
+NOT_CHANGED_ONE = "1 selected user was not changed: Splunk does not report this setting to your account."
+NOT_CHANGED_TWO = "2 selected users were not changed: Splunk does not report this setting to your account."
+
+
+def unreported_cells(page):
+    """(text, title) of each settings cell that says Splunk does not report the setting."""
+    return [(e["text"], e["attrs"]["title"]) for e in page["probes"][NOT_REPORTED_SPAN]
+            if e["attrs"].get("title", "").startswith("Splunk does not report this user's")]
+
+
+def test_a_setting_splunk_does_not_report_is_words_with_nothing_to_change(node, tmp_path):
+    controls = [user_field(n, f) for n in ("bob", "carol", "sam") for f in ("tz", "defaultApp")]
+    copies = [user_copy(n, f) for n in ("bob", "carol", "sam") for f in ("tz", "defaultApp")]
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway,
+                         probe=[NOT_REPORTED_SPAN, DEFAULT_APP_OPTION % "bob"] + controls + copies)
+    cells = unreported_cells(page)
+    assert [text for text, _title in cells] == ["not reported"] * 6
+    for selector in controls + copies + [DEFAULT_APP_OPTION % "bob"]:
+        assert page["probes"][selector] == [], selector
+    assert "not known" not in page["root_text"]
+
+
+def test_a_setting_reported_empty_still_has_its_box_and_role_default_choice(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway,
+                         probe=[user_field("alice"), DEFAULT_APP_OPTION % "alice"])
+    assert page["probes"][user_field("alice")][0]["value"] == ""
+    assert names(page, DEFAULT_APP_OPTION % "alice")[0] == "(role default: launcher)"
+
+
+def test_the_hover_text_names_the_capability_only_where_the_user_could_otherwise_be_edited(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway, probe=[NOT_REPORTED_SPAN])
+    # bob and carol can be edited; sam (SAML) cannot, so another capability would not help.
+    assert [title for _text, title in unreported_cells(page)] == [
+        TZ_UNREPORTED + NEEDS_CAPABILITY, APP_UNREPORTED + NEEDS_CAPABILITY] * 2 + [TZ_UNREPORTED, APP_UNREPORTED]
+    viewer = settings_page(node, tmp_path, [], gateway=ViewerGateway, probe=[NOT_REPORTED_SPAN])
+    assert [title for _text, title in unreported_cells(viewer)] == [TZ_UNREPORTED, APP_UNREPORTED] * 3
+
+
+def test_full_name_and_email_of_a_user_with_unreported_settings_can_still_be_saved(node, tmp_path):
+    steps = [type_value(user_field("bob", "realname"), "Bob"), type_value(user_field("bob", "email"), "b@c.d")]
+    page = settings_page(node, tmp_path, steps + SAVE, gateway=WithheldGateway, post_answer=SAVED)
+    assert sorted((c["user"], c["field"], c["value"]) for c in posted(page)[0]["changes"]) == [
+        ("bob", "email", "b@c.d"), ("bob", "realname", "Bob")]
+
+
+def test_the_settings_csv_says_not_reported_and_leaves_a_reported_empty_value_blank(node, tmp_path):
+    page = settings_page(node, tmp_path, [{"click": "button.ea-export"}], gateway=WithheldGateway)
+    rows = csv_rows(page["downloads"][0])
+    at = [rows[0].index(h) for h in ("tz", "defaultApp", "defaultApp (from roles)")]
+    got = dict((row[0], tuple(row[i] for i in at)) for row in rows[1:])
+    assert got["bob"] == got["carol"] == got["sam"] == ("not reported", "not reported", "")
+    assert got["alice"] == got["dan"] == ("", "", "launcher")
+
+
+@pytest.mark.parametrize("field,value,words", [("tz", LONDON, "Time zone Europe/London"),
+                                               ("defaultApp", "search", "Default app search")])
+def test_a_copy_leaves_out_the_users_whose_setting_is_not_reported_and_says_how_many(
+        node, tmp_path, field, value, words):
+    staged = [type_value(user_field("alice", field), value), tick_user("bob"), tick_user("dan")]
+    one = settings_page(node, tmp_path, staged, gateway=WithheldGateway, probe=[user_copy("alice", field)])
+    assert [e["text"] for e in visible(one, user_copy("alice", field))] == ["Copy to 1 selected"]
+    steps = staged + [tick_user("carol"), {"click": user_copy("alice", field)}]
+    page = settings_page(node, tmp_path, steps, gateway=WithheldGateway, probe=[".ea-save"])
+    assert save_label(page) == ["Save 2 change(s)"]
+    assert "Copied %s to 1 selected user." % words in page["root_text"]
+    assert NOT_CHANGED_TWO in page["root_text"] and NOT_CHANGED_ONE not in page["root_text"]
+    done = settings_page(node, tmp_path, steps + SAVE, gateway=WithheldGateway, post_answer=SAVED)
+    assert sorted(c["user"] for c in posted(done)[0]["changes"]) == ["alice", "dan"]
+    single = settings_page(node, tmp_path, staged + [{"click": user_copy("alice", field)}],
+                           gateway=WithheldGateway)
+    assert NOT_CHANGED_ONE in single["root_text"]
+
+
+def test_a_copy_with_nothing_left_out_says_nothing_of_it(node, tmp_path):
+    page = settings_page(node, tmp_path, [ALICE_LONDON, tick_user("dan"), ALICE_COPY], gateway=WithheldGateway)
+    assert "Copied Time zone Europe/London to 1 selected user." in page["root_text"]
+    assert "not changed" not in page["root_text"]
+
+
+def test_there_is_no_copy_button_when_no_selected_user_reports_the_setting(node, tmp_path):
+    steps = [ALICE_LONDON, tick_user("bob"), tick_user("carol")]
+    page = settings_page(node, tmp_path, steps, gateway=AllOthersWithheldGateway, probe=[user_copy("alice")])
+    assert visible(page, user_copy("alice")) == []
+    # Full name is reported for them, so it can be copied to them.
+    name = settings_page(node, tmp_path, [type_value(user_field("alice", "realname"), "Ops"),
+                                          tick_user("bob"), tick_user("carol")],
+                         gateway=AllOthersWithheldGateway, probe=[user_copy("alice", "realname")])
+    assert [e["text"] for e in visible(name, user_copy("alice", "realname"))] == ["Copy to 2 selected"]
+
+
+DROPPED_ONE = ("This setting was dropped, because Splunk does not report it to your account and it cannot be "
+               "changed here: ")
+DROPPED_MANY = ("These settings were dropped, because Splunk does not report them to your account and they "
+                "cannot be changed here: ")
+USERS_RELOAD = {"click": ".ea-reload"}
+
+
+def withheld_on_reload(node, tmp_path, steps, **extra):
+    """A page that loads every setting and, from the second read on, is not told bob's or carol's."""
+    return settings_page(node, tmp_path, steps, model=settings_model(NothingWithheldGateway),
+                         later_models=[settings_model(WithheldGateway)], **extra)
+
+
+def test_a_reload_with_nothing_staged_says_nothing_was_dropped(node, tmp_path):
+    page = withheld_on_reload(node, tmp_path, [USERS_RELOAD], probe=[".ea-messages", user_field("bob")])
+    assert page["probes"][user_field("bob")] == [], "the premise: the second read reports less"
+    assert names(page, ".ea-messages") == [""]
+
+
+def test_a_reload_that_no_longer_reports_a_staged_setting_drops_it_and_says_why(node, tmp_path):
+    steps = [type_value(user_field("bob"), LONDON.replace("London", "Paris")),
+             type_value(user_field("bob", "realname"), "Bob"), USERS_RELOAD]
+    cross = '.ea-discard-one[data-user="bob"][data-field="tz"]'
+    before = withheld_on_reload(node, tmp_path, steps[:-1], probe=[cross, user_copy("bob"), tick_user("bob")["tick"]])
+    assert before["probes"][cross] and before["probes"][user_copy("bob")], "the premise: an x and a copy button"
+    page = withheld_on_reload(node, tmp_path, steps, probe=[".ea-save", cross, user_copy("bob")])
+    assert page["probes"][cross] == [] and page["probes"][user_copy("bob")] == []
+    assert DROPPED_ONE + "bob / Time zone." in page["root_text"]
+    assert "changed in Splunk since you staged them" not in page["root_text"]
+    assert save_label(page) == ["Save 1 change(s)"]
+    done = withheld_on_reload(node, tmp_path, steps + SAVE, post_answer=SAVED)
+    assert [(c["user"], c["field"]) for c in posted(done)[0]["changes"]] == [("bob", "realname")]
+
+
+def test_a_reload_that_no_longer_reports_a_setting_drops_the_text_it_refused_too(node, tmp_path):
+    steps = [type_value(user_field("carol"), "Nowhere"), pick_app("bob", ""),
+             type_value(user_field("alice", "realname"), "Al"), USERS_RELOAD]
+    page = withheld_on_reload(node, tmp_path, steps + SAVE_ONLY, probe=[".ea-save"])
+    assert DROPPED_MANY + "bob / Default app, carol / Time zone." in page["root_text"]
+    # Nothing is left of the refused text: no field shows it, so nothing could clear it.
+    assert "cannot be saved as typed" not in page["root_text"]
+    assert save_label(page) == ["Save 1 change(s)"]
+    alone = withheld_on_reload(node, tmp_path, [type_value(user_field("carol"), "Nowhere"), USERS_RELOAD],
+                               probe=[".ea-discard"])
+    assert DROPPED_ONE + "carol / Time zone." in alone["root_text"]
+    assert alone["probes"][".ea-discard"][0]["disabled"]
+
+
+BOB_REFUSED = {"results": [{"user": "bob", "status": "error", "message": "Refused."}],
+               "updated": 0, "unchanged": 0, "failed": 1}
+
+
+@pytest.mark.parametrize("extra,still", [([], False),
+                                         ([type_value(user_field("bob", "realname"), "Bob")], True)],
+                         ids=["nothing-left", "another-change-left"])
+def test_a_failed_save_says_still_unsaved_only_while_something_is(node, tmp_path, extra, still):
+    steps = [type_value(user_field("bob"), "Europe/Paris")] + extra + SAVE
+    page = withheld_on_reload(node, tmp_path, steps, post_answer=BOB_REFUSED)
+    assert DROPPED_ONE + "bob / Time zone." in page["root_text"]
+    assert ("could not be updated and still show as unsaved:" in page["root_text"]) is still
+    assert "Updated 0 user(s); 1 could not be updated" in page["root_text"]
+
+
+def test_a_failed_save_whose_change_was_made_elsewhere_does_not_say_still_unsaved(node, tmp_path):
+    steps = [type_value(user_field("carol"), "Europe/Paris")] + SAVE
+    refused = dict(BOB_REFUSED, results=[dict(BOB_REFUSED["results"][0], user="carol")])
+    page = settings_page(node, tmp_path, steps, model=settings_model(),
+                         later_models=[settings_model(CarolHoldsLondonGateway)], post_answer=refused)
+    assert "changed in Splunk since you staged them" in page["root_text"]
+    assert "still show as unsaved" not in page["root_text"]
+
+
+def test_the_panel_does_not_name_a_default_app_splunk_does_not_report(node, tmp_path):
+    page = settings_page(node, tmp_path, OPEN_BOB, gateway=WithheldGateway)
+    panel = panel_of(page, "bob")
+    assert "Not known: your account cannot see all that decides it" in panel
+    assert "unsaved" not in panel.split("Default app")[-1]
+
+
+def test_how_this_page_works_says_what_not_reported_means(node, tmp_path):
+    page = settings_page(node, tmp_path, [], gateway=WithheldGateway)
+    assert ("A time zone or default app that reads not reported is one Splunk does not tell your account: "
+            "it is not the same as empty, and cannot be changed here.") in page["root_text"]

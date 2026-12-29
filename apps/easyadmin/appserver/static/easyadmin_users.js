@@ -12,6 +12,9 @@
  * signing in (those who never have included); the Settings tab's Last sign-in column and its CSV
  * column come from the same model. All of it is read-only: nothing about it is ever sent back.
  *
+ * A time zone or default app Splunk does not report to this account (null in the model) reads
+ * "not reported" and has no control: Splunk refused such an account's writes of them too.
+ *
  * On Settings a tick box beside each user selects them; a staged setting, or a saved one while its
  * field has focus, then offers "Copy to N selected", which stages the same value in the same setting
  * for every selected user shown (each an ordinary unsaved change).
@@ -46,6 +49,8 @@ require([
     var ENDPOINT = splunkUtil.make_url('/splunkd/__raw/services/easyadmin/users');
     var FILTER_DELAY_MS = 250;
     var TABS = [{ id: 'roles', label: 'Roles' }, { id: 'settings', label: 'Settings' }];
+    // Shown in a cell, and written in the CSV, for what Splunk does not tell this account.
+    var NOT_REPORTED = 'not reported';
 
     var $root = $('#easyadmin-users');
     var redrawAfterPress = common.afterPress($root);
@@ -231,10 +236,17 @@ require([
         return row ? row[field] : null;
     }
 
+    // Whether Splunk does not report this setting of a listed user: the endpoint then sends null,
+    // only for Time zone and Default app. An empty value is "", so it is not this.
+    function settingWithheld(userName, field) {
+        return loadedSetting(userName, field) === null;
+    }
+
     // Drops staged changes the reloaded state already satisfies (someone else
     // made them, or the save applied them), and those for users who are gone.
     function pruneSatisfied() {
         var dropped = [];
+        var unreported = [];
         var name;
         var parts;
         var row;
@@ -249,6 +261,10 @@ require([
             parts = name.split(SEP);
             row = state.byName[parts[0]];
             if (!row || row[parts[1]] === state.settingPending[name].value) {
+                delete state.settingPending[name];
+            } else if (settingWithheld(parts[0], parts[1])) {
+                // No field is left to show it, and Splunk would refuse the write.
+                unreported.push(parts[0] + ' / ' + fieldLabel(parts[1]));
                 delete state.settingPending[name];
             } else if (row[parts[1]] !== state.settingPending[name].previous) {
                 // Changed elsewhere since it was staged: a save would be refused
@@ -267,6 +283,11 @@ require([
         for (name in state.settingRefused) {
             parts = name.split(SEP);
             if (!state.byName[parts[0]]) { delete state.settingRefused[name]; continue; }
+            if (settingWithheld(parts[0], parts[1])) {
+                unreported.push(parts[0] + ' / ' + fieldLabel(parts[1]));
+                delete state.settingRefused[name];
+                continue;
+            }
             if (!settingProblem(parts[0], parts[1], state.settingRefused[name], false)) {
                 stageSetting(parts[0], parts[1], state.settingRefused[name]);
             }
@@ -278,14 +299,29 @@ require([
                 delete state.actionPending[name];
             }
         }
+        if (state.message && !pendingCount()) {
+            // Nothing the save left staged still shows: the first line must not say it does.
+            state.message.lines[0] = state.message.lines[0].replace(/ and still show as unsaved:$/, ':');
+        }
         if (dropped.length) {
-            var line = 'These settings changed in Splunk since you staged them, so your edit was ' +
-                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.';
-            if (state.message) {
-                state.message.lines.push(line);
-            } else {
-                state.message = { kind: 'info', lines: [line] };
-            }
+            addLine('These settings changed in Splunk since you staged them, so your edit was ' +
+                'dropped. Check the new value and edit again: ' + dropped.join(', ') + '.');
+        }
+        if (unreported.length) {
+            addLine((unreported.length === 1
+                ? 'This setting was dropped, because Splunk does not report it to your account and it ' +
+                    'cannot be changed here: '
+                : 'These settings were dropped, because Splunk does not report them to your account ' +
+                    'and they cannot be changed here: ') + unreported.join(', ') + '.');
+        }
+    }
+
+    // A line under what the page is already saying, or a message of its own.
+    function addLine(line) {
+        if (state.message) {
+            state.message.lines.push(line);
+        } else {
+            state.message = { kind: 'info', lines: [line] };
         }
     }
 
@@ -342,12 +378,28 @@ require([
         });
     }
 
+    // The ticked users on show whose value of this field Splunk does not report: a copy cannot reach
+    // them. Counted once per field and pass, as a table can hold a button per user.
+    function withheldTicked(stats, field) {
+        if (!stats.withheld) { stats.withheld = newMap(); }
+        if (stats.withheld[field] === undefined) {
+            var count = 0;
+            var name;
+            for (name in stats.names) {
+                if (settingWithheld(name, field)) { count += 1; }
+            }
+            stats.withheld[field] = count;
+        }
+        return stats.withheld[field];
+    }
+
     // Shows the button with how many users it reaches, or hides it when none. In place: it never
     // recreates the button, because change fires on mousedown and a new one would lose the click.
     function updateCopyButton($button, stats) {
         var name = $button.attr('data-user');
         var field = $button.attr('data-field');
-        var count = common.targetCount(stats, name);
+        // The source is never one of the withheld: it has a value.
+        var count = common.targetCount(stats, name) - withheldTicked(stats, field);
         var value = copySource(name, field);
         common.showCopyButton($button, count && value !== null ? common.copyLabel(count, fieldLabel(field),
             settingText(field, value), 'selected user', 'selected users') : null);
@@ -382,8 +434,10 @@ require([
         var stats = selectionStats(users);
         var copied = 0;
         var already = 0;
+        var unreported = 0;
         $.each(users, function (i, user) {
             if (user.name === name || !stats.names[user.name]) { return; }
+            if (settingWithheld(user.name, field)) { unreported += 1; return; }
             var cellKey = key(user.name, field);
             delete state.settingRefused[cellKey];
             if (user[field] === value) {
@@ -405,9 +459,13 @@ require([
         if (field === 'defaultApp') { refreshPanel(); }
         if (state.review) { drawReview(); }
         // Set after refreshTabCounts, which ends the message of the staged set this one replaces.
-        state.message = { kind: 'info', copy: true, lines: common.copyOutcome({ copied: copied, already: already,
-            hidden: hidden, label: fieldLabel(field), value: settingText(field, value),
-            one: 'selected user', many: 'selected users' }) };
+        var lines = common.copyOutcome({ copied: copied, already: already, hidden: hidden, label: fieldLabel(field),
+            value: settingText(field, value), one: 'selected user', many: 'selected users' });
+        if (unreported) {
+            lines.push((unreported === 1 ? '1 selected user was' : unreported + ' selected users were') +
+                ' not changed: Splunk does not report this setting to your account.');
+        }
+        state.message = { kind: 'info', copy: true, lines: lines };
         $root.find('.ea-messages').replaceWith(renderMessage());
         var $again = cellControl('.ea-copy-selected', name, field)
             .filter(function () { return !this.hasAttribute('hidden'); });
@@ -1087,14 +1145,14 @@ require([
             return $td.append(el('span', 'ea-none', 'never').attr('title',
                 'This user has not signed in successfully.'));
         }
-        return $td.append(el('span', 'ea-none', 'not reported').attr('title',
+        return $td.append(el('span', 'ea-none', NOT_REPORTED).attr('title',
             'Splunk does not report when this user last signed in.'));
     }
 
     // The words for the CSV: an ISO 8601 UTC time, never, or not reported.
     function lastLoginCsv(user) {
         if (user.last_login_status === 'signed_in') { return isoUtc(user.last_login); }
-        return user.last_login_status === 'never' ? 'never' : 'not reported';
+        return user.last_login_status === 'never' ? 'never' : NOT_REPORTED;
     }
 
     function daysPhrase(days) { return days + ' days or more'; }
@@ -1506,6 +1564,14 @@ require([
         return $input;
     }
 
+    // What stands where a setting Splunk does not report would be. The capability is named only
+    // where the account could otherwise change this user: elsewhere it would not help.
+    function withheldText(label, canEdit) {
+        return el('span', 'ea-none', NOT_REPORTED).attr('title',
+            'Splunk does not report this user\'s ' + label.toLowerCase() + ' to your account.' +
+            (canEdit ? ' It cannot be changed here: that needs the admin_all_objects capability too.' : ''));
+    }
+
     // The x beside a staged setting: discards that one change. Names go in with attr() only.
     // Rendered disabled while a save runs.
     function discardButton(user, field) {
@@ -1576,6 +1642,10 @@ require([
             $tr.append(userHeader(user, false));
             $.each(state.data.fields, function (i, field) {
                 var $td = el('td', 'ea-cell ea-setting-cell');
+                if (settingWithheld(user.name, field.name)) {
+                    $tr.append($td.append(withheldText(field.label, canEdit)));
+                    return;
+                }
                 var $row = el('div', 'ea-setting-row');
                 if (field.name === 'defaultApp') {
                     $row.append(appSelect(user, canEdit));
@@ -1763,7 +1833,7 @@ require([
         $.each(users, function (i, user) {
             var row = [user.name];
             $.each(state.data.fields, function (j, field) {
-                row.push(user[field.name]);
+                row.push(settingWithheld(user.name, field.name) ? NOT_REPORTED : user[field.name]);
                 if (state.exportInheritance && field.name === 'defaultApp') {
                     // Left blank when unknown: Splunk's report would repeat the user's own app.
                     row.push(appFromRoles(user));
@@ -2245,7 +2315,9 @@ require([
             'that you can change). A staged value then shows Copy to N selected, and so does a saved one ' +
             'while its field has focus: it stages the same value for each selected user shown, and each is an ordinary unsaved change you can review or discard. ' +
             'Each field is the value set on the user itself. An empty default app means the ' +
-            'user takes the default of their roles. An outlined cell is an unsaved change. ' +
+            'user takes the default of their roles. A time zone or default app that reads not reported ' +
+            'is one Splunk does not tell your account: it is not the same as empty, and cannot be changed ' +
+            'here. An outlined cell is an unsaved change. ' +
             'The \u00d7 beside it discards that change; untick Unlock or Require a new password to undo that. ' +
             'An unknown time zone name, a badly formed email address or a value too long for Splunk ' +
             'to store is marked, with the reason, and not saved. ' +
@@ -2504,8 +2576,7 @@ require([
     });
 
     // The x beside a staged setting. Updated in place, not with render(), so the grid keeps its
-    // scroll position; focus goes back to the field. A null loaded value (no default app set)
-    // becomes '' so the select falls back to its "(role default: ...)" option.
+    // scroll position; focus goes back to the field.
     $root.on('click', '.ea-setting-cell .ea-discard-one', function () {
         if (state.busy) { return; }
         var userName = this.getAttribute('data-user');
