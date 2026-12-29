@@ -250,6 +250,9 @@ def test_the_page_follows_the_users_theme_and_loads_its_data_once(web, open_view
 def test_a_common_script_that_does_not_load_is_reported_not_left_loading(open_view, page, shot, theme):
     page.route("**/restcollector_common.js*", lambda route: route.abort())
     page = open_view(APP, VIEW, theme=theme, ready=ROOT + " .rc-alert")
+    # The script that reloads the page in the saved theme is the one blocked, so ?theme= decides here.
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
     shot(page, "inputs-common-script-missing-%s" % theme)
     alert = page.locator(ROOT + ' .rc-alert[role="alert"]')
     expect(alert).to_have_count(1)
