@@ -354,7 +354,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         td.setAttribute('title', why);
         if (!note) {
             cellReasons += 1;
-            note = el('span', 'ea-sr-only ea-cell-why').attr('id', 'ea-cell-why-' + cellReasons)[0];
+            note = document.createElement('span');
+            note.className = 'ea-sr-only ea-cell-why';
+            note.setAttribute('id', 'ea-cell-why-' + cellReasons);
             td.appendChild(note);
             input.setAttribute('aria-describedby', note.getAttribute('id'));
         }

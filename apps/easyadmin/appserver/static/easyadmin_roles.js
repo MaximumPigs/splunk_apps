@@ -1596,32 +1596,34 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         var inherited = inheritanceModel(field);   // a ticked box is never shaded; see inheritanceModel
+        // Cells are copies of one blank cell, filled in without jQuery: made through it, 500 roles x 200
+        // indexes took 4.4 s to build in place of 0.8 s, and each reason added to a shaded cell cost
+        // more than the one before.
+        var blank = el('td', 'ea-cell').append(el('input').attr({
+            type: 'checkbox',
+            tabindex: '-1',
+            'data-field': field
+        }).prop('disabled', !canEdit))[0];
         $.each(roles, function (j, role) {
             var $tr = el('tr').attr('data-row', role.name).append(roleHeader(role, true));
+            var tr = $tr[0];
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
                 var explicit = state.explicit[cellKey] === true;
                 var checked = cellKey in state.matrixPending ? state.matrixPending[cellKey] : explicit;
                 var reason = checked ? '' : inherited.reason(role.name, column.name);
-                var $td = el('td', 'ea-cell');
                 var locked = deletionLock(role.name, field, column.name);
-                var $box = el('input').attr({
-                    type: 'checkbox',
-                    tabindex: '-1',
-                    'data-role': role.name,
-                    'data-field': field,
-                    'data-item': column.name,
-                    'aria-label': role.name + ' / ' + column.name
-                }).prop('checked', checked).prop('disabled', !canEdit);
-                if (reason) { $td.addClass('ea-effective'); }
-                if (column.kind === 'added') {
-                    $td.addClass('ea-added');
-                }
-                if (cellKey in state.matrixPending) {
-                    $td.addClass('ea-changed');
-                }
-                $tr.append($td.append($box));
-                if (locked || reason) { explainCell($td[0], $box[0], locked || reason, !!locked); }
+                var td = blank.cloneNode(true);
+                var box = td.firstChild;
+                box.setAttribute('data-role', role.name);
+                box.setAttribute('data-item', column.name);
+                box.setAttribute('aria-label', role.name + ' / ' + column.name);
+                box.checked = checked;
+                if (reason) { td.classList.add('ea-effective'); }
+                if (column.kind === 'added') { td.classList.add('ea-added'); }
+                if (cellKey in state.matrixPending) { td.classList.add('ea-changed'); }
+                tr.appendChild(td);
+                if (locked || reason) { explainCell(td, box, locked || reason, !!locked); }
             });
             $body.append($tr);
         });

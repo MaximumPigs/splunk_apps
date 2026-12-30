@@ -4427,6 +4427,72 @@ def test_the_grid_as_loaded_is_shaded_as_the_server_says_on_every_tab_and_field(
             assert tab["id"] != "indexes" or expected, "premise: the fixture shades something"
 
 
+# ---------------------------------------- what drawing a cell costs (item 476)
+
+def sized_model(roles, columns, shaded):
+    """The Indexes tab with this many roles and indexes. Shaded: the first role lists every index and the
+    others import it, so all cells but the first row's are shaded and carry a reason. Not shaded: no role
+    lists or imports anything."""
+    model = inherit_model()
+    tabs = {tab["id"]: tab for tab in model["tabs"]}
+    names = ["sized_role_%02d" % i for i in range(roles)]
+    items = ["sized_idx_%02d" % i for i in range(columns)]
+    template = tabs["indexes"]["columns"][0]
+    tabs["indexes"]["columns"] = [dict(template, name=item, kind="known", internal=False, disabled=False)
+                                  for item in items]
+    tabs["indexes"]["cells"] = {
+        name: {field["name"]: {"explicit": [] if i else items, "effective": {}}
+               for field in tabs["indexes"]["fields"]} for i, name in enumerate(names)}
+    tabs["inheritance"]["cells"] = {
+        name: {"imported_roles": {"explicit": names[:1] if i else [], "effective": {}}}
+        for i, name in enumerate(names)}
+    if not shaded:
+        for cells in list(tabs["indexes"]["cells"].values()) + list(tabs["inheritance"]["cells"].values()):
+            for cell in cells.values():
+                cell["explicit"] = []
+    model["roles"] = [{"name": name, "imported_roles": tabs["inheritance"]["cells"][name]["imported_roles"]["explicit"]}
+                      for name in names]
+    return model
+
+
+@pytest.mark.parametrize("shaded", [True, False])
+def test_drawing_a_role_grid_makes_no_jquery_object_for_a_cell(node, tmp_path, shaded):
+    """Cells made through jQuery were the largest avoidable part of the time a grid of 500 roles x 200 indexes
+    took to appear, and made each reason of a shaded cell cost more than the one before. Rows and columns may
+    use it (their number is small), so what is counted is the part that grows with rows times columns."""
+    made = {}
+    for roles, columns in ((4, 5), (4, 15), (12, 5), (12, 15)):
+        page = inherit_page(node, tmp_path, model=sized_model(roles, columns, shaded))
+        assert len(page["probes"][GRID_INPUTS]) == roles * columns
+        assert len(shading(page)) == ((roles - 1) * columns if shaded else 0), "premise: every row but the first, or none"
+        made[roles, columns] = page["jquery_objects"]
+    per_cell = made[12, 15] - made[12, 5] - made[4, 15] + made[4, 5]
+    assert per_cell == 0, "%.1f jQuery objects for each cell" % (per_cell / 80.0)
+
+
+def test_a_redrawn_grid_still_marks_the_unsaved_tick_and_the_added_column(node, tmp_path):
+    """The classes are what draws the outline and the amber column (item 476 fills each cell in without
+    jQuery), and each box shows its own tick: the saved one, or the unsaved one in its place. Another tab
+    and back, so the cells are drawn anew and not only changed in place."""
+    model = inherit_model()
+    steps = [TAB_INDEXES, {"uncheck": cellbox("power", "main")},
+             {"fill": "input.ea-add", "value": "added_idx"}, {"click": ".ea-toolbar .btn"},
+             {"check": cellbox("user", "added_idx")}, TAB_ROLES, TAB_INDEXES]
+    page = inherit_page(node, tmp_path, steps, model=model)
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    drawn = [(b["attrs"]["data-role"], b["attrs"]["data-item"]) for b in boxes]
+    added = set(key for key, cell in zip(drawn, cells) if "ea-added" in cell["attrs"]["class"].split())
+    assert added == set(key for key in drawn if key[1] == "added_idx"), "the added column, and no other"
+    assert added, "premise: the column is drawn"
+    assert changed(page) == {("power", "main"), ("user", "added_idx")}
+    tab = [tab for tab in model["tabs"] if tab["id"] == "indexes"][0]
+    saved = set((role, item) for role, fields in tab["cells"].items()
+                for item in fields[tab["fields"][0]["name"]]["explicit"]) & set(drawn)
+    assert ("power", "main") in saved and len(saved) > 1, "premise: saved ticks, one of them unticked here"
+    ticked = set(key for key, box in zip(drawn, boxes) if box["checked"])
+    assert ticked == (saved - {("power", "main")}) | {("user", "added_idx")}
+
+
 # ---------------------------------------- the reason in a box's accessible description (item 311)
 
 CELL_NOTES = "table.ea-table tbody td .ea-cell-why"
