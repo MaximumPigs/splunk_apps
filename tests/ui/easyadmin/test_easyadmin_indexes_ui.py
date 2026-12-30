@@ -20,8 +20,8 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
-from splk import ux
 from splk.sandbox import new_name
+from easyadmin_ui_scan import assert_accessible
 
 APP = "easyadmin"
 VIEW = "index_management"
@@ -502,7 +502,7 @@ def test_a_saved_bucket_count_is_copied_from_the_keyboard_and_saved(sandbox, ope
         assert colour == ("rgb(26, 28, 32)" if theme == "light" else "rgb(230, 233, 237)")
         assert button.bounding_box()["height"] >= 24
         shot(page, "index_management-copy-saved-" + theme)
-        ux.assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
+        assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
     page.keyboard.press("Tab")
     expect(button).to_be_focused()
     page.keyboard.press("Enter")

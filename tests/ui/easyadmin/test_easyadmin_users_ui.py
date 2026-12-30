@@ -21,9 +21,9 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
-from splk import ux
 from splk.rest import SplunkError
 from splk.sandbox import write_user_prefs
+from easyadmin_ui_scan import assert_accessible
 
 APP = "easyadmin"
 VIEW = "user_management"
@@ -185,20 +185,36 @@ def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_pa
     assert _action(page, user, "unlock").count() == 0
 
 
-def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, open_view):
-    outer = sandbox.create_role(label="easyadmin_uui", imported_roles="user")
-    name, _password = sandbox.create_user(roles=[outer], label="easyadmin_uui")
+def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, open_view, shot):
+    """The reason names the role that imports the shaded one: a role the user holds, or one further up
+    with the held role it comes through and how many more import it too."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    inner = sandbox.create_role(label="easyadmin_uuia", imported_roles="user")
+    outer = sandbox.create_role(label="easyadmin_uuib", imported_roles=inner)
+    side = sandbox.create_role(label="easyadmin_uuid", imported_roles="user")
+    second = sandbox.create_role(label="easyadmin_uuic", imported_roles=side)
+    name, _password = sandbox.create_user(roles=[second, outer], label="easyadmin_uui")
     page = open_view(APP, VIEW, ready=READY)
-    cell = _cell(_box(page, name, "user"))
-    assert "ea-effective" in _classes(cell)
-    assert cell.get_attribute("title") == 'Inherited through "%s"' % outer
-    box = _box(page, name, "user")
-    assert not box.is_checked()
-    # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
-    expect(box).to_have_accessible_description('Inherited through "%s"' % outer)
+    routed = "Inherited from imported role %s (through %s) and 1 other" % (inner, outer)
+    for role, why in ((inner, "Inherited from role %s" % outer), ("user", routed)):
+        box = _box(page, name, role)
+        cell = _cell(box)
+        assert "ea-effective" in _classes(cell), role
+        assert cell.get_attribute("title") == why
+        assert not box.is_checked()
+        # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
+        expect(box).to_have_accessible_description(why)
+        box.focus()
+        expect(page.locator(ROOT + " .ea-cell-reason-why")).to_have_text(why)
     hidden = cell.locator(".ea-cell-why")
     assert hidden.bounding_box()["width"] <= 1
     assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
+    for theme in ("light", "dark"):
+        page.evaluate("([root, dark]) => document.querySelector(root).classList.toggle('ea-dark', dark)",
+                      [ROOT, theme == "dark"])
+        page.mouse.move(0, 0)
+        shot(page, "user_management-inherited-reason-%s" % theme)
+        assert_accessible(page, APP, VIEW, "inherited-reason-%s" % theme)
 
 
 # ----------------------------------------------------------------- staging
@@ -1910,7 +1926,7 @@ def test_a_time_zone_and_default_app_the_account_is_not_told_read_not_reported(
         expect(_input(page, name, field)).to_have_count(0)
         expect(_input(page, account, field)).to_have_count(1)
     shot(page, "user_management-settings-not-reported-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "not-reported-" + theme)
+    assert_accessible(page, APP, VIEW, "not-reported-" + theme)
 
     realname = _input(page, name, "realname")
     realname.fill("Not Reported")
@@ -2027,25 +2043,37 @@ def test_the_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox, web
     expect(saved).to_have_text("Copy to 2 selected")
     assert saved.bounding_box()["height"] >= 24
     shot(page, "user_management-copy-saved-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
-    # Unticked again, so the ticks below are real clicks: they give the Save button's fade time to
-    # finish before the next scan reads its colours.
-    _tick(page, first).uncheck()
-    _tick(page, second).uncheck()
+    assert_accessible(page, APP, VIEW, "copy-saved-" + theme)
     _type_and_leave(page, source, "realname", "A full name long enough to be cut in the button's name " * 2)
     _type_and_leave(page, source, "tz", "Europe/London")
-    _tick(page, first).check()
-    _tick(page, second).check()
     button = _copy_button(page, source, "tz")
-    expect(button).to_have_text("Copy to 2 selected")
+    expect(button).to_have_text("Copy to 2 selected")   # still ticked
     assert button.bounding_box()["height"] >= 24
     button.focus()
     shot(page, "user_management-copy-button-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "copy-button-" + theme)
+    assert_accessible(page, APP, VIEW, "copy-button-" + theme)
     button.click()
     expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text("Copied Time zone")
     shot(page, "user_management-copy-message-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "copy-message-" + theme)
+    assert_accessible(page, APP, VIEW, "copy-message-" + theme)
+
+
+def test_a_scan_waits_for_the_save_buttons_fade(sandbox, open_view):
+    """An edit enables the Save button, which Splunk fades in over 0.2 s, and axe reads the colours of
+    that moment: a scan made at once failed on contrast (#478). Here the fade takes 3 s, so it cannot
+    have finished by itself when the scan is asked for. Nothing is saved."""
+    name, _ = sandbox.create_user(roles=["user"], label="easyadmin_uui_fade")
+    page = open_view(APP, VIEW, theme="dark", ready=READY)
+    expect(page.locator(ROOT)).to_have_class(re.compile(r"\bea-dark\b"))
+    _open_tab(page, "Settings")
+    _filter_users(page, name)
+    page.add_style_tag(content=ROOT + " .ea-save { transition-duration: 3s !important; }")
+    save = page.locator(ROOT + " .ea-save")
+    expect(save).to_be_disabled()
+    _type_and_leave(page, name, "realname", "Staged, never saved")
+    expect(save).to_be_enabled()
+    assert save.evaluate("el => el.getAnimations().length") > 0, "the premise: the button is still fading"
+    assert_accessible(page, APP, VIEW, "save-faded-in")
 
 
 def test_a_read_only_users_tick_box_is_disabled_with_the_reason(page, web, user, shot):
@@ -2176,7 +2204,7 @@ def test_a_badly_formed_time_zone_or_email_is_marked_as_the_field_is_left(sandbo
         assert _colour(note) == DANGER[theme]
     expect(page.locator(ROOT + " .ea-save")).to_be_disabled()
     shot(page, "user_management-setting-bad-format-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "bad-format-" + theme)
+    assert_accessible(page, APP, VIEW, "bad-format-" + theme)
     # More wrong typing writes nothing to the note: it is an alert, and each write announces it again.
     box, note = _input(page, source, "tz"), _note(page, source, "tz")
     note.evaluate("""node => {

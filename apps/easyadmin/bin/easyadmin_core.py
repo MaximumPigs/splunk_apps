@@ -395,10 +395,10 @@ def _column_sort_key(column):
     return (order, column["name"].lower())
 
 
-def _imported_sources(role_name, field, imports, owns):
-    """Which roles reached through the role's imports list each entry of ``field`` themselves.
+def _imported_sources(role_name, imports, owns):
+    """Which roles reached through the role's imports list each entry of an attribute themselves.
 
-    ``owns`` maps each listed role to its own entries. Returns
+    ``owns`` maps each listed role to its own entries of that attribute. Returns
     {entry: [first role listing it, the direct import that role is reached
     through (None when it is a direct import itself), how many roles list it]}.
     Direct imports come first, in the order imported, then the roles further up;
@@ -409,7 +409,7 @@ def _imported_sources(role_name, field, imports, owns):
         route.setdefault(name, direct)
     found = OrderedDict()
     for name, via in route.items():
-        for item in OrderedDict.fromkeys(owns.get(name, {}).get(field, [])):
+        for item in OrderedDict.fromkeys(owns.get(name, [])):
             if item in found:
                 found[item][2] += 1
             else:
@@ -417,7 +417,7 @@ def _imported_sources(role_name, field, imports, owns):
     return found
 
 
-def _from_imported(source):
+def _from_imported(source, held=False):
     """The end of an inherited entry's reason, from what _imported_sources found for it.
 
     None: splunkd reports the entry but no listed role holds it, so none is named.
@@ -425,7 +425,7 @@ def _from_imported(source):
     if source is None:
         return "from an imported role"
     name, via, count = source
-    text = "from imported role %s" % name
+    text = "from %s %s" % ("role" if held and via is None else "imported role", name)
     if via is not None:
         text += " (through %s)" % via
     if count > 1:
@@ -467,10 +467,15 @@ def _effective_by_import(explicit, imported, columns, wildcards, sources):
     return reasons
 
 
-def _inherited_roles(role_name, imports):
-    """{role: the sentence the pages show} for the roles reached through imports of imports."""
-    return dict((name, 'Inherited through "%s"' % direct)
-                for name, direct in _chain(role_name, imports).items())
+def _inherited_roles(role_name, imports, held=False):
+    """{role: the sentence the pages show} for the roles reached through imports of imports.
+
+    The sentence names a reached role whose own import list has the role. ``held``: ``imports`` has
+    the roles a user holds under ``role_name``, which are not imported ones and not called that.
+    """
+    sources = _imported_sources(role_name, imports, imports)
+    return dict((name, "Inherited " + _from_imported(source, held))
+                for name, source in sources.items() if name != role_name)
 
 
 def _chain(role_name, imports):
@@ -515,10 +520,9 @@ def _matrix_tab(tab, roles, known_columns):
     column_names = [column["name"] for column in ordered]
 
     imports = dict((role["name"], as_list(role["content"].get("imported_roles"))) for role in roles)
-    # Each role's own entries, to name the one an inherited entry comes from. The Inheritance tab
-    # has no use for them: its reasons come from the import chain alone.
-    owns = dict((role["name"], dict((field, as_list(role["content"].get(field))) for field in field_names))
-                for role in roles)
+    # attribute -> role -> its own entries, to name the role an inherited entry comes from.
+    owns = dict((field, dict((role["name"], as_list(role["content"].get(field))) for role in roles))
+                for field in field_names)
     cells = OrderedDict()
     for role in roles:
         content = role["content"]
@@ -534,7 +538,7 @@ def _matrix_tab(tab, roles, known_columns):
                 effective = _effective_by_import(
                     explicit, as_list(content.get("imported_" + field)),
                     column_names, tab["wildcards"],
-                    _imported_sources(role["name"], field, imports, owns))
+                    _imported_sources(role["name"], imports, owns[field]))
             per_field[field] = {"explicit": explicit, "effective": effective}
         cells[role["name"]] = per_field
 

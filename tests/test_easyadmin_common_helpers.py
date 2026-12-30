@@ -287,11 +287,11 @@ def test_settingProblem_names_the_count_of_a_long_list_and_the_longest_value_of_
         "Too many values to save: 1,002. Easy Admin saves at most 1,000."
 
 
-def test_settingProblem_is_fast_on_a_huge_paste(node, tmp_path):
-    import time
-    start = time.time()
-    assert one(node, tmp_path, "settingProblem", distinct(200000), "list").startswith("Too many")
-    assert time.time() - start < 5
+def test_settingProblem_of_a_huge_paste_is_quick(node, tmp_path):
+    began = time.time()
+    assert one(node, tmp_path, "settingProblem", distinct(400000), "list").startswith("Too many")
+    # Room for a busy host, node's start included; a quadratic de-duplication takes minutes.
+    assert time.time() - began < 30
 
 
 # ---------------------------------------------------------------- sizes
@@ -453,12 +453,12 @@ def test_globMatch_equals_pattern_matches(node, tmp_path):
     assert any(got) and not all(got)
 
 
-def test_globMatch_of_a_hostile_pattern_returns_at_once(node, tmp_path):
+def test_globMatch_of_a_hostile_pattern_is_quick(node, tmp_path):
     began = time.time()
     got = call(node, tmp_path, [("globMatch", ["*a" * 2000, "a" * 3999 + "b"]),
                                 ("globMatch", ["_" + "*a" * 2000, "_" + "a" * 4000])])
     assert got == [False, True]
-    assert time.time() - began < 5   # includes starting node; a backtracking RegExp takes minutes
+    assert time.time() - began < 30   # includes starting node; a backtracking RegExp takes minutes
 
 
 def test_effectiveAccess_of_many_roles_is_quick(node, tmp_path):

@@ -286,8 +286,9 @@ class SlowListGateway(FakeGateway):
 
 
 def test_read_model_lists_types_concurrently():
-    # Both slow lists wait for each other: one after another, the barrier breaks.
-    barrier = threading.Barrier(2, timeout=2)
+    # Both slow lists wait for each other: one after another, the barrier breaks. The wait is long so
+    # that a second worker that is slow to get a CPU is not taken for a serial one.
+    barrier = threading.Barrier(2, timeout=20)
 
     class MeetingGateway(FakeGateway):
         def list_objects(self, endpoint):

@@ -1596,32 +1596,34 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         var inherited = inheritanceModel(field);   // a ticked box is never shaded; see inheritanceModel
+        // Cells are copies of one blank cell, filled in without jQuery: made through it, 500 roles x 200
+        // indexes took 4.4 s to build in place of 0.8 s, and each reason added to a shaded cell cost
+        // more than the one before.
+        var blank = el('td', 'ea-cell').append(el('input').attr({
+            type: 'checkbox',
+            tabindex: '-1',
+            'data-field': field
+        }).prop('disabled', !canEdit))[0];
         $.each(roles, function (j, role) {
             var $tr = el('tr').attr('data-row', role.name).append(roleHeader(role, true));
+            var tr = $tr[0];
             $.each(columns, function (i, column) {
                 var cellKey = key(role.name, field, column.name);
                 var explicit = state.explicit[cellKey] === true;
                 var checked = cellKey in state.matrixPending ? state.matrixPending[cellKey] : explicit;
                 var reason = checked ? '' : inherited.reason(role.name, column.name);
-                var $td = el('td', 'ea-cell');
                 var locked = deletionLock(role.name, field, column.name);
-                var $box = el('input').attr({
-                    type: 'checkbox',
-                    tabindex: '-1',
-                    'data-role': role.name,
-                    'data-field': field,
-                    'data-item': column.name,
-                    'aria-label': role.name + ' / ' + column.name
-                }).prop('checked', checked).prop('disabled', !canEdit);
-                if (reason) { $td.addClass('ea-effective'); }
-                if (column.kind === 'added') {
-                    $td.addClass('ea-added');
-                }
-                if (cellKey in state.matrixPending) {
-                    $td.addClass('ea-changed');
-                }
-                $tr.append($td.append($box));
-                if (locked || reason) { explainCell($td[0], $box[0], locked || reason, !!locked); }
+                var td = blank.cloneNode(true);
+                var box = td.firstChild;
+                box.setAttribute('data-role', role.name);
+                box.setAttribute('data-item', column.name);
+                box.setAttribute('aria-label', role.name + ' / ' + column.name);
+                box.checked = checked;
+                if (reason) { td.classList.add('ea-effective'); }
+                if (column.kind === 'added') { td.classList.add('ea-added'); }
+                if (cellKey in state.matrixPending) { td.classList.add('ea-changed'); }
+                tr.appendChild(td);
+                if (locked || reason) { explainCell(td, box, locked || reason, !!locked); }
             });
             $body.append($tr);
         });
@@ -1757,6 +1759,9 @@ require([
         // take one off this list, and a reason must not name or count the role for it. With nothing
         // staged the saved lists have that already. Two roles that import each other both keep theirs.
         function listedAfterSave(role) {
+            // On the Inheritance tab the entries are the imports themselves, and a role staged for
+            // deletion is imported by nobody.
+            if (field === 'imported_roles') { return imports(role); }
             if (field !== 'capabilities' || !anyStaged) { return own(role, field); }
             if (reported[role]) { return reported[role]; }
             var given = newMap();
@@ -1809,10 +1814,8 @@ require([
             // Why the role will have `item` without listing it, or '' (also when it lists it).
             reason: function (role, item) {
                 if (deleting[role]) { return ''; }
-                if (field === 'imported_roles') {
-                    var through = chain(role).via;
-                    return !context(role).ticked[item] && item in through ? 'Inherited through ' + quoted(through[item]) : '';
-                }
+                // In an import cycle a role is imported by a role it reaches: not inherited by itself.
+                if (item === role && field === 'imported_roles') { return ''; }
                 var ctx = context(role);
                 if (ctx.ticked[item]) { return ''; }
                 if (ctx.inherited[item]) { return 'Inherited ' + fromImported(ctx.inherited[item]); }

@@ -393,8 +393,66 @@ def test_inheritance_tab_walks_the_import_chain():
     }), "inheritance")
     assert [c["name"] for c in t["columns"]] == ["admin", "power", "user"]
     assert t["cells"]["admin"]["imported_roles"] == {
-        "explicit": ["power"], "effective": {"user": 'Inherited through "power"'}}
+        "explicit": ["power"], "effective": {"user": "Inherited from imported role power"}}
     assert t["cells"]["power"]["imported_roles"]["effective"] == {}
+
+
+def importers(roles, role):
+    """The reasons one role's cells give on the Inheritance tab."""
+    return tab(model(roles), "inheritance")["cells"][role]["imported_roles"]["effective"]
+
+
+def test_the_inheritance_tab_names_the_role_that_imports_a_shaded_role_and_the_route_to_it():
+    """lead -> analyst -> power -> user: the import of user is taken away on power, not on analyst."""
+    roles = {"lead": {"imported_roles": ["analyst"]}, "analyst": {"imported_roles": ["power"]},
+             "power": {"imported_roles": "user"}, "user": {}}
+    assert importers(roles, "lead") == {
+        "power": "Inherited from imported role analyst",
+        "user": "Inherited from imported role power (through analyst)",
+    }
+
+
+def test_the_inheritance_tab_counts_the_other_importers_and_names_a_direct_import_first():
+    # aa is further up and sorts first: the direct imports are still named before it.
+    roles = {
+        "r": {"imported_roles": ["c", "d"]},
+        "c": {"imported_roles": ["aa", "one"]},
+        "d": {"imported_roles": ["one", "two"]},
+        "aa": {"imported_roles": ["two", "one"]},
+        "one": {}, "two": {},
+    }
+    assert importers(roles, "r") == {
+        "aa": "Inherited from imported role c",
+        "one": "Inherited from imported role c and 2 others",
+        "two": "Inherited from imported role d and 1 other",
+    }
+
+
+def test_the_inheritance_tab_counts_each_importing_role_once():
+    # c is reached through a and through b, and a lists it twice.
+    roles = {
+        "r": {"imported_roles": ["a", "b"]},
+        "a": {"imported_roles": ["c", "c"]},
+        "b": {"imported_roles": ["c"]},
+        "c": {"imported_roles": ["x"]},
+        "x": {},
+    }
+    assert importers(roles, "r") == {
+        "c": "Inherited from imported role a and 1 other",
+        "x": "Inherited from imported role c (through a)",
+    }
+
+
+def test_the_inheritance_tab_leaves_a_role_in_a_cycle_unshaded_on_its_own_row():
+    roles = {"a": {"imported_roles": ["b"]}, "b": {"imported_roles": ["c"]}, "c": {"imported_roles": ["a"]}}
+    assert importers(roles, "a") == {"c": "Inherited from imported role b"}
+
+
+def test_the_inheritance_tab_neither_names_nor_counts_a_role_the_account_cannot_see():
+    # hidden is imported by lead but not listed, so what it imports is not known.
+    roles = {"lead": {"imported_roles": ["hidden", "analyst"]}, "analyst": {"imported_roles": ["user"]},
+             "user": {}}
+    assert importers(roles, "lead") == {"user": "Inherited from imported role analyst"}
 
 
 def test_inheritance_chain_tolerates_a_cycle():

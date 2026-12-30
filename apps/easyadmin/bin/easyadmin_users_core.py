@@ -368,10 +368,11 @@ def _user_row(entry, imports, reported=True, now=0):
     reason = read_only_reason(content.get("type"))
     login, login_status, login_days = last_login(content, reason is None, reported, now)
     # The roles reached through the user's own roles' imports. The "" key is a
-    # stand-in for the user: no role has an empty name.
+    # stand-in for the user: no role has an empty name. Sorted, because a reason names the first
+    # held role that imports the shaded one.
     with_user = dict(imports)
-    with_user[""] = roles
-    reached = core._inherited_roles("", with_user)
+    with_user[""] = sorted(roles)
+    reached = core._inherited_roles("", with_user, held=True)
     return {
         "name": entry["name"],
         "type": as_text(content.get("type")) or "Splunk",

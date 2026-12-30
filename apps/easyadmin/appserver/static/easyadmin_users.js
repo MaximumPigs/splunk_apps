@@ -2287,8 +2287,9 @@ require([
     function legend() {
         if (state.tabId === 'roles') {
             return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
-                'effective through another of the user\'s roles. Hover the cell for the reason; the line ' +
-                'above the grid says it when you click or tap in the cell beside its box' +
+                'effective through another of the user\'s roles. Hover the cell for the reason, which names ' +
+                'the role that imports it; the line ' +
+                'above the grid shows the reason when you click or tap in the cell beside its box' +
                 (state.data.can_edit ? ' or move to the box with the arrow keys (not in a read-only ' +
                     'user\'s row)' : '') + '. ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +

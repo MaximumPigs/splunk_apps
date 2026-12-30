@@ -13,11 +13,10 @@ import json
 import pytest
 from playwright.sync_api import expect
 
-from splk import ux
-
 from test_easyadmin_column_highlight_ui import _big_roles
 from test_easyadmin_edit_ui import APP, READY, ROOT, VIEW, _box, _cell, _draw_palette, _open_tab
 import test_easyadmin_users_ui as users_ui
+from easyadmin_ui_scan import assert_accessible
 
 LAST_ROLE = "A user must keep at least one role."
 FROM_USER = "Inherited from imported role user"
@@ -203,7 +202,7 @@ def test_a_box_locked_by_a_staged_deletion_is_reached_and_cannot_be_changed(open
         assert float(box.evaluate("node => getComputedStyle(node).opacity")) == 1.0, "its ring is not faded"
         assert float(right.evaluate("node => getComputedStyle(node).opacity")) < 1.0, "a locked box is dimmed"
         shot(page, "role_management-cell-reason-locked-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-locked-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-locked-%s" % theme)
 
 
 def test_a_shaded_cells_reason_reads_in_both_themes(caps, child, shot):
@@ -215,7 +214,7 @@ def test_a_shaded_cells_reason_reads_in_both_themes(caps, child, shot):
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
         shot(page, "role_management-cell-reason-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-%s" % theme)
 
 
 def test_a_tap_on_a_disabled_box_of_a_read_only_page_shows_the_reason(open_view, page, child):
@@ -311,7 +310,7 @@ def test_a_routed_and_counted_reason_is_on_hover_in_the_line_and_read_out(open_v
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
         shot(page, "role_management-cell-reason-routed-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-routed-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-routed-%s" % theme)
     # A narrow window gives the reason a row of its own; whatever is cut there, the hover text and
     # the description still say it whole.
     page.set_viewport_size({"width": 640, "height": 800})
@@ -321,6 +320,31 @@ def test_a_routed_and_counted_reason_is_on_hover_in_the_line_and_read_out(open_v
     _says(page, box, why)
     assert _cell(box).get_attribute("title") == why
     shot(page, "role_management-cell-reason-routed-narrow", full_page=False)
+
+
+def test_an_inheritance_tab_reason_names_the_importing_role_its_route_and_the_others(open_view, page, sandbox,
+                                                                                     shot):
+    """A shaded role box (item 468) names the role whose own imports hold it, in both themes."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    power = sandbox.create_role(label="easyadmin_why_ia", imported_roles="user")
+    analyst = sandbox.create_role(label="easyadmin_why_ib", imported_roles=power)
+    other = sandbox.create_role(label="easyadmin_why_id", imported_roles="user")
+    side = sandbox.create_role(label="easyadmin_why_ic", imported_roles=other)
+    lead = sandbox.create_role(label="easyadmin_why_il", imported_roles=[side, analyst])
+    open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    routed = "Inherited from imported role %s (through %s) and 1 other" % (power, analyst)
+    for item, why in ((power, "Inherited from imported role %s" % analyst), ("user", routed)):
+        box = _box(page, lead, item, field="imported_roles")
+        assert _cell(box).get_attribute("title") == why
+        expect(box).to_have_accessible_description(why)
+        box.focus()
+        _says(page, box, why)
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        page.mouse.move(0, 0)
+        shot(page, "role_management-cell-reason-importer-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-importer-%s" % theme)
 
 
 # ---------------------------------------------------------------- user management
@@ -333,7 +357,7 @@ def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, hold
     assert _state(held) == [True, False, "true"], "locked, not disabled"
     top = _grid_top(page, USERS)
     inherited.focus()
-    _says(page, inherited, 'Inherited through "%s"' % child, USERS)
+    _says(page, inherited, "Inherited from role %s" % child, USERS)
     assert _grid_top(page, USERS) == top
     held.focus()
     _says(page, held, LAST_ROLE, USERS)
@@ -346,7 +370,7 @@ def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, hold
                       [USERS, theme == "dark"])
         page.mouse.move(0, 0)
         shot(page, "user_management-cell-reason-%s" % theme)
-        ux.assert_accessible(page, APP, users_ui.VIEW, "cell-reason-%s" % theme)
+        assert_accessible(page, APP, users_ui.VIEW, "cell-reason-%s" % theme)
     # A second role frees the first, and Space on it then unticks it.
     inherited.focus()
     page.keyboard.press("Space")
@@ -363,6 +387,6 @@ def test_a_tap_on_a_disabled_box_of_a_read_only_users_page_shows_the_reason(open
     box = users_ui._box(page, holder, "user")
     assert box.evaluate("node => node.disabled"), "premise: nobody can change this page"
     _mouse_click(page, box)
-    _says(page, box, 'Inherited through "%s"' % child, USERS)
+    _says(page, box, "Inherited from role %s" % child, USERS)
     page.locator(USERS + " .ea-legend").click(position={"x": 3, "y": 3})
     _empty(page, USERS)

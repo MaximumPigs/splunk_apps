@@ -84,6 +84,22 @@ def test_model_lists_a_sandbox_user_with_its_roles(splunk, target_user):
         "GET", "/services/authentication/current-context")["entry"][0]["content"]["username"]
 
 
+def test_a_users_inherited_roles_name_the_role_that_imports_them(splunk, sandbox):
+    """A held role is named as a role; one further up with the held role it comes through, and the count."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    top = sandbox.create_role(label="easyadmin_eut", srchIndexesAllowed="main")
+    middle = sandbox.create_role(label="easyadmin_eum", imported_roles=top)
+    side = sandbox.create_role(label="easyadmin_eus", imported_roles=top)
+    first = sandbox.create_role(label="easyadmin_euha", imported_roles=middle)
+    second = sandbox.create_role(label="easyadmin_euhb", imported_roles=side)
+    name, _password = sandbox.create_user(roles=[second, first], label="easyadmin_eun")
+    assert _row(_model(splunk), name)["inherited"] == {
+        middle: "Inherited from role %s" % first,
+        side: "Inherited from role %s" % second,
+        top: "Inherited from imported role %s (through %s) and 1 other" % (middle, first),
+    }
+
+
 def test_grant_and_revoke_in_one_submit_read_back_as_a_set(splunk, target_user, role_a):
     name, _password = target_user
     summary = _submit(splunk, [_grant(name, role_a), _grant(name, "user", on=False)])

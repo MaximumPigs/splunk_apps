@@ -223,7 +223,10 @@ is exported.
   for a cell you click or tap beside its box. On Indexes and Capabilities the
   reason names the imported role that lists the item, the direct import it
   comes through, and how many more list it, for example
-  `Inherited from imported role can_delete (through admin) and 1 other`.
+  `Inherited from imported role can_delete (through admin) and 1 other`. On the
+  Inheritance tab, where the shaded item is a role, it names the role that
+  imports it, for example
+  `Inherited from imported role power (through analyst)`.
   Unticking cannot remove inherited access; change the role it comes from.
 - **Outlined** - an unsaved change.
 
@@ -253,7 +256,9 @@ is exported.
 ## User management
 
 Open **Easy Admin > User management**. The **Roles** tab has a checkbox for
-every user and role; a user's last role cannot be unticked. The **Settings** tab
+every user and role; a user's last role cannot be unticked. A shaded box is a
+role the user gets through another one, and its reason names the role that
+imports it. The **Settings** tab
 has each user's full name, email, time zone, default app and last sign-in, an
 **Unlock** box on locked-out users and a **Require a new password** box. A value
 can be copied from one user, newly typed or already saved, to the users you

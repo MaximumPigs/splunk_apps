@@ -13,7 +13,7 @@ import os
 
 import pytest
 
-from test_easyadmin_column_highlight_ui import _big_roles, _time_moves
+from test_easyadmin_column_highlight_ui import BIG_GRID_LOAD_MS, _big_roles, _time_moves
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _box, _cell, _classes, _draw_palette,
                                     _open_tab, _role_filter, _show_internal)
 import test_easyadmin_users_ui as users_ui
@@ -446,11 +446,10 @@ def test_space_on_a_users_name_opens_the_panel_and_escape_returns_to_it(users, u
 
 FOCUS_FIRST = "root => document.querySelector(root + ' table.ea-table tbody tr td.ea-cell input').focus()"
 
-TIME_KEYS = """([root, first, count]) => {
+TIME_KEYS = """([root, first, count, key]) => {
   const times = [];
   for (let i = first; i < first + count; i += 1) {
     const before = document.activeElement;
-    const key = i % 2 ? 'ArrowDown' : 'ArrowRight';
     const start = performance.now();
     before.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true}));
     getComputedStyle(document.querySelector(root + ' table.ea-table tbody tr:nth-child(1) td:nth-child(3)'))
@@ -470,29 +469,33 @@ GRID_SIZE = """(root) => {
 
 
 def test_a_key_move_across_a_large_role_grid_stays_under_two_frames(open_view, page, artifacts):
-    """500 roles x 200 indexes (100,000 boxes): one arrow key, highlight included.
+    """500 roles x 200 indexes (100,000 boxes): one arrow key, highlight included, with about a
+    fifth of the cells shaded, as inherited access draws them.
 
-    On a grid with no shaded cell. With a fifth of them shaded, as inherited access draws them, an
-    arrow key took 38 ms on Splunk against 19 ms: the page does not meet this limit there.
+    Right and Down are judged apart: Right also moves the column highlight and costs several times as
+    much, so a median of the two together can pass while Right alone is slow.
     """
     def handle(route):
         if route.request.method != "GET":
             route.continue_()
             return
         response = route.fetch()
-        route.fulfill(response=response, body=json.dumps(_big_roles(response.json(), shaded=False)),
+        route.fulfill(response=response, body=json.dumps(_big_roles(response.json())),
                       headers={**response.headers, "content-type": "application/json"})
     page.route("**/services/easyadmin/roles?**", handle)
-    open_view(APP, VIEW, ready=READY)
-    page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499")
-    assert page.locator(GRID + " tbody td.ea-effective").count() == 0, "premise: no cell is shaded"
+    open_view(APP, VIEW)
+    page.wait_for_selector(ROOT + " th.ea-role >> text=perf_role_499", timeout=BIG_GRID_LOAD_MS)
+    assert page.locator(GRID + " tbody td.ea-effective").count() == 495 * 40, \
+        "premise: about a fifth of the 100,000 cells are shaded"
     page.evaluate(FOCUS_FIRST, ROOT)
-    median, batches, clock = _time_moves(page, TIME_KEYS, ROOT)
+    timed = {key: _time_moves(page, TIME_KEYS, ROOT, extra=[key]) for key in ("ArrowRight", "ArrowDown")}
     seen = page.evaluate(GRID_SIZE, ROOT)
-    times = sorted(clock)
+    medians = {key: median for key, (median, _batches, _clock) in timed.items()}
     with open(os.path.join(artifacts, "grid-keys-perf.json"), "w") as handle_:
-        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "cpu_median_ms": median,
-                   "cpu_batches_ms": batches, "clock_median_ms": times[len(times) // 2],
-                   "clock_max_ms": times[-1], "clock_times_ms": clock}, handle_, indent=2)
+        json.dump({"rows": seen["rows"], "columns": seen["cols"] - 1, "cpu_median_ms": medians,
+                   "cpu_batches_ms": {key: batches for key, (_median, batches, _clock) in timed.items()},
+                   "clock_times_ms": {key: clock for key, (_median, _batches, clock) in timed.items()}},
+                  handle_, indent=2)
     assert seen["cols"] - 1 == 200 and seen["rows"] >= 500 and seen["stops"] == 1
-    assert median < 33, "an arrow key took %.1f ms of CPU (median), more than two frames" % median
+    for key, median in medians.items():
+        assert median < 33, "%s took %.1f ms of CPU (median), more than two frames" % (key, median)

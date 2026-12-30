@@ -275,10 +275,22 @@ closes again on the next visit. The text below says the same in full.
     route and count. The count is of the roles that list `web*`; another
     wildcard may cover the index too, and is named once `web*` is gone.
 
-  Roles your account cannot see are neither named nor counted. The Inheritance
-  tab, and the boxes on User management, show roles rather than what they list,
-  so their reason names only the import a role comes through:
-  `Inherited through "power"`.
+  Roles your account cannot see are neither named nor counted.
+- **Which role a shaded role box names.** On the Inheritance tab, and on the
+  boxes of User management, the shaded item is a role, and the reason names the
+  role that imports it, which is where to take it away. Say `lead` imports
+  `analyst`, `analyst` imports `power` and `power` imports `user`:
+  - On `lead`'s row of the Inheritance tab, the `power` box reads
+    `Inherited from imported role analyst` and the `user` box
+    `Inherited from imported role power (through analyst)`.
+  - On User management, for a user who holds `lead`, the `analyst` box reads
+    `Inherited from role lead` (the user holds `lead`, so it is not called
+    imported) and the `user` box
+    `Inherited from imported role power (through lead)`.
+
+  `and 1 other` and `and N others` count the further roles reached that import
+  the shaded role too. As above, a role imported (or held by the user) directly
+  is named before one further up, and of those the first by name.
 - **The reason on screen.** A line above each checkbox grid gives a shaded or
   locked cell's reason as `role / column: reason`, in the words of its hover
   text, for the box the keyboard is on and for a cell you click or tap. On a page
@@ -851,7 +863,11 @@ long for the column wraps inside it, and hovering over the name shows it in full
   A tick means the user holds the role directly. A shaded
   cell means the user already has the role through another of their roles
   (hover for the reason, which is also the box's accessible description, for
-  screen readers, and shows in the line above the grid). A user's last ticked
+  screen readers, and shows in the line above the grid). The reason names the
+  role that imports it, so you know which role to change (see "Which role a
+  shaded role box names" under [Reading a checkbox](#reading-a-checkbox)). The
+  shading shows what the user's saved roles give: ticking or unticking a role
+  does not change it until you save. A user's last ticked
   role cannot be unticked, because Splunk refuses a user with no role: its box is
   locked, the arrow keys still reach it, and the line says
   `A user must keep at least one role.` The key above the grid shows a sample of
@@ -2390,8 +2406,9 @@ where `<name>` may be followed by `(through <direct import>)`, `and <n>
 other(s)` or both (see [Reading a checkbox](#reading-a-checkbox)); where Splunk
 reports an entry as inherited and no role in the answer lists it, both end `from
 an imported role` instead. A wildcard entry on the role itself gives `Matched by
-wildcard <entry> on this role`, and `imported_roles` gives `Inherited through
-"<direct import>"`. A
+wildcard <entry> on this role`. On `imported_roles` the reason is `Inherited from
+imported role <name>`, where `<name>` is a role that imports the shaded one, with
+the same `(through ...)` and `and <n> other(s)`. A
 settings tab (`"type": "settings"`) has `fields` (with a `kind` of `int`,
 `text` or `list`; an `int` field also has the `minimum` and `maximum` the
 endpoint accepts: 0 for the five limits, -9007199254740991 for the two time
@@ -2456,7 +2473,10 @@ time zone names the search head's Python knows (absent when it knows none, and t
 required). The page checks a typed value against these, and a saved one before offering to copy it;
 `POST` checks it again. Each user has
 `name`, `type`, `editable`, `reason` (why not, or null), `roles`, `inherited`
-(other roles reached through them, with the reason), `realname`, `email`, `tz`,
+(other roles reached through them, each with the reason: `Inherited from role
+<name>` when a role the user holds imports it, else `Inherited from imported role
+<name> (through <held role>)`, and `and <n> other(s)` when more roles reached
+import it), `realname`, `email`, `tz`,
 `defaultApp` (the user's own choice, empty when inherited),
 `defaultAppEffective`, `defaultAppSource` (`tz` and `defaultApp` are both null, and these two empty,
 when Splunk did not report the user's time zone and default app to the caller; before version 1.61.0

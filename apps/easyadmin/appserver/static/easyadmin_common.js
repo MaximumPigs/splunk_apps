@@ -354,7 +354,9 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         td.setAttribute('title', why);
         if (!note) {
             cellReasons += 1;
-            note = el('span', 'ea-sr-only ea-cell-why').attr('id', 'ea-cell-why-' + cellReasons)[0];
+            note = document.createElement('span');
+            note.className = 'ea-sr-only ea-cell-why';
+            note.setAttribute('id', 'ea-cell-why-' + cellReasons);
             td.appendChild(note);
             input.setAttribute('aria-describedby', note.getAttribute('id'));
         }
@@ -1727,7 +1729,6 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // A link is a control too: Role management's row header holds a user-count link, and an
     // extra Tab stop on every row would undo the grid's single one.
     var CONTROLS = 'input, button, a[href]';
-    var STOPPED = 'input[tabindex="0"], button[tabindex="0"], a[tabindex="0"]';
 
     function gridStops(cell) {
         return Array.prototype.slice.call(cell.querySelectorAll(CONTROLS));
@@ -1773,14 +1774,21 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         return pos ? gridStops(table.rows[pos.row].cells[pos.cell])[pos.stop] : null;
     }
 
-    // Makes this control the grid's one tab stop.
+    // Moves tabindex 0 to this control, or takes it from the grid when node is null. The table
+    // remembers its tab stop, because a selector that looks for it tests every box of the grid (on
+    // 100,000 boxes that was nearly all the time an arrow key took, more with shaded cells). So a
+    // page draws every control with -1, leaves tabindex to this, and redraws the table rather than
+    // replace a control inside it.
+    function moveStop(table, node) {
+        var held = table.eaTabStop;
+        if (held) { held.setAttribute('tabindex', '-1'); }
+        if (node) { node.setAttribute('tabindex', '0'); }
+        table.eaTabStop = node;
+    }
+
+    // Makes this control the grid's one tab stop, and remembers its place for the next redraw.
     function setStop(table, node) {
-        var current = table.querySelectorAll(STOPPED);
-        var i;
-        for (i = 0; i < current.length; i += 1) {
-            if (current[i] !== node) { current[i].setAttribute('tabindex', '-1'); }
-        }
-        node.setAttribute('tabindex', '0');
+        moveStop(table, node);
         var id = table.getAttribute('data-grid');
         var pos = positionOf(table, node);
         if (id && pos) {
@@ -1822,7 +1830,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
     // Keeps the tab stop on an enabled control: when its box became disabled (a user's last
     // role), it moves to the nearest enabled one in its row, else the grid's first.
     function ensureStop(table) {
-        var current = table.querySelector(STOPPED);
+        var current = table.eaTabStop;
         if (current && !current.disabled) { return; }
         var grid = gridAccessor(table);
         var pos = current ? positionOf(table, current) : null;
@@ -1832,8 +1840,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
                 scanRow(grid, pos.row, -1, pos.cell, pos.stop - 1);
         }
         target = target || gridStart(grid);
-        if (current) { current.setAttribute('tabindex', '-1'); }
-        if (target) { controlAt(table, target).setAttribute('tabindex', '0'); }
+        moveStop(table, controlAt(table, target));
     }
 
     // Scrolls the grid's own box so the cell is not under the sticky header row or the sticky
@@ -1901,7 +1908,7 @@ define('easyadmin_common', ['jquery', 'splunk.util'], function ($, splunkUtil) {
         var lost = gridFocus.inside && gridFocus.last && !doc.documentElement.contains(gridFocus.last) &&
             (!doc.activeElement || doc.activeElement === doc.body);
         if (lost) {
-            var stop = table.querySelector(STOPPED);
+            var stop = table.eaTabStop;
             if (stop) { focusControl(stop); gridFocus.last = stop; }
         }
     }
