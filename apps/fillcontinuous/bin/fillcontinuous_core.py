@@ -77,9 +77,11 @@ __all__ = [
     "parse_field_list",
     "parse_field_name",
     "parse_limit",
+    "no_group_field_message",
     "parse_range_bound",
     "parse_span",
     "parse_splunk_tz",
+    "quoted_equals_args",
     "check_group_fields_present",
     "refused_options_message",
     "shown",
@@ -284,11 +286,12 @@ def shown(text):
 def shown_field(name):
     """A field name as it must be typed to be taken whole: quoted when it needs it.
 
-    ``Region, Zone`` printed bare reads as two names, and quoted is the only way
-    the person can give it back, so a refusal that names it shows it quoted.
+    ``Region, Zone`` printed bare reads as two names and ``a=b`` as an option,
+    and quoted is the only way the person can give either back, so a refusal
+    that names one shows it quoted.
     """
     text = shown(name)
-    if any(c == "," or c.isspace() for c in str(name)):
+    if any(c in ",=" or c.isspace() for c in str(name)):
         return '"%s"' % text.replace('"', '\\"')
     return text
 
@@ -356,34 +359,64 @@ def split_field_token(raw):
     return names
 
 
-def bare_field_tokens(args, raw_args, fieldnames):
+def _aligned(args, raw_args):
+    """``args`` and ``raw_args`` as lists that match word for word, or None."""
+    if not isinstance(args, (list, tuple)) or not isinstance(raw_args, (list, tuple)):
+        return None
+    args, raw_args = list(args), list(raw_args)
+    if len(raw_args) == len(args) + 1:
+        raw_args = raw_args[1:]
+    if len(raw_args) != len(args):
+        return None
+    if not all(isinstance(x, str) for x in args + raw_args):
+        return None
+    if any(unquoted(raw) != arg for raw, arg in zip(raw_args, args)):
+        return None
+    return args, raw_args
+
+
+def quoted_equals_args(args, raw_args):
+    """The arguments whose first ``=`` was typed inside double quotes.
+
+    ``"a=b"`` is a field name and ``a="b"`` an option, but both reach the SDK
+    as ``a=b``. Texts, not positions, are returned, as the SDK's parser is
+    handed one text at a time: a text also typed with that ``=`` unquoted is
+    left out. So is a text typed before the ``by`` keyword, where options stand:
+    ``"maxbucket=10" by host`` is a misspelt option. Empty when ``raw_args``
+    does not line up with ``args``.
+    """
+    aligned = _aligned(args, raw_args)
+    if aligned is None:
+        return frozenset()
+    quoted, plain = set(), set()
+    keyword = next((i for i, arg in enumerate(aligned[0]) if arg.strip().lower() == "by"), -1)
+    for position, (arg, raw) in enumerate(zip(*aligned)):
+        # A word with no = lands in plain too, which takes nothing out of quoted.
+        first_quoted = next((was_quoted for c, was_quoted in _scan(raw) if c == "="), False)
+        (quoted if first_quoted and position > keyword else plain).add(arg)
+    return frozenset(quoted - plain)
+
+
+def bare_field_tokens(args, raw_args, fieldnames, equals_fields=frozenset()):
     """The text of each bare word in ``fieldnames`` as typed, or None to fall back.
 
     splunkd hands the command its arguments twice: ``args`` with the double
     quotes removed (what the SDK parses, so the quoting is lost) and
     ``raw_args`` as typed. Only the second says which commas were inside a quoted
-    name. It is trusted for nothing else, and only when it lines up with
-    ``args`` word for word (allowing one extra leading element, in case the
-    command name is ever included) and the words that are not options are the
-    SDK's ``fieldnames``; any doubt returns None and the caller splits at every
-    comma, as before.
+    name. It is used only when it lines up with ``args`` word for word
+    (allowing one extra leading element, in case the command name is ever
+    included) and the words that are not options are the SDK's ``fieldnames``;
+    any doubt returns None and the caller splits at every comma, as before. A
+    word that holds ``=`` is an option unless the caller names it in
+    ``equals_fields``.
     """
     try:
-        if not isinstance(args, (list, tuple)) or not isinstance(raw_args, (list, tuple)):
+        aligned = _aligned(args, raw_args)
+        if aligned is None or fieldnames is None:
             return None
-        if fieldnames is None:
-            return None
-        args, raw_args, fieldnames = list(args), list(raw_args), list(fieldnames)
-        if len(raw_args) == len(args) + 1:
-            raw_args = raw_args[1:]
-        if len(raw_args) != len(args):
-            return None
-        if not all(isinstance(x, str) for x in args + raw_args + fieldnames):
-            return None
-        if any(unquoted(raw) != arg for raw, arg in zip(raw_args, args)):
-            return None
-        bare = [raw for raw, arg in zip(raw_args, args) if "=" not in arg]
-        if [unquoted(raw) for raw in bare] != fieldnames:
+        bare = [raw for arg, raw in zip(*aligned)
+                if "=" not in arg or arg in equals_fields]
+        if [unquoted(raw) for raw in bare] != list(fieldnames):
             return None
         return bare
     except Exception:
@@ -788,8 +821,30 @@ def parse_field_name(name, text):
     return text
 
 
-def parse_field_list(text):
-    """Return the ``by=`` option as a list of field names (empty when not given)."""
+def no_group_field_message(option_like=None):
+    """The error for a command with no group-by field.
+
+    ``option_like`` is a quoted argument that was read as an option
+    (``end=x``), when there is one: the person may have meant it as the field,
+    and an example with other names would not tell them why it was not taken.
+    """
+    if option_like is None:
+        return ("fillcontinuous needs at least one group-by field, for example: "
+                "fillcontinuous span=1h by host, sourcetype")
+    return (
+        "fillcontinuous needs at least one group-by field: %s was read as the %s= "
+        "option, quoted or not. To group by a field of that name, rename it before "
+        "this command." % (shown_field(option_like), shown(option_like.partition("=")[0]))
+    )
+
+
+def parse_field_list(text, options=()):
+    """Return the ``by=`` option as a list of field names (empty when not given).
+
+    ``options`` is the names the command takes as options. A refused name that
+    starts with one and ``=`` is read as that option when listed after the
+    options, quoted or not, so it is told to rename the field instead.
+    """
     if text is None:
         return []
     names = []
@@ -798,6 +853,15 @@ def parse_field_list(text):
         if not part:
             continue
         if not _FIELD_NAME.match(part):
+            # Without an = the head is the whole name, never an option's: every
+            # option's name is a name by= takes.
+            head = part.partition("=")[0]
+            if head in options:
+                raise FillContinuousError(
+                    "fillcontinuous by= cannot use the field name %s: it reads as the "
+                    "%s= option, quoted or not. Rename the field before this command "
+                    "and group by the new name." % (shown(part), shown(head))
+                )
             raise FillContinuousError(
                 "fillcontinuous by= cannot use the field name %s. by= takes "
                 "letters, digits, _, . and -; list any other name after the "

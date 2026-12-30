@@ -1140,20 +1140,25 @@ def test_a_bare_field_name_is_not_an_option(command):
 # splunkd, this one is the process splunkd would start. It is what showed that
 # the crash came out of the SDK's own loop, before prepare() could run.
 def _run_getinfo(tmp_path, *arguments, raw_args=None, env=None):
-    import json
-    import os
-    import subprocess
-    import sys
-
-    script = os.path.join(os.path.dirname(fillcontinuous.__file__), "fillcontinuous.py")
-    metadata = json.dumps({"action": "getinfo", "preview": False, "searchinfo": {
+    return _run_metadata(tmp_path, {
         # Observed live: splunkd's args hold only what was typed after the
         # command name, with double quotes already removed.
         "args": list(arguments),
         "raw_args": list(arguments if raw_args is None else raw_args),
         "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
         "search": "x", "sid": "1", "username": "u", "app": "a",
-        "maxresultrows": 50000, "splunk_version": "9.3.0"}}).encode()
+        "maxresultrows": 50000, "splunk_version": "9.3.0"}, env=env)
+
+
+def _run_metadata(tmp_path, searchinfo, env=None):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = os.path.join(os.path.dirname(fillcontinuous.__file__), "fillcontinuous.py")
+    metadata = json.dumps(
+        {"action": "getinfo", "preview": False, "searchinfo": searchinfo}).encode()
     run = subprocess.run(
         [sys.executable, script],
         input=b"chunked 1.0,%d,0\n" % len(metadata) + metadata,
@@ -1434,7 +1439,7 @@ def test_the_wire_quotes_edge_spaces_and_empty_strings_and_nothing_for_absent(co
     ]
 
 
-def _run_search(tmp_path, bodies, *arguments):
+def _run_search(tmp_path, bodies, *arguments, raw_args=None):
     """The real script, one getinfo then one execute chunk per body.
 
     Returns the body of every reply chunk that has one.
@@ -1452,7 +1457,8 @@ def _run_search(tmp_path, bodies, *arguments):
         return b"chunked 1.0,%d,%d\n" % (len(metadata), len(body)) + metadata + body
 
     sent = chunk({"action": "getinfo", "preview": False, "searchinfo": {
-        "args": list(arguments), "raw_args": list(arguments),
+        "args": list(arguments),
+        "raw_args": list(arguments if raw_args is None else raw_args),
         "dispatch_dir": str(tmp_path), "earliest_time": "0", "latest_time": "0",
         "search": "x", "sid": "1", "username": "u", "app": "a",
         "maxresultrows": 50000, "splunk_version": "9.3.0"}})
@@ -1547,3 +1553,163 @@ def test_prepare_sets_the_required_fields_from_the_parsed_group_by_list(command)
     command.fieldnames = ["sourcetype"]
     command.prepare()
     assert command.configuration.required_fields == ["_time", "host", "sourcetype"]
+
+
+# ---------------------------------------------------------------------------
+# A quoted group-by name that holds an equals sign (#482)
+# ---------------------------------------------------------------------------
+
+def _typed(tmp_path, *raw_args):
+    """The real script's answer to arguments as typed: (errors, required_fields).
+
+    args is raw_args with the quotes removed, as splunkd sends the two.
+    """
+    import json
+
+    from fillcontinuous_core import unquoted
+
+    run, messages = _run_getinfo(
+        tmp_path, *[unquoted(raw) for raw in raw_args], raw_args=raw_args)
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    reply = run.stdout.decode("utf-8", "replace")
+    body = json.loads(reply[reply.index("{"):])
+    return messages, body.get("required_fields")
+
+
+@pytest.mark.parametrize("raw_args,wanted", [
+    (('by', '"a=b"'), ["a=b"]),
+    (('by', '"a=b"', 'host'), ["a=b", "host"]),
+    (('by', 'host,"a=b"'), ["host", "a=b"]),
+    (('by', '"a=b",host'), ["a=b", "host"]),
+    (('"a=b"',), ["a=b"]),
+    (('host', '"a=b"'), ["host", "a=b"]),
+    # by host,"a=b" as splunkd sends it: its refusals name the part after the
+    # comma alone, so it splits there, whatever it does with the comma.
+    (('by', 'host', ',', '"a=b"'), ["host", "a=b"]),
+    (('by', '"a=b"', ',', 'host'), ["a=b", "host"]),
+    # An option quoted whole beside it is still an option, and the quoted
+    # comma of a neighbour must still not split.
+    (('by', '"a=b",', '"Region, Zone"', '"span=1h"'), ["a=b", "Region, Zone"]),
+    (('by', '"Region, Zone"', '"span=1h"', '"a=b"'), ["Region, Zone", "a=b"]),
+    (('by', '"a=b, c"'), ["a=b, c"]),
+])
+def test_the_script_groups_by_a_quoted_name_with_an_equals_sign(tmp_path, raw_args, wanted):
+    messages, required = _typed(tmp_path, *raw_args)
+    assert messages == []
+    assert required == ["_time"] + wanted
+
+
+@pytest.mark.parametrize("name", ["=x", "a=b=c", "a{=}b", "\u00e9=\u65e5", "\ud800=x",
+                                  "a=" + "b" * 5000])
+def test_the_script_takes_a_hostile_quoted_name_with_an_equals_sign(tmp_path, name):
+    messages, required = _typed(tmp_path, "by", '"%s"' % name)
+    assert messages == []
+    assert required == ["_time", name]
+
+
+def test_the_script_fills_the_rows_of_a_field_with_an_equals_sign(tmp_path):
+    header = '"_time",__mv__time,"a=b","__mv_a=b",v,__mv_v\n'
+    replies = _run_search(
+        tmp_path, [header + "0,,x,,1,\n7200,,x,,2,\n"],
+        "span=1h", "by", "a=b", raw_args=["span=1h", "by", '"a=b"'])
+    lines = "".join(replies).split("\r\n")
+    assert lines[0] == "_time,__mv__time,a=b,__mv_a=b,v,__mv_v"
+    assert lines[1:-1] == ["0,,x,,1,", "3600,,x,,0,", "7200,,x,,2,"]
+
+
+@pytest.mark.parametrize("raw_args,said", [
+    # A misspelt option keeps its suggestion however much of it is quoted.
+    (('"maxbucket=10"', 'by', 'host'), "maxbucket=10 (did you mean maxbuckets?)"),
+    (('maxbucket="10"', 'by', 'host'), "maxbucket=10 (did you mean maxbuckets?)"),
+    (('"maxbucket"=10', 'by', 'host'), "maxbucket=10 (did you mean maxbuckets?)"),
+    # No quoting reaches past the two refusals of the SDK's own options.
+    (('"record=true"', 'by', 'host'), "Illegal value: record=true"),
+    (('by', 'host', '"record=true"'), "Illegal value: record=true"),
+    (('by', '"logging_configuration=/etc/passwd"'),
+     "Illegal value: logging_configuration=/etc/passwd"),
+    # An equals sign outside the quotes is not a field name.
+    (('by', 'a=b'), "Unrecognized option: a=b."),
+    (('by', 'a="b"'), "Unrecognized option: a=b."),
+    (('by', '"a"=b'), "Unrecognized option: a=b."),
+    (('by', "'a=b'"), "Unrecognized option: 'a=b'."),
+    # by= cannot send an option's name to the quoted form, which reads it as one.
+    (('by=end=x',), "it reads as the end= option"),
+    (('by="logging_level=1"', 'host'), "it reads as the logging_level= option"),
+    # The SDK hands over one text at a time, so both spellings of one are refused.
+    (('by', '"a=b"', 'a=b'), "Unrecognized options: a=b"),
+    (('"a=b"', 'by', '"a=b"'), "Unrecognized options: a=b"),
+])
+def test_the_script_still_refuses_an_option_it_does_not_take(tmp_path, raw_args, said):
+    messages, _ = _typed(tmp_path, *raw_args)
+    assert len(messages) == 1 and said in messages[0], messages
+
+
+@pytest.mark.parametrize("raw_args,named", [
+    (('by', '"end=x"'), '"end=x" was read as the end= option'),
+    (('span=1h', '"fillvalue=x"'), '"fillvalue=x" was read as the fillvalue= option'),
+    (('by', '_time', '"end=x"'), '"end=x" was read as the end= option'),
+    # Options typed as options: there is no field to speak of.
+    (('span=1h',), "for example: fillcontinuous span=1h by host, sourcetype"),
+    (('"span=1h"', 'by'), "for example: fillcontinuous span=1h by host, sourcetype"),
+])
+def test_the_script_says_why_a_quoted_name_like_an_option_is_no_group_field(
+        tmp_path, raw_args, named):
+    messages, _ = _typed(tmp_path, *raw_args)
+    errors = [text for text in messages if "needs at least one group-by field" in text]
+    assert len(errors) == 1 and named in errors[0], messages
+
+
+@pytest.mark.parametrize("raw_args", [
+    ('fillvalue="x=y"', 'by', 'host'),
+    ('by', 'host', 'marker="was_x"', '"span=1h"'),
+    ('"span"=1h', 'by', 'host'),
+    ('by', 'host', '"span=1h"'),
+])
+def test_the_script_still_reads_a_quoted_option(tmp_path, raw_args):
+    messages, required = _typed(tmp_path, *raw_args)
+    assert messages == []
+    assert required == ["_time", "host"]
+
+
+@pytest.mark.parametrize("raw_args", [
+    None,
+    ["by"],
+    ["by", "a=b"],                  # no quotes to read
+    ["by", '"c=d"'],                # does not match args
+])
+def test_the_script_without_usable_raw_args_refuses_the_name_as_an_option(tmp_path, raw_args):
+    import json
+
+    searchinfo = {
+        "args": ["by", "a=b"], "dispatch_dir": str(tmp_path), "earliest_time": "0",
+        "latest_time": "0", "search": "x", "sid": "1", "username": "u", "app": "a",
+        "maxresultrows": 50000, "splunk_version": "9.3.0"}
+    if raw_args is not None:
+        searchinfo["raw_args"] = raw_args
+    run, messages = _run_metadata(tmp_path, searchinfo)
+    assert b"Traceback" not in run.stderr, run.stderr.decode()
+    assert len(messages) == 1 and "Unrecognized option: a=b." in messages[0], messages
+
+
+def test_names_with_equals_from_the_parser_reach_the_group_by_list(command, monkeypatch):
+    # In process, what the script tests above show of the real run: the quoting
+    # is read once however many such names there are, and the names the parser
+    # took are the ones that keep a quoted comma in their neighbour whole.
+    read = []
+    real = fillcontinuous.quoted_equals_args
+    monkeypatch.setattr(fillcontinuous, "quoted_equals_args",
+                        lambda *lists: read.append(lists) or real(*lists))
+    args = ["by", "a=b", "Region, Zone", "c=d", "span=1h"]
+    raw = ["by", '"a=b"', '"Region, Zone"', '"c=d"', '"span=1h"']
+    _with_args(command, args, raw, [])
+    for arg in args:
+        result = command._protocol_v2_option_parser(arg)
+        if len(result) == 1:
+            command.fieldnames.append(result[0])
+    assert len(read) == 1
+    assert command._resolve_group_fields() == ["a=b", "Region, Zone", "c=d"]
+
+
+def test_prepare_tells_by_with_an_options_name_to_rename(command):
+    command.by = "end=x"
+    assert "it reads as the end= option" in _prepare_message(command)

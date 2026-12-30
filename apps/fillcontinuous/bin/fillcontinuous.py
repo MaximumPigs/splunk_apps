@@ -59,6 +59,7 @@ from fillcontinuous_core import (  # noqa: E402
     is_bare_file_name,
     is_search_bound,
     mark_empty_values,
+    no_group_field_message,
     off_grid_message,
     one_bucket_note,
     parse_field_list,
@@ -67,6 +68,7 @@ from fillcontinuous_core import (  # noqa: E402
     parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    quoted_equals_args,
     refused_options_message,
     restore_empty_values,
     search_bound,
@@ -187,8 +189,10 @@ class FillContinuousCommand(EventingCommand):
         doc="""**Syntax:** **by=***<field-list>*
         **Description:** Comma-separated group-by fields, of letters, digits,
         _, . and -. The bare form, `fillcontinuous span=1h by host,
-        sourcetype`, is equivalent and takes any field name, quoted, commas
-        and spaces included: `by "Region, Zone", host`.""",
+        sourcetype`, is equivalent and takes a quoted name, commas, spaces
+        and equals signs included: `by "Region, Zone", host`. A name whose
+        part before its first = is an option's name is read as that
+        option.""",
         require=False,
     )
 
@@ -215,6 +219,11 @@ class FillContinuousCommand(EventingCommand):
         # Options splunklib would have refused, as (kind, name, value): see
         # _protocol_v2_option_parser.
         self._refused_options = []
+        # A quoted name may hold "=", which the SDK takes for name=value. Which
+        # arguments were quoted so is worked out on first need, once; those the
+        # parser then hands back as field names are kept for prepare().
+        self._quoted_equals = None
+        self._equals_fields = set()
 
     def _protocol_v2_option_parser(self, arg):
         """Keep a wrong option away from splunklib's own refusal.
@@ -226,6 +235,11 @@ class FillContinuousCommand(EventingCommand):
         only "exited unexpectedly". Such an argument is noted here and handed to
         the SDK as a bare word, which it takes without complaint; prepare()
         reports it, through write_error's arguments, before anything else.
+
+        A name the command has no option for, whose first "=" was typed inside
+        double quotes, is a field name ("a=b"), not a wrong option. An option's
+        own name stays that option however it is quoted, so no quoting gets a
+        value past the refusals below.
         """
         result = super(FillContinuousCommand, self)._protocol_v2_option_parser(arg)
         if len(result) == 1:
@@ -233,6 +247,9 @@ class FillContinuousCommand(EventingCommand):
         name, value = result
         option = self.options.get(str(name))
         if option is None:
+            if arg in self._quoted_equals_args():
+                self._equals_fields.add(arg)
+                return [arg]
             self._refused_options.append(("unknown", name, value))
             return [arg]
         if str(name) == "logging_configuration" and not is_bare_file_name(value):
@@ -265,6 +282,14 @@ class FillContinuousCommand(EventingCommand):
             self._refused_options.append(("illegal", name, value))
             return [arg]
         return result
+
+    def _quoted_equals_args(self):
+        """The arguments whose first "=" was typed inside double quotes, worked out once."""
+        if self._quoted_equals is None:
+            searchinfo = getattr(self._metadata, "searchinfo", None)
+            self._quoted_equals = quoted_equals_args(
+                getattr(searchinfo, "args", None), getattr(searchinfo, "raw_args", None))
+        return self._quoted_equals
 
     def _read_csv_records(self, ifile):
         """The SDK's records, with empty strings told apart from absent fields.
@@ -327,10 +352,9 @@ class FillContinuousCommand(EventingCommand):
             self._fail(str(error))
 
         if not self._group_fields:
-            self._fail(
-                "fillcontinuous needs at least one group-by field, for example: "
-                "fillcontinuous span=1h by host, sourcetype"
-            )
+            # A quoted name that starts like an option (by "end=x") was read as
+            # that option, so the person did type a field: say what became of it.
+            self._fail(no_group_field_message(min(self._quoted_equals_args(), default=None)))
 
         try:
             self._marker = check_marker(
@@ -541,20 +565,22 @@ class FillContinuousCommand(EventingCommand):
                 if part and part not in names:
                     names.append(part)
 
-        for name in parse_field_list(self.by):
+        for name in parse_field_list(self.by, self.options):
             add(str(name).split(","))
 
         tokens = list(self.fieldnames or [])
         # splunkd removes the double quotes from the arguments the SDK parses,
         # so a quoted name that holds a comma ("Region, Zone") would be split in
-        # two here. Only raw_args still has the quotes. It is read for that one
-        # thing, where a comma separates names, and only when it lines up with
-        # args word for word; otherwise (None) every comma splits, as before.
+        # two here. Only raw_args still has the quotes. Here it says where a
+        # comma separates names (the parser also reads it, for a quoted name
+        # that holds "="), and only when it lines up with args word for word;
+        # otherwise (None) every comma splits, as before.
         searchinfo = getattr(self._metadata, "searchinfo", None)
         raw = bare_field_tokens(
             getattr(searchinfo, "args", None),
             getattr(searchinfo, "raw_args", None),
             tokens,
+            self._equals_fields,
         )
         # SPL reads better with the `by` keyword, but the SDK hands it over as
         # just another bare word, so drop a leading one.

@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.40.
+Last reviewed against app version 1.1.42.
 
 
 ===============================================================================
@@ -188,7 +188,9 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
 
 The `by` keyword is optional, and field lists may be separated by commas or
-spaces.
+spaces. A field name with a space, comma or equals sign goes in double quotes
+(`by "a=b"`); one that starts like an option, such as `end=x`, has to be
+renamed first.
 
 ### Examples
 
@@ -294,6 +296,12 @@ index=web | bin _time span=1mon | stats avg(bytes) as bytes by _time, host
 
 ### Things worth knowing
 
+- Rows are added when the search finishes, not in previews. While a search is
+  still running, the preview on Splunk Web's search page shows the results
+  without the added rows and without the `marker` column. That is not a fault,
+  so let the search finish before you judge the result. A real-time search does
+  not finish, and its preview had no `marker` column either (seen over `stats`
+  results on Splunk Enterprise 10.6.1).
 - Rows without a usable numeric `_time` are passed through unchanged, not
   dropped, and the command tells you how many. Nothing is silently lost.
 - From 1.1.21, real rows that are not a whole number of spans apart (events never
@@ -484,13 +492,15 @@ Apps > Manage Apps.
 
 **Nothing is filled; the result looks identical to the input**
 
-The span was probably inferred larger than you expected. When you give no
-`span`, it is taken from the gaps between timestamps (see "Things worth
-knowing" in Details), so with only two distinct timestamps the one gap between
-them is the span and no bucket is added between them: unless `start` or `end`
-adds buckets outside them, only a series missing from one of the two gets a
-row. Pass `span` explicitly. Also confirm the results really are sparse - if
-every series already has a row in every bucket, there is nothing to add.
+If the search is still running, wait for it to finish: the preview does not
+show the added rows. If it has finished, the span was probably inferred
+larger than you expected. When you give no `span`, it is taken from the gaps
+between timestamps (see "Things worth knowing" in Details), so with only two
+distinct timestamps the one gap between them is the span and no bucket is
+added between them: unless `start` or `end` adds buckets outside them, only
+a series missing from one of the two gets a row. Pass `span` explicitly.
+Also confirm the results really are sparse - if every series already has a
+row in every bucket, there is nothing to add.
 
 With only one distinct time there is no gap to take a span from. The rows come
 back and a message says they are all in one time bucket: to add buckets before
@@ -511,6 +521,9 @@ know which fields identify a series:
 ```spl
 | fillcontinuous span=1h by host, sourcetype
 ```
+
+When the error goes on to say that a name "was read as" an option, a field such
+as `end=x` was meant: rename it before this command and group by the new name.
 
 **"Span '5mon' is not a calendar span Splunk's bin makes"**
 
