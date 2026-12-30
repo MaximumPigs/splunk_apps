@@ -126,11 +126,38 @@ def test_model_names_the_roles_a_user_reaches_through_imports():
     roles = {"user": {}, "power": {"imported_roles": ["user"]},
              "admin": {"imported_roles": "power"}}
     m = model({"u": user_content(roles=["admin"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"',
-                                        "user": 'Inherited through "admin"'}
+    assert row(m, "u")["inherited"] == {"power": "Inherited from role admin",
+                                        "user": "Inherited from imported role power (through admin)"}
     # A role the user holds directly is not shown as inherited.
     m = model({"u": user_content(roles=["admin", "user"])}, roles=roles)
-    assert row(m, "u")["inherited"] == {"power": 'Inherited through "admin"'}
+    assert row(m, "u")["inherited"] == {"power": "Inherited from role admin"}
+
+
+CHAIN = {"user": {}, "power": {"imported_roles": ["user"]}, "analyst": {"imported_roles": ["power"]},
+         "lead": {"imported_roles": ["analyst"]}}
+
+
+def reasons_of(held, roles):
+    return row(model({"u": user_content(roles=held)}, roles=roles), "u")["inherited"]
+
+
+def test_a_users_reason_names_the_importing_role_and_does_not_call_a_held_role_imported():
+    assert reasons_of(["lead"], CHAIN) == {
+        "analyst": "Inherited from role lead",
+        "power": "Inherited from imported role analyst (through lead)",
+        "user": "Inherited from imported role power (through lead)",
+    }
+
+
+@pytest.mark.parametrize("held", [["a", "b"], ["b", "a"]])
+def test_of_two_held_roles_the_first_by_name_is_named_in_whatever_order_splunk_lists_them(held):
+    roles = {"a": {"imported_roles": ["user"]}, "b": {"imported_roles": ["user"]}, "user": {}}
+    assert reasons_of(held, roles) == {"user": "Inherited from role a and 1 other"}
+
+
+def test_a_held_role_the_account_cannot_see_is_neither_named_nor_counted():
+    assert reasons_of(["hidden"], CHAIN) == {}
+    assert reasons_of(["hidden", "power"], CHAIN) == {"user": "Inherited from role power"}
 
 
 def test_model_lists_apps_fields_and_the_caller():

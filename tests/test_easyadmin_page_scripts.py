@@ -4474,7 +4474,7 @@ def test_a_shaded_box_is_described_by_the_cells_hover_text(node, tmp_path):
     assert said == shading(page)
     assert said[("power", "webapp")] == "Matched by wildcard * on this role", "premise: a wildcard reason"
     page = described_page(node, tmp_path, [TAB_ROLES])
-    assert described(page)[("admin", "user")] == 'Inherited through "power"'
+    assert described(page)[("admin", "user")] == "Inherited from imported role power"
 
 
 def test_the_description_follows_the_boxs_own_tick(node, tmp_path):
@@ -4490,7 +4490,7 @@ def test_the_description_follows_an_import_ticked_in_the_same_row(node, tmp_path
     # No redraw: ticking power re-shades site's row, where user now comes through it.
     steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
     page = described_page(node, tmp_path, steps)
-    assert described(page)[("site", "user")] == 'Inherited through "power"'
+    assert described(page)[("site", "user")] == "Inherited from imported role power"
     page = described_page(node, tmp_path, steps + [{"uncheck": cellbox("site", "power")}])
     assert ("site", "user") not in described(page)
 
@@ -4539,7 +4539,7 @@ def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(no
                   [{"check": ".ea-select-column", "nth": 0}]):
         page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=DESCRIBED_PROBES)
         assert page["errors"] == [], failures(page)
-        expected = dict(((entry["name"], "user"), 'Inherited through "power"') for entry in entries)
+        expected = dict(((entry["name"], "user"), "Inherited from role power") for entry in entries)
         # power is the last role of each user who can be changed, until a second one is ticked (by the
         # first user's own box or row box).
         editable = [user["name"] for user in model["users"] if user["editable"]]
@@ -4574,13 +4574,13 @@ def test_the_default_attribute_follows_unticks_too(node, tmp_path):
 def test_an_import_a_role_also_gets_through_another_stays_shaded_when_unticked(node, tmp_path):
     # ra imports rb and rc, and rb imports rc.
     page = inherit_page(node, tmp_path, [TAB_ROLES, {"uncheck": cellbox("ra", "rc")}])
-    assert shading(page)[("ra", "rc")] == 'Inherited through "rb"'
+    assert shading(page)[("ra", "rc")] == "Inherited from imported role rb"
 
 
 def test_ticking_an_import_shades_what_it_gives_at_once_and_on_the_other_tabs(node, tmp_path):
     steps = [TAB_ROLES, {"check": cellbox("site", "power")}]
     page = inherit_page(node, tmp_path, steps)
-    assert shading(page)[("site", "user")] == 'Inherited through "power"'
+    assert shading(page)[("site", "user")] == "Inherited from imported role power"
     assert ("site", "power") not in shading(page), "a ticked box is not shaded"
     page = inherit_page(node, tmp_path, steps + [TAB_CAPS])
     caps = dict((item, reason) for (role, item), reason in shading(page).items() if role == "site")
@@ -4594,7 +4594,7 @@ def test_a_staged_new_role_shades_what_its_staged_import_gives(node, tmp_path):
     steps = NEW_ROLE_STEPS + [TAB_ROLES]
     assert not [k for k in shading(inherit_page(node, tmp_path, steps)) if k[0] == "splktest_x"], "premise"
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}])
-    assert shading(page)[("splktest_x", "user")] == 'Inherited through "power"'
+    assert shading(page)[("splktest_x", "user")] == "Inherited from imported role power"
     page = inherit_page(node, tmp_path, steps + [{"check": cellbox("splktest_x", "power")}, TAB_CAPS])
     assert shading(page)[("splktest_x", "search")] == "Inherited from imported role user (through power)"
 
@@ -4637,7 +4637,7 @@ def test_a_clone_of_a_role_whose_import_is_staged_for_deletion_shades_nothing_th
     stage = [open_delete("analyst"), STAGE_DELETE]
     answers = {"get_answers": {APPS_URL: apps_answer()}}
     page = inherit_page(node, tmp_path, [TAB_ROLES], **answers)
-    assert shading(page)[("lead", "user")] == 'Inherited through "analyst"', "premise"
+    assert shading(page)[("lead", "user")] == "Inherited from imported role analyst", "premise"
     page = inherit_page(node, tmp_path, stage + [TAB_ROLES, {"click": '.ea-clone[data-role="lead"]'},
                                                  {"click": ".ea-new-role-stage"}], **answers)
     assert not [k for k in shading(page) if k[0] in ("lead_copy", "lead")], shading(page)
@@ -4797,7 +4797,7 @@ def naming_model(spec=None):
 
 
 @pytest.mark.parametrize("tab_index,field", [(0, "srchIndexesAllowed"), (0, "srchIndexesDefault"),
-                                             (1, "capabilities")])
+                                             (1, "capabilities"), (2, "imported_roles")])
 def test_the_page_names_the_role_the_server_names_when_nothing_is_staged(node, tmp_path, tab_index, field):
     model = naming_model()
     steps = [{"click": ".ea-tab", "nth": tab_index}]
@@ -4819,10 +4819,7 @@ def test_the_names_chosen_over_a_graph_with_several_routes(node, tmp_path):
     assert got[("mid", "rc_cap")] == "Inherited from imported role 7 and 1 other"
 
 
-@pytest.mark.parametrize("who,added", [("top", "extra"), ("top", "1"), ("mid", "1"), ("10", "1"),
-                                       ("lone", "top")])
-@pytest.mark.parametrize("tab_index,field", [(0, "srchIndexesAllowed"), (1, "capabilities")])
-def test_a_staged_import_names_what_the_server_names_after_save(node, tmp_path, who, added, tab_index, field):
+def check_a_staged_import(node, tmp_path, who, added, tab_index, field):
     # Saved, splunkd holds the role's imports in name order: the added one need not be last in it.
     def stored(extra):
         return naming_model([(name, sorted(imports + extra.get(name, [])), caps, allowed, default)
@@ -4834,6 +4831,19 @@ def test_a_staged_import_names_what_the_server_names_after_save(node, tmp_path, 
     expected = server_shading(after, tab_index, field, page)
     assert any(role == who for role, _item in expected), "premise: the import gives the role something"
     assert shading(page) == expected
+
+
+@pytest.mark.parametrize("who,added", [("top", "extra"), ("top", "1"), ("mid", "1"), ("10", "1"),
+                                       ("lone", "top")])
+@pytest.mark.parametrize("tab_index,field", [(0, "srchIndexesAllowed"), (1, "capabilities")])
+def test_a_staged_import_names_what_the_server_names_after_save(node, tmp_path, who, added, tab_index, field):
+    check_a_staged_import(node, tmp_path, who, added, tab_index, field)
+
+
+# Its own cases: mid gets nothing new on the Inheritance tab from 1, which imports only what mid does.
+@pytest.mark.parametrize("who,added", [("top", "1"), ("mid", "10"), ("10", "1"), ("lone", "top")])
+def test_a_staged_import_is_explained_on_the_inheritance_tab_as_after_save(node, tmp_path, who, added):
+    check_a_staged_import(node, tmp_path, who, added, 2, "imported_roles")
 
 
 def test_a_staged_tick_and_untick_change_the_role_and_count_named(node, tmp_path):
@@ -4868,6 +4878,84 @@ def test_a_staged_tick_or_deletion_names_what_the_server_names_after_save(node, 
     if caps is None:
         drawn = dict((key, why) for key, why in drawn.items() if key[0] != role)  # its row is still shown
     assert drawn == expected
+
+
+# low is imported by mid and by other, both imports of top.
+TWO_IMPORTERS = [("top", ["mid", "other"], [], [], []), ("mid", ["low"], [], [], []),
+                 ("other", ["low"], [], [], []), ("low", [], [], [], [])]
+
+
+@pytest.mark.parametrize("steps,unticked,gone,named", [
+    ([TAB_ROLES, {"uncheck": cellbox("mid", "low")}], ("mid", "low"), None, "other"),
+    ([{"click": '.ea-delete[data-role="mid"]'}, STAGE_DELETE, TAB_ROLES], None, "mid", "other"),
+    ([TAB_ROLES, {"uncheck": cellbox("mid", "low")}, {"uncheck": cellbox("other", "low")}], None, None, None),
+], ids=["untick", "deletion", "no-importer-left"])
+def test_a_staged_untick_or_deletion_changes_which_importer_the_inheritance_tab_names(
+        node, tmp_path, steps, unticked, gone, named):
+    saved = naming_model(TWO_IMPORTERS)
+    loaded = shading(inherit_page(node, tmp_path, [TAB_ROLES], model=saved))
+    assert loaded[("top", "low")] == "Inherited from imported role mid and 1 other", "premise"
+    page = inherit_page(node, tmp_path, steps, model=saved, get_answers={APPS_URL: apps_answer()})
+    drawn = shading(page)
+    if named is None:
+        assert ("top", "low") not in drawn, "unticked on every role the reason named: no longer shaded"
+        return
+    assert drawn[("top", "low")] == "Inherited from imported role " + named
+    after = naming_model([(name, [other for other in imports if other != gone and (name, other) != unticked],
+                           caps, allowed, default)
+                          for name, imports, caps, allowed, default in TWO_IMPORTERS if name != gone])
+    expected = server_shading(after, 2, "imported_roles", page)
+    assert dict((key, why) for key, why in drawn.items() if key[0] != gone) == expected
+
+
+def test_no_cell_of_a_role_staged_for_deletion_is_shaded_on_the_inheritance_tab(node, tmp_path):
+    saved = naming_model()
+    loaded = shading(inherit_page(node, tmp_path, [TAB_ROLES], model=saved))
+    assert any(item == "7" for _role, item in loaded), "premise: the column is shaded as loaded"
+    stage = [{"click": '.ea-delete[data-role="7"]'}, STAGE_DELETE, TAB_ROLES]
+    page = inherit_page(node, tmp_path, stage, model=saved, get_answers={APPS_URL: apps_answer()})
+    assert [key for key in shading(page) if key[1] == "7"] == []
+
+
+# lead has analyst and side; user is imported by power (through analyst) and by other (through side).
+ROUTED = [("lead", ["analyst", "side"], [], [], []), ("analyst", ["power"], [], [], []),
+          ("power", ["user"], [], [], []), ("side", ["other"], [], [], []), ("other", ["user"], [], [], []),
+          ("user", [], [], [], [])]
+ROUTED_WHY = "Inherited from imported role power (through analyst) and 1 other"
+
+
+def test_an_inheritance_tab_reason_is_the_same_on_hover_above_the_grid_and_to_a_screen_reader(node, tmp_path):
+    page = run_page(node, tmp_path, "role_management", model=naming_model(ROUTED),
+                    steps=[TAB_ROLES, {"focus": cellbox("lead", "user")}],
+                    probe=DESCRIBED_PROBES + REASON_PROBES)
+    assert page["errors"] == [], failures(page)
+    assert described(page)[("lead", "user")] == ROUTED_WHY == shading(page)[("lead", "user")]
+    assert reason_line(page) == ("lead / user:", ROUTED_WHY)
+
+
+def test_a_user_management_reason_is_the_same_on_hover_above_the_grid_and_to_a_screen_reader(node, tmp_path):
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["roles"] = ["side", "analyst"]   # not in name order, as Splunk may send them
+    listed = [{"name": name, "content": {"imported_roles": imports}}
+              for name, imports, _caps, _allowed, _default in ROUTED if name != "lead"]
+    model = users_core.build_model(entries, listed, ["search"],
+                                   {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]},
+                                   now=LOGIN_NOW)
+    name = entries[0]["name"]
+    page = run_page(node, tmp_path, "user_management", model=model, steps=[{"focus": userbox(name, "user")}],
+                    probe=DESCRIBED_PROBES + REASON_PROBES)
+    assert page["errors"] == [], failures(page)
+    # described() also checks that the description is the cell's hover text.
+    assert described(page, "data-user")[(name, "user")] == ROUTED_WHY
+    assert reason_line(page) == (name + " / user:", ROUTED_WHY)
+
+
+def test_how_user_management_works_says_a_reason_names_the_importing_role(node, tmp_path):
+    _name, model = inherited_users_model()
+    page = run_page(node, tmp_path, "user_management", model=model)
+    assert page["errors"] == [], failures(page)
+    assert "Hover the cell for the reason, which names the role that imports it;" in page["root_text"]
 
 
 @pytest.mark.parametrize("imports,held,steps,why", [
@@ -4946,6 +5034,19 @@ def test_a_staged_new_role_names_the_role_its_import_gets_it_from(node, tmp_path
     steps = NEW_ROLE_STEPS + [TAB_ROLES, {"check": cellbox("splktest_x", "mid")}, TAB_CAPS]
     page = inherit_page(node, tmp_path, steps, model=naming_model())
     assert shading(page)[("splktest_x", "search")] == "Inherited from imported role 7 (through mid)"
+
+
+def test_a_staged_new_role_is_explained_on_the_inheritance_tab_as_after_save(node, tmp_path):
+    steps = NEW_ROLE_STEPS + [TAB_ROLES, {"check": cellbox("splktest_x", "top")}]
+    page = inherit_page(node, tmp_path, steps, model=naming_model())
+    after = naming_model(NamingGateway.SPEC + [("splktest_x", ["top"], [], [], [])])
+
+    def its_row(shaded):
+        return dict((key, why) for key, why in shaded.items() if key[0] == "splktest_x")
+
+    expected = its_row(server_shading(after, 2, "imported_roles", page))
+    assert expected, "premise: the import gives the new role something"
+    assert its_row(shading(page)) == expected
 
 
 def test_a_staged_deletion_changes_the_role_and_count_named(node, tmp_path):
@@ -9633,7 +9734,7 @@ def test_clicking_a_cell_shows_its_reason_without_focus(node, tmp_path):
 def test_user_management_shows_the_reason_of_the_focused_box(node, tmp_path):
     name, model = inherited_users_model()
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management", model=model)
-    assert reason_line(page) == (name + " / user:", 'Inherited through "power"')
+    assert reason_line(page) == (name + " / user:", "Inherited from role power")
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}, {"focus": ".ea-filter"}],
                        view="user_management", model=model)
     assert reason_line(page) is None
@@ -9659,7 +9760,7 @@ def test_a_last_role_that_is_also_inherited_says_it_is_the_last(node, tmp_path):
     holder["roles"] = ["power", "user"]
     steps = [{"focus": userbox(name, "user")}]
     page = reason_page(node, tmp_path, steps, view="user_management", model=model)
-    assert reason_line(page) == (name + " / user:", 'Inherited through "power"'), "premise"
+    assert reason_line(page) == (name + " / user:", "Inherited from role power"), "premise"
     page = reason_page(node, tmp_path, steps + [{"uncheck": userbox(name, "power")}], view="user_management",
                        model=model)
     assert reason_line(page) == (name + " / user:", LAST_ROLE)
@@ -9739,7 +9840,7 @@ def test_the_row_of_a_user_who_cannot_be_changed_shows_its_reason_on_a_click(nod
     shaded, only = userbox(fixed[0], "user"), userbox(fixed[0], "power")
     page = reason_page(node, tmp_path, [{"click": shaded}], view="user_management", model=model,
                        probe=[shaded, only])
-    assert reason_line(page) == (fixed[0] + " / user:", 'Inherited through "power"')
+    assert reason_line(page) == (fixed[0] + " / user:", "Inherited from role power")
     for selector in (shaded, only):
         box = page["probes"][selector][0]
         assert box["disabled"] and "aria-disabled" not in box["attrs"], selector
@@ -9845,7 +9946,7 @@ def test_a_role_name_holding_markup_is_shown_as_text(node, tmp_path):
     name, model = inherited_users_model(roles=[markup])
     page = reason_page(node, tmp_path, [{"focus": userbox(name, "user")}], view="user_management",
                        model=model, probe=[".ea-cell-reason b"])
-    assert reason_line(page) == (name + " / user:", 'Inherited through "%s"' % markup)
+    assert reason_line(page) == (name + " / user:", "Inherited from role %s" % markup)
     assert page["probes"][".ea-cell-reason b"] == []
 
 

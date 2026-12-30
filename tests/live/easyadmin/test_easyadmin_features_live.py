@@ -241,15 +241,23 @@ def test_a_capability_taken_from_the_named_role_returns_only_where_it_was_held_b
 
 
 def test_inheritance_through_three_levels(splunk, sandbox):
-    """Roles further up the chain are shaded with the role they come through."""
-    grandparent = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main")
-    parent = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main",
-                                 imported_roles=grandparent)
-    child = sandbox.create_role(label="easyadmin", srchIndexesAllowed="main",
+    """A role further up is shaded with the role that imports it, the route to that one and a count."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name. Of the
+    # roles further up the one reached last by name is walked first, as on the other checkbox tabs.
+    great = sandbox.create_role(label="easyadmin_eig", srchIndexesAllowed="main")
+    grandparent = sandbox.create_role(label="easyadmin_eima", srchIndexesAllowed="main", imported_roles=great)
+    side = sandbox.create_role(label="easyadmin_eimb", srchIndexesAllowed="main", imported_roles=great)
+    parent = sandbox.create_role(label="easyadmin_eip", srchIndexesAllowed="main",
+                                 imported_roles=[side, grandparent])
+    child = sandbox.create_role(label="easyadmin_eic", srchIndexesAllowed="main",
                                 imported_roles=parent)
+    assert ea.role_content(splunk, parent)["imported_roles"] == [grandparent, side], "premise: name order"
     cell = ea.tab(ea.model(splunk), "inheritance")["cells"][child]["imported_roles"]
-    assert cell == {"explicit": [parent],
-                    "effective": {grandparent: 'Inherited through "%s"' % parent}}
+    assert cell == {"explicit": [parent], "effective": {
+        grandparent: "Inherited from imported role %s" % parent,
+        side: "Inherited from imported role %s" % parent,
+        great: "Inherited from imported role %s (through %s) and 1 other" % (side, parent),
+    }}
     roles = {r["name"]: r["imported_roles"] for r in ea.model(splunk)["roles"]}
     assert roles[child] == [parent]
 

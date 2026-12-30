@@ -1757,6 +1757,9 @@ require([
         // take one off this list, and a reason must not name or count the role for it. With nothing
         // staged the saved lists have that already. Two roles that import each other both keep theirs.
         function listedAfterSave(role) {
+            // On the Inheritance tab the entries are the imports themselves, and a role staged for
+            // deletion is imported by nobody.
+            if (field === 'imported_roles') { return imports(role); }
             if (field !== 'capabilities' || !anyStaged) { return own(role, field); }
             if (reported[role]) { return reported[role]; }
             var given = newMap();
@@ -1809,10 +1812,8 @@ require([
             // Why the role will have `item` without listing it, or '' (also when it lists it).
             reason: function (role, item) {
                 if (deleting[role]) { return ''; }
-                if (field === 'imported_roles') {
-                    var through = chain(role).via;
-                    return !context(role).ticked[item] && item in through ? 'Inherited through ' + quoted(through[item]) : '';
-                }
+                // In an import cycle a role is imported by a role it reaches: not inherited by itself.
+                if (item === role && field === 'imported_roles') { return ''; }
                 var ctx = context(role);
                 if (ctx.ticked[item]) { return ''; }
                 if (ctx.inherited[item]) { return 'Inherited ' + fromImported(ctx.inherited[item]); }

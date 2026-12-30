@@ -323,6 +323,31 @@ def test_a_routed_and_counted_reason_is_on_hover_in_the_line_and_read_out(open_v
     shot(page, "role_management-cell-reason-routed-narrow", full_page=False)
 
 
+def test_an_inheritance_tab_reason_names_the_importing_role_its_route_and_the_others(open_view, page, sandbox,
+                                                                                     shot):
+    """A shaded role box (item 468) names the role whose own imports hold it, in both themes."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    power = sandbox.create_role(label="easyadmin_why_ia", imported_roles="user")
+    analyst = sandbox.create_role(label="easyadmin_why_ib", imported_roles=power)
+    other = sandbox.create_role(label="easyadmin_why_id", imported_roles="user")
+    side = sandbox.create_role(label="easyadmin_why_ic", imported_roles=other)
+    lead = sandbox.create_role(label="easyadmin_why_il", imported_roles=[side, analyst])
+    open_view(APP, VIEW, ready=READY)
+    _open_tab(page, "Inheritance")
+    routed = "Inherited from imported role %s (through %s) and 1 other" % (power, analyst)
+    for item, why in ((power, "Inherited from imported role %s" % analyst), ("user", routed)):
+        box = _box(page, lead, item, field="imported_roles")
+        assert _cell(box).get_attribute("title") == why
+        expect(box).to_have_accessible_description(why)
+        box.focus()
+        _says(page, box, why)
+    for theme in ("light", "dark"):
+        _draw_palette(page, theme)
+        page.mouse.move(0, 0)
+        shot(page, "role_management-cell-reason-importer-%s" % theme)
+        ux.assert_accessible(page, APP, VIEW, "cell-reason-importer-%s" % theme)
+
+
 # ---------------------------------------------------------------- user management
 
 def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, holder, child, shot):
@@ -333,7 +358,7 @@ def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, hold
     assert _state(held) == [True, False, "true"], "locked, not disabled"
     top = _grid_top(page, USERS)
     inherited.focus()
-    _says(page, inherited, 'Inherited through "%s"' % child, USERS)
+    _says(page, inherited, "Inherited from role %s" % child, USERS)
     assert _grid_top(page, USERS) == top
     held.focus()
     _says(page, held, LAST_ROLE, USERS)
@@ -363,6 +388,6 @@ def test_a_tap_on_a_disabled_box_of_a_read_only_users_page_shows_the_reason(open
     box = users_ui._box(page, holder, "user")
     assert box.evaluate("node => node.disabled"), "premise: nobody can change this page"
     _mouse_click(page, box)
-    _says(page, box, 'Inherited through "%s"' % child, USERS)
+    _says(page, box, "Inherited from role %s" % child, USERS)
     page.locator(USERS + " .ea-legend").click(position={"x": 3, "y": 3})
     _empty(page, USERS)

@@ -185,20 +185,36 @@ def test_the_settings_tab_has_a_row_per_user_and_the_documented_columns(users_pa
     assert _action(page, user, "unlock").count() == 0
 
 
-def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, open_view):
-    outer = sandbox.create_role(label="easyadmin_uui", imported_roles="user")
-    name, _password = sandbox.create_user(roles=[outer], label="easyadmin_uui")
+def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, open_view, shot):
+    """The reason names the role that imports the shaded one: a role the user holds, or one further up
+    with the held role it comes through and how many more import it too."""
+    # splunkd keeps imports in name order, and the label is the start of a sandbox role's name.
+    inner = sandbox.create_role(label="easyadmin_uuia", imported_roles="user")
+    outer = sandbox.create_role(label="easyadmin_uuib", imported_roles=inner)
+    side = sandbox.create_role(label="easyadmin_uuid", imported_roles="user")
+    second = sandbox.create_role(label="easyadmin_uuic", imported_roles=side)
+    name, _password = sandbox.create_user(roles=[second, outer], label="easyadmin_uui")
     page = open_view(APP, VIEW, ready=READY)
-    cell = _cell(_box(page, name, "user"))
-    assert "ea-effective" in _classes(cell)
-    assert cell.get_attribute("title") == 'Inherited through "%s"' % outer
-    box = _box(page, name, "user")
-    assert not box.is_checked()
-    # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
-    expect(box).to_have_accessible_description('Inherited through "%s"' % outer)
+    routed = "Inherited from imported role %s (through %s) and 1 other" % (inner, outer)
+    for role, why in ((inner, "Inherited from role %s" % outer), ("user", routed)):
+        box = _box(page, name, role)
+        cell = _cell(box)
+        assert "ea-effective" in _classes(cell), role
+        assert cell.get_attribute("title") == why
+        assert not box.is_checked()
+        # A screen reader hears the same words on the box, from a hidden span inside the grid's scroll box.
+        expect(box).to_have_accessible_description(why)
+        box.focus()
+        expect(page.locator(ROOT + " .ea-cell-reason-why")).to_have_text(why)
     hidden = cell.locator(".ea-cell-why")
     assert hidden.bounding_box()["width"] <= 1
     assert "ea-table-wrap" in hidden.evaluate("node => node.offsetParent.className")
+    for theme in ("light", "dark"):
+        page.evaluate("([root, dark]) => document.querySelector(root).classList.toggle('ea-dark', dark)",
+                      [ROOT, theme == "dark"])
+        page.mouse.move(0, 0)
+        shot(page, "user_management-inherited-reason-%s" % theme)
+        ux.assert_accessible(page, APP, VIEW, "inherited-reason-%s" % theme)
 
 
 # ----------------------------------------------------------------- staging
