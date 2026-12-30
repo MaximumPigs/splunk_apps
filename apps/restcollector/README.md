@@ -1173,6 +1173,46 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
    element inside another sensitive element ends with that one, and what follows is shown.
 
+   **A name and its value in two places.** Configuration and settings APIs often give a setting's name
+   in one place and its value in another. In a sample record and a request body, when such a name is on
+   the list above, the value is `********` and the name stays readable, so you can see which setting was
+   hidden. These are read:
+
+   - two fields of one JSON object, in either order: `{"name": "password", "value": "abc"}` is shown as
+     `{"name": "password", "value": "********"}`, whether the value is text, a number, a list or an
+     object;
+   - two attributes of one tag: `<property name="password" value="abc"/>` is shown as
+     `<property name="password" value="********"/>`;
+   - an element that names itself in an attribute, all it holds: `<entry key="api_key">abc</entry>` is
+     shown as `<entry key="api_key">********</entry>`. An `id` or a `label` attribute does not name an
+     element this way (`<div id="token-list">` keeps what it holds). Of an element HTML never closes
+     (`<input name="password">`), only the text up to the next tag is hidden;
+   - two elements side by side, in either order:
+     `<property><name>password</name><value>abc</value></property>` is shown as
+     `<property><name>password</name><value>********</value></property>`.
+
+   The field, attribute or element that holds the name is called `name`, `key`, `id`, `label` or `k`,
+   or one of `parameter`, `param`, `property`, `prop`, `attribute`, `attr`, `setting`, `option`,
+   `config`, `header`, `field`, `variable`, `var`, `env`, `item`, `tag`, `entry` and `cookie`, alone or
+   before `name` or `key` (`ParameterKey`, `header_name`). The one that holds the value is called
+   `val`, `v`, `content`, `default` or `#text`, or its name ends in `value` or `values` (`newValue`,
+   `stringValue`). Case does not matter, and a JSON field's may begin with `@`. Pairs are read inside
+   a JSON string too, and in JSON that is not quite valid: a comma missing or one too many, a stray
+   quote, a name or a value in no quotes (`{"name": password, "value": abc}`). The fields' own names
+   may be in single quotes, as Python prints them (`{'name': 'password', 'value': 'abc'}`), in no
+   quotes (`{name: "password", value: "abc"}`), or lack one of their quotes. When the text stops
+   inside an object, a tag or an element before a name was read there, its value is hidden, since the
+   missing name may be on the list: `{"value": 5, "unit": "ms"`, never closed, is shown as
+   `{"value": ********, "unit": "ms"`. An `id` or a `label` read there does not count.
+
+   Not read as pairs: a list of two (`["password", "abc"]`), field names in no quotes outside `{` and
+   `}`, such as YAML lines, fields written with `=` or `=>` (`{name=password, value=abc}`),
+   `name=password&value=abc`, the `<key>` and `<string>` of a property list (plist), a name and a
+   value in two different objects, an element that holds the name inside a further element, an element
+   beside the name that gives the value in an attribute (`<name>password</name><value is="abc"/>`), and
+   any pair in a URL, a header, a message or a body sent as a form. A secret under a field that names
+   the name (`{"name": "My token", "key": "abc"}`) is shown too.
+
    A string of a JSON body or sample record (a value or a field's name) is read for the same names,
    since APIs often wrap JSON, XML or a log line in one:
 
@@ -1180,6 +1220,9 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
      is text, a number, a list or an object. `{"payload":"{\"password\":\"abc\",\"id\":5}"}` is shown as
      `{"payload": "{\"password\":\"********\",\"id\":5}"}`. JSON packed into further strings is read
      up to eight strings deep; below that, a string that holds more escaped text is hidden whole.
+   - **A name and its value in two places**, in JSON or XML, by the rules above:
+     `{"payload":"{\"name\":\"password\",\"value\":\"abc\"}"}` is shown as
+     `{"payload": "{\"name\":\"password\",\"value\":\"********\"}"}`.
    - **A `name: value` or `name=value` pair**, by the rules above: `{"note":"Error: password: abc"}`
      is shown as `{"note": "Error: password: ********"}`. Words after such a name cannot be told from
      a value, so `{"error":"Invalid token: expired"}` is shown as

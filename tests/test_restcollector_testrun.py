@@ -818,6 +818,25 @@ def test_json_and_pairs_in_a_json_string_show_no_secret_in_its_sample_or_the_req
     assert "SECRET-" not in json.dumps(result)
 
 
+def test_name_and_value_pairs_show_no_secret_in_a_sample_or_the_request_body(env):
+    answer = [{"settings": [{"name": "password", "value": "SECRET-json"}, {"name": "region", "value": "eu"}],
+               "xml": '<r><property name="password" value="SECRET-tag"/><entry key="api_key">SECRET-element</entry></r>',
+               "packed": json.dumps({"Key": "DB_PASSWORD", "Value": "SECRET-packed"}), "id": 7,
+               "printed": "{'name': 'password', 'value': 'SECRET-printed'} {name: token, value: SECRET-bare}"}]
+    body = json.dumps({"ParameterKey": "DBPassword", "ParameterValue": "SECRET-body", "note": "kept"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {
+        "settings": [{"name": "password", "value": MASK}, {"name": "region", "value": "eu"}],
+        "xml": '<r><property name="password" value="%s"/><entry key="api_key">%s</entry></r>' % (MASK, MASK),
+        "packed": json.dumps({"Key": "DB_PASSWORD", "Value": MASK}), "id": 7,
+        "printed": "{'name': 'password', 'value': '%s'} {name: token, value: %s}" % (MASK, MASK)}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "ParameterKey": "DBPassword", "ParameterValue": MASK, "note": "kept"}
+    assert "SECRET-" not in json.dumps(result)
+
+
 def test_a_500_without_a_body_is_an_exchange_on_every_python(env):
     error = urllib.error.HTTPError(API, 500, "scripted", {"X-A": "b"}, None)
     result = go(Transport(error), {"retry_type": "disabled"})

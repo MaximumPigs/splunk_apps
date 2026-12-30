@@ -232,6 +232,24 @@ def test_text_behind_the_last_sensitive_name_is_not_searched_for_pairs_again(mon
     assert searched and all("token" in text for text in searched)
 
 
+@pytest.mark.parametrize("text, reads", [
+    # Nothing in it could be the field a value stands in.
+    ('"token":"' * 3, 0),
+    # Nothing in the text is written otherwise for the second reading, so there is none.
+    ('{"name":"password","value":"x', 2),
+])
+def test_a_text_is_not_read_for_json_pairs_more_often_than_it_needs(monkeypatch, text, reads):
+    # Three readings doubled the time of some hostile texts. Counted, not timed, as above.
+    read, real = [], tc._pair_object_spans
+
+    def counted(given, cut=True):
+        read.append(given)
+        return real(given, cut)
+    monkeypatch.setattr(tc, "_pair_object_spans", counted)
+    tc.mask_text(text, NONE, "text/plain")
+    assert len(read) == reads
+
+
 def test_nearly_json_hides_a_list_of_tokens_whole():
     shown = tc.mask_text('{"tokens":["SEC1","SEC2"],"id":5}\n{"id":6}', NONE, "application/json")
     assert shown == '{"tokens":%s,"id":5}\n{"id":6}' % MASK
@@ -254,7 +272,7 @@ def test_a_declared_form_and_a_link_still_end_a_value_at_a_raw_separator():
                                   "password: " + ",'\"" * 300000, "password: " + "</a" * 300000,
                                   "password: ,a" + " " * 1000000, "password: </a" + " " * 1000000,
                                   # And over and over behind many names.
-                                  "{password=a}b " * 70000, "password=, " * 100000])
+                                  "{password=a}b " * 70000, "password=, " * 100000], ids=range(16))
 def test_masking_hostile_text_takes_linear_time(text):
     # CPU time, not the clock: a busy host makes a test wait for a core.
     started = time.process_time()
@@ -1259,6 +1277,433 @@ def test_masking_hostile_json_in_a_string_takes_linear_time(text):
         assert time.process_time() - started < 10
 
 
+# ------------------------------------------- a name and a value in two places: name and value pairs
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('{"properties":[{"name":"password","value":"SEKRIT"}]}',
+     '{"properties": [{"name": "password", "value": "%s"}]}'),
+    ('<r><property name="password" value="SEKRIT"/></r>', '<r><property name="password" value="%s"/></r>'),
+    ('<r><entry key="api_key">SEKRIT</entry></r>', '<r><entry key="api_key">%s</entry></r>'),
+])
+def test_the_value_that_goes_with_a_sensitive_name_is_hidden(text, shown):
+    assert record_and_request_body(text) == [shown % MASK] * 2
+
+
+def _in_an_object(name, value, swapped):
+    fields = [("name", name), ("value", value)]
+    return json.dumps(dict(fields[::-1] if swapped else fields, id=5))
+
+
+def _in_a_tag(name, value, swapped):
+    attributes = ['name="%s"' % name, "value='%s'" % value]
+    return "<r><p %s unit=\"ms\"/><b>ok</b></r>" % " ".join(attributes[::-1] if swapped else attributes)
+
+
+def _in_a_named_element(name, value, swapped):
+    attributes = ['key="%s"' % name, 'type="string"']
+    return "<r><e %s>%s</e><b>ok</b></r>" % (" ".join(attributes[::-1] if swapped else attributes), value)
+
+
+def _in_two_elements(name, value, swapped):
+    elements = ["<name>%s</name>" % name, "<a:Value>%s</a:Value>" % value]
+    return "<r><p>%s<type>string</type></p><b>ok</b></r>" % "".join(elements[::-1] if swapped else elements)
+
+
+def _references(text):
+    return "".join("&#%d;" % ord(c) for c in text)
+
+
+_AWKWARD = 'SEC1 "SEC2" [SEC3} <SEC4>, SEC5'
+_PAIR_VALUES = {
+    _in_an_object: ["SEC1", _AWKWARD, 8675309, None, ["SEC1", "SEC2"], {"a": "SEC1", "value": "SEC2"}],
+    # A "<" is no part of an attribute of XML: more than the value is hidden then.
+    _in_a_tag: ["SEC1", 'SEC1 "SEC2" [SEC3} SEC4>, SEC5', _references("SEC1")],
+    _in_a_named_element: ["SEC1", "<![CDATA[SEC1 <SEC2>]]>", "<![CDATA[a</e>SEC1]]>", "<a>SEC1</a><b>SEC2</b>",
+                          _references("SEC1")],
+    _in_two_elements: ["SEC1", "<![CDATA[SEC1 <SEC2>]]>", "<string>SEC1</string>", _references("SEC1")],
+}
+
+
+@pytest.mark.parametrize("swapped", [False, True], ids=["name first", "value first"])
+@pytest.mark.parametrize("build, value", [(build, value) for build, values in _PAIR_VALUES.items()
+                                          for value in values],
+                         ids=["%s %d" % (build.__name__[4:], n) for build, values in _PAIR_VALUES.items()
+                              for n in range(len(values))])
+def test_each_shape_of_pair_is_hidden_wherever_it_stands(build, value, swapped):
+    text, shown = build("password", value, swapped), build("password", MASK, swapped)
+    # Every part of each value holds one of these.
+    parts = ("SEC", "8675309", "&#83;")
+    assert any(part in text for part in parts) or value is None
+    assert record_and_request_body(text) == [shown] * 2
+    # In a string the pair is hidden where it stands, so a number or a list leaves no quotes around the mask.
+    written = shown.replace('"%s"' % MASK, MASK) if build is _in_an_object and not isinstance(value, str) else shown
+    for shape, carried, expected in in_json(text, written):
+        for found in record_and_request_body(carried):
+            assert not [part for part in parts if part in found] and MASK in found, (shape, found)
+            if shape in ("field", "nested", "name"):
+                assert found == expected, shape
+
+
+@pytest.mark.parametrize("text", [
+    '{"name":"password","value":"SEC1",}',
+    '{"value":["SEC1",{"a":"SEC2"}],"name":"password",}',
+    '{"name":"password","value":"SEC1"SEC2"SEC3","b":1,}',
+    '{"a":"5" tall","name":"password","value":"SEC1","id":5}',
+    '{"note":"he said "hi", then","name":"password","value":"SEC1"}',
+    '5" {"name":"password","value":"SEC1"} x',
+    '{"name":"password","note":"}","value":"SEC1"',
+    '{"name":"password","value":"SEC1, cut',
+    '{"name":"password","value":"SEC1"}\n{"name":"region","value":"eu"}',
+    '{"name":"p\\u0061ssword","value":"SEC1",}',
+    "{\"name\":\"password\",\"value\":'SEC1 SEC2',}",
+    # A quote that is never closed does not take the name behind it with it.
+    "{\"value\":'SEC1 SEC2, \"name\":\"password\"}",
+    "got \"value\":'SEC1\\', \"name\":\"password\"",
+    'response was {"name": "password", "value": "SEC1"} at 12:00',
+    '{"name":"password","value":SEC1,}',
+    # A comma or a quote is missing between the two fields.
+    '{"name":"password" "value":"SEC1"}',
+    '{"value":"SEC1"\n "name":"password"}',
+    '{"name":"password; "value":"SEC1"}',
+    '{"value":"SEC1, "name":"password"}',
+    # The name in no double quotes, as a template without them writes it.
+    '{"name":password,"value":"SEC1"}',
+    '{"value":"SEC1","name":DB password}',
+    "{\"name\":'password',\"value\":\"SEC1\",}",
+    # A value in no quotes holds a space, a comma or a bracket, or stands before a field with no comma.
+    '{"name":"password","value":SEC1 SEC2}',
+    '{"name":"password","value":SEC1,SEC2}SEC3,"id":5,}',
+    '{"value":SEC1 SEC2 "name":"password"}',
+    # The name of the value field spelled with an escape.
+    '{"name":"password","\\u0076alue":"SEC1",}',
+    '{"name":"password","c\\ontent":"SEC1",}',
+])
+def test_a_pair_in_nearly_valid_json_is_hidden(text):
+    for found in record_and_request_body(text):
+        assert "SEC" not in found and MASK in found, found
+    for shape, carried, _expected in in_json(text, ""):
+        for found in record_and_request_body(carried):
+            assert "SEC" not in found and MASK in found, (shape, found)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('{name: "password", value: "SEC1"}', '{name: "password", value: "%s"}'),
+    ("{'name': 'password', 'value': 'SEC1'}", "{'name': 'password', 'value': '%s'}"),
+    ("{'value': 'SEC1', 'name': 'password'}", "{'value': '%s', 'name': 'password'}"),
+    ("{value: 'SEC1', name: 'password'}", "{value: '%s', name: 'password'}"),
+    ("{name: password, value: SEC1 SEC2, id: 5}", "{name: password, value: %s, id: 5}"),
+    # A quote is missing from the name of a field, on either side, or the two differ.
+    ('{name": "password", "value": "SEC1"}', '{name": "password", "value": "%s"}'),
+    ('{"name: "password", "value": "SEC1"}', '{"name: "password", "value": "%s"}'),
+    ('{"name": "password", value": "SEC1"}', '{"name": "password", value": "%s"}'),
+    ('{"name": "password", "value: "SEC1"}', '{"name": "password", "value: "%s"}'),
+    ('{"value: "SEC1", "name": "password"}', '{"value: "%s", "name": "password"}'),
+    ("{'name: 'password', value': 'SEC1'}", "{'name: 'password', value': '%s'}"),
+    ("{'name\": 'password', \"value': 'SEC1'}", "{'name\": 'password', \"value': '%s'}"),
+    ('{"parameter name: "password", "new value: "SEC1"}', '{"parameter name: "password", "new value: "%s"}'),
+    # Such a name of another field does not begin a string that takes the pair, or a bracket, with it.
+    ('{"note: 5, name: "password", value: "SEC1"}', '{"note: 5, name: "password", value: "%s"}'),
+    ("{name: 'password', \"n: [{\"z\": 1}], value: 'SEC1'}", "{name: 'password', \"n: [{\"z\": 1}], value: '%s'}"),
+    # One that holds a ":" of its own is whole.
+    ('{"a:{b": 1, name: "password", value: "SEC1"}', '{"a:{b": 1, name: "password", value: "%s"}'),
+    ("{'http://h/x': 1, 'name': 'password', 'value': 'SEC1'}", "{'http://h/x': 1, 'name': 'password', 'value': '%s'}"),
+    # Brackets, quotes and commas in strings are text.
+    ("{'name': 'password', 'note': '{', 'value': 'SEC1'}", "{'name': 'password', 'note': '{', 'value': '%s'}"),
+    ("{'note': \"it's {\", 'name': 'password', 'value': \"SEC1's, SEC2\"}",
+     "{'note': \"it's {\", 'name': 'password', 'value': \"%s\"}"),
+    ("{'name': 'password', 'value': 'SEC1 \"SEC2\" [SEC3} <SEC4>, SEC5'}", "{'name': 'password', 'value': '%s'}"),
+    (r"{'name': 'password', 'value': 'SEC1\', SEC2'}", "{'name': 'password', 'value': '%s'}"),
+    ("{note: it's, name: 'password', value: 'SEC1'}", "{note: it's, name: 'password', value: '%s'}"),
+    # As Python prints bytes, and any value that is no string.
+    ("{'name': b'password', 'value': b'SEC1, a: SEC2'}", "{'name': b'password', 'value': b'%s'}"),
+    ("{'name': 'password', 'value': ['SEC1', {'a': ('SEC2', 5)}]}", "{'name': 'password', 'value': %s}"),
+    ("{'name': 'password', 'value': 8675309, 'id': 5}", "{'name': 'password', 'value': %s, 'id': 5}"),
+    # A comma is missing too.
+    ("{name: 'password' value: 'SEC1'}", "{name: 'password' value: '%s'}"),
+    ('{value: "SEC1"\n name: "password"}', '{value: "%s"\n name: "password"}'),
+    ("{'name': 'password' 'value': 'SEC1'}", "{'name': 'password' 'value': '%s'}"),
+    # Outside an object, or in a string in single quotes.
+    ("got 'name': 'password', 'value': 'SEC1'", "got 'name': 'password', 'value': '%s'"),
+    ("{'p': '{name: \"password\", value: \"SEC1\"}'}", "{'p': '{name: \"password\", value: \"%s\"}'}"),
+    (r"{'p': '{\'name\': \'password\', \'value\': \'SEC1\'}'}", r"{'p': '{\'name\': \'password\', \'value\': \'%s\'}'}"),
+    # Only the pair with such a name.
+    ("[{'name': 'region', 'value': 'eu'}, {'name': 'password', 'value': 'SEC1'}]",
+     "[{'name': 'region', 'value': 'eu'}, {'name': 'password', 'value': '%s'}]"),
+])
+def test_a_pair_whose_field_names_are_not_in_double_quotes_is_hidden(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+    for shape, carried, _expected in in_json(text, ""):
+        for found in record_and_request_body(carried):
+            assert not [part for part in ("SEC", "8675309") if part in found] and MASK in found, (shape, found)
+
+
+def test_strings_in_single_quotes_nested_deeper_than_are_read_are_hidden_whole():
+    def nested(depth):
+        text = "{name: password, value: SEC1}"
+        for _level in range(depth):
+            text = "{p: '%s'}" % text.replace("\\", "\\\\").replace("'", "\\'")
+        return tc.mask_text(text, NONE)
+    assert "name: password, value: " + MASK in nested(tc.MAX_STRINGS_DEEP)
+    deeper = nested(tc.MAX_STRINGS_DEEP + 1)
+    assert "SEC1" not in deeper and "name: password" not in deeper and MASK in deeper
+
+
+_CUT_PAIRS = [
+    '{"name": "password", "value": "SECRETVALUE", "id": 5}',
+    '{"value": "SECRETVALUE", "name": "password"}',
+    # Neither an id nor a label says which setting this is: the name may still be to come.
+    '{"value": "SECRETVALUE", "id": "a1", "label": "b", "name": "password"}',
+    '{"value": {"a": "SECRET", "b": ["VALUE"]}, "type": "map", "key": "api_key"}',
+    '{"settings": [{"value": "SECRETVALUE", "name": "password"}]}',
+    '<r><p name="password" value="SECRETVALUE"/></r>',
+    "<r><p value='SECRETVALUE' id='7' name='password'/></r>",
+    '<r><entry key="api_key">SECRETVALUE</entry></r>',
+    "<r><p><name>password</name><value>SECRETVALUE</value></p></r>",
+    "<r><p><value>SECRETVALUE</value><id>7</id><name>password</name></p></r>",
+    "<r><p><value><![CDATA[SECRETVALUE]]></value><name><![CDATA[password]]></name></p></r>",
+    '<r><e key="password"><![CDATA[a</e>SECRETVALUE]]></e></r>',
+    '<r><param name="password"><value>SECRETVALUE</value></param></r>',
+    # Field names in single quotes or none; a bracket in a string that is cut off closes nothing.
+    "{'name': 'password', 'value': 'SECRETVALUE', 'id': 5}",
+    "{'value': 'SECRETVALUE', 'name': 'password'}",
+    '{value: "SECRETVALUE", id: 7, name: "password"}',
+    "[{'value': ['SECRET}]VALUE', {'a': 'SECRET}}VALUE'}], 'name': 'password'}]",
+    "{value: 'SECRET}VALUE', name: 'password'}",
+]
+
+
+@pytest.mark.parametrize("document", _CUT_PAIRS)
+def test_a_pair_cut_at_any_point_shows_no_part_of_its_secret(document):
+    parts = [word[i:i + 3] for word in ("SECRET", "VALUE") for i in range(len(word) - 2)]
+    for cut in range(len(document) + 1):
+        texts = [("plain", document[:cut])] + [(shape, text) for shape, text, _ in in_json(document[:cut], "")]
+        for shape, text in texts:
+            shown = tc.mask_text(text, NONE)
+            assert not [part for part in parts if part in shown], (shape, document[:cut], shown)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('<e a="x>y" key="password">SEC1</e><b>ok</b>', '<e a="x>y" key="password">%s</e><b>ok</b>'),
+    ('<e a="x>y" key="password" value="SEC1"/><b>ok</b>', '<e a="x>y" key="password" value="%s"/><b>ok</b>'),
+    ('<meta name="csrf-token" content="SEC1"><p>hello</p>', '<meta name="csrf-token" content="%s"><p>hello</p>'),
+    # An element HTML never closes holds nothing but the text behind it.
+    ('<form><input name="password" value="SEC1"><b>ok</b></form>',
+     '<form><input name="password" value="%s"><b>ok</b></form>'),
+    ('<param name="password">SEC1<b>ok</b>', '<param name="password">%s<b>ok</b>'),
+    ('<b>ok</b><input name="password">SEC1', '<b>ok</b><input name="password">%s'),
+    # In XML the same names are elements like any other, and are closed.
+    ('<r><param name="password"><value>SEC1</value></param><b>ok</b></r>',
+     '<r><param name="password">%s</param><b>ok</b></r>'),
+    ("<r><param><name>password</name><value>SEC1</value></param><param><name>region</name><value>eu</value></param></r>",
+     "<r><param><name>password</name><value>%s</value></param><param><name>region</name><value>eu</value></param></r>"),
+    ('<saml:Attribute Name="password"><saml:AttributeValue>SEC1</saml:AttributeValue></saml:Attribute>',
+     '<saml:Attribute Name="password">%s</saml:Attribute>'),
+    ('<x><![CDATA[<entry key="api_key">SEC1</entry>]]></x>', '<x><![CDATA[<entry key="api_key">%s</entry>]]></x>'),
+    ('<x><!-- <entry key="api_key">SEC1</entry> --></x>', '<x><!-- <entry key="api_key">%s</entry> --></x>'),
+    ('<e key="password">' + "\n" * 300 + "SEC1</e>ok", '<e key="password">%s</e>ok'),
+    ('<e key="pass&#119;ord">SEC1</e>ok', '<e key="pass&#119;ord">%s</e>ok'),
+    ("<e value=SEC1 name=password><b>ok</b></e>", "<e value=%s name=password>%s</e>"),
+    # A comment in the element that holds the name.
+    ("<p><name><!-- n -->password</name><value>SEC1</value></p>",
+     "<p><name><!-- n -->password</name><value>%s</value></p>"),
+])
+def test_pairs_in_tags_that_are_harder_to_read_are_hidden(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+@pytest.mark.parametrize("text", [
+    '{"name": "region", "value": "eu"}',
+    '{"hostname": "token-1", "value": 5}',
+    '{"username": "secretary", "value": 5}',
+    '{"name": "password policy", "description": "twelve characters"}',
+    '{"value": 5, "unit": "ms"}',
+    '{"name": "password", "items": [{"value": "kept"}]}',
+    '<r><div id="token-list"><b>ok</b></div></r>',
+    '<r><e key="password"/>after</r>',
+    '<r><e key="password"></e>after</r>',
+    '<r xmlns:key="http://example.test/tokens" xmlns:name="urn:secret"><b>ok</b></r>',
+    "<r><p><name>region</name><value>eu</value></p></r>",
+    "<r><name>token</name> and <b>kept</b></r>",
+    '<r><p name="region" value="eu"/></r>',
+    '{name: "region", value: "eu"}',
+    "{'name': 'region', 'value': 'eu', 'b': b'x'}",
+    "{'hostname': 'token-1', 'value': 5}",
+    "{'value': 5, 'unit': 'ms'}",
+    "{'items': [{'name': 'password'}, {'value': 'kept'}]}",
+    # What a string or a list holds is no field's name, and without quotes only an object has fields.
+    "{note: 'x, value: 5, name: password policy'}",
+    "{'a': ['name: password', 'value: kept']}",
+    "- name: password policy\n  value: kept",
+    "name: password policy, value: kept",
+    "{a: 1} name: password policy, value: kept",
+    # What stands between two strings is not the end of a text.
+    '{"a": {value: 5, other: "x"}}',
+    # Text in an attribute is no attribute, and an element that holds another element gives no name.
+    "<r><p title=\"name='password'\" value=\"eu\"/></r>",
+    "<r><name><b>password</b></name><value>eu</value></r>",
+    "{note: 'name: token', value: 5}",
+    "['a', 'name: token', 'value: 5']",
+    # A quote that is never closed takes no value before it, and one that a string in double quotes parts is closed.
+    "{value: 5, note: 'tis}",
+    "{value: ['a token \"x\"'], unit: 5}",
+    # A value before a string is not cut off there.
+    "{value: 5, other: 'tokens'}",
+])
+def test_pairs_and_fields_that_name_no_secret_are_shown_as_they_were(text):
+    assert record_and_request_body(text) == [text] * 2
+    for shape, carried, expected in in_json(text, text):
+        if shape != "name":
+            assert record_and_request_body(carried) == [expected] * 2, shape
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('[{"name": "region", "value": "eu"}, {"name": "password", "value": "SEC1"}]',
+     '[{"name": "region", "value": "eu"}, {"name": "password", "value": "%s"}]'),
+    ('{"name": "password", "id": 5, "description": "kept", "default": "SEC1"}',
+     '{"name": "password", "id": 5, "description": "kept", "default": "%s"}'),
+    ('{"name": "region", "value": "eu", "item": {"key": "secret", "value": "SEC1"}}',
+     '{"name": "region", "value": "eu", "item": {"key": "secret", "value": "%s"}}'),
+    ('{"name": "password", "value": {"name": "region", "value": "SEC1"}, "note": "kept"}',
+     '{"name": "password", "value": "%s", "note": "kept"}'),
+    # A name or a value written as a link or with a space is read all the same.
+    ('{"Key": "DB PASSWORD", "Value": "SEC1"}', '{"Key": "DB PASSWORD", "Value": "%s"}'),
+])
+def test_only_the_value_beside_a_sensitive_name_is_hidden(text, shown):
+    assert record_and_request_body(text) == [shown % MASK] * 2
+    for shape, carried, expected in in_json(text, shown % MASK):
+        if shape in ("field", "nested"):
+            # In a string a hidden object leaves no quotes around the mask, as a document written again does.
+            unquoted = [found.replace('\\"%s\\"' % MASK, MASK) for found in [expected] + record_and_request_body(carried)]
+            assert unquoted == [unquoted[0]] * 3, shape
+
+
+@pytest.mark.parametrize("text, shown", [
+    # A value in single quotes ends at its own closing quote, a double quote in it or not.
+    ('{"name":"password","value":\'SEC1\',"b":"kept",}', '{"name":"password","value":\'%s\',"b":"kept",}'),
+    ('{"name":"password","value":\'SEC1", SEC2\',}', '{"name":"password","value":\'%s\',}'),
+    # A harmless name read after the sensitive one does not take it back.
+    ('{"name":"password","key":"region","value":"SEC1",}', '{"name":"password","key":"region","value":"%s",}'),
+    ('<p name="password" key="region" value="SEC1"/>', '<p name="password" key="region" value="%s"/>'),
+    ("<p><name>password</name><key>region</key><value>SEC1</value></p>",
+     "<p><name>password</name><key>region</key><value>%s</value></p>"),
+    # An id read behind a name does not take back that the element is named.
+    ('<e key="password" id="token-field">SEC1</e>', '<e key="password" id="token-field">%s</e>'),
+    # An element that names itself says nothing about what stands beside it.
+    ('<p><e key="password">token</e><value>eu</value></p>', '<p><e key="password">%s</e><value>eu</value></p>'),
+    # An empty name element gives no name: the one of a cut-off value may still follow.
+    ("<p><value>SEC1</value><name></name>", "<p><value>%s</value><name></name>"),
+    # A tag that another begins in, or a "/" before that one, ends at neither.
+    ("<r><p <name>password</name><value>SEC1</value></r>", "<r><p <name>password</name><value>%s</value></r>"),
+    ('<e key="password" x=/<b>SEC1</b></e>', '<e key="password" x=/%s</e>'),
+    # One JSON string alone is read as what it holds, not as the text it is written as too.
+    (json.dumps('<p name="password" value="SEC1"/>'), json.dumps('<p name="password" value="%s"/>')),
+    # Behind an element HTML never closes, the text of one with a harmless name stays.
+    ('<r><input name="region">eu<b>ok</b></r>', '<r><input name="region">eu<b>ok</b></r>'),
+    # A quote that nothing closes: the attributes behind it are read as the rest of the tag is.
+    ("<r title=\"x name='password' value='SEC1'>", "<r title=\"x name='password' value='%s'>"),
+    # What is missing between two fields takes neither the name nor another field with it.
+    ('{"value":"SEC1" "name":"password" "id":5}', '{"value":"%s" "name":"password" "id":5}'),
+    ('{"name":"password" "value":"SEC1","b":"kept"}', '{"name":"password" "value":"%s","b":"kept"}'),
+    ('{"name":password,"value":SEC1 SEC2,"b":"kept"}', '{"name":password,"value":%s,"b":"kept"}'),
+    ('{"name":region,"value":"eu"}', '{"name":region,"value":"eu"}'),
+    # A field that names no setting may hold such a word.
+    ('{"note":password,"value":"eu",}', '{"note":password,"value":"eu",}'),
+    # A quote in the value begins another field only when a field's name and a ":" follow it.
+    ('{"name":"password","value":"SEC1"SEC2":5,}', '{"name":"password","value":"%s":5,}'),
+    ('{"name":"password","value":"SEC1"SEC2value","b":5,}', '{"name":"password","value":"%s","b":5,}'),
+    ('{"name":"password","value":"SEC1value":5,}', '{"name":"password","value":"%s":5,}'),
+    # In single quotes what seems a field of its own is hidden as well, as it is in double quotes.
+    ('{"name":"password","value":\'SEC1\'SEC2value\':5,}', '{"name":"password","value":\'%s\':%s}'),
+    # Only a string says which setting this is not: the name is still to come.
+    ('{"value":"SEC1","key":5,', '{"value":"%s","key":5,'),
+    # HTML allows a "<" in quotes, and the name may stand behind it.
+    ('<input value="SEC1<SEC2" name="password"><b>ok</b>', '<input value="%s" name="password"><b>ok</b>'),
+    ('<r><e a="x<y" key="password">SEC1</e><b>ok</b></r>', '<r><e a="x%s</e><b>ok</b></r>'),
+    ('<input value="SEC1>SEC2<SEC3" name="password"><b>ok</b>', '<input value="%s" name="password"><b>ok</b>'),
+    ('<r><e a="x<y" key="region">eu</e><b>ok</b></r>', '<r><e a="x<y" key="region">eu</e><b>ok</b></r>'),
+    # A quote never closed that seems to end in a later tag does not take back that the element is named.
+    ('<r><e key="password" a="x>SEC1</e><e b="/></r>', '<r><e key="password" a="x>%s</e><e b="/></r>'),
+    ('<r><e a="x<y" key="password"/><b>ok</b></r>', '<r><e a="x<y" key="password"/><b>ok</b></r>'),
+    ('<input value="a<b" name="region"><b>ok</b>', '<input value="a<b" name="region"><b>ok</b>'),
+    # An empty value hides nothing, and no other attribute than a name field says which setting a tag is.
+    ('{"name":"password","value":"",}', '{"name":"password","value":"",}'),
+    ('<r><p type="password" title="the token" value="eu"/></r>', '<r><p type="password" title="the token" value="eu"/></r>'),
+    # Cut off in a quote that is never closed: the text is read as cut off in it, too, with no bracket behind it.
+    ('{"value":\'SEC1, "name":"region"', '{"value":\'%s'),
+])
+def test_a_pair_hides_its_value_and_no_more(text, shown):
+    assert record_and_request_body(text) == [shown.replace("%s", MASK)] * 2
+
+
+def test_a_text_longer_than_any_name_does_not_name_the_value_beside_it():
+    text = "<r><name>" + "a token " * 200 + "</name><value>eu</value></r>"
+    assert tc.mask_text(text, NONE) == text
+
+
+def test_each_name_of_a_name_field_and_of_a_value_field_is_read():
+    words = ("parameter", "param", "property", "prop", "attribute", "attr", "setting", "option", "config",
+             "header", "field", "variable", "var", "env", "item", "tag", "entry", "cookie")
+    names = ["name", "key", "id", "label", "k", "@name"]
+    for word in words:
+        names += [word, word.title() + "Key", word + "_name", word.upper() + "-KEY", word + ".Name"]
+    values = ["value", "values", "Value", "newValue", "string_value", "PARAMETER-VALUES", "val", "v", "content",
+              "default", "@value", "#text"]
+    pairs = [(name, "value") for name in names] + [("k", value) for value in values]
+    for name, value in pairs:
+        assert "SEC1" not in tc.mask_text(json.dumps({name: "password", value: "SEC1"}), NONE), (name, value)
+        near = json.dumps({name: "password", value: "SEC1"})[:-1] + ",}"
+        assert "SEC1" not in tc.mask_text(near, NONE), (name, value)
+        if name[0] == "@" or value[0] in "@#":
+            continue
+        for text in ('<p %s="password" %s="SEC1"/>' % (name, value),
+                     "<p><%s>password</%s><%s>SEC1</%s></p>" % (name, name, value, value)):
+            assert "SEC1" not in tc.mask_text(text, NONE), text
+
+
+_HOSTILE_PAIRS = [
+    '{"name":"password","value":"x"},' * 4000, '{"name":"password","value":' * 4000,
+    '{"name":"password","value":' * 4000 + "}" * 4000, '"value":"' * 12000, '"value"' + " " * 100000,
+    '"' + (" " * 40 + '"') * 4000, '{"value":[' * 10000, '<e name="password" value="x"/>' * 4000,
+    '<e name="password">' * 6000, '<e name="password">' * 5000 + "</e>" * 5000, "<name>password</name><value>x</value>" * 3000,
+    "<e " + 'name="password" value="x" ' * 4000 + ">", '<e name="password" value="' * 4000,
+    # Sections that are never closed, before a long tail: the end of each is looked for once.
+    "<v>" + "<![CDATA[" * 20000 + "]" * 500000, '<input name="password">' * 6000,
+    ("<name>" + "a&amp;" * 250 + "</name>") * 40,
+    # Single quotes that nothing closes, and very many that are: the last is looked for once.
+    "\"value\":'" * 12000, "\"value\":'a'," * 12000,
+    # Very many elements of HTML's names that the text closes: which it closes is looked up once.
+    "<v>" + "<br></br>" * 6000,
+    # Values in no quotes, each running to the end of the text, and fields with no comma between them.
+    # Field names in no double quotes: strings, names and quotes that nothing closes, and strings in strings.
+    "{'name': 'password', 'value': 'x'}," * 3000, "{name: " * 8000, ",\"a:" * 15000, "{'value': '" * 6000,
+    "{'p': '{" * 7000, "{value: ['" * 6000, "{name:'a' " * 6000,
+    '"value": a ' * 12000, '"name":password ' * 8000, '"value":"a" ' * 12000, '<e a="<" ' * 12000,
+]
+
+
+@pytest.mark.parametrize("text", _HOSTILE_PAIRS, ids=range(len(_HOSTILE_PAIRS)))
+def test_masking_hostile_pairs_takes_linear_time(text):
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    for body in (text, json.dumps({"v": text}) + "\n{}"):
+        started = time.process_time()
+        tc.mask_text(body, NONE)
+        assert time.process_time() - started < 2
+
+
+def test_very_many_open_tags_brackets_and_attributes_of_pairs_take_little_memory():
+    # A record kept for each element or bracket that is open was nearly 200 bytes for every one.
+    for text, limit in (("<r " + 'name="password" value="x" ' * 10000 + ">", 5), ("<a>" * 30000 + "<v>x</v>", 3),
+                        ('"value": 1, ' + "[" * 100000, 3)):
+        tracemalloc.start()
+        try:
+            tc.mask_text(text, NONE)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < limit * 1000000, (text[:24], peak)
+
+
 def test_a_discovered_item_that_is_a_link_is_hidden_in_labels_and_messages():
     label = "item 1 of 2 (id /x?page=2&access_token=abc)"
     exchange = tc.Exchange("collect_url", label, 1, 0, "GET", "https://h.example/x", [], None)
@@ -1654,7 +2099,7 @@ def test_a_good_request_is_read():
     (body(name="c", settings="x"), 400), (body(name="c", extra=1), 400),
     (body(name="c", earliest=-1), 400), (body(name="c", earliest=True), 400),
     (b"x" * (collectorscore.MAX_SAVE_BYTES + 1), 413),
-])
+], ids=range(14))
 def test_a_bad_request_is_refused_with_its_status(raw, status):
     with pytest.raises(RequestError) as error:
         tc.parse_request(raw)

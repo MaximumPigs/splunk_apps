@@ -210,6 +210,35 @@ def test_json_and_pairs_carried_in_a_json_string_are_shown_with_their_secrets_hi
     assert marker not in json.dumps(answer)
 
 
+def test_name_and_value_pairs_are_shown_with_their_values_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcpair")
+    pair = json.dumps({"name": "password", "value": marker})
+    entry = '<r><entry key="api_key">%s</entry><b>eu</b></r>'
+    shown = {"pair": '{"name": "password", "value": "%s"}' % MASK, "entry": entry % MASK}
+    settings = [{"name": "password", "value": marker}, {"name": "region", "value": "eu"}]
+    hidden = [{"name": "password", "value": MASK}, {"name": "region", "value": "eu"}]
+    # The mock echoes the request headers as the record: each header's text is a string inside JSON.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "X-Pair", "value": pair},
+                                       {"name": "X-Entry", "value": entry % marker}]),
+        "collect_body": json.dumps({"pair": pair, "entry": entry % marker, "settings": settings})})
+    assert answer["ok"] is True, answer
+    [sent] = answer["exchanges"]
+    assert json.loads(sent["request"]["body"]) == dict(shown, settings=hidden), sent["request"]
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-pair"] == shown["pair"] and record["x-entry"] == shown["entry"], record
+    assert marker not in json.dumps(answer)
+    # And with the pairs in the body itself, which comes back as the record: one JSON string.
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "body",
+        "collect_body": json.dumps({"settings": settings})})
+    assert answer["ok"] is True, answer
+    assert marker not in json.dumps(answer)
+    assert "eu" in answer["records"][0]["text"] and MASK in answer["records"][0]["text"], answer["records"]
+
+
 def test_xml_that_stops_inside_a_password_element_is_shown_with_it_hidden(mock_url, splunk):
     from splk.sandbox import new_name
     marker = new_name("rccut")

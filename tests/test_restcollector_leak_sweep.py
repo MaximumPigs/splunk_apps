@@ -500,6 +500,23 @@ CONTAINERS = {
     "key: value in a JSON string": (
         "application/json", lambda n, v: json.dumps({"p": "user: bob\n%s: %s\nid: 5" % (n, v)}),
         lambda n, v: json.dumps({"p": "user: bob\n%s: %s" % (n, v)})[:-2], TEXTS),
+    # The name in one field, attribute or element, the value in another.
+    "JSON pair": ("application/json", lambda n, v: json.dumps({"name": n, "value": v, "id": 5}),
+                  lambda n, v: json.dumps({"name": n, "value": v})[:-2], TEXTS),
+    "JSON pair, value first": ("application/json", lambda n, v: json.dumps({"value": v, "name": n}),
+                               # Cut behind the name: cut before it, a value is hidden whatever the name is.
+                               lambda n, v: json.dumps({"value": v, "name": n})[:-1], TEXTS),
+    "JSON pair in a JSON string": (
+        "application/json", lambda n, v: json.dumps({"p": json.dumps({"name": n, "value": v, "id": 5})}),
+        lambda n, v: json.dumps({"p": json.dumps({"name": n, "value": v})[:-2]})[:-2], TEXTS),
+    "pair as Python prints it": ("", lambda n, v: repr({"name": n, "value": v, "id": 5}),
+                                 lambda n, v: repr({"name": n, "value": v})[:-2], TEXTS),
+    "tag pair": ("text/xml", lambda n, v: '<r><p name="%s" value="%s"/><id>5</id></r>' % (n, v),
+                 lambda n, v: '<r><p name="%s" value="%s' % (n, v), TEXTS),
+    "named element": ("text/xml", lambda n, v: '<r><e key="%s">%s</e><id>5</id></r>' % (n, v),
+                      lambda n, v: '<r><e key="%s">%s' % (n, v), TEXTS),
+    "two elements": ("text/xml", lambda n, v: "<r><p><name>%s</name><value>%s</value></p><id>5</id></r>" % (n, v),
+                     lambda n, v: "<r><p><name>%s</name><value>%s" % (n, v), TEXTS),
 }
 
 SEPARATES = "a raw & or ; ends a field of a form, a query string or a link, as a server reads it"
@@ -541,7 +558,8 @@ EXCEPTIONS["key: value in a JSON string", "own line"] = (TEXTS, ONE_LINE)
 for container in ("key: value", "key=value", "key: value in a JSON string"):
     EXCEPTIONS[container, "looks like another field"] = (TEXTS, LOOKS_LIKE_A_FIELD)
 for writing in ("double-quoted", "holding a double quote"):
-    EXCEPTIONS["XML attribute", writing] = (TEXTS, NOT_XML)
+    for container in ("XML attribute", "tag pair"):
+        EXCEPTIONS[container, writing] = (TEXTS, NOT_XML)
 
 
 def shown_in(place, text, content_type):
