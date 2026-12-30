@@ -409,3 +409,16 @@ def test_a_quoted_name_that_starts_like_an_option_is_that_option_as_the_readme_s
             args=["by", arg], raw_args=["by", '"%s"' % arg]))
         command._protocol_v2_option_parser(arg)
         assert (arg in command._equals_fields) == (name == "nosuchoption"), name
+
+
+@pytest.mark.parametrize("path,heading", [
+    (_CALENDAR_DOCS[0], "\n## Behaviour worth knowing\n"),
+    (_CALENDAR_DOCS[1], "\n### Things worth knowing\n"),
+], ids=["readme", "listing"])
+def test_the_published_texts_say_a_running_search_shows_no_added_rows(path, heading):
+    """Item 483: Splunk Web's preview does not run the command, so gaps seen there are no fault."""
+    section = " ".join(read(*path).split(heading, 1)[1].split("\n## ", 1)[0].split())
+    for said in ("Rows are added when the search finishes, not in previews",
+                 "without the added rows and without the `marker` column",
+                 "A real-time search does not finish"):
+        assert said in section, (path, said)

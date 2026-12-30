@@ -473,6 +473,12 @@ them too.
 
 ## Behaviour worth knowing
 
+- **Rows are added when the search finishes, not in previews.** While a search
+  is still running, the preview on Splunk Web's search page shows the results
+  without the added rows and without the `marker` column. That is not a fault,
+  so let the search finish before you judge the result. A real-time search does
+  not finish, and its preview had no `marker` column either (seen over `stats`
+  results on Splunk Enterprise 10.6.1).
 - **`start=earliest` and `end=latest` on an All time search fill nothing outside
   the data.** The bound that has no time to read falls back to the first or last
   bucket with data, and an info message says so. Pick a time range, or give epoch
