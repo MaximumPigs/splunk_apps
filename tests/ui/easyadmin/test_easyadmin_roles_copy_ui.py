@@ -12,11 +12,11 @@ import pytest
 from playwright.sync_api import expect
 
 from splk import ui as splk_ui
-from splk import ux
 from splk.sandbox import write_user_prefs
 
 from test_easyadmin_edit_ui import (APP, READY, ROOT, VIEW, _as_set, _open_tab, _role, _save,
                                     _setting)
+from easyadmin_ui_scan import assert_accessible
 
 LABEL = "easyadmin_rcp"
 NAME_FORM = ROOT + " .ea-new-role"
@@ -258,26 +258,26 @@ def test_the_role_tick_boxes_and_copy_button_are_readable_in_both_themes(sandbox
     expect(saved).to_have_text("Copy to 3 selected")
     assert saved.bounding_box()["height"] >= 24
     shot(page, "role_management-copy-saved-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "role-copy-saved-" + theme)
+    assert_accessible(page, APP, VIEW, "role-copy-saved-" + theme)
     _setting(page, source, "defaultApp").select_option("search")
     button = _copy_button(page, source, "defaultApp")
     expect(button).to_have_text("Copy to 2 selected")   # other and the new one, not the locked one
     assert button.bounding_box()["height"] >= 24
     button.focus()
     shot(page, "role_management-copy-button-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "role-copy-button-" + theme)
+    assert_accessible(page, APP, VIEW, "role-copy-button-" + theme)
     button.click()
     expect(_message(page)).to_contain_text("Copied Default app search to 2 selected roles.")
     expect(_message(page)).to_contain_text("1 selected role was not changed: only roles that can write")
     shot(page, "role_management-copy-message-" + theme)
-    ux.assert_accessible(page, APP, VIEW, "role-copy-message-" + theme)
+    assert_accessible(page, APP, VIEW, "role-copy-message-" + theme)
     for tab, field, value in (("Restrictions", "srchFilter", "sourcetype=a_long_enough_filter " * 4),
                               ("Providers", "srchFederatedProvidersAllowed", "splktest_provider")):
         _open_tab(page, tab)
         _type_and_leave(page, source, field, value)
         expect(_copy_button(page, source, field)).to_have_text("Copy to 3 selected")
         shot(page, "role_management-copy-%s-%s" % (tab.lower(), theme))
-        ux.assert_accessible(page, APP, VIEW, "role-copy-%s-%s" % (tab.lower(), theme))
+        assert_accessible(page, APP, VIEW, "role-copy-%s-%s" % (tab.lower(), theme))
 
 
 def test_the_tick_and_role_columns_stay_put_when_settings_scroll_sideways(sandbox, open_view, shot):

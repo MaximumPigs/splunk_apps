@@ -13,11 +13,10 @@ import json
 import pytest
 from playwright.sync_api import expect
 
-from splk import ux
-
 from test_easyadmin_column_highlight_ui import _big_roles
 from test_easyadmin_edit_ui import APP, READY, ROOT, VIEW, _box, _cell, _draw_palette, _open_tab
 import test_easyadmin_users_ui as users_ui
+from easyadmin_ui_scan import assert_accessible
 
 LAST_ROLE = "A user must keep at least one role."
 FROM_USER = "Inherited from imported role user"
@@ -203,7 +202,7 @@ def test_a_box_locked_by_a_staged_deletion_is_reached_and_cannot_be_changed(open
         assert float(box.evaluate("node => getComputedStyle(node).opacity")) == 1.0, "its ring is not faded"
         assert float(right.evaluate("node => getComputedStyle(node).opacity")) < 1.0, "a locked box is dimmed"
         shot(page, "role_management-cell-reason-locked-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-locked-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-locked-%s" % theme)
 
 
 def test_a_shaded_cells_reason_reads_in_both_themes(caps, child, shot):
@@ -215,7 +214,7 @@ def test_a_shaded_cells_reason_reads_in_both_themes(caps, child, shot):
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
         shot(page, "role_management-cell-reason-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-%s" % theme)
 
 
 def test_a_tap_on_a_disabled_box_of_a_read_only_page_shows_the_reason(open_view, page, child):
@@ -311,7 +310,7 @@ def test_a_routed_and_counted_reason_is_on_hover_in_the_line_and_read_out(open_v
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
         shot(page, "role_management-cell-reason-routed-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-routed-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-routed-%s" % theme)
     # A narrow window gives the reason a row of its own; whatever is cut there, the hover text and
     # the description still say it whole.
     page.set_viewport_size({"width": 640, "height": 800})
@@ -345,7 +344,7 @@ def test_an_inheritance_tab_reason_names_the_importing_role_its_route_and_the_ot
         _draw_palette(page, theme)
         page.mouse.move(0, 0)
         shot(page, "role_management-cell-reason-importer-%s" % theme)
-        ux.assert_accessible(page, APP, VIEW, "cell-reason-importer-%s" % theme)
+        assert_accessible(page, APP, VIEW, "cell-reason-importer-%s" % theme)
 
 
 # ---------------------------------------------------------------- user management
@@ -371,7 +370,7 @@ def test_the_keyboard_reaches_a_users_last_role_and_cannot_untick_it(users, hold
                       [USERS, theme == "dark"])
         page.mouse.move(0, 0)
         shot(page, "user_management-cell-reason-%s" % theme)
-        ux.assert_accessible(page, APP, users_ui.VIEW, "cell-reason-%s" % theme)
+        assert_accessible(page, APP, users_ui.VIEW, "cell-reason-%s" % theme)
     # A second role frees the first, and Space on it then unticks it.
     inherited.focus()
     page.keyboard.press("Space")

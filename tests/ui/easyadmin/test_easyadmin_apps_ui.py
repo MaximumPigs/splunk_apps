@@ -18,6 +18,7 @@ from splk import ux as splk_ux
 from splk.rest import SplunkError
 from splk.sandbox import new_name
 from easyadmin_panel_sections import expand_panel_sections
+from easyadmin_ui_scan import assert_accessible
 
 APP = "easyadmin"
 VIEW = "app_management"
@@ -3142,7 +3143,7 @@ def test_show_selected_only_passes_the_accessibility_scan_in_both_themes(open_vi
     _object(page, "search", name).locator(".ea-select").check()
     page.locator(SELECTED_ONLY).check()
     expect(page.locator(ROOT + " .ea-filter")).to_be_disabled()
-    splk_ux.assert_accessible(page, APP, VIEW, "apps-selected-only-%s" % theme)
+    assert_accessible(page, APP, VIEW, "apps-selected-only-%s" % theme)
 
 
 def _stub_many_macros(page, count):
