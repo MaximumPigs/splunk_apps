@@ -164,8 +164,8 @@ def test_range(earliest, latest, previous, now, interval):
 # quoted string; or, after ``:``, the rest of the line up to the next separator, so ``Authorization:
 # Bearer abc`` hides both words; or, after ``=``, the run of characters up to the next space or
 # separator. A password may hold a separator too: ``_separator_spans`` hides what stands behind one.
-# Each quoted form stops at its own closing quote and a bare key cannot start inside a word, so the
-# scan stays linear on hostile text.
+# Here each quoted form stops at its own closing quote (_quoted_stop says whether the value goes on behind it) and a
+# bare key cannot start inside a word, so the scan stays linear on hostile text.
 _PAIR_HEAD = (r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
               r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
               r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}))'
@@ -222,6 +222,13 @@ _STOP = (r"[,;&](?=(?:(?<=&)(?:amp|#38|#[xX]26);)?" + _NEXT_FIELD + r")"
 _STOPS = {":": re.compile(r"[\r\n]|" + _STOP), None: re.compile(r"\s|" + _STOP)}
 # What follows the run of a ``}`` or ``]`` that closes something, rather than standing in a password.
 _AFTER_BRACKET = re.compile(r"[,;.]?(?:\s|\Z)|" + _END_TAG + r"|[,;&](?:[{\[]|" + _NEXT_FIELD + ")")
+# What stands behind the closing quote of a value that ends there, the brackets and quotes that close around it read
+# first: white space or the end, what may follow a closed bracket, a string or a field behind a separator, or a field in
+# quotes with none before it. Anything else there is read as the rest of the value: ``"ab"cd``.
+_AFTER_QUOTE = re.compile(r"""(?=(?P<run>[}\])>"'`]*))(?P=run)(?:(?<=\]\]>)|(?<=[}\]])[{\[]|[.:]?(?:\s|\Z)|"""
+                          + _AFTER_BRACKET.pattern + r"""|&(?:\s|\Z)|[,;&]["']|\|""" + _NEXT_FIELD + r""")"""
+                          + r"""|"(?:[^"\\]|\\.){1,200}"\s*[:=]|'(?:[^'\\]|\\.){1,200}'\s*[:=]"""
+                          + r"""|[A-Za-z_][\w.-]{0,199}\s*=\s*["']""")
 # The brackets counted before a name. A ``<`` counts only where a tag can begin.
 _BRACKET = re.compile(r"[{}\[\]>]|<(?=[/?A-Za-z_])")
 _OPENER = {"}": "{", "]": "[", ">": "<"}
@@ -319,6 +326,11 @@ _LINK_END = re.compile(
 # A parameter's value in double quotes, which no URL holds as they are: ``/x?token="abc"``. A quote
 # before one of these characters closes the string the link stands in: ``href="/x?token=" id="a"``.
 _LINK_QUOTED = re.compile(r"""(?P<open>\\?")(?![\s"',:;&)}\]\\])[^"\r\n<>]*?(?P=open)""")
+# The same for what stands behind that quote, and with single quotes or nothing in them: ``/x?token='abc'def``. The rule
+# for links can have hidden a closing single quote with the value: then the mask stands for both.
+_LINK_VALUE = re.compile(r"""'""" + re.escape(MASK) + r"""(?!')|(?P<open>\\?["'])(?:(?!\s|["',:;&)}\]\\<]|[/?]?>)[^\r\n]*?)?(?P=open)""")
+# The end of a tag straight behind a value in quotes, also of one that stands in an attribute's own quotes.
+_TAG_CLOSES = re.compile(r"""["']?[/?]?>""")
 
 
 # A name and its value in two fields of one object, attributes of one tag or elements side by side:
@@ -763,6 +775,26 @@ def _value_stop(text, start, colon, opened):
     return len(text)
 
 
+def _quoted_stop(text, end, colon, opened, reached, link=False):
+    """Where the value in quotes whose closing quote stands before ``end`` ends: there, or, when text that is not
+    clearly something else stands straight behind it, where a value that is not in quotes does. ``reached``: for each
+    kind of pair the furthest such end, so that hostile text is read once. ``link``: the value is a parameter of a
+    link, which its fragment ends too, and which goes at least as far as the rule for links says."""
+    if _AFTER_QUOTE.match(text, end):
+        return end
+    kind = "link" if link else colon
+    if end >= reached.get(kind, 0):
+        # Of a link kept as well: its value can end long before this, at a "#", and there may be many such links.
+        stop = reached["far"] if link and end < reached.get("far", 0) else _value_stop(text, end, colon, opened)
+        if link:
+            reached["far"] = stop
+            stop = next((mark.start() for mark in _LINK_END.finditer(text, end, stop) if mark.group() == "#"), stop)
+            stop = max(stop, _value_end(text, end, None))
+        # A quote, a bracket or the end of a tag behind the value is none of it.
+        reached[kind] = stop if text[end:stop].strip("\"'`)]}/?") else end
+    return reached[kind]
+
+
 def _count_brackets(text, start, end, opened):
     """Bring ``opened``, how many brackets of each kind stand open, from ``start`` to ``end``."""
     for found in _BRACKET.finditer(text, start, end):
@@ -806,9 +838,25 @@ def _separator_spans(text):
 
 def _named_spans(text):
     """``(start, end)`` of the value of every pair of a sensitive name, also of one that stands in the value of
-    another (``Error: password: abc``), which the rules for pairs above step over."""
+    another (``Error: password: abc``), which the rules for pairs above step over, and of a value in quotes that
+    goes on behind its closing quote, a parameter of a link among them."""
     opened = {"{": 0, "[": 0, "<": 0}
+    reached = {}
+    tag_ends = None  # where the tags end, and where the first that ends there began: read when it is first needed
+
+    def closes_tag(begin, end):
+        # Also where a ">" in an attribute before this one closed the tag as the brackets are counted:
+        # ``<r a="1>2" ...``. Only a tag that began before the name, at ``begin``: one within the quotes is part of
+        # the password, ``password="ab<b x="">cd"``.
+        nonlocal tag_ends
+        closes = _TAG_CLOSES.match(text, end)
+        if closes and tag_ends is None:
+            # Of two that end at one place the one read past its quotes comes last, began first, and stays.
+            tag_ends = {place - past: start for start, place in _tag_areas(text) for past in (0, 1)}
+        return closes and tag_ends.get(closes.end() - 1, len(text)) <= begin
+
     at = counted = 0
+    hidden = 0  # the end of what is hidden behind the closing quote of a link's value
     last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
     while at <= last:
         name = _NAME.search(text, at)
@@ -821,9 +869,21 @@ def _named_spans(text):
             if quoted:
                 at = quoted.end()
             continue
-        # With "=", the parameter of a link ends where the rule for links says, and ``xmlns:token="urn:x"``
-        # names a namespace.
+        # With "=", the parameter of a link ends where the rule for links says, unless text stands behind its closing
+        # quote, and ``xmlns:token="urn:x"`` names a namespace.
         if begin and not name.group("colon") and (text[begin - 1] in "?&#" or text.endswith("xmlns:", 0, begin)):
+            quoted = _LINK_VALUE.match(text, at) if text[begin - 1] != ":" else None
+            # One that ends within what is hidden behind an earlier link adds nothing: hostile text has very many.
+            if quoted and quoted.end() >= hidden and not closes_tag(begin, quoted.end()):
+                _count_brackets(text, counted, begin + 1, opened)
+                counted = begin + 1
+                stop = _quoted_stop(text, quoted.end(), None, opened, reached, link=True)
+                if stop > quoted.end():
+                    # Only when more belongs to it: else the closing quote stays, as that rule leaves it.
+                    start = max(quoted.end("open"), at + 1)
+                    kept = text[stop - 1] == text[start - 1]
+                    hidden = hidden if kept else stop
+                    yield start, stop - kept
             continue
         _count_brackets(text, counted, begin + 1, opened)
         match = _PAIR_OR_NONE.match(text, begin)
@@ -832,7 +892,11 @@ def _named_spans(text):
             continue
         start, end = match.span("value")
         if match.group("quoted") is not None:
-            start, end, at = start + 1, end - 1, end
+            # The search goes on behind the quote: a name in what is hidden behind it may have a longer value.
+            quote, at = text[start], end
+            if not closes_tag(begin, end):
+                end = _quoted_stop(text, end, match.group("colon"), opened, reached)
+            start, end = start + 1, end - (text[end - 1] == quote)
         else:
             start += text[start] in "\"'"
             end = at = _value_stop(text, match.end("value"), match.group("colon"), opened)
@@ -891,12 +955,13 @@ def _printed_end(text, start):
 def _whole_spans(text):
     """``(start, end)`` of every list or object behind a sensitive name, also one that is no JSON
     (``{'token': {'a': 'b'}}``), of a string there that Python prints with a prefix or that is never closed, and of
-    every value behind such a name and ``=>``. The rules for pairs stop inside these, and show what follows
-    behind a mask."""
+    every value behind such a name and ``=>``; one in quotes there ends where ``_quoted_stop`` says. The rules for
+    pairs stop inside these, and show what follows behind a mask."""
     if not _WHOLE.search(text):
         return
     yield from _php_spans(text)
     at = 0
+    reached = {}
     printed = 0  # the end of the last of ``_printed_end``: names in it are read, but no such value again
     last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
     while at <= last:
@@ -929,7 +994,13 @@ def _whole_spans(text):
             end = quoted.end() if quoted else len(text)
             if arrow:
                 # What looks like a prefix can be the start of a password: then to where any value ends.
-                at = end = max(end, _value_stop(text, value, ":", {})) if prefix else end
+                at = end
+                if prefix:
+                    at = end = max(end, _value_stop(text, value, ":", {}))
+                else:
+                    # In quotes, it may go on behind the closing one; one never closed ends with the text, and
+                    # stays there.
+                    end = _quoted_stop(text, end, ":", {}, reached)
             if arrow or prefix:
                 yield start, end
             elif not quoted and not name.group("bkey"):

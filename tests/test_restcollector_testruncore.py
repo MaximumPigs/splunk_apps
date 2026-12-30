@@ -272,7 +272,10 @@ def test_a_declared_form_and_a_link_still_end_a_value_at_a_raw_separator():
                                   "password: " + ",'\"" * 300000, "password: " + "</a" * 300000,
                                   "password: ,a" + " " * 1000000, "password: </a" + " " * 1000000,
                                   # And over and over behind many names.
-                                  "{password=a}b " * 70000, "password=, " * 100000], ids=range(16))
+                                  "{password=a}b " * 70000, "password=, " * 100000,
+                                  # Text behind a value in quotes, and a tag of a ">" in an attribute.
+                                  'password: "a"b ' * 27000, 'password => "a"b ' * 24000,
+                                  '<r a=">" password="a">' * 18000], ids=range(19))
 def test_masking_hostile_text_takes_linear_time(text):
     # CPU time, not the clock: a busy host makes a test wait for a core.
     started = time.process_time()
@@ -454,6 +457,216 @@ def test_a_link_whose_sensitive_value_is_in_double_quotes_hides_it(text, shown):
     shown = shown.replace("%s", MASK)
     assert tc.mask_text(text, NONE, "text/plain") == shown
     assert json.loads(tc.mask_text(json.dumps({"v": text}), NONE)) == {"v": shown}
+
+
+@pytest.mark.parametrize("text, shown", [
+    # Text straight behind the closing quote is part of the password: after "=" to the next space, after ":" to
+    # the end of the line.
+    ('got password="Zq81"xYv9 id=5', 'got password="%s id=5'),
+    ("password: 'Zq81'xYv9", "password: '%s"),
+    ('password: "Zq81"xYv9 id=5', 'password: "%s'),
+    ('password: ""xYv9', 'password: "%s'),
+    ('password="Zq81""xYv9" id=5', 'password="%s" id=5'),
+    ('password="Zq81"xY"v9" id=5', 'password="%s" id=5'),
+    ('password="Zq81",xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81";xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81"&xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81"}xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81"]xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81"<xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81">xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81".xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81":xYv9 id=5', 'password="%s id=5'),
+    ('password="Zq81"\ud800xYv9 id=5', 'password="%s id=5'),
+    ('password => "Zq81"xYv9 id=5', 'password =%s'),
+    ('"password" => \'Zq81\'xYv9, "user" => "bob"', '"password" =%s, "user" => "bob"'),
+    ('Error: password: "Zq81"xYv9', 'Error: password: "%s'),
+    ('password: "Zq81"xYv9, user: x', 'password: "%s, user: x'),
+    ('<b>password: "Zq81"xYv9</b>', '<b>password: "%s</b>'),
+    ('GET /x?token="Zq81"xYv9&b=2 HTTP', 'GET /x?token="%s&b=2 HTTP'),
+    ('GET /x?a=1&token="Zq81"xYv9#top HTTP', 'GET /x?a=1&token="%s#top HTTP'),
+    ('{"password":"Zq81"xYv9","user":"bob"}', '{"password":"%s","user":"bob"}'),
+    ('<r password="Zq81"xYv9 id="5"/>', '<r password="%s id="5"/>'),
+    ('<r password="Zq81"x> ok', '<r password="%s> ok'),
+    # A parameter of a link too, whatever stands there and in either quotes.
+    ('GET /x?token="Zq81""xYv9"&b=2 HTTP', 'GET /x?token="%s"&b=2 HTTP'),
+    ('GET /x?token="Zq81"xY"v9"&b=2 HTTP', 'GET /x?token="%s"&b=2 HTTP'),
+    ('GET /x?token=""xYv9&b=2 HTTP', 'GET /x?token="%s&b=2 HTTP'),
+    ('GET /x?token="Zq<81"xYv9&b=2 HTTP', 'GET /x?token="%s&b=2 HTTP'),
+    ('GET /x?token="Zq81"&xYv9 HTTP', 'GET /x?token="%s HTTP'),
+    ('GET /x?token="Zq81"x,y=v9&b=2 HTTP', 'GET /x?token="%s&b=2 HTTP'),
+    ('GET /x?token="Zq81"x&#47;Yv9&b=2 HTTP', 'GET /x?token="%s&b=2 HTTP'),
+    ("GET /x?token='Zq81'>xYv9&b=2 HTTP", "GET /x?token='%s&b=2 HTTP"),
+    ("see https://h/x?token='Zq81';xYv9", "see https://h/x?token='%s"),
+    ('<a href=/x?token="Zq81"xYv9>ok then</a>', '<a href=/x?token="%s>ok then</a>'),
+    # The last quote is the end of another value here, and hidden with it.
+    ('see ?token="Zq81"x/?token=\'c\'Yv9" ok', 'see ?token="%s ok'),
+    # A tag that begins within the quotes is part of the password: its end is not that of a tag the name stands in.
+    ('got token="<input value="">xYv9" ok', 'got token="%s" ok'),
+    ('got password: "Zq81<b x="">xYv9', 'got password: "%s'),
+    ("password='<b x=''>Zq81</b>' id=5", "password='%s</b>' id=5"),
+    ('token="<br clear=""/>xYv9" ok', 'token="%s" ok'),
+    ('got password="Zq81<b x=">xYv9 id=5', 'got password="%s id=5'),
+    ("got password='Zq81<b x='/>xYv9 id=5", "got password='%s id=5"),
+    ('GET /x?token="Zq81<b x=">xYv9 HTTP', 'GET /x?token="%s HTTP'),
+    ('<i a="1"> got token="<input value="">xYv9" ok', '<i a="1"> got token="%s" ok'),
+    ("<i a='1>2'> got password='Zq81<b x=''>xYv9 id=5", "<i a='1>2'> got password='%s id=5"),
+])
+def test_text_straight_behind_the_closing_quote_of_a_password_is_hidden_with_it(text, shown):
+    shown = shown.replace("%s", MASK)
+    assert tc.mask_text(text, NONE, "text/plain") == shown
+    assert json.loads(tc.mask_text(json.dumps({"v": text}), NONE)) == {"v": shown}
+
+
+@pytest.mark.parametrize("text, shown", [
+    # What ends a value in quotes: it is clearly not the rest of the password, and stays readable.
+    ('x password="ab" cd', 'x password="%s" cd'),
+    ('x password="ab"\nuser: bob', 'x password="%s"\nuser: bob'),
+    ('x password: "ab"\r\nnext', 'x password: "%s"\r\nnext'),
+    ('x [{password="ab"}] ok', 'x [{password="%s"}] ok'),
+    ('x password="ab", id=5', 'x password="%s", id=5'),
+    ('x password="ab",id=5', 'x password="%s",id=5'),
+    ('x password="ab";id=5', 'x password="%s";id=5'),
+    ('x password="ab",\'cd\' id=5', 'x password="%s",\'cd\' id=5'),
+    ('x password="ab"&"cd" id=5', 'x password="%s"&"cd" id=5'),
+    ('x password="ab"& more', 'x password="%s"& more'),
+    ('x password="ab"|user="x"', 'x password="%s"|user="x"'),
+    ('x password="ab". Next', 'x password="%s". Next'),
+    ('x password="ab": 5', 'x password="%s": 5'),
+    ('x password="ab") ok', 'x password="%s") ok'),
+    ('x password="ab"/ ok', 'x password="%s"/ ok'),
+    ('x password="ab"user="x"', 'x password="%s"user="x"'),
+    ('x {"password":"ab""user":"bob",}', 'x {"password":"%s""user":"bob",}'),
+    ("x password='ab''user': 5", "x password='%s''user': 5"),
+    ('x \'password="ab"\' was wrong', 'x \'password="%s"\' was wrong'),
+    ('x {"password":"ab"}{"user":"bob"}', 'x {"password":"%s"}{"user":"bob"}'),
+    ('<r password="ab"/> ok', '<r password="%s"/> ok'),
+    ('<r password="ab">ok</r>', '<r password="%s">ok</r>'),
+    ('<r a="1>2" password="ab"/>ok', '<r a="1>2" password="%s"/>ok'),
+    ('<r a="1>2" password="ab">ok</r>', '<r a="1>2" password="%s">ok</r>'),
+    ('<?x token="ab"?><b>ok</b>', '<?x token="%s"?><b>ok</b>'),
+    ('<?x a="1>2" token="ab"?><b>ok</b>', '<?x a="1>2" token="%s"?><b>ok</b>'),
+    ('x <![CDATA[password="ab"]]><b>ok</b>', 'x <![CDATA[password="%s"]]><b>ok</b>'),
+    ('<p>password: "ab"<br>user: bob</p>', '<p>password: "%s"<br>user: bob</p>'),
+    ('<p>password: "ab"</p>', '<p>password: "%s"</p>'),
+    ('x xmlns:token="ab"cd', 'x xmlns:token="ab"cd'),
+    ('x /y?token="ab"&b=2 HTTP', 'x /y?token="%s"&b=2 HTTP'),
+    ('x /y?token="ab". Next', 'x /y?token="%s". Next'),
+    ('x /y?token="ab"&amp;b=2 HTTP', 'x /y?token="%s"&amp;b=2 HTTP'),
+    ('see https://h/y?token="" ok', 'see https://h/y?token="" ok'),
+    ('see https://h/y?token=\\"ab\\"&b=2 ok', 'see https://h/y?token=\\"%s\\"&b=2 ok'),
+    ('x /y?token="ab"#top HTTP', 'x /y?token="%s"#top HTTP'),
+    ('<a href=\'/y?token="ab"\'>ok</a>', '<a href=\'/y?token="%s"\'>ok</a>'),
+    ('<r a="1>2" b=\'/y?token="ab"\'>ok</r>', '<r a="1>2" b=\'/y?token="%s"\'>ok</r>'),
+    ('<r a="1>2" b=\'password="ab"\'>ok</r>', '<r a="1>2" b=\'password="%s"\'>ok</r>'),
+    # The quote closes the attribute the link stands in: the parameter is empty.
+    ('<a href="/y?token=">ok</a><b id="c">ok</b>', '<a href="/y?token=">ok</a><b id="c">ok</b>'),
+    ('<a href="/y?token="/>ok<b id="c">ok</b>', '<a href="/y?token="/>ok<b id="c">ok</b>'),
+])
+def test_what_clearly_follows_a_password_in_quotes_stays_readable(text, shown):
+    assert tc.mask_text(text, NONE, "text/plain") == shown.replace("%s", MASK)
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('<r a="1>2" password="ab">ok</r>', '<r a="1>2" password="%s">ok</r>'),
+    ('<r a="1>2" b=\'password="ab"\'>ok</r>', '<r a="1>2" b=\'password="%s"\'>ok</r>'),
+    # Two tags end at that ">": the one the name stands in counts, not only the one within the quotes.
+    ('<r a="1>2" password="ab<b x=">ok</r>', '<r a="1>2" password="%s">ok</r>'),
+])
+def test_the_end_of_the_tag_a_password_stands_in_ends_it_in_a_json_string_too(text, shown):
+    shown = shown.replace("%s", MASK)
+    assert tc.mask_text(text, NONE, "text/plain") == shown
+    assert json.loads(tc.mask_text(json.dumps({"v": text}), NONE)) == {"v": shown}
+
+
+@pytest.mark.parametrize("around", [
+    "got password=%s id=5", "a\npassword: %s\nid: 5", "password => %s id=5", '"password" => %s, "user" => "bob"',
+    "Error: password: %s", '{"password":%s,"user":"x",}', "{'password': %s, 'user': 'x',}", "<b>password: %s</b>",
+    "GET /x?a=1&token=%s&b=2 HTTP", "GET /x?token=%s HTTP", "see https://h/x?token=%s"])
+def test_no_mark_behind_the_closing_quote_shows_the_rest_of_a_password(around):
+    # Each mark in each place: a mark that ends a value in one of them only would show the rest of it there.
+    for quote in "\"'":
+        for behind in ["%s"] + [mark + "%s" for mark in ",;&}]<>.:"] + [quote + "%s" + quote, "xY" + quote + "%s" + quote]:
+            text = around % (quote + "Zq81" + quote + behind % "xYv9")
+            for shown in (tc.mask_text(text, NONE, "text/plain"), tc.mask_text(json.dumps({"v": text}), NONE)):
+                assert "Zq81" not in shown and "xYv9" not in shown, (text, shown)
+
+
+def test_a_password_in_quotes_behind_one_with_text_behind_it_is_hidden_too():
+    # The search for names goes on behind the closing quote, not behind the text hidden with it.
+    shown = tc.mask_text('x password=\'x\'password: "SEC1 SEC2"', NONE, "text/plain")
+    assert "SEC" not in shown, shown
+
+
+@pytest.mark.parametrize("text", ['see ?token="a"b/password="c"Zq81#xYv9 z', 'see ?token="a"b/password:"c"Zq81 xYv9'])
+def test_a_password_behind_a_link_goes_on_past_where_the_link_ends(text):
+    # Where the link's value ends is kept for the next link, and is no end for a pair of another kind.
+    shown = tc.mask_text(text, NONE, "text/plain")
+    assert "Zq81" not in shown and "xYv9" not in shown, shown
+
+
+def test_a_link_within_the_quotes_of_an_earlier_one_that_ends_there_is_still_looked_at():
+    # The first value ends at its closing quote, so nothing is hidden for the links within it.
+    text = "&#47;&password='Zq81#token=\\\"&amp;&token=\\\"#<a href=\\\"&xYv9'#token=\\\"ab"
+    shown = json.loads(tc.mask_text(json.dumps({"m": text}), NONE))["m"]
+    assert "Zq81" not in shown and "xYv9" not in shown, shown
+
+
+def test_a_link_within_what_is_hidden_behind_an_earlier_one_is_not_looked_at_again(monkeypatch):
+    # Counted, not timed: hostile text of nothing but such links took longer for each of them.
+    looked, real = [], tc._quoted_stop
+
+    def counted(text, end, *rest, **more):
+        if len(text) > 100:
+            looked.append(end)
+        return real(text, end, *rest, **more)
+    monkeypatch.setattr(tc, "_quoted_stop", counted)
+    assert tc.mask_text("see " + '?token="a"b' * 50, NONE, "text/plain") == 'see ?token="%s' % MASK
+    assert len(looked) == 1, looked
+
+
+def test_the_tags_of_a_text_are_looked_through_once_however_many_passwords_stand_in_them(monkeypatch):
+    # Counted, not timed: once a password would be a time that grows with the square of the text.
+    looked, real = [], tc._tag_areas
+
+    def counted(text):
+        looked.append(text)
+        return real(text)
+    monkeypatch.setattr(tc, "_tag_areas", counted)
+    counts = []
+    for tags in (2, 50):
+        del looked[:]
+        tc.mask_text('<r a=">" password="a">' * tags, NONE, "text/plain")
+        counts.append(len(looked))
+    assert counts[0] == counts[1] > 0, counts
+    # And not once more for a value in quotes with no end of a tag behind it.
+    counts = []
+    for value in ('ab', '"ab"'):
+        del looked[:]
+        tc.mask_text("see password=%s ok" % value, NONE, "text/plain")
+        counts.append(len(looked))
+    assert counts[0] == counts[1], counts
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('password: "a"b ' * 50, 'password: "%s'),
+    ('see ' + '?token="a"b' * 50, 'see ?token="%s'),
+    # A "#" ends the value of each: what lies behind it is still looked through once.
+    ('see ' + '?token="a"b#' * 50, 'see ' + '?token="%s#' * 50),
+])
+def test_a_line_of_passwords_with_text_behind_them_is_looked_through_once(monkeypatch, text, shown):
+    # Each of them ends at the end of the line: looking for it from each would read the line once a password.
+    looked = []
+    real = tc._value_stop
+
+    def counted(text, start, *rest):
+        # The line itself: what stands between two of its quotes is also read, as a short text of its own.
+        if len(text) > 100:
+            looked.append(start)
+        return real(text, start, *rest)
+    monkeypatch.setattr(tc, "_value_stop", counted)
+    assert tc.mask_text(text, NONE, "text/plain") == shown.replace("%s", MASK)
+    assert len(looked) == 1, looked
 
 
 @pytest.mark.parametrize("text, shown", [

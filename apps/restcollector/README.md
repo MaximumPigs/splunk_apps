@@ -1113,7 +1113,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
-   space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
+   space; a value in quotes, to its closing quote, or further when text is glued to that quote, see below); a
+   query string's `;` separates fields as `&` does.
    Every such name counts, also one that follows another on the same line (`Error: password: abc` is
    shown as `Error: password: ********`), and one nested in another in several lines of JSON or in
    JSON that is not quite valid. In a tag, so does an attribute of such a name, with a namespace
@@ -1152,6 +1153,28 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    in the places above (`{password: ab} cd}` is shown as `{password: ********} cd}`).
    A value on the line after its name is shown, unless the name is in double quotes and followed by
    `:`, as in JSON, or is followed by `=>` (for a name in square brackets, only as `var_dump` prints it).
+
+   A value in quotes ends at its closing quote when what stands straight behind that quote is clearly
+   something else:
+
+   - a space, a line break or the end of the text, also after a `.`, `:`, `,`, `;` or `&`;
+   - another field or a quoted text after `,`, `;` or `&`, or another field after `|`, as in
+     `password="abc",user=bob`;
+   - `]]>`, one closing bracket and then an opening one (`}{`), a closing tag or `<br>`;
+   - the end of the tag it stands in, as in `<r password="abc"/>`;
+   - a field with no separator before it: a name in quotes with its `:` or `=`, or a bare name with `=`
+     and a value in quotes (`password="abc"user="bob"`).
+
+   Closing brackets and quotes may stand before the first four, as in `f(password="abc") ok`. Anything
+   else there is taken for the rest of a password that begins with a quote, and is hidden with it, as
+   far as a value without quotes goes: after `=`, to the next space; after `:` or `=>`, to the end of
+   the line; in both, no further than the places in the list for values without quotes above. When
+   nothing but closing brackets, quotes, `/` and `?` stands between the closing quote and that place, it
+   stays shown. So
+   `password="abc"def id=5` is shown as `password="******** id=5`, and `password: 'abc'def` as
+   `password: '********`. That hides harmless text glued to a quote too: `password: "abc"<i>note</i>` is
+   shown as `password: "********</i>`. Text after a space is not part of the value and is shown:
+   `password: "abc" def` is shown as `password: "********" def`.
 
    In text that is neither JSON nor a form (and in XML carried inside JSON, see below), all that an
    XML element of a sensitive name holds is one `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
@@ -1252,7 +1275,10 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
    that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
    with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing
-   quote instead. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
+   quote instead. In a request body and a sample record, text glued behind the closing quote of such a
+   value, or of one in single quotes, is hidden with it as described above, though never past a `#`:
+   `GET /x?token="abc"def&page=2` is shown as `GET /x?token="********&page=2`, and `GET /x?token="abc"&flag`
+   as `GET /x?token="********`. In a message or note, text behind a closing double quote is shown. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
    a `Link` header shows among the response's headers; the same header captured into a record
    (`capture_response_headers`) is hidden in the sample.
 

@@ -444,6 +444,8 @@ WRITINGS = {
     "plain": (PLAIN, HEAD, TAIL),
     "double-quoted": ('"%s"' % PLAIN, HEAD, TAIL),
     "single-quoted": ("'%s'" % PLAIN, HEAD, TAIL),
+    "double-quoted, text behind": ('"%s"%s' % (HEAD, TAIL), HEAD, TAIL),
+    "single-quoted, text behind": ("'%s'%s" % (HEAD, TAIL), HEAD, TAIL),
     "spaced": (HEAD + " mid " + TAIL, HEAD, TAIL),
     "own line": ("\n  %s\n" % PLAIN, HEAD, TAIL),
     "starting with &": ("&" + PLAIN, HEAD, TAIL),
@@ -557,9 +559,11 @@ EXCEPTIONS["key: value", "own line"] = (TEXTS, ONE_LINE)
 EXCEPTIONS["key: value in a JSON string", "own line"] = (TEXTS, ONE_LINE)
 for container in ("key: value", "key=value", "key: value in a JSON string"):
     EXCEPTIONS[container, "looks like another field"] = (TEXTS, LOOKS_LIKE_A_FIELD)
-for writing in ("double-quoted", "holding a double quote"):
-    for container in ("XML attribute", "tag pair"):
-        EXCEPTIONS[container, writing] = (TEXTS, NOT_XML)
+for writing in ("double-quoted", "double-quoted, text behind"):
+    EXCEPTIONS["tag pair", writing] = (TEXTS, NOT_XML)
+EXCEPTIONS["tag pair", "holding a double quote"] = (TEXTS, NOT_XML)
+for container in ("query string", "link"):
+    EXCEPTIONS[container, "double-quoted, text behind"] = (("message",), NOT_IN_A_LINK)
 
 
 def shown_in(place, text, content_type):
