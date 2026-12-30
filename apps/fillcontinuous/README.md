@@ -370,7 +370,7 @@ show the bin.
 
 Rows that are all in one time bucket (one time, or times less than a
 microsecond apart, as far as the stored `_time` can show it: at today's dates
-0.9 microseconds reads as a whole one) need no span to be complete, as every
+0.9 microseconds can read as a whole one) need no span to be complete, as every
 series already has its row there.
 From 1.1.38, with `span=` left out and no `start=` or `end=`, they come back
 with their values unchanged and no row added, `marker` set to `0` on each row

@@ -372,3 +372,16 @@ def test_the_published_texts_say_added_rows_between_events_leave_those_fields_em
     text = _flat(path).replace("`", "")
     assert "Splunk's own event fields" in text, path
     assert "hold the fill value in fields such as index and source" not in text, path
+
+
+def test_the_readme_says_times_under_a_microsecond_apart_only_can_read_as_two_buckets():
+    """Item 470: pairs 0.9 us apart are read either way, as the stored _time falls."""
+    from fillcontinuous_core import fill
+    counts = set()
+    for nanos in range(0, 2000000, 1000):
+        times = ["1767225600.%09d" % nanos, "1767225600.%09d" % (nanos + 900)]
+        counts.add(fill([{"_time": moment, "host": "a"} for moment in times],
+                        ["host"]).bucket_count)
+    assert counts == {1, 2}
+    text = _flat(("apps", "fillcontinuous", "README.md"))
+    assert "0.9 microseconds can read as a whole one" in text
