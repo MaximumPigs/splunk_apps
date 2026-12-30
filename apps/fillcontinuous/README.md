@@ -147,6 +147,19 @@ with a space, say) after the options instead, quoted:
 it holds a comma, and it may sit in a list with others:
 `fillcontinuous span=1h by "Region, Zone", host`.
 
+From 1.1.41 a quoted name may hold an equals sign too: `by "a=b"` groups by the
+field `a=b`, where earlier versions stopped with `Unrecognized option`. The
+quotes must take in the first equals sign, and when `by` is written the name goes
+after it: `a="b"`, or `"a=b"` before `by`, is read as an option. One exception: a
+name whose part before its first `=` is one of the command's options (`end=x`,
+say), those every Splunk Python SDK command takes included (`record=x`,
+`logging_level=x`), is read as that option, quoted or not. Rename such a field
+around the command:
+
+```spl
+| rename "end=x" as endx | fillcontinuous span=1h by endx | rename endx as "end=x"
+```
+
 When an option is refused, the error names it and says what it accepts, with an
 example: the range of a whole number, the form of an epoch time, the characters
 of a field name. If several are wrong, the first is reported.
@@ -533,10 +546,12 @@ them too.
   `by "Region, Zone"` groups by the single field `Region, Zone`; 1.1.17 split it
   at the comma and refused both halves, and earlier versions merged every series
   and filled the real field with 0. A comma outside the quotes still separates
-  names, so `by "Cost Center", host` is two fields. Only double quotes group a
-  name: single quotes are part of it. Splunk keeps them on the arguments, so
-  `by 'Cost Center'` is read as the two names `'Cost` and `Center'`, which no
-  row has. From 1.1.19 that refusal says so, with the name to type instead
+  names, so `by "Cost Center", host` is two fields. A quoted name that holds an
+  equals sign is one field too, with one exception (see Syntax). Only double
+  quotes group a name: single quotes are part of it. Splunk keeps them on the
+  arguments, so `by 'Cost Center'` is read as the two names `'Cost` and
+  `Center'`, which no row has. From 1.1.19 that refusal says so, with the name to
+  type instead
   (`Single quotes do not group a name. Use double quotes: by "Cost Center".`),
   in place of the spelling advice.
 - **A group-by field that no row has is refused.** From 1.1.17 `by hots` (or
@@ -544,8 +559,8 @@ them too.
   that names the field and, when one is close, the real one
   (`hots (did you mean host?)`). Every such field is named in the one message;
   when one has no close match, the error lists the fields the rows do have. A
-  name that holds a comma or a space is shown in double quotes, as it has to be
-  typed (`"Region, Zon" (did you mean "Region, Zone"?)`).
+  name that holds a comma, a space or an equals sign is shown in double quotes,
+  as it has to be typed (`"Region, Zon" (did you mean "Region, Zone"?)`).
   Earlier versions ran, merged every series into one and filled the real `host`
   column with the fill value; a search that relied on that now needs its field
   name corrected. Only rows with a numeric `_time` count, as they are the rows

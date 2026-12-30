@@ -44,9 +44,11 @@ from fillcontinuous_core import (
     parse_field_list,
     parse_field_name,
     parse_limit,
+    no_group_field_message,
     parse_range_bound,
     parse_span,
     parse_splunk_tz,
+    quoted_equals_args,
     search_bound,
     is_bare_file_name,
     refused_options_message,
@@ -2115,6 +2117,41 @@ def test_parse_field_list_refuses_a_bad_entry(value):
     assert "letters, digits" in text and 'by "Cost Center"' in text
 
 
+@pytest.mark.parametrize("value,named", [
+    ("end=x", "end"), ("host, record=1", "record"), ("span=" + "\u65e5" * 300, "span"),
+    ("logging_configuration=" + "z" * 300, "logging_configuration"),
+])
+def test_by_with_an_options_name_is_told_to_rename_not_to_quote(value, named):
+    # by "end=x" would be read as the end= option, so that advice cannot help.
+    options = ("end", "span", "record", "logging_configuration")
+    text = _refusal(parse_field_list, value, options)
+    assert text.startswith("fillcontinuous by= cannot use the field name %s=" % named), text
+    assert "reads as the %s= option" % named in text, text
+    assert text.endswith("Rename the field before this command and group by the new name."), text
+    assert "Cost Center" not in text, text
+    assert len(text.encode("utf-8")) <= 255, (len(text.encode("utf-8")), text)
+
+
+@pytest.mark.parametrize("value", ["a=b", "endx=1", "End=x", "=end", "end"  " x"])
+def test_by_with_any_other_name_is_still_told_to_quote_it(value):
+    text = _refusal(parse_field_list, value, ("end",))
+    assert 'by "Cost Center"' in text, text
+
+
+@pytest.mark.parametrize("value", ["end=x", "span=" + "\u65e5" * 300,
+                                   "logging_configuration=" + '"' * 300])
+def test_no_group_field_names_the_quoted_name_read_as_an_option_and_fits(value):
+    text = no_group_field_message(value)
+    assert "was read as the %s= option" % value.partition("=")[0] in text, text
+    assert text.endswith("rename it before this command."), text
+    assert len(text.encode("utf-8")) <= 255, (len(text.encode("utf-8")), text)
+
+
+def test_no_group_field_without_such_a_name_gives_the_example():
+    text = no_group_field_message()
+    assert text.endswith("for example: fillcontinuous span=1h by host, sourcetype"), text
+
+
 def test_shown_cuts_and_cleans_a_value():
     assert shown("abc") == "abc"
     assert shown("a\nb\x00c") == "a?b?c"
@@ -2833,6 +2870,72 @@ def test_names_with_long_quoted_candidates_still_fit_what_splunkd_shows():
         check_group_fields_present(["zzzz"], set(), names)
     assert len(str(caught.value)) <= 255
     assert str(caught.value).endswith(".")
+
+
+def _quoted(*raw):
+    return quoted_equals_args([unquoted(word) for word in raw], list(raw))
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (('by', '"a=b"'), {"a=b"}),
+    (('"a=b"',), {"a=b"}),
+    (('by', '"a="b'), {"a=b"}),                 # the first = decides, not the quotes around b
+    (('by', 'a=b'), set()),
+    (('by', 'a="b=c"'), set()),                 # only the second = is quoted
+    (('by', '"a"=b'), set()),
+    (('by', 'host'), set()),
+    (('"a=b"', 'by', 'host'), set()),           # before by, where options stand
+    (('"a=b"', 'BY', 'host'), set()),
+    (('"a=b"', '" by "', 'host'), set()),
+    (('by', '"a=b"', 'a=b'), set()),            # typed both ways
+    (('"a=b"', 'by', '"a=b"'), set()),
+    (('"c=d"', 'by', '"a=b"'), {"a=b"}),
+])
+def test_quoted_equals_args_are_those_whose_first_equals_was_quoted(raw, expected):
+    assert _quoted(*raw) == expected
+
+
+def test_bare_field_tokens_falls_back_on_a_word_that_is_not_text():
+    assert bare_field_tokens(["1"], [1], ["1"]) is None
+
+
+def test_quoted_equals_args_accepts_a_leading_command_name_in_raw_args():
+    assert quoted_equals_args(["by", "a=b"], ["fillcontinuous", "by", '"a=b"']) == {"a=b"}
+
+
+@pytest.mark.parametrize("args,raw", [
+    (None, None),
+    (["a=b"], None),
+    (["a=b"], '"a=b"'),
+    (["a=b"], []),
+    (["by", "a=b"], ['"a=b"']),
+    (["a=b"], ['"c=d"']),
+    (["a=b"], [1]),
+    ([1], ['"a=b"']),
+])
+def test_quoted_equals_args_is_empty_when_the_lists_do_not_line_up(args, raw):
+    assert quoted_equals_args(args, raw) == frozenset()
+
+
+def test_bare_field_tokens_keeps_the_names_with_equals_it_is_told_are_fields():
+    args = ["span=1h", "by", "a=b"]
+    raw = ["span=1h", "by", '"a=b"']
+    assert bare_field_tokens(args, raw, ["by", "a=b"], {"a=b"}) == ["by", '"a=b"']
+    assert bare_field_tokens(args, raw, ["by"]) == ["by"]
+    assert bare_field_tokens(args, raw, ["by", "a=b"]) is None
+
+
+def test_a_field_name_with_an_equals_sign_is_shown_as_it_must_be_typed():
+    text = _group_refusal(["a=c"], ["a=b", "count"])
+    assert text.startswith('fillcontinuous cannot group by "a=c" (did you mean "a=b"?): '), text
+    assert 'The rows have: "a=b", count.' in _group_refusal(["zzzz"], ["a=b", "count"])
+
+
+def test_a_long_field_name_with_an_equals_sign_fits_what_splunkd_shows():
+    long = "a=" + "\u65e5" * 300
+    text = _group_refusal([long], ["a=" + "\u65e5" * 299, "count"])
+    assert len(text.encode("utf-8")) <= 255, text
+    assert text.endswith("."), text
 
 
 def test_split_field_token_trims_a_long_run_of_spaces_in_linear_time():

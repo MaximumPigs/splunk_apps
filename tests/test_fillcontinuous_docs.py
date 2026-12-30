@@ -385,3 +385,27 @@ def test_the_readme_says_times_under_a_microsecond_apart_only_can_read_as_two_bu
     assert counts == {1, 2}
     text = _flat(("apps", "fillcontinuous", "README.md"))
     assert "0.9 microseconds can read as a whole one" in text
+
+
+def test_a_quoted_name_that_starts_like_an_option_is_that_option_as_the_readme_says():
+    """The one quoted name with = that is not a field: README, Syntax (#482)."""
+    import types
+
+    from splunklib.searchcommands.decorators import Option
+
+    text = " ".join(read("apps", "fillcontinuous", "README.md").split())
+    assert "before its first `=` is one of the command's options" in text
+    assert '| rename "end=x" as endx | fillcontinuous span=1h by endx | rename endx as "end=x"' in text
+
+    cls = fillcontinuous.FillContinuousCommand
+    names = sorted({name for klass in cls.__mro__ for name, value in vars(klass).items()
+                    if isinstance(value, Option)})
+    assert {"span", "by", "record", "logging_level"} <= set(names), names
+    for name in names + ["nosuchoption"]:
+        command = cls()
+        command.options.reset()
+        arg = "%s=x" % name
+        command._metadata = types.SimpleNamespace(searchinfo=types.SimpleNamespace(
+            args=["by", arg], raw_args=["by", '"%s"' % arg]))
+        command._protocol_v2_option_parser(arg)
+        assert (arg in command._equals_fields) == (name == "nosuchoption"), name

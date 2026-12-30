@@ -36,7 +36,7 @@ Tag search examples as ```spl - the listing page highlights it. Every code
 block here is SPL; if you add a shell snippet, leave it untagged, since only
 spl is confirmed supported and an unrecognised tag is a risk for no benefit.
 
-Last reviewed against app version 1.1.40.
+Last reviewed against app version 1.1.41.
 
 
 ===============================================================================
@@ -188,7 +188,9 @@ fillcontinuous [span=<span>] [fillvalue=<string>] [marker=<field>]
 | `maxrows` | `1000000` | Ceiling on rows produced, which is buckets multiplied by series. A whole number from 1 to 1000000: can be lowered, not raised. |
 
 The `by` keyword is optional, and field lists may be separated by commas or
-spaces.
+spaces. A field name with a space, comma or equals sign goes in double quotes
+(`by "a=b"`); one that starts like an option, such as `end=x`, has to be
+renamed first.
 
 ### Examples
 
@@ -511,6 +513,9 @@ know which fields identify a series:
 ```spl
 | fillcontinuous span=1h by host, sourcetype
 ```
+
+When the error goes on to say that a name "was read as" an option, a field such
+as `end=x` was meant: rename it before this command and group by the new name.
 
 **"Span '5mon' is not a calendar span Splunk's bin makes"**
 

@@ -1688,6 +1688,73 @@ def test_a_single_quoted_group_by_name_is_refused_with_the_double_quote_advice(
         assert banned not in text, text
 
 
+# ---------------------------------------------------------------------------
+# A quoted group-by name that holds an equals sign (#482)
+# ---------------------------------------------------------------------------
+
+def _rows_with_an_equals_field(second="x"):
+    """Rows at T0 and T0+2h with the field a=b. eval refuses that name; rename takes it."""
+    return (
+        "| makeresults count=2 | streamstats count as n "
+        "| eval _time=%d + if(n==2, 7200, 0), v=if(n==1, \"x\", \"%s\"), host=\"h\", count=1 "
+        "| rename v as \"a=b\" | fields - n" % (T0, second))
+
+
+@pytest.mark.parametrize("by", [
+    'by "a=b"', 'by "a=b", host', 'by host, "a=b"', 'by "a=b" host', 'by host,"a=b"', '"a=b"',
+    # An option quoted whole is still the option, also beside such a name.
+    '"span=1h" by "a=b"',
+])
+def test_a_quoted_group_by_name_with_an_equals_sign_is_a_field(search, by):
+    """Refused as an unknown option "a" until 1.1.41."""
+    rows = search(
+        _rows_with_an_equals_field() + " | fillcontinuous span=1h %s "
+        "| eval epoch=_time | table epoch \"a=b\" host count" % by)
+    assert [(int(float(r["epoch"])), r["a=b"], r["count"]) for r in rows] == [
+        (T0, "x", "1"), (T0 + 3600, "x", "0"), (T0 + 7200, "x", "1")], rows
+    # Not grouped by, host is a value column here, so the added row has fillvalue.
+    assert [r.get("host", "") for r in rows] == ["h", "h" if "host" in by else "0", "h"], rows
+
+
+def test_each_value_of_a_field_with_an_equals_sign_is_its_own_series(search):
+    rows = search(
+        _rows_with_an_equals_field("y") + " | fillcontinuous span=1h by \"a=b\" "
+        "| eval epoch=_time | table epoch \"a=b\" count")
+    assert _series_grid(rows, "a=b") == {
+        (T0, "x"): "1", (T0, "y"): "0", (T0 + 3600, "x"): "0", (T0 + 3600, "y"): "0",
+        (T0 + 7200, "x"): "0", (T0 + 7200, "y"): "1"}, rows
+
+
+def test_a_quoted_fillvalue_with_an_equals_sign_is_still_the_value(search):
+    rows = search(
+        _rows_with_an_equals_field() + " | fillcontinuous span=1h fillvalue=\"x=y\" by \"a=b\" "
+        "| eval epoch=_time | table epoch \"a=b\" count")
+    assert [r["count"] for r in rows] == ["1", "x=y", "1"], rows
+
+
+@pytest.mark.parametrize("command,said", [
+    ('span=1h by "a=c"', 'cannot group by "a=c" (did you mean "a=b"?)'),
+    ('span=1h "maxbucket=10" by "a=b"', "maxbucket=10 (did you mean maxbuckets?)"),
+    ('span=1h maxbucket="10" by "a=b"', "maxbucket=10 (did you mean maxbuckets?)"),
+    ("span=1h by a=b", "Unrecognized option: a=b."),
+    ('span=1h by=end=x', "it reads as the end= option, quoted or not."),
+    ('span=1h by "end=x"', '"end=x" was read as the end= option, quoted or not.'),
+])
+def test_an_equals_sign_that_names_no_field_is_refused_with_what_to_type(splunk, command, said):
+    text = _error_text(splunk, _rows_with_an_equals_field() + " | fillcontinuous %s" % command)
+    assert said in _command_message(text), text
+    for banned in ("Traceback", "exited unexpectedly"):
+        assert banned not in text, text
+
+
+def test_the_readmes_rename_for_a_name_like_an_option_runs_as_written(search):
+    rows = search(
+        _rows_with_an_equals_field() + " | rename \"a=b\" as \"end=x\" "
+        "| rename \"end=x\" as endx | fillcontinuous span=1h by endx "
+        "| rename endx as \"end=x\" | eval epoch=_time | table epoch \"end=x\" count")
+    assert [(r["end=x"], r["count"]) for r in rows] == [("x", "1"), ("x", "0"), ("x", "1")], rows
+
+
 def test_a_single_quoted_name_no_row_has_gets_the_general_example(splunk):
     text = _error_text(splunk, SPARSE + " | fillcontinuous span=1h by 'Cost Center'")
     assert 'Use double quotes: by "Cost Center"' in text, text
@@ -2391,6 +2458,17 @@ def test_a_group_by_field_no_event_has_is_still_refused_by_name(splunk):
     text = _error_text(splunk, _events() + " | fillcontinuous span=1h by zzzz | stats count")
     assert "cannot group by zzzz" in text, text
     assert "no row with a _time has that field" in text, text
+
+
+@pytest.mark.parametrize("events", [
+    _events() + " | rename widget as \"a=b\"",
+    "search index=_internal sourcetype=splunkd earliest=-1h@h latest=@h "
+    "| head 500 | rename component as \"a=b\"",
+])
+def test_a_quoted_name_with_an_equals_sign_stays_on_events(search, events):
+    """The name goes to splunkd in the command's required fields."""
+    rows = search(events + " | bin _time span=1h | fillcontinuous span=1h by \"a=b\" | tail 1")
+    assert len(rows) == 1 and rows[0].get("a=b"), rows
 
 
 def test_a_quoted_name_with_a_comma_is_asked_for_as_one_field(search):
