@@ -1747,6 +1747,33 @@ def test_an_equals_sign_that_names_no_field_is_refused_with_what_to_type(splunk,
         assert banned not in text, text
 
 
+# Splunk leaves single quotes on the arguments and splits at the spaces and
+# commas inside them; the comma is lost, so only a whole name can be shown (#484).
+_QUOTE = " Single quotes do not group a name. Use double quotes: by %s."
+
+
+@pytest.mark.parametrize("command,message", [
+    ("by 'a=b'", "'a=b'." + _QUOTE % '"a=b"'),
+    ("by host, 'a=b'", "'a=b'." + _QUOTE % '"a=b"'),
+    ("'a=b'", "'a=b'." + _QUOTE % '"a=b"'),
+    ("by 'a=b c'", "'a=b." + _QUOTE % '"Cost Center"'),
+    ("by 'a=b, c=d'", "'a=b, c=d'." + _QUOTE % '"Cost Center"'),
+    ("by 'end=x'", "'end=x' (did you mean end?). To group by a field of that name, "
+     "rename it before this command: in double quotes too it is read as the end= option."),
+    ("'maxbucket=10' by host",
+     "'maxbucket=10' (did you mean maxbuckets?). fillcontinuous takes these options: "
+     "span, fillvalue, marker, start, end, maxbuckets, maxrows, by."),
+    ("by 'maxbucket=10'",
+     "'maxbucket=10' (did you mean maxbuckets?)." + _QUOTE % '"maxbucket=10"'),
+])
+def test_a_single_quoted_name_with_an_equals_sign_is_told_to_use_double_quotes(
+        splunk, command, message):
+    text = _error_text(
+        splunk, _rows_with_an_equals_field() + " | fillcontinuous span=1h %s" % command)
+    head = "Unrecognized options: " if "c=d" in command else "Unrecognized option: "
+    assert _command_message(text).rstrip() == head + message, text
+
+
 def test_the_readmes_rename_for_a_name_like_an_option_runs_as_written(search):
     rows = search(
         _rows_with_an_equals_field() + " | rename \"a=b\" as \"end=x\" "

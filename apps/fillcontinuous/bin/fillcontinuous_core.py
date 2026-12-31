@@ -86,6 +86,7 @@ __all__ = [
     "refused_options_message",
     "shown",
     "shown_field",
+    "single_quoted_equals_args",
     "span_text",
     "split_field_token",
     "too_many_buckets_message",
@@ -397,6 +398,29 @@ def quoted_equals_args(args, raw_args):
     return frozenset(quoted - plain)
 
 
+def single_quoted_equals_args(args):
+    """The arguments that are, or are part of, a single-quoted name holding ``=``.
+
+    Splunk keeps single quotes on and splits at the spaces and commas inside
+    them, so ``'a=b'`` arrives whole and ``'Cost a=b'`` as ``'Cost`` and
+    ``a=b'``. Of a quote never closed, only the text that carries it counts, as
+    in ``_quoted_runs``. Texts are returned, for the reason quoted_equals_args
+    gives, and a text also typed before the ``by`` keyword is left out, as
+    there: options stand there. In ``'a'=b`` the ``=`` is outside the quotes:
+    an option.
+    """
+    if not isinstance(args, (list, tuple)) or not all(isinstance(x, str) for x in args):
+        return frozenset()
+    keyword = next((i for i, arg in enumerate(args) if arg.strip().lower() == "by"), -1)
+    names = args[keyword + 1:]
+    pieces = {arg for arg in names if arg.startswith("'")}
+    for run in _quoted_runs(names):
+        pieces.update(run)
+    return frozenset(
+        arg for arg in pieces.difference(args[:keyword + 1])
+        if "=" in arg and not (arg.startswith("'") and arg[1:].partition("=")[0].endswith("'")))
+
+
 def bare_field_tokens(args, raw_args, fieldnames, equals_fields=frozenset()):
     """The text of each bare word in ``fieldnames`` as typed, or None to fall back.
 
@@ -443,13 +467,18 @@ def refused_options_message(refused, valid, also=()):
     """The one error for options the command does not take or will not accept.
 
     ``refused`` is a list of ``(kind, name, value)``: kind ``"unknown"`` for a
-    name the command has no option for, ``"illegal"`` for a name it has with a
-    value that is not accepted. ``valid`` is the option names to offer, in the
+    name the command has no option for, ``"single"`` for such a name that is
+    part of a single-quoted name holding ``=``, ``"illegal"`` for a name it has
+    with a value that is not accepted. ``valid`` is the option names to offer, in the
     order they are documented; ``also`` are names it takes but does not list
     (such as splunklib's own ``logging_level``), which may still be
     suggested. splunklib's own text is only "Unrecognized
     option: name=value", which neither says what the command does take nor
     notices a slip of one letter.
+
+    When every unknown name is of the ``"single"`` kind, the advice on quoting
+    takes the place of the list of options (``_single_quoted_message``);
+    beside another unknown name they are reported with it, under the list.
 
     Unknown names are reported before illegal values, as the command's other
     refusals report only the first wrong option: both in one message would not
@@ -461,7 +490,9 @@ def refused_options_message(refused, valid, also=()):
     ``write_error`` as a format *argument*: splunklib renders messages with
     str.format, so a brace in it would raise if it were the template.
     """
-    unknown = [item for item in refused if item[0] == "unknown"]
+    unknown = [item for item in refused if item[0] in ("unknown", "single")]
+    if unknown and all(item[0] == "single" for item in unknown):
+        return _single_quoted_message(unknown, valid, also)
     if unknown:
         lowered = {name.lower(): name for name in list(valid) + list(also)}
         parts = []
@@ -487,6 +518,36 @@ def refused_options_message(refused, valid, also=()):
             parts.append(part)
         head = "Illegal value%s: " % ("s" if len(parts) > 1 else "")
         tail = "."
+    return head + _fitted(parts, _MESSAGE_BYTES - _size(head) - _size(tail)) + tail
+
+
+def _single_quoted_message(refused, valid, also):
+    """The error when every unknown option is part of a single-quoted name.
+
+    What the person lacks is the quoting, not the list of options. A text that
+    opens the quote still gets the closest option's name when one is close, as it
+    may be a misspelt option after all. When the part before its first ``=`` is an
+    option's name, double quotes would be read as that option too, so the
+    advice is to rename the field. The first text decides the advice.
+    """
+    names = list(valid) + list(also)
+    parts = []
+    for _, name, value in refused:
+        part = shown("%s=%s" % (name, value))
+        close = name.startswith("'") and difflib.get_close_matches(name[1:].lower(), names, n=1)
+        if close:
+            part += " (did you mean %s?)" % close[0]
+        parts.append(part)
+    head = "Unrecognized option%s: " % ("s" if len(parts) > 1 else "")
+    option = refused[0][1][1:]
+    if refused[0][1].startswith("'") and option in names + ["record"]:
+        advice = (" To group by a field of that name, rename it before this command: "
+                  "in double quotes too it is read as the %s= option." % option)
+    else:
+        base = _size(head + parts[0] + _more(len(parts) - 1) + ".")
+        advice = _quote_advice(["%s=%s" % refused[0][1:]], (),
+                               lambda form: base + _size(form) <= _MESSAGE_BYTES)
+    tail = "." + advice
     return head + _fitted(parts, _MESSAGE_BYTES - _size(head) - _size(tail)) + tail
 
 
@@ -2014,6 +2075,8 @@ def _quoted_runs(group_fields):
                 runs.append([first] + names[index:end + 1])
                 index = end + 1
                 break
+        else:
+            break       # nothing closes this one, so no later one is closed either
     return runs
 
 

@@ -50,6 +50,7 @@ from fillcontinuous_core import (
     parse_splunk_tz,
     quoted_equals_args,
     search_bound,
+    single_quoted_equals_args,
     is_bare_file_name,
     refused_options_message,
     shown,
@@ -2936,6 +2937,114 @@ def test_a_long_field_name_with_an_equals_sign_fits_what_splunkd_shows():
     text = _group_refusal([long], ["a=" + "\u65e5" * 299, "count"])
     assert len(text.encode("utf-8")) <= 255, text
     assert text.endswith("."), text
+
+
+@pytest.mark.parametrize("args,expected", [
+    (["by", "'a=b'"], {"'a=b'"}),
+    (["'a=b'"], {"'a=b'"}),
+    (["BY", " by ", "'a=b'"], {"'a=b'"}),
+    # Every piece of a quoted run that holds "=", and no other.
+    (["by", "'a=b", "c'"], {"'a=b"}),
+    (["by", "'a", "b=c", "d'"], {"b=c"}),
+    (["by", "'a=b", "c=d'"], {"'a=b", "c=d'"}),
+    # A piece in the middle is inside the quotes, whatever it holds.
+    (["by", "'a", "x'=y", "z'"], {"x'=y"}),
+    # A quote never closed claims only the text that carries it.
+    (["by", "'a=b"], {"'a=b"}),
+    (["by", "'a", "b=c"], set()),
+    # Before by, options stand, also for a text typed on both sides.
+    (["'a=b'", "by", "host"], set()),
+    (["'a=b'", "by", "'a=b'"], set()),
+    (["'a", "b=c'", "by", "host"], set()),
+    # The "=" is outside the quotes.
+    (["by", "a='b'"], set()),
+    (["by", "'a'=b"], set()),
+    (["by", "'host'", "fillvalu='x'"], set()),
+    (["by", "host", "c=d"], set()),
+    (["by", "host"], set()),
+    ([], set()),
+    (None, set()),
+    ("by 'a=b'", set()),
+    (["by", "'a=b'", 5], set()),
+])
+def test_single_quoted_equals_args_are_the_quoted_texts_that_hold_an_equals_sign(args, expected):
+    assert single_quoted_equals_args(args) == expected
+
+
+_SDK_NAMES = ["logging_configuration", "logging_level", "show_configuration"]
+
+
+@pytest.mark.parametrize("name,value", [
+    ("'a", "b'"),
+    ("'" + "a" * 300, "b'"),
+    ("'a", "\u0661" * 300 + "'"),
+    ("'\u65e5\u672c", "\ud800'"),
+    ("'a{0}", "{b}'"),
+    ("'maxbucket", "x" * 300 + "'"),
+    ("'show_configuratio", "x" * 300 + "'"),
+    ("'logging_configuration", "x" * 300 + "'"),
+    ("'end", "x" * 300 + "'"),
+    ("b" * 300, "c'"),
+], ids=["plain", "long", "arabic-digits", "surrogate", "braces", "misspelt-long",
+        "sdk-misspelt", "longest-option", "option", "long-middle-piece"])
+@pytest.mark.parametrize("count", [1, 30])
+def test_a_single_quoted_refusal_fits_what_splunkd_shows_and_ends_with_its_advice(
+        name, value, count):
+    text = refused_options_message([("single", name, value)] * count, VALID_OPTIONS, _SDK_NAMES)
+    assert len(text.encode("utf-8")) <= 255, (len(text.encode("utf-8")), text)
+    assert text.startswith("Unrecognized option"), text
+    assert text.endswith(" option.") or text.endswith('Use double quotes: by "Cost Center".') \
+        or re.search(r'Use double quotes: by "[^"]*"\.$', text), text
+    assert bool(re.search(r" and \d+ more\.", text)) == (count > 1), text
+
+
+def test_a_single_quoted_refusal_suggests_an_option_only_for_the_text_that_opens_the_quote():
+    advice = ' Single quotes do not group a name. Use double quotes: by "%s".'
+    assert refused_options_message([("single", "'maxbucket", "10'")], VALID_OPTIONS) == (
+        "Unrecognized option: 'maxbucket=10' (did you mean maxbuckets?)."
+        + advice % "maxbucket=10")
+    # "xspan" without its first letter is an option's name: no quote to drop there.
+    assert refused_options_message([("single", "xspan", "1'")], VALID_OPTIONS) == (
+        "Unrecognized option: xspan=1'." + advice % "Cost Center")
+
+
+@pytest.mark.parametrize("option", ["end", "record", "logging_level"])
+def test_a_single_quoted_name_that_starts_like_an_option_is_told_to_rename(option):
+    text = refused_options_message([("single", "'" + option, "x'")], VALID_OPTIONS, _SDK_NAMES)
+    assert text.endswith(
+        " To group by a field of that name, rename it before this command: "
+        "in double quotes too it is read as the %s= option." % option), text
+    assert "Use double quotes" not in text, text
+
+
+def test_a_single_quoted_refusal_names_as_many_as_fit():
+    refused = [("single", "'a%d" % n, "1'") for n in range(40)]
+    text = refused_options_message(refused, VALID_OPTIONS)
+    assert text.startswith("Unrecognized options: 'a0=1', 'a1=1', "), text
+    assert re.search(r" and \d+ more\. Single quotes do not group a name\. "
+                     r'Use double quotes: by "a0=1"\.$', text), text
+
+
+def test_the_advice_never_quotes_a_later_name_that_reads_as_an_option():
+    text = refused_options_message(
+        [("single", "c", "d'"), ("single", "'end", "x'")], VALID_OPTIONS)
+    assert 'by "end=x"' not in text and 'by "Cost Center"' in text, text
+
+
+def test_an_unknown_option_beside_a_single_quoted_name_keeps_the_list():
+    text = refused_options_message(
+        [("single", "'a", "b'"), ("unknown", "zzz", "1")], VALID_OPTIONS)
+    assert text == ("Unrecognized options: 'a=b', zzz=1. fillcontinuous takes these options: "
+                    + ", ".join(VALID_OPTIONS) + ".")
+
+
+def test_single_quoted_equals_args_reads_many_names_never_closed_in_linear_time():
+    # Every opening quote used to be looked for to the end of the list, which
+    # took seconds of CPU for 20,000 names.
+    args = ["by"] + ["'a=b"] * 20000
+    started = time.process_time()
+    assert single_quoted_equals_args(args) == {"'a=b"}
+    assert time.process_time() - started < 2.0
 
 
 def test_split_field_token_trims_a_long_run_of_spaces_in_linear_time():

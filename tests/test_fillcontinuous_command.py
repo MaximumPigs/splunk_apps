@@ -10,6 +10,7 @@ module under test puts on sys.path itself.
 
 import csv
 import io
+import re
 
 import pytest
 
@@ -1631,7 +1632,6 @@ def test_the_script_fills_the_rows_of_a_field_with_an_equals_sign(tmp_path):
     (('by', 'a=b'), "Unrecognized option: a=b."),
     (('by', 'a="b"'), "Unrecognized option: a=b."),
     (('by', '"a"=b'), "Unrecognized option: a=b."),
-    (('by', "'a=b'"), "Unrecognized option: 'a=b'."),
     # by= cannot send an option's name to the quoted form, which reads it as one.
     (('by=end=x',), "it reads as the end= option"),
     (('by="logging_level=1"', 'host'), "it reads as the logging_level= option"),
@@ -1642,6 +1642,133 @@ def test_the_script_fills_the_rows_of_a_field_with_an_equals_sign(tmp_path):
 def test_the_script_still_refuses_an_option_it_does_not_take(tmp_path, raw_args, said):
     messages, _ = _typed(tmp_path, *raw_args)
     assert len(messages) == 1 and said in messages[0], messages
+
+
+# A single-quoted name that holds an equals sign (#484). Splunk leaves single
+# quotes on and splits at the spaces and commas inside them, so the arguments
+# below are the pieces the script is handed.
+_QUOTE = " Single quotes do not group a name. Use double quotes: by %s."
+_GENERAL = _QUOTE % '"Cost Center"'
+_RENAME = (" To group by a field of that name, rename it before this command: "
+           "in double quotes too it is read as the %s= option.")
+_LIST = (" fillcontinuous takes these options: "
+         "span, fillvalue, marker, start, end, maxbuckets, maxrows, by.")
+
+
+@pytest.mark.parametrize("raw_args,message", [
+    (("by", "'a=b'"), "'a=b'." + _QUOTE % '"a=b"'),
+    (("by", "host", "'a=b'"), "'a=b'." + _QUOTE % '"a=b"'),
+    (("by", "'a=b'", "host"), "'a=b'." + _QUOTE % '"a=b"'),
+    (("by", "host", ",", "'a=b'"), "'a=b'." + _QUOTE % '"a=b"'),
+    (("'a=b'",), "'a=b'." + _QUOTE % '"a=b"'),
+    (("span=1h", "host", "'a=b'"), "'a=b'." + _QUOTE % '"a=b"'),
+    # A name in pieces cannot be put back together: the general example.
+    (("by", "'a=b", "c'"), "'a=b." + _GENERAL),
+    (("by", "'a", "b=c'"), "b=c'." + _GENERAL),
+    (("by", "'a=b", "c=d'"), "'a=b, c=d'." + _GENERAL),
+    (("by", "'a=b"), "'a=b." + _GENERAL),
+    # In double quotes this would be the option again, so it is renamed.
+    (("by", "'end=x'"), "'end=x' (did you mean end?)." + _RENAME % "end"),
+    (("by", "'record=x'"), "'record=x'." + _RENAME % "record"),
+    (("'end=x'",), "'end=x' (did you mean end?)." + _RENAME % "end"),
+    (("by", "'end=x", "y'"), "'end=x (did you mean end?)." + _RENAME % "end"),
+    (("'span=1h'", "host"), "'span=1h' (did you mean span?)." + _RENAME % "span"),
+    (("by", "'by=x'"), "'by=x' (did you mean by?)." + _RENAME % "by"),
+    # It may be a misspelt option or a field: both are said.
+    (("by", "'maxbucket=10'"),
+     "'maxbucket=10' (did you mean maxbuckets?)." + _QUOTE % '"maxbucket=10"'),
+    (("'maxbucket=10'", "host"),
+     "'maxbucket=10' (did you mean maxbuckets?)." + _QUOTE % '"maxbucket=10"'),
+    # Point 8: none of these gets past the refusal of the SDK's own options.
+    (("by", "'record=true'"), "'record=true'." + _RENAME % "record"),
+    (("by", "'a=b'", "record=true"), "'a=b'." + _QUOTE % '"a=b"'),
+])
+def test_the_script_says_to_use_double_quotes_for_a_single_quoted_name_with_an_equals_sign(
+        tmp_path, raw_args, message):
+    messages, _ = _typed(tmp_path, *raw_args)
+    head = "Unrecognized options: " if ", " in message.split(".")[0] else "Unrecognized option: "
+    assert messages == [head + message]
+
+
+@pytest.mark.parametrize("raw_args,message", [
+    # Before by, options stand: a misspelt one keeps its suggestion and the list.
+    (("'maxbucket=10'", "by", "host"),
+     "Unrecognized option: 'maxbucket=10' (did you mean maxbuckets?)." + _LIST),
+    (("'a=b'", "by", "host"), "Unrecognized option: 'a=b'." + _LIST),
+    # A plainly unknown option beside such a name is what the person is told of.
+    (("maxbucket=10", "by", "'a=b'"),
+     "Unrecognized options: maxbucket=10 (did you mean maxbuckets?), 'a=b'." + _LIST),
+    # An equals sign outside the single quotes is an option's.
+    (("by", "a='b'"), "Unrecognized option: a='b'." + _LIST),
+    (("by", "'a'=b"), "Unrecognized option: 'a'=b." + _LIST),
+    (("by", "host", "fillvalu='x'"),
+     "Unrecognized option: fillvalu='x' (did you mean fillvalue?)." + _LIST),
+    (("by", "'host'", "fillvalu='x'"),
+     "Unrecognized option: fillvalu='x' (did you mean fillvalue?)." + _LIST),
+    # A quote never closed does not claim the words after it.
+    (("by", "'a", "b=c"), "Unrecognized option: b=c (did you mean by?)." + _LIST),
+    # The same text typed where options stand is read as one there.
+    (("'a=b'", "by", "'a=b'"), "Unrecognized options: 'a=b', 'a=b'." + _LIST),
+    # The SDK's own option with a path is still an illegal value.
+    (("by", "logging_configuration='/etc/passwd'"),
+     "Illegal value: logging_configuration='/etc/passwd' "
+     "(use a file name in the app's local or default folder)."),
+])
+def test_the_script_keeps_its_message_when_the_quoting_advice_does_not_apply(
+        tmp_path, raw_args, message):
+    messages, _ = _typed(tmp_path, *raw_args)
+    assert messages == [message]
+
+
+@pytest.mark.parametrize("name", [
+    "a=" + "b" * 5000, "\u00e9=\u65e5" * 100, "a{0}={b}", "\ud800=x", "=x",
+], ids=["long", "non-ascii", "braces", "surrogate", "no-name"])
+def test_the_script_answers_a_hostile_single_quoted_name_with_its_advice(tmp_path, name):
+    # _typed fails on a traceback. 30 names too: as many as fit, then a count.
+    for count in (1, 30):
+        messages, _ = _typed(tmp_path, "by", *["'%s'" % name] * count)
+        assert len(messages) == 1, messages
+        assert len(messages[0].encode("utf-8", "replace")) <= 255, messages
+        assert re.search(r'Use double quotes: by "[^"]*"\.$', messages[0]), messages
+
+
+def test_a_later_piece_of_a_single_quoted_name_that_starts_like_an_option_is_that_option(
+        tmp_path):
+    messages, _ = _typed(tmp_path, "by", "'x", "end=y'")
+    assert len(messages) == 1
+    assert messages[0].startswith("fillcontinuous end=y' is not epoch seconds."), messages
+
+
+def test_the_script_refuses_a_single_quoted_path_for_the_sdks_logging_file(tmp_path):
+    messages, _ = _typed(tmp_path, "by", "'logging_configuration=/etc/passwd'")
+    assert len(messages) == 1
+    assert messages[0].startswith(
+        "Unrecognized option: 'logging_configuration=/etc/passwd' "
+        "(did you mean logging_configuration?)."), messages
+    assert messages[0].endswith(_RENAME % "logging_configuration"), messages
+
+
+def test_single_quoted_names_from_the_parser_are_noted_as_such(command, monkeypatch):
+    # In process, what the script tests above show of the real run: the
+    # arguments are read once however many such texts there are.
+    read = []
+    real = fillcontinuous.single_quoted_equals_args
+    monkeypatch.setattr(fillcontinuous, "single_quoted_equals_args",
+                        lambda args: read.append(args) or real(args))
+    args = ["by", "'a=b'", "'c=d'", "zzz=1"]
+    _with_args(command, args, None, [])
+    for arg in args[1:]:
+        assert command._protocol_v2_option_parser(arg) == [arg]
+    assert read == [args]
+    assert command._refused_options == [
+        ("single", "'a", "b'"), ("single", "'c", "d'"), ("unknown", "zzz", "1")]
+
+
+@pytest.mark.parametrize("args", [None, "by 'a=b'", ["by", 5]])
+def test_the_parser_takes_missing_or_wrong_args_for_no_single_quoted_name(command, args):
+    _with_args(command, args, None, [])
+    assert command._protocol_v2_option_parser("'a=b'") == ["'a=b'"]
+    assert command._refused_options == [("unknown", "'a", "b'")]
 
 
 @pytest.mark.parametrize("raw_args,named", [
