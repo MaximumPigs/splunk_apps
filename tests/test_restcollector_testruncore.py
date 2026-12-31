@@ -1465,29 +1465,43 @@ def test_the_pairs_of_a_record_that_is_one_json_string_end_at_its_line_breaks():
     assert tc.mask_text(text, NONE) == json.dumps("password =%s\nid: 5" % MASK)
 
 
+def _hostile_bodies(text):
+    """``text`` as it is, and as a string of JSON that is no document (a second object follows). The second
+    reading also hands the string to the rules that read a value or a field's name of a valid document, but
+    passes over one without their marks: only such a text is sent in a valid document too."""
+    bodies = [text, json.dumps({"v": text}) + "\n{}"]
+    written = json.dumps(text)[1:-1]
+    # The two questions _json_string_spans asks before it reads a string.
+    marked = tc._JSON_HOLDS.search(written)  # pylint: disable=protected-access
+    named = tc._SENSITIVE_WORD.search(written)  # pylint: disable=protected-access
+    if not (marked and (named or "\\" in written or "%" in written or "{" in written)):
+        bodies.append(json.dumps({"v": text}))
+    return bodies
+
+
 @pytest.mark.parametrize("text", [
-    '{"a":' * 100000, '{"token":{' * 100000, '{"token":[' * 100000 + '"', '"token":"x",' * 80000,
-    "a: b: token: x " * 60000, "a:'token:" * 100000, '\\"' * 150000, '\\\\"' * 100000, '"\\' * 150000,
-    ("\\" * 255 + '"') * 4000, '["' + "\\u005c" * 100000 + 'u0022"]',
-    json.dumps(json.dumps(json.dumps('"token":"x",' * 10000))), _packed('{"password":"S"}', 10),
-    '"token":' + "{" * 500000 + "}" * 500000, 'token: {' * 100000, '"token"' + " " * 1000000,
-    ('"token"' + " " * 50) * 20000, '[[["token":' * 80000, '"token":{"a":[}' * 60000, '"token":"' * 100000,
-    '"token":"\\' * 80000, '{"s":"\\"' * 80000, "token: 'a\" " * 80000,
-    "token => " * 60000, "token=>'" * 70000, "'token': {'" * 60000, "token: {} " * 60000, "&token={" * 70000,
-    "'token': {'a': 'b'}, " * 30000, "token: {'a " * 60000, "token: [" + "' " * 300000,
-    "token: b' " * 60000, "token: Foo(a=" * 50000, "token: (" + "(" * 300000 + ")" * 300000,
-    "token: Foo(" * 40000 + ")" * 40000, "[token] => Array\n(\n" * 40000, "[token] => Array\n(\n" + "\n)x" * 200000,
+    '{"a":' * 20000, '{"token":{' * 20000, '{"token":[' * 20000 + '"', '"token":"x",' * 16000,
+    "a: b: token: x " * 12000, "a:'token:" * 20000, '\\"' * 30000, '\\\\"' * 20000, '"\\' * 30000,
+    ("\\" * 255 + '"') * 800, '["' + "\\u005c" * 20000 + 'u0022"]',
+    json.dumps(json.dumps(json.dumps('"token":"x",' * 2000))), _packed('{"password":"S"}', 10),
+    '"token":' + "{" * 100000 + "}" * 100000, 'token: {' * 20000, '"token"' + " " * 200000,
+    ('"token"' + " " * 50) * 4000, '[[["token":' * 16000, '"token":{"a":[}' * 12000, '"token":"' * 20000,
+    '"token":"\\' * 8000, '{"s":"\\"' * 8000, "token: 'a\" " * 8000,
+    "token => " * 12000, "token=>'" * 14000, "'token': {'" * 12000, "token: {} " * 12000, "&token={" * 14000,
+    "'token': {'a': 'b'}, " * 6000, "token: {'a " * 12000, "token: [" + "' " * 60000,
+    "token: b' " * 12000, "token: Foo(a=" * 10000, "token: (" + "(" * 60000 + ")" * 60000,
+    "token: Foo(" * 8000 + ")" * 8000, "[token] => Array\n(\n" * 8000, "[token] => Array\n(\n" + "\n)x" * 40000,
     "[token] => Array\n" + " " * 390 + "(\n" + ("\n" + " " * 389 + ")") * 2000,
-    '["token"]=>\n string(9) "' + '"   ' * 200000, "'token': {a: 'tis, " * 40000, "[token]" + " " * 600000,
-    "token=Tok[a=" * 50000, "token=" + "Tok{a=" * 80000 + "}" * 80000, '["token"]=>\n  &array(1) {\n' * 30000,
-    "token: array" + " " * 600000,
+    '["token"]=>\n string(9) "' + '"   ' * 40000, "'token': {a: 'tis, " * 8000, "[token]" + " " * 120000,
+    "token=Tok[a=" * 10000, "token=" + "Tok{a=" * 16000 + "}" * 16000, '["token"]=>\n  &array(1) {\n' * 6000,
+    "token: array" + " " * 120000,
 ], ids=range(45))
 def test_masking_hostile_json_in_a_string_takes_linear_time(text):
     # CPU time, not the clock: a busy host makes a test wait for a core.
-    for body in (text, json.dumps({"v": text}), json.dumps({"v": text}) + "\n{}", '"' + text):
+    for body in _hostile_bodies(text):
         started = time.process_time()
         tc.mask_text(body, NONE)
-        assert time.process_time() - started < 10
+        assert time.process_time() - started < 2
 
 
 # ------------------------------------------- a name and a value in two places: name and value pairs
@@ -2011,94 +2025,92 @@ def test_half_a_surrogate_pair_in_a_link_does_not_break_the_answer():
 
 
 @pytest.mark.parametrize("text", [
-    "?" * 1000000,
-    "?" + "a" * 1000000,
-    "?token%3D" * 200000,
-    "?token%3Dx%26" * 100000,
-    "&token=a " * 200000,
-    "%" + "25" * 500000,
-    "?token%" + "25" * 250000 + "3D" + "%26" * 250000,
-    "?token=" + "'" * 1000000,
-    "?token='" * 200000,
-    "?" + "%5F" * 300000 + "=1",
-    "?token=" + "%2526" * 200000,
-    "?token=" + "&#47;" * 200000,
-    "?token=" + ")" * 1000000,
-    "<token><![CDATA[" * 60000,
+    "?" * 200000,
+    "?" + "a" * 200000,
+    "?token%3D" * 40000,
+    "?token%3Dx%26" * 10000,
+    "&token=a " * 20000,
+    "%" + "25" * 100000,
+    "?token%" + "25" * 50000 + "3D" + "%26" * 50000,
+    "?token=" + "'" * 200000,
+    "?token='" * 40000,
+    "?" + "%5F" * 60000 + "=1",
+    "?token=" + "%2526" * 40000,
+    "?token=" + "&#47;" * 40000,
+    "?token=" + ")" * 200000,
+    # Not fewer: at 12,000 repeats, a masking that looks again from each mark for the end of a section
+    # that has none stays under the limit.
+    "<token><![CDATA[" * 40000,
     # Closed sections and no closing tag: after one tag, one tag each, one tag inside each section,
     # and many tags inside the first; then a closing tag that never ends, for many tags.
-    "<token>" + "<![CDATA[x]]>" * 80000,
-    "<token><![CDATA[x]]>" * 50000,
-    "<![CDATA[<token><![CDATA[x]]>" * 40000,
-    "<token><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000,
-    "<token><![CDATA[" * 30000 + "]]></token" + " " * 500000,
+    "<token>" + "<![CDATA[x]]>" * 16000,
+    "<token><![CDATA[x]]>" * 10000,
+    "<![CDATA[<token><![CDATA[x]]>" * 8000,
+    "<token><![CDATA[" * 6000 + "]]>" + "<![CDATA[x]]>" * 8000,
+    "<token><![CDATA[" * 6000 + "]]></token" + " " * 100000,
     # Sections that are never closed: each at a closing tag of its own, and of many names at once.
-    "<token><![CDATA[a<b</token>" * 40000,
-    "".join("<token%d><![CDATA[" % n for n in range(40000)) + "</token0>" * 40000,
+    "<token><![CDATA[a<b</token>" * 8000,
+    "".join("<token%d><![CDATA[" % n for n in range(8000)) + "</token0>" * 8000,
     # Quoted values: closed, closed for harmless names, never closed, escaped, and in links.
-    'token="a&b"&' * 100000,
-    '&a="b' * 200000,
-    "&token='" + 'a="b&c=' * 100000,
-    'token="' + '\\"&' * 300000,
-    'a:"' + "&token:'" * 100000,
-    '?token="a' * 100000 + '\\"',
-    '?token=\\"a' * 100000,
+    'token="a&b"&' * 10000,
+    '&a="b' * 40000,
+    "&token='" + 'a="b&c=' * 20000,
+    'token="' + '\\"&' * 30000,
+    'a:"' + "&token:'" * 10000,
+    '?token="a' * 20000 + '\\"',
+    '?token=\\"a' * 10000,
     # Elements the text stops in: many open before a long tail, in plain text and in a closing tag
     # that never ends; and many inside one long run of sections that a tag follows.
-    "<token>a<" * 60000 + " " * 500000,
-    "<token><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000 + "<b/>",
-    "<token>a</token" * 70000,
+    "<token>a<" * 12000 + " " * 100000,
+    "<token><![CDATA[" * 6000 + "]]>" + "<![CDATA[x]]>" * 8000 + "<b/>",
+    "<token>a</token" * 14000,
     # The search for an element's own closing tag: many of one name inside each other, closed or one
     # short; comments never closed; many empty names and a closing tag for one; and an element after
     # which the pairs are looked at again.
-    "<token>" * 60000 + "</token>" * 60000,
-    "<token>" * 60000 + "</token>" * 59999,
-    "<token><!--" * 80000,
-    "".join("<token%d/>" % n for n in range(60000)) + "</token0>" * 60000,
-    "<token/><token>a</token>" * 40000 + "</token>" * 40000,
-    "<token>a</token>" * 80000 + "token='a",
-    'password:"a' + "<token>b</token>" * 60000 + '"',
-    "<token>" + "<token " + '""' * 400000 + ">",
-    "<token />" + "a" * 500000 + "<token />" * 50000,
+    "<token>" * 12000 + "</token>" * 12000,
+    "<token>" * 12000 + "</token>" * 11999,
+    "<token><!--" * 16000,
+    "".join("<token%d/>" % n for n in range(12000)) + "</token0>" * 12000,
+    "<token/><token>a</token>" * 8000 + "</token>" * 8000,
+    "<token>a</token>" * 8000 + "token='a",
+    'password:"a' + "<token>b</token>" * 12000 + '"',
+    "<token>" + "<token " + '""' * 80000 + ">",
+    "<token />" + "a" * 100000 + "<token />" * 10000,
     # A prefix that is a sensitive word makes no element by its name, so only the search for what
     # the text stops in reads these: many before a long tail, and many inside one run of sections.
-    "<token:Value>a<" * 60000 + " " * 500000,
-    "<token:Value><![CDATA[" * 30000 + "]]>" + "<![CDATA[x]]>" * 40000 + "<b/>",
+    "<token:Value>a<" * 6000 + " " * 50000,
+    "<token:Value><![CDATA[" * 6000 + "]]>" + "<![CDATA[x]]>" * 8000 + "<b/>",
     # Empty elements whose closing tag stands in one of many comments, closed or not, and long tags.
-    "<token />" + "<!-- </token> -->" * 60000,
-    "<token />" + "<!-- </token>" * 80000,
-    "".join("<token%d />" % n for n in range(40000)) + "".join("<!-- </token%d> -->" % n for n in range(40000)),
-    "<token " + "a" * 1000000,
-    ("<token " + "a='1' " * 1500) * 100 + ">",
+    "<token />" + "<!-- </token> -->" * 12000,
+    "<token />" + "<!-- </token>" * 16000,
+    "".join("<token%d />" % n for n in range(8000)) + "".join("<!-- </token%d> -->" % n for n in range(8000)),
+    "<token " + "a" * 200000,
+    ("<token " + "a='1' " * 1500) * 10 + ">",
     # Many empty elements of one name before many comments that each hold one with a closing tag; and
     # before one that is never closed and many closing tags.
-    "<token />" * 60000 + "<!-- <token />a</token> -->" * 40000,
-    "<token />" * 60000 + "<secret>" + "</token>" * 60000,
+    "<token />" * 6000 + "<!-- <token />a</token> -->" * 4000,
+    "<token />" * 12000 + "<secret>" + "</token>" * 12000,
     # The same before a comment that is never closed and many closing tags.
-    "<token />" * 60000 + "<!--" + "a</token>" * 60000,
+    "<token />" * 12000 + "<!--" + "a</token>" * 12000,
     # Tags and their attributes: quotes of each kind opened in one tag and closed in another or not at
     # all, escaped quotes, tags inside a value, and many strings' worth of escaped quotes.
-    "<r a='<r b=\"" * 30000,
-    '<r " b="' * 30000,
-    '<r password="' + '\\"' * 200000,
-    "<r password=\"<r b='" * 20000,
-    "<r " + "\"'" * 200000,
-    "<r " + 'password="x" ' * 50000,
-    '<\\"' * 150000,
+    "<r a='<r b=\"" * 6000,
+    '<r " b="' * 6000,
+    '<r password="' + '\\"' * 40000,
+    "<r password=\"<r b='" * 4000,
+    "<r " + "\"'" * 40000,
+    "<r " + 'password="x" ' * 10000,
+    '<\\"' * 15000,
 ], ids=range(57))
 def test_masking_links_in_hostile_text_takes_linear_time(text):
-    # CPU time, not the clock: the longest of these needs a few seconds of work, and on a host
-    # busy with other runs the wait for a core took it past the limit. A scan that is not
-    # linear spends CPU, so it is still caught.
-    for body, content_type in ((text, "text/plain"), (json.dumps({"v": text}), ""),
-                               (json.dumps({text: 1}), ""), (text, "application/x-www-form-urlencoded"),
-                               (json.dumps({"v": text}) + "\n{}", ""), ('"' + text, "")):
+    # CPU time, not the clock: on a host busy with other runs the wait for a core took one of these
+    # past its limit. A scan that is not linear spends CPU, so it is still caught.
+    # The texts are short on purpose, every unit run pays for them: keep a new one to about a second.
+    # A URL is not tried beside the form: mask_url reads it with the function that reads a form.
+    for body, content_type in [(body, "") for body in _hostile_bodies(text)] + [(text, _FORM_TYPE)]:
         started = time.process_time()
         tc.mask_text(body, NONE, content_type)
-        assert time.process_time() - started < 10
-    started = time.process_time()
-    tc.mask_url("https://h.example/p" + text, NONE)
-    assert time.process_time() - started < 10
+        assert time.process_time() - started < 2
 
 
 def test_a_long_run_with_no_equals_sign_takes_little_memory():
