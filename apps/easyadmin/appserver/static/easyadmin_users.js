@@ -1210,9 +1210,10 @@ require([
     }
 
     // A user must keep one role (splunkd refuses none), so the last ticked
-    // box is locked, and says why; a box nobody may change is disabled.
-    // Recomputed for one row whenever one of its boxes moves.
-    function guardRow($tr, user) {
+    // box is locked, and says why; a box nobody may change is disabled. An unticked
+    // box of a role the user gets through another (`reasons`, see shadingModel) is
+    // shaded and says which. Recomputed for one row whenever one of its boxes moves.
+    function guardRow($tr, user, reasons) {
         var canEdit = state.data.can_edit && user.editable;
         // Cells only: the row's own tick-all box is not a role.
         // Plus the roles held in columns Filter roles hides: they still count.
@@ -1221,10 +1222,95 @@ require([
             var last = this.checked && ticked === 1;
             var locked = canEdit && last ? 'A user must keep at least one role.' : '';
             this.disabled = !canEdit;
-            // The lock first: it is what stops the person, also where the role is inherited too.
-            explainCell(this.parentNode, this,
-                locked || user.inherited[this.getAttribute('data-item')] || '', !!locked);
+            // `reasons` never names a role the user holds, so a ticked box is not shaded.
+            var reason = reasons[this.getAttribute('data-item')] || '';
+            this.parentNode.classList.toggle('ea-effective', !!reason);
+            explainCell(this.parentNode, this, locked || reason, !!locked);
         });
+    }
+
+    // What each user will have through their roles after Save: user -> {role: reason}. Built once per
+    // draw or change. With no role staged for the user it is the server's own map (user.inherited);
+    // otherwise the same answer worked out here, in the server's words and order
+    // (easyadmin_core._inherited_roles with held=True, _imported_sources and _chain, which it mirrors).
+    function shadingModel() {
+        var staged = newMap();    // user -> role -> true / false
+        var walks = newMap();     // held role -> the roles reached through its imports, in the walk's order
+        var answers = newMap();   // a set of held roles -> its reasons: many users hold the same set
+        var name;
+        for (name in state.rolePending) {
+            var parts = name.split(SEP);
+            staged[parts[0]] = staged[parts[0]] || newMap();
+            staged[parts[0]][parts[2]] = state.rolePending[name];
+        }
+
+        function imports(role) {
+            return state.rolesByName[role] ? state.rolesByName[role].imported_roles : [];
+        }
+
+        function walk(direct) {
+            if (walks[direct]) { return walks[direct]; }
+            var order = [];
+            var seen = newMap();
+            var stack = imports(direct).slice();
+            seen[direct] = true;
+            while (stack.length) {
+                var current = stack.pop();
+                if (seen[current]) { continue; }
+                seen[current] = true;
+                order.push(current);
+                Array.prototype.push.apply(stack, imports(current));
+            }
+            walks[direct] = order;
+            return order;
+        }
+
+        function reasonsFor(held) {
+            var via = newMap();     // role reached -> the held role it comes through, '' when held
+            var route = held.slice();
+            var found = newMap();
+            var reasons = newMap();
+            var item;
+            held.forEach(function (role) { via[role] = ''; });
+            held.forEach(function (role) {
+                walk(role).forEach(function (other) {
+                    if (!(other in via)) { via[other] = role; route.push(other); }
+                });
+            });
+            route.forEach(function (role) {
+                var mine = newMap();
+                imports(role).forEach(function (given) {
+                    if (mine[given]) { return; }
+                    mine[given] = true;
+                    if (found[given]) { found[given].count += 1; } else { found[given] = { role: role, count: 1 }; }
+                });
+            });
+            for (item in found) {
+                if (via[item] === '') { continue; }   // held directly
+                var from = found[item];
+                reasons[item] = 'Inherited from ' + (via[from.role] ? 'imported role ' : 'role ') + from.role +
+                    (via[from.role] ? ' (through ' + via[from.role] + ')' : '') +
+                    (from.count > 1 ? ' and ' + common.plural(from.count - 1, 'other', 'others') : '');
+            }
+            return reasons;
+        }
+
+        return function (user) {
+            var changes = staged[user.name];
+            if (!changes) { return user.inherited; }
+            var holds = newMap();
+            var held = [];
+            var role;
+            $.each(user.roles, function (i, saved) { holds[saved] = true; });
+            for (role in changes) { holds[role] = changes[role]; }
+            for (role in holds) {
+                if (holds[role]) { held.push(role); }
+            }
+            held.sort(common.byCodePoint);
+            var id = held.join(SEP);
+            answers[id] = answers[id] || reasonsFor(held);
+            return answers[id];
+        };
     }
 
     // ------------------------------------------------ hide boxes (Roles tab)
@@ -1377,11 +1463,11 @@ require([
         // Built detached and attached once: a large grid is tens of thousands
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
+        var shading = shadingModel();
         $.each(users, function (j, user) {
             var $tr = el('tr').attr('data-row', user.name).append(userHeader(user, true));
             $.each(roles, function (i, role) {
                 var cellKey = key(user.name, 'roles', role.name);
-                var reason = user.inherited[role.name];
                 var $td = el('td', 'ea-cell');
                 var $box = el('input').attr({
                     type: 'checkbox',
@@ -1390,11 +1476,10 @@ require([
                     'data-item': role.name,
                     'aria-label': user.name + ' / ' + role.name
                 }).prop('checked', roleChecked(user.name, role.name));
-                if (reason) { $td.addClass('ea-effective'); }
                 if (cellKey in state.rolePending) { $td.addClass('ea-changed'); }
                 $tr.append($td.append($box));
             });
-            guardRow($tr, user);   // locks the last role, and says why a cell is shaded
+            guardRow($tr, user, shading(user));   // locks the last role, and says why a cell is shaded
             $body.append($tr);
         });
         $table.append($body);
@@ -1870,6 +1955,23 @@ require([
         return count;
     }
 
+    // The file's I marks are what is saved; the page's shading follows the unsaved ticks. How many cells
+    // of the file that makes differ, apart from the ticks themselves, which leftOutCount counts.
+    function shadingLeftOutCount(users, roles) {
+        if (!state.exportInheritance) { return 0; }
+        var shading = shadingModel();
+        var count = 0;
+        $.each(users, function (i, user) {
+            var now = shading(user);
+            $.each(roles, function (j, role) {
+                var cellKey = key(user.name, 'roles', role.name);
+                if (cellKey in state.rolePending) { return; }
+                if (!now[role.name] !== !user.inherited[role.name]) { count += 1; }
+            });
+        });
+        return count;
+    }
+
     function exportCsv() {
         if (exportIsEmpty()) { return; }
         var onRoles = state.tabId === 'roles';
@@ -1918,6 +2020,11 @@ require([
         var left = leftOutCount(users, grid ? grid.roles : null);
         if (left) {
             lines.push(left + ' unsaved change(s) were left out: the file holds what Splunk has saved.');
+        }
+        var shadedOtherwise = grid ? shadingLeftOutCount(users, grid.roles) : 0;
+        if (shadedOtherwise) {
+            lines.push(shadedOtherwise + ' cell(s) were shaded differently on the page because of unsaved ' +
+                'changes: the file\'s I cells are what Splunk has saved.');
         }
         state.message = { kind: 'info', lines: lines };
         render();
@@ -2286,12 +2393,13 @@ require([
     // The wording behind "How this page works": everything the key above the grid does not show.
     function legend() {
         if (state.tabId === 'roles') {
-            return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is already ' +
+            return ACCESS_HINT + ' A tick means the user holds the role directly. A shaded cell is ' +
                 'effective through another of the user\'s roles. Hover the cell for the reason, which names ' +
                 'the role that imports it; the line ' +
                 'above the grid shows the reason when you click or tap in the cell beside its box' +
                 (state.data.can_edit ? ' or move to the box with the arrow keys (not in a read-only ' +
                     'user\'s row)' : '') + '. ' +
+                'Shading follows unsaved changes: it shows what the user will have after Save. ' +
                 'An outlined cell is an unsaved change; click it again to undo it. The box in a column or row header ticks ' +
                 'or unticks every cell shown in it, but a user always keeps at least one role. ' +
                 'Filter roles shows only the role columns whose name contains the text (put a name in ' +
@@ -2430,7 +2538,8 @@ require([
 
     $root.on('change', '.ea-cell input[data-item]', function () {
         stageCell(this);
-        guardRow($(this).closest('tr'), state.byName[this.getAttribute('data-user')]);
+        var user = state.byName[this.getAttribute('data-user')];
+        guardRow($(this).closest('tr'), user, shadingModel()(user));
         lineChanged(this);
         refreshTabCounts();
         refreshPanel(this.getAttribute('data-user'));
@@ -2495,9 +2604,10 @@ require([
             lines.push(skipped + ' user(s) kept ' + lastRole + ': a user must keep at least one role.');
         }
         var $rows = isRow ? $(this).closest('tr') : $(table).find('tbody tr');
+        var shading = shadingModel();
         $rows.each(function () {
             var name = $(this).find('td.ea-cell input').first().attr('data-user');
-            guardRow($(this), state.byName[name]);
+            guardRow($(this), state.byName[name], shading(state.byName[name]));
         });
         refreshSelectBoxes(table);
         refreshTabCounts();
