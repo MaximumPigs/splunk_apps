@@ -30,7 +30,9 @@ parameters of a link held in the text: a third party's token in a next-page URL 
 account does not store. In a request body and a sample record they are also those of XML elements
 and attributes, and a name given in one field, attribute or element with its value in another. A
 string of a JSON text is read for all of these, and for the JSON and the "name: value" pairs in it,
-up to ``MAX_STRINGS_DEEP`` strings deep.
+up to ``MAX_STRINGS_DEEP`` strings deep. In all but a header value, JSON percent-encoded in full or in part is read by
+the same rules, each encoding counting as one of those levels, and only the sensitive values are
+replaced, the rest staying encoded as it was; so is JSON written out in a URL or a form.
 
 Must remain valid on Python 3.9 as well as 3.13.
 """
@@ -286,6 +288,30 @@ _BETWEEN = re.compile(r"\s*[:,}\]]")
 _JSON_ESCAPE = re.compile(r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.")
 # The escapes of two characters that do not stand for the second of them.
 _JSON_SHORT = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+# A bracket or a quote, the marks of a JSON text, percent-encoded however often. ``[25]*`` is a set, not a group of
+# "25", for which the regex engine would keep state each time.
+_ENCODED_MARK = re.compile(r"%[25]*(?:7[Bb]|5[Bb]|22)")
+_PERCENT = re.compile(r"%[0-9A-Fa-f]{2}")
+# A mark of JSON that was left as it is, and an escape or a "+" that may stand for another part of the same JSON. A quote
+# between two letters is none: it stands in a value.
+_WRITTEN_MARK = re.compile(r"""[{\[]|(?<![\w.-])["']|(?<=%[0-9A-Fa-f]{2})["']|["'](?![\w.-])""")
+_WRITTEN_ESCAPE = re.compile(r"\+|" + _PERCENT.pattern)
+# A stretch of text that one encoded value can stand in: white space, a quote and a tag end it.
+_ENCODED_RUN = re.compile(r"""[^\s"<>]+""")
+# A parameter of a form or a query, and what ends such a stretch, or begins JSON written out, inside one.
+_PARAMETER = re.compile(r"[^&]+")
+_SPLITS_PARAMETER = re.compile(r"""[\s"<>{\[]""")
+# What stands behind the value of a parameter: ``&``, or straight behind a closing bracket, plain or encoded, the
+# ``?`` or ``#`` that ends a URL's path or query. Elsewhere those two may stand in a string of the JSON.
+_PARAMETER_END = re.compile(r"&|(?<=[}\]])[?#]|(?<=[57][Dd])[?#]")
+# Where JSON written out begins: ``{``, a field with no bracket before it, or a ``[`` with what a list holds behind
+# it that does not stand behind a name, as the one of ``a["b"]=1`` does. A name can hold up to 200 escapes: each quote
+# of a text that is nearly all ``\\"`` is read as the start of one.
+_DOCUMENT = re.compile(r"""\{|(?<![\w\]])\[(?=\s*(?:[\[{"'0-9-]|true|false|null))|"""
+                       r'"(?!")[^"\\]*(?:\\.[^"\\]*){0,200}"\s*:')
+# The same in a sentence of the app's own, which can name a ``${token}``: only a bracket with a quote, plain or
+# encoded, or another bracket behind it.
+_DOCUMENT_IN_LINE = re.compile(r"""\{(?=\s*(?:["']|%22))|\[(?=\s*(?:[\[{"']|%22))""")
 # A quote behind a backslash does not end a value, as in ``_PAIR``.
 _ATTRIBUTE_END = {'"': re.compile(r'(?<!\\)"'), "'": re.compile(r"(?<!\\)'")}
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
@@ -388,16 +414,54 @@ def sensitive(name):
     return any(part in text for part in SENSITIVE_PARTS)
 
 
-def _mask_pairs(text):
-    """``a=1&token=2`` (or ``a=1;token=2``, the older separator a server may still read) with the
-    value of every sensitive name replaced, the rest as it was."""
-    parts = []
+def _query_spans(text):
+    """``(start, end)`` of the value of every sensitive name of ``a=1&token=2`` (or ``a=1;token=2``, the older
+    separator a server may still read), in order."""
+    spans = []
+    at = 0
     for part in re.split(r"([&;])", text):
         key, sep, _value = part.partition("=")
         if sep and sensitive(urllib.parse.unquote_plus(key)):
-            part = key + sep + MASK
-        parts.append(part)
-    return "".join(parts)
+            spans.append((at + len(key) + 1, at + len(part)))
+        at += len(part)
+    return spans
+
+
+def _mask_pairs(text):
+    """``text`` with the value of every sensitive name of its pairs replaced, the rest as it was."""
+    return _replaced(text, _query_spans(text))
+
+
+def _mask_query(text, start=0, end=None):
+    """A form, or a URL whose query stands between ``start`` and ``end``: the values of its sensitive names,
+    those of the parameters of the links in it, and what is sensitive in the JSON it holds, written out or
+    percent-encoded."""
+    end = len(text) if end is None else end
+    pairs = [(first + start, last + start) for first, last in _query_spans(text[start:end])]
+    # The links are looked for with the pairs already masked: a pair's value is no link to read.
+    spans = _joined(pairs + _carried(_link_spans(_replaced(text, pairs)), pairs))
+    # A URL's "?" and "#" separate as "&" does: JSON in the path or the query ends there.
+    marked = list(text.replace("&", "\0"))
+    for place in (start - 1, end):
+        if 0 <= place < len(marked) and marked[place] in "?#":
+            marked[place] = "\0"
+    marked = "".join(marked)
+    found = list(_packed_spans(text, 0, _DOCUMENT, marked))
+    found.extend(_half_encoded_spans(text, 0, _DOCUMENT, marked))
+    path = start - 1 if text[start - 1:start] == "?" else start
+    for first, last in ((0, path), (start, end), (end, len(text))):
+        found.extend(_split_spans(text, first, last))
+    return _replaced(text, _also(spans, found))
+
+
+def _split_spans(text, start, end):
+    """What to hide of the percent-encoded JSON in each parameter of a form, or of a URL's path, query or fragment,
+    that has something in it left unencoded. A server reads a parameter whole, so it is read whole here too: the
+    rest of a password would show behind a space or a "<"."""
+    for part in _PARAMETER.finditer(text, start, end):
+        if _SPLITS_PARAMETER.search(part.group()):
+            for first, last in _encoded_spans(part.group(), runs=_PARAMETER):
+                yield first + part.start(), last + part.start()
 
 
 def _mask_quoted(text):
@@ -519,12 +583,6 @@ def _link_spans(text):
         if end > start:
             spans.append((start, end))
             at = end
-
-
-def _mask_links(text):
-    """``text`` with the value of every parameter of a sensitive name replaced, wherever in the
-    text a link holds one; the rest of each link stays readable."""
-    return _replaced(text, _link_spans(text))
 
 
 def _sections_end(text, at):
@@ -1414,10 +1472,11 @@ def _tagged_spans(text):
     return [(first, last) for first, last in spans if _NON_SPACE.search(text, first, last)]
 
 
-def _string_spans(text, deep=1, cut=True):
+def _string_spans(text, deep=1, cut=True, encoded=True):
     """What to hide of a string of a JSON document, the ``deep``-th string inside another: the
     sensitive parameters of its links, what sensitive XML elements and attributes hold, the values of
-    its "name: value" and name and value pairs, and the same of the JSON in it. ``cut`` as in ``_object_spans``."""
+    its "name: value" and name and value pairs, and the same of the JSON in it, percent-encoded JSON included
+    (``encoded``: False when the caller reads that itself). ``cut`` as in ``_object_spans``."""
     spans = _link_spans(text)
     if "<" in text:
         spans += _element_spans(text, False) + _attribute_spans(text) + _tagged_spans(text)
@@ -1426,9 +1485,13 @@ def _string_spans(text, deep=1, cut=True):
     if not _is_document(text):
         spans = _also(_also(spans, _named_spans(text)), _whole_spans(text))
     spans = _also(spans, _object_spans(text, deep, cut))
+    if encoded:
+        spans = _also(spans, _half_encoded_spans(text, deep))
+    # Without a quote there is no string to read, so the encoded values are looked for here; with one, in each
+    # stretch between two. Both would double the work at every level.
     if '"' in text:
-        spans = _also(spans, _json_string_spans(text, deep))
-    return spans
+        return _also(spans, _json_string_spans(text, deep, encoded))
+    return _also(spans, _encoded_spans(text, deep)) if encoded else spans
 
 
 def _mask_string(text, redactor):
@@ -1436,6 +1499,8 @@ def _mask_string(text, redactor):
     # The secrets first: a link's value is cut at a space or a ``&``, and a secret that holds one
     # would no longer be found whole, so the rest of it would show.
     text = redact_text(text, redactor)
+    # Not _mask_query: a string is no form or URL of its own. _string_spans reads its links, the encoded
+    # values in it and the JSON written out in it.
     return _replaced(text, _string_spans(text))
 
 
@@ -1529,10 +1594,10 @@ def _unescaped(written):
         return _JSON_ESCAPE.sub(character, written)
 
 
-def _as_written(spans, written):
+def _as_written(spans, written, escapes=_JSON_ESCAPE):
     """``spans``, in order, of the string that ``written`` stands for between its quotes, as they stand
     in ``written``."""
-    escapes = _JSON_ESCAPE.finditer(written)
+    escapes = escapes.finditer(written)
     escape = next(escapes, None)
     longer = 0  # how much longer the escapes read so far are than the characters they stand for
     places = []
@@ -1545,10 +1610,10 @@ def _as_written(spans, written):
     return zip(places[::2], places[1::2])
 
 
-def _json_string_spans(text, deep=0):
+def _json_string_spans(text, deep=0, encoded=True):
     """What to hide of the JSON in a text, which need not be valid: the value behind each sensitive name
     in quotes, and in every stretch between two quotes what ``_string_spans`` finds (``deep``: how many
-    strings the text is inside)."""
+    strings the text is inside; ``encoded`` as in ``_string_spans``)."""
     # A string without an escape has had its XML read as it is (_string_spans).
     if "<" in text and (not deep or "\\" in text):
         plain = _unescaped(text)
@@ -1579,7 +1644,7 @@ def _json_string_spans(text, deep=0):
             continue
         # What stands between two strings (``{value: 5, token: "abc"}``) is no text that was cut off at its end.
         between = not begin or _BETWEEN.match(written)
-        found = _string_spans(_unescaped(written) if escaped else written, deep + 1, not between)
+        found = _string_spans(_unescaped(written) if escaped else written, deep + 1, not between, encoded)
         for start, stop in _as_written(found, written) if escaped else found:
             start, stop = start + begin, stop + begin
             if stop == end:
@@ -1590,6 +1655,127 @@ def _json_string_spans(text, deep=0):
                 if _STOPS[":"].match(text, comma):
                     stop = comma
             yield start, stop
+
+
+def _percent_decoded(text):
+    """``text`` with one level of percent-encoding taken off, ``+`` a space, one character for each escape so
+    that ``_as_written`` can find the places again."""
+    def character(escape):
+        code = int(escape.group()[1:], 16)
+        # A byte of a letter outside ASCII is not read as a character of its own: %A0 and %85 would be white
+        # space, and end a value in the middle of the letter.
+        return chr(code) if code < 128 else "\ufffd"
+    return _PERCENT.sub(character, text.replace("+", " "))
+
+
+def _read_on(text, marked, begins, found, stop):
+    """Where the parameter ends whose first JSON text is ``found``: at ``stop``, its first separator, unless that
+    stands in a value of this text or of one behind it (``"id":5,"password":"a&b"``); then at the first separator
+    behind that value, and so on. ``marked`` and ``begins`` as in ``_packed_spans``."""
+    while found and found.start() < stop:
+        end = found.start()
+        if text[end] not in "{[":
+            # Of a field with no bracket before it, the value: behind the colon that was matched last, since the name
+            # can hold one too (``"wsse:Password"``). A number there ends at the separator.
+            end = _JSON_COLON.match(text, found.end() - 1).end()
+        if text[end:end + 1] == "'":
+            closes = _ATTRIBUTE_END["'"].search(text, end + 1)
+            end = closes.end() if closes else len(text)
+        elif text[end:end + 1] in ("{", "[", '"'):
+            end = _json_value(text, end)[1]
+        if end > stop:
+            stop = marked.find("\0", end)
+            stop = len(text) if stop < 0 else stop
+        found = begins.search(text, max(end, found.end()))
+    return stop
+
+
+def _half_encoded_spans(text, deep, begins=_DOCUMENT, marked=None):
+    """What to hide of the JSON in a text that was encoded in part, its quotes or brackets left as they are:
+    ``{"password"%3A"abc"}``, ``"password":+"abc"``; in no order. A server decodes a parameter before it reads the
+    JSON, so the text is read decoded here as well. ``deep``, ``begins`` and ``marked`` as in ``_packed_spans``."""
+    if not _WRITTEN_MARK.search(text) or not _WRITTEN_ESCAPE.search(text):
+        return ()
+    marked = _percent_decoded(text.replace("&", "\0") if marked is None else marked)
+    # What is encoded in full is read by the callers: again here, it would double the work at each level.
+    found = _joined(_packed_spans(_percent_decoded(text), deep, begins, marked, encoded=False))
+    return _as_written(found, text, _PERCENT)
+
+
+def _packed_spans(text, deep, begins, marked=None, encoded=True):
+    """What to hide of the JSON texts that stand written out in a parameter's value, and of the encoded values
+    between them; in no order. ``begins`` finds where one begins. ``marked``: ``text`` with NUL for each ``&``
+    that separates parameters (all of them unless given: an ``&`` that was encoded separates none).
+    ``encoded`` as in ``_string_spans``."""
+    marked = text.replace("&", "\0") if marked is None else marked
+    at = 0
+    read = 0  # how far a text that goes past an ``&`` has been read
+    while True:
+        found = begins.search(text, at)
+        gap = found.start() if found else len(text)
+        for start, stop in _encoded_spans(text[at:gap], deep) if encoded else ():
+            yield start + at, stop + at
+        if found is None:
+            return
+        # Read as the parameter a server gets, which ends at the next ``&``: one that was cut off must not take
+        # the next parameter's closing marks as its own.
+        at = marked.find("\0", gap)
+        at = len(text) if at < 0 else at
+        for start, stop in _string_spans(text[gap:at], deep, encoded=encoded):
+            yield start + gap, stop + gap
+        # And as far as its quotes and brackets say, where that is further: an ``&`` may stand in one of its strings.
+        # Each part of the text is walked once for this, however many texts begin in it.
+        if gap < read:
+            continue
+        read = _read_on(text, marked, begins, found, at)
+        if read == at:
+            continue
+        # A value hidden up to the ``&`` because its name may have been cut off is hidden to its end: the brackets
+        # can be those of the next parameter, which say nothing of this one's name.
+        held = text[gap:read]
+        cut = [start for start, stop in _object_spans(text[gap:at], deep) if stop == at - gap]
+        if cut:
+            start = min(cut)
+            opens = start - (held[start - 1:start] == '"')
+            stop = _json_value(held, opens)[1] if held[opens] in '"{[' else len(held)
+            yield start + gap, stop + gap
+        # The encoded values behind the first ``&`` are read by the turns of this loop that follow. Reading them
+        # here too would double the work at each level, so only the first level, which happens once, does.
+        for start, stop in _string_spans(held, deep, encoded=encoded and not deep):
+            yield start + gap, stop + gap
+
+
+def _encoded_spans(text, deep=0, runs=_ENCODED_RUN):
+    """What to hide of the percent-encoded JSON in a text; in no order. Only the sensitive values are given,
+    as they stand in ``text``. ``deep``: how many strings and encodings the text is inside. ``runs``: what one
+    encoded value can be."""
+    if "%" not in text or not _ENCODED_MARK.search(text):
+        return
+    for run in runs.finditer(text):
+        written, begin = run.group(), run.start()
+        mark = _ENCODED_MARK.search(written)
+        if mark is None:
+            continue
+        if deep >= MAX_STRINGS_DEEP:
+            # Not read any further, so each parameter that may hold JSON is hidden whole.
+            at = 0
+            while mark:
+                start = max(written.rfind(sign, at, mark.start()) for sign in "=&?#") + 1
+                start = max(start, at)
+                ended = _PARAMETER_END.search(written, mark.end())
+                at = ended.start() if ended else len(written)
+                yield begin + start, begin + at
+                mark = _ENCODED_MARK.search(written, at)
+            continue
+        plain = _percent_decoded(written)
+        # One copy serves where no parameter ends: a long text is held once for each level it is encoded.
+        marked = _PARAMETER_END.sub("\0", written)
+        marked = plain if marked == written else _percent_decoded(marked)
+        found = list(_packed_spans(plain, deep + 1, _DOCUMENT, marked))
+        found.extend(_half_encoded_spans(plain, deep + 1, _DOCUMENT, marked))
+        found = _joined(found)
+        for start, stop in _as_written(found, written, _PERCENT):
+            yield begin + start, begin + stop
 
 
 def _mask_structured(text, redactor, content_type):
@@ -1610,10 +1796,11 @@ def _mask_structured(text, redactor, content_type):
         text = redact_text(text, redactor)
         spans = _also(_also(_loose_spans(text), _whole_spans(text)), _json_string_spans(text))
         spans = _also(_also(spans, _object_spans(text)), _tagged_spans(text))
+        spans = _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
         return redact_text(_replaced(text, spans), redactor)
     text = redact_text(text, redactor)
     if "x-www-form-urlencoded" in (content_type or "").lower():
-        return redact_text(_mask_links(_mask_pairs(text)), redactor)
+        return redact_text(_mask_query(text), redactor)
     # Only a guess, so the rules for loose text apply as well: ``token:YWJj==`` looks like a form too.
     # XML without a space does once it holds a ``=``, and is never one: its elements would be read as
     # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. An empty
@@ -1638,6 +1825,9 @@ def _mask_structured(text, redactor, content_type):
         spans = _also(spans, _json_string_spans(text))
     if not alone:
         spans = _also(_also(spans, _object_spans(text)), _tagged_spans(text))
+    spans = _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
+    if form:
+        spans = _also(spans, _split_spans(text, 0, len(text)))
     return redact_text(_replaced(text, spans), redactor)
 
 
@@ -1645,7 +1835,7 @@ def mask_text(text, redactor, content_type=""):
     """A request body or a sample record, ready to show (not yet cut): secrets replaced; the value
     of every JSON or form field, of every parameter of a link, of every "name: value" pair and XML
     attribute, and what an XML element holds, with a sensitive name replaced, and the value of every
-    JSON or XML name and value pair with such a name, in JSON strings too.
+    JSON or XML name and value pair with such a name, in JSON strings and percent-encoded JSON too.
     Text nested too deeply to be walked is not shown at all."""
     try:
         return _mask_structured(_clean(text), redactor, content_type)
@@ -1667,13 +1857,12 @@ def mask_body(body, content_type, redactor):
 
 def mask_url(url, redactor):
     """The URL as sent, with the secrets replaced and the value of every sensitive parameter
-    replaced: of the query, the fragment, and a link held in another parameter."""
+    replaced: of the query, the fragment, and a link held in another parameter; and every sensitive value
+    of the JSON in it, percent-encoded or written out."""
     text = redact_text(url, redactor)
-    base, mark, query = text.partition("?")
-    if mark:
-        query, hash_mark, fragment = query.partition("#")
-        text = base + "?" + _mask_pairs(query) + hash_mark + fragment
-    return redact_text(_mask_links(text), redactor)
+    base, _mark, query = text.partition("?")
+    start = len(text) - len(query)
+    return redact_text(_mask_query(text, start, start + len(query.partition("#")[0])), redactor)
 
 
 # --------------------------------------------------------------- the answer
@@ -1735,8 +1924,12 @@ def public_exchange(exchange, allowed, redactor):
 
 
 def _line(text, redactor):
-    """A sentence of the answer. It can name a discovered item, and that can be a link."""
-    return truncate(_mask_links(redact_text(text, redactor)))[0]
+    """A sentence of the answer. It can name a discovered item, and that can be a link, with JSON in it."""
+    # Not _mask_query: a sentence has no query of its own, and its words are no pairs. The parameters of a
+    # link in it are read by _link_spans and its JSON by _packed_spans.
+    text = redact_text(text, redactor)
+    spans = _also(_link_spans(text), _packed_spans(text, 0, _DOCUMENT_IN_LINE))
+    return truncate(_replaced(text, _also(spans, _half_encoded_spans(text, 0, _DOCUMENT_IN_LINE))))[0]
 
 
 def public_result(exchanges, records, total, notes, messages, ok, message, earliest, latest,

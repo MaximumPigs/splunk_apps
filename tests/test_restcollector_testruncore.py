@@ -2151,6 +2151,384 @@ def test_a_link_cut_by_the_length_limit_shows_no_part_of_its_token():
         assert token[:3] not in text, (offset, text[-60:])
 
 
+# ------------------------------------------------- JSON percent-encoded in a parameter
+
+_FORM_TYPE = "application/x-www-form-urlencoded"
+
+
+def _quoted(text):
+    return urllib.parse.quote(text, safe="")
+
+
+def _plain(text):
+    """``text`` with every level of percent-encoding taken off: what a reader could make of it."""
+    for _round in range(25):
+        text = urllib.parse.unquote_plus(text)
+    return text
+
+
+_ENCODINGS = {
+    "quote": _quoted,
+    "quote_plus": urllib.parse.quote_plus,
+    "lower case, every byte": lambda text: "".join("%%%02x" % byte for byte in text.encode("utf-8")),
+    "as encodeURI": lambda text: urllib.parse.quote(text, safe=";,/?:@&=+$-_.!~*'()#"),
+    "quotes only": lambda text: text.replace("%", "%25").replace('"', "%22").replace(" ", "%20"),
+    "twice": lambda text: _quoted(_quoted(text)),
+    # In part: a server decodes the parameter first, so it reads the same JSON in each of these.
+    "all but the quotes": lambda text: urllib.parse.quote(text, safe="\"'"),
+    "all but the quotes and brackets": lambda text: urllib.parse.quote_plus(text, safe="\"'{}[]"),
+    "colons only": lambda text: text.replace("%", "%25").replace(":", "%3A").replace(" ", "+"),
+}
+_PARAMETER_PLACES = {
+    "declared form": lambda value: tc.mask_text("a=1&p=%s&b=2" % value, NONE, _FORM_TYPE),
+    "guessed form": lambda value: tc.mask_text("a=1&p=%s&b=2" % value, NONE),
+    "query": lambda value: tc.mask_url("https://h/x?a=1&p=%s&b=2" % value, NONE),
+    "fragment": lambda value: tc.mask_url("https://h/x#p=%s&b=2" % value, NONE),
+    "path": lambda value: tc.mask_url("https://h/x/%s/y" % value, NONE),
+    "link in a JSON string": lambda value: tc.mask_text(json.dumps({"n": "/x?a=1&p=%s&b=2" % value}), NONE),
+    "nearly valid JSON": lambda value: tc.mask_text(json.dumps({"n": "/x?a=1&p=%s&b=2" % value}) + ",", NONE),
+    "XML attribute": lambda value: tc.mask_text('<r><a href="/x?p=%s&amp;b=2"/><b>eu</b></r>' % value, NONE),
+    "braces and no quote": lambda value: tc.mask_text("{p=%s}" % value, NONE),
+    "plain text": lambda value: tc.mask_text("see /x?p=%s&b=2 for it" % value, NONE),
+    "message": lambda value: tc.public_result(
+        [], [], 0, [], ["item 1 (id /x?p=%s&b=2): failed" % value], False, "", None, None, NONE,
+        frozenset())["messages"][0],
+}
+# Each holds SECRET, or the number 123456, as the value of a sensitive field.
+_SECRET_DOCUMENTS = [
+    '{"password":"SECRET","id":5}', '{"password":123456}', '{"tokens":["SECRET",{"a":"SECRET"}],"id":5}',
+    '{"token":{"a":"SECRET"},"id":5}', '{"name":"password","value":"SECRET"}',
+    '{"value":"SECRET","name":"api_key"}', '{"p":"{\\"password\\":\\"SECRET\\"}"}',
+    '[{"a":1},{"password":"SECRET \u00e9"}]', '{"password":"a&b=SECRET"}', '{"password":"a+b%20 \\" SECRET"}',
+    "{'password': 'SECRET'}", '{password: SECRET, id: 5}', '{"password":"SECRET', '{"password":"\u00e9&SECRET',
+    '"password":"SECRET"}', '{"next":"/x?token=SECRET&page=2"}', '{"x":"<token>SECRET</token>"}',
+    '["token=SECRET"]', '{"pass\\u0077ord":"SECRET"}', '{"a":1}}, "password":"SECRET"}',
+    '{"note":"login: password: SECRET"}',
+]
+
+
+@pytest.mark.parametrize("encoding", sorted(_ENCODINGS))
+@pytest.mark.parametrize("document", _SECRET_DOCUMENTS, ids=range(len(_SECRET_DOCUMENTS)))
+def test_a_secret_in_percent_encoded_json_is_hidden_wherever_the_parameter_stands(document, encoding):
+    secret = "123456" if "123456" in document else "SECRET"
+    value = _ENCODINGS[encoding](document)
+    assert secret in _plain(value)
+    shown = {place: show(value) for place, show in _PARAMETER_PLACES.items()}
+    # A message is read for JSON only where a quote behind a bracket says it is JSON: the app's own name ${token}.
+    if (document.startswith("{password") and value.startswith("{")) or (
+            document.startswith('"') and value.startswith('"')):
+        del shown["message"]
+    assert {place: text for place, text in shown.items() if secret in _plain(text) or MASK not in text} == {}
+
+
+@pytest.mark.parametrize("document, shown", [
+    ('{"user":"bob","password":"abc","id":5}', ('{"user":"bob","password":"', '","id":5}')),
+    ('{"password": "a b"}', ('{"password": "', '"}')),
+    ('{"token":{"a":"x"},"id":5}', ('{"token":', ',"id":5}')),
+    ('[{"api_key":[1,2]},"eu"]', ('[{"api_key":', '},"eu"]')),
+    ('{"name":"password","value":"abc","id":5}', ('{"name":"password","value":"', '","id":5}')),
+    ('{"password":"a&b=c","id":5}', ('{"password":"', '","id":5}')),
+    ('{"password":"caf\u00e9","city":"Z\u00fcrich"}', ('{"password":"', '","city":"Z\u00fcrich"}')),
+], ids=range(7))
+def test_only_the_secret_inside_encoded_json_is_replaced_and_the_rest_stays_as_sent(document, shown):
+    for encode in (_quoted, urllib.parse.quote_plus):
+        value, hidden = encode(document), MASK.join(encode(part) for part in shown)
+        assert tc.mask_text("a=1&p=%s&b=2" % value, NONE, _FORM_TYPE) == "a=1&p=%s&b=2" % hidden
+        assert tc.mask_url("https://h/x?a=1&p=%s&b=2" % value, NONE) == "https://h/x?a=1&p=%s&b=2" % hidden
+        assert tc.mask_text('{"next": "/x?p=%s&b=2"}' % value, NONE) == '{"next": "/x?p=%s&b=2"}' % hidden
+
+
+@pytest.mark.parametrize("times", [1, 2, 7, 8, 9, 20])
+def test_json_encoded_over_and_over_is_read_to_a_limit_and_hidden_whole_below_it(times):
+    value = '{"password":"SECRET","u":"bob"}'
+    for _ in range(times):
+        value = _quoted(value)
+    shown = tc.mask_url("https://h/x?p=%s&b=2" % value, NONE)
+    assert shown.startswith("https://h/x?p=") and shown.endswith("&b=2")
+    assert "SECRET" not in _plain(shown) and MASK in shown
+    assert ("bob" in _plain(shown)) == (times <= tc.MAX_STRINGS_DEEP)
+    # A JSON string around it counts as one of the eight.
+    shown = json.loads(tc.mask_text(json.dumps({"n": "/x?p=%s&b=2" % value}), NONE))["n"]
+    assert "SECRET" not in _plain(shown) and shown.endswith("&b=2")
+    assert ("bob" in _plain(shown)) == (times <= tc.MAX_STRINGS_DEEP - 1)
+
+
+@pytest.mark.parametrize("document", [
+    '{"user":"bob","password":"ZQXJ ZQXJ","id":5}', '{"token":["ZQXJ",{"a":"ZQXJ&ZQXJ"}]}',
+    '{"value":"ZQXJ","name":"secret"}',
+], ids=range(3))
+def test_encoded_json_cut_off_anywhere_shows_no_part_of_its_secret(document):
+    value = _quoted(document)
+    after = "&q=" + _quoted('{"u":"bob"}')
+    shown = []
+    for end in range(len(value) + 1):
+        for cut in (value[:end], value[:end] + after):
+            for place in ("declared form", "guessed form", "query", "link in a JSON string", "message"):
+                text = _PARAMETER_PLACES[place](cut)
+                if "Z" in _plain(text) or "XJ" in _plain(text):
+                    shown.append((place, cut, text))
+    assert shown == []
+
+
+@pytest.mark.parametrize("text", [
+    "https://h/x?filter={\"password\":\"%s\",\"u\":\"bob\"}&page=2",
+    "https://h/x?filter={\"password\":\"%s\"}",
+    "https://h/x?a=1&filter=[{\"token\":\"%s\"}]&page=2",
+], ids=range(3))
+@pytest.mark.parametrize("secret", ["abc", "a&bc", "a;b&c=1", "a#b"])
+def test_json_written_without_encoding_in_a_query_or_a_form_is_hidden(text, secret):
+    assert tc.mask_url(text % secret, NONE) == text % MASK
+    form = text.partition("?")[2]
+    assert tc.mask_text(form % secret, NONE, _FORM_TYPE) == form % MASK
+
+
+def test_json_in_a_url_ends_where_its_path_query_or_fragment_does():
+    url = 'https://h/x/{"token":"%s"}?f={"token":"%s"}#[{"token":"%s"}]'
+    assert tc.mask_url(url % ("a", "b", "c"), NONE) == url % (MASK, MASK, MASK)
+
+
+@pytest.mark.parametrize("times", [1, 2, 9])
+def test_encoded_json_in_a_path_or_a_query_leaves_what_follows_it_in_the_url_readable(times):
+    value, before, behind = '[{"password":"SECRET"}]', '[{"password":"', '"}]'
+    for _ in range(times):
+        value, before, behind = _quoted(value), _quoted(before), _quoted(behind)
+    hidden = MASK if times > tc.MAX_STRINGS_DEEP else before + MASK + behind
+    for url in ("https://h/x/%s?page=2&b=3#top", "https://h/x?p=%s#a=1", "/x?p=%s#a=1"):
+        sent, shown = url.replace("%s", value), url.replace("%s", hidden)
+        if times <= tc.MAX_STRINGS_DEEP or "?p=" in url:
+            assert tc.mask_url(sent, NONE) == shown
+            assert tc.mask_text(json.dumps({"n": sent}), NONE) == json.dumps({"n": shown})
+        else:
+            assert tc.mask_url(sent, NONE).endswith(MASK + "?page=2&b=3#top")
+
+
+def test_a_question_or_a_hash_mark_in_a_string_of_encoded_json_does_not_end_it():
+    for mark in "?#":
+        value = '%7B%22value%22:%22a' + mark + 'b%22,%22unit%22:%22ms%22%7D'
+        assert tc.mask_text("p=" + value, NONE, _FORM_TYPE) == "p=" + value
+        secret = "%7B%22password%22:%22a]" + mark + "ZQXJ%22%7D"
+        assert tc.mask_text("p=" + secret, NONE, _FORM_TYPE) == "p=%7B%22password%22:%22" + MASK + "%22%7D"
+
+
+@pytest.mark.parametrize("url", [
+    # A URL with no "?": its last character separates nothing, so the object is not read as one cut off.
+    'https://h/x/{"value":"abc"}',
+    'https://h/x/[{"value":"abc"}]',
+], ids=range(2))
+def test_json_at_the_end_of_a_url_with_no_query_is_not_read_as_cut_off(url):
+    assert tc.mask_url(url, NONE) == url
+
+
+def test_json_with_an_unencoded_ampersand_is_read_to_the_end_of_its_parameter_and_no_further():
+    for text in ('f={"a":"x&y"}&q=password: abc', "f=\"a\":'x&y'&q=password: abc"):
+        assert tc.mask_text(text, NONE, _FORM_TYPE) == text
+
+
+def test_json_cut_off_at_the_quote_that_opens_a_value_does_not_break_the_answer():
+    assert tc.mask_text('p={"value":\'', NONE, _FORM_TYPE) == 'p={"value":\'' + MASK
+
+
+@pytest.mark.parametrize("value", [
+    _quoted("password: abc"), _quoted("<token>abc</token>"), _quoted('{"user":"bob","n":[1,2]}'),
+    _quoted('"exact phrase"'), "%5B%5D=password%3A+abc", "x&f%5Bid%5D=5&g%5B%22k%22%5D=password%3A+b",
+    "%7Bid%7D", "100%", "%7", "%ZZ%22", "%FF%22%C3", _quoted(_quoted('{"user":"bob"}')),
+], ids=range(12))
+def test_an_encoded_value_that_holds_no_secret_is_shown_as_sent(value):
+    for text, content_type in (("a=1&p=%s&b=2" % value, _FORM_TYPE), ("a=1&p=%s&b=2" % value, ""),
+                               ('{"n": "/x?p=%s&b=2"}' % value, ""), ("see /x?p=%s&b=2 for it" % value, "")):
+        assert tc.mask_text(text, NONE, content_type) == text
+    url = "https://h/x?a=1&p=%s&b=2#p=%s" % (value, value)
+    assert tc.mask_url(url, NONE) == url
+
+
+@pytest.mark.parametrize("value", [
+    # A letter outside ASCII holds a byte that is white space on its own (%A0, %85): the value goes on.
+    _quoted('{"note":"token=\u00e0ZQXJ"}'), _quoted('{"note":"token=\u00c5ZQXJ"}'),
+    # Escapes that are none, and bytes that are no text.
+    "%7B%22password%22%3A%22ZQXJ%ZZ%7%22%7D%", "%7B%22password%22%3A%22%FF%FEZQXJ%C3%22%7D",
+    # A backslash that another reading takes for the start of an escape.
+    "\\%22password%22%3A%22ZQXJ%22", "\\%7B%22password%22%3A%22ZQXJ%22%7D",
+])
+def test_encoded_json_that_is_hard_to_read_shows_no_part_of_its_secret(value):
+    for text in ("p=" + value, 'say "p=%s' % value, "see /x?p=%s" % value, '{"a": "b", /x?p=%s' % value):
+        for content_type in ("", _FORM_TYPE):
+            shown = tc.mask_text(text, NONE, content_type)
+            assert "ZQ" not in _plain(shown) and MASK in shown, (text, content_type)
+
+
+@pytest.mark.parametrize("left", [" ", "\"", "<", ">", "{", "["], ids=range(6))
+def test_a_parameter_is_read_whole_where_something_in_it_was_left_unencoded(left):
+    value = "%%7B%%22password%%22%%3A%%22%s%%22%%7D"
+    for text in ("a=1&p=%s&b=2", "a=1&p=%s"):
+        sent, hidden = text % (value % ("ab" + left + "ZQXJ")), text % (value % MASK)
+        assert tc.mask_text(sent, NONE, _FORM_TYPE) == hidden
+        assert tc.mask_url("https://h/x?" + sent, NONE) == "https://h/x?" + hidden
+        # The path and the fragment, which end at the "?" and begin at the "#", are read whole as well.
+        assert tc.mask_url("https://h/x#" + sent, NONE) == "https://h/x#" + hidden
+        assert tc.mask_url("https://h/%s?a=1" % sent, NONE) == "https://h/%s?a=1" % hidden
+
+
+def test_a_text_that_looks_like_a_form_hides_a_secret_behind_a_tag_mark_left_unencoded():
+    for left in "<>":
+        shown = tc.mask_text("a=1&p=%7B%22password%22%3A%22ab" + left + "ZQXJ%22%7D&b=2", NONE)
+        assert "ZQ" not in shown and shown.startswith("a=1&p=%7B%22password%22%3A%22" + MASK), shown
+
+
+def test_in_other_text_than_a_form_or_a_url_a_space_ends_a_parameter_as_the_readme_says():
+    text = "see /x?p=%7B%22password%22%3A%22ab cd%22%7D"
+    assert tc.mask_text(text, NONE) == text.replace("ab", MASK)
+
+
+@pytest.mark.parametrize("value, shown", [
+    # The secret holds an "&" that was not encoded, its name was cut off, and the brackets of the next parameter
+    # close the object.
+    ('%7B%22value%22:%22ab&ZQXJ&q=%7B%22u%22%3A%22bob%22%7D', '%7B%22value%22:%22' + MASK + '%22u%22%3A%22bob%22%7D'),
+    ('%7B%22value%22:%5B%22ab&c%22,%22ZQXJ%22&q=%7B%22u%22%3A%22bob%22%7D', '%7B%22value%22:' + MASK),
+    ("%7B'value':'ab&ZQXJ,%20ZQXJ&q=%7B%22u%22%3A%22bob%22%7D", "%7B'value':'" + MASK),
+    # Nothing cut off: only the value goes, whole.
+    ('%7B%22value%22:%22a&b%22,%22name%22:%22password%22%7D',
+     '%7B%22value%22:%22' + MASK + '%22,%22name%22:%22password%22%7D'),
+    ('%7B%22name%22:%22password%22,%22value%22:%22a&b%22,%22id%22:5%7D',
+     '%7B%22name%22:%22password%22,%22value%22:%22' + MASK + '%22,%22id%22:5%7D'),
+    # A field with no bracket before it.
+    ('%22password%22:%22ab&ZQXJ%22,%22id%22:5', '%22password%22:%22' + MASK + '%22,%22id%22:5'),
+    ("%22token%22:'ab&ZQXJ'", "%22token%22:" + MASK),
+    ('%22password%22:%5B%22a&b%22,%22ZQXJ%22%5D,%22id%22:5', '%22password%22:' + MASK + ',%22id%22:5'),
+    ('%22password%22:123&b=2', '%22password%22:' + MASK + '&b=2'),
+    # Behind another value, hidden for its own name, and one in no quotes with a bracket in it.
+    ('%5B%7B%22name%22:%22password%22,%22value%22:%22x%22%7D,%7B%22value%22:%22ab&ZQXJ&q=%7B%22u%22%3A%22bob%22%7D',
+     '%5B%7B%22name%22:%22password%22,%22value%22:%22' + MASK + '%22%7D,%7B%22value%22:%22' + MASK
+     + '%22u%22%3A%22bob%22%7D'),
+    ('%7B%22value%22:ab&c%7DZQXJ', '%7B%22value%22:' + MASK),
+    # A field with no bracket before it whose name holds a colon, an escape or very many characters.
+    ('%22wsse:Password%22:%22ab&ZQXJ%22,%22id%22:5', '%22wsse:Password%22:%22' + MASK + '%22,%22id%22:5'),
+    ('%22wsse%3APassword%22%3A%22ab]?ZQXJ%22', '%22wsse%3APassword%22%3A%22' + MASK + '%22'),
+    ('%22wsse%3APassword%22%3A%22ab%7D#ZQXJ%22', '%22wsse%3APassword%22%3A%22' + MASK + '%22'),
+    ('%22pass%5Cu0077ord%22:%22ab&ZQXJ%22', '%22pass%5Cu0077ord%22:%22' + MASK + '%22'),
+    ('%22password' + 'x' * 300 + '%22:%22ab]?ZQXJ%22', '%22password' + 'x' * 300 + '%22:%22' + MASK + '%22'),
+    # One behind other fields, with a "&" in one of them too, or behind an object.
+    ('%22id%22:5,%22password%22:%22ab&ZQXJ%22', '%22id%22:5,%22password%22:%22' + MASK + '%22'),
+    ('%22u%22:%22x&y%22,%22password%22:%22ab&ZQXJ%22,%22id%22:5',
+     '%22u%22:%22x&y%22,%22password%22:%22' + MASK + '%22,%22id%22:5'),
+    ('%7B%22a%22:1%7D,%22password%22:%22ab}#ZQXJ%22', '%7B%22a%22:1%7D,%22password%22:%22' + MASK + '%22'),
+    # In single quotes, closed and not.
+    ("%22password%22:'ab]?Z,%20ZQXJ',%22id%22:5", '%22password%22:' + MASK + "',%22id%22:5"),
+    ("%22password%22:'ab&ZQXJ", '%22password%22:' + MASK),
+    # Quotes left as they are, and a space, a colon, a comma, a bracket, a backslash or a letter beside them encoded.
+    ('{"password":+"ab&ZQXJ"}', '{"password":' + MASK + '}'),
+    ('{"password":%20"ab&ZQXJ","id":5}', '{"password":' + MASK + ',"id":5}'),
+    ('"password":"a%5C"&ZQXJ","id":5', '"password":"' + MASK + '","id":5'),
+    ('{"password"%3A"ab&ZQXJ"}', '{"password"%3A"' + MASK + '"}'),
+    ('"password"+:"ab&ZQXJ","id":5', '"password"+:"' + MASK + '","id":5'),
+    ('{"id":5%2C"password"%20:"ab&ZQXJ"}', '{"id":5%2C"password"%20:"' + MASK + '"}'),
+    ('{"pass%77ord":"ab&ZQXJ"}', '{"pass%77ord":"' + MASK + '"}'),
+    ('%7B"password"%3A"ab&ZQXJ"%7D', '%7B"password"%3A"' + MASK + '"%7D'),
+    ('{"token":%5B"ab&c",+"ZQXJ"%5D}', '{"token":' + MASK + '}'),
+    ('{"value"%3A"ab&ZQXJ","name"%3A"password"}', '{"value"%3A"' + MASK + '","name"%3A"password"}'),
+    ('{"password%22:%20"a}#ZQXJ"}', '{"password%22:%20"' + MASK + '"}'),
+    # The quotes encoded once, the colon twice.
+    ('%22password%22%253A%22ab&ZQXJ%22', '%22password%22%253A%22' + MASK + '%22'),
+], ids=range(33))
+def test_a_value_with_an_unencoded_ampersand_is_hidden_to_its_end(value, shown):
+    for text, content_type in (("p=" + value, _FORM_TYPE), ("p=" + value, ""), ('{"n": "/x?p=%s"}' % value, "")):
+        assert tc.mask_text(text, NONE, content_type) == text.replace(value, shown)
+    assert tc.mask_url("https://h/x?p=" + value, NONE) == "https://h/x?p=" + shown
+
+
+@pytest.mark.parametrize("space", ["%20", "+", "%0A", "%09"])
+def test_a_field_with_no_bracket_and_an_encoded_space_before_its_value_is_hidden_to_its_end(space):
+    value, shown = '"password":' + space + '"ab&ZQXJ"', '"password":' + MASK + '"'
+    assert tc.mask_text("a=1&p=%s&b=2" % value, NONE, _FORM_TYPE) == "a=1&p=%s&b=2" % shown
+    assert tc.mask_url("https://h/x?a=1&p=%s&b=2" % value, NONE) == "https://h/x?a=1&p=%s&b=2" % shown
+    for text in ("a=1&p=" + value, json.dumps({"n": "/x?p=" + value}), '{"n": "/x?p=%s"}' % value):
+        assert "ZQ" not in tc.mask_text(text, NONE)
+
+
+@pytest.mark.parametrize("text", [
+    'q="exact phrase"+token%3A+x', 'a["b"]=1&n=password%3A+abc', "{id}=5&n=password%3A+abc",
+    'f={"u"%3A"bob"%2C"n"%3A[1%2C2]}&n=password%3A+abc', "q=it's+50%25+\"off\"+token%3A+x",
+], ids=range(5))
+def test_a_text_encoded_in_part_that_holds_no_secret_in_json_is_shown_as_sent(text):
+    assert tc.mask_text(text, NONE, _FORM_TYPE) == text
+    assert tc.mask_url("https://h/x?" + text, NONE) == "https://h/x?" + text
+    held = json.dumps({"n": "/x?" + text})
+    assert tc.mask_text(held, NONE) == held
+    assert tc._line("id /x?" + text, NONE) == "id /x?" + text  # pylint: disable=protected-access
+
+
+def test_half_a_surrogate_pair_beside_encoded_json_does_not_break_the_answer():
+    shown = tc.mask_url("https://h/x?p=\ud800%7B%22password%22%3A%22ZQXJ\udfff%22%7D", NONE)
+    shown.encode("utf-8")
+    assert "ZQXJ" not in shown and MASK in shown
+
+
+def test_encoded_json_is_hidden_in_a_label_an_error_a_note_and_a_message():
+    label = "item 1 of 2 (id /x?f=%s)" % _quoted('{"password":"SECRET"}')
+    hidden = "item 1 of 2 (id /x?f=%s%s%s)" % (_quoted('{"password":"'), MASK, _quoted('"}'))
+    exchange = tc.Exchange("collect_url", label, 1, 0, "GET", "https://h.example/x", [], None)
+    exchange.error = label + ": failed"
+    answer = tc.public_result([exchange], [], 0, [label], [label + ": failed: HTTP 500"], False, label,
+                              1, 2, NONE, frozenset(), cut_short=[label])
+    assert (answer["exchanges"][0]["item"], answer["exchanges"][0]["error"]) == (hidden, hidden + ": failed")
+    assert (answer["notes"], answer["cut_short"], answer["message"]) == ([hidden], [hidden], hidden)
+    assert answer["messages"] == [hidden + ": failed: HTTP 500"]
+
+
+def test_a_message_hides_json_written_out_and_keeps_a_placeholder():
+    message = 'item 1 (id {"password":"SECRET","u":"bob"}): failed: HTTP 500'
+    assert tc._line(message, NONE) == message.replace("SECRET", MASK)  # pylint: disable=protected-access
+    for message in ("The value of ${token} is empty: set it", "${secret:key} [x] token: must be {a}",
+                    'Send {"user": "..."} as the body'):
+        assert tc._line(message, NONE) == message  # pylint: disable=protected-access
+
+
+def _nested(levels, payload, written="{%s&}"):
+    """Encoded JSON inside encoded JSON, each with something in it (``written``) that was not encoded."""
+    document = '{"a":1}' * payload
+    for _ in range(levels):
+        document = written % _quoted(document)
+    return document
+
+
+@pytest.mark.parametrize("text", [
+    "%7B" * 20000, "%7B%22password%22%3A" * 5000, "%" + "25" * 100000 + "7B",
+    "p=%7B%22token%22%3A%22x%22%7D&" * 3000,
+    # Very many JSON texts that are never closed, one behind each "&".
+    "{&" * 20000 + "%22",
+    # Each level is read up to its "&" and as far as its brackets say: twice as much work a level, if both
+    # read what is encoded in it.
+    _nested(8, 700),
+    # Each value goes on behind its "&", in a list that is never closed.
+    '{"value":[&}&' * 5000 + "%22", '"token":[&' * 8000 + "%22",
+    "%7B%22a%22%3A%22%5C" * 5000, "a b%22" * 20000,
+    # Every quote may begin a name; every value holds an "&".
+    '\\"' * 20000, '"a":"b&c",' * 4000,
+    # Encoded in part, one value behind the other, and never closed.
+    '"a"%3A"b&c",' * 3000, '{"a"%3A[&' * 4000,
+    # A quote left as it is before each level: twice the work a level, if what is encoded were read both ways.
+    _nested(8, 5000, "'%s"),
+], ids=range(15))
+def test_masking_hostile_encoded_json_takes_linear_time(text):
+    for mask in (lambda: tc.mask_url("https://h.example/p?q=" + text, NONE),
+                 lambda: tc.mask_text("q=" + text, NONE, _FORM_TYPE),
+                 lambda: tc.mask_text(json.dumps({"v": text}), NONE)):
+        started = time.process_time()
+        mask()
+        assert time.process_time() - started < 5
+
+
+def test_a_text_encoded_over_and_over_takes_little_memory():
+    # One copy of the text is held for each level it is read at.
+    for text, limit in (("%" + "25" * 500000 + "7B", 25), ("%7B" * 300000, 20)):
+        tracemalloc.start()
+        try:
+            tc.mask_url("https://h.example/?q=" + text, NONE)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < limit * 1000000, (text[:12], peak)
+
+
 def test_a_shown_response_header_keeps_the_rule_for_headers():
     # The owner's decision: the rule for headers is shared with what a real run indexes.
     link = '<https://h/x?page=2&access_token=abc>; rel="next"'

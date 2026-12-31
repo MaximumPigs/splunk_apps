@@ -474,6 +474,15 @@ WRITINGS = {
     "cut off": (PLAIN, HEAD, TAIL),
 }
 
+def encoded(name, value, cut=False):
+    """A JSON object as one parameter's value holds it, percent-encoded; ``cut``: stopping after the value."""
+    document = json.dumps({name: value})[:-2] if cut else json.dumps({name: value, "id": 5})
+    return urllib.parse.quote(document, safe="")
+
+
+# The containers whose text is percent-encoded JSON: what they show is decoded before it is searched.
+ENCODED = ("JSON in a form value", "JSON in a query string", "JSON in a link in a JSON string")
+
 # container -> (content type, text of (name, value), the same text stopping after the value,
 #               the places a test run shows such a text)
 TEXTS = ("body", "record")
@@ -496,6 +505,17 @@ CONTAINERS = {
                   lambda n, v: "user=bob %s=%s" % (n, v), TEXTS),
     "link": ("application/json", lambda n, v: json.dumps({"next": "/items?page=2&%s=%s&b=2" % (n, v)}),
              lambda n, v: '{"next": "/items?page=2&%s=%s' % (n, v), TEXTS + ("message",)),
+    # JSON as the value of a parameter, percent-encoded or written out.
+    "JSON in a form value": ("application/x-www-form-urlencoded", lambda n, v: "a=1&p=%s&b=2" % encoded(n, v),
+                             lambda n, v: "a=1&p=%s" % encoded(n, v, True), TEXTS),
+    "JSON in a query string": ("", lambda n, v: "%s?a=1&p=%s&b=2" % (API, encoded(n, v)),
+                               lambda n, v: "%s?a=1&p=%s" % (API, encoded(n, v, True)), ("url", "message")),
+    "raw JSON in a query string": ("", lambda n, v: "%s?a=1&p=%s&b=2" % (API, json.dumps({n: v, "id": 5})),
+                                   lambda n, v: "%s?a=1&p=%s" % (API, json.dumps({n: v})[:-2]),
+                                   ("url", "message")),
+    "JSON in a link in a JSON string": (
+        "application/json", lambda n, v: json.dumps({"next": "/items?p=%s&b=2" % encoded(n, v)}),
+        lambda n, v: '{"next": "/items?p=%s' % encoded(n, v, True), TEXTS + ("message",)),
     # A string of a JSON document that holds JSON text, or lines of a log.
     "JSON in a JSON string": ("application/json", lambda n, v: json.dumps({"p": json.dumps({n: v, "id": 5})}),
                               lambda n, v: json.dumps({"p": json.dumps({n: v})[:-2]})[:-2], TEXTS),
@@ -593,12 +613,13 @@ def test_a_field_hidden_by_its_name_is_hidden_however_it_is_written(monkeypatch,
     for name in tc.SENSITIVE_PARTS:
         text = (cut if writing == "cut off" else whole)(name, value)
         for place in places:
+            read = urllib.parse.unquote if container in ENCODED else str
             with monkeypatch.context() as patch:
                 patch.setattr(tc, "sensitive", lambda _name: False)
-                unmasked = shown_in(place, text, content_type)
+                unmasked = read(shown_in(place, text, content_type))
                 # JSON writes a line break as \n, which leaves both ends of the value readable.
                 assert head in unmasked and tail in unmasked, (name, place, unmasked)
-            shown = shown_in(place, text, content_type)
+            shown = read(shown_in(place, text, content_type))
             if place in excepted:
                 assert head in shown or tail in shown, (
                     "now hidden: take %s out of EXCEPTIONS[%r, %r] (%s)" % (place, container, writing, reason))

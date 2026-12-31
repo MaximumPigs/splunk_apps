@@ -299,6 +299,33 @@ def test_xml_that_nests_a_secret_in_a_token_element_is_shown_with_all_it_holds_h
     assert marker not in json.dumps(answer)
 
 
+def test_json_percent_encoded_in_a_parameter_is_shown_with_its_secret_hidden(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rcenc")
+
+    def encoded(text):
+        return urllib.parse.quote(text, safe="")
+
+    # A webhook's whole document in one form field, and a JSON filter in the query: the secret is one
+    # the account does not store, so only its field's name can hide it.
+    sent = encoded('{"password":"%s","id":5}' % marker)
+    hidden = encoded('{"password":"') + MASK + encoded('","id":5}')
+    answer = post_test(splunk, settings={
+        "collect_url": "%s/echo?filter=%s" % (mock_url, sent), "collect_method": "post_with_body",
+        "data_field": "headers",
+        "collect_headers": json.dumps([{"name": "Content-Type", "value": "application/x-www-form-urlencoded"},
+                                       {"name": "X-Doc", "value": "payload=" + sent}]),
+        "collect_body": 'payload=%s&filter={"token":"%s"}&b=2' % (sent, marker)})
+    assert answer["ok"] is True, answer
+    [request] = [exchange["request"] for exchange in answer["exchanges"]]
+    assert request["url"] == "%s/echo?filter=%s" % (mock_url, hidden), request
+    assert request["body"] == 'payload=%s&filter={"token":"%s"}&b=2' % (hidden, MASK), request
+    # The mock echoes the request headers as the record: the header's text is a string inside JSON.
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-doc"] == "payload=" + hidden, record
+    assert marker not in json.dumps(answer)
+
+
 def test_a_range_is_taken_as_given(splunk, mock_url):
     answer = post_test(splunk, settings={"collect_url": "%s/records?total=2" % mock_url, "data_field": "items"},
                       earliest=1700000000, latest="1700003600")

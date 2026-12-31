@@ -1110,7 +1110,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
    ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
    `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
-   `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
+   `access_token`, `client_secret` and `next_token` are hidden too, also in JSON that a URL or a form
+   holds as a parameter (see "JSON in a parameter" below). In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
    space; a value in quotes, to its closing quote, or further when text is glued to that quote, see below); a
@@ -1232,8 +1233,9 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `}`, such as YAML lines, fields written with `=` or `=>` (`{name=password, value=abc}`),
    `name=password&value=abc`, the `<key>` and `<string>` of a property list (plist), a name and a
    value in two different objects, an element that holds the name inside a further element, an element
-   beside the name that gives the value in an attribute (`<name>password</name><value is="abc"/>`), and
-   any pair in a URL, a header, a message or a body sent as a form. A secret under a field that names
+   beside the name that gives the value in an attribute (`<name>password</name><value is="abc"/>`), any
+   pair in a header, and, other than in JSON (see "JSON in a parameter" below), any pair in a URL, a
+   message or a body sent as a form. A secret under a field that names
    the name (`{"name": "My token", "key": "abc"}`) is shown too.
 
    A string of a JSON body or sample record (a value or a field's name) is read for the same names,
@@ -1242,7 +1244,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    - **JSON text** in the string: the whole value of a field of such a name is `********`, whether it
      is text, a number, a list or an object. `{"payload":"{\"password\":\"abc\",\"id\":5}"}` is shown as
      `{"payload": "{\"password\":\"********\",\"id\":5}"}`. JSON packed into further strings is read
-     up to eight strings deep; below that, a string that holds more escaped text is hidden whole.
+     up to eight strings deep (percent-encodings count too, see "JSON in a parameter" below); below that, a
+     string that holds more escaped text is hidden whole.
    - **A name and its value in two places**, in JSON or XML, by the rules above:
      `{"payload":"{\"name\":\"password\",\"value\":\"abc\"}"}` is shown as
      `{"payload": "{\"name\":\"password\",\"value\":\"********\"}"}`.
@@ -1260,8 +1263,7 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
      fields stay readable. So `send <token> as a header` in such a string is shown as
      `send <token>********`, and in `<token>=abc&page=2` all that follows the tag is hidden.
 
-   XML written with `&lt;` and `&gt;` is not read as XML, and JSON inside a percent-encoded form value
-   is not read as JSON. A body that is not one JSON document (several lines of JSON, or nearly valid
+   XML written with `&lt;` and `&gt;` is not read as XML. A body that is not one JSON document (several lines of JSON, or nearly valid
    JSON) is read by the rules for plain text as well, so an element or an attribute's quote that is
    never closed there can hide all the rest of the body.
 
@@ -1281,6 +1283,38 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    as `GET /x?token="********`. In a message or note, text behind a closing double quote is shown. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
    a `Link` header shows among the response's headers; the same header captured into a record
    (`capture_response_headers`) is hidden in the sample.
+
+   **JSON in a parameter.** Some webhook senders put a whole JSON document in one form field, and some
+   APIs take a JSON filter in the query string. Percent-encoded JSON is read wherever the text above is
+   shown, header values apart: in a URL (query, fragment or path), a request body, a sample record, a
+   link, and a message or note. Inside it the rules for JSON in a string (above) apply, a `+` reads as a
+   space, and only the sensitive value becomes `********`; the rest stays encoded, as it was sent. So
+   `filter=%7B%22password%22%3A%22abc%22%2C%22id%22%3A5%7D` is shown as
+   `filter=%7B%22password%22%3A%22********%22%2C%22id%22%3A5%7D`.
+
+   - It is read encoded up to eight times, each JSON string around it counting as one of the eight. A
+     parameter encoded more often than that, which may hold JSON, is hidden whole, up to a `?` or `#` left
+     unencoded straight behind a closing bracket, where a URL's path or query can end.
+   - JSON written out without encoding is read in the same way in a URL and in a body sent as a form:
+     `?filter={"password":"abc"}` is shown as `?filter={"password":"********"}`, also when the password
+     holds a `&`. In a message or note it is read when a quote follows its `{` or `[`.
+   - JSON encoded in part is read as well, in all these places: one whose quotes or brackets were left as they
+     are while a colon, space, comma, backslash or letter was encoded. `filter={"password"%3A"abc"}` is shown as
+     `filter={"password"%3A"********"}`. In a message or note this too needs a quote
+     behind its first `{` or `[`.
+   - Where encoded JSON is cut off, or never closed, in a sensitive value, all up to the next space,
+     quote, `<` or `>` is hidden, the parameters behind it included: their end cannot be told from the
+     value's. In a message or note, an item's link that was cut off inside JSON written out hides the
+     rest of that line, the failure text included; the request's own row still shows its status.
+   - In a URL and in a form, a parameter is read whole. In other text (a string of a JSON record, a line of
+     plain text, a message) a space, quote, `<` or `>` that was left unencoded ends the parameter, as it
+     ends a link, so the rest of a password behind one is shown:
+     `see /x?p=%7B%22password%22%3A%22ab cd%22%7D` is shown as `see /x?p=%7B%22password%22%3A%22******** cd%22%7D`.
+   - An `&` that was left unencoded inside a value may be the end of the parameter. When the first one stands in
+     the value of a name and value pair whose name has not been read before it, that value is hidden:
+     `p={"value":"a&b","unit":"ms"}` is shown as `p={"value":"********","unit":"ms"}`.
+   - Only JSON is read. A `name: value` line or XML that is percent-encoded outside JSON is shown, as in
+     `note=password%3A+abc`.
 
    A real run requests links and indexes the records as the API sent them (plus `response_headers`
    and `event_fields` when set); a test shows the above hidden, so a sample is not what the index
