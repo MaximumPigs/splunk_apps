@@ -259,6 +259,8 @@ class _Run(object):
         # The paging time limit of this run (a paginationcore.TimeLimit), or None for none: a
         # test run has its own, far shorter, limit.
         self.time_limit = time_limit
+        # True only for a test run that hides values: its lines leave out an item's id.
+        self.hide_values = False
 
 
 class _StateFailure(Exception):
@@ -591,7 +593,8 @@ def _collect_items(run, settings, pagination, discover, items, started, clock=ti
     failed = records = pages = 0
     method = "GET"
     for number, item in enumerate(items, 1):
-        label = discovercore.ItemLabel(item, number, total, (run.redactor or redactor).redact)
+        label = discovercore.ItemLabel(None if run.hide_values else item, number, total,
+                                       (run.redactor or redactor).redact)
         progress.item = label
         try:
             missing = discovercore.missing_fields(item, list(discover.uses))

@@ -140,7 +140,7 @@ def _count(count, noun):
 
 def run_test(stanza, params, earliest, latest, read_account, read_secret, list_secrets,
              write_secret, open_store, previous, opener=None, clock=time.monotonic,
-             wall=time.time, now=None, sleep=None):
+             wall=time.time, now=None, sleep=None, hide_values=False):
     """The answer of a test of the collector ``stanza`` with ``params`` (the answer is the
     JSON-ready dict of ``testruncore.public_result``). ``stanza`` is None for one that is not saved.
 
@@ -148,6 +148,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     input's; ``list_secrets()`` names every secret of the collector's account, so each is masked
     whether or not the run uses it. ``open_store()`` returns the KV store, or None when there is
     none to read; ``previous`` is the saved range end (or None). The test writes nothing.
+    ``hide_values``: the answer hides values (``testruncore.public_result``).
 
     Raises ``RequestError`` for a time range that makes no sense; every other failure is a
     result with ``ok`` false.
@@ -167,6 +168,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     limits = rc.Limits(testcore.MAX_PAGES)
     capture = _Capture()
     allowed = frozenset()
+    url_settings = {} if hide_values else None
     applier = None
     ok = False
     message = ""
@@ -186,6 +188,12 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
             pagination = paging.parse_pagination(params)
             auth_core.check_against_collector(auth, settings, pagination)
             discover = discovercore.parse_discover(params, settings, auth)
+            if hide_values:
+                # The path of a Google token_uri stands in the stored key, in no setting: it is hidden.
+                url_settings.update(collect_url=settings.collect_url, login_url=auth.login_url,
+                                    refresh_url=auth.refresh_url or auth.login_url)
+                if discover.type == "http_request":
+                    url_settings["discover_url"] = discover.request.collect_url
             timeout = settings.timeout
             policy = retry.parse_retry(params)
             state_settings = statecore.parse_state(params)
@@ -277,6 +285,7 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
             run = rc._Run(stanza, name, sample, lambda: None, session, send, span[0], span[1],  # pylint: disable=protected-access
                           retried, tracking, limits, redactor, applier)
             run.progress = progress
+            run.hide_values = hide_values
 
             if discover.type == "none":
                 progress.stage = "collect"
@@ -341,4 +350,4 @@ def run_test(stanza, params, earliest, latest, read_account, read_secret, list_s
     messages = [_without_prefix(line, name) for line in capture.lines]
     return testcore.public_result(trace, sample.records, sample.total, notes, messages, ok, message,
                                   span[0], span[1], redactor, allowed,
-                                  cut_short=cuts)
+                                  cut_short=cuts, url_settings=url_settings)

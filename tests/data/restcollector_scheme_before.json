@@ -56,7 +56,7 @@
  [
   "safe_headers",
   "Headers shown in full (safe_headers)",
-  "Header names, separated by commas, whose values a test run shows and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
+  "Header names, separated by commas, whose values a test run shows (not with Hide every value) and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
   false
  ],
  [

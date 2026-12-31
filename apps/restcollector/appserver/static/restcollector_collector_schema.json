@@ -1398,7 +1398,7 @@
    "name": "safe_headers",
    "section": "advanced",
    "label": "Headers shown in full",
-   "help": "Header names, separated by commas, whose values a test run shows and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
+   "help": "Header names, separated by commas, whose values a test run shows (not with Hide every value) and Add response headers indexes. Accept, Content-Length, Content-Type, User-Agent and Host are always shown; every other value is hidden, and a stored secret is hidden wherever it appears.",
    "kind": "text",
    "max_length": 1024,
    "pattern": "[!#$%&'+*.^_`|~0-9A-Za-z-]+( *, *[!#$%&'+*.^_`|~0-9A-Za-z-]+)*",

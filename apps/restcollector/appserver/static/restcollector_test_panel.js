@@ -5,7 +5,8 @@
  * which sends the collector's real requests under small caps and indexes nothing, and shows what was
  * sent and received and the records that would be indexed. Earliest and Latest are optional; the page
  * turns what is typed (a Splunk relative time, an ISO 8601 time or epoch seconds) into the epoch
- * seconds the endpoint takes.
+ * seconds the endpoint takes. "Hide every value" asks for an answer that keeps names and leaves out
+ * values; the endpoint does the hiding, and the page draws nothing from an answer that does not say it did.
  *
  * The page only decides what to draw. The endpoint checks again who may test, and which settings and
  * times are valid, and it redacts every secret before an answer leaves splunkd; this file adds no
@@ -28,6 +29,14 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
     var MAX_TIME_TEXT = 64;
     var MAX_RECORDS_SHOWN = 20;
     var NOTHING_INDEXED = 'Test run: nothing was indexed.';
+    var HIDE_LABEL = 'Hide every value';
+    var HIDE_HELP = 'Shows names, status codes, counts and times, and ******** for values, so a secret the usual rules ' +
+        'do not recognise is not shown. A record or request body that is not JSON or a form is one ********. Still ' +
+        'shown: field, parameter and header names (a secret an API uses as a name would show), each address\'s host ' +
+        'and the parts of its path typed in a URL setting, and the Accept, Content-Length, Content-Type, Host and ' +
+        'User-Agent headers.';
+    var VALUES_HIDDEN = 'Values are hidden in this result: ******** stands in for a value, and is not what was sent ' +
+        'or received.';
     var CUT_TITLE = 'The test was cut short:';
     var STALE = 'The settings have changed since this test. Test again to see their effect.';
     var UNREADABLE = 'The test endpoint answered something this page cannot read. Reload the page; if this keeps ' +
@@ -353,6 +362,7 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
         var running = false;
         var shown = false;          // a result is on the page
         var changedWhileRunning = false;
+        var askedHidden = false;    // the test under way was asked to hide every value
         var movedAway = false;      // focus left the Test section while the test ran
         var lastAccount = '';
         var pointsAt = '';          // what the shown refusal points at: 'times', 'settings', 'json' or ''
@@ -363,6 +373,12 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             earliest: field($section, 'earliest', 'Earliest (optional)', '-1h'),
             latest: field($section, 'latest', 'Latest (optional)', 'now')
         };
+        var $hide = el('input', 'rc-checkbox').attr('type', 'checkbox').attr('id', 'rc-test-hide')
+            .attr('aria-describedby', 'rc-test-hide-help');
+        $section.append(el('div', 'rc-test-field').attr('data-test-field', 'hide').append(
+            el('label', 'rc-test-check', null).attr('for', 'rc-test-hide').append($hide, el('span', null, HIDE_LABEL)),
+            el('div', 'rc-test-help', HIDE_HELP).attr('id', 'rc-test-hide-help')));
+        $hide.on('change', markChanged);
         var $actions = el('div', 'rc-test-actions');
         var $error = el('div', 'rc-test-error').attr('role', 'alert');
         var $button = common.button('rc-test', 'Test', null, 'test');
@@ -474,6 +490,8 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             var $title = el('h4', 'rc-test-title', 'Test results').attr('tabindex', '-1');
             $results.empty().append($title);
             $results.append(el('p', 'rc-test-banner', NOTHING_INDEXED));
+            // Said from the answer, not from the box, which can have been changed since.
+            if (answer.values_hidden === true) { $results.append(el('p', 'rc-test-hidden', VALUES_HIDDEN)); }
             var cuts = cutShort(answer);
             if (cuts.length) {
                 $results.append(el('div', 'rc-test-cut').attr('role', 'note').append(el('p', 'rc-test-cut-title', CUT_TITLE),
@@ -548,7 +566,8 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
         function succeeded(answer) {
             if (closed) { return; }
             finish();
-            if (!isAnswer(answer)) {
+            // Hidden values were asked for: an answer that does not say it hid them is not drawn.
+            if (!isAnswer(answer) || (askedHidden && answer.values_hidden !== true)) {
                 setError(UNREADABLE);
                 live.status('');
                 focusResult($button);
@@ -593,7 +612,8 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
                 pointsAt = asked.pointsAt || '';
                 return;
             }
-            var body = $.extend({}, asked.body, range);
+            askedHidden = $hide.prop('checked');
+            var body = $.extend({}, asked.body, range, askedHidden ? { hide_values: true } : {});
             running = true;
             changedWhileRunning = false;
             movedAway = false;
@@ -607,14 +627,16 @@ define('restcollector_test_panel', ['jquery', 'restcollector_common'], function 
             common.request('POST', 'testrun', body, TEST_TIMEOUT_MS).done(succeeded).fail(failed);
         }
 
+        // A setting or the box changed: a result already shown no longer describes the form.
+        function markChanged() {
+            if (running) { changedWhileRunning = true; }
+            if (shown) { $results.find('.rc-test-stale').text(STALE); }
+        }
+
         $button.on('click', run);
 
         return {
-            // A setting changed: a result already shown no longer describes the form.
-            markChanged: function () {
-                if (running) { changedWhileRunning = true; }
-                if (shown) { $results.find('.rc-test-stale').text(STALE); }
-            },
+            markChanged: markChanged,
             // What a refusal pointed at is gone: 'settings' (no setting a test asks for is marked) or 'json' (its list).
             refusalMended: dropRefusal,
             // The form closed: an answer that arrives later draws nothing.

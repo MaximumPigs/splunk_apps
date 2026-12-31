@@ -402,3 +402,31 @@ def test_the_readme_names_the_defaults_the_json_view_lists():
     named = re.findall(r"`([a-z_]+)`\s+`([a-z0-9_]+)`", listed)
     assert named == [(name, schema.default(name)) for name in choices if schema.default(name)]
     assert [name for name in choices if not schema.default(name)] == ["discover_verb", "collect_verb"]
+
+
+def test_the_readme_says_what_hiding_every_value_still_shows():
+    text = " ".join(README.split())
+    start = text.index("**Hide every value.**")
+    said = text[start:text.index("**Who may use it.**", start)]
+    assert "**Still shown:** field, parameter and header names, so an API that uses a secret as a name shows it" in said
+    for header in testruncore.ALLOWED_HEADERS:
+        assert "`%s`" % header.title() in said
+
+
+def test_the_readme_says_a_name_written_with_a_space_is_hidden_and_what_stays_shown():
+    text = " ".join(README.split())
+    assert "so do one or more spaces or tabs between the two words of `api_key`, as in `API key`" in text
+    # What the paragraph says of each of its examples is what a test run does with it.
+    nothing = testruncore.auth_core.Redactor()
+    mask = testruncore.MASK
+    for given, shown in (("RapidAPI key: abc", "RapidAPI key: " + mask), ("API key id: abc", "API key id: abc"),
+                         ('{"API key id": "abc"}', '{"API key id": "%s"}' % mask),
+                         ("API\nkey: abc", "API\nkey: abc"), ("Access key: abc", "Access key: abc"),
+                         ("Private key: abc", "Private key: abc"),
+                         ("see the docs for the API key: it is on page 2", "see the docs for the API key: " + mask),
+                         ('<api key="abc"/>', '<api key="%s"/>' % mask),
+                         ("password: abc, API key: def", "password: " + mask)):
+        assert testruncore.mask_text(given, nothing) == shown, given
+    for link in ("?API+key=abc", "?API%20key=abc"):
+        assert testruncore.mask_url("https://h.example/x" + link, nothing) == \
+            "https://h.example/x" + link.replace("abc", mask)

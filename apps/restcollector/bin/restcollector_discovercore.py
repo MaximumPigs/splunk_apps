@@ -289,6 +289,7 @@ class ItemLabel(object):
     of its secrets (a template's filters) only as it renders the item's request."""
 
     def __init__(self, item, number, total, redact):
+        # ``item`` None: a test that hides every value names an item by its number alone.
         self._of = (item, number, total, redact)
 
     def __str__(self):

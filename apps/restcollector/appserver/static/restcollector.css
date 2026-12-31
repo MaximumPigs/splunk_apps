@@ -973,6 +973,14 @@
     max-width: 80ch;
 }
 
+#restcollector-inputs .rc-test-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-weight: 600;
+}
+
 #restcollector-inputs .rc-test-hint {
     margin: 2px 0 0;
     color: var(--rc-muted);
@@ -1034,6 +1042,7 @@
 }
 
 #restcollector-inputs .rc-test-banner,
+#restcollector-inputs .rc-test-hidden,
 #restcollector-inputs .rc-test-cut,
 #restcollector-inputs .rc-test-outcome {
     margin: 0 0 10px;
@@ -1044,8 +1053,12 @@
     overflow-wrap: anywhere;
 }
 
-#restcollector-inputs .rc-test-banner {
+#restcollector-inputs .rc-test-banner,
+#restcollector-inputs .rc-test-hidden {
     background: var(--rc-info-bg);
+}
+
+#restcollector-inputs .rc-test-banner {
     font-weight: 600;
 }
 

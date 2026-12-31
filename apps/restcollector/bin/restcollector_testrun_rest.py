@@ -80,8 +80,8 @@ def _previous(name):
 
 
 def make_runner(uri, token):
-    """``run(name, settings, earliest, latest)`` for the testrun core, with the caller's session."""
-    def run(name, values, earliest, latest):
+    """``run(name, settings, earliest, latest, hide_values)`` for the testrun core, with the caller's session."""
+    def run(name, values, earliest, latest, hide_values):
         account = (values.get("account") or "").strip()
         stanza = collector_store.STANZA_PREFIX + name if name is not None else None
         secret_names = []
@@ -97,7 +97,8 @@ def make_runner(uri, token):
             accounts.make_account_reader(uri, token),
             secrets.make_reader(uri, token, account) if account else None,
             list_secrets, secrets.make_writer(uri, token, account) if account else None,
-            lambda: state_store.make_store(uri, token), _previous(name))
+            lambda: state_store.make_store(uri, token), _previous(name),
+            hide_values=hide_values)
     return run
 
 
