@@ -7,9 +7,12 @@ checks, so it bites. The rest tests new code and so did not fail first.
 import base64
 import hashlib
 import hmac
+import importlib
 import io
 import json
 import logging
+import sys
+import types
 import urllib.error
 import urllib.parse
 
@@ -18,6 +21,7 @@ import pytest
 import restcollector as rc
 import restcollector_auth_core as auth_core
 import restcollector_core as core
+import restcollector_sa_testkeys as sa_keys
 import restcollector_statecore as sc
 import restcollector_testrun as tr
 import restcollector_testruncore as tc
@@ -49,7 +53,7 @@ class Store:
 
 
 def go(transport, params=None, secrets=None, account=None, earliest=None, latest=None, stanza=STANZA,
-       store=None, previous=None, fake=None, write_secret=None, wall=None):
+       store=None, previous=None, fake=None, write_secret=None, wall=None, hide_values=False):
     """One test run. ``secrets`` are the account's stored secrets (a dict); a test that gives some
     has an account of type ``account`` (default basic, user alice)."""
     fake = fake or FakeTime()
@@ -63,7 +67,7 @@ def go(transport, params=None, secrets=None, account=None, earliest=None, latest
         stanza, params, earliest, latest, read_account,
         secrets.get if secrets is not None else None, lambda: sorted(secrets or {}),
         write_secret, lambda: store, previous, opener=transport, clock=fake.clock,
-        wall=wall or fake.wall, now=NOW, sleep=fake.wait)
+        wall=wall or fake.wall, now=NOW, sleep=fake.wait, **({"hide_values": True} if hide_values else {}))
 
 
 def records(count, start=0):
@@ -924,3 +928,175 @@ def test_a_test_run_says_why_a_stored_key_cannot_be_used_and_never_shows_it(env)
     dump = json.dumps(result)
     assert "the HMAC key of the account orders cannot be used: it is not valid hex" in dump
     assert "Zq81" not in dump
+
+
+# ---------------------------------------------------------------- every value hidden
+
+SEEN = "zqMarker7"
+NUMBER = "918273645"
+PLAIN = {"name": "password", "value": SEEN, "n": int(NUMBER), "f": 1.5, "t": True, "z": None, "e": "",
+         "l": [SEEN, int(NUMBER), [], {}], "o": {"xml": "<a>%s</a>" % SEEN, "js": json.dumps({"k": SEEN})}}
+LINKS = {"Link": "<https://%s/n/%s?c=%s>; rel=\"next\"" % (HOST, SEEN, SEEN), "Set-Cookie": SEEN, "X-Safe": SEEN}
+BY_VALUE = {"pagination_type": "response_body", "response_attribute": "next", "data_field": "items"}
+
+
+def reply(value, status=200, **headers):
+    return Reply(json.dumps(value).encode(), status=status, headers=headers)
+
+
+HIDDEN_CASES = {
+    "records and headers": (lambda: [reply([PLAIN], **LINKS)], {
+        "safe_headers": "X-Safe, Link, Set-Cookie", "capture_response_headers": "true",
+        "event_fields": json.dumps([{"name": "ef", "value": "${record.value}"}])}),
+    "500 body": (lambda: [reply({"error": SEEN}, 500, **LINKS)], {"safe_headers": "Link"}),
+    "next link": (lambda: [reply([PLAIN], **LINKS), reply([PLAIN], **LINKS)], {"pagination_type": "rfc5988"}),
+    "next value": (lambda: [reply({"items": [PLAIN], "next": SEEN}), reply({"items": [PLAIN], "next": SEEN})],
+                   BY_VALUE),
+    "next refused": (lambda: [reply({"items": [PLAIN], "next": "https://%s.example/x" % SEEN})], BY_VALUE),
+    "discover": (lambda: [reply([{"id": SEEN, "p": SEEN}, {"id": NUMBER}, {"id": "a/" + SEEN}]), reply([PLAIN]),
+                          reply({"e": SEEN}, 500), reply([PLAIN])], {
+        "collect_url": "https://%s/v1/users/${id}/x-${id}/orders?a=${id}&api-version=2" % HOST,
+        "discover_type": "http_request", "discover_url": "https://%s/v1/list?kind=all" % HOST,
+        "collect_method": "post_with_body", "collect_body": '{"q": "${id}", "k": {"d": 1}}',
+        "collect_headers": json.dumps([{"name": "X-Item", "value": "${id}"}])}),
+    "discover paged": (lambda: [reply([{"id": SEEN}]), reply([PLAIN], **LINKS), reply([PLAIN], **LINKS)], {
+        "collect_url": "https://%s/v1/${id}" % HOST, "discover_type": "http_request",
+        "discover_url": "https://%s/l" % HOST, "pagination_type": "rfc5988"}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(HIDDEN_CASES))
+def test_a_run_that_hides_values_shows_none_of_what_the_api_sent(env, name):
+    make, params = HIDDEN_CASES[name]
+    off = json.dumps(go(Transport(*make()), params))
+    assert SEEN in off  # the premise: without the option this run does show what the API sent
+    result = go(Transport(*make()), params, hide_values=True)
+    assert result["values_hidden"] is True
+    dump = json.dumps(result)
+    assert SEEN not in dump and NUMBER not in dump and "1.5" not in dump
+    assert len(result["exchanges"]) == len(json.loads(off)["exchanges"])
+
+
+def test_a_discovered_item_is_named_by_its_number_alone_and_the_rest_of_the_lines_stay(env):
+    make, params = HIDDEN_CASES["discover"]
+    off = go(Transport(*make()), params)
+    result = go(Transport(*make()), params, hide_values=True)
+    assert off["exchanges"][2]["item"] == "item 2 of 3 (id %s)" % NUMBER
+    assert [e["item"] for e in result["exchanges"]] == [None, "item 1 of 3", "item 2 of 3", "item 3 of 3"]
+    assert result["message"] == "1 of 3 discovered items failed"
+    assert any(line.startswith("item 2 of 3: ") and "HTTP 500" in line for line in result["messages"]), result
+    assert result["exchanges"][2]["response"]["status"] == 500
+    assert [e["request"]["url"] for e in result["exchanges"][:2]] == [
+        "https://%s/v1/list?kind=********" % HOST,
+        "https://%s/v1/users/********/********/orders?a=********&api-version=********" % HOST]
+    assert result["exchanges"][1]["request"]["body"] == '{"q": "********", "k": {"d": "********"}}'
+
+
+def test_a_record_keeps_its_names_when_hidden(env):
+    result = go(Transport(reply([PLAIN])), hide_values=True)
+    assert json.loads(result["records"][0]["text"]) == {
+        "name": tc.MASK, "value": tc.MASK, "n": tc.MASK, "f": tc.MASK, "t": tc.MASK, "z": tc.MASK, "e": tc.MASK,
+        "l": [tc.MASK, tc.MASK, [], {}], "o": {"xml": tc.MASK, "js": tc.MASK}}
+
+
+def test_a_record_that_echoes_a_secret_as_a_number_keeps_its_names_when_hidden(env):
+    result = go(Transport(reply([{"pin": int(NUMBER), "user": "u"}])), secrets={"password": NUMBER},
+                hide_values=True)
+    assert result["records"][0]["text"] == '{"pin": "********", "user": "********"}'
+
+
+@pytest.mark.parametrize("answers", [
+    lambda: [reply({"access_token": SEEN, "x": SEEN}), reply([{"a": SEEN}])],
+    lambda: [reply({"error": "invalid_client", "error_description": SEEN}, 401)],
+    lambda: [reply({"error": SEEN}, 400)],
+], ids=["a token", "a refusal", "an unknown refusal"])
+def test_a_sign_in_shows_its_typed_address_and_parameter_names_and_no_value(env, answers):
+    account = {"authentication": "oauth", "login_url": "https://%s/oauth/token" % HOST, "client_id": "cid-" + SEEN,
+               "auth_request_params": json.dumps([{"name": "scope", "value": SEEN}])}
+    result = go(Transport(*answers()), secrets={"client_secret": "s&x=3cret"}, account=account, hide_values=True)
+    sent = result["exchanges"][0]["request"]
+    assert sent["url"] == "https://%s/oauth/token" % HOST
+    assert sent["body"] == "scope=********&client_secret=********"
+    assert SEEN not in json.dumps(result) and "3cret" not in json.dumps(result)
+
+
+def test_a_refresh_request_shows_the_typed_refresh_address(env):
+    account = {"authentication": "oauth", "login_url": "https://%s/oauth/token" % HOST, "client_id": "cid",
+               "refresh_url": "https://%s/oauth/renew" % HOST}
+    result = go(Transport(reply({"access_token": "tok"}), reply([])),
+                secrets={"client_secret": "s3cret", "refresh_token": "r3fresh"}, account=account, hide_values=True)
+    assert result["exchanges"][0]["setting"] == "refresh_url"
+    assert result["exchanges"][0]["request"]["url"] == "https://%s/oauth/renew" % HOST
+
+
+def test_a_login_accounts_sign_in_shows_its_typed_address(env):
+    account = {"authentication": "login", "username": "alice", "login_url": "https://%s/session/new?realm=%s" % (HOST, SEEN)}
+    result = go(Transport(reply({"token": SEEN}), reply([])), secrets={"password": "s3cret"}, account=account,
+                hide_values=True)
+    assert result["exchanges"][0]["request"]["url"] == "https://%s/session/new?realm=********" % HOST
+    assert SEEN not in json.dumps(result)
+
+
+def test_a_run_that_stops_before_its_settings_are_read_still_says_values_are_hidden(env):
+    result = go(Transport(), {"interval": "no"}, hide_values=True)
+    assert result["ok"] is False and result["values_hidden"] is True and result["exchanges"] == []
+
+
+def test_a_run_that_does_not_ask_for_hidden_values_says_so(env):
+    assert go(Transport(reply([{"a": 1}])))["values_hidden"] is False
+
+
+def test_the_endpoints_runner_hands_hide_values_to_the_run(monkeypatch):
+    stubbed = ("splunk", "splunk.persistconn", "splunk.persistconn.application")
+    for name in stubbed:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules[stubbed[-1]].PersistentServerConnectionApplication = object
+    monkeypatch.delitem(sys.modules, "restcollector_testrun_rest", raising=False)
+    handler = importlib.import_module("restcollector_testrun_rest")
+    monkeypatch.delitem(sys.modules, "restcollector_testrun_rest")  # not left behind with the stubs
+    asked = []
+    monkeypatch.setattr(handler.testrun, "run_test", lambda *args, **kwargs: asked.append(kwargs["hide_values"]))
+    monkeypatch.setattr(handler.accounts, "make_account_reader", lambda uri, token: None)
+    for hide in (True, False):
+        handler.make_runner("https://127.0.0.1:8089", "key")(None, {"collect_url": API}, None, None, hide)
+    assert asked == [True, False]
+
+
+def test_a_google_accounts_token_address_stands_in_no_setting_and_its_path_is_hidden(env):
+    account = {"authentication": "google_service_account", "scopes": "https://www.googleapis.com/auth/x"}
+    key = json.dumps(sa_keys.key_file(2048), separators=(",", ":"))
+    result = go(Transport(reply({"access_token": "ya29.tok"}), reply([])), secrets={"service_account_key": key},
+                account=account, hide_values=True)
+    token = result["exchanges"][0]
+    assert token["setting"] == "token_uri"
+    path = urllib.parse.urlsplit(sa_keys.TOKEN_URI).path.strip("/")
+    assert token["request"]["url"] == "https://%s/%s" % (
+        urllib.parse.urlsplit(sa_keys.TOKEN_URI).netloc, "/".join([tc.MASK] * len(path.split("/"))))
+    assert token["request"]["body"] == "grant_type=********&assertion=********"
+
+
+def test_a_next_page_links_address_shows_the_typed_parts_and_hides_the_rest_when_values_are_hidden(env):
+    link = "<%s/%s?cursor=%s#%s>; rel=\"next\"" % (API, SEEN, SEEN, SEEN)
+    result = go(Transport(reply([{"a": 1}], Link=link), reply([])), {"pagination_type": "rfc5988"}, hide_values=True)
+    assert [e["request"]["url"] for e in result["exchanges"]] == [API, API + "/********?cursor=********"]
+
+
+def test_the_notes_and_the_cut_short_list_name_a_discovered_item_by_number_alone(env):
+    def answers():
+        more = {"items": [{"a": 1}], "next": "%s?page=2" % API}
+        again = {"items": [{"a": 2}], "next": "%s?page=3" % API}
+        return [reply([{"id": SEEN}]), reply(more), reply(again)]
+
+    params = dict(BY_VALUE, collect_url=API + "?for=${id}", discover_type="http_request",
+                  discover_url="https://%s/l" % HOST)
+    off = go(Transport(*answers()), params)
+    assert off["cut_short"] and SEEN in off["cut_short"][0]  # the premise: the note does name the item
+    result = go(Transport(*answers()), params, hide_values=True)
+    assert result["cut_short"] == [
+        "Stopped after 2 pages of collect_url for item 1 of 1: the run would ask for page 3."]
+    assert result["cut_short"][0] in result["notes"] and SEEN not in json.dumps(result)
+    # Status codes, counts, times and the app's own wording stay.
+    assert result["message"] == "Test finished: 3 requests, 2 records." and result["records_total"] == 2
+    assert [e["response"]["status"] for e in result["exchanges"]] == [200, 200, 200]
+    assert result["range"] == off["range"] and result["range"]["latest"] == NOW
+    assert all(isinstance(e["response"]["elapsed_ms"], int) for e in result["exchanges"])

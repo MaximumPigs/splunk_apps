@@ -65,8 +65,8 @@ account = <string>
 * and when it runs. See restcollector_accounts.conf.spec.
 
 safe_headers = <string>
-* Header names, separated by commas, whose values a test run shows and
-* capture_response_headers indexes (for example X-Request-Id, Retry-After). Accept,
+* Header names, separated by commas, whose values a test run shows (not one that
+* hides every value) and capture_response_headers indexes (for example X-Request-Id, Retry-After). Accept,
 * Content-Length, Content-Type, User-Agent and Host are always shown; every other header
 * value is hidden, and a stored secret is hidden wherever it appears. Up to 50 names.
 * Default: none.

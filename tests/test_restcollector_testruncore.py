@@ -2634,8 +2634,8 @@ def test_an_answer_with_a_status_has_its_headers_and_an_error_text_is_kept():
 def test_the_answer_has_exactly_these_keys():
     result = tc.public_result([exchange()], ['{"a": 1}'], 1, [], [], True, "ok", 1, 2, NONE, frozenset())
     assert sorted(result) == ["cut_short", "exchanges", "message", "messages", "notes", "ok", "range",
-                              "records", "records_total"]
-    assert result["cut_short"] == []
+                              "records", "records_total", "values_hidden"]
+    assert result["cut_short"] == [] and result["values_hidden"] is False
     assert sorted(result["exchanges"][0]) == ["error", "item", "page", "request", "response", "retry",
                                               "setting", "stage"]
     assert sorted(result["exchanges"][0]["request"]) == ["body", "headers", "method", "truncated", "url"]
@@ -2679,9 +2679,11 @@ def body(**data):
 
 def test_a_good_request_is_read():
     assert tc.parse_request(body(name="c1", settings={"collect_url": "x"}, earliest=1, latest="20")) == \
-        ("c1", {"collect_url": "x"}, 1, 20)
-    assert tc.parse_request(body(name="c1")) == ("c1", None, None, None)
-    assert tc.parse_request(body(settings={})) == (None, {}, None, None)
+        ("c1", {"collect_url": "x"}, 1, 20, False)
+    assert tc.parse_request(body(name="c1")) == ("c1", None, None, None, False)
+    assert tc.parse_request(body(settings={})) == (None, {}, None, None, False)
+    for asked in (True, False):
+        assert tc.parse_request(body(name="c1", hide_values=asked)) == ("c1", None, None, None, asked)
 
 
 @pytest.mark.parametrize("raw,status", [
@@ -2763,8 +2765,9 @@ class Run:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, name, values, earliest, latest):
+    def __call__(self, name, values, earliest, latest, hide_values):
         self.calls.append((name, values, earliest, latest))
+        self.hide_values = hide_values
         return {"ok": True, "exchanges": [1, 2], "records_total": 1}
 
 
@@ -2865,3 +2868,231 @@ def test_a_secret_in_a_cut_short_line_is_hidden_like_one_in_a_note():
     assert result["cut_short"][0] == "Stopped after 2 pages of " + tc.MASK
     assert len(result["cut_short"][1]) == tc.MAX_TEXT
     assert "hunter22" not in json.dumps(result)
+
+
+# ------------------------------------------------- a test with every value hidden
+
+FORM = "application/x-www-form-urlencoded"
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", "false", "", [], {}, 1.5], ids=repr)
+def test_hide_values_that_is_not_true_or_false_is_refused_by_name_and_nothing_is_run(value):
+    status, answer, run, _ = handle(payload={"name": "c1", "hide_values": value})
+    assert status == 400 and answer["messages"][0]["text"] == "hide_values must be true or false."
+    assert run.calls == []
+
+
+@pytest.mark.parametrize("asked", [True, False])
+def test_the_endpoint_hands_hide_values_to_the_run(asked):
+    status, _, run, _ = handle(payload={"name": "c1", "hide_values": asked})
+    assert status == 200 and run.hide_values is asked
+
+
+def test_an_unknown_key_is_refused_with_the_list_of_the_keys_that_are_read():
+    with pytest.raises(RequestError) as error:
+        tc.parse_request(body(name="c1", hide=True))
+    assert error.value.message == "hide is not accepted: send only name, settings, earliest, latest and hide_values."
+
+
+@pytest.mark.parametrize("text,content_type,shown", [
+    ('{"a": "x", "n": 5, "f": -1.5e3, "t": true, "z": null, "e": "", "l": ["y", 6, [], {}]}', "",
+     '{"a": "M", "n": "M", "f": "M", "t": "M", "z": "M", "e": "M", "l": ["M", "M", [], {}]}'),
+    ('[{"name": "password", "value": "x"}, "y"]', "text/plain", '[{"name": "M", "value": "M"}, "M"]'),
+    ('{"xml": "<a>x</a>", "json": "{\\"k\\": 1}"}', "", '{"xml": "M", "json": "M"}'),
+    ('{"n": %s}' % ("9" * 5000), "", '{"n": "M"}'),
+    ('{"a": NaN, "b": Infinity}', "", '{"a": "M", "b": "M"}'),
+    ('{"a": 1, "a": 2}', "", '{"a": "M"}'),
+    ('{"\ud800": "\ud800"}', "", '{"\ufffd": "M"}'),
+    # One value alone, and every text that is not whole JSON, is one mask: no format is guessed at.
+    ('"abc"', "", "M"), ("5", "", "M"), ("true", "", "M"), ("null", "", "M"), ("9" * 5000, "", "M"),
+    ("<r><token>x</token></r>", "text/xml", "M"), ("plain words", "", "M"), ('[{"a": "x"', "", "M"),
+    ('{"a": "x"}{"b": "y"}', "", "M"), ("a=1&b=2", "", "M"), ("a=1", "text/plain; x=" + FORM, "M"),
+    ("   ", "", "M"), ("[" * 100000, "", "M"), ("[" * 100000 + "]" * 100000, "", "M"),
+    ("", "", ""), ("", FORM, ""),
+    # A form sent as one keeps its names.
+    ("a=1&b=two+words&f%5Bx%5D=3", FORM, "a=M&b=M&f%5Bx%5D=M"),
+    ("a=1&b=", FORM.upper() + "; charset=utf-8", "a=M&b=M"),
+    # No "=", a name of nothing, a padded base64 value and a name that is itself a text are hidden whole.
+    ("=c&d&YWJj==&&a=1", FORM, "M&M&M&&a=M"),
+    ("%7B%22p%22%3A%22zz%22%7D=1", FORM, "M"), ("h%253A%252F%253Ft%253Dabc=1", FORM, "M"),
+    ("a%26b=1", FORM, "M"),
+    # JSON or XML that only says it is a form is none.
+    ('{"password": "ab=cd&ef=gh"', FORM, "M"), ("<a b=1>x</a>", FORM, "M"), ("note: abc=1", FORM, "M"),
+], ids=range(32))
+def test_hide_text_keeps_only_the_names_of_whole_json_and_of_a_form(text, content_type, shown):
+    assert tc.hide_text(text, NONE, content_type) == shown.replace("M", tc.MASK)
+
+
+@pytest.mark.parametrize("secret,text,content_type,shown", [
+    # A stored secret used as a name is still replaced.
+    ("tok-abc", '{"tok-abc": 1, "s": {"tok-abc": 2}}', "", '{"M": "M", "s": {"M": "M"}}'),
+    ("tok-abc", "tok-abc=1&x-tok-abc=2", FORM, "M=M&x-M=M"),
+    # Replaced before the text is split, so no part of the secret is left standing as a name.
+    ("ab&cd=ef", "pass=ab&cd=ef&g=1", FORM, "pass=M&g=M"),
+    ('x","q":"y', '{"p":"x","q":"y","n":12}', "", '{"p": "M", "n": "M"}'),
+    # A secret that is a number, or part of one, leaves the record its names.
+    ("1234", '{"pin": 1234, "s": "1234", "o": [1234.5]}', "", '{"pin": "M", "s": "M", "o": ["M"]}'),
+    ("23", '{"n": 1234, "k": "a23b"}', "", '{"n": "M", "k": "M"}'),
+    # Where what is left is no JSON any more, it is one mask.
+    ("ue", '{"a": true}', "", "M"),
+], ids=range(7))
+def test_hide_text_replaces_stored_secrets_in_the_names_that_stay(secret, text, content_type, shown):
+    assert tc.hide_text(text, redactor(secret), content_type) == shown.replace("M", tc.MASK)
+
+
+def test_a_record_the_run_has_already_redacted_keeps_its_names():
+    # The run replaces a stored secret in a record before the test sees it.
+    assert tc.hide_text('{"pin": ********, "s": "********", "q": "a\\"b"}', NONE) == \
+        '{"pin": "********", "s": "********", "q": "********"}'
+    assert tc.hide_text('"%s' % ('\\"' * 200000), NONE) == tc.MASK
+
+
+def test_a_mask_outside_a_string_is_told_from_one_inside_it_after_escapes():
+    # The first string ends after an escaped backslash, the second holds an escaped quote before its mask.
+    text = '{"a": "x\\\\", "b": ********, "c": "y\\"********", "d": [********, 5]}'
+    assert json.loads(tc.hide_text(text, NONE)) == {"a": tc.MASK, "b": tc.MASK, "c": tc.MASK, "d": [tc.MASK] * 2}
+    # Only a mask is read as a number: an escape outside a string leaves broken JSON, and so one mask.
+    assert tc.hide_text('{"pin": ********, "a": \\"}', NONE) == tc.MASK
+
+
+@pytest.mark.parametrize("read", [tc.hide_text, tc.mask_text], ids=["values hidden", "the usual rules"])
+@pytest.mark.parametrize("text", ['{"pin": ********, "blob": "%s"}', 'blob="%s" and more'], ids=["a mask", "no JSON"])
+def test_a_long_string_is_read_without_many_times_its_memory(read, text):
+    text = text % ("x" * 1000000)
+    tracemalloc.start()
+    try:
+        read(text, NONE)
+        assert tracemalloc.get_traced_memory()[1] < 20 * len(text)
+    finally:
+        tracemalloc.stop()
+
+
+def test_hide_text_of_a_large_text_that_is_not_json_takes_linear_time():
+    # The second never ends its string and stops at a lone backslash, so nothing closes what a quote opened.
+    for text in (('"' + '\\"' * 100000 + "\n") * 8 + "********" * 100000,
+                 '********"' + '\\"' * 100000 + "\\"):
+        began = time.process_time()
+        assert tc.hide_text(text, NONE) == tc.MASK
+        assert time.process_time() - began < 5
+
+
+@pytest.mark.parametrize("template,literals", [
+    ("https://h.x:8443/v1/${item.a|default('u/w')}/x-${item.a}/$${b}/orders/?q=/zz/", ["$${b}", "orders", "v1"]),
+    ("https://h.x/a/${id}b/c#/d", ["a", "c"]), ("https://h.x", []), ("https://h.x?a=/b/", []), ("", []), (None, []),
+])
+def test_literal_segments_are_those_no_placeholder_has_a_part_in(template, literals):
+    assert sorted(tc.literal_segments(template)) == [part.replace("$$", "$") for part in literals]
+
+
+@pytest.mark.parametrize("url,shown", [
+    ("https://h.x:8443/v1/q/orders/?a=1&b&c==#frag", "https://h.x:8443/v1/M/orders/?a=M&M&M#M"),
+    ("https://h.x/", "https://h.x/"), ("https://h.x", "https://h.x"), ("https://h.x?a=b", "https://h.x?a=M"),
+    ("https://h.x/orders;t=1/%761/v1?", "https://h.x/M/M/v1?"), ("https://h.x//v1#", "https://h.x//v1#"),
+    ('https://h.x/a?u=https://z/?t=1&k={"a":"x&y=2"}', "https://h.x/M?u=M&k=M&y=M"),
+    # Anything that is no absolute URL shows nothing at all.
+    ("/v1/orders?a=1", "M"), ("v1", "M"), ("", "M"),
+])
+def test_hide_url_keeps_the_address_the_typed_segments_and_the_names(url, shown):
+    literals = tc.literal_segments("https://h.x:8443/v1/${id}/orders")
+    assert tc.hide_url(url, literals, NONE) == shown.replace("M", tc.MASK)
+
+
+def test_hide_url_replaces_a_stored_secret_in_a_name_and_a_typed_segment():
+    literals = frozenset(["tok-abc", "v1"])
+    assert tc.hide_url("https://h.x/v1/tok-abc?tok-abc=1", literals, redactor("tok-abc")) == \
+        "https://h.x/v1/********?********=********"
+
+
+SEEN = "zqMarker7"
+
+
+def seen_everywhere():
+    """One exchange and one record that hold ``SEEN`` in every place an API or a setting's value can reach."""
+    sent = exchange(
+        url="https://h.example/v1/%s?k=%s&%s#%s" % (SEEN, SEEN, SEEN, SEEN), status=200,
+        headers=[("Content-Type", "application/json"), ("X-Safe", SEEN), ("X-Other", SEEN), ("Link", SEEN)],
+        response_headers=[("Set-Cookie", SEEN), ("Link", "<https://h.example/%s>" % SEEN), ("X-Safe", SEEN)],
+        body=json.dumps({"q": SEEN}).encode())
+    return [sent, exchange(body=("<a>%s</a>" % SEEN).encode()), exchange(body=SEEN.encode())]
+
+
+def test_no_value_is_anywhere_in_an_answer_that_hides_values_and_each_place_shows_it_otherwise():
+    records = [json.dumps({"a": SEEN}), "<a>%s</a>" % SEEN, SEEN, json.dumps(SEEN)]
+    arguments = (seen_everywhere(), records, 4, [], [], True, "ok", 1, 2, NONE, frozenset(["x-safe"]))
+    off = tc.public_result(*arguments)
+    hidden = tc.public_result(*arguments, url_settings={"collect_url": "https://h.example/v1/${id}"})
+    assert off["values_hidden"] is False and hidden["values_hidden"] is True
+    for place in (lambda a: a["exchanges"][0]["request"]["url"], lambda a: a["exchanges"][0]["request"]["headers"],
+                  lambda a: a["exchanges"][0]["request"]["body"], lambda a: a["exchanges"][0]["response"]["headers"],
+                  lambda a: a["exchanges"][1]["request"]["body"], lambda a: a["exchanges"][2]["request"]["body"],
+                  lambda a: a["records"][0], lambda a: a["records"][1], lambda a: a["records"][2],
+                  lambda a: a["records"][3]):
+        assert SEEN in json.dumps(place(off))
+        assert SEEN not in json.dumps(place(hidden))
+    # The one name in the query that has no "=" is a value too.
+    assert SEEN not in json.dumps(hidden)
+    assert hidden["exchanges"][0]["request"]["url"] == "https://h.example/v1/********?k=********&********#********"
+
+
+def test_only_the_five_headers_that_are_always_shown_keep_their_value():
+    pairs = [("Accept", "a/b"), ("Content-Length", "12"), ("Content-Type", "text/x"), ("Host", "h"),
+             ("User-Agent", "ua"), ("X-Safe", "safe"), ("Authorization", "Bearer x")]
+    result = tc.public_result([exchange(headers=pairs, response_headers=pairs, status=200)], [], 0, [], [], True,
+                              "ok", 1, 2, NONE, frozenset(["x-safe", "authorization"]), url_settings={})
+    for part in ("request", "response"):
+        assert [h["value"] for h in result["exchanges"][0][part]["headers"]] == \
+            ["a/b", "12", "text/x", "h", "ua", tc.MASK, tc.MASK]
+
+
+def test_the_typed_url_of_each_request_is_the_setting_it_was_made_from():
+    urls = {"collect_url": "https://h.x/collect/${id}", "login_url": "https://h.x/sign-in"}
+    made = [exchange(setting=setting, url="https://h.x/collect/sign-in") for setting in
+            ("collect_url", "login_url", "token_uri")]
+    result = tc.public_result(made, [], 0, [], [], True, "ok", 1, 2, NONE, frozenset(), url_settings=urls)
+    assert [e["request"]["url"] for e in result["exchanges"]] == [
+        "https://h.x/collect/********", "https://h.x/********/sign-in", "https://h.x/********/********"]
+
+
+# A value no name says anything about, written in each way (``zqSec7`` or its base64 is what must not show).
+WRITTEN = {
+    "plain": "zqSec7zq", "quoted": '"zqSec7zq"', "quoted single": "'zqSec7zq'", "on its own line": " \n zqSec7zq \n",
+    "holding delimiters": "a&zqSec7zq;b,c d", "holding an equals sign": "a=zqSec7zq",
+    "percent-encoded": "%22zqSec7zq%20x%22", "as a character reference": "&#x3C;zqSec7zq&#62;",
+    "base64 padded once": "enFTZWM3enE=", "base64 padded twice": "enFTZWM3enF6cQ==", "never closed": '"zqSec7zq',
+}
+# Where it stands: ``@`` is the value.
+STANDS = {
+    "a JSON value": '{"a": "@"}', "a JSON list": '["@"]', "JSON one inside the other": '{"a": {"b": ["@"]}}',
+    "JSON cut off": '{"a": "@', "one JSON value alone": '"@"', "the text alone": "@", "a form value": "k=@",
+    "one part of a form": "k=1&@", "XML text": "<a>@</a>", "XML attribute": '<a b="@"/>', "CDATA": "<![CDATA[@]]>",
+    "key: value": "key: @", "key=value": "key=@", "inside a link": '{"u": "https://h.x/p?k=@#@"}',
+}
+
+
+@pytest.mark.parametrize("written", list(WRITTEN.values()), ids=list(WRITTEN))
+@pytest.mark.parametrize("stands", list(STANDS.values()), ids=list(STANDS))
+def test_no_unknown_secret_shows_wherever_it_stands_and_however_it_is_written_when_values_are_hidden(stands, written):
+    text = stands.replace("@", written)
+    for content_type in ("", "application/json", "text/xml", FORM):
+        shown = tc.hide_text(text, NONE, content_type)
+        assert "zqSec7" not in shown and "enFTZWM3" not in shown, (content_type, text, shown)
+
+
+@pytest.mark.parametrize("written", list(WRITTEN.values()), ids=list(WRITTEN))
+def test_no_unknown_secret_shows_wherever_it_stands_in_a_url_when_values_are_hidden(written):
+    value = written.replace("\n", "%0A").replace(" ", "%20")
+    for stands in ("/v1/@", "/v1/@/x", "/v1?k=@", "/v1?@", "/v1?k=1&@", "/v1#@", "/v1?u=https://h.y/?t=@", "/@?k=v"):
+        url = "https://h.x" + stands.replace("@", value)
+        shown = tc.hide_url(url, frozenset(["v1"]), NONE)
+        assert "zqSec7" not in shown and "enFTZWM3" not in shown, (url, shown)
+
+
+@pytest.mark.parametrize("part,shown", [
+    ("enFTZWM3enE=", "M"), ("eyJvZmZzZXQiOjF9YWI=", "M"), ("ab-d_fGh+/4=", "M"),
+    # An empty parameter keeps its name: too short, no multiple of four, a character base64 does not have,
+    # a last character one "=" cannot follow, or no digit.
+    ("YWJjZDE=", "YWJjZDE=M"), ("pageTokenOf1=", "pageTokenOf1=M"), ("page.Token4=", "page.Token4=M"),
+    ("pageToken01=", "pageToken01=M"), ("startCursor=", "startCursor=M"), ("pageTokenIs=", "pageTokenIs=M"),
+])
+def test_a_parameter_that_reads_as_padded_base64_is_hidden_whole_when_values_are_hidden(part, shown):
+    assert tc.hide_url("https://h.x/?" + part, frozenset(), NONE) == "https://h.x/?" + shown.replace("M", tc.MASK)

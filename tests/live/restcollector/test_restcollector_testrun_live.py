@@ -18,7 +18,8 @@ ENDPOINT = "/services/restcollector/testrun"
 COLLECTORS = "/services/restcollector/collectors"
 FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or a role with "
              "the admin_all_objects capability, can test collectors.")
-ANSWER_KEYS = ["cut_short", "exchanges", "message", "messages", "notes", "ok", "range", "records", "records_total"]
+ANSWER_KEYS = ["cut_short", "exchanges", "message", "messages", "notes", "ok", "range", "records", "records_total",
+               "values_hidden"]
 EXCHANGE_KEYS = ["error", "item", "page", "request", "response", "retry", "setting", "stage"]
 REQUEST_KEYS = ["body", "headers", "method", "truncated", "url"]
 MASK = "********"
@@ -75,6 +76,7 @@ def test_a_saved_collector_is_tested_with_its_account_and_nothing_is_indexed_log
     clone = clone_of(source.stanza)
     answer = post_test(splunk, name=clone)
     assert sorted(answer) == ANSWER_KEYS, answer.keys()
+    assert answer["values_hidden"] is False
     assert answer["ok"] is True and answer["message"].startswith("Test finished: 1 request, 30 records")
     [sent] = answer["exchanges"]
     assert sorted(sent) == EXCHANGE_KEYS and sorted(sent["request"]) == REQUEST_KEYS
@@ -150,6 +152,34 @@ def test_unsaved_settings_are_tested_hiding_secrets_and_showing_safe_headers_and
     time.sleep(20)
     assert count_events(search, 'index=* "%s"' % marker) == 0
     assert count_events(search, 'index=_internal source=*restcollector.log "%s"' % marker) == 0
+
+
+def test_a_test_that_hides_values_shows_names_and_no_value_on_a_real_splunk(mock_url, splunk):
+    from splk.sandbox import new_name
+    marker = new_name("rchide")
+    # The mock echoes the request headers into the record: the marker is sent in a header listed in safe_headers,
+    # in the query and in the body.
+    settings = {
+        "collect_url": "%s/echo?marker=%s" % (mock_url, marker), "collect_method": "post_with_body",
+        "data_field": "headers", "safe_headers": "x-trace", "collect_body": json.dumps({"q": marker, "n": 41}),
+        "collect_headers": json.dumps([{"name": "X-Trace", "value": marker}])}
+    # The premise: without the option the marker is shown in each of the four places.
+    plain = post_test(splunk, settings=settings)
+    assert plain["ok"] is True and plain["values_hidden"] is False, plain
+    [sent] = plain["exchanges"]
+    for place in (sent["request"]["url"], sent["request"]["body"], headers_of(sent["request"])["x-trace"],
+                  plain["records"][0]["text"]):
+        assert marker in place, plain
+    answer = post_test(splunk, settings=settings, hide_values=True)
+    assert answer["ok"] is True and answer["values_hidden"] is True, answer
+    [sent] = answer["exchanges"]
+    assert sent["request"]["url"] == "%s/echo?marker=%s" % (mock_url, MASK)
+    assert json.loads(sent["request"]["body"]) == {"q": MASK, "n": MASK}
+    shown = headers_of(sent["request"])
+    assert shown["x-trace"] == MASK and shown["content-type"] == "application/json"
+    record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
+    assert record["x-trace"] == MASK and set(record.values()) == {MASK}, record
+    assert marker not in json.dumps(answer)
 
 
 def test_a_token_in_a_link_of_a_record_is_hidden_and_the_rest_of_the_link_shown(mock_url, splunk):
@@ -358,7 +388,8 @@ def test_bad_requests_are_refused_with_their_status(splunk):
                                                   "earliest": -1}, 400),
              ({"settings": {"collect_url": "https://a.example.invalid/"}, "earliest": 1.5}, 400),
              ({"settings": {"collect_url": "https://a.example.invalid/"}, "earliest": 20, "latest": 10}, 400),
-             ({"settings": {"collect_url": "https://a.example.invalid/", "safe_headers": "X Trace"}}, 400)]
+             ({"settings": {"collect_url": "https://a.example.invalid/", "safe_headers": "X Trace"}}, 400),
+             ({"settings": {"collect_url": "https://a.example.invalid/"}, "hide_values": "yes"}, 400)]
     for body, status in cases:
         code, text = refused(lambda: post_test(splunk, **body))
         assert code == status and text, (list(body), code, text)

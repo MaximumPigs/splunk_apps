@@ -34,6 +34,10 @@ up to ``MAX_STRINGS_DEEP`` strings deep. In all but a header value, JSON percent
 the same rules, each encoding counting as one of those levels, and only the sensitive values are
 replaced, the rest staying encoded as it was; so is JSON written out in a URL or a form.
 
+A test asked to hide values (``hide_values``) replaces the account's secrets first and cuts last in the same way,
+but goes by no field's name in between: ``hide_text`` and ``hide_url`` keep the names in a body, a record and a URL
+and hide the values, and ``safe_headers`` shows nothing more.
+
 Must remain valid on Python 3.9 as well as 3.13.
 """
 
@@ -48,6 +52,7 @@ import restcollector_auth_core as auth_core
 import restcollector_collectorscore as collectorscore
 import restcollector_core as core
 import restcollector_resultscore as resultscore
+import restcollector_template_core as template
 import restcollector_validation as validation
 from restcollector_statecore import RequestError, error_payload
 
@@ -71,7 +76,7 @@ MAX_RECORDS = 20
 MAX_EXCHANGES = 40
 MAX_MESSAGES = 20
 MAX_EPOCH = 4102444800  # 2100-01-01: far enough, and small enough for every converter
-ENDPOINT_KEYS = ("name", "settings", "earliest", "latest")
+ENDPOINT_KEYS = ("name", "settings", "earliest", "latest", "hide_values")
 
 # A field (of a body, a query string, a link held in a value, or a sample record) whose name holds
 # one of these, ignoring case and treating - as _, is hidden: a secret the account does not store is
@@ -112,8 +117,8 @@ def parse_time(value, field):
 
 
 def parse_request(body):
-    """``(name, settings, earliest, latest)`` from a POST body, or ``RequestError``. ``name`` and
-    ``settings`` are each None when absent; at least one is there."""
+    """``(name, settings, earliest, latest, hide_values)`` from a POST body, or ``RequestError``. ``name``
+    and ``settings`` are each None when absent; at least one is there. ``hide_values`` is False when absent."""
     if body is None or body == "":
         raise RequestError(400, "Send a JSON object with the collector's name, its settings, or both.")
     data = accountscore.parse_body(body, collectorscore.MAX_SAVE_BYTES)
@@ -121,8 +126,8 @@ def parse_request(body):
         if not isinstance(key, str) or key not in ENDPOINT_KEYS:
             # The key is the caller's own text: print only what is safe to show.
             shown = key if isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) else "A key"
-            raise RequestError(400, "%s is not accepted: send only name, settings, earliest and latest."
-                               % shown)
+            raise RequestError(400, "%s is not accepted: send only name, settings, earliest, latest and "
+                               "hide_values." % shown)
     name = data.get("name")
     settings = data.get("settings")
     if name is None and settings is None:
@@ -134,7 +139,11 @@ def parse_request(body):
         raise RequestError(400, "settings must be an object of setting names and text values.")
     earliest = parse_time(data["earliest"], "earliest") if data.get("earliest") is not None else None
     latest = parse_time(data["latest"], "latest") if data.get("latest") is not None else None
-    return name, settings, earliest, latest
+    hide_values = data.get("hide_values", False)
+    # Never read as "no": a caller who asked for hidden values in a form not known here must not see them.
+    if not isinstance(hide_values, bool):
+        raise RequestError(400, "hide_values must be true or false.")
+    return name, settings, earliest, latest, hide_values
 
 
 def test_range(earliest, latest, previous, now, interval):
@@ -172,14 +181,16 @@ _PAIR_HEAD = (r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
               r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
               r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}))'
               r'\s*(?:(?P<colon>:)|=)[ \t]*)')
-_PAIR_VALUE = (r'(?P<quoted>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')'
+# A whole string in quotes is written here, and below, as runs of ordinary characters between escapes: a pattern
+# that takes one character at a time needs some 300 bytes for each, gigabytes for the longest answer.
+_PAIR_VALUE = (r'(?P<quoted>"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')'
                r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+)')
 _PAIR = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + ")")
 # The same, and a pair with nothing before the separator: ``password=&abc``.
 _PAIR_OR_NONE = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))")
 # The name alone, and a value in quotes that ends.
 _NAME = re.compile(_PAIR_HEAD)
-_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+_QUOTED = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 # What ``_whole_spans`` looks for behind a name: a list or an object (``Token(id=5)`` and a tuple too), a string
 # in quotes, also with the prefix Python prints (``b'...'``), or a value as Ruby, Perl and PHP print it: ``"name" => "value"``.
 # Nothing stands between the name of an object and its bracket: ``token=abc (code=401)`` is a value and a remark.
@@ -209,7 +220,7 @@ _PHP_TEXT_END = re.compile(r'"[ \t]*(?=[\r\n]|\Z)')
 _LINE_END = re.compile(r"[\r\n]|\Z")
 # The name before it. One whose quote is escaped is read where its string is, by _json_string_spans.
 _WHOLE_NAME = re.compile(r"""(?!(?<=\\)["'])""" + _PAIR_HEAD)
-_WHOLE_QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'""", re.DOTALL)
+_WHOLE_QUOTED = re.compile(r""""[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'""", re.DOTALL)
 # ``name:`` or ``name=``, the name in quotes or bare: after a separator it says that another field
 # begins. The name is at most 200 characters, as a key of ``_PAIR`` is.
 _NEXT_FIELD = r"""\s*(?:"(?:[^"\\]|\\.){1,200}"|'(?:[^'\\]|\\.){1,200}'|[A-Za-z_][\w.-]{0,199})\s*[:=]"""
@@ -319,7 +330,7 @@ _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
 # (``a[token]``, ``pass%77ord``: no key of ``_PAIR``). The value is only looked at, so that a
 # harmless one does not take the next field with it.
 _FORM_QUOTED = re.compile(r"(?<![^&;])(?P<key>[^=&;]*=|[^=:&;]*:)"
-                          r"""(?=(?P<value>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))""")
+                          r"""(?=(?P<value>"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'))""")
 _FORM_END = re.compile(r"[&;]|\Z")
 
 # The parameters of a link inside any text: a URL in a JSON value, an XML attribute, plain text, or
@@ -1504,24 +1515,29 @@ def _mask_string(text, redactor):
     return _replaced(text, _string_spans(text))
 
 
+def _shown_names(value, redactor):
+    """The names of a JSON object's fields as they are shown, in order and each only once."""
+    shown = {}
+    numbers = {}  # the next number for a name, so many equal names stay linear
+    for key in value:
+        name = base = _mask_string(key, redactor)
+        # Two links can differ in the token alone; both fields are still shown.
+        while name in shown:
+            number = numbers.get(base, 2)
+            numbers[base] = number + 1
+            name = "%s (%d)" % (base, number)
+        shown[name] = True
+    return list(shown)
+
+
 def _mask_json(value, redactor):
     """A parsed JSON value with the value of every sensitive field replaced, the value fields of an object
     that names a sensitive setting, and in every string and field's name what ``_string_spans`` finds."""
     if isinstance(value, dict):
-        shown = {}
-        numbers = {}  # the next number for a name, so many equal names stay linear
         named = any(isinstance(item, str) and sensitive(item) and _NAME_FIELD.fullmatch(key)
                     for key, item in value.items())
-        for key, item in value.items():
-            name = base = _mask_string(key, redactor)
-            # Two links can differ in the token alone; both fields are still shown.
-            while name in shown:
-                number = numbers.get(base, 2)
-                numbers[base] = number + 1
-                name = "%s (%d)" % (base, number)
-            shown[name] = MASK if sensitive(key) or (named and _VALUE_FIELD.fullmatch(key)) else _mask_json(
-                item, redactor)
-        return shown
+        return {name: MASK if sensitive(key) or (named and _VALUE_FIELD.fullmatch(key)) else _mask_json(item, redactor)
+                for name, (key, item) in zip(_shown_names(value, redactor), value.items())}
     if isinstance(value, list):
         return [_mask_json(item, redactor) for item in value]
     if isinstance(value, str):
@@ -1843,8 +1859,9 @@ def mask_text(text, redactor, content_type=""):
         return HIDDEN_DEPTH
 
 
-def mask_body(body, content_type, redactor):
-    """The request body (bytes) as shown, or None for a request with none."""
+def mask_body(body, content_type, redactor, mask=None):
+    """The request body (bytes) as shown (by ``mask``: ``mask_text`` or ``hide_text``), or None for a request
+    with none."""
     if body is None:
         return None
     if isinstance(body, bytes):
@@ -1852,7 +1869,7 @@ def mask_body(body, content_type, redactor):
             body = body.decode("utf-8")
         except UnicodeDecodeError:
             return "(%d bytes that are not text)" % len(body)
-    return mask_text(body, redactor, content_type)
+    return (mask or mask_text)(body, redactor, content_type)
 
 
 def mask_url(url, redactor):
@@ -1863,6 +1880,104 @@ def mask_url(url, redactor):
     base, _mark, query = text.partition("?")
     start = len(text) - len(query)
     return redact_text(_mask_query(text, start, start + len(query.partition("#")[0])), redactor)
+
+
+# ------------------------------------------------- a test with every value hidden
+
+# What a form body may hold as it is written: a form encoder leaves none of the others, so a text with one is
+# no form (JSON sent with the form content type), and what stands before its first "=" is no name.
+_FORM_BODY = re.compile(r"""[^\s"'<>\\`{}|^\x00-\x1f\x7f]+""")
+# What no parameter's name holds once it is decoded: with one of these it carries a link, JSON or XML itself.
+_NO_NAME = re.compile(r"""["'<>\\{}=&?#\x00-\x1f\x7f]""")
+# A part that is a token padded with one "=": whole groups of four, a last character such padding can follow,
+# and a digit, so that an empty parameter such as startCursor= keeps its name.
+_PADDED = re.compile(r"(?=[^0-9]*[0-9])(?=(?:.{4}){3,}\Z)[A-Za-z0-9+/_-]+[AEIMQUYcgkosw048]=")
+# What says where a string of a JSON text begins and ends, and a mask.
+_QUOTE_OR_MASK = re.compile(r"""\\.|"|""" + re.escape(MASK), re.S)
+
+
+def _masks_as_numbers(text):
+    """The text with a 0 for each mask that stands outside a string: the run replaces a secret in a record before
+    the test sees it, and a secret that is a number leaves no JSON. Read piece by piece, since one pattern for a
+    whole string takes a hundred times the memory of a long one, and quadratic time where one never ends."""
+    if MASK not in text:
+        return text
+    pieces = []
+    start = 0
+    inside = False
+    for found in _QUOTE_OR_MASK.finditer(text):
+        if found.group() == '"':
+            inside = not inside
+        elif found.group() == MASK and not inside:
+            pieces += [text[start:found.start()], "0"]
+            start = found.end()
+    return "".join(pieces) + text[start:]
+
+
+def _hide_parameters(text):
+    """``a=********&b=********`` of the parameters of a form or a query. One with no ``=`` is a value with no
+    name, and so is padded base64 (``==`` or ``=`` at its end) and a name that is itself a text to read."""
+    shown = []
+    for part in text.split("&"):
+        name, mark, value = part.partition("=")
+        plain = urllib.parse.unquote_plus(urllib.parse.unquote_plus(name))
+        known = mark and name and value != "=" and not _PADDED.fullmatch(part) and not _NO_NAME.search(plain)
+        shown.append(name + "=" + MASK if known else MASK if part else "")
+    return "&".join(shown)
+
+
+def _hide_json(value, redactor):
+    """A parsed JSON value with its lists, objects and field names, and the mask for everything else."""
+    if isinstance(value, dict):
+        names = _shown_names(value, redactor)
+        return {name: _hide_json(item, redactor) for name, item in zip(names, value.values())}
+    if isinstance(value, list):
+        return [_hide_json(item, redactor) for item in value]
+    return MASK
+
+
+def hide_text(text, redactor, content_type=""):
+    """A request body or a sample record with every value hidden. Only a text that is whole JSON (a list or an
+    object), or a form body sent as one, keeps its field names; the format of any other is not guessed at: it
+    is one mask."""
+    text = _clean(text)
+    if not text:
+        return text
+    # The secrets first: one that holds a "&" or a quote would leave a part of itself where a name stands.
+    redacted = redact_text(text, redactor)
+    try:
+        # Any number stands for itself: it is hidden whatever it is, and one of thousands of digits is still JSON.
+        parsed = json.loads(_masks_as_numbers(redacted), parse_int=str, parse_float=str)
+        if isinstance(parsed, (dict, list)):
+            return redact_text(json.dumps(_hide_json(parsed, redactor), ensure_ascii=False), redactor)
+    except (ValueError, RecursionError):
+        pass
+    media_type = (content_type or "").partition(";")[0].strip().lower()
+    if media_type == "application/x-www-form-urlencoded" and _FORM_BODY.fullmatch(redacted):
+        return redact_text(_hide_parameters(redacted), redactor)
+    return MASK
+
+
+def literal_segments(url_template):
+    """The path segments a URL setting spells out: those no placeholder has a part in."""
+    text = template.parse_template(url_template or "").with_placeholders_as("\0")
+    path = re.split("[?#]", text, maxsplit=1)[0].partition("://")[2].partition("/")[2]
+    return frozenset(part for part in path.split("/") if part and "\0" not in part)
+
+
+def hide_url(url, literals, redactor):
+    """The URL with its scheme, host and parameter names, the path segments in ``literals``, and the mask for
+    every other segment, every parameter's value and the fragment."""
+    text = redact_text(url, redactor)
+    rest, mark, fragment = text.partition("#")
+    rest, question, query = rest.partition("?")
+    scheme, slashes, rest = rest.partition("://")
+    if not slashes:
+        return MASK  # no address to tell apart from a value
+    host, slash, path = rest.partition("/")
+    path = "/".join(part if not part or part in literals else MASK for part in path.split("/"))
+    shown = scheme + slashes + host + slash + path + question + _hide_parameters(query)
+    return redact_text(shown + (mark + MASK if fragment else mark), redactor)
 
 
 # --------------------------------------------------------------- the answer
@@ -1886,17 +2001,22 @@ class Exchange(object):
         self.error = None
 
 
-def public_exchange(exchange, allowed, redactor):
-    """The exchange as the answer shows it."""
+def public_exchange(exchange, allowed, redactor, url_settings=None):
+    """The exchange as the answer shows it. ``url_settings`` (``{setting: the URL as it was typed}``) is given
+    for a test that hides every value, and is None for any other."""
+    hide = url_settings is not None
+    if hide:
+        allowed = frozenset()  # safe_headers shows nothing more here
     truncated = []
-    url, cut = truncate(mask_url(exchange.url, redactor))
+    url, cut = truncate(hide_url(exchange.url, literal_segments(url_settings.get(exchange.setting)), redactor)
+                        if hide else mask_url(exchange.url, redactor))
     if cut:
         truncated.append("url")
     content_type = ""
     for name, value in exchange.headers:
         if str(name).lower() == "content-type":
             content_type = str(value)
-    body = mask_body(exchange.body, content_type, redactor)
+    body = mask_body(exchange.body, content_type, redactor, hide_text if hide else mask_text)
     if body is not None:
         body, cut = truncate(body)
         if cut:
@@ -1933,27 +2053,30 @@ def _line(text, redactor):
 
 
 def public_result(exchanges, records, total, notes, messages, ok, message, earliest, latest,
-                  redactor, allowed, cut_short=()):
+                  redactor, allowed, cut_short=(), url_settings=None):
     """The answer of a test, every string of it through the rules above. ``cut_short`` is the
     notes that say a cap or the time limit ended the run early: they stay in ``notes`` too, and the
-    page shows them apart so that it never has to recognise a sentence."""
+    page shows them apart so that it never has to recognise a sentence. ``url_settings`` as in
+    ``public_exchange``: given, every value is hidden, and the answer says so in ``values_hidden``."""
+    hide = url_settings is not None
     notes = list(notes)
     if len(exchanges) > MAX_EXCHANGES:
         notes.append("%d more requests were made and are not shown." % (len(exchanges) - MAX_EXCHANGES))
     sample = []
     for text in records[:MAX_RECORDS]:
-        shown, cut = truncate(mask_text(text, redactor))
+        shown, cut = truncate((hide_text if hide else mask_text)(text, redactor))
         sample.append({"text": shown, "truncated": cut})
     return {
         "ok": bool(ok),
         "message": _line(message, redactor),
         "range": {"earliest": earliest, "latest": latest} if earliest is not None else None,
-        "exchanges": [public_exchange(e, allowed, redactor) for e in exchanges[:MAX_EXCHANGES]],
+        "exchanges": [public_exchange(e, allowed, redactor, url_settings) for e in exchanges[:MAX_EXCHANGES]],
         "records": sample,
         "records_total": int(total),
         "notes": [_line(note, redactor) for note in notes],
         "cut_short": [_line(text, redactor) for text in cut_short],
         "messages": [_line(text, redactor) for text in messages[:MAX_MESSAGES]],
+        "values_hidden": hide,
     }
 
 
@@ -1977,7 +2100,7 @@ def handle_request(method, body, gateway, run, user="unknown", log=None):
     """``(status, payload)`` for one request; never raises for a request the caller got wrong.
 
     ``gateway`` is ``restcollector_collectors.Collectors`` (the caller's own session);
-    ``run(name, settings, earliest, latest)`` runs the test and returns the answer (``name`` is
+    ``run(name, settings, earliest, latest, hide_values)`` runs the test and returns the answer (``name`` is
     None for one that is not saved); ``log(text)`` receives the audit line (names and counts,
     never a value).
 
@@ -1991,7 +2114,7 @@ def handle_request(method, body, gateway, run, user="unknown", log=None):
     try:
         if method != "POST":
             return 405, error_payload("Use POST to test a collector.")
-        name, given, earliest, latest = parse_request(body)
+        name, given, earliest, latest, hide_values = parse_request(body)
         privileged = collectorscore._privileged(gateway)
         if privileged is None:
             raise collectorscore.CollectorStoreError(0)
@@ -2009,7 +2132,7 @@ def handle_request(method, body, gateway, run, user="unknown", log=None):
         except core.SettingError as exc:
             audit("refused to test %s: %s" % (name or "an unsaved collector", exc.setting))
             raise RequestError(400, str(exc))
-        result = run(name, values, earliest, latest)
+        result = run(name, values, earliest, latest, hide_values)
         audit("tested %s: %s, %d request%s, %d record%s" % (
             name or "an unsaved collector", "ok" if result.get("ok") else "failed",
             len(result.get("exchanges", ())), "" if len(result.get("exchanges", ())) == 1 else "s",

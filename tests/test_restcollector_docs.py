@@ -402,3 +402,12 @@ def test_the_readme_names_the_defaults_the_json_view_lists():
     named = re.findall(r"`([a-z_]+)`\s+`([a-z0-9_]+)`", listed)
     assert named == [(name, schema.default(name)) for name in choices if schema.default(name)]
     assert [name for name in choices if not schema.default(name)] == ["discover_verb", "collect_verb"]
+
+
+def test_the_readme_says_what_hiding_every_value_still_shows():
+    text = " ".join(README.split())
+    start = text.index("**Hide every value.**")
+    said = text[start:text.index("**Who may use it.**", start)]
+    assert "**Still shown:** field, parameter and header names, so an API that uses a secret as a name shows it" in said
+    for header in testruncore.ALLOWED_HEADERS:
+        assert "`%s`" % header.title() in said

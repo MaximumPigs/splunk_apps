@@ -243,7 +243,7 @@ of seconds from 1 to 300` points at the field to correct.
 | `collect_body` | | The body for `post_with_body` and `other`. Up to 65,536 characters. `Content-Type` is `application/json` when the body starts with `{` or `[`, otherwise `text/plain; charset=utf-8`, unless `collect_headers` sets one. |
 | `collect_params` | | A JSON array of `{"name": "...", "value": "..."}` objects, in order; a name may repeat. Up to 100. |
 | `collect_headers` | | A JSON array of `{"name": "...", "value": "..."}` objects. Up to 50. Values are printable ASCII. |
-| `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
+| `safe_headers` | blank | Labelled **Headers shown in full**. Header names, separated by commas (`X-Request-Id, Retry-After`), whose values a test run shows (unless **Hide every value** is ticked) and `capture_response_headers` indexes; see "Test run" and "Results". Up to 50 names and 1,024 characters. |
 | `request_timeout` | `30` | Whole seconds, 1 to 300: how long to wait to connect and for each further piece of the response. A whole request, its redirects and the answer included, is also cut off after 10 minutes. |
 | `data_field` | blank | The key, as a dotted path (`data.items`), that holds the records. A number in the path picks a list element (`pages.0.rows`). Blank: the body itself is the array of records, or the single record. |
 | `account` | | The name of an account that holds the credentials (its authentication type and secrets); see "Accounts". Blank: no authentication. 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. `${token}` and `${secret:<name>}` in the settings below read this account, and neither can be used without one. |
@@ -635,8 +635,8 @@ an object under the reserved key `response_headers`, named in lower case:
 * The value of a header is shown only for `Accept`, `Content-Length`, `Content-Type`, `User-Agent`,
   `Host` and the names in `safe_headers` (**Headers shown in full**). Every other value is the text
   `********`, whatever its name, so a `Set-Cookie` or a token header never reaches an index unless an
-  administrator lists it in `safe_headers`. This is the same rule a test run applies (see "Test
-  run", rules 1 and 2), run by the same code: a stored secret is replaced even in a shown header.
+  administrator lists it in `safe_headers`. This is the same rule a test run applies without **Hide every
+  value** (see "Test run", rules 1 and 2), run by the same code: a stored secret is replaced even in a shown header.
   List only headers that hold nothing private.
 * A header that repeats has its values joined with `, `. At most 50 headers are added, and a value is
   cut to 1,024 characters.
@@ -1012,6 +1012,10 @@ endpoint refuses them too, with HTTP 403).
   or year step that lands on a day the month does not have carries over (31 March minus `1mon` is
   3 March), and `@q` is not supported. Blank fields test the range the next run would cover. The page turns what you
   typed into epoch seconds before it calls the endpoint.
+* **Hide every value** is a tick box, off each time a form opens and not saved with the collector. Tick
+  it to see what a test sends and receives without its values, for an API whose answers may hold secrets
+  that the rules below do not recognise (see "Hide every value" for what is still shown). A result made
+  with it says "Values are hidden in this result" above the requests.
 * **Test** sends the settings as they are now, with the collector's name too when you are editing
   (so its saved checkpoint and state are read). Nothing is saved, the form stays open with what
   you typed, and a test does not make the form count as changed. While it runs the button is off and
@@ -1035,7 +1039,8 @@ endpoint refuses them too, with HTTP 403).
   Configuration page for a failed sign-in, Retries for a busy API, Pagination from the second page on.
   For a connection that closed before the whole answer arrived it names no section: it says to check
   the API, and any proxy or load balancer between it and Splunk.
-* When a setting changes after a result is shown, a note over the result says it is out of date.
+* When a setting changes, or **Hide every value** is ticked or unticked, after a result is shown, a note over the
+  result says it is out of date.
 
 
 The request is a JSON object with at least one of:
@@ -1049,6 +1054,10 @@ and optionally `earliest` and `latest` (epoch seconds, as numbers or as digits i
 2100-01-01). Both: that range. Only `earliest`: up to now. Only `latest` (after 0): one interval
 back from it. Neither: the range the collector's next run would cover (from its checkpoint, which is only
 read), or one interval ending now for a collector that is not saved.
+
+It may also hold `hide_values`, `true` or `false` (the default): `true` asks for an answer that hides values
+(see "Hide every value"). Anything else, `"true"`, `1` and `null` included, is refused with HTTP 400 and nothing is
+sent to the API.
 
 The test runs the same code as a real run: it signs in, runs discover and the first collect
 requests, with the same templates, pagination, retries, redirects and the same HTTPS-only and
@@ -1075,7 +1084,9 @@ endpoint rules. It differs in what it limits and what it does not do:
 
 The answer holds `ok`, `message` ("Test finished: 4 requests, 57 records." or why it failed),
 `range`, `exchanges`, `records` (the first 20, each with `text` and `truncated`), `records_total`,
-`notes`, `cut_short` (the notes that say a cap or the time limit ended the run early; each is also in `notes`) and `messages`. Each exchange is one request: its `stage` (`authentication`, `discover` or
+`notes`, `cut_short` (the notes that say a cap or the time limit ended the run early; each is also in `notes`), `messages`
+and `values_hidden` (`true` when the request's `hide_values` was `true`). The **Test** button draws no result from an
+answer, and says it cannot read it, when it asked for hidden values and `values_hidden` is not `true`. Each exchange is one request: its `stage` (`authentication`, `discover` or
 `collect`), `setting` (`login_url`, `token_uri`, `refresh_url`, `discover_url` or `collect_url`),
 `item` (`item 2 of 3` while collecting a discovered item), `page`, `retry` (0, or N for "Retry #N"),
 the `request` (`method`, `url`, `headers`, `body`, and `truncated` naming what was cut), the
@@ -1084,7 +1095,9 @@ same fixed words as the log, except for a request the test's limit ended (see Ti
 answer has both its response and an error.
 
 **What is hidden.** It is done on the server, in this order, and then each URL, header value, body
-and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part):
+and record is cut to 1,024 characters (so a secret cut in half by the limit is never shown in part).
+These are the rules of a test without **Hide every value**. With it, rule 1 still applies, and each text is
+then shown as "Hide every value" (below) says in place of rules 2 and 3:
 
 1. Every secret of the collector's account (every one it stores, whether the run used it or not)
    and every token, refresh token, Basic credential, assertion and signature the run learned is
@@ -1106,7 +1119,8 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
    cannot show a value that holds a secret: step 1 still applies. `capture_response_headers` uses this
-   rule for the headers it indexes (see "Results").
+   rule for the headers it indexes (see "Results"). With **Hide every value**, `safe_headers` shows
+   nothing more in a test run.
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
    ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
    `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
@@ -1321,12 +1335,44 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    would hold. A body that is not text shows only its size, and one nested too deeply to be checked
    is not shown.
 
+**Hide every value.** The rules above find a secret by its value or its field's name, so an API that writes
+one in a way they do not read shows it. **Hide every value** on the collector form (`hide_values` on the
+endpoint) does not depend on recognising one: a result made with it shows names, and the lists and objects of
+JSON, with `********` for values.
+
+* **A sample record or request body** keeps its field names only when the whole of it is a JSON list or
+  object, or it is a request body sent as `application/x-www-form-urlencoded`. In JSON the lists, objects and
+  field names stay, and every text, number, `true`, `false` and `null` is `********`: JSON or XML written
+  inside a field is one `********`. A form keeps its parameter names, with `********` for each value. A
+  parameter with no `=`, one ending in `==`, one that reads as a token padded with one `=` (a length of 12, 16,
+  20 and so on, with a digit), and one whose name, decoded, holds a quote, `<`, `>`, `{`, `}`, a backslash,
+  `=`, `&`, `?` or `#` is hidden whole, since it is most likely a value. A token padded with one `=` that is
+  shorter or holds no digit reads as the name of an empty parameter, and is shown.
+* **Anything else** (XML, plain text, broken JSON, one JSON value such as `"abc"` or `5`, a form written with
+  an unencoded space, quote, backslash, backtick or one of `<>{}|^`) is one `********`. So is a record nested too deeply to be read. An empty
+  body stays empty, and a body that is not text shows only its size.
+* **Headers**, of requests and responses: every value is `********` except `Accept`, `Content-Length`,
+  `Content-Type`, `Host` and `User-Agent`, which are shown as usual. `safe_headers` shows nothing more.
+* **URLs** keep the scheme, host, port and parameter names (a parameter that a form would have hidden whole,
+  above, is hidden whole here too). A part of the path (between two `/`) is shown only
+  when the URL setting the request is made from (`collect_url`, `discover_url`, or the account's sign-in or
+  refresh URL) holds the same part, typed out with no placeholder; every other part, each parameter's value and
+  what follows `#` is `********`. The path of a Google service account's token address comes from its key, not
+  from a setting, so it is hidden.
+* **Discovered items** are named by number alone (`item 2 of 3`), without the id.
+
+**Still shown:** field, parameter and header names, so an API that uses a secret as a name shows it (a secret
+the account stores is replaced even there); the five headers above; the host and the typed parts of a path; how
+many records and list entries there are; status codes, counts and times (a wait the API asked for included);
+and the app's own messages, notes and errors, with the sign-in error code where it is one the app knows.
+
 **Who may use it.** The endpoint uses your own Splunk session for every call to splunkd, and
 refuses a caller without `admin`, `sc_admin` or the `admin_all_objects` capability (the same check as
 changing a collector) with a 403 before any secret is read or request sent. It answers 405 to a GET,
 401 without a session, 404 for an unknown collector, 409 for a name held by two apps, 413 for a body
 over 4 MiB and 400 for anything a save would refuse, naming the setting (a URL that is not `https://`
-included), for an unknown key, or for a time that is not a whole number of seconds.
+included), for an unknown key, for a `hide_values` that is not `true` or `false`, or for a time that is not a
+whole number of seconds.
 
 ## Accounts
 
@@ -2090,7 +2136,8 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   with the caller's own session (which never goes to the API), and sends only the requests a real
   run of the same settings would send, under the same HTTPS-only rules. Its answer is redacted on
   the server (see "Test run"): no stored secret, token or sensitive-named field or link parameter
-  (except in a header that `safe_headers` shows), and no header value but the allowed ones. It holds
+  (except in a header that `safe_headers` shows), and no header value but the allowed ones; with
+  `hide_values`, only what "Hide every value" lists. It holds
   at most 40 exchanges of 50 headers and 1,024 characters a text.
 * **The settings endpoint** (`/services/restcollector/settings`) reads the log level for anyone and
   changes it only for `admin`, `sc_admin` or `admin_all_objects`; it accepts one key (`loglevel`)

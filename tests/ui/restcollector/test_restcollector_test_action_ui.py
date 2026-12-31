@@ -190,8 +190,12 @@ def test_the_keyboard_runs_a_test_and_opens_a_request(open_view, mock):
     page.locator(ROOT + " .rc-add").click()
     page.locator("#rc-f-collect_url").fill("%s/records?total=3&wrap=none" % mock)
     page.locator("#rc-test-latest").focus()
+    # "Hide every value" stands between the times and the button, and Tab leaves it as it was.
+    page.keyboard.press("Tab")
+    expect(page.locator("#rc-test-hide")).to_be_focused()
     page.keyboard.press("Tab")
     expect(page.locator(SECTION + " .rc-test")).to_be_focused()
+    expect(page.locator("#rc-test-hide")).not_to_be_checked()
     page.keyboard.press("Enter")
     expect(page.locator(SECTION + " .rc-test-title")).to_be_focused()
     expect(page.locator(SECTION + " .rc-test-outcome-text")).to_have_text("Test finished: 1 request, 3 records.")
@@ -202,6 +206,46 @@ def test_the_keyboard_runs_a_test_and_opens_a_request(open_view, mock):
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(0)
     page.keyboard.press("Enter")
     expect(page.locator(SECTION + " .rc-exchange[open]")).to_have_count(1)
+
+
+def test_hide_every_value_is_ticked_by_keyboard_and_the_result_shows_names_and_no_value(open_view, mock, shot,
+                                                                                        page_log):
+    marker = "mk" + secrets.token_hex(6)
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    page.locator("#rc-f-collect_url").fill("%s/records?total=3&m=%s" % (mock, marker))
+    page.locator("#rc-f-data_field").fill("items")
+    box = page.locator("#rc-test-hide")
+    expect(box).not_to_be_checked()
+    page.locator("#rc-test-latest").focus()
+    page.keyboard.press("Tab")
+    expect(box).to_be_focused()
+    page.keyboard.press("Space")
+    expect(box).to_be_checked()
+    run_test(page)
+    shot(page, "test-run-hidden")
+    expect(page.locator(SECTION + " .rc-test-hidden")).to_have_text(
+        "Values are hidden in this result: ******** stands in for a value, and is not what was sent or received.")
+    expect(page.locator(SECTION + " .rc-exchange-url")).to_have_text(
+        "GET %s/records?total=********&m=********" % mock)
+    expect(page.locator(SECTION + " .rc-test-record")).to_have_count(3)
+    record = page.locator(SECTION + " .rc-test-record .rc-test-text").first
+    expect(record).to_contain_text('"********"')
+    drawn = json.loads(record.text_content())
+    assert drawn and set(drawn.values()) == {"********"}, drawn
+    expect(page.locator(SECTION + " .rc-test-results")).not_to_contain_text(marker)
+    # Unticking does not redraw: the result is marked as out of date and still says its values are hidden.
+    box.click()
+    expect(box).not_to_be_checked()
+    expect(page.locator(SECTION + " .rc-test-stale")).to_have_text(
+        "The settings have changed since this test. Test again to see their effect.")
+    expect(page.locator(SECTION + " .rc-test-hidden")).to_have_count(1)
+    run_test(page)
+    expect(page.locator(SECTION + " .rc-test-hidden")).to_have_count(0)
+    expect(page.locator(SECTION + " .rc-exchange-url")).to_contain_text(marker)
+    assert page_log(page).page_errors == []
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator(ROOT + " .rc-cancel").click()
 
 
 def test_an_answer_that_was_cut_off_says_to_check_the_api_not_the_urls_host(open_view, mock, shot):
@@ -242,6 +286,15 @@ def test_the_test_section_is_readable_in_both_themes(sandbox, web, mock, shot, t
     assert ("rc-dark" in classes) == (theme == "dark"), classes
     shot(page, "test-run-%s" % theme)
     ux.assert_accessible(page, APP, VIEW, "test-run-%s" % theme)
+    # With values hidden: the box, its help and the line above the result read in this theme too.
+    page.locator("#rc-test-hide").check()
+    run_test(page)
+    expect(page.locator(SECTION + " .rc-test-hidden")).to_have_count(1)
+    shot(page, "test-run-hidden-%s" % theme)
+    ux.assert_accessible(page, APP, VIEW, "test-run-hidden-%s" % theme)
+    page.locator("#rc-test-hide").uncheck()
+    expect(page.locator(SECTION + " .rc-test-stale")).not_to_have_text("")
+    run_test(page)
     # Text blocks take their colours from the palette, not Splunk's own for the tag.
     colours = page.locator(SECTION + " .rc-test-text").first.evaluate(
         "e => [getComputedStyle(e).backgroundColor, getComputedStyle(e).color]")

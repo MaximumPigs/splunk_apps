@@ -35,7 +35,7 @@ prose, wrap them in backticks so no renderer mistakes them for a tag.
 The listing claims only what apps/restcollector/README.md says: the same
 numbers and the same message text. Change both together.
 
-Last reviewed against app version 1.23.23.
+Last reviewed against app version 1.24.0.
 
 
 ===============================================================================
@@ -96,7 +96,8 @@ each record as an event. Around that it offers:
   can never pile up on the next;
 - saved state between runs, to carry a cursor or the newest time seen;
 - a test run that shows what would be sent and received, with secrets masked,
-  and indexes nothing.
+  and indexes nothing; tick Hide every value to hide the values as well, apart
+  from the address you typed and a few standard headers.
 
 Secrets live in Splunk's own credential store. They are never written to a
 configuration file, an event or the app's log. The app's log never holds a URL
@@ -178,7 +179,7 @@ index=_internal source=*restcollector.log "collector <name>:"
 | Templates and conditions | `${earliest}`, `${latest}`, `${secret:<name>}`, `${state.<key>}` and filters such as `urlencode` and `iso8601`, in a small language the app parses itself. Nothing is passed to `eval` or any interpreter. |
 | Retries | Backoff or a fixed wait for the status codes you choose (`429,503` by default), Retry-After honoured up to 20 seconds, and a run never longer than 90% of its interval. |
 | Saved state | Values from the records kept between runs, to resume where the last run ended. |
-| Test run | A Test button on the collector form shows the requests and answers of the settings on it, saved or not, with secrets masked, and indexes nothing. |
+| Test run | A Test button on the collector form shows the requests and answers of the settings on it, saved or not, with secrets masked, and indexes nothing. Tick Hide every value to show names, status codes, counts and times with values hidden; a record or request body that is not JSON or a form is hidden whole. Names, five standard headers, the host and the path parts typed in a URL setting are still shown. |
 
 ### Limits
 

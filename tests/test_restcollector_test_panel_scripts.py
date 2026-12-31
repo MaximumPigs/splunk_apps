@@ -76,9 +76,9 @@ def test_add_edit_and_clone_each_have_the_test_run_section_in_both_views(node, t
     # Under both views, not inside one of them: it is still there with the JSON shown.
     panels = probe(page, ".rc-view-panel")
     assert "hidden" in panels[0]["attrs"] and "hidden" not in panels[1]["attrs"]
-    assert texts(page, "label")[-2:] == ["Earliest (optional)", "Latest (optional)"]
+    assert texts(page, "label")[-3:] == ["Earliest (optional)", "Latest (optional)", "Hide every value"]
     labels = {p["attrs"]["for"] for p in probe(page, "label")}
-    assert {"rc-test-earliest", "rc-test-latest"} <= labels
+    assert {"rc-test-earliest", "rc-test-latest", "rc-test-hide"} <= labels
     # The results are empty until a test runs.
     assert "hidden" in probe(page, ".rc-test-results")[0]["attrs"] and texts(page, ".rc-test-banner") == []
 
@@ -362,6 +362,14 @@ def test_the_out_of_date_note_is_read_out(node, tmp_path):
     assert probe(page, ".rc-test-stale")[0]["attrs"]["role"] == "status"
 
 
+@pytest.mark.parametrize("payload", [{}, {"ok": True}, {"exchanges": "none"}])
+def test_an_answer_without_a_list_of_requests_draws_nothing_and_is_said_in_words(node, tmp_path, payload):
+    page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"json": payload}})
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-test-error")[0].startswith("The test endpoint answered something this page cannot read.")
+    assert texts(page, ".rc-test-banner") == []
+
+
 def test_an_answer_that_is_not_json_or_does_not_come_is_said_in_words(node, tmp_path):
     page = drive(node, tmp_path, [TEST], post_answers={TESTRUN: {"reject": {"status": 200, "text": "parsererror"}}},
                  probe=[".rc-test"])
@@ -634,3 +642,107 @@ def test_the_test_is_a_button_with_labelled_fields_a_person_can_reach_by_keyboar
     page = drive(node, tmp_path, [TEST], probe=["details", "summary"])
     assert len(probe(page, "summary")) == 1  # a native summary: the browser makes it operable
     assert page["active"]["attrs"]["tabindex"] == "-1" and page["active"]["classes"] == ["rc-test-title"]
+
+
+# ---------------------------------------------------------------- hide every value
+
+TICK = {"check": "#rc-test-hide"}
+UNTICK = {"uncheck": "#rc-test-hide"}
+HIDE = ["#rc-test-hide", "#rc-test-hide-help", ".rc-test-hidden"]
+VALUES_HIDDEN = ("Values are hidden in this result: ******** stands in for a value, and is not what was sent or "
+                 "received.")
+
+
+def hidden_answer(**more):
+    """What the endpoint answers when it was asked to hide values."""
+    return tc.public_result([exchange(status=200, url="https://api.example.test/items?q=zqSeen")],
+                            ['{"a": "zqSeen"}'], 1, [], [], True, "Test finished: 1 request, 1 record.",
+                            1_700_000_000, 1_700_003_600, NONE, frozenset(), url_settings={}, **more)
+
+
+HIDDEN = {TESTRUN: {"json": hidden_answer()}}
+
+
+def test_the_box_is_unticked_says_what_it_does_and_unticked_nothing_new_is_sent_or_said(node, tmp_path):
+    page = drive(node, tmp_path, [TEST], probe=HIDE)
+    assert page["errors"] == [], failures(page)
+    box = probe(page, "#rc-test-hide")[0]
+    assert box["attrs"]["type"] == "checkbox" and box["checked"] is False and "tabindex" not in box["attrs"]
+    assert box["attrs"]["aria-describedby"] == "rc-test-hide-help"
+    help_text = texts(page, "#rc-test-hide-help")[0]
+    assert "******** for values" in help_text and "a secret an API uses as a name would show" in help_text
+    assert "the parts of its path typed in a URL setting" in help_text
+    for header in ("Accept", "Content-Length", "Content-Type", "Host", "User-Agent"):
+        assert header in help_text
+    assert "hide_values" not in sent_tests(page)[0] and texts(page, ".rc-test-hidden") == []
+
+
+def test_a_ticked_box_asks_for_hidden_values_and_the_result_says_they_are_hidden(node, tmp_path):
+    page = drive(node, tmp_path, [TICK, TEST], probe=HIDE, post_answers=HIDDEN)
+    assert page["errors"] == [], failures(page)
+    assert sent_tests(page)[0]["hide_values"] is True
+    assert texts(page, ".rc-test-hidden") == [VALUES_HIDDEN] and texts(page, ".rc-test-banner") == [BANNER]
+    assert texts(page, ".rc-test-text")[-1] == '{"a": "********"}'
+    assert "zqSeen" not in json.dumps(texts(page, ".rc-test-results"))
+    page = drive(node, tmp_path, [TICK, UNTICK, TEST], probe=HIDE)
+    assert "hide_values" not in sent_tests(page)[0] and texts(page, ".rc-test-hidden") == []
+
+
+def test_the_line_says_what_the_answer_did_and_not_what_the_box_says_now(node, tmp_path):
+    page = drive(node, tmp_path, [TICK, TEST, UNTICK], probe=HIDE, post_answers=HIDDEN)
+    assert texts(page, ".rc-test-hidden") == [VALUES_HIDDEN] and texts(page, ".rc-test-stale") == [STALE]
+    page = drive(node, tmp_path, [TEST], probe=HIDE, post_answers=HIDDEN)
+    assert texts(page, ".rc-test-hidden") == [VALUES_HIDDEN]
+
+
+@pytest.mark.parametrize("steps", [[TEST, TICK], [TICK, TEST, UNTICK],
+                                   [{"click": ".rc-test", "drain": False}, TICK]],
+                         ids=["ticked after", "unticked after", "ticked while it ran"])
+def test_changing_the_box_marks_the_result_out_of_date(node, tmp_path, steps):
+    answers_to = HIDDEN if steps[0] == TICK else {TESTRUN: {"json": answer()}}
+    page = drive(node, tmp_path, steps, post_answers=answers_to)
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-test-stale") == [STALE]
+
+
+def test_the_box_before_a_test_says_nothing_and_is_no_unsaved_setting(node, tmp_path):
+    page = drive(node, tmp_path, [TICK, {"click": ".rc-cancel"}], "#edit=alpha-orders", fill_url=False)
+    assert page["errors"] == [], failures(page)
+    assert page["confirms"] == [] and texts(page, ".rc-test-stale") == []
+
+
+def test_a_form_opened_again_has_the_box_unticked(node, tmp_path):
+    page = drive(node, tmp_path, [TICK, {"click": ".rc-cancel"}, {"hash": "#add"}], fill_url=False, probe=HIDE)
+    assert page["errors"] == [], failures(page)
+    assert [p["checked"] for p in probe(page, "#rc-test-hide")] == [False]
+
+
+@pytest.mark.parametrize("sent", [answer(records=['{"a": "zqSeen"}']),
+                                  dict(answer(records=['{"a": "zqSeen"}']), values_hidden="true")],
+                         ids=["not said", "not the word true"])
+def test_an_answer_that_does_not_say_it_hid_the_values_asked_for_is_not_drawn(node, tmp_path, sent):
+    page = drive(node, tmp_path, [TICK, TEST], post_answers={TESTRUN: {"json": sent}}, probe=HIDE + [".rc-test"])
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-test-error")[0].startswith("The test endpoint answered something this page cannot read.")
+    assert texts(page, ".rc-test-banner") == [] and texts(page, ".rc-test-text") == []
+    assert "zqSeen" not in json.dumps(texts(page, ".rc-test-results"))
+    assert probe(page, ".rc-test")[0]["disabled"] is False
+    # Nothing is announced as done, and focus is on the button to try again.
+    assert texts(page, ".rc-status") == [""] and page["active"]["classes"][-1] == "rc-test"
+
+
+def test_an_unconfirmed_answer_after_a_result_draws_nothing_of_it(node, tmp_path):
+    first = answer(records=['{"a": "first"}'])
+    page = drive(node, tmp_path, [TEST, TICK, TEST], probe=HIDE,
+                 post_answers={TESTRUN: [{"json": first}, {"json": answer(records=['{"a": "zqSeen"}'])}]})
+    assert page["errors"] == [], failures(page)
+    assert "zqSeen" not in json.dumps(texts(page, ".rc-test-text"))
+    assert texts(page, ".rc-test-error")[0].startswith("The test endpoint answered something this page cannot read.")
+
+
+def test_after_a_hidden_test_an_unticked_one_is_drawn_as_usual(node, tmp_path):
+    page = drive(node, tmp_path, [TICK, TEST, UNTICK, TEST], probe=HIDE,
+                 post_answers={TESTRUN: [{"json": hidden_answer()}, {"json": answer(records=['{"a": "plain"}'])}]})
+    assert page["errors"] == [], failures(page)
+    assert texts(page, ".rc-test-text")[-1] == '{"a": "plain"}' and texts(page, ".rc-test-hidden") == []
+    assert texts(page, ".rc-test-error") == [""]
