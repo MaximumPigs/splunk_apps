@@ -5,6 +5,7 @@ registered, runs under splunkd's Python, and returns what the README promises.
 Input is synthesised with makeresults, so no index or seed data is needed.
 """
 
+import contextlib
 import re
 import time
 import urllib.parse
@@ -2593,3 +2594,122 @@ def test_rows_that_still_carry_a_hidden_field_count_as_events(search, before):
         " | %s | fillcontinuous span=1m marker=filled by host "
         "| stats count count(source) as source by filled" % before))
     assert added["source"] == "0" and added["count"] != "0", added
+
+
+# ---------------------------------------------------------------------------
+# Real-time searches (#486). A real-time search does not finish by itself, and
+# splunkd leaves the command out of its previews: rows are added once it is
+# stopped. Each test asserts what state the job is in when it looks.
+# ---------------------------------------------------------------------------
+
+# Two rows two hours apart, made from whatever the window holds: stats answers
+# with one row even over no events. `made` is the window's end, which moves, so
+# it tells one refresh from the next.
+_RT_ROWS = (
+    "search index=_internal | stats count as c | eval n=mvrange(0,2) | mvexpand n "
+    "| eval _time=%d+n*7200, host=\"a\", count=n+1 "
+    "| addinfo | eval made=info_max_time | table _time host count made" % T0
+)
+_RT_AFTER = " | eval epoch=_time | table epoch host count f made"
+
+
+@contextlib.contextmanager
+def _job(splunk, spl, earliest="rt-5m", latest="rt"):
+    sid = splunk.request("POST", "/services/search/jobs", {
+        "search": spl, "earliest_time": earliest, "latest_time": latest, "preview": "true"})["sid"]
+    try:
+        yield "/services/search/jobs/" + sid
+    finally:
+        splunk.request("DELETE", "/services/search/jobs/" + sid)
+
+
+def _looks(splunk, job, seconds=90):
+    """(job's state, its preview) about every second until the deadline."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        state = splunk.request("GET", job)["entry"][0]["content"]
+        yield state, splunk.request("GET", job + "/results_preview", {"count": 0})
+    raise AssertionError("the search did not get there within %d seconds" % seconds)
+
+
+def _said(state, preview):
+    return [m["text"] for m in (state.get("messages") or []) + (preview.get("messages") or [])]
+
+
+def _assert_running_real_time(state):
+    assert state["isRealTimeSearch"] and not state["isDone"], state["dispatchState"]
+
+
+def _refreshes(splunk, job, count=4):
+    """The job at `count` refreshes that hold rows: (state, preview, rows)."""
+    seen = {}
+    for state, preview in _looks(splunk, job):
+        _assert_running_real_time(state)
+        rows = preview.get("results") or []
+        made = {row.get("made") for row in rows} - {None, "0"}
+        if not made:
+            continue
+        seen[max(made)] = (state, preview, rows)
+        if len(seen) == count:
+            return list(seen.values())
+
+
+def _stop(splunk, job):
+    """Stop the search, as the search page's Stop button does: (the job's state, its results)."""
+    splunk.request("POST", job + "/control", {"action": "finalize"})
+    for state, preview in _looks(splunk, job):
+        if state["isDone"]:
+            return state, preview
+
+
+def test_a_real_time_search_shows_the_added_rows_once_it_is_stopped(splunk):
+    """The README says it shows none while it runs: should this go red there, splunkd has begun to run the command."""
+    spl = _RT_ROWS + " | fillcontinuous span=1h marker=f start=earliest end=latest by host" + _RT_AFTER
+    with _job(splunk, spl) as job:
+        refreshes = _refreshes(splunk, job, count=3)
+        state, results = _stop(splunk, job)
+
+    for running, preview, rows in refreshes:
+        assert [(int(float(r["epoch"])), r["count"], r.get("f")) for r in rows] == [
+            (T0, "1", None), (T0 + 7200, "2", None)], rows
+        assert not [text for text in _said(running, preview) if "fillcontinuous" in text], _said(running, preview)
+    assert [(int(float(r["epoch"])), r["count"], r["f"]) for r in results["results"]] == [
+        (T0, "1", "0"), (T0 + 3600, "0", "1"), (T0 + 7200, "2", "0")], results["results"]
+    said = _said(state, results)
+    assert ("fillcontinuous start=earliest: a real-time search gives the command no earliest "
+            "time, so filling starts at the first bucket with data.") in said, said
+    assert ("fillcontinuous end=latest: a real-time search gives the command no latest "
+            "time, so filling ends at the last bucket with data.") in said, said
+    assert not [text for text in said if "All time" in text], said
+
+
+@pytest.mark.parametrize("option,expected", [
+    ("maxbuckets=1", "would need more than 1 time buckets"),
+    ("maxrows=2", "over the 2 row limit"),
+])
+def test_a_stopped_real_time_search_over_a_limit_shows_the_limits_message_and_no_rows(splunk, option, expected):
+    spl = _RT_ROWS + " | fillcontinuous span=1h marker=f %s by host" % option + _RT_AFTER
+    with _job(splunk, spl) as job:
+        _refreshes(splunk, job, count=1)
+        # Asked for the rows of a search that ended in an error, splunkd answers with the error.
+        with pytest.raises(SplunkError) as refused:
+            _stop(splunk, job)
+        state = splunk.request("GET", job)["entry"][0]["content"]
+
+    assert expected in str(refused.value)
+    assert [text for text in _said(state, {}) if expected in text], state.get("messages")
+
+
+def test_the_preview_of_an_ordinary_running_search_has_no_added_rows(splunk):
+    """Previews of other searches are half read: filling one would show false gaps."""
+    spl = ("search index=_internal | bin _time span=1m | stats count by _time, sourcetype "
+           "| fillcontinuous span=1m marker=f by sourcetype")
+    with _job(splunk, spl, earliest="-30d", latest="now") as job:
+        for state, preview in _looks(splunk, job):
+            assert not state["isDone"], "the search finished before a preview with rows was read"
+            if preview.get("results"):
+                break
+
+    assert not state["isRealTimeSearch"]
+    assert "f" not in [field["name"] for field in preview["fields"]], preview["fields"]
