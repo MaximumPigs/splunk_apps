@@ -10,7 +10,8 @@ import re
 import pytest
 from playwright.sync_api import expect
 
-from splk.sandbox import modinput_name, new_name
+from splk import ui as splk_ui
+from splk.sandbox import modinput_name, new_name, write_user_prefs
 
 from restcollector_ui_helpers import APP, SCHEME
 
@@ -31,8 +32,23 @@ def _new_name(sandbox):
     return name
 
 
-def _add(open_view, theme=None):
-    page = open_view(APP, VIEW, ready=READY, **({"theme": theme} if theme else {}))
+def _add(open_view):
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .rc-add").click()
+    return page
+
+
+def _add_in_theme(sandbox, web, theme):
+    """The Add form as a throwaway admin whose saved theme is ``theme``: the page follows the saved one."""
+    user, password = sandbox.create_user(roles=["admin"], label="rcui_results_theme")
+    write_user_prefs(sandbox.client, user, {"theme": theme})
+    try:
+        page = web.new_user_page(user, password)
+        web.open_view(page, APP, VIEW, ready_selector=READY)
+    except splk_ui.UiError as exc:
+        pytest.fail("Session as the throwaway admin failed: %s" % exc)
+    classes = (page.locator(ROOT).get_attribute("class") or "").split()
+    assert ("rc-dark" in classes) == (theme == "dark"), classes
     page.locator(ROOT + " .rc-add").click()
     return page
 
@@ -66,9 +82,9 @@ def test_a_name_that_breaks_the_rule_is_said_as_you_type_and_clears_when_fixed(o
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_a_secret_in_a_value_is_refused_by_the_server_beside_the_field_and_the_text_is_kept(
-        open_view, sandbox, inputs, shot, theme):
+        sandbox, web, inputs, shot, theme):
     name = _new_name(sandbox)
-    page = _add(open_view, theme)
+    page = _add_in_theme(sandbox, web, theme)
     _field(page, "name").fill(name)
     _field(page, "collect_url").fill(URL)
     typed = '[{"name":"region","value":"${secret:k}"}]'

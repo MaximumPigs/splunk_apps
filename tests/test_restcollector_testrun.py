@@ -21,6 +21,7 @@ import restcollector_core as core
 import restcollector_statecore as sc
 import restcollector_testrun as tr
 import restcollector_testruncore as tc
+from test_restcollector_auth_core import b64_spellings
 from test_restcollector_input import (  # noqa: F401  (env is a fixture)
     API, CUT_OFF, HOST, NOW, FakeTime, FakeWriter, Reply, Transport, cut_off, env, page_reply)
 
@@ -685,6 +686,22 @@ def test_a_one_character_secret_is_masked_in_a_test(env):
     assert "q" not in json.dumps(result["records"]).replace("records", "")
 
 
+@pytest.mark.parametrize("secret", ["q", "~?", "q~?"])
+def test_a_one_to_three_character_secret_is_masked_in_every_spelling_of_its_base64(env, secret):
+    spelled = b64_spellings(secret)
+    spelled += [again for once in spelled for again in b64_spellings(once)]
+    spelled = list(dict.fromkeys(spelled + [urllib.parse.quote(one, safe="") for one in spelled]))
+    # One record: a test shows only the first few. The secret is one the run never sends.
+    result = go(Transport(Reply(json.dumps([{"echo": spelled}]).encode())),
+                secrets={"password": PASSWORD, "spare": secret})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {"echo": [MASK] * len(spelled)}
+    # A log and an event leave them: a value this short would blank ordinary text.
+    log = auth_core.Redactor()
+    log.add(secret)
+    assert [log.redact(one) for one in spelled] == spelled
+
+
 def test_the_hmac_signature_and_key_never_show(env):
     account = {"authentication": "hmac", "hmac_algorithm": "sha256", "hmac_encoding": "hex",
                "hmac_string_to_sign": "${method}\\n${path}\\n${timestamp}", "signature_header": "X-Signature",
@@ -798,6 +815,25 @@ def test_json_and_pairs_in_a_json_string_show_no_secret_in_its_sample_or_the_req
         "twice": json.dumps({"m": '{"client_secret": "%s"}' % MASK}), "id": 7}
     assert json.loads(result["exchanges"][0]["request"]["body"]) == {
         "payload": shown, "note": "Error: password: %s" % MASK}
+    assert "SECRET-" not in json.dumps(result)
+
+
+def test_name_and_value_pairs_show_no_secret_in_a_sample_or_the_request_body(env):
+    answer = [{"settings": [{"name": "password", "value": "SECRET-json"}, {"name": "region", "value": "eu"}],
+               "xml": '<r><property name="password" value="SECRET-tag"/><entry key="api_key">SECRET-element</entry></r>',
+               "packed": json.dumps({"Key": "DB_PASSWORD", "Value": "SECRET-packed"}), "id": 7,
+               "printed": "{'name': 'password', 'value': 'SECRET-printed'} {name: token, value: SECRET-bare}"}]
+    body = json.dumps({"ParameterKey": "DBPassword", "ParameterValue": "SECRET-body", "note": "kept"})
+    result = go(Transport(Reply(json.dumps(answer).encode())),
+                {"collect_method": "post_with_body", "collect_body": body})
+    assert result["ok"] is True, result["message"]
+    assert json.loads(result["records"][0]["text"]) == {
+        "settings": [{"name": "password", "value": MASK}, {"name": "region", "value": "eu"}],
+        "xml": '<r><property name="password" value="%s"/><entry key="api_key">%s</entry></r>' % (MASK, MASK),
+        "packed": json.dumps({"Key": "DB_PASSWORD", "Value": MASK}), "id": 7,
+        "printed": "{'name': 'password', 'value': '%s'} {name: token, value: %s}" % (MASK, MASK)}
+    assert json.loads(result["exchanges"][0]["request"]["body"]) == {
+        "ParameterKey": "DBPassword", "ParameterValue": MASK, "note": "kept"}
     assert "SECRET-" not in json.dumps(result)
 
 

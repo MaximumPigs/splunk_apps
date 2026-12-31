@@ -100,6 +100,12 @@ def b64(text):
     return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+def base64_spellings(text):
+    """The base64 of ``text`` as encoders write it: either alphabet, with padding and without."""
+    url_safe = base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+    return [b64(text), b64(text).rstrip("="), url_safe, url_safe.rstrip("=")]
+
+
 def lower_escapes(text):
     return re.sub("%[0-9A-F]{2}", lambda found: found.group().lower(), text)
 
@@ -139,9 +145,9 @@ XML_WRITERS = {
 def spellings(value):
     """Every way an answer could write ``value``."""
     hexed = value.encode("utf-8").hex()
-    percent = [urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value),
-               urllib.parse.quote(b64(value), safe="")]
-    return ([value, hexed, hexed.upper(), b64(value), b64(b64(value))] + percent
+    encoded = base64_spellings(value) + [twice for once in base64_spellings(value) for twice in base64_spellings(once)]
+    percent = [urllib.parse.quote(one, safe="") for one in [value] + encoded] + [urllib.parse.quote_plus(value)]
+    return ([value, hexed, hexed.upper()] + encoded + percent
             + [lower_escapes(p) for p in percent] + [write(value) for write in XML_WRITERS.values()])
 
 
@@ -383,6 +389,44 @@ def test_a_secret_in_json_that_is_a_string_or_plain_text_is_masked(env, monkeypa
     assert [r["text"].replace('": "', '":"') for r in result["records"]] == [hidden]
 
 
+# ------------------------------------------- base64 wherever it stands, however it is written
+
+STANDS = {
+    "JSON": '{"k": "%s"}', "form": "a=1&k=%s&z=2", "query string": "https://h.test/p?k=%s&z=2",
+    "XML text": "<r><k>%s</k></r>", "XML attribute": '<r k="%s"/>', "CDATA": "<r><![CDATA[%s]]></r>",
+    "key: value": "k: %s", "key=value": "k=%s", "in a link": "see https://h.test/%s/x",
+}
+# way of writing -> (what stands around it, how its characters are written)
+WRITTEN = {
+    "plain": ("%s", str),
+    "double quoted": ('"%s"', str),
+    "single quoted": ("'%s'", str),
+    "on its own line": ("\n  %s\n", str),
+    "never closed": ('"%s', str),
+    "percent-encoded": ("%s", lambda value: urllib.parse.quote(value, safe="")),
+    "percent-encoded in lower case": ("%s", lambda value: lower_escapes(urllib.parse.quote(value, safe=""))),
+    "character references": ("%s", lambda value: "".join("&#%d;" % ord(c) for c in value)),
+    "marks as references": ("%s", refer("[^A-Za-z0-9]", "&#x%X;".__mod__)),
+    "slashes escaped": ("%s", lambda value: value.replace("/", "\\/")),
+}
+
+
+@pytest.mark.parametrize("written", sorted(WRITTEN))
+@pytest.mark.parametrize("stands", sorted(STANDS))
+def test_each_base64_of_a_secret_is_masked_wherever_it_stands_however_written(stands, written):
+    # Its base64 holds a /, which is a mark in a link, a =, which is one in a form, and both
+    # alphabets and both paddings differ.
+    secret = "Zq?>~81xYv9-ab"
+    spelled = base64_spellings(secret)
+    spelled += [again for once in spelled for again in base64_spellings(once)]
+    redactor = auth_core.Redactor()
+    redactor.add(secret)
+    around, write = WRITTEN[written]
+    for one in dict.fromkeys(spelled):
+        text = STANDS[stands] % (around % write(one))
+        assert redactor.redact(text) == STANDS[stands] % (around % MASK), text
+
+
 # ------------------------------------------------- fields hidden by their name
 
 # The two ends of every value: no container or writing changes them (references apart), so either
@@ -400,6 +444,8 @@ WRITINGS = {
     "plain": (PLAIN, HEAD, TAIL),
     "double-quoted": ('"%s"' % PLAIN, HEAD, TAIL),
     "single-quoted": ("'%s'" % PLAIN, HEAD, TAIL),
+    "double-quoted, text behind": ('"%s"%s' % (HEAD, TAIL), HEAD, TAIL),
+    "single-quoted, text behind": ("'%s'%s" % (HEAD, TAIL), HEAD, TAIL),
     "spaced": (HEAD + " mid " + TAIL, HEAD, TAIL),
     "own line": ("\n  %s\n" % PLAIN, HEAD, TAIL),
     "starting with &": ("&" + PLAIN, HEAD, TAIL),
@@ -428,6 +474,15 @@ WRITINGS = {
     "cut off": (PLAIN, HEAD, TAIL),
 }
 
+def encoded(name, value, cut=False):
+    """A JSON object as one parameter's value holds it, percent-encoded; ``cut``: stopping after the value."""
+    document = json.dumps({name: value})[:-2] if cut else json.dumps({name: value, "id": 5})
+    return urllib.parse.quote(document, safe="")
+
+
+# The containers whose text is percent-encoded JSON: what they show is decoded before it is searched.
+ENCODED = ("JSON in a form value", "JSON in a query string", "JSON in a link in a JSON string")
+
 # container -> (content type, text of (name, value), the same text stopping after the value,
 #               the places a test run shows such a text)
 TEXTS = ("body", "record")
@@ -450,12 +505,40 @@ CONTAINERS = {
                   lambda n, v: "user=bob %s=%s" % (n, v), TEXTS),
     "link": ("application/json", lambda n, v: json.dumps({"next": "/items?page=2&%s=%s&b=2" % (n, v)}),
              lambda n, v: '{"next": "/items?page=2&%s=%s' % (n, v), TEXTS + ("message",)),
+    # JSON as the value of a parameter, percent-encoded or written out.
+    "JSON in a form value": ("application/x-www-form-urlencoded", lambda n, v: "a=1&p=%s&b=2" % encoded(n, v),
+                             lambda n, v: "a=1&p=%s" % encoded(n, v, True), TEXTS),
+    "JSON in a query string": ("", lambda n, v: "%s?a=1&p=%s&b=2" % (API, encoded(n, v)),
+                               lambda n, v: "%s?a=1&p=%s" % (API, encoded(n, v, True)), ("url", "message")),
+    "raw JSON in a query string": ("", lambda n, v: "%s?a=1&p=%s&b=2" % (API, json.dumps({n: v, "id": 5})),
+                                   lambda n, v: "%s?a=1&p=%s" % (API, json.dumps({n: v})[:-2]),
+                                   ("url", "message")),
+    "JSON in a link in a JSON string": (
+        "application/json", lambda n, v: json.dumps({"next": "/items?p=%s&b=2" % encoded(n, v)}),
+        lambda n, v: '{"next": "/items?p=%s' % encoded(n, v, True), TEXTS + ("message",)),
     # A string of a JSON document that holds JSON text, or lines of a log.
     "JSON in a JSON string": ("application/json", lambda n, v: json.dumps({"p": json.dumps({n: v, "id": 5})}),
                               lambda n, v: json.dumps({"p": json.dumps({n: v})[:-2]})[:-2], TEXTS),
     "key: value in a JSON string": (
         "application/json", lambda n, v: json.dumps({"p": "user: bob\n%s: %s\nid: 5" % (n, v)}),
         lambda n, v: json.dumps({"p": "user: bob\n%s: %s" % (n, v)})[:-2], TEXTS),
+    # The name in one field, attribute or element, the value in another.
+    "JSON pair": ("application/json", lambda n, v: json.dumps({"name": n, "value": v, "id": 5}),
+                  lambda n, v: json.dumps({"name": n, "value": v})[:-2], TEXTS),
+    "JSON pair, value first": ("application/json", lambda n, v: json.dumps({"value": v, "name": n}),
+                               # Cut behind the name: cut before it, a value is hidden whatever the name is.
+                               lambda n, v: json.dumps({"value": v, "name": n})[:-1], TEXTS),
+    "JSON pair in a JSON string": (
+        "application/json", lambda n, v: json.dumps({"p": json.dumps({"name": n, "value": v, "id": 5})}),
+        lambda n, v: json.dumps({"p": json.dumps({"name": n, "value": v})[:-2]})[:-2], TEXTS),
+    "pair as Python prints it": ("", lambda n, v: repr({"name": n, "value": v, "id": 5}),
+                                 lambda n, v: repr({"name": n, "value": v})[:-2], TEXTS),
+    "tag pair": ("text/xml", lambda n, v: '<r><p name="%s" value="%s"/><id>5</id></r>' % (n, v),
+                 lambda n, v: '<r><p name="%s" value="%s' % (n, v), TEXTS),
+    "named element": ("text/xml", lambda n, v: '<r><e key="%s">%s</e><id>5</id></r>' % (n, v),
+                      lambda n, v: '<r><e key="%s">%s' % (n, v), TEXTS),
+    "two elements": ("text/xml", lambda n, v: "<r><p><name>%s</name><value>%s</value></p><id>5</id></r>" % (n, v),
+                     lambda n, v: "<r><p><name>%s</name><value>%s" % (n, v), TEXTS),
 }
 
 SEPARATES = "a raw & or ; ends a field of a form, a query string or a link, as a server reads it"
@@ -496,8 +579,11 @@ EXCEPTIONS["key: value", "own line"] = (TEXTS, ONE_LINE)
 EXCEPTIONS["key: value in a JSON string", "own line"] = (TEXTS, ONE_LINE)
 for container in ("key: value", "key=value", "key: value in a JSON string"):
     EXCEPTIONS[container, "looks like another field"] = (TEXTS, LOOKS_LIKE_A_FIELD)
-for writing in ("double-quoted", "holding a double quote"):
-    EXCEPTIONS["XML attribute", writing] = (TEXTS, NOT_XML)
+for writing in ("double-quoted", "double-quoted, text behind"):
+    EXCEPTIONS["tag pair", writing] = (TEXTS, NOT_XML)
+EXCEPTIONS["tag pair", "holding a double quote"] = (TEXTS, NOT_XML)
+for container in ("query string", "link"):
+    EXCEPTIONS[container, "double-quoted, text behind"] = (("message",), NOT_IN_A_LINK)
 
 
 def shown_in(place, text, content_type):
@@ -527,12 +613,13 @@ def test_a_field_hidden_by_its_name_is_hidden_however_it_is_written(monkeypatch,
     for name in tc.SENSITIVE_PARTS:
         text = (cut if writing == "cut off" else whole)(name, value)
         for place in places:
+            read = urllib.parse.unquote if container in ENCODED else str
             with monkeypatch.context() as patch:
                 patch.setattr(tc, "sensitive", lambda _name: False)
-                unmasked = shown_in(place, text, content_type)
+                unmasked = read(shown_in(place, text, content_type))
                 # JSON writes a line break as \n, which leaves both ends of the value readable.
                 assert head in unmasked and tail in unmasked, (name, place, unmasked)
-            shown = shown_in(place, text, content_type)
+            shown = read(shown_in(place, text, content_type))
             if place in excepted:
                 assert head in shown or tail in shown, (
                     "now hidden: take %s out of EXCEPTIONS[%r, %r] (%s)" % (place, container, writing, reason))

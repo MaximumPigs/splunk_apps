@@ -32,7 +32,8 @@ Rules that run through the module:
   token, a header value or any part of a response.
 * Every secret, token and credential header that is read or built is
   registered with the ``Redactor``, which masks it (and its URL-encoded, JSON and
-  XML forms, its hex, and its base64) in each log record and each event.
+  XML forms, its hex, and its base64 in either alphabet, padded or not) in each log
+  record and each event.
 * The Google key's private key, the signed JWT and the access token are
   registered with the ``Redactor`` before anything is sent, and the signer is
   this module's own standard-library code (no third-party library).
@@ -201,11 +202,14 @@ HMAC_ALGORITHMS = (("sha256", "SHA-256"), ("sha512", "SHA-512"), ("sha1", "SHA-1
 HMAC_ENCODINGS = (("hex", "Hex (lower case)"), ("base64", "Base64"))
 # How the stored HMAC key is written: as text, or as an encoding of the bytes the API signs with.
 HMAC_KEY_ENCODINGS = (("text", "Text (UTF-8)"), ("base64", "Base64"), ("hex", "Hex"))
+# Padded base64 in the standard alphabet, matched from the start: what a base64 key must be, and
+# how the Redactor knows a value that was encoded before it came to it.
+_PADDED_BASE64 = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
 # The whole form of an encoded key, checked before it is decoded: the standard library alone is
 # not strict, and not the same on every version (b64decode(validate=True) takes "QUI==" on 3.9
 # and refuses it on 3.13; bytes.fromhex skips spaces).
 HMAC_KEY_FORMS = {
-    "base64": re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z"),
+    "base64": _PADDED_BASE64,
     "hex": re.compile(r"(?:[0-9A-Fa-f]{2})+\Z"),
 }
 HMAC_KEY_RULES = {
@@ -568,11 +572,25 @@ def _spans_before(text, pattern, read, spans):
     return [(place(start)[0], place(end - 1)[1]) for start, end in spans]
 
 
+def _base64_spellings(encoded):
+    """``encoded``, which is padded standard base64, as encoders write it: in that alphabet and in
+    the URL-safe one (``-`` and ``_``), each with its padding and without."""
+    url_safe = encoded.replace("+", "-").replace("/", "_")
+    return {encoded, url_safe, encoded.rstrip("="), url_safe.rstrip("=")}
+
+
+def _with_url_escapes(forms):
+    """``forms``, and each as a URL escapes it (``=``, ``+`` and ``/`` of base64)."""
+    # Only base64 text comes here, which is ASCII: half a surrogate pair cannot reach quote.
+    return forms | {urllib.parse.quote(form, safe="") for form in forms}
+
+
 class Redactor(object):
     """Masks registered values in text. ``add`` takes a value and registers
     the forms it can take in a URL, in JSON, in hex and in base64 (of itself, of
-    its URL and JSON forms, and of its own base64). ``redact`` finds each of them
-    also where the text holds it escaped as XML, JSON or a URL does."""
+    its URL and JSON forms, and of its own base64), the base64 in either alphabet,
+    with padding and without. ``redact`` finds each of them also where the text
+    holds it escaped as XML, JSON or a URL does."""
 
     def __init__(self, min_length=MIN_REDACT_LENGTH):
         # A log keeps the default (a 1-3 character value would mask half of every line); the
@@ -605,8 +623,8 @@ class Redactor(object):
             # an add that raised would end the run before the raw and JSON forms were masked.
             pass
         # The template's base64 filter, alone or after urlencode or json, and an API that echoes
-        # what it was sent: base64 is trivially reversed, so each form is masked in base64 too, and
-        # in the percent-encoded spelling of that base64 (=, + and / in a URL). A deeper chain is
+        # what it was sent: base64 is trivially reversed, so each form is masked in base64 too, as
+        # any encoder writes it, and in the percent-encoded spelling of that. A deeper chain is
         # reported by the template (SecretResolver.encoded), but for the value's own base64 twice,
         # and its hex, which an API can answer with whatever it was sent.
         for form in list(forms):
@@ -616,8 +634,11 @@ class Redactor(object):
                 # An unpaired surrogate: the template refuses such a value before sending, so
                 # there is no base64 of it to echo; the raw and JSON forms stay.
                 continue
-            forms.add(encoded)
-            forms.add(urllib.parse.quote(encoded, safe=""))
+            forms |= _with_url_escapes(_base64_spellings(encoded))
+        # A value that was encoded before it came here (the bytes of an HMAC key, a Basic
+        # credential, a template's chain) is written by other encoders in the other ways too.
+        own = _base64_spellings(value) if _PADDED_BASE64.match(value) else set()
+        forms |= _with_url_escapes(own)
         if respelled:
             # A form's + for a space, where the server escapes fewer characters than quote_plus does.
             forms.add(value.replace(" ", "+"))
@@ -626,8 +647,11 @@ class Redactor(object):
             except UnicodeEncodeError:
                 pass  # as above: no bytes, so no hex and no base64 of them
             else:
-                twice = base64.b64encode(base64.b64encode(raw)).decode("ascii")
-                forms.update((raw.hex(), raw.hex().upper(), twice, urllib.parse.quote(twice, safe="")))
+                forms.update((raw.hex(), raw.hex().upper()))
+                # Twice: an API that writes base64 one way is likely to write it so both times.
+                for once in own | _base64_spellings(base64.b64encode(raw).decode("ascii")):
+                    twice = base64.b64encode(once.encode("ascii")).decode("ascii")
+                    forms |= _with_url_escapes(_base64_spellings(twice))
             # Read as an escape too, but not where a lone % before it takes its first characters.
             forms |= {_lower_escapes(form) for form in forms}
         forms = {form for form in forms if len(form) >= self._min}
@@ -675,10 +699,23 @@ class Redactor(object):
         """A pattern that finds each of ``forms``, or None when there is none."""
         if not forms:
             return None
-        # Longest first, so a header value is masked whole rather than leaving
-        # the scheme word of "Bearer <token>" half-masked.
+        # A form that begins with another is written as that one and what follows it: base64 is
+        # looked for without its padding and with it, and each alternative costs time at every
+        # character of a record. Longest first, so a header value is masked whole rather than
+        # leaving the scheme word of "Bearer <token>" half-masked. Forms of which neither begins
+        # with the other never match at one place, so their order does not matter.
+        groups = []
+        for form in sorted(forms):  # a form sorts before those that begin with it
+            if groups and form.startswith(groups[-1][0]):
+                groups[-1][1].append(form[len(groups[-1][0]):])
+            else:
+                groups.append((form, []))
+
+        def longest_first(some):
+            return "|".join(re.escape(one) for one in sorted(some, key=len, reverse=True))
         return re.compile("(?=(" + "|".join(
-            re.escape(form) for form in sorted(forms, key=len, reverse=True)) + "))")
+            re.escape(first) + ("(?:%s)?" % longest_first(rests) if rests else "")
+            for first, rests in groups) + "))")
 
     def _found(self, text):
         """The (start, end) of every registered form in ``text``: as it stands, and as it reads

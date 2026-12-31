@@ -385,7 +385,9 @@ ordinary text.
 | `default("<text>")` | `${state.x\|default("0")}` | the text when the value is empty |
 
 A secret, `${token}` or `${password}` sent through `base64` (or `urlencode` or `json`, in any chain)
-is masked in logs, events and the test run like the secret itself: base64 hides nothing.
+is masked in logs, events and the test run like the secret itself: base64 hides nothing. So is
+that base64 written back without its `=` padding, or in the URL-safe alphabet (`-` and `_` for
+`+` and `/`).
 The time filters, and `default` when it gives its own text, make other text, so what follows them is not masked.
 
 `json` is for a value placed inside a JSON string in `login_body` or `collect_body`: it
@@ -1090,13 +1092,16 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    one), request body, response headers, sample records, notes and messages, including its
    URL-encoded, JSON-escaped, XML-escaped (`&amp;`, `&#38;`, `&#x26;`), base64 and hex forms. Whichever
    characters the server escapes, each is read, also when one escape stands inside another (XML in
-   a JSON field, say), up to two deep. The base64 is also that of the
+   a JSON field, say), up to two deep. Base64 is found with its `=` padding or without it, in the
+   standard alphabet (`+` and `/`) or the URL-safe one (`-` and `_`). The base64 is also that of the
    URL-encoded and JSON-escaped forms and of its own base64, and hex is found in lower or
    upper case. So is a chain of
    `urlencode`, `base64` and `json` that a template applies to a secret, `${token}` or
    `${password}`, as in `${secret:key|base64|base64}`. The lines of a Google service account's
-   private key, which is never sent, are looked for only as they are, URL-encoded, JSON-escaped and
-   in base64. A secret of any length is
+   private key, which is never sent, are looked for only as they are (in either alphabet, as each
+   line is itself base64), URL-encoded, JSON-escaped and in base64. Not looked for: base64 that is
+   broken over several lines, and, other than a Basic credential, the base64 of a longer text that
+   holds a secret (a whole request body, say). A secret of any length is
    hidden, even one to three characters, so a test of an account with a very short secret may show a lot of `********`.
 2. Every header value is `********` except `Accept`, `Content-Length`, `Content-Type`,
    `User-Agent` and `Host` (any case) and the names in the collector's `safe_headers`. `safe_headers`
@@ -1105,10 +1110,12 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
 3. A field of a JSON or form-encoded body, of a query string, or of a sample record whose name,
    ignoring case, contains `password`, `passwd`, `secret`, `token`, `api_key`, `apikey` or
    `authorization` (a `-` reads as `_`) is `********`, however deeply it is nested, so
-   `access_token`, `client_secret` and `next_token` are hidden too. In text that is neither JSON nor a
+   `access_token`, `client_secret` and `next_token` are hidden too, also in JSON that a URL or a form
+   holds as a parameter (see "JSON in a parameter" below). In text that is neither JSON nor a
    form (plain text, XML), the same goes for the value of a `name: value` or `name=value` pair (after
    `:`, the rest of the line, so `Authorization: Bearer abc` hides both words; after `=`, up to a
-   space; a value in quotes, to its closing quote); a query string's `;` separates fields as `&` does.
+   space; a value in quotes, to its closing quote, or further when text is glued to that quote, see below); a
+   query string's `;` separates fields as `&` does.
    Every such name counts, also one that follows another on the same line (`Error: password: abc` is
    shown as `Error: password: ********`), and one nested in another in several lines of JSON or in
    JSON that is not quite valid. In a tag, so does an attribute of such a name, with a namespace
@@ -1148,6 +1155,28 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    A value on the line after its name is shown, unless the name is in double quotes and followed by
    `:`, as in JSON, or is followed by `=>` (for a name in square brackets, only as `var_dump` prints it).
 
+   A value in quotes ends at its closing quote when what stands straight behind that quote is clearly
+   something else:
+
+   - a space, a line break or the end of the text, also after a `.`, `:`, `,`, `;` or `&`;
+   - another field or a quoted text after `,`, `;` or `&`, or another field after `|`, as in
+     `password="abc",user=bob`;
+   - `]]>`, one closing bracket and then an opening one (`}{`), a closing tag or `<br>`;
+   - the end of the tag it stands in, as in `<r password="abc"/>`;
+   - a field with no separator before it: a name in quotes with its `:` or `=`, or a bare name with `=`
+     and a value in quotes (`password="abc"user="bob"`).
+
+   Closing brackets and quotes may stand before the first four, as in `f(password="abc") ok`. Anything
+   else there is taken for the rest of a password that begins with a quote, and is hidden with it, as
+   far as a value without quotes goes: after `=`, to the next space; after `:` or `=>`, to the end of
+   the line; in both, no further than the places in the list for values without quotes above. When
+   nothing but closing brackets, quotes, `/` and `?` stands between the closing quote and that place, it
+   stays shown. So
+   `password="abc"def id=5` is shown as `password="******** id=5`, and `password: 'abc'def` as
+   `password: '********`. That hides harmless text glued to a quote too: `password: "abc"<i>note</i>` is
+   shown as `password: "********</i>`. Text after a space is not part of the value and is shown:
+   `password: "abc" def` is shown as `password: "********" def`.
+
    In text that is neither JSON nor a form (and in XML carried inside JSON, see below), all that an
    XML element of a sensitive name holds is one `********`: text, CDATA sections, comments and other elements with their attributes, as a JSON
    field of that name hides all it holds. A namespace prefix is not part of the element's name
@@ -1168,13 +1197,58 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    as in `<token>=abc&page=2`, is read as a form: only that field's value is hidden. An unclosed
    element inside another sensitive element ends with that one, and what follows is shown.
 
+   **A name and its value in two places.** Configuration and settings APIs often give a setting's name
+   in one place and its value in another. In a sample record and a request body, when such a name is on
+   the list above, the value is `********` and the name stays readable, so you can see which setting was
+   hidden. These are read:
+
+   - two fields of one JSON object, in either order: `{"name": "password", "value": "abc"}` is shown as
+     `{"name": "password", "value": "********"}`, whether the value is text, a number, a list or an
+     object;
+   - two attributes of one tag: `<property name="password" value="abc"/>` is shown as
+     `<property name="password" value="********"/>`;
+   - an element that names itself in an attribute, all it holds: `<entry key="api_key">abc</entry>` is
+     shown as `<entry key="api_key">********</entry>`. An `id` or a `label` attribute does not name an
+     element this way (`<div id="token-list">` keeps what it holds). Of an element HTML never closes
+     (`<input name="password">`), only the text up to the next tag is hidden;
+   - two elements side by side, in either order:
+     `<property><name>password</name><value>abc</value></property>` is shown as
+     `<property><name>password</name><value>********</value></property>`.
+
+   The field, attribute or element that holds the name is called `name`, `key`, `id`, `label` or `k`,
+   or one of `parameter`, `param`, `property`, `prop`, `attribute`, `attr`, `setting`, `option`,
+   `config`, `header`, `field`, `variable`, `var`, `env`, `item`, `tag`, `entry` and `cookie`, alone or
+   before `name` or `key` (`ParameterKey`, `header_name`). The one that holds the value is called
+   `val`, `v`, `content`, `default` or `#text`, or its name ends in `value` or `values` (`newValue`,
+   `stringValue`). Case does not matter, and a JSON field's may begin with `@`. Pairs are read inside
+   a JSON string too, and in JSON that is not quite valid: a comma missing or one too many, a stray
+   quote, a name or a value in no quotes (`{"name": password, "value": abc}`). The fields' own names
+   may be in single quotes, as Python prints them (`{'name': 'password', 'value': 'abc'}`), in no
+   quotes (`{name: "password", value: "abc"}`), or lack one of their quotes. When the text stops
+   inside an object, a tag or an element before a name was read there, its value is hidden, since the
+   missing name may be on the list: `{"value": 5, "unit": "ms"`, never closed, is shown as
+   `{"value": ********, "unit": "ms"`. An `id` or a `label` read there does not count.
+
+   Not read as pairs: a list of two (`["password", "abc"]`), field names in no quotes outside `{` and
+   `}`, such as YAML lines, fields written with `=` or `=>` (`{name=password, value=abc}`),
+   `name=password&value=abc`, the `<key>` and `<string>` of a property list (plist), a name and a
+   value in two different objects, an element that holds the name inside a further element, an element
+   beside the name that gives the value in an attribute (`<name>password</name><value is="abc"/>`), any
+   pair in a header, and, other than in JSON (see "JSON in a parameter" below), any pair in a URL, a
+   message or a body sent as a form. A secret under a field that names
+   the name (`{"name": "My token", "key": "abc"}`) is shown too.
+
    A string of a JSON body or sample record (a value or a field's name) is read for the same names,
    since APIs often wrap JSON, XML or a log line in one:
 
    - **JSON text** in the string: the whole value of a field of such a name is `********`, whether it
      is text, a number, a list or an object. `{"payload":"{\"password\":\"abc\",\"id\":5}"}` is shown as
      `{"payload": "{\"password\":\"********\",\"id\":5}"}`. JSON packed into further strings is read
-     up to eight strings deep; below that, a string that holds more escaped text is hidden whole.
+     up to eight strings deep (percent-encodings count too, see "JSON in a parameter" below); below that, a
+     string that holds more escaped text is hidden whole.
+   - **A name and its value in two places**, in JSON or XML, by the rules above:
+     `{"payload":"{\"name\":\"password\",\"value\":\"abc\"}"}` is shown as
+     `{"payload": "{\"name\":\"password\",\"value\":\"********\"}"}`.
    - **A `name: value` or `name=value` pair**, by the rules above: `{"note":"Error: password: abc"}`
      is shown as `{"note": "Error: password: ********"}`. Words after such a name cannot be told from
      a value, so `{"error":"Invalid token: expired"}` is shown as
@@ -1189,8 +1263,7 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
      fields stay readable. So `send <token> as a header` in such a string is shown as
      `send <token>********`, and in `<token>=abc&page=2` all that follows the tag is hidden.
 
-   XML written with `&lt;` and `&gt;` is not read as XML, and JSON inside a percent-encoded form value
-   is not read as JSON. A body that is not one JSON document (several lines of JSON, or nearly valid
+   XML written with `&lt;` and `&gt;` is not read as XML. A body that is not one JSON document (several lines of JSON, or nearly valid
    JSON) is read by the rules for plain text as well, so an element or an attribute's quote that is
    never closed there can hide all the rest of the body.
 
@@ -1204,9 +1277,44 @@ and record is cut to 1,024 characters (so a secret cut in half by the limit is n
    `#` (encoded as the link itself or a link around it is), at a space, `"`, `<` or `>`, at the `'`
    that closes a quoted string, or at a `)` that ends a word, so a comma right after it is hidden
    with it. A value written in double quotes, as in `?token="a&b"`, normally ends at its closing
-   quote instead. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
+   quote instead. In a request body and a sample record, text glued behind the closing quote of such a
+   value, or of one in single quotes, is hidden with it as described above, though never past a `#`:
+   `GET /x?token="abc"def&page=2` is shown as `GET /x?token="********&page=2`, and `GET /x?token="abc"&flag`
+   as `GET /x?token="********`. In a message or note, text behind a closing double quote is shown. A parameter whose name is not on the list, a signature called `sig` for one, is shown. A header you list in `safe_headers` is shown under rules 1 and 2 only, so a token in
    a `Link` header shows among the response's headers; the same header captured into a record
    (`capture_response_headers`) is hidden in the sample.
+
+   **JSON in a parameter.** Some webhook senders put a whole JSON document in one form field, and some
+   APIs take a JSON filter in the query string. Percent-encoded JSON is read wherever the text above is
+   shown, header values apart: in a URL (query, fragment or path), a request body, a sample record, a
+   link, and a message or note. Inside it the rules for JSON in a string (above) apply, a `+` reads as a
+   space, and only the sensitive value becomes `********`; the rest stays encoded, as it was sent. So
+   `filter=%7B%22password%22%3A%22abc%22%2C%22id%22%3A5%7D` is shown as
+   `filter=%7B%22password%22%3A%22********%22%2C%22id%22%3A5%7D`.
+
+   - It is read encoded up to eight times, each JSON string around it counting as one of the eight. A
+     parameter encoded more often than that, which may hold JSON, is hidden whole, up to a `?` or `#` left
+     unencoded straight behind a closing bracket, where a URL's path or query can end.
+   - JSON written out without encoding is read in the same way in a URL and in a body sent as a form:
+     `?filter={"password":"abc"}` is shown as `?filter={"password":"********"}`, also when the password
+     holds a `&`. In a message or note it is read when a quote follows its `{` or `[`.
+   - JSON encoded in part is read as well, in all these places: one whose quotes or brackets were left as they
+     are while a colon, space, comma, backslash or letter was encoded. `filter={"password"%3A"abc"}` is shown as
+     `filter={"password"%3A"********"}`. In a message or note this too needs a quote
+     behind its first `{` or `[`.
+   - Where encoded JSON is cut off, or never closed, in a sensitive value, all up to the next space,
+     quote, `<` or `>` is hidden, the parameters behind it included: their end cannot be told from the
+     value's. In a message or note, an item's link that was cut off inside JSON written out hides the
+     rest of that line, the failure text included; the request's own row still shows its status.
+   - In a URL and in a form, a parameter is read whole. In other text (a string of a JSON record, a line of
+     plain text, a message) a space, quote, `<` or `>` that was left unencoded ends the parameter, as it
+     ends a link, so the rest of a password behind one is shown:
+     `see /x?p=%7B%22password%22%3A%22ab cd%22%7D` is shown as `see /x?p=%7B%22password%22%3A%22******** cd%22%7D`.
+   - An `&` that was left unencoded inside a value may be the end of the parameter. When the first one stands in
+     the value of a name and value pair whose name has not been read before it, that value is hidden:
+     `p={"value":"a&b","unit":"ms"}` is shown as `p={"value":"********","unit":"ms"}`.
+   - Only JSON is read. A `name: value` line or XML that is percent-encoded outside JSON is shown, as in
+     `note=password%3A+abc`.
 
    A real run requests links and indexes the records as the API sent them (plus `response_headers`
    and `event_fields` when set); a test shows the above hidden, so a sample is not what the index
@@ -1696,7 +1804,7 @@ already holds it (saved by an earlier version, or its account was changed to thi
 fails its next run with the same message, before any request. A redirect is not signed again: the
 first request's headers go to the same host and port, as every configured header does, and are dropped when the redirect leaves them, so a redirected request
 carries a signature made for the original URL. The signature header is a credential for one request:
-the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
+the app never logs the key or a header, and masks the key in every log line and event, a base64 or hex one also as the text, hex and base64 (in either alphabet, padded or not) of the bytes it stands for (a key of fewer than 4 characters is not masked, as for every secret; use a longer one).
 
 The account's clock matters: the timestamp is this host's, and an API with a time window refuses a
 request when the clocks differ by more than the window.
@@ -1909,7 +2017,9 @@ the page, so where those differ (an input on a heavy forwarder, a page on a sear
   every event's text before it is written, including their URL-encoded, JSON-escaped,
   XML-escaped, base64, hex and Basic-credential forms (also base64 of their base64, and a chain of `urlencode`, `base64` and `json` that a
   template applies to a secret, `${token}` or `${password}`); a secret of one to three characters
-  is not masked.
+  is not masked. Base64 is found with or without its `=` padding, in the standard or the URL-safe
+  alphabet. It is not looked for when it is broken over several lines, or, other than a Basic
+  credential, when it encodes a longer text that holds the secret.
 * **Reading an account** is one request for that stanza's exact name, and **reading a secret** one
   request for that entry's exact name in the account's realm, to splunkd's
   management port, made through the bundled Splunk SDK with the input's own
