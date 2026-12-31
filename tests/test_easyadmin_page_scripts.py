@@ -9914,6 +9914,57 @@ def test_unticking_a_role_another_held_role_brings_leaves_it_shaded_and_outlined
             if "ea-changed" in c["attrs"]["class"].split()] == [(name, "power")]
 
 
+# ---------------------------------------- what drawing a cell of the user grid costs (item 485)
+
+def sized_users_model(users, roles, shaded):
+    """This many users and roles; each user holds the first role only, and when shaded it imports every other
+    one, so all cells but the first column's are shaded and carry a reason."""
+    names = ["sized_role_%02d" % i for i in range(roles)]
+    name, model = chain_users_model(holds=names[:1],
+                                    roles=[(n, names[1:] if shaded and not i else []) for i, n in enumerate(names)])
+    template = [user for user in model["users"] if user["name"] == name][0]
+    assert template["editable"], "premise: the first column's boxes are locked, not disabled"
+    model["users"] = [dict(template, name="sized_user_%02d" % i) for i in range(users)]
+    return model
+
+
+@pytest.mark.parametrize("shaded", [True, False])
+def test_drawing_a_user_grid_makes_no_jquery_object_for_a_cell(node, tmp_path, shaded):
+    """As for Role management's grid: rows and columns may use jQuery (their number is small), so what is
+    counted is the part that grows with rows times columns."""
+    made = {}
+    for users, roles in ((4, 5), (4, 15), (12, 5), (12, 15)):
+        model = sized_users_model(users, roles, shaded)
+        page = users_shading_page(node, tmp_path, model)
+        assert len(page["probes"][GRID_INPUTS]) == users * roles
+        assert sum(len(found) for found in every_shading(page, model).values()) == (
+            users * (roles - 1) if shaded else 0), "premise: every column but the first, or none"
+        made[users, roles] = page["jquery_objects"]
+    per_cell = made[12, 15] - made[12, 5] - made[4, 15] + made[4, 5]
+    assert per_cell == 0, "%.1f jQuery objects for each cell" % (per_cell / 80.0)
+
+
+def test_a_redrawn_user_grid_shows_each_boxs_tick_outline_and_disabled_state(node, tmp_path):
+    """The Settings tab and back, so every cell is drawn anew and not only changed in place."""
+    name, model = chain_users_model(holds=("lead", "power"))
+    fixed = set(user["name"] for user in model["users"] if not user["editable"])
+    assert fixed and name not in fixed, "premise: a read-only user beside one who can be changed"
+    page = users_shading_page(node, tmp_path, model, [
+        {"uncheck": userbox(name, "power")}, {"check": userbox(name, "other")},
+        {"click": ".ea-tab", "nth": 1}, {"click": ".ea-tab", "nth": 0}])
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    drawn = [(b["attrs"]["data-user"], b["attrs"]["data-item"]) for b in boxes]
+    assert drawn == [(user["name"], role["name"]) for user in model["users"] for role in model["roles"]]
+    assert [b["attrs"]["aria-label"] for b in boxes] == ["%s / %s" % pair for pair in drawn]
+    saved = set((user["name"], role) for user in model["users"] for role in ("lead", "power"))
+    assert set(key for key, box in zip(drawn, boxes) if box["checked"]) == (
+        saved - {(name, "power")}) | {(name, "other")}
+    assert set(key for key, cell in zip(drawn, cells) if "ea-changed" in cell["attrs"]["class"].split()) == {
+        (name, "power"), (name, "other")}
+    assert set(key for key, box in zip(drawn, boxes) if box["disabled"]) == set(
+        key for key in drawn if key[0] in fixed)
+
+
 # x1 and x2 import user too; "10", __proto__ and constructor import each other round; names that sort one
 # way by code point and another by UTF-16 unit both import shared.
 PARITY_ROLES = CHAIN + [("x1", ["user"]), ("x2", ["user"]), ("10", ["__proto__"]), ("__proto__", ["constructor"]),

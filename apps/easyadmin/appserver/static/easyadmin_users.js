@@ -1464,20 +1464,21 @@ require([
         // of cells, and appending them live reflows on every row.
         var $body = el('tbody');
         var shading = shadingModel();
+        // Cells are copies of one blank cell, filled in without jQuery: made through it, a grid of
+        // hundreds of users and roles takes seconds longer to appear (as in Role management's renderMatrix).
+        var blank = el('td', 'ea-cell').append(el('input').attr({ type: 'checkbox', tabindex: '-1' }))[0];
         $.each(users, function (j, user) {
             var $tr = el('tr').attr('data-row', user.name).append(userHeader(user, true));
+            var tr = $tr[0];
             $.each(roles, function (i, role) {
-                var cellKey = key(user.name, 'roles', role.name);
-                var $td = el('td', 'ea-cell');
-                var $box = el('input').attr({
-                    type: 'checkbox',
-                    tabindex: '-1',
-                    'data-user': user.name,
-                    'data-item': role.name,
-                    'aria-label': user.name + ' / ' + role.name
-                }).prop('checked', roleChecked(user.name, role.name));
-                if (cellKey in state.rolePending) { $td.addClass('ea-changed'); }
-                $tr.append($td.append($box));
+                var td = blank.cloneNode(true);
+                var box = td.firstChild;
+                box.setAttribute('data-user', user.name);
+                box.setAttribute('data-item', role.name);
+                box.setAttribute('aria-label', user.name + ' / ' + role.name);
+                box.checked = roleChecked(user.name, role.name);
+                if (key(user.name, 'roles', role.name) in state.rolePending) { td.classList.add('ea-changed'); }
+                tr.appendChild(td);
             });
             guardRow($tr, user, shading(user));   // locks the last role, and says why a cell is shaded
             $body.append($tr);
