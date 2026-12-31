@@ -223,8 +223,9 @@ def test_text_behind_the_last_sensitive_name_is_not_searched_for_pairs_again(mon
 
         def match(self, text, at):
             return self.pattern.match(text, at)
-    for name in ("_PAIR_OR_NONE", "_NAME"):
-        monkeypatch.setattr(tc, name, Counted(getattr(tc, name)))
+    # No name here is written with a space, so the text is read once, by the patterns for one word.
+    counted = {field: Counted(getattr(tc._ONE_WORD, field)) for field in ("pair_or_none", "name")}
+    monkeypatch.setattr(tc, "_ONE_WORD", tc._ONE_WORD._replace(**counted))
     assert tc.mask_text("id: 5\nname: x", NONE, "text/plain") == "id: 5\nname: x"
     assert searched == []
     shown = tc.mask_text("id: 5\ntoken: a&b\nname: x\nuser: y", NONE, "text/plain")
@@ -248,6 +249,31 @@ def test_a_text_is_not_read_for_json_pairs_more_often_than_it_needs(monkeypatch,
     monkeypatch.setattr(tc, "_pair_object_spans", counted)
     tc.mask_text(text, NONE, "text/plain")
     assert len(read) == reads
+
+
+@pytest.mark.parametrize("text, reads", [
+    # Once, and once more for a name written with a space.
+    ('<p name="password" value="x"/>', 1), ('<p name="API key" value="x"/>', 2),
+    # Nearly JSON, and with an escape: then also as what it stands for.
+    ('{<p name="password" value="x"/>', 1), ('<p name="password" value="x"/>\\d', 2),
+])
+def test_a_text_is_not_read_for_pairs_in_tags_more_often_than_it_needs(monkeypatch, text, reads):
+    # Counted, not timed, as above. Only readings of the whole text: its strings are read as texts of their own.
+    read, real = [], tc._tagged_spans
+
+    def counted(given):
+        read.append(given)
+        return real(given)
+    monkeypatch.setattr(tc, "_tagged_spans", counted)
+    assert 'value="%s"/>' % MASK in tc.mask_text(text, NONE, "text/plain")
+    assert len([given for given in read if len(given) >= len(text) - 1]) == reads
+
+
+@pytest.mark.parametrize("name", ["password", "pass&#119;ord", "API key", "API&#32;key"])
+@pytest.mark.parametrize("escape", ["", "\\n", "\\u0041"])
+def test_a_pair_in_a_tag_of_one_json_string_alone_is_hidden_with_an_escape_in_it_or_without(name, escape):
+    text = "\"<p name='%s' value='%s'/>%s\"" % (name, "Zq", escape)
+    assert tc.mask_text(text, NONE) == text.replace("Zq", MASK)
 
 
 def test_nearly_json_hides_a_list_of_tokens_whole():
@@ -1473,7 +1499,7 @@ def _hostile_bodies(text):
     written = json.dumps(text)[1:-1]
     # The two questions _json_string_spans asks before it reads a string.
     marked = tc._JSON_HOLDS.search(written)  # pylint: disable=protected-access
-    named = tc._SENSITIVE_WORD.search(written)  # pylint: disable=protected-access
+    named = tc._NAMES.get().word.search(written)  # pylint: disable=protected-access
     if not (marked and (named or "\\" in written or "%" in written or "{" in written)):
         bodies.append(json.dumps({"v": text}))
     return bodies
@@ -3108,3 +3134,145 @@ def test_no_unknown_secret_shows_wherever_it_stands_in_a_url_when_values_are_hid
 ])
 def test_a_parameter_that_reads_as_padded_base64_is_hidden_whole_when_values_are_hidden(part, shown):
     assert tc.hide_url("https://h.x/?" + part, frozenset(), NONE) == "https://h.x/?" + shown.replace("M", tc.MASK)
+
+
+# ------------------------------------------- a listed name written with a space: "API key"
+
+
+@pytest.mark.parametrize("text, shown", [
+    ('{"API key":"abc"}', '{"API key": "M"}'),
+    ('{"API\\u0020key":"abc"}', '{"API key": "M"}'),
+    ('{"api\\tkey":{"a":"abc"}}', '{"api\\tkey": "M"}'),
+    # Not quite valid JSON.
+    ('{"API key":"abc",}', '{"API key":"M}'),
+    ('{"p":"{\\"API key\\":\\"abc\\"}"}', '{"p": "{\\"API key\\":\\"M\\"}"}'),
+    ('{"note":"Error: API key: abc"}', '{"note": "Error: API key: M"}'),
+    ('{"name":"API key","value":"abc"}', '{"name": "API key", "value": "M"}'),
+    ('{"name": API key, "value": abc}', '{"name": API key, "value": M}'),
+    ("{'API key': 'abc', 'id': 5}", "{'API key': 'M', 'id': 5}"),
+    ('<property name="API key" value="abc"/>', '<property name="API key" value="M"/>'),
+    ('<r><e key="API key">abc</e></r>', '<r><e key="API key">M</e></r>'),
+    ("<p><name>API key</name><value>abc</value></p>", "<p><name>API key</name><value>M</value></p>"),
+    ("API key: abc def\nid: 5", "API key: M\nid: 5"),
+    ("API key=abc user=bob", "API key=M user=bob"),
+    ("Api Key : abc", "Api Key : M"),
+    ('api key="a b" x', 'api key="M" x'),
+    ("RapidAPI key: abc", "RapidAPI key: M"),
+    ("X-API key: abc", "X-API key: M"),
+    ("password: abc, API key: def", "password: M"),
+    ("API key: abc, user: bob", "API key: M, user: bob"),
+    ("{API key=abc, user=bob}", "{API key=M, user=bob}"),
+    ("[API key] => abc", "[API key] => M"),
+    ('"API key" => "abc"', '"API key" =M'),
+    # Several spaces or tabs count as one "_".
+    ("API  \tkey=abc", "API  \tkey=M"),
+    ("API    key: abc", "API    key: M"),
+    ("API\t\tkey: abc", "API\t\tkey: M"),
+    ('{"API \\t key":"abc"}', '{"API \\t key": "M"}'),
+    # In a tag, the value of "key" behind the name "api" (decided: it can be a real key).
+    ('<api key="region"/>rest', '<api key="M"/>rest'),
+])
+def test_a_listed_name_written_with_a_space_is_read_as_written_with_an_underscore(text, shown):
+    assert record_and_request_body(text) == [shown.replace("M", MASK)] * 2
+
+
+@pytest.mark.parametrize("text", [
+    # A line break between the two words does not count.
+    "API\nkey: abc", "API key:\nabc", '{"API\\nkey": "abc"}',
+    "API - key: abc", "API key abc", "Your API key was rejected (code=401)", "The API, key features: many",
+    # Only the space inside the listed name is read in a name in no quotes.
+    "API key id: abc",
+    # Not on the list.
+    "Access key: abc", "Private key: abc", '{"Private key": "abc"}',
+])
+def test_a_sentence_and_a_name_that_is_not_listed_stay_readable(text):
+    assert record_and_request_body(text) == [text] * 2
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("API+key=abc&page=2", "API+key=M&page=2"),
+    ("a=1&API%20key=abc&page=2", "a=1&API%20key=M&page=2"),
+    ("API%09key=abc&p=2", "API%09key=M&p=2"),
+    ("API key=abc&p=2", "API key=M&p=2"),
+    ("a=1;API+key=abc;p=2", "a=1;API+key=M;p=2"),
+    ("p=%7B%22API+key%22%3A%22abc%22%7D&q=1", "p=%7B%22API+key%22%3A%22M%22%7D&q=1"),
+])
+def test_a_form_field_named_with_a_space_is_hidden(text, shown):
+    # Declared a form, and a sample record, which has no content type.
+    assert [tc.mask_text(text, NONE, FORM), tc.mask_text(text, NONE)] == [shown.replace("M", MASK)] * 2
+
+
+def test_a_quoted_value_with_an_ampersand_of_a_form_field_named_with_a_space_is_hidden_whole():
+    assert tc.mask_text('API+key="a&b"&p=2', NONE) == "API+key=%s&p=2" % MASK
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("?API+key=abc&page=2", "?API+key=M&page=2"),
+    ("?page=2&API%20key=abc#API%20key=def", "?page=2&API%20key=M#API%20key=M"),
+    ("#API+key=abc", "#API+key=M"),
+    ("?API%2520key=abc", "?API%2520key=M"),
+    ("?API%09key=abc", "?API%09key=M"),
+    ("?n=https%3A%2F%2Fh%2F%3FAPI%2520key%3Dabc%26p%3D2", "?n=https%3A%2F%2Fh%2F%3FAPI%2520key%3DM%26p%3D2"),
+    ("?f=%7B%22API%20key%22%3A%22abc%22%7D", "?f=%7B%22API%20key%22%3A%22M%22%7D"),
+])
+def test_a_url_parameter_named_with_a_space_is_hidden(url, shown):
+    assert tc.mask_url("https://h.example/x" + url, NONE) == "https://h.example/x" + shown.replace("M", MASK)
+
+
+@pytest.mark.parametrize("link, shown", [
+    ("/x?API+key=abc&page=2", "/x?API+key=M&page=2"),
+    ("/x?API%20key=abc&page=2", "/x?API%20key=M&page=2"),
+    ("/x#API%20key=abc", "/x#API%20key=M"),
+    # A link in a sentence or a string can hold the space as it is.
+    ("/x?API key=abc&page=2", "/x?API key=M&page=2"),
+])
+def test_a_link_parameter_named_with_a_space_is_hidden_in_records_messages_and_json(link, shown):
+    shown = shown.replace("M", MASK)
+    answer = tc.public_result([], ['{"url": "%s"}' % link], 1, ["see " + link], ["see " + link], True, "ok", 1, 2,
+                              NONE, frozenset())
+    assert answer["records"][0]["text"] == '{"url": "%s"}' % shown
+    assert answer["notes"] == answer["messages"] == ["see " + shown]
+
+
+# The value a name with a space newly hides can take in the start of another sensitive pair, whose end the rules that
+# come after would then show: ``api key =`` takes ``S1'token`` here. So such a text is read with one word as well.
+_TAKES_IN = "api key = S1'token = Zq2'"
+_TAKES_IN_A_LINK = 'API+key=?token="x&Zq1"'
+
+
+@pytest.mark.parametrize("shown_by, text", [
+    (lambda text: tc.mask_text(text, NONE), _TAKES_IN),
+    (lambda text: tc.mask_text(text, NONE), 'user&API+key=password: ")Zq1'),
+    (lambda text: tc.mask_text(text, NONE), 'Tok(X-API  key=token: "b"Zq3"")'),
+    # A string of a JSON document, a text that is nearly JSON, a form, a URL and a message.
+    (lambda text: tc.mask_text(json.dumps({"note": text}), NONE), _TAKES_IN),
+    (lambda text: tc.mask_text("{" + text, NONE), _TAKES_IN),
+    (lambda text: tc.mask_text(text, NONE, FORM), _TAKES_IN_A_LINK),
+    (lambda text: tc.mask_url("https://h.example/x?" + text, NONE), _TAKES_IN_A_LINK),
+    (lambda text: tc._line(text, NONE), _TAKES_IN_A_LINK),  # pylint: disable=protected-access
+], ids=["text", "text, a form field", "text, a call", "JSON string", "nearly JSON", "form", "URL", "message"])
+def test_what_is_hidden_with_the_name_read_as_one_word_stays_hidden(shown_by, text):
+    assert "Zq" not in shown_by(text)
+
+
+@pytest.mark.parametrize("written", [
+    " ", "\t", "+", "%20", "%09", "%2520", "%2B", "\\t", "\\u0020", "\\ ", "%5Ct", "%5Cu0020", "&#32;", "&#x20;",
+    "&#9;", "&Tab;",
+])
+def test_a_text_is_read_a_second_time_wherever_a_space_of_a_listed_name_may_be_written(written):
+    # pylint: disable=protected-access
+    assert tc._SPACED_NAME.search("x API%skey=abc" % written)
+
+
+@pytest.mark.parametrize("text", ["apikey=abc", "api_key=abc", "api-key=abc", "API keys", "an api, a key", "api key"])
+def test_the_second_reading_is_for_a_space_between_the_two_words_of_a_listed_name(text):
+    # pylint: disable=protected-access
+    assert bool(tc._SPACED_NAME.search(text)) is (" " in text and "," not in text)
+
+
+@pytest.mark.parametrize("text", ['API key: "a"b ' * 8000, '"API key":"' * 9000], ids=["glued", "quoted"])
+def test_masking_hostile_text_full_of_names_with_a_space_takes_linear_time(text):
+    # CPU time, not the clock: a busy host makes a test wait for a core.
+    started = time.process_time()
+    tc.mask_text(text, NONE, "text/plain")
+    assert time.process_time() - started < 4

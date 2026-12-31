@@ -604,13 +604,19 @@ def shown_in(place, text, content_type):
     return result["records"][0]["text"] if place == "record" else result["messages"][0]
 
 
+# A listed name with a space in it, as an API's display name is. In these two containers the name is an element's,
+# which holds no space.
+SPACED_NAMES = ("API key",)
+ELEMENT_NAMED = ("XML text", "CDATA")
+
+
 @pytest.mark.parametrize("writing", list(WRITINGS))
 @pytest.mark.parametrize("container", list(CONTAINERS))
 def test_a_field_hidden_by_its_name_is_hidden_however_it_is_written(monkeypatch, container, writing):
     content_type, whole, cut, places = CONTAINERS[container]
     value, head, tail = WRITINGS[writing]
     excepted, reason = EXCEPTIONS.get((container, writing), ((), ""))
-    for name in tc.SENSITIVE_PARTS:
+    for name in tc.SENSITIVE_PARTS + (() if container in ELEMENT_NAMED else SPACED_NAMES):
         text = (cut if writing == "cut off" else whole)(name, value)
         for place in places:
             read = urllib.parse.unquote if container in ENCODED else str

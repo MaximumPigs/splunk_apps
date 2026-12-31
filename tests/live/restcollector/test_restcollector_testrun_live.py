@@ -246,19 +246,28 @@ def test_name_and_value_pairs_are_shown_with_their_values_hidden(mock_url, splun
     pair = json.dumps({"name": "password", "value": marker})
     entry = '<r><entry key="api_key">%s</entry><b>eu</b></r>'
     shown = {"pair": '{"name": "password", "value": "%s"}' % MASK, "entry": entry % MASK}
-    settings = [{"name": "password", "value": marker}, {"name": "region", "value": "eu"}]
-    hidden = [{"name": "password", "value": MASK}, {"name": "region", "value": "eu"}]
+    # "API key", a display name, is read as api_key: in a pair, a "name: value" note and a link's parameter.
+    settings = [{"name": "password", "value": marker}, {"name": "API key", "value": marker},
+                {"name": "region", "value": "eu"}]
+    hidden = [{"name": "password", "value": MASK}, {"name": "API key", "value": MASK},
+              {"name": "region", "value": "eu"}]
+    note = "login failed: API key: %s"
     # The mock echoes the request headers as the record: each header's text is a string inside JSON.
     answer = post_test(splunk, settings={
-        "collect_url": "%s/echo" % mock_url, "collect_method": "post_with_body", "data_field": "headers",
+        "collect_url": "%s/echo?API%%20key=%s&page=2" % (mock_url, marker), "collect_method": "post_with_body",
+        "data_field": "headers",
         "collect_headers": json.dumps([{"name": "X-Pair", "value": pair},
-                                       {"name": "X-Entry", "value": entry % marker}]),
-        "collect_body": json.dumps({"pair": pair, "entry": entry % marker, "settings": settings})})
+                                       {"name": "X-Entry", "value": entry % marker},
+                                       {"name": "X-Note", "value": note % marker}]),
+        "collect_body": json.dumps({"pair": pair, "entry": entry % marker, "note": note % marker,
+                                    "settings": settings})})
     assert answer["ok"] is True, answer
     [sent] = answer["exchanges"]
-    assert json.loads(sent["request"]["body"]) == dict(shown, settings=hidden), sent["request"]
+    assert sent["request"]["url"] == "%s/echo?API%%20key=%s&page=2" % (mock_url, MASK), sent["request"]
+    assert json.loads(sent["request"]["body"]) == dict(shown, note=note % MASK, settings=hidden), sent["request"]
     record = {k.lower(): v for k, v in json.loads(answer["records"][0]["text"]).items()}
     assert record["x-pair"] == shown["pair"] and record["x-entry"] == shown["entry"], record
+    assert record["x-note"] == note % MASK, record
     assert marker not in json.dumps(answer)
     # And with the pairs in the body itself, which comes back as the record: one JSON string.
     answer = post_test(splunk, settings={

@@ -42,6 +42,8 @@ Must remain valid on Python 3.9 as well as 3.13.
 """
 
 import bisect
+import collections
+import contextvars
 import html
 import json
 import re
@@ -80,8 +82,14 @@ ENDPOINT_KEYS = ("name", "settings", "earliest", "latest", "hide_values")
 
 # A field (of a body, a query string, a link held in a value, or a sample record) whose name holds
 # one of these, ignoring case and treating - as _, is hidden: a secret the account does not store is
-# still a secret. So is the value of a name and value pair whose name holds one.
+# still a secret. So is the value of a name and value pair whose name holds one. Spaces and tabs
+# where one of these has its _ read as that _ ("API key"), in an API's display names.
 SENSITIVE_PARTS = ("password", "passwd", "secret", "token", "api_key", "apikey", "authorization")
+# The two words of each listed name that has a _: built from the list, so a name added there is read alike.
+_TWO_WORDS = tuple(part.split("_") for part in SENSITIVE_PARTS if "_" in part)
+_SPACES = r"[ \t]+"
+# The space between such words, for a name in no quotes: it takes in no other words.
+_SPACED = "|".join(r"(?<=(?i:%s))%s(?=(?i:%s))" % (first, _SPACES, second) for first, second in _TWO_WORDS)
 
 HIDDEN_DEPTH = "(hidden: too deeply nested to be checked for secrets)"
 FORBIDDEN = ("You can see the collectors but not test them: only the admin and sc_admin roles, or "
@@ -177,19 +185,19 @@ def test_range(earliest, latest, previous, now, interval):
 # separator. A password may hold a separator too: ``_separator_spans`` hides what stands behind one.
 # Here each quoted form stops at its own closing quote (_quoted_stop says whether the value goes on behind it) and a
 # bare key cannot start inside a word, so the scan stays linear on hostile text.
-_PAIR_HEAD = (r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
-              r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
-              r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}))'
-              r'\s*(?:(?P<colon>:)|=)[ \t]*)')
+def _pair_head(more):
+    """A name and its separator; ``more`` is what a name in no quotes may go on with."""
+    return (r'(?P<head>(?:"(?P<dkey>(?:[^"\\]|\\.){1,200})"'
+            r"|'(?P<skey>(?:[^'\\]|\\.){1,200})'"
+            r'|(?<![\w.-])(?P<bkey>[A-Za-z_][\w.-]{0,199}' + more + r'))'
+            r'\s*(?:(?P<colon>:)|=)[ \t]*)')
+
+
 # A whole string in quotes is written here, and below, as runs of ordinary characters between escapes: a pattern
 # that takes one character at a time needs some 300 bytes for each, gigabytes for the longest answer.
 _PAIR_VALUE = (r'(?P<quoted>"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\')'
                r'|(?(colon)[^,;&}\]<>\r\n]+|[^\s,;&}\]<>]+)')
-_PAIR = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + ")")
-# The same, and a pair with nothing before the separator: ``password=&abc``.
-_PAIR_OR_NONE = re.compile(_PAIR_HEAD + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))")
-# The name alone, and a value in quotes that ends.
-_NAME = re.compile(_PAIR_HEAD)
+# A value in quotes that ends.
 _QUOTED = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"')
 # What ``_whole_spans`` looks for behind a name: a list or an object (``Token(id=5)`` and a tuple too), a string
 # in quotes, also with the prefix Python prints (``b'...'``), or a value as Ruby, Perl and PHP print it: ``"name" => "value"``.
@@ -218,11 +226,10 @@ _PHP_SCOPE = re.compile(r":(?:protected|[^:]*:private)\Z")
 _PHP_TEXT = re.compile(r'&?string\(\d+\) "')
 _PHP_TEXT_END = re.compile(r'"[ \t]*(?=[\r\n]|\Z)')
 _LINE_END = re.compile(r"[\r\n]|\Z")
-# The name before it. One whose quote is escaped is read where its string is, by _json_string_spans.
-_WHOLE_NAME = re.compile(r"""(?!(?<=\\)["'])""" + _PAIR_HEAD)
 _WHOLE_QUOTED = re.compile(r""""[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'""", re.DOTALL)
 # ``name:`` or ``name=``, the name in quotes or bare: after a separator it says that another field
-# begins. The name is at most 200 characters, as a key of ``_PAIR`` is.
+# begins. The name is at most 200 characters. One in no quotes holds no space, also not a listed one:
+# ``password: abc, API key: def`` stays one value.
 _NEXT_FIELD = r"""\s*(?:"(?:[^"\\]|\\.){1,200}"|'(?:[^'\\]|\\.){1,200}'|[A-Za-z_][\w.-]{0,199})\s*[:=]"""
 # A closing tag, or a line break of HTML. Other opening tags are not listed: a password may hold ``<``.
 _END_TAG = r"<(?:/[^\W\d][\w.:-]{0,199}\s*|[bB][rR]\s*/?)>"
@@ -245,8 +252,6 @@ _AFTER_QUOTE = re.compile(r"""(?=(?P<run>[}\])>"'`]*))(?P=run)(?:(?<=\]\]>)|(?<=
 # The brackets counted before a name. A ``<`` counts only where a tag can begin.
 _BRACKET = re.compile(r"[{}\[\]>]|<(?=[/?A-Za-z_])")
 _OPENER = {"}": "{", "]": "[", ">": "<"}
-# A word that makes a name sensitive, wherever ``sensitive`` would see one.
-_SENSITIVE_WORD = re.compile("(?=%s)" % "|".join(part.replace("_", "[_-]") for part in SENSITIVE_PARTS), re.IGNORECASE)
 # ``<password>value</password>`` (any namespace prefix, any attributes) of an XML or HTML text; what
 # of such an element is hidden is in ``_element_spans``.
 # A name may begin with any letter, as a JSON field's may. A tag is read however long its attributes
@@ -323,11 +328,11 @@ _DOCUMENT = re.compile(r"""\{|(?<![\w\]])\[(?=\s*(?:[\[{"'0-9-]|true|false|null)
 # The same in a sentence of the app's own, which can name a ``${token}``: only a bracket with a quote, plain or
 # encoded, or another bracket behind it.
 _DOCUMENT_IN_LINE = re.compile(r"""\{(?=\s*(?:["']|%22))|\[(?=\s*(?:[\[{"']|%22))""")
-# A quote behind a backslash does not end a value, as in ``_PAIR``.
+# A quote behind a backslash does not end a value, as in a pair.
 _ATTRIBUTE_END = {'"': re.compile(r'(?<!\\)"'), "'": re.compile(r"(?<!\\)'")}
 _FORM = re.compile(r"[^=&\s]+=[^&\s]*(?:&[^=&\s]+=[^&\s]*)*")
 # The start of a field of such a text whose value is in quotes, whatever its name is made of
-# (``a[token]``, ``pass%77ord``: no key of ``_PAIR``). The value is only looked at, so that a
+# (``a[token]``, ``pass%77ord``: no key of a pair). The value is only looked at, so that a
 # harmless one does not take the next field with it.
 _FORM_QUOTED = re.compile(r"(?<![^&;])(?P<key>[^=&;]*=|[^=:&;]*:)"
                           r"""(?=(?P<value>"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'))""")
@@ -340,15 +345,19 @@ _FORM_END = re.compile(r"[&;]|\Z")
 # keeps the regex engine's memory small), or written as a JSON ``\u00xx`` escape.
 _SEPARATOR = r"(?:[?&;#]|%(?:25){0,8}(?:3[Ff]|26|23|3[Bb])|\\u00(?:3[Ff]|26|23|3[Bb]))"
 # ``name=``. A name cannot hold a separator, so each one is read once and the scan stays linear. It
-# is at most 200 characters, as a key of ``_PAIR`` is: the regex engine keeps state for each one,
+# is at most 200 characters (a run of spaces in a listed name counts as one): the regex engine keeps state for each,
 # hundreds of megabytes for a response that is one long run with no ``=``.
 # ``level`` says how often the ``=`` was percent-encoded (None: not at all). Some HTML escapers write
 # ``=`` as a character reference.
-_LINK_HEAD = re.compile(
-    # A value can also be a bare query string, "access_token=abc&page=2".
-    r"(?:" + _SEPARATOR + r"|\A(?=[\w.\[\]%+-]+=))"
-    r"(?P<name>(?:(?!" + _SEPARATOR + r"|%(?:25){0,8}3[Dd]|\\u003[Dd])[^\s\"<>=]){1,200})"
-    r"(?:=|%(?P<level>(?:25){0,8})3[Dd]|\\u003[Dd]|&#(?:61|[xX]3[dD]);)")
+def _link_head(character):
+    """``name=`` of a parameter; ``character`` is what the name is made of."""
+    return re.compile(
+        # A value can also be a bare query string, "access_token=abc&page=2".
+        r"(?:" + _SEPARATOR + r"|\A(?=[\w.\[\]%+-]+=))"
+        r"(?P<name>(?:(?!" + _SEPARATOR + r"|%(?:25){0,8}3[Dd]|\\u003[Dd])" + character + r"){1,200})"
+        r"(?:=|%(?P<level>(?:25){0,8})3[Dd]|\\u003[Dd]|&#(?:61|[xX]3[dD]);)")
+
+
 # Where a parameter's value stops. ``?``, ``/``, ``=`` and ``,`` do not end one (all are legal in a
 # query), and an apostrophe only where it closes a quoted attribute or string, a ``)`` only as the
 # last of a word, ``]]>`` as the end of a CDATA section. An encoded ``&``, ``#`` or ``;`` (``level``
@@ -417,11 +426,63 @@ _VOID = frozenset(("area", "base", "br", "col", "embed", "hr", "img", "input", "
                    "track", "wbr"))
 
 
+# The patterns that find a name, built once with a name as one word and once with a space in a listed one read too.
+# ``word``: a word that makes a name sensitive, wherever ``sensitive`` would see one. ``pair_or_none``: also a pair
+# with nothing before the separator, ``password=&abc``. ``name``: the name alone. ``whole_name``: the name before a
+# list, an object or a string; one whose quote is escaped is read where its string is, by _json_string_spans.
+_Names = collections.namedtuple("_Names", "spaced word pair pair_or_none name whole_name link_head")
+
+
+def _names_for(spaced):
+    between = "(?:[_-]|%s)" % _SPACES if spaced else "[_-]"
+    head = _pair_head(r"(?:(?:" + _SPACED + r")[\w.-]{1,200})?" if spaced else "")
+    character = r"""[^\s"<>=]"""
+    return _Names(
+        spaced,
+        re.compile("(?=%s)" % "|".join(part.replace("_", between) for part in SENSITIVE_PARTS), re.IGNORECASE),
+        re.compile(head + "(?P<value>" + _PAIR_VALUE + ")"),
+        re.compile(head + "(?P<value>" + _PAIR_VALUE + r"|(?=[,;&}\]<>]))"),
+        re.compile(head),
+        re.compile(r"""(?!(?<=\\)["'])""" + head),
+        _link_head("(?:%s|%s)" % (character, _SPACED) if spaced else character))
+
+
+_ONE_WORD = _names_for(False)
+_SPACED_TOO = _names_for(True)
+# Which of the two the rules below read by. A context variable: the REST handler's process serves several requests.
+# Text is read by ``_read_twice``, which sets it; a parsed JSON field's name is read with a space (``sensitive``).
+_NAMES = contextvars.ContextVar("restcollector_names", default=_SPACED_TOO)
+# Where a listed name may stand with a space in it, as it is or in the usual encodings: only such a text is read a
+# second time. A way missed here leaves that name unread, and never shows what reading it as one word finds.
+_SPACE_WRITTEN = (r"(?:\+|%(?:25){0,8}(?:20|09|2[Bb])"
+                  r"|(?:\\|%(?:25){0,8}5[Cc]){1,300}(?:[ \tt]|u00(?:20|09|2[Bb]))"
+                  r"|&(?:#0{0,8}(?:32|9|43)|#[xX]0{0,8}(?:20|9|2[Bb])|Tab|plus);?)")
+_SPACED_NAME = re.compile("|".join(r"%s(?![_-]?%s)[ \t]*(?:%s[ \t]*){0,300}%s" % (first, second, _SPACE_WRITTEN, second)
+                                   for first, second in _TWO_WORDS), re.IGNORECASE)
+
+
+def _read_twice(text, spans_of):
+    """What to hide of ``text``: all that ``spans_of`` finds with every name read as one word, and, where a listed
+    name may stand with a space in it, all it finds reading that too. Both, never the second alone: a value the
+    second newly hides can take in the start of another pair, and the rules that come after would show its end."""
+    def read(names):
+        token = _NAMES.set(names)
+        try:
+            return spans_of(text)
+        finally:
+            _NAMES.reset(token)
+
+    spans = read(_ONE_WORD)
+    return _also(spans, read(_SPACED_TOO)) if _SPACED_NAME.search(text) else spans
+
+
 def sensitive(name):
     """True when a field's name says it holds a secret."""
     if not isinstance(name, str):
         return False
     text = name.lower().replace("-", "_")
+    if _NAMES.get().spaced:
+        text = re.sub(_SPACES, "_", text)
     return any(part in text for part in SENSITIVE_PARTS)
 
 
@@ -438,16 +499,16 @@ def _query_spans(text):
     return spans
 
 
-def _mask_pairs(text):
-    """``text`` with the value of every sensitive name of its pairs replaced, the rest as it was."""
-    return _replaced(text, _query_spans(text))
-
-
 def _mask_query(text, start=0, end=None):
     """A form, or a URL whose query stands between ``start`` and ``end``: the values of its sensitive names,
     those of the parameters of the links in it, and what is sensitive in the JSON it holds, written out or
     percent-encoded."""
     end = len(text) if end is None else end
+    return _replaced(text, _read_twice(text, lambda given: _query_text_spans(given, start, end)))
+
+
+def _query_text_spans(text, start, end):
+    """``(start, end)`` of what ``_mask_query`` hides."""
     pairs = [(first + start, last + start) for first, last in _query_spans(text[start:end])]
     # The links are looked for with the pairs already masked: a pair's value is no link to read.
     spans = _joined(pairs + _carried(_link_spans(_replaced(text, pairs)), pairs))
@@ -462,7 +523,7 @@ def _mask_query(text, start=0, end=None):
     path = start - 1 if text[start - 1:start] == "?" else start
     for first, last in ((0, path), (start, end), (end, len(text))):
         found.extend(_split_spans(text, first, last))
-    return _replaced(text, _also(spans, found))
+    return _also(spans, found)
 
 
 def _split_spans(text, start, end):
@@ -475,18 +536,17 @@ def _split_spans(text, start, end):
                 yield first + part.start(), last + part.start()
 
 
-def _mask_quoted(text):
-    """A text that may be a form, with every field of a sensitive name and a quoted value replaced: a
-    secret in quotes may hold a ``&``, where ``_mask_pairs`` would cut it and show its end."""
-    parts = []
+def _quoted_spans(text):
+    """Of a text that may be a form, ``(start, end)`` of every field of a sensitive name with a quoted value: a
+    secret in quotes may hold a ``&``, where ``_query_spans`` would cut it and show its end."""
+    spans = []
     done = 0
     for field in _FORM_QUOTED.finditer(text):
         if field.start() >= done and sensitive(urllib.parse.unquote_plus(field.group("key"))):
-            parts.extend((text[done:field.end()], MASK))
-            # What follows the closing quote is part of the field, as it is to ``_mask_pairs``.
+            # What follows the closing quote is part of the field, as it is to ``_query_spans``.
             done = _FORM_END.search(text, field.end("value")).start()
-    parts.append(text[done:])
-    return "".join(parts)
+            spans.append((field.end(), done))
+    return spans
 
 
 def _decoded(name):
@@ -500,7 +560,7 @@ def _decoded(name):
 
 
 def _value_end(text, start, level):
-    """Where the parameter value that begins at ``start`` stops; ``level`` as in ``_LINK_HEAD``."""
+    """Where the parameter value that begins at ``start`` stops; ``level`` as in ``_link_head``."""
     # finditer, not a pattern for the value: it stops at the first end, however long the text is.
     for stop in _LINK_END.finditer(text, start):
         depth = stop.group("level")
@@ -571,8 +631,9 @@ def _link_spans(text):
     link holds one."""
     spans = []
     at = 0
+    link_head = _NAMES.get().link_head
     while True:
-        head = _LINK_HEAD.search(text, at)
+        head = link_head.search(text, at)
         if head is None:
             return spans
         # A harmless name keeps its value unread: that may be a link with a token of its own.
@@ -719,7 +780,8 @@ def _element_spans(text, form):
 def _element_spans_in_pairs(text, form):
     """``_element_spans`` of a text whose pairs are hidden as well. The text need not be well formed."""
     spans = []
-    pair = _PAIR.search(text)
+    pairs = _NAMES.get().pair
+    pair = pairs.search(text)
     for start, end in _element_spans(text, form):
         begin = start
         # A quoted value the element stands in, and whose closing quote it takes, is hidden with it:
@@ -727,9 +789,9 @@ def _element_spans_in_pairs(text, form):
         while pair is not None and pair.start() < start and pair.end() <= end:
             if pair.end() > start and sensitive(_pair_key(pair)):
                 begin = min(begin, pair.start("value") + 1)
-            pair = _PAIR.search(text, pair.end())
+            pair = pairs.search(text, pair.end())
         if pair is not None and start <= pair.start() < end:
-            pair = _PAIR.search(text, end)
+            pair = pairs.search(text, end)
         _add_span(spans, begin, end)
     return spans
 
@@ -814,7 +876,7 @@ def _pair_key(match):
 def _pair_spans(text):
     """``(start, end)`` of the value of every ``key: value`` / ``key=value`` pair of a sensitive name."""
     spans = []
-    for match in _PAIR.finditer(text):
+    for match in _NAMES.get().pair.finditer(text):
         if sensitive(_pair_key(match)):
             start, end = match.span("value")
             if text[start] in "\"'":
@@ -879,15 +941,16 @@ def _count_brackets(text, start, end, opened):
 
 def _separator_spans(text):
     """``(start, end)`` of the value of every pair of a sensitive name that is not in quotes, taken
-    past the separators it holds or begins with, at which ``_PAIR`` stops."""
+    past the separators it holds or begins with, at which ``_pair_spans`` stops."""
     spans = []
     opened = {"{": 0, "[": 0, "<": 0}
     at = 0  # up to here the brackets are counted, and the search for the next pair goes on
     counted = 0
     # Behind the last sensitive word there is no such pair, and hostile text full of quotes is slow to search.
-    last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
+    names = _NAMES.get()
+    last = max((found.start() for found in names.word.finditer(text)), default=-1)
     while at <= last:
-        match = _PAIR_OR_NONE.search(text, at)
+        match = names.pair_or_none.search(text, at)
         if match is None:
             break
         at = match.end()
@@ -926,9 +989,10 @@ def _named_spans(text):
 
     at = counted = 0
     hidden = 0  # the end of what is hidden behind the closing quote of a link's value
-    last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
+    names = _NAMES.get()
+    last = max((found.start() for found in names.word.finditer(text)), default=-1)
     while at <= last:
-        name = _NAME.search(text, at)
+        name = names.name.search(text, at)
         if name is None:
             break
         begin, at = name.start(), name.end()
@@ -955,7 +1019,7 @@ def _named_spans(text):
                     yield start, stop - kept
             continue
         _count_brackets(text, counted, begin + 1, opened)
-        match = _PAIR_OR_NONE.match(text, begin)
+        match = names.pair_or_none.match(text, begin)
         if match is None:
             counted = begin + 1
             continue
@@ -1032,9 +1096,10 @@ def _whole_spans(text):
     at = 0
     reached = {}
     printed = 0  # the end of the last of ``_printed_end``: names in it are read, but no such value again
-    last = max((found.start() for found in _SENSITIVE_WORD.finditer(text)), default=-1)
+    names = _NAMES.get()
+    last = max((found.start() for found in names.word.finditer(text)), default=-1)
     while at <= last:
-        name = _WHOLE_NAME.search(text, at)
+        name = names.whole_name.search(text, at)
         if name is None:
             break
         at = start = name.end()
@@ -1082,7 +1147,7 @@ def _whole_spans(text):
 
 
 def _loose_spans(text, form=False, named=True):
-    """What to hide of text that is neither JSON nor a form, and of a form after ``_mask_pairs``
+    """What to hide of text that is neither JSON nor a form, and of a form with its fields hidden
     (``form``): all that an XML element of a sensitive name holds, and the value of every pair and of
     every parameter of a link of such a name. ``named``: also of a pair that stands in the value of
     another."""
@@ -1512,7 +1577,7 @@ def _mask_string(text, redactor):
     text = redact_text(text, redactor)
     # Not _mask_query: a string is no form or URL of its own. _string_spans reads its links, the encoded
     # values in it and the JSON written out in it.
-    return _replaced(text, _string_spans(text))
+    return _replaced(text, _read_twice(text, _string_spans))
 
 
 def _shown_names(value, redactor):
@@ -1633,9 +1698,12 @@ def _json_string_spans(text, deep=0, encoded=True):
     # A string without an escape has had its XML read as it is (_string_spans).
     if "<" in text and (not deep or "\\" in text):
         plain = _unescaped(text)
-        yield from _as_written(_joined(_element_spans(plain, False) + _attribute_spans(plain)
-                                       + _tagged_spans(plain)), text)
+        # Without an escape this is the caller's own text, whose name and value pairs in tags it reads itself:
+        # hostile text with a spaced name, which is read twice, took longest there.
+        tagged = _tagged_spans(plain) if "\\" in text else []
+        yield from _as_written(_joined(_element_spans(plain, False) + _attribute_spans(plain) + tagged), text)
     hidden = 0
+    word = _NAMES.get().word
     for begin, end in _json_strings(text):
         # One that only starts inside a hidden value goes on behind it, and is read.
         if end <= hidden:
@@ -1645,7 +1713,7 @@ def _json_string_spans(text, deep=0, encoded=True):
         # over for speed, a long text can have very many of these stretches. In an object that is cut off
         # the name can be missing.
         escaped = "\\" in written
-        if not (escaped or "%" in written or "{" in written or _SENSITIVE_WORD.search(written)):
+        if not (escaped or "%" in written or "{" in written or word.search(written)):
             continue
         colon = _JSON_COLON.match(text, end + 1)
         if colon and sensitive(_unescaped(written) if escaped else written):
@@ -1794,6 +1862,52 @@ def _encoded_spans(text, deep=0, runs=_ENCODED_RUN):
             yield begin + start, begin + stop
 
 
+def _near_json_spans(text):
+    """``(start, end)`` of what to hide of a text that begins as JSON does and is none."""
+    spans = _also(_also(_loose_spans(text), _whole_spans(text)), _json_string_spans(text))
+    spans = _also(_also(spans, _object_spans(text)), _tagged_spans(text))
+    return _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
+
+
+def _plain_spans(text, first):
+    """``(start, end)`` of what to hide of a text that is not JSON and was not sent as a form. ``first``: its first
+    character other than white space, as it was before the secrets were replaced."""
+    # Only a guess, so the rules for loose text apply as well: ``token:YWJj==`` looks like a form too.
+    # XML without a space does once it holds a ``=``, and is never one: its elements would be read as
+    # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. An empty
+    # one is: ``<token/>a=5``. Nor is a link in brackets (``<https://h/x?token=abc>;rel="next"``) a form:
+    # it would lose its ``>``.
+    form, hidden = False, []
+    stripped = text.strip()
+    opening = _ELEMENT_TAG.match(stripped)
+    pairs = first != "<" or ("</" not in text and opening and not opening.group().endswith("/>"))
+    if pairs and not re.search(r"\s", stripped):
+        # Either way round: a quoted value may hold the text's only ``=``, or a ``&`` with none after it.
+        fields = _quoted_spans(text)
+        quoted = _replaced(text, fields)
+        if _FORM.fullmatch(stripped) or _FORM.fullmatch(quoted.strip()):
+            form = True
+            hidden = _joined(fields + _carried(_query_spans(quoted), fields))
+            text = _replaced(text, hidden)
+    # One JSON string alone is read as what it holds: its line breaks are escapes here, and would end no value.
+    alone = _is_document(text, '"')
+    spans = _loose_spans(text, form, not alone)
+    if not alone:
+        spans = _also(spans, _whole_spans(text))
+    # The XML rule of that would take the rest of the form behind ``<token>=abc&page=2``.
+    if not form or '"' in text:
+        spans = _also(spans, _json_string_spans(text))
+    if not alone:
+        spans = _also(spans, _object_spans(text))
+    # With an escape in it, one string alone has these read by _json_string_spans, as what it stands for.
+    if not alone or "\\" not in text:
+        spans = _also(spans, _tagged_spans(text))
+    spans = _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
+    if form:
+        spans = _also(spans, _split_spans(text, 0, len(text)))
+    return _joined(hidden + _carried(spans, hidden))
+
+
 def _mask_structured(text, redactor, content_type):
     first = text.lstrip()[:1]
     if first in ("{", "["):
@@ -1810,40 +1924,11 @@ def _mask_structured(text, redactor, content_type):
                 return redact_text(shown, redactor)
         # Not valid JSON (a template can build a near miss): the same rule on its text.
         text = redact_text(text, redactor)
-        spans = _also(_also(_loose_spans(text), _whole_spans(text)), _json_string_spans(text))
-        spans = _also(_also(spans, _object_spans(text)), _tagged_spans(text))
-        spans = _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
-        return redact_text(_replaced(text, spans), redactor)
+        return redact_text(_replaced(text, _read_twice(text, _near_json_spans)), redactor)
     text = redact_text(text, redactor)
     if "x-www-form-urlencoded" in (content_type or "").lower():
         return redact_text(_mask_query(text), redactor)
-    # Only a guess, so the rules for loose text apply as well: ``token:YWJj==`` looks like a form too.
-    # XML without a space does once it holds a ``=``, and is never one: its elements would be read as
-    # part of a name and shown. A tag that nothing closes is no XML: ``<token>=abc`` is a pair. An empty
-    # one is: ``<token/>a=5``. Nor is a link in brackets (``<https://h/x?token=abc>;rel="next"``) a form:
-    # it would lose its ``>``.
-    form = False
-    stripped = text.strip()
-    opening = _ELEMENT_TAG.match(stripped)
-    pairs = first != "<" or ("</" not in text and opening and not opening.group().endswith("/>"))
-    if pairs and not re.search(r"\s", stripped):
-        # Either way round: a quoted value may hold the text's only ``=``, or a ``&`` with none after it.
-        quoted = _mask_quoted(text)
-        if _FORM.fullmatch(stripped) or _FORM.fullmatch(quoted.strip()):
-            text, form = _mask_pairs(quoted), True
-    # One JSON string alone is read as what it holds: its line breaks are escapes here, and would end no value.
-    alone = _is_document(text, '"')
-    spans = _loose_spans(text, form, not alone)
-    if not alone:
-        spans = _also(spans, _whole_spans(text))
-    # The XML rule of that would take the rest of the form behind ``<token>=abc&page=2``.
-    if not form or '"' in text:
-        spans = _also(spans, _json_string_spans(text))
-    if not alone:
-        spans = _also(_also(spans, _object_spans(text)), _tagged_spans(text))
-    spans = _also(_also(spans, _encoded_spans(text)), _half_encoded_spans(text, 0))
-    if form:
-        spans = _also(spans, _split_spans(text, 0, len(text)))
+    spans = _read_twice(text, lambda given: _plain_spans(given, first))
     return redact_text(_replaced(text, spans), redactor)
 
 
@@ -2048,8 +2133,13 @@ def _line(text, redactor):
     # Not _mask_query: a sentence has no query of its own, and its words are no pairs. The parameters of a
     # link in it are read by _link_spans and its JSON by _packed_spans.
     text = redact_text(text, redactor)
+    return truncate(_replaced(text, _read_twice(text, _line_spans)))[0]
+
+
+def _line_spans(text):
+    """``(start, end)`` of what to hide of such a sentence."""
     spans = _also(_link_spans(text), _packed_spans(text, 0, _DOCUMENT_IN_LINE))
-    return truncate(_replaced(text, _also(spans, _half_encoded_spans(text, 0, _DOCUMENT_IN_LINE))))[0]
+    return _also(spans, _half_encoded_spans(text, 0, _DOCUMENT_IN_LINE))
 
 
 def public_result(exchanges, records, total, notes, messages, ok, message, earliest, latest,
