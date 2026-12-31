@@ -196,7 +196,7 @@ def test_the_csv_leaves_imported_cells_empty_for_a_role_that_imports_nothing(ope
     _, rows = _export(page)
     assert _cell_of(rows, zero, "srchJobsQuota (imported)") == ""
     expect(page.locator(ROOT + " .ea-message.ea-info")).to_contain_text(
-        '%d "(imported)" value(s) are different on the page' % len(lines))
+        '%d "(imported)" value(s) were different on the page' % len(lines))
     shot(page, "export-imported-empty")
 
 

@@ -4600,18 +4600,21 @@ def test_a_shaded_box_on_user_management_is_described_by_the_cells_hover_text(no
                                    now=LOGIN_NOW)
     name = entries[0]["name"]
     box = '.ea-cell input[data-user="%s"][data-item="user"]' % name
-    # Drawn, and after a tick, a row box and a column box: the shading stays, and so do the words.
-    for steps in ([], [{"check": box}], [{"check": 'tr[data-row="%s"] .ea-select-row' % name}],
-                  [{"check": ".ea-select-column", "nth": 0}]):
+    editable = [user["name"] for user in model["users"] if user["editable"]]
+    assert name in editable and len(editable) < len(entries), "premise: a read-only user too"
+    assert [role["name"] for role in model["roles"]] == ["power", "user"], "premise: the second column is user"
+    # Drawn, then `user` ticked by the first user's own box, their row box and the column's box: a ticked
+    # box is not shaded and gives no reason, and every other one keeps its words.
+    for steps, ticked in (([], []), ([{"check": box}], [name]),
+                          ([{"check": 'tr[data-row="%s"] .ea-select-row' % name}], [name]),
+                          ([{"check": ".ea-select-column", "nth": 1}], editable)):
         page = run_page(node, tmp_path, "user_management", model=model, steps=steps, probe=DESCRIBED_PROBES)
         assert page["errors"] == [], failures(page)
-        expected = dict(((entry["name"], "user"), "Inherited from role power") for entry in entries)
-        # power is the last role of each user who can be changed, until a second one is ticked (by the
-        # first user's own box or row box).
-        editable = [user["name"] for user in model["users"] if user["editable"]]
-        assert name in editable and len(editable) < len(entries), "premise: a read-only user too"
+        expected = dict(((entry["name"], "user"), "Inherited from role power")
+                        for entry in entries if entry["name"] not in ticked)
+        # power is the last role of each user who can be changed, until a second one is ticked.
         for who in editable:
-            if who != name or not steps or steps[0]["check"] == ".ea-select-column":
+            if who not in ticked:
                 expected[(who, "power")] = LAST_ROLE
         assert described(page, "data-user") == expected, steps
 
@@ -4737,7 +4740,7 @@ def test_a_csv_says_when_the_page_shades_cells_otherwise_because_of_a_change_on_
     # Review of item 230: an import staged on the Inheritance tab shades site's capabilities on the
     # page, but the file holds what is saved, and leftOutCount counts only the exported attribute.
     export = {"click": ".ea-export"}
-    note = "2 cell(s) are shaded differently on the page because of unsaved changes elsewhere"
+    note = "2 cell(s) were shaded differently on the page because of unsaved changes elsewhere"
     page = inherit_page(node, tmp_path, [TAB_ROLES, {"check": cellbox("site", "power")}, TAB_CAPS, export])
     rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
     heads = rows["role"]
@@ -4754,7 +4757,7 @@ def test_a_csv_says_when_the_page_shades_cells_otherwise_because_of_a_change_on_
     answers = {"get_answers": {APPS_URL: apps_answer()}}
     page = inherit_page(node, tmp_path, [open_delete("analyst"), STAGE_DELETE, TAB_CAPS,
                                          {"fill": ".ea-role-filter", "value": "lead"}, export], **answers)
-    assert "2 cell(s) are shaded differently" in page["root_text"], page["root_text"]
+    assert "2 cell(s) were shaded differently" in page["root_text"], page["root_text"]
 
 
 def large_gateway(side):
@@ -9250,7 +9253,7 @@ def test_a_line_waits_for_the_click_that_left_the_field(node, tmp_path):
 
 def test_the_export_says_how_many_imported_values_differ_on_the_page(node, tmp_path):
     export = {"click": ".ea-export"}
-    note = 'value(s) are different on the page because of unsaved changes: the file holds what Splunk has saved.'
+    note = 'value(s) were different on the page because of unsaved changes: the file holds what Splunk has saved.'
     page = imported_page(node, tmp_path, imports("lead", "power") + [RESOURCES, export])
     rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
     assert rows["lead"][rows["role"].index("srchJobsQuota (imported)")] == "8", "the file holds what is saved"
@@ -9285,7 +9288,7 @@ class ImportlessGateway(ImportedGateway):
 
 
 EXPORT = {"click": ".ea-export"}
-DIFFERENT = ' "(imported)" value(s) are different on the page'
+DIFFERENT = ' "(imported)" value(s) were different on the page'
 
 
 def importless_page(node, tmp_path, steps, **overrides):
@@ -9821,15 +9824,323 @@ def test_the_line_says_so_when_the_focused_box_becomes_the_users_last_role(node,
 
 
 def test_a_last_role_that_is_also_inherited_says_it_is_the_last(node, tmp_path):
-    name, model = inherited_users_model()
-    holder = [user for user in model["users"] if user["name"] == name][0]
-    holder["roles"] = ["power", "user"]
+    # power and user import each other, and the user holds both: a held role has no inherited reason,
+    # saved or left as the only one, and the one unticked is now what the other gives.
+    name, model = chain_users_model(holds=("power", "user"), roles=[("power", ["user"]), ("user", ["power"])])
     steps = [{"focus": userbox(name, "user")}]
     page = reason_page(node, tmp_path, steps, view="user_management", model=model)
-    assert reason_line(page) == (name + " / user:", "Inherited from role power"), "premise"
-    page = reason_page(node, tmp_path, steps + [{"uncheck": userbox(name, "power")}], view="user_management",
-                       model=model)
+    assert reason_line(page) is None, "premise: a ticked box is never called inherited"
+    steps.append({"uncheck": userbox(name, "power")})
+    page = reason_page(node, tmp_path, steps, view="user_management", model=model)
     assert reason_line(page) == (name + " / user:", LAST_ROLE)
+    assert user_shading(users_shading_page(node, tmp_path, model, steps), name) == {
+        "power": "Inherited from role user"}
+
+
+# ---------------------------------------- User management's shading follows unsaved role ticks (item 479)
+
+# lead imports analyst, which imports power, which imports user. other imports nothing.
+CHAIN = [("lead", ["analyst"]), ("analyst", ["power"]), ("power", ["user"]), ("user", []), ("other", [])]
+AS_LEAD = {"analyst": "Inherited from role lead",
+           "power": "Inherited from imported role analyst (through lead)",
+           "user": "Inherited from imported role power (through lead)"}
+
+
+def chain_users_model(holds=("lead",), roles=CHAIN):
+    """(the first user's name, a model): every user holds ``holds``; ``roles`` is [(name, its imports)]."""
+    entries = login_users()
+    for entry in entries:
+        entry["content"]["roles"] = list(holds)
+    listed = [{"name": name, "content": {"imported_roles": list(imports)}} for name, imports in roles]
+    return entries[0]["name"], users_core.build_model(
+        entries, listed, ["search"], {"username": "admin", "capabilities": ["edit_user"], "roles": ["admin"]},
+        now=LOGIN_NOW)
+
+
+def users_shading_page(node, tmp_path, model, steps=(), also=(), **overrides):
+    page = run_page(node, tmp_path, "user_management", model=model, steps=list(steps),
+                    probe=DESCRIBED_PROBES + list(also), **overrides)
+    assert page["errors"] == [], failures(page)
+    described(page, "data-user")   # hover text and accessible description agree on every cell
+    return page
+
+
+def user_shading(page, who):
+    """{role: hover reason} of the shaded cells in one user's row."""
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    assert len(cells) == len(boxes) > 0
+    return dict((b["attrs"]["data-item"], c["attrs"].get("title")) for c, b in zip(cells, boxes)
+                if b["attrs"]["data-user"] == who and "ea-effective" in c["attrs"]["class"].split())
+
+
+def every_shading(page, model):
+    return dict((user["name"], user_shading(page, user["name"])) for user in model["users"])
+
+
+def column_box(model, role, step="check"):
+    return {step: ".ea-select-column", "nth": [r["name"] for r in model["roles"]].index(role)}
+
+
+def test_unticking_the_role_that_gave_the_others_names_the_one_that_will(node, tmp_path):
+    name, model = chain_users_model()
+    loaded = users_shading_page(node, tmp_path, model)
+    assert user_shading(loaded, name) == AS_LEAD, "premise"
+    page = users_shading_page(node, tmp_path, model,
+                              [{"check": userbox(name, "power")}, {"uncheck": userbox(name, "lead")}])
+    assert user_shading(page, name) == {"user": "Inherited from role power"}
+
+
+def test_ticking_a_role_shades_what_it_brings_in_that_users_row_only(node, tmp_path):
+    name, model = chain_users_model(holds=("other",))
+    page = users_shading_page(node, tmp_path, model, [{"check": userbox(name, "lead")}])
+    shaded = every_shading(page, model)
+    assert shaded.pop(name) == AS_LEAD
+    assert shaded == dict((other, {}) for other in shaded)
+
+
+def test_a_ticked_box_is_never_shaded_saved_or_staged(node, tmp_path):
+    name, model = chain_users_model(holds=("lead", "power"))
+    page = users_shading_page(node, tmp_path, model, [{"check": userbox(name, "analyst")}])
+    assert user_shading(page, name) == {"user": "Inherited from role power"}
+
+
+def test_unticking_a_role_another_held_role_brings_leaves_it_shaded_and_outlined(node, tmp_path):
+    name, model = chain_users_model(holds=("lead", "power"))
+    assert "power" not in user_shading(users_shading_page(node, tmp_path, model), name), "premise: held"
+    page = users_shading_page(node, tmp_path, model, [{"uncheck": userbox(name, "power")}])
+    assert user_shading(page, name)["power"] == "Inherited from imported role analyst (through lead)"
+    assert [(b["attrs"]["data-user"], b["attrs"]["data-item"]) for c, b in
+            zip(page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS])
+            if "ea-changed" in c["attrs"]["class"].split()] == [(name, "power")]
+
+
+# ---------------------------------------- what drawing a cell of the user grid costs (item 485)
+
+def sized_users_model(users, roles, shaded):
+    """This many users and roles; each user holds the first role only, and when shaded it imports every other
+    one, so all cells but the first column's are shaded and carry a reason."""
+    names = ["sized_role_%02d" % i for i in range(roles)]
+    name, model = chain_users_model(holds=names[:1],
+                                    roles=[(n, names[1:] if shaded and not i else []) for i, n in enumerate(names)])
+    template = [user for user in model["users"] if user["name"] == name][0]
+    assert template["editable"], "premise: the first column's boxes are locked, not disabled"
+    model["users"] = [dict(template, name="sized_user_%02d" % i) for i in range(users)]
+    return model
+
+
+@pytest.mark.parametrize("shaded", [True, False])
+def test_drawing_a_user_grid_makes_no_jquery_object_for_a_cell(node, tmp_path, shaded):
+    """As for Role management's grid: rows and columns may use jQuery (their number is small), so what is
+    counted is the part that grows with rows times columns."""
+    made = {}
+    for users, roles in ((4, 5), (4, 15), (12, 5), (12, 15)):
+        model = sized_users_model(users, roles, shaded)
+        page = users_shading_page(node, tmp_path, model)
+        assert len(page["probes"][GRID_INPUTS]) == users * roles
+        assert sum(len(found) for found in every_shading(page, model).values()) == (
+            users * (roles - 1) if shaded else 0), "premise: every column but the first, or none"
+        made[users, roles] = page["jquery_objects"]
+    per_cell = made[12, 15] - made[12, 5] - made[4, 15] + made[4, 5]
+    assert per_cell == 0, "%.1f jQuery objects for each cell" % (per_cell / 80.0)
+
+
+def test_a_redrawn_user_grid_shows_each_boxs_tick_outline_and_disabled_state(node, tmp_path):
+    """The Settings tab and back, so every cell is drawn anew and not only changed in place."""
+    name, model = chain_users_model(holds=("lead", "power"))
+    fixed = set(user["name"] for user in model["users"] if not user["editable"])
+    assert fixed and name not in fixed, "premise: a read-only user beside one who can be changed"
+    page = users_shading_page(node, tmp_path, model, [
+        {"uncheck": userbox(name, "power")}, {"check": userbox(name, "other")},
+        {"click": ".ea-tab", "nth": 1}, {"click": ".ea-tab", "nth": 0}])
+    cells, boxes = page["probes"][GRID_CELLS], page["probes"][GRID_INPUTS]
+    drawn = [(b["attrs"]["data-user"], b["attrs"]["data-item"]) for b in boxes]
+    assert drawn == [(user["name"], role["name"]) for user in model["users"] for role in model["roles"]]
+    assert [b["attrs"]["aria-label"] for b in boxes] == ["%s / %s" % pair for pair in drawn]
+    saved = set((user["name"], role) for user in model["users"] for role in ("lead", "power"))
+    assert set(key for key, box in zip(drawn, boxes) if box["checked"]) == (
+        saved - {(name, "power")}) | {(name, "other")}
+    assert set(key for key, cell in zip(drawn, cells) if "ea-changed" in cell["attrs"]["class"].split()) == {
+        (name, "power"), (name, "other")}
+    assert set(key for key, box in zip(drawn, boxes) if box["disabled"]) == set(
+        key for key in drawn if key[0] in fixed)
+
+
+# x1 and x2 import user too; "10", __proto__ and constructor import each other round; names that sort one
+# way by code point and another by UTF-16 unit both import shared.
+PARITY_ROLES = CHAIN + [("x1", ["user"]), ("x2", ["user"]), ("10", ["__proto__"]), ("__proto__", ["constructor"]),
+                        ("constructor", ["10"]), ("\uffee", ["shared"]), ("\U0001f600", ["shared"]),
+                        ("shared", []), ("twice", ["power", "power"])]
+
+
+@pytest.mark.parametrize("holds, ticks, unticks, exact", [
+    (["lead"], ["power"], [], {"user": "Inherited from role power"}),
+    (["lead", "power"], [], ["lead"], {}),
+    (["lead", "other"], ["x1"], ["lead"], {}),
+    (["lead"], ["x1"], [], {"user": "Inherited from role x1 and 1 other"}),
+    (["lead"], ["x1", "x2"], [], {"user": "Inherited from role x1 and 2 others"}),
+    (["user"], ["10"], [], {"__proto__": "Inherited from role 10",
+                            "constructor": "Inherited from imported role __proto__ (through 10)"}),
+    (["user"], ["\U0001f600", "\uffee"], [], {"shared": "Inherited from role \uffee and 1 other"}),
+    (["user"], ["twice"], [], {"power": "Inherited from role twice"}),
+    # ghost is not in the role list the page is given: it adds nothing and is neither named nor counted.
+    (["ghost", "lead"], ["x1"], [], {"user": "Inherited from role x1 and 1 other"}),
+    (["ghost", "other"], ["lead"], [], {"analyst": "Inherited from role lead"}),
+], ids=["tick", "untick", "both", "second-importer", "third-importer", "cycle", "code-point-order",
+        "listed-twice", "unlisted-held", "unlisted-beside-a-tick"])
+def test_the_shading_of_unsaved_ticks_is_what_the_server_gives_after_save(node, tmp_path, holds, ticks, unticks,
+                                                                          exact):
+    name, before = chain_users_model(holds=holds, roles=PARITY_ROLES)
+    after = chain_users_model(holds=[r for r in holds if r not in unticks] + ticks, roles=PARITY_ROLES)[1]
+    drawn = set(role["name"] for role in before["roles"])
+    loaded, want = [dict((role, why) for row in model["users"] if row["name"] == name
+                         for role, why in row["inherited"].items() if role in drawn) for model in (before, after)]
+    assert loaded != want, "premise: the ticks change the shading"
+    steps = ([{"check": userbox(name, role)} for role in ticks] +
+             [{"uncheck": userbox(name, role)} for role in unticks])
+    shaded = user_shading(users_shading_page(node, tmp_path, before, steps), name)
+    assert shaded == want
+    assert dict((role, shaded.get(role)) for role in exact) == exact
+
+
+def test_a_column_box_updates_the_shading_of_every_row_it_changes(node, tmp_path):
+    _name, model = chain_users_model(holds=("other",))
+    editable = [user["name"] for user in model["users"] if user["editable"]]
+    read_only = [user["name"] for user in model["users"] if not user["editable"]]
+    assert editable and read_only, "premise"
+    page = users_shading_page(node, tmp_path, model, [column_box(model, "lead")])
+    assert every_shading(page, model) == dict([(who, AS_LEAD) for who in editable] +
+                                              [(who, {}) for who in read_only])
+    name, model = chain_users_model(holds=("lead", "other"))
+    page = users_shading_page(node, tmp_path, model, [column_box(model, "lead", "uncheck")])
+    assert every_shading(page, model) == dict([(who, {}) for who in editable] +
+                                              [(who, AS_LEAD) for who in read_only])
+
+
+def test_a_row_box_updates_the_shading_of_its_row(node, tmp_path):
+    name, model = chain_users_model()
+    row = 'tr[data-row="%s"] .ea-select-row' % name
+    page = users_shading_page(node, tmp_path, model, [{"check": row}])
+    assert user_shading(page, name) == {}, "every box is ticked"
+    # Unticking the row keeps the role held when the page loaded, and what it brings.
+    page = users_shading_page(node, tmp_path, model, [{"check": row}, {"uncheck": row}])
+    assert user_shading(page, name) == AS_LEAD
+
+
+UNDONE = {
+    "undo": [{"check": "lead"}, {"uncheck": "power"}],
+    "review-x": [{"click": ".ea-save"},
+                 {"click": '.ea-review-line[data-item="lead"] .ea-review-discard'},
+                 {"click": '.ea-review-line[data-item="power"] .ea-review-discard'}],
+    "discard": [{"click": ".ea-discard"}],
+}
+
+
+@pytest.mark.parametrize("way", sorted(UNDONE))
+def test_a_tick_that_ends_brings_the_saved_shading_back(node, tmp_path, way):
+    name, model = chain_users_model()
+    stage = [{"check": userbox(name, "power")}, {"uncheck": userbox(name, "lead")}]
+    staged = user_shading(users_shading_page(node, tmp_path, model, stage), name)
+    assert staged == {"user": "Inherited from role power"}, "premise: the shading changed"
+    back = [dict((step, userbox(name, value) if value in ("lead", "power") else value)
+                 for step, value in action.items()) for action in UNDONE[way]]
+    page = users_shading_page(node, tmp_path, model, stage + back, also=[".ea-save"])
+    assert save_label(page) == ["Save changes"], "the premise: nothing is staged any more"
+    assert user_shading(page, name) == AS_LEAD
+
+
+def test_a_refused_save_keeps_the_staged_shading_and_a_made_one_shows_the_servers(node, tmp_path):
+    name, model = chain_users_model()
+    steps = [{"check": userbox(name, "power")}, {"uncheck": userbox(name, "lead")}] + SAVE
+    refused = user_answer((name, "error", "Role=power is not grantable"))
+    page = users_shading_page(node, tmp_path, model, steps, post_answer=refused)
+    assert user_shading(page, name) == {"user": "Inherited from role power"}
+    # Splunk now holds another set for this user than the one asked for (a change made elsewhere).
+    later = chain_users_model(holds=("analyst",))[1]
+    page = users_shading_page(node, tmp_path, model, steps, post_answer=user_answer((name, "updated", "")),
+                              later_models=[later])
+    assert user_shading(page, name) == {"power": "Inherited from role analyst",
+                                        "user": "Inherited from imported role power (through analyst)"}
+
+
+def test_a_user_with_nothing_staged_is_shown_the_servers_own_answer(node, tmp_path):
+    # Only a user with a staged tick is worked out on the page: the others keep what the endpoint said.
+    name, model = chain_users_model()
+    [row for row in model["users"] if row["name"] == name][0]["inherited"] = {"user": "as the server said it"}
+    other = model["users"][1]["name"]
+    page = users_shading_page(node, tmp_path, model, [{"check": userbox(other, "power")}])
+    assert user_shading(page, name) == {"user": "as the server said it"}
+
+
+def test_a_staged_change_on_a_role_the_filter_hides_still_shades_the_roles_shown(node, tmp_path):
+    name, model = chain_users_model(holds=("other",))
+    only_user = {"fill": ".ea-role-filter", "value": "user"}
+    page = users_shading_page(node, tmp_path, model, [{"check": userbox(name, "lead")}, only_user])
+    assert [b["attrs"]["data-item"] for b in page["probes"][GRID_INPUTS]] == ["user"] * len(model["users"]), "premise"
+    assert user_shading(page, name) == {"user": AS_LEAD["user"]}
+    name, model = chain_users_model(holds=("lead", "other"))
+    page = users_shading_page(node, tmp_path, model, [{"uncheck": userbox(name, "lead")}, only_user])
+    assert user_shading(page, name) == {}
+
+
+def test_the_reason_above_the_grid_follows_the_ticks_for_the_box_with_focus(node, tmp_path):
+    name, model = chain_users_model(holds=("lead", "other"))
+    line = name + " / user:"
+    steps = [{"focus": userbox(name, "user")}]
+    after = [(None, AS_LEAD["user"]),
+             ({"check": userbox(name, "power")}, "Inherited from role power"),
+             ({"uncheck": userbox(name, "power")}, AS_LEAD["user"]),
+             ({"uncheck": userbox(name, "lead")}, None)]
+    for step, reason in after:
+        steps += [step] if step else []
+        page = reason_page(node, tmp_path, steps, view="user_management", model=model)
+        assert reason_line(page) == ((line, reason) if reason else None), steps
+        shaded = users_shading_page(node, tmp_path, model, steps)
+        assert user_shading(shaded, name).get("user") == reason, steps
+
+
+EXPORT = {"click": ".ea-export"}
+SHADED_OTHERWISE = ("%d cell(s) were shaded differently on the page because of unsaved changes: "
+                    "the file's I cells are what Splunk has saved.")
+
+
+@pytest.mark.parametrize("holds, steps, cells, count", [
+    (("lead",), [], ["X", "I", "I", "I"], 0),
+    (("lead",), [("check", "power"), ("uncheck", "lead")], ["X", "I", "I", "I"], 1),
+    (("lead",), [("check", "power")], ["X", "I", "I", "I"], 0),
+    (("lead", "other"), [("uncheck", "lead")], ["X", "I", "I", "I"], 3),
+    (("other",), [("check", "lead")], ["", "", "", ""], 3),
+    (("lead",), [("check", "power"), ("uncheck", "lead"), ("uncheck", "#ea-export-inherit")],
+     ["X", "", "", ""], 0),
+    (("other",), [("check", "lead"), ("click", ".ea-discard")], ["", "", "", ""], 0),
+    (("other",), [("check", "lead"), ("fill", "user")], [None, None, None, ""], 1),
+], ids=["nothing-staged", "one-fewer", "same-shading", "three-fewer", "three-more", "inheritance-off",
+        "discarded", "only-the-columns-shown"])
+def test_the_export_says_how_many_cells_the_page_shades_otherwise(node, tmp_path, holds, steps, cells, count):
+    name, model = chain_users_model(holds=holds)
+    roles = ["lead", "analyst", "power", "user"]
+
+    def made(action, value):
+        if action == "fill":
+            return {"fill": ".ea-role-filter", "value": value}
+        return {action: userbox(name, value) if value in roles else value}
+
+    page = run_page(node, tmp_path, "user_management", model=model,
+                    steps=[made(*step) for step in steps] + [EXPORT])
+    assert page["errors"] == [], failures(page)
+    rows = dict((row[0], row) for row in csv_rows(page["downloads"][0]))
+    columns = rows["user"][1:]   # after the name column, which is headed "user" too
+    assert [rows[name][1 + columns.index(role)] if role in columns else None for role in roles] == cells, "the saved state"
+    if count:
+        assert SHADED_OTHERWISE % count in page["root_text"], page["root_text"]
+    else:
+        assert "shaded differently" not in page["root_text"]
+
+
+def test_the_users_help_says_the_shading_follows_unsaved_changes(node, tmp_path):
+    page = run_page(node, tmp_path, "user_management", probe=[".ea-help p"])
+    assert page["errors"] == [], failures(page)
+    assert ("Shading follows unsaved changes: it shows what the user will have after Save."
+            in " ".join(texts(page, ".ea-help p")))
 
 
 def test_a_users_last_role_takes_focus_and_a_tick_changes_nothing(node, tmp_path):

@@ -861,13 +861,16 @@ long for the column wraps inside it, and hovering over the name shows it in full
   "Moving with the keyboard" under [Reading a checkbox](#reading-a-checkbox) on Role management; the
   user's name button is in the row, before the row's boxes.
   A tick means the user holds the role directly. A shaded
-  cell means the user already has the role through another of their roles
+  cell means the user has the role through another of their roles
   (hover for the reason, which is also the box's accessible description, for
   screen readers, and shows in the line above the grid). The reason names the
   role that imports it, so you know which role to change (see "Which role a
   shaded role box names" under [Reading a checkbox](#reading-a-checkbox)). The
-  shading shows what the user's saved roles give: ticking or unticking a role
-  does not change it until you save. A user's last ticked
+  shading follows unsaved changes, as on Role management: it shows what the
+  user will have after Save. Tick or untick a role and that user's row is
+  shaded again at once, and the reason names the role that will give it. A
+  role you untick that another of the user's roles brings is shaded and
+  outlined. A ticked box is never shaded. A user's last ticked
   role cannot be unticked, because Splunk refuses a user with no role: its box is
   locked, the arrow keys still reach it, and the line says
   `A user must keep at least one role.` The key above the grid shows a sample of
@@ -1141,7 +1144,9 @@ the server, and read-only users can use it too.
 
 - **Roles**: one column per role. A cell says `X` where the user holds the role
   directly. With **Show inheritance in CSV** on (the default, kept while the
-  page is open), a shaded cell says `I` (inherited). Anything else is blank.
+  page is open), a role the user gets through another of their saved roles
+  says `I` (inherited): the cells shaded when the user has no unsaved change.
+  Anything else is blank.
 - **Settings**: one column each for `realname`, `email`, `tz` and `defaultApp`
   (the value set on the user itself, blank when the user takes their roles'
   default; both read `not reported` for a user whose time zone and default app Splunk does not
@@ -1163,7 +1168,10 @@ the server, and read-only users can use it too.
   gets should now read `defaultApp` first. **Next sign-in** is not exported: Splunk
   does not report it.
 - The file holds the **saved** state. Unsaved changes are left out and the page
-  says how many.
+  says how many. The shading on the Roles tab follows unsaved changes, so with
+  **Show inheritance in CSV** on the message also says how many cells of the
+  file are shaded differently on the page because of them (the boxes you ticked
+  or unticked are in the first count, not this one).
 - The export follows **Filter users** and **Not signed in for N days**: only the users
   matching them are exported, and the button then reads **Export filtered CSV**. With
   the days filter on, the page adds `Only users who have gone 30 days or more without signing

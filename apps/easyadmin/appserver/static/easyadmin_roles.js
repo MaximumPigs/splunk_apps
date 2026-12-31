@@ -2552,12 +2552,12 @@ require([
         }
         var shadedOtherwise = shadingLeftOutCount(tab);
         if (shadedOtherwise) {
-            lines.push(shadedOtherwise + ' cell(s) are shaded differently on the page because of unsaved ' +
+            lines.push(shadedOtherwise + ' cell(s) were shaded differently on the page because of unsaved ' +
                 'changes elsewhere: the file\'s I cells are what Splunk has saved.');
         }
         var importedOtherwise = importedLeftOutCount(tab);
         if (importedOtherwise) {
-            lines.push(importedOtherwise + ' "(imported)" value(s) are different on the page because of ' +
+            lines.push(importedOtherwise + ' "(imported)" value(s) were different on the page because of ' +
                 'unsaved changes: the file holds what Splunk has saved.');
         }
         state.message = { kind: 'info', lines: lines };

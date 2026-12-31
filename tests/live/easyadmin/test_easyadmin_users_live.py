@@ -100,6 +100,24 @@ def test_a_users_inherited_roles_name_the_role_that_imports_them(splunk, sandbox
     }
 
 
+def test_a_role_held_and_also_imported_by_a_held_role_is_kept_and_not_called_inherited(splunk, sandbox):
+    """What the page's shading of unsaved ticks counts on (item 479): splunkd keeps a granted role that a held
+    role imports, and the endpoint then names it for what it brings and not as inherited itself."""
+    inner = sandbox.create_role(label="easyadmin_eki", imported_roles="user")
+    outer = sandbox.create_role(label="easyadmin_eko", imported_roles=inner)
+    name, _password = sandbox.create_user(roles=[outer], label="easyadmin_eku")
+    assert _row(_model(splunk), name)["inherited"] == {
+        inner: "Inherited from role %s" % outer,
+        "user": "Inherited from imported role %s (through %s)" % (inner, outer),
+    }
+    summary = _submit(splunk, [_grant(name, inner)])
+    assert summary["updated"] == 1 and summary["failed"] == 0
+    assert _roles(splunk, name) == {outer, inner}
+    row = _row(_model(splunk), name)
+    assert set(row["roles"]) == {outer, inner}
+    assert row["inherited"] == {"user": "Inherited from role %s" % inner}
+
+
 def test_grant_and_revoke_in_one_submit_read_back_as_a_set(splunk, target_user, role_a):
     name, _password = target_user
     summary = _submit(splunk, [_grant(name, role_a), _grant(name, "user", on=False)])

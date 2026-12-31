@@ -217,6 +217,70 @@ def test_a_role_inherited_through_another_is_shaded_with_its_reason(sandbox, ope
         assert_accessible(page, APP, VIEW, "inherited-reason-%s" % theme)
 
 
+def _shaded(page, user, role, why):
+    """The box's cell is shaded and says ``why`` on hover and to a screen reader; None: not shaded."""
+    box = _box(page, user, role)
+    if why is None:
+        expect(_cell(box)).not_to_have_class(re.compile(r"\bea-effective\b"))
+        expect(_cell(box)).not_to_have_attribute("title", re.compile("^Inherited"))
+        return
+    expect(_cell(box)).to_have_class(re.compile(r"\bea-effective\b"))
+    expect(_cell(box)).to_have_attribute("title", why)
+    expect(box).to_have_accessible_description(why)
+
+
+def test_the_shading_follows_unsaved_ticks_and_is_what_splunk_gives_after_save(splunk, sandbox, open_view, shot):
+    """Item 479: before a save, the grid shades what each user will have after it, in the server's words."""
+    middle = sandbox.create_role(label="easyadmin_uuma", imported_roles="user")
+    top = sandbox.create_role(label="easyadmin_uumb", imported_roles=middle)
+    moved, _password = sandbox.create_user(roles=[top], label="easyadmin_uumc")
+    kept, _password = sandbox.create_user(roles=[top, middle], label="easyadmin_uumd")
+    assert _roles(splunk, kept) == {top, middle}, "premise: splunkd keeps a role another held one imports"
+    page = open_view(APP, VIEW, ready=READY)
+    page.locator(ROOT + " .ea-filter").fill("splktest_easyadminuum")   # a sandbox name drops the label's "_"
+    expect(page.locator(ROOT + " table.ea-table tbody tr")).to_have_count(2)
+    from_top, from_middle = "Inherited from role %s" % top, "Inherited from role %s" % middle
+    _shaded(page, moved, middle, from_top)
+    _shaded(page, moved, "user", "Inherited from imported role %s (through %s)" % (middle, top))
+
+    # A tick by the keyboard: the box with focus stops being called inherited, and the line goes with it.
+    _box(page, moved, middle).focus()
+    line = page.locator(ROOT + " .ea-cell-reason-why")
+    expect(line).to_have_text(from_top)
+    page.keyboard.press("Space")
+    expect(_box(page, moved, middle)).to_be_checked()
+    _shaded(page, moved, middle, None)
+    expect(line).to_have_count(0)
+    expect(_box(page, moved, middle)).to_have_accessible_description("")
+    _shaded(page, moved, "user", from_middle)
+    # The role that gave the others is unticked: what is left comes through the one just ticked.
+    _box(page, moved, top).uncheck()
+    _shaded(page, moved, top, None)
+    _shaded(page, moved, "user", from_middle)
+    # Unticked, and another held role still brings it: shaded and outlined together.
+    _box(page, kept, middle).uncheck()
+    _shaded(page, kept, middle, from_top)
+    assert "ea-changed" in _classes(_cell(_box(page, kept, middle)))
+    _box(page, kept, middle).focus()
+    expect(line).to_have_text(from_top)
+    for theme in ("light", "dark"):
+        page.evaluate("([root, dark]) => document.querySelector(root).classList.toggle('ea-dark', dark)",
+                      [ROOT, theme == "dark"])
+        page.mouse.move(0, 0)
+        shot(page, "user_management-unsaved-shading-%s" % theme)
+        assert_accessible(page, APP, VIEW, "unsaved-shading-%s" % theme)
+
+    _save(page)
+    expect(page.locator(ROOT + " .ea-message.ea-success")).to_have_text("Updated 2 user(s).")
+    assert _roles(splunk, moved) == {middle}
+    assert _roles(splunk, kept) == {top}
+    # The same shading, now from the server.
+    _shaded(page, moved, top, None)
+    _shaded(page, moved, "user", from_middle)
+    _shaded(page, kept, middle, from_top)
+    _shaded(page, kept, "user", "Inherited from imported role %s (through %s)" % (middle, top))
+
+
 # ----------------------------------------------------------------- staging
 
 def test_ticking_marks_the_cell_counts_it_and_saves(splunk, users_page, user, role, shot):

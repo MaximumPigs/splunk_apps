@@ -258,7 +258,8 @@ is exported.
 Open **Easy Admin > User management**. The **Roles** tab has a checkbox for
 every user and role; a user's last role cannot be unticked. A shaded box is a
 role the user gets through another one, and its reason names the role that
-imports it. The **Settings** tab
+imports it. The shading follows unsaved ticks: it shows what each user will have
+after Save. The **Settings** tab
 has each user's full name, email, time zone, default app and last sign-in, an
 **Unlock** box on locked-out users and a **Require a new password** box. A value
 can be copied from one user, newly typed or already saved, to the users you
@@ -279,7 +280,9 @@ saved state only (unsaved changes are left out and counted), follows the page's
 filters, and is open to read-only users.
 
 - **Roles**: one column per role. `X` means the user holds the role directly,
-  and with **Show inheritance in CSV** on, `I` means it is inherited.
+  and with **Show inheritance in CSV** on, `I` means it is inherited through the
+  saved roles. Where unsaved ticks make the page's shading differ from that, the
+  message after the export says in how many cells.
 - **Settings**: `realname`, `email`, `tz`, `defaultApp`, `last_successful_login`
   (a UTC time, `never` or `not reported`) and `locked_out`. With
   **Show inheritance in CSV** on, `defaultApp (from roles)` holds the app the
